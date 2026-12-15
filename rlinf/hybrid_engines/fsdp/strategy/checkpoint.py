@@ -16,7 +16,6 @@ import copy
 import os
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Literal, Optional, Union
 from weakref import WeakKeyDictionary
@@ -384,21 +383,6 @@ class FSDPCheckpointTask(CheckpointTask):
         self.group = None
 
 
-@dataclass(frozen=True)
-class ModelCheckpoint:
-    """Model and training state saved together under a relative directory.
-
-    Use "." for the primary model. Paths must be unique and stable across steps.
-    """
-
-    path: str
-    model: torch.nn.Module
-    optimizers: Optimizer | Iterable[Optimizer]
-    lr_schedulers: LRScheduler | Iterable[LRScheduler]
-    checkpoint_format: Literal["dcp", "local_shard"] = "dcp"
-    export_full_weights: bool = True
-
-
 class CheckpointWriter:
     """Write one checkpoint. Relative output paths identify independent staging buffers."""
 
@@ -407,10 +391,12 @@ class CheckpointWriter:
         root: str,
         task: FSDPCheckpointTask | None = None,
         *,
+        save_full_model_weights: bool = True,
         zero_copy_weights: bool = False,
         zero_copy_optimizer: bool = False,
     ) -> None:
         self.root = os.path.abspath(root)
+        self.save_full_model_weights = save_full_model_weights
         self.task = task
         self._paths: set[str] = set()
         self._zero_copy_weights = zero_copy_weights
@@ -420,6 +406,11 @@ class CheckpointWriter:
         )
         self.distributed = torch.distributed.is_initialized()
         self.rank = torch.distributed.get_rank() if self.distributed else 0
+
+    @property
+    def pending(self) -> bool:
+        """Return whether this save has outstanding writes."""
+        return self.task is not None and self.task.pending
 
     def _reserve(self, path: str) -> str:
         key = os.path.relpath(path, self.root)
@@ -532,6 +523,8 @@ class Checkpoint(Stateful):
         fsdp_version: FSDPVersion,
         checkpoint_format: str = "dcp",
     ):
+        if checkpoint_format not in ("dcp", "local_shard"):
+            raise ValueError(f"Expected dcp or local_shard, got {checkpoint_format!r}.")
         self.model = model
         is_single_optimizer = isinstance(optimizers, Optimizer)
         raw_optimizers = (optimizers,) if is_single_optimizer else tuple(optimizers)

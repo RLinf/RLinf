@@ -1,7 +1,7 @@
 Checkpoint 设计与接入
 =====================
 
-接入 checkpoint 时，要让模型、优化器和数据游标恢复到同一个训练步。以 PPO 为例，actor 和 critic 分属两个 worker 组时，由 runner 协调保存。两者共用一个 FSDP worker 时，在这个 worker 里声明两个模型。配置和续训步骤见 :doc:`../guides/resume`\ 。
+接入 checkpoint 时，要让模型、优化器和数据游标恢复到同一个训练步。以 PPO 为例，actor 和 critic 分属两个 worker 组时，由 runner 协调保存。两者共用一个 FSDP worker 时，由这个 worker 负责保存和恢复两个模型。配置和续训步骤见 :doc:`../guides/resume`\ 。
 
 各层职责
 --------
@@ -119,7 +119,7 @@ Checkpoint 设计与接入
        <text x="608" y="391" text-anchor="middle" font-size="14.5" font-weight="700" fill="#1e40af">创建 .in_progress 标记</text>
        <rect x="540" y="282" width="535" height="68" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
        <text x="562" y="309" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">FSDP</text>
-       <text x="688" y="309" text-anchor="start" font-size="15" fill="#0f172a">按 ModelCheckpoint 声明准备状态</text>
+       <text x="688" y="309" text-anchor="start" font-size="15" fill="#0f172a">保存模型和优化器状态的快照</text>
        <text x="562" y="335" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">Megatron</text>
        <text x="688" y="335" text-anchor="start" font-size="15" fill="#0f172a">准备分布式训练状态</text>
        <path d="M750 478H994" fill="none" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-zh-queue)"/>
@@ -383,74 +383,55 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 需要实现的接口
 ~~~~~~~~~~~~~~
 
-只训练一个主模型时，沿用默认实现。需要保存其他状态时，按需覆盖下列方法。
+默认实现负责保存和恢复模型、优化器、学习率调度器和已启用的 EMA 权重。worker 还有其他状态要保存，就在子类中重写以下两个方法。
 
 .. list-table::
    :header-rows: 1
-   :widths: 29 34 37
+   :widths: 30 70
 
-   * - 要保存的内容
-     - 扩展接口
-     - 恢复方式
-   * - 主模型及其优化器、学习率调度器
-     - 沿用默认实现
-     - 框架恢复训练状态和已启用的 EMA
-   * - 多个模型或多组优化器
-     - ``get_checkpoint_components()``
-     - 框架按同一份组件列表逐个加载
-   * - 计数器、数据游标等额外状态字典
-     - ``get_checkpoint_state(step)``\ （支持异步）
-     - 在 ``load_checkpoint_state(load_path)`` 中读取
-   * - 回放缓冲区等自定义格式资源
-     - ``save_checkpoint_assets(save_path)``\ （同步写入）
-     - 在同一个加载接口中恢复
+   * - 方法
+     - 需要补充的逻辑
+   * - ``save_checkpoint()``
+     - 调用父类方法后，可以同步写入小文件。要让张量快照和模型一起异步写入，可以共用一个 writer。
+   * - ``load_checkpoint()``
+     - 先恢复训练状态，再读取 worker 自己保存的文件。
 
 实现示例
 ~~~~~~~~
 
-这里的 critic 归 actor 管理，有自己的优化器，不使用学习率调度器。它的相对路径 ``critic`` 对应步目录下的 ``actor/critic/``\ 。
-
-每个 rank 还用一个 CPU 标量张量记录下一条样本的位置。将以下代码保存到 ``policy_state.py``\ 。
+在每个 rank 上初始化 CPU 张量 ``self.cursor``\ ，记录下一条样本的位置。将下面的 mixin 放在 worker 基类列表中的 ``EmbodiedFSDPActor`` 前面。
 
 .. code-block:: python
 
    from pathlib import Path
 
    import torch
-   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 
 
    class PolicyState:
-       def get_checkpoint_components(self) -> list[ModelCheckpoint]:
-           return [
-               ModelCheckpoint(".", self.model, self.optimizer, self.lr_scheduler),
-               ModelCheckpoint(
-                   "critic", self.critic, self.critic_optimizer, [],
-                   export_full_weights=False,
-               ),
-           ]
+       def save_checkpoint(
+           self, save_path: str, step: int = 0, is_temporary: bool = False
+       ) -> bool:
+           with self._checkpoint_writer(save_path, is_temporary) as writer:
+               self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
+               path = Path(save_path) / f"cursor_{self._rank}.pt"
+               writer.write_extra({"cursor": self.cursor}, str(path))
+           return writer.pending
 
-       def get_checkpoint_state(self, step: int) -> dict[str, dict]:
-           return {f"cursor_{self._rank}.pt": {"step": step, "cursor": self.cursor}}
-
-       def load_checkpoint_state(self, load_path: str) -> None:
+       def load_checkpoint(self, load_path: str) -> None:
+           super().load_checkpoint(load_path)
            path = Path(load_path) / f"cursor_{self._rank}.pt"
            state = torch.load(path, map_location="cpu", weights_only=True)
            self.cursor.copy_(state["cursor"])
 
-将这个 mixin 放在训练 worker 基类列表中的 ``EmbodiedFSDPActor`` 前面，也可以直接把三个方法写到 worker 中。
-
-每个 ``ModelCheckpoint`` 依次指定路径、模型、优化器和学习率调度器。没有优化器或调度器就传空列表。默认格式为 ``dcp``\ 。如果恢复时保持相同的分片布局，也可以设置 ``checkpoint_format="local_shard"``\ ，让各 rank 分别存文件。\ ``export_full_weights=False`` 只关闭完整权重导出，仍会为 critic 保存训练分片。
-
 调用顺序
 ~~~~~~~~
 
-1. 所有 rank 必须按相同顺序返回组件，且每个组件的相对路径互不重复、每步保持一致。主模型使用 ``"."``\ ，沿用管理器的 offload 策略和 EMA 设置。覆盖该方法会替换整个组件列表，若要保留主模型，可以在 ``super().get_checkpoint_components()`` 的返回值后追加新组件。
-2. 保存各组件后，框架会将 ``get_checkpoint_state(step)`` 返回的 ``{relative_filename: state_dict}`` 快照到 CPU 并通过 ``torch.save`` 写入（开启 ``async_save`` 时在后台异步写盘）。每个 rank 写入各自的游标文件；若写入共享文件，只由一个 rank 返回对应条目，但涉及集合通信时所有 rank 仍需参与。
-3. 随后框架同步调用 ``save_checkpoint_assets(save_path)``\ ，并在 ``save_checkpoint()`` 返回前完成自定义格式文件（如回放缓冲区或 JSON 文件）的写入，写入失败直接抛出异常。
-4. 恢复时，框架先加载所有组件和主模型的 EMA，再调用 ``load_checkpoint_state(load_path)``\ 。本示例要求每个 rank 都能读到各自的游标文件。
+1. 每次保存只创建一个 writer。保存主模型时沿用 worker 的 offload 和 EMA 设置。
+2. 各 rank 调用 ``write_extra()`` 保存游标，文件名中带上 rank 编号。开启 ``async_save`` 后，writer 在 CPU 上为张量创建快照，再将写入任务放进模型使用的队列。
+3. 提交所有写入后，返回 ``writer.pending``\ 。恢复训练时，各 rank 读取自己的游标文件。
 
-多优化器的例子见 ``rlinf/workers/actor/fsdp_sac_policy_worker.py``\ 。要把多个网络分别存到不同目录，可参考 ``rlinf/workers/actor/fsdp_iql_policy_worker.py``\ 。
+同一个模型用到多个优化器时，将它们一起传入，写法见 ``rlinf/workers/actor/fsdp_sac_policy_worker.py``\ 。多个模型共用一个 writer，每个模型单独用一个子目录。各 rank 按相同顺序保存和加载模型，写法见 ``rlinf/workers/actor/fsdp_iql_policy_worker.py``\ 。
 
 后端如何保护快照
 ----------------
@@ -459,7 +440,7 @@ FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/
 
 接入新后端时，提交异步写入后将 ``pending`` 设为 ``True``\ ，并实现 ``_drain(blocking)`` 返回队列是否已清空（阻塞等待成功时必须返回 ``True``\ ）。释放资源写在 ``_release()`` 中，即使等待阶段出错也会执行清理。
 
-后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。请在 FSDP worker 中声明全部优化器，并在 Megatron 中通过 ``optimizer_step()`` 执行优化器更新。
+后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。保存 FSDP 模型时，传入该模型用到的全部优化器。Megatron 通过 ``optimizer_step()`` 更新参数。
 
 .. warning::
 
@@ -468,7 +449,7 @@ FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/
 在 CPU 上验证游标恢复
 ---------------------
 
-在已安装 RLinf 的环境中，进入 ``policy_state.py`` 所在目录，运行以下命令。程序会先保存游标，再将它清零，最后从文件中恢复。
+安装 RLinf 后，运行以下命令同步保存游标，将游标清零，再从文件中恢复。
 
 .. code-block:: bash
 
@@ -477,18 +458,18 @@ FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/
    from tempfile import TemporaryDirectory
 
    import torch
-   from policy_state import PolicyState
+   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import CheckpointWriter
 
-   worker = PolicyState()
-   worker._rank = 0
-   worker.cursor = torch.tensor(17)
+   cursor = torch.tensor(17)
    with TemporaryDirectory() as root:
-       for name, state in worker.get_checkpoint_state(50).items():
-           torch.save(state, Path(root) / name)
-       worker.cursor.zero_()
-       worker.load_checkpoint_state(root)
-       assert worker.cursor.item() == 17
-       print(worker.cursor.item())
+       path = Path(root) / "cursor_0.pt"
+       writer = CheckpointWriter(root)
+       writer.write_extra({"cursor": cursor}, str(path))
+       cursor.zero_()
+       state = torch.load(path, map_location="cpu", weights_only=True)
+       cursor.copy_(state["cursor"])
+       assert cursor.item() == 17
+       print(cursor.item())
    PY
 
 预期输出如下。
@@ -497,4 +478,4 @@ FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/
 
    17
 
-恢复训练后，确认主模型和 critic 的优化器步数与保存时一致，各 rank 都从预期的下一条样本开始读取。
+恢复训练后，确认优化器步数与保存时一致，各 rank 都从预期的下一条样本开始读取。

@@ -1,7 +1,7 @@
 Checkpoint Design and Integration
 =================================
 
-A checkpoint brings the model, optimizer, and data cursor back to the same training step. In PPO, the runner coordinates the actor and critic if they run in separate worker groups. If one FSDP worker owns both networks, declare both models on that worker. For save intervals, async configuration, and resume commands, see :doc:`../guides/resume`.
+A checkpoint brings the model, optimizer, and data cursor back to the same training step. In PPO, the runner coordinates the actor and critic if they run in separate worker groups. If one FSDP worker owns both networks, save and restore both in that worker. For save intervals, async configuration, and resume commands, see :doc:`../guides/resume`.
 
 Responsibilities by Layer
 -------------------------
@@ -29,7 +29,7 @@ Choose the extension point based on who owns the state. Synchronous and asynchro
      - Save and restore rank-local state and report write status to the runner.
    * - Training backend
      - ``FSDPModelManager`` (``rlinf/hybrid_engines/fsdp/fsdp_model_manager.py``) and ``MegatronModelManager`` (``rlinf/hybrid_engines/megatron/megatron_model_manager.py``)
-     - Implement worker save and load hooks and protect snapshots from later updates.
+     - Save and restore training state and protect snapshots from later updates.
    * - Background writes
      - ``CheckpointTask`` (``rlinf/utils/checkpoint.py``)
      - Drive a process-local queue and report completion or write errors to the worker.
@@ -119,7 +119,7 @@ After step N finishes training and queues its snapshots, training on step N+1 ca
        <text x="608" y="391" text-anchor="middle" font-size="14.5" font-weight="700" fill="#1e40af">Create .in_progress marker</text>
        <rect x="540" y="282" width="535" height="68" rx="9" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.25"/>
        <text x="562" y="309" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">FSDP</text>
-       <text x="688" y="309" text-anchor="start" font-size="15" fill="#0f172a">Collect declared ModelCheckpoint state</text>
+       <text x="688" y="309" text-anchor="start" font-size="15" fill="#0f172a">Capture model and optimizer state</text>
        <text x="562" y="335" text-anchor="start" font-size="16" font-weight="700" fill="#0f766e">Megatron</text>
        <text x="688" y="335" text-anchor="start" font-size="15" fill="#0f172a">Prepare distributed training state</text>
        <path d="M750 478H994" fill="none" stroke="#ea580c" stroke-width="2.3" marker-end="url(#ckpt-en-queue)"/>
@@ -383,74 +383,55 @@ Add State to an FSDP Worker
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
 
-Use the defaults for a single primary model. Override the following hooks only for additional state.
+The default methods save and restore the model, optimizer, learning rate scheduler, and optional EMA weights. Override both methods if your worker owns additional state.
 
 .. list-table::
    :header-rows: 1
-   :widths: 29 34 37
+   :widths: 30 70
 
-   * - State
-     - Save hook
-     - Restore
-   * - Primary model, optimizer, learning rate scheduler
-     - Use the default implementation.
-     - The framework restores training state and EMA if enabled.
-   * - Multiple models or optimizers
-     - ``get_checkpoint_components()``
-     - The framework loads the same list of components.
-   * - Counters, data cursors, or other state dicts
-     - ``get_checkpoint_state(step)`` (async when enabled)
-     - Read the files in ``load_checkpoint_state(load_path)``.
-   * - Assets with a custom format, such as replay buffers
-     - ``save_checkpoint_assets(save_path)`` (synchronous)
-     - Use the same restore hook as for extra state.
+   * - Method
+     - What to add
+   * - ``save_checkpoint()``
+     - Write small files synchronously after the parent save. To queue tensor snapshots with the model, share one writer.
+   * - ``load_checkpoint()``
+     - Restore the training state first, then read the files your worker saved.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Here the actor owns the critic, which has its own optimizer and no scheduler. The relative model path ``critic`` maps to ``actor/critic/`` under the step directory.
-
-Each rank tracks the next sample with a scalar CPU tensor. Save the following mixin as ``policy_state.py``.
+Initialize ``self.cursor`` on each rank as a CPU tensor holding the next sample's index. Put this mixin before ``EmbodiedFSDPActor`` in your worker's base classes.
 
 .. code-block:: python
 
    from pathlib import Path
 
    import torch
-   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 
 
    class PolicyState:
-       def get_checkpoint_components(self) -> list[ModelCheckpoint]:
-           return [
-               ModelCheckpoint(".", self.model, self.optimizer, self.lr_scheduler),
-               ModelCheckpoint(
-                   "critic", self.critic, self.critic_optimizer, [],
-                   export_full_weights=False,
-               ),
-           ]
+       def save_checkpoint(
+           self, save_path: str, step: int = 0, is_temporary: bool = False
+       ) -> bool:
+           with self._checkpoint_writer(save_path, is_temporary) as writer:
+               self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
+               path = Path(save_path) / f"cursor_{self._rank}.pt"
+               writer.write_extra({"cursor": self.cursor}, str(path))
+           return writer.pending
 
-       def get_checkpoint_state(self, step: int) -> dict[str, dict]:
-           return {f"cursor_{self._rank}.pt": {"step": step, "cursor": self.cursor}}
-
-       def load_checkpoint_state(self, load_path: str) -> None:
+       def load_checkpoint(self, load_path: str) -> None:
+           super().load_checkpoint(load_path)
            path = Path(load_path) / f"cursor_{self._rank}.pt"
            state = torch.load(path, map_location="cpu", weights_only=True)
            self.cursor.copy_(state["cursor"])
 
-Put the mixin before ``EmbodiedFSDPActor`` in the worker's base classes or put the three methods directly on the worker.
-
-Each ``ModelCheckpoint`` groups a path, model, optimizers, and schedulers. Pass an empty list for an absent optimizer or scheduler. The default format is ``dcp``. Set ``checkpoint_format="local_shard"`` for rank-local files with the same topology on resume. ``export_full_weights=False`` skips only the full-weight export; the critic still saves training shards.
-
 Call Flow
 ~~~~~~~~~
 
-1. Return all components in the same order on every rank, using unique relative paths that stay constant across steps. The root ``"."`` inherits the manager's offload policy and EMA settings. Overriding this method replaces the default list, so append to ``super().get_checkpoint_components()`` if you want to keep the primary model.
-2. After saving each component, the framework snapshots the ``{relative_filename: state_dict}`` entries returned by ``get_checkpoint_state(step)`` to CPU and writes them with ``torch.save`` (asynchronously when ``async_save`` is enabled). Each rank writes its own cursor file here; for a shared file, only one rank returns the entry while all ranks still join any collective needed to gather the data.
-3. Next, the framework calls ``save_checkpoint_assets(save_path)`` synchronously before ``save_checkpoint()`` returns. Use this hook for custom file formats such as replay buffers or JSON metadata, finish writing before returning, and let write errors propagate.
-4. On resume, the framework restores all components and the primary model's EMA before calling ``load_checkpoint_state(load_path)``. The example requires a cursor file for each rank.
+1. Open one writer per save. The primary model uses the worker's offload and EMA settings.
+2. Pass the cursor to ``write_extra()`` under a unique filename for each rank. With ``async_save`` enabled, the writer snapshots the tensor on CPU and queues the file with the model.
+3. Return ``writer.pending`` after submitting all writes. On resume, each rank reads its own cursor.
 
-For multiple optimizers, see ``rlinf/workers/actor/fsdp_sac_policy_worker.py``. For separate network directories, see ``rlinf/workers/actor/fsdp_iql_policy_worker.py``.
+For multiple optimizers on one model, pass them together as in ``rlinf/workers/actor/fsdp_sac_policy_worker.py``. For separate models, use the same writer and a different subdirectory per model. Save and load them in the same order on every rank, as in ``rlinf/workers/actor/fsdp_iql_policy_worker.py``.
 
 How Backends Protect Snapshots
 ------------------------------
@@ -459,7 +440,7 @@ The FSDP and Megatron async tasks inherit ``CheckpointTask`` (``rlinf/utils/chec
 
 To add a new backend, set ``pending = True`` when submitting async work and implement ``_drain(blocking)`` to report whether the queue is empty (a successful blocking wait must return ``True``). Release resources in ``_release()``, which runs even if waiting fails.
 
-Forward and backward passes overlap disk writes, and the backend automatically waits before ``optimizer.step()`` if the background writer still reads CPU optimizer tensors. To keep that protection active, declare every optimizer in your FSDP worker and run Megatron updates through ``optimizer_step()``.
+Forward and backward passes overlap disk writes, and the backend automatically waits before ``optimizer.step()`` if the background writer still reads CPU optimizer tensors. To keep that protection active, pass each FSDP optimizer to the save call for its model and run Megatron updates through ``optimizer_step()``.
 
 .. warning::
 
@@ -468,7 +449,7 @@ Forward and backward passes overlap disk writes, and the backend automatically w
 Verify Cursor Recovery on CPU
 ------------------------------
 
-With RLinf installed, run this command in the directory containing ``policy_state.py``. It saves the cursor, resets it to zero, then reloads it.
+With RLinf installed, run this command to save the cursor synchronously, reset it to zero, and reload it.
 
 .. code-block:: bash
 
@@ -477,18 +458,18 @@ With RLinf installed, run this command in the directory containing ``policy_stat
    from tempfile import TemporaryDirectory
 
    import torch
-   from policy_state import PolicyState
+   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import CheckpointWriter
 
-   worker = PolicyState()
-   worker._rank = 0
-   worker.cursor = torch.tensor(17)
+   cursor = torch.tensor(17)
    with TemporaryDirectory() as root:
-       for name, state in worker.get_checkpoint_state(50).items():
-           torch.save(state, Path(root) / name)
-       worker.cursor.zero_()
-       worker.load_checkpoint_state(root)
-       assert worker.cursor.item() == 17
-       print(worker.cursor.item())
+       path = Path(root) / "cursor_0.pt"
+       writer = CheckpointWriter(root)
+       writer.write_extra({"cursor": cursor}, str(path))
+       cursor.zero_()
+       state = torch.load(path, map_location="cpu", weights_only=True)
+       cursor.copy_(state["cursor"])
+       assert cursor.item() == 17
+       print(cursor.item())
    PY
 
 Expected output
@@ -497,4 +478,4 @@ Expected output
 
    17
 
-After resuming training, check that both optimizer step counts match the saved values and each rank reads the expected next sample.
+After resuming training, check that the optimizer step count matches the saved value and each rank reads the expected next sample.

@@ -107,19 +107,25 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 else:
                     self.rollout_model_state_dict[key] = value
 
-    def get_checkpoint_state(self, step: int) -> dict[str, dict]:
-        """Persist a single copy of the replicated rollout EMA."""
-        if self._rank != 0 or not self.rollout_model_state_dict:
-            return {}
-        return {
-            "nft_rollout_state.pt": {
-                key: value.detach().cpu() if torch.is_tensor(value) else value
-                for key, value in self.rollout_model_state_dict.items()
-            }
-        }
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save the model and replicated rollout EMA."""
+        with self._checkpoint_writer(save_path, is_temporary) as writer:
+            self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
+            if self._rank == 0 and self.rollout_model_state_dict:
+                state = {
+                    key: value.detach().cpu() if torch.is_tensor(value) else value
+                    for key, value in self.rollout_model_state_dict.items()
+                }
+                writer.write_extra(
+                    state, os.path.join(save_path, "nft_rollout_state.pt")
+                )
+        return writer.pending
 
-    def load_checkpoint_state(self, load_path: str) -> None:
+    def load_checkpoint(self, load_path: str) -> None:
         """Restore the replicated rollout EMA, when present."""
+        super().load_checkpoint(load_path)
         if not self.rollout_model_state_dict:
             return
 

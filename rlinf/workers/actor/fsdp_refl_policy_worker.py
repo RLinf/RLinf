@@ -135,15 +135,23 @@ class EmbodiedReFLFSDPPolicy(EmbodiedFSDPActor):
         )
         self.prompt_data_iter = _ReFLDataIterator(loader)
 
-    def get_checkpoint_state(self, step: int) -> dict[str, dict]:
-        """Save each rank's prompt and supervised data positions."""
-        state = {"prompt": self.prompt_data_iter.state_dict()}
-        if self.refl_pre_loss_weight > 0:
-            state["pre"] = self.pre_data_iter.state_dict()
-        return {f"refl_data_rank_{self._rank}.pt": state}
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save the model and this rank's data positions."""
+        with self._checkpoint_writer(save_path, is_temporary) as writer:
+            self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
+            state = {"prompt": self.prompt_data_iter.state_dict()}
+            if self.refl_pre_loss_weight > 0:
+                state["pre"] = self.pre_data_iter.state_dict()
+            writer.write_extra(
+                state, str(Path(save_path) / f"refl_data_rank_{self._rank}.pt")
+            )
+        return writer.pending
 
-    def load_checkpoint_state(self, load_path: str) -> None:
+    def load_checkpoint(self, load_path: str) -> None:
         """Restore data iterators without advancing the checkpoint RNG state."""
+        super().load_checkpoint(load_path)
         data_path = Path(load_path) / f"refl_data_rank_{self._rank}.pt"
         if not data_path.exists():
             self.log_warning(

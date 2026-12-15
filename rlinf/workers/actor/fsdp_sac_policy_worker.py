@@ -30,7 +30,6 @@ from rlinf.data.storage.replay import (
     TrajectoryReplayBuffer,
     replay_buffer_collate_fn,
 )
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
 from rlinf.scheduler import Worker
@@ -798,50 +797,64 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         """
         return {}
 
-    def get_checkpoint_components(self) -> list[ModelCheckpoint]:
-        """Save policy and Q optimizers together, with a separate temperature model."""
-        components = [
-            ModelCheckpoint(
-                ".",
-                self.model,
+    @property
+    def _checkpoint_format(self) -> str:
+        return "local_shard" if self.cfg.actor.fsdp_config.use_orig_params else "dcp"
+
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save training state and this rank's replay data."""
+        with self._checkpoint_writer(save_path, is_temporary) as writer:
+            self._save_model_checkpoint(
+                writer,
                 [self.optimizer, self.qf_optimizer],
                 [self.lr_scheduler, self.qf_lr_scheduler],
-                checkpoint_format="local_shard"
-                if self.cfg.actor.fsdp_config.use_orig_params
-                else "dcp",
+                self._checkpoint_format,
             )
-        ]
-        if self.alpha_optimizer is not None:
-            components.append(
-                ModelCheckpoint(
-                    "sac_components/alpha",
+            if self.alpha_optimizer is not None:
+                self._strategy.save_checkpoint(
                     self.entropy_temp,
                     self.alpha_optimizer,
                     self.alpha_lr_scheduler,
-                    export_full_weights=False,
+                    os.path.join(save_path, "sac_components/alpha"),
+                    save_full_model_weights=False,
+                    writer=writer,
+                )
+            target = self._strategy.get_model_state_dict(
+                self.target_model, cpu_offload=False, full_state_dict=True
+            )
+            writer.write_extra(
+                target,
+                os.path.join(
+                    save_path,
+                    f"sac_components/target_model/checkpoint_rank_{self._rank}.pt",
+                ),
+            )
+            self.replay_buffer.save_checkpoint(
+                os.path.join(
+                    save_path, f"sac_components/replay_buffer/rank_{self._rank}"
                 )
             )
-        return components
+        return writer.pending
 
-    def get_checkpoint_state(self, step: int) -> dict[str, dict]:
-        """Each rank restores its own copy of the full target network."""
-        target = self._strategy.get_model_state_dict(
-            self.target_model, cpu_offload=False, full_state_dict=True
+    def load_checkpoint(self, load_path: str) -> None:
+        """Restore training state and this rank's replay data."""
+        self._load_model_checkpoint(
+            load_path,
+            [self.optimizer, self.qf_optimizer],
+            [self.lr_scheduler, self.qf_lr_scheduler],
+            self._checkpoint_format,
         )
-        return {f"sac_components/target_model/checkpoint_rank_{self._rank}.pt": target}
-
-    def save_checkpoint_assets(self, save_path: str) -> None:
-        """Persist the rank-local replay buffer."""
-        self.replay_buffer.save_checkpoint(
-            os.path.join(save_path, f"sac_components/replay_buffer/rank_{self._rank}")
-        )
-
-    def load_checkpoint_state(self, load_base_path: str) -> None:
-        """Restore the target model and replay buffer for this rank."""
+        if self.alpha_optimizer is not None:
+            self._strategy.load_checkpoint(
+                self.entropy_temp,
+                self.alpha_optimizer,
+                self.alpha_lr_scheduler,
+                os.path.join(load_path, "sac_components/alpha"),
+            )
         # load target model
-        target_model_load_path = os.path.join(
-            load_base_path, "sac_components/target_model"
-        )
+        target_model_load_path = os.path.join(load_path, "sac_components/target_model")
         target_model_state_dict = torch.load(
             os.path.join(target_model_load_path, f"checkpoint_rank_{self._rank}.pt")
         )
@@ -854,6 +867,6 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
 
         # load replay buffer
         buffer_load_path = os.path.join(
-            load_base_path, f"sac_components/replay_buffer/rank_{self._rank}"
+            load_path, f"sac_components/replay_buffer/rank_{self._rank}"
         )
         self.replay_buffer.load_checkpoint(buffer_load_path)

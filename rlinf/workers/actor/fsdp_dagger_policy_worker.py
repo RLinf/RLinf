@@ -28,7 +28,6 @@ from rlinf.data.datasets.dagger import (
 )
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import TrajectoryReplayBuffer
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import ModelCheckpoint
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils import drq
@@ -674,33 +673,33 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         """Skip advantage computation for supervised DAgger updates."""
         return {}
 
-    def get_checkpoint_components(self) -> list[ModelCheckpoint]:
-        """Keep the shard format used by DAgger for original parameters."""
-        return [
-            ModelCheckpoint(
-                ".",
-                self.model,
-                [self.optimizer],
-                [self.lr_scheduler],
-                checkpoint_format="local_shard"
-                if self.cfg.actor.fsdp_config.use_orig_params
-                else "dcp",
-            )
-        ]
+    @property
+    def _checkpoint_format(self) -> str:
+        return "local_shard" if self.cfg.actor.fsdp_config.use_orig_params else "dcp"
 
-    def save_checkpoint_assets(self, save_path: str) -> None:
-        """Archive online episodes or persist this rank's replay buffer."""
-        if self.enable_online_lerobot:
-            self._archive_pending_lerobot_episodes()
-        else:
-            self.replay_buffer.save_checkpoint(
-                os.path.join(
-                    save_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save training state and this rank's replay data."""
+        with self._checkpoint_writer(save_path, is_temporary) as writer:
+            self._save_model_checkpoint(
+                writer, [self.optimizer], [self.lr_scheduler], self._checkpoint_format
+            )
+            if self.enable_online_lerobot:
+                self._archive_pending_lerobot_episodes()
+            else:
+                self.replay_buffer.save_checkpoint(
+                    os.path.join(
+                        save_path, f"dagger_components/replay_buffer/rank_{self._rank}"
+                    )
                 )
-            )
+        return writer.pending
 
-    def load_checkpoint_state(self, load_path: str) -> None:
-        """Restore the offline replay buffer for this rank."""
+    def load_checkpoint(self, load_path: str) -> None:
+        """Restore training state and this rank's replay data."""
+        self._load_model_checkpoint(
+            load_path, [self.optimizer], [self.lr_scheduler], self._checkpoint_format
+        )
         if not self.enable_online_lerobot:
             self.replay_buffer.load_checkpoint(
                 os.path.join(
