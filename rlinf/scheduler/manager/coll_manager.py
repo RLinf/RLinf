@@ -203,11 +203,16 @@ class CollectiveManager(Manager):
                 self._name_info_map[group_name].master_port = None
                 self._group_port_epoch_map.pop(group_name, None)
 
-    def unregister_collective_group(self, group_name: str):
-        """Remove a collective group by name."""
+    def unregister_collective_group(
+        self, group_name: str, expected_epoch: Optional[int] = None
+    ):
+        """Remove a collective group by name, optionally guarded by ``expected_epoch``."""
+        cur_epoch = self._group_epoch_map.get(group_name, 0)
+        if expected_epoch is not None and cur_epoch != expected_epoch:
+            return
         self._name_info_map.pop(group_name, None)
         self._group_port_epoch_map.pop(group_name, None)
-        new_epoch = self._group_epoch_map.get(group_name, 0) + 1
+        new_epoch = cur_epoch + 1
         self._group_epoch_map[group_name] = new_epoch
         for key in list(self._group_barrier_members.keys()):
             if key[0] == group_name:

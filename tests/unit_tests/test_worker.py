@@ -965,6 +965,7 @@ class TestCollectiveRaceGuards:
         group = mock.Mock()
         group._worker_addresses = [dead_worker_address]
         group._group_info = None  # No group_info so guard is bypassed
+        group.get_child_sub_groups.return_value = []
         worker._collective = mock.Mock()
         worker._collective._name_group_map = {"cg-peer": group}
 

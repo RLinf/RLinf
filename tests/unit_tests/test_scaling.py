@@ -2968,6 +2968,7 @@ class TestCollectiveRaceGuardsDuringScaling:
         dead_addr = WorkerAddress("peer", 1)
         group = mock.Mock()
         group._worker_addresses = [dead_addr]
+        group.get_child_sub_groups.return_value = []
         worker._collective = mock.Mock()
         worker._collective._name_group_map = {"cg-peer": group}
         worker.log_debug = mock.Mock()
@@ -5571,6 +5572,7 @@ class TestDynamicNodeJoinDiscovery:
         dead_addr = WorkerAddress("peer", 1)
         fake_group = mock.MagicMock()
         fake_group._worker_addresses = [WorkerAddress("self", 0), dead_addr]
+        fake_group.get_child_sub_groups.return_value = []
         fake_group._group_info = mock.MagicMock(
             workers=[mock.MagicMock(address=dead_addr, unique_id="dead-uid")]
         )

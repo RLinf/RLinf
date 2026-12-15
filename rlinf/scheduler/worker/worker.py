@@ -1978,7 +1978,7 @@ class Worker(metaclass=WorkerMeta):
             filters.append(("RAY_NAMESPACE", "=", Cluster.NAMESPACE))
         try:
             with without_http_proxies():
-                actors = ray.util.state.list_actors(filters=filters)
+                actors = ray.util.state.list_actors(filters=filters, limit=10000)
 
             return len(actors) > 0
         except Exception:
@@ -2774,6 +2774,30 @@ class Worker(metaclass=WorkerMeta):
                     "removed_groups": [],
                 }
 
+            # Collect active child broadcast sub-groups of matched parent groups
+            # BEFORE resetting parents (parent reset clears its sub-group caches).
+            related_set = set(related_group_names)
+            child_sub_group_epochs: dict[str, Optional[int]] = {}
+            pending_parents = [
+                self._collective._name_group_map[name]
+                for name in related_group_names
+                if name in self._collective._name_group_map
+            ]
+            while pending_parents:
+                parent_group = pending_parents.pop()
+                for sub_group in parent_group.get_child_sub_groups():
+                    sub_name = sub_group._group_name
+                    if (
+                        sub_name in related_set
+                        or sub_name in child_sub_group_epochs
+                        or sub_name not in self._collective._name_group_map
+                    ):
+                        continue
+                    with sub_group._state_lock:
+                        sub_epoch = sub_group._initialized_epoch
+                    child_sub_group_epochs[sub_name] = sub_epoch
+                    pending_parents.append(sub_group)
+
             self.log_debug(
                 f"Worker {dead_worker_address.get_name()} died, resetting related groups: {related_group_names}"
             )
@@ -2798,8 +2822,20 @@ class Worker(metaclass=WorkerMeta):
                 else:
                     coll_manager.unregister_collective_group(group_name)
 
+            # Unregister each active child broadcast sub-group with CAS
+            # (expected_epoch) before resetting locally so surviving peers close
+            # their GLOO sockets together and non-masters wait for the master to
+            # re-register the sub-group on the next epoch without barrier races.
+            for sub_name, sub_epoch in child_sub_group_epochs.items():
+                if sub_epoch is not None:
+                    coll_manager.unregister_collective_group(
+                        sub_name, expected_epoch=sub_epoch
+                    )
+
             for group_name in related_group_names:
                 self._collective.reset_local_group(group_name, peer_dead=True)
+            for sub_name in child_sub_group_epochs:
+                self._collective.reset_local_group(sub_name, peer_dead=True)
 
             # Recorded after reset completes so a mid-reset exception still allows a retry.
             if dead_unique_id is not None:

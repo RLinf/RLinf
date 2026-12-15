@@ -288,15 +288,37 @@ class ElasticProbeWorker(Worker):
         time.sleep(duration_s)
         return (self._rank, os.getpid())
 
-    def broadcast_catch(self, group_name: str, ranks: list[int], payload):
+    def broadcast_catch(
+        self,
+        group_name: str,
+        ranks: list[int],
+        payload,
+        use_accel: bool = False,
+        src_delay_s: float = 0.0,
+    ):
         t0 = time.monotonic()
         try:
+            if self._rank == 0 and src_delay_s > 0:
+                time.sleep(src_delay_s)
+            send_obj = None
+            if self._rank == 0:
+                if use_accel:
+                    send_obj = [
+                        t.to(
+                            f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+                        )
+                        for t in payload
+                    ]
+                else:
+                    send_obj = payload
             out = self.broadcast(
-                object=payload if self._rank == 0 else None,
+                object=send_obj,
                 groups=[(group_name, ranks)],
                 src=(group_name, 0),
                 async_op=False,
             )
+            if use_accel and isinstance(out, list):
+                out = [t.cpu() for t in out]
             return ("returned", time.monotonic() - t0, out)
         except Exception as exc:
             return ("raised", time.monotonic() - t0, type(exc).__name__, str(exc))
@@ -7056,10 +7078,16 @@ class TestSchedulerRuntimeVerification:
         parent_cg._ipc_sub_groups = {}
         parent_cg._diff_dev_broadcast_sub_groups = {2: (healthy_sub, 0)}
 
-        assert parent_cg.abort_for_dead_peer(w1_addr, None) is True
-        parent_cg._mc_group.abort.assert_called_once()
+        # 7. abort_for_dead_peer(dead_addr, None) rejects unrelated top-level groups,
+        #    while cascading abort_local to cached child sub-groups when the parent matches.
+        assert healthy_sub.abort_for_dead_peer(w1_addr, None) is False
         assert not healthy_sub._aborted_event.is_set()
         healthy_sub._mc_group.abort.assert_not_called()
+
+        assert parent_cg.abort_for_dead_peer(w1_addr, None) is True
+        parent_cg._mc_group.abort.assert_called_once()
+        assert healthy_sub._aborted_event.is_set()
+        healthy_sub._mc_group.abort.assert_called_once()
 
         # 8. Concurrent scale_down([1]) vs scale_up(1) with rank 1 in _pending_recovery_ranks
         #    must preserve linearizability and never kill a freshly scaled-up rank 1.
@@ -7151,6 +7179,210 @@ class TestSchedulerRuntimeVerification:
             send_work.wait()
         assert ch_group._direction_failures["send"] is None
         ch_group.abort_local.assert_called_once()
+
+        # 10. Parent death aborts and epoch-advances cached child broadcast sub-groups
+        #     even when the dead peer is not directly a member of the child sub-group.
+        w0 = WorkerAddress("hb_grp", 0)
+        w1 = WorkerAddress("hb_grp", 1)
+        w2 = WorkerAddress("hb_grp", 2)
+
+        def _make_stub_cg(name: str, members: list[WorkerAddress], epoch: int):
+            g = CollectiveGroup.__new__(CollectiveGroup)
+            g._group_name = name
+            g._cur_worker_address = w1
+            g._worker_addresses = list(members)
+            g._state_lock = threading.Lock()
+            g._aborted_event = threading.Event()
+            g._group_info = SimpleNamespace(
+                group_name=name,
+                workers=[
+                    SimpleNamespace(address=a, unique_id=f"u-{a.rank}") for a in members
+                ],
+            )
+            g._mc_group = mock.Mock()
+            g._initialized_epoch = epoch
+            g._ipc_sub_groups = {}
+            g._diff_dev_broadcast_sub_groups = {}
+            return g
+
+        parent_cg = _make_stub_cg("cg-hb_parent", [w0, w1, w2], epoch=0)
+        child_cg = _make_stub_cg("cg-hb_child_12", [w1, w2], epoch=2)
+        parent_cg._ipc_sub_groups[(1, 2)] = child_cg
+        assert parent_cg.abort_for_dead_peer(w0, "u-0") is True
+        parent_cg._mc_group.abort.assert_called_once()
+        child_cg._mc_group.abort.assert_called_once()
+        assert child_cg._aborted_event.is_set()
+
+        fake_worker = Worker.__new__(Worker)
+        fake_worker._comm_lock = threading.Lock()
+        fake_worker._handled_dead_unique_ids = {}
+        fake_worker._logger = mock.Mock()
+        fake_worker._stacklevel = 2
+        reset_calls: list[tuple[str, bool]] = []
+        fake_worker._collective = SimpleNamespace(
+            _name_group_map={
+                parent_cg._group_name: parent_cg,
+                child_cg._group_name: child_cg,
+            },
+            reset_local_group=lambda name, peer_dead=False: reset_calls.append(
+                (name, peer_dead)
+            ),
+        )
+        fake_coll_mgr = mock.Mock()
+        with mock.patch(
+            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
+            return_value=fake_coll_mgr,
+        ):
+            fake_worker.on_concerned_worker_death(w0, dead_unique_id="u-0")
+        fake_coll_mgr.unregister_collective_group_if_stale.assert_called_once_with(
+            "cg-hb_parent", w0, "u-0"
+        )
+        fake_coll_mgr.unregister_collective_group.assert_called_once_with(
+            "cg-hb_child_12", expected_epoch=2
+        )
+        assert reset_calls == [("cg-hb_parent", True), ("cg-hb_child_12", True)]
+
+        # 11. Stale scale_down must not clear _pending_recovery_ranks for a rank
+        #     already reclaimed by a concurrent scale_up.
+        wg_stale = WorkerGroup(Worker, (), {})
+        wg_stale._worker_group_name = "wg_stale_pending"
+        wg_stale._is_owner = True
+        wg_stale._workers = [
+            WorkerGroup.WorkerRank(worker=mock.Mock(), rank=0, unique_id="u0")
+        ]
+        wg_stale._placements_by_rank = {0: SimpleNamespace(rank=0, cluster_node_rank=0)}
+        wg_stale._pending_recovery_ranks = {1}
+        wg_stale._cancelled_recovery_ranks = set()
+        wg_stale.sync_worker_state = lambda force=False: []
+        wg_stale._clear_dead_ranks_auto_recovery = lambda ranks: None
+        with wg_stale._lifecycle_lock:
+            t_stale_sd = threading.Thread(
+                target=lambda: wg_stale.scale_down([1], force=True), daemon=True
+            )
+            t_stale_sd.start()
+            deadline = time.monotonic() + 5.0
+            while (
+                1 not in wg_stale._cancelled_recovery_ranks
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.005)
+            # Simulate concurrent scale_up reclaiming rank 1 (clears _cancelled_recovery_ranks)
+            # and the new replacement crashing into _pending_recovery_ranks.
+            with wg_stale._recovery_state_lock:
+                wg_stale._cancelled_recovery_ranks.discard(1)
+                wg_stale._pending_recovery_ranks.add(1)
+        t_stale_sd.join(timeout=5.0)
+        assert not t_stale_sd.is_alive()
+        assert 1 in wg_stale._pending_recovery_ranks
+
+        # 12. _init_process_group TCPStore connect & store.wait abort promptly on
+        #     _aborted_event instead of hanging for the full 30-60s rendezvous timeout.
+        import socket as _socket
+
+        import torch.distributed as _dist
+
+        sock = _socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+
+        cg_tcp = CollectiveGroup.__new__(CollectiveGroup)
+        cg_tcp._group_name = "cg_tcp_slice"
+        cg_tcp._cur_worker_address = w1
+        cg_tcp._worker_addresses = [w0, w1]
+        cg_tcp._rank = 1
+        cg_tcp._logger = mock.Mock()
+        cg_tcp._init_lock = threading.Lock()
+        cg_tcp._state_lock = threading.Lock()
+        cg_tcp._aborted_event = threading.Event()
+        cg_tcp._resetting_count = 0
+        cg_tcp._shut_down = False
+        cg_tcp._initialized_epoch = None
+        cg_tcp._mc_group = SimpleNamespace(
+            is_initialized=False,
+            is_aborted=False,
+            shutdown=lambda peer_dead=False: None,
+        )
+        cg_tcp._group_info = SimpleNamespace(
+            group_name="cg_tcp_slice",
+            master_addr="127.0.0.1",
+            world_size=2,
+            workers=[
+                SimpleNamespace(address=w0, unique_id="u0"),
+                SimpleNamespace(address=w1, unique_id="u1"),
+            ],
+        )
+        cg_tcp._init_group = lambda fail_fast_on_dead=True: None
+        cg_tcp._collective = SimpleNamespace(
+            _worker_manager=SimpleNamespace(
+                get_worker_info=lambda _a: SimpleNamespace(alive=True, actor_name="")
+            )
+        )
+        cg_tcp._coll_manager = SimpleNamespace(
+            get_collective_group_epoch=lambda _n: 0,
+            join_collective_group_barrier=lambda *_a: 2,
+            get_collective_group_barrier_count=lambda *_a: 2,
+            get_master_port_info=lambda *_a, **_kw: closed_port,
+            advance_collective_group_epoch=lambda *_a, **_kw: 1,
+            reset_master_port_info=lambda *_a, **_kw: None,
+        )
+        t_abort = threading.Timer(0.15, cg_tcp._aborted_event.set)
+        t_abort.start()
+        t0_tcp = time.monotonic()
+        try:
+            with pytest.raises(MCProcessGroupError):
+                cg_tcp._init_process_group()
+        finally:
+            t_abort.cancel()
+        assert time.monotonic() - t0_tcp < 4.0
+
+        # Same check for store.wait(["__rlinf_init_ready__"]) when rank 0 waits on dead rank 1.
+        cg_wait = CollectiveGroup.__new__(CollectiveGroup)
+        cg_wait._group_name = "cg_store_wait_slice"
+        cg_wait._cur_worker_address = w0
+        cg_wait._worker_addresses = [w0, w1]
+        cg_wait._rank = 0
+        cg_wait._logger = mock.Mock()
+        cg_wait._init_lock = threading.Lock()
+        cg_wait._state_lock = threading.Lock()
+        cg_wait._aborted_event = threading.Event()
+        cg_wait._resetting_count = 0
+        cg_wait._shut_down = False
+        cg_wait._initialized_epoch = None
+        cg_wait._mc_group = SimpleNamespace(
+            is_initialized=False,
+            is_aborted=False,
+            shutdown=lambda peer_dead=False: None,
+        )
+        cg_wait._group_info = SimpleNamespace(
+            group_name="cg_store_wait_slice",
+            master_addr="127.0.0.1",
+            world_size=2,
+            workers=[
+                SimpleNamespace(address=w0, unique_id="u0"),
+                SimpleNamespace(address=w1, unique_id="u1"),
+            ],
+        )
+        cg_wait._init_group = lambda fail_fast_on_dead=True: None
+        cg_wait._collective = cg_tcp._collective
+        cg_wait._coll_manager = SimpleNamespace(
+            get_collective_group_epoch=lambda _n: 0,
+            set_master_port_info=lambda *_a, **_kw: None,
+            join_collective_group_barrier=lambda *_a: 2,
+            get_collective_group_barrier_count=lambda *_a: 2,
+            advance_collective_group_epoch=lambda *_a, **_kw: 1,
+            reset_master_port_info=lambda *_a, **_kw: None,
+        )
+        t_abort2 = threading.Timer(0.15, cg_wait._aborted_event.set)
+        t_abort2.start()
+        t0_wait = time.monotonic()
+        try:
+            with pytest.raises(MCProcessGroupError):
+                cg_wait._init_process_group()
+        finally:
+            t_abort2.cancel()
+        assert time.monotonic() - t0_wait < 4.0
+        assert _dist is not None
 
     def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(
         self, cluster, monkeypatch, tmp_path
@@ -7284,6 +7516,133 @@ class TestSchedulerRuntimeVerification:
             assert [float(out[0].item()) for _, _, out in b2] == [2.0, 2.0, 2.0]
         finally:
             wg_bcast3.shutdown()
+
+        # Hybrid GPU broadcast (rank 0 on GPU 0; ranks 1 & 2 on GPU 1, or CPU fan-out fallback):
+        # killing rank 0 mid-broadcast must fail fast on BOTH rank 1 AND rank 2 (no hang on [1, 2]
+        # child sub-group GLOO recv), and rebuild cleanly once rank 0 is replaced.
+        has_2_accel = (
+            Worker.torch_platform is not None
+            and Worker.torch_platform.is_available()
+            and cluster.num_accelerators >= 2
+        )
+        hb_strategy = (
+            FlexiblePlacementStrategy([[0], [1], [1]])
+            if has_2_accel
+            else NodePlacementStrategy([0, 0, 0])
+        )
+        hb_replace_strategy = (
+            FlexiblePlacementStrategy([[0]])
+            if has_2_accel
+            else NodePlacementStrategy([0])
+        )
+        wg_hb = ElasticProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=hb_strategy,
+            name=f"hb_bcast_{tag}",
+            failover=False,
+        )
+        try:
+            warm = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([3.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in warm] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in warm] == [3.0, 3.0, 3.0]
+
+            rank0_pid = wg_hb.execute_on(0).get_pid().wait()[0]
+            bcast_handle = wg_hb.on_error(ErrorPolicy.RAISE).broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([4.0])],
+                use_accel=has_2_accel,
+                src_delay_s=2.0,
+            )
+            time.sleep(0.35)
+            os.kill(rank0_pid, signal.SIGKILL)
+            t_kill = time.monotonic()
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                bcast_handle.wait()
+            # Both surviving ranks (especially rank 2 on child sub-group [1, 2]) must unblock quickly.
+            assert time.monotonic() - t_kill < 6.0
+
+            deadline = time.monotonic() + 10.0
+            pruned_hb: list[int] = []
+            while time.monotonic() < deadline:
+                pruned_hb = wg_hb.sync_worker_state(force=True)
+                if pruned_hb:
+                    break
+                time.sleep(0.1)
+            assert pruned_hb == [0]
+            assert wg_hb.scale_up(hb_replace_strategy) == [0]
+
+            rebuilt = wg_hb.broadcast_catch(
+                f"hb_bcast_{tag}",
+                [0, 1, 2],
+                [torch.tensor([5.0])],
+                use_accel=has_2_accel,
+            ).wait()
+            assert [r[0] for r in rebuilt] == ["returned", "returned", "returned"]
+            assert [float(r[2][0].item()) for r in rebuilt] == [5.0, 5.0, 5.0]
+        finally:
+            wg_hb.shutdown()
+
+        # Post-prune refresh must NOT prune unrelated dead ranks from concurrent RAISE
+        # calls or clear auto_recovery on unrelated dead ranks owned by auto-recovery.
+        wg_iso = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"prune_iso_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            iso_pids = wg_iso.get_pid().wait()
+            os.kill(iso_pids[1], signal.SIGKILL)
+            with pytest.raises(WorkerGroupFuncExecutionError):
+                wg_iso.execute_on(1, on_error=ErrorPolicy.RAISE).get_pid().wait()
+            assert wg_iso._active_ranks() == [0, 1, 2]
+
+            # Pruning rank 0 must not prune rank 1.
+            os.kill(iso_pids[0], signal.SIGKILL)
+            wg_iso.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
+            assert wg_iso._active_ranks() == [1, 2]
+        finally:
+            wg_iso.shutdown()
+
+        # When rank 1 is dead with auto_recovery=True (not yet recovered),
+        # pruning rank 0 via ErrorPolicy.PRUNE must neither prune rank 1 nor clear its auto_recovery.
+        wg_iso_ar = _DelayedRecoveryProbeWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0, 0]),
+            name=f"prune_iso_ar_{tag}",
+            max_restarts=2,
+            max_func_retries=2,
+            failover=False,
+        )
+        try:
+            ar_pids = wg_iso_ar.get_pid().wait()
+            wm_proxy = WorkerManager.get_proxy()
+            r1_addr = WorkerAddress(f"prune_iso_ar_{tag}", 1)
+            os.kill(ar_pids[1], signal.SIGKILL)
+            deadline = time.monotonic() + 10.0
+            r1_info = None
+            while time.monotonic() < deadline:
+                r1_info = wm_proxy.get_worker_info(r1_addr)
+                if r1_info is not None and not r1_info.alive:
+                    break
+                time.sleep(0.05)
+            assert r1_info is not None and not r1_info.alive and r1_info.auto_recovery
+
+            os.kill(ar_pids[0], signal.SIGKILL)
+            wg_iso_ar.execute_on(0, on_error=ErrorPolicy.PRUNE).get_pid().wait()
+            assert wg_iso_ar._active_ranks() == [1, 2]
+            r1_after = wm_proxy.get_worker_info(r1_addr)
+            assert r1_after is not None and r1_after.auto_recovery is True
+        finally:
+            wg_iso_ar.shutdown()
 
         # Concurrent _dispatch between scale_down entry and _workers removal must still be cancelled before actor kill.
         wg_sd_race = ElasticProbeWorker.create_group().launch(

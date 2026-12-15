@@ -387,6 +387,7 @@ class CollectiveGroup:
     OBJECT: int = 3
     DATACLASS_WITH_TENSORS: int = 4
     POOL_SIZE: int = 1
+    RENDEZVOUS_STORE_SLICE_TIMEOUT_S: float = 0.5
 
     def __init__(
         self,
@@ -2016,12 +2017,44 @@ class CollectiveGroup:
                 seen.add(device)
                 self._sync_and_check_abort(device)
 
-    def abort_local(self, reason: str) -> None:
-        """Abort a locally stalled init or active process group without touching peer state."""
-        self._aborted_event.set()
-        mc_group = self._mc_group
+    def _snapshot_child_sub_groups_locked(self) -> list["CollectiveGroup"]:
+        """Return deduplicated child broadcast sub-groups while holding ``_state_lock``."""
+        seen: set[int] = {id(self)}
+        result: list[CollectiveGroup] = []
+        for sub_group in (
+            *self._ipc_sub_groups.values(),
+            *(sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()),
+        ):
+            if sub_group is not None and id(sub_group) not in seen:
+                seen.add(id(sub_group))
+                result.append(sub_group)
+        return result
+
+    def get_child_sub_groups(self) -> list["CollectiveGroup"]:
+        """Return currently cached child broadcast sub-groups."""
+        with self._state_lock:
+            return self._snapshot_child_sub_groups_locked()
+
+    def abort_local(
+        self,
+        reason: str,
+        *,
+        _visited: Optional[set[int]] = None,
+    ) -> None:
+        """Abort a locally stalled init or active process group and its cached child sub-groups."""
+        if _visited is None:
+            _visited = set()
+        if id(self) in _visited:
+            return
+        _visited.add(id(self))
+        with self._state_lock:
+            self._aborted_event.set()
+            mc_group = self._mc_group
+            child_subs = self._snapshot_child_sub_groups_locked()
         if mc_group is not None:
             mc_group.abort(reason=reason)
+        for sub_group in child_subs:
+            sub_group.abort_local(reason=reason, _visited=_visited)
 
     def abort_for_dead_peer(
         self,
@@ -2064,15 +2097,15 @@ class CollectiveGroup:
                 epoch=self._initialized_epoch,
             )
             mc_group = self._mc_group
-            ipc_subs = list(self._ipc_sub_groups.values())
-            diff_subs = [sg for sg, _ in self._diff_dev_broadcast_sub_groups.values()]
+            child_subs = self._snapshot_child_sub_groups_locked()
+        abort_reason = f"peer {dead_worker_address.get_name()} died"
         if mc_group is not None:
-            mc_group.abort(reason=f"peer {dead_worker_address.get_name()} died")
-        for sub_group in (*ipc_subs, *diff_subs):
-            if sub_group is not None and sub_group is not self:
-                sub_group.abort_for_dead_peer(
-                    dead_worker_address, dead_unique_id, _visited=_visited
-                )
+            mc_group.abort(reason=abort_reason)
+        for sub_group in child_subs:
+            sub_group.abort_local(
+                reason=f"parent group {self._group_name} {abort_reason}",
+                _visited=_visited,
+            )
         return True
 
     def reset_on_failure(
@@ -2665,20 +2698,73 @@ class CollectiveGroup:
 
             try:
                 if store is None:
-                    store = dist.TCPStore(
-                        host_name=init_master_addr,
-                        port=master_port,
-                        world_size=init_world_size,
-                        is_master=False,
-                        timeout=connect_timeout,
-                        wait_for_workers=False,
+                    store_connect_deadline = (
+                        time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
                     )
+                    while True:
+                        remaining = store_connect_deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise MCProcessGroupError(
+                                f"Timed out connecting TCPStore for collective group "
+                                f"{init_group_name} ({init_master_addr}:{master_port})."
+                            )
+                        slice_timeout = timedelta(
+                            seconds=min(
+                                CollectiveGroup.RENDEZVOUS_STORE_SLICE_TIMEOUT_S,
+                                remaining,
+                            )
+                        )
+                        try:
+                            store = dist.TCPStore(
+                                host_name=init_master_addr,
+                                port=master_port,
+                                world_size=init_world_size,
+                                is_master=False,
+                                timeout=slice_timeout,
+                                wait_for_workers=False,
+                            )
+                            break
+                        except Exception:
+                            self._raise_if_rendezvous_should_abort(
+                                barrier_epoch,
+                                group_info=init_group_info,
+                                mc_group=mc_group,
+                            )
+                            if time.monotonic() >= store_connect_deadline:
+                                raise
+                    store.set_timeout(connect_timeout)
 
                 # Wait until every rank has joined the store before initializing
                 # process groups and clearing the published master port.
                 if store.add("__rlinf_init_workers__", 1) == init_world_size:
                     store.set("__rlinf_init_ready__", "1")
-                store.wait(["__rlinf_init_ready__"], connect_timeout)
+                store_wait_deadline = (
+                    time.monotonic() + Cluster.GROUP_RENDEZVOUS_CONNECT_TIMEOUT_S
+                )
+                while True:
+                    remaining = store_wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise MCProcessGroupError(
+                            f"Timed out waiting for __rlinf_init_ready__ in "
+                            f"collective group {init_group_name}."
+                        )
+                    slice_timeout = timedelta(
+                        seconds=min(
+                            CollectiveGroup.RENDEZVOUS_STORE_SLICE_TIMEOUT_S,
+                            remaining,
+                        )
+                    )
+                    try:
+                        store.wait(["__rlinf_init_ready__"], slice_timeout)
+                        break
+                    except Exception:
+                        self._raise_if_rendezvous_should_abort(
+                            barrier_epoch,
+                            group_info=init_group_info,
+                            mc_group=mc_group,
+                        )
+                        if time.monotonic() >= store_wait_deadline:
+                            raise
 
                 mc_group.init(
                     world_size=init_world_size,
