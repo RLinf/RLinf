@@ -173,7 +173,7 @@ class SchedulerSpec:
         self.cmd_min_valid_gen: dict[str, int] = {}
         self.cmd_pending_reqs: dict[str, set[str]] = {}
 
-        self.ch_min_valid_gen: dict[tuple[str, Any, str], int] = {}
+        self.ch_min_valid_gen: dict[tuple[str, int, str], int] = {}
 
         self.coll_epoch: dict[str, int] = {}
         self.coll_registered: set[str] = set()
@@ -1162,8 +1162,13 @@ class SchedulerSpec:
 
     # --- Async queue replay & bilateral death actions: CO-1..CO-3 ---
 
+    @staticmethod
+    def _trace_proc_id(rec: dict[str, Any]) -> Any:
+        """Identify the emitting process incarnation, distinguishing hosts with identical PIDs."""
+        return rec.get("proc_id", rec.get("pid"))
+
     def _on_wq_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -1198,7 +1203,7 @@ class SchedulerSpec:
         inflight.add(cid)
 
     def _on_wq_requeue(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -1240,7 +1245,7 @@ class SchedulerSpec:
                 )
 
     def _on_wq_settle(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         direction = rec.get("direction", "")
@@ -1265,11 +1270,21 @@ class SchedulerSpec:
                 f"Settled un-enqueued async work {direction}:{cid} on {worker_addr}/{pg_name}.",
                 rec,
             )
+        if rec.get("status") == "ok":
+            earlier = sorted(other for other in inflight if other < cid)
+            if earlier:
+                self._fail(
+                    "CO-1",
+                    idx,
+                    f"Async work {direction}:{cid} completed before earlier in-flight "
+                    f"work(s) {earlier} on {worker_addr}/{pg_name}.",
+                    rec,
+                )
         inflight.discard(cid)
         settled.add(cid)
 
     def _on_pg_shutdown_complete(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         worker_addr = rec.get("worker_addr", "")
         pg_name = rec.get("pg_name", "")
         self.pg_shut_down.add((pid, worker_addr, pg_name))
@@ -1368,7 +1383,7 @@ class SchedulerSpec:
 
     def _on_ch_work_enqueue(self, idx: int, rec: dict[str, Any]) -> None:
         del idx
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))
@@ -1378,7 +1393,7 @@ class SchedulerSpec:
             self.ch_ordered_queues.setdefault((pid, key), []).append(work_id)
 
     def _on_ch_work_retry(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         work_id = rec.get("work_id")
         if work_id is None:
             return
@@ -1391,7 +1406,7 @@ class SchedulerSpec:
             )
 
     def _on_ch_work_settle(self, idx: int, rec: dict[str, Any]) -> None:
-        pid = rec.get("pid")
+        pid = self._trace_proc_id(rec)
         key = rec.get("channel_key")
         work_id = rec.get("work_id")
         ordered = bool(rec.get("ordered", False))
@@ -1426,7 +1441,7 @@ class SchedulerSpec:
         new_min = rec.get("min_valid_generation")
         if channel_name is None or sender_addr is None or not isinstance(new_min, int):
             return
-        key = (channel_name, rec.get("channel_rank"), sender_addr)
+        key = (channel_name, rec.get("channel_rank", 0), sender_addr)
         prev = self.ch_min_valid_gen.get(key, 0)
         if new_min < prev:
             self._fail(
@@ -1444,7 +1459,7 @@ class SchedulerSpec:
         gen = rec.get("sender_generation")
         if channel_name is None or sender_addr is None or not isinstance(gen, int):
             return
-        key = (channel_name, rec.get("channel_rank"), sender_addr)
+        key = (channel_name, rec.get("channel_rank", 0), sender_addr)
         min_valid = self.ch_min_valid_gen.get(key, 0)
         if gen < min_valid:
             self._fail(

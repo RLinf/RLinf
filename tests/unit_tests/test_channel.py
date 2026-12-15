@@ -2749,8 +2749,8 @@ class TestPeerCommunicationFailure:
                     work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_empty_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_empty_recv()
             )
             with pytest.raises(asyncio.QueueEmpty):
                 channel.get_nowait()
@@ -2766,8 +2766,8 @@ class TestPeerCommunicationFailure:
                 work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_value_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_value_recv()
             )
             assert channel.get_nowait() == "nowait_payload"
 
@@ -2922,6 +2922,7 @@ def test_queued_summary_routes_through_call_channel_actor():
     """queued_summary must use _call_channel_actor so it survives channel recovery."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._actors_lock = threading.RLock()
     channel._channel_actors_by_rank = {0: object(), 1: object()}
     called_ranks: list[int] = []
 

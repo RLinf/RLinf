@@ -426,6 +426,14 @@ class ClusterRendezvous:
                 )
                 count = 0
                 while master_port is None:
+                    if abort_event is not None and abort_event.is_set():
+                        self.raise_if_rendezvous_should_abort(
+                            spec,
+                            barrier_epoch,
+                            worker_addresses,
+                            on_stale_reset,
+                            abort_event=abort_event,
+                        )
                     master_port = self._conn_manager.get_master_port(
                         spec.name, expected_epoch=barrier_epoch
                     )
@@ -612,6 +620,8 @@ class ClusterRendezvous:
                 return spec
             if fail_fast_on_dead and worker_addresses is not None and count % 50 == 0:
                 for addr in worker_addresses:
+                    if addr == self._cur_worker_address:
+                        continue
                     try:
                         wi = self._worker_manager.get_worker_info(
                             addr,

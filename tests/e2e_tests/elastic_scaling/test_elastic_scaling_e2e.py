@@ -222,8 +222,12 @@ class ElasticActorWorker(Worker):
         use_cuda: bool = True,
     ) -> dict[int, tuple[int, float]]:
         device = (
-            torch.device(f"cuda:{self.torch_platform.current_device()}")
-            if (use_cuda and self.has_accelerator and torch.cuda.is_available())
+            torch.device(
+                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+            )
+            if (
+                use_cuda and self.has_accelerator and self.torch_platform.is_available()
+            )
             else torch.device("cpu")
         )
         weight = torch.full((128,), float(step + 1), dtype=torch.float32, device=device)
@@ -249,8 +253,12 @@ class ElasticActorWorker(Worker):
         use_cuda: bool = True,
     ) -> int:
         device = (
-            torch.device(f"cuda:{self.torch_platform.current_device()}")
-            if (use_cuda and self.has_accelerator and torch.cuda.is_available())
+            torch.device(
+                f"{self.torch_device_type}:{self.torch_platform.current_device()}"
+            )
+            if (
+                use_cuda and self.has_accelerator and self.torch_platform.is_available()
+            )
             else torch.device("cpu")
         )
         works = [

@@ -82,6 +82,8 @@ Flag:
 - `if x is None` for values that cannot be `None`, and defaults that hide a missing or wrong config.
 - `try: ... except Exception:` that logs and continues in a wrong state, and bare `except` or `except: pass`.
 - Retries, sleeps, or fallbacks for failures the PR never demonstrates.
+- Runtime safety nets, polling/retry loops, background daemon sweep threads, or extra locks/tracking sets added so non-canonical or invalid callers (such as non-owner handles mutating lifecycle state, or contradictory policies racing on the same resource) can limp along instead of enforcing a single-owner contract at the API boundary and failing fast.
+- Cascading defensive bypass flags (`ignore_*`, `skip_*`, `allow_*`) piled onto internal helpers because an earlier runtime guard falsely rejected a legitimate caller; step back and simplify the ownership or lock boundary instead.
 
 ### Keep the common path direct
 

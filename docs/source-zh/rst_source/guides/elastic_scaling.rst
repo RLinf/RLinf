@@ -138,15 +138,16 @@
 
 如果只想对单次远程调用定制错误处理方式（不修改整个 worker 组的全局配置，也避免误杀 router、buffer 等健康服务进程），可以为该次调用指定错误处理策略：
 
-- **仅抛异常不摘除**\ （``on_error=ErrorPolicy.RAISE``）：从 ``.wait()`` 抛出执行异常，主控进程和目标 worker 均保持存活且不被摘除。
-- **摘除失败 rank**\ （``on_error=ErrorPolicy.PRUNE``）：摘除失败 rank 并在对应位置返回 ``None``，不抛异常。
-- **快速失败**\ （``on_error=ErrorPolicy.FAILOVER``）：该次调用遇到不可恢复错误时直接终止主控进程。
+- **仅抛异常不摘除**\ （``on_error=ErrorPolicy.RAISE``）：跳过组的 ``max_restarts`` / ``max_func_retries`` 重试预算，在首次失败时直接从 ``.wait()`` 抛出执行异常，不终止主控进程，也不自动摘除失败的 worker。
+- **摘除失败 rank**\ （``on_error=ErrorPolicy.PRUNE``）：跳过组的 ``max_restarts`` / ``max_func_retries`` 重试预算，在首次失败时立即摘除失败 rank 并在对应位置返回 ``None``，不抛异常。
+- **快速失败**\ （``on_error=ErrorPolicy.FAILOVER``）：先按组的自动恢复预算重试，遇到不可恢复错误时直接终止主控进程。
 
 .. code-block:: python
 
    from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
 
-   # 只把该次调用的异常抛给调用方，不终止主控进程，也不摘除目标 worker。
+   # 扩容新增候选 rank，并将 setup 阶段异常直接抛给调用方，不终止主控进程也不自动摘除目标 worker。
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
    try:
        workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
    except WorkerGroupFuncExecutionError:

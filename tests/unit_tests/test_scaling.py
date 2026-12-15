@@ -1809,7 +1809,9 @@ class TestWorkerGroupScaleUpRankAssignment:
         worker.get_actor_name.remote.return_value = "actor-0"
         group._workers = [group.WorkerRank(worker=worker, rank=0)]
 
-        manager_info = mock.Mock(alive=True, actor_name="actor-0")
+        manager_info = mock.Mock(
+            alive=True, actor_name="actor-0", unique_id="uid-0", generation=1
+        )
         worker_manager = mock.Mock()
         worker_manager.get_group_ranks.return_value = [0]
         worker_manager.get_worker_info.return_value = manager_info
@@ -1843,6 +1845,7 @@ class TestWorkerGroupScaleUpRankAssignment:
         alive_info = mock.Mock(alive=True)
         dead_info = mock.Mock(alive=False)
         worker_manager = mock.Mock()
+        worker_manager.get_group_ranks.return_value = [0]
         worker_manager.get_worker_info.side_effect = [alive_info, dead_info]
 
         with mock.patch(
@@ -1861,6 +1864,7 @@ class TestWorkerGroupScaleUpRankAssignment:
         group._scale_down_impl = mock.Mock()
 
         worker_manager = mock.Mock()
+        worker_manager.get_group_ranks.return_value = []
         worker_manager.get_worker_info.return_value = None
 
         with mock.patch(
@@ -1896,10 +1900,12 @@ class TestWorkerGroupAutoRecovery:
         group = EchoWorker.create_group()
         group._worker_group_name = "auto_recovery_group"
         group._membership_lock = threading.RLock()
+        group._lifecycle_lock = threading.RLock()
         group._inflight_results_lock = threading.RLock()
         group._inflight_results = {}
-        group._recovery_condition = threading.Condition()
-        group._recovering_ranks = set()
+        group._recovery_state_lock = threading.Lock()
+        group._active_recovery_ranks = set()
+        group._is_owner = True
         healthy_worker = mock.Mock()
         failed_worker = mock.Mock()
         group._workers = [
@@ -1917,7 +1923,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.return_value = replay_ref
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -1976,7 +1984,9 @@ class TestWorkerGroupAutoRecovery:
             )
             assert result.wait() == ["recovered-rank-0", "ok-rank-1"]
 
-        scale_down_mock.assert_called_once_with([0], force=True)
+        scale_down_mock.assert_called_once_with(
+            [0], force=True, clear_auto_recovery=False
+        )
         recover_mock.assert_called_once_with([0])
         assert recovery_calls == [[0]]
 
@@ -2061,7 +2071,7 @@ class TestWorkerGroupAutoRecovery:
         concurrent_mutation_done = threading.Event()
         result_holder: dict[str, list[int]] = {}
 
-        def slow_scale_down_impl(ranks, force=False):
+        def slow_scale_down_impl(ranks, force=False, clear_auto_recovery=True):
             entered_scale_down_impl.set()
             release_scale_down_impl.wait(timeout=2)
             group._workers = [
@@ -2073,10 +2083,11 @@ class TestWorkerGroupAutoRecovery:
 
         def concurrent_remove():
             entered_scale_down_impl.wait(timeout=1)
-            with group._membership_lock:
-                group._workers = [
-                    worker for worker in group._workers if worker.rank != 0
-                ]
+            with group._lifecycle_lock:
+                with group._membership_lock:
+                    group._workers = [
+                        worker for worker in group._workers if worker.rank != 0
+                    ]
                 concurrent_mutation_done.set()
 
         with mock.patch.object(
@@ -2190,7 +2201,9 @@ class TestWorkerGroupAutoRecovery:
         with (
             mock.patch.object(Worker, "logger", mock.Mock()),
             mock.patch.object(
-                group, "_launch_placements", side_effect=RuntimeError("node vanished")
+                group,
+                "_create_workers_from_placements",
+                side_effect=RuntimeError("node vanished"),
             ) as launch_mock,
         ):
             recovered_ranks = group._recover_failed_workers([0])
@@ -2203,7 +2216,9 @@ class TestWorkerGroupAutoRecovery:
         failed_ref = object()
         healthy_ref = object()
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2268,7 +2283,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker = mock.Mock()
         recovered_worker.do_work.remote.return_value = replay_ref
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2343,7 +2360,9 @@ class TestWorkerGroupAutoRecovery:
         recovered_worker.do_work.remote.side_effect = [replay_ref_one, replay_ref_two]
         recovery_calls: list[list[int]] = []
 
-        def scale_down_if_active(ranks, force=False, expected_workers=None):
+        def scale_down_if_active(
+            ranks, force=False, expected_workers=None, clear_auto_recovery=True
+        ):
             group._workers = [
                 worker for worker in group._workers if worker.rank not in ranks
             ]
@@ -2800,7 +2819,6 @@ class TestConnectionWorkQueueShutdown:
         wq = self._make_queue()
         started = threading.Event()
         release = threading.Event()
-        replayed: list = []
 
         def blocked_work():
             started.set()
@@ -2816,17 +2834,15 @@ class TestConnectionWorkQueueShutdown:
         wq.enqueue(work, comm_id=7)
         assert started.wait(5)
 
-        shutdown_complete, replay_items = wq.discard_and_shutdown(
-            timeout=0.2, on_late_replay=replayed.extend
+        shutdown_complete, pending_items = wq.discard_and_shutdown(
+            timeout=0.2, return_pending_on_timeout=True
         )
         assert shutdown_complete is False
-        assert replay_items == []
+        assert [item[1] for item in pending_items] == [7]
 
         release.set()
-        deadline = time.time() + 10
-        while not replayed and time.time() < deadline:
-            time.sleep(0.01)
-        assert [item[1] for item in replayed] == [7]
+        wq._thread.join(timeout=5.0)
+        assert not wq._thread.is_alive()
 
 
 class TestConnectionResetOnFailure:
@@ -2876,24 +2892,21 @@ class TestConnectionResetOnFailure:
         assert next(conn._recv_comm_id_iter) == 10
         assert next(conn._broadcast_comm_id_iter) == 10
 
-    def test_late_replay_reaches_the_queue_that_replaced_the_stuck_one(self):
-        """Work handed back after a reset runs on the current replacement queue."""
+    def test_wedged_queue_timeout_fails_unsettled_items_and_replaces_cleanly(self):
+        """A wedged queue whose drain times out fails its unsettled work instead of late-replaying out of order."""
         conn = self._make_connection()
-        replay = conn._late_replay_handler("_send_work_queues", 0, "send")
         stale_queue = conn._send_work_queues[0]
-        stale_queue.close()
-        conn._reset_work_queues()
-        current_queue = conn._send_work_queues[0]
-        assert current_queue is not stale_queue
-
-        ran_on: list[threading.Thread] = []
-        work = AsyncFuncWork(
-            lambda: (ran_on.append(threading.current_thread()), "replayed")[1]
+        unsettled = AsyncFuncWork(lambda: None)
+        stale_queue.finish_shutdown = mock.MagicMock(
+            return_value=(False, [(unsettled, 11, None)])
         )
         try:
-            replay([(work, 11, None)])
-            assert work.wait() == "replayed"
-            assert ran_on == [current_queue._thread]
+            conn.reset_on_failure()
+
+            current_queue = conn._send_work_queues[0]
+            assert current_queue is not stale_queue
+            with pytest.raises(TransportError, match="timed out"):
+                unsettled.wait()
         finally:
             conn.close(peer_dead=True)
 
@@ -4280,7 +4293,9 @@ class TestRendezvousAbortEscape:
         """The common case: rendezvous continues without raising."""
         rdv, spec, addrs, reset_called = self._make_rendezvous()
         rdv._conn_manager.get_connection_epoch.return_value = 3
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(alive=True)
+        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=True, actor_name=""
+        )
 
         rdv.raise_if_rendezvous_should_abort(
             spec, 3, addrs, lambda: reset_called.append(True)
@@ -4329,7 +4344,9 @@ class TestRendezvousAbortEscape:
             cur_addr=cur_addr, peer_addr=peer_addr
         )
         rdv._conn_manager.get_connection_epoch.return_value = 3
-        rdv._worker_manager.get_worker_info.return_value = mock.Mock(alive=True)
+        rdv._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=True, actor_name=""
+        )
 
         rdv.raise_if_rendezvous_should_abort(
             spec, 3, addrs, lambda: reset_called.append(True)
@@ -5351,7 +5368,6 @@ class TestDynamicNodeJoinDiscovery:
         wq.enqueue(pending_work, 1)
 
         orig_join = wq._thread.join
-        late_items_seen: list = []
 
         def release_during_join(timeout=None):
             release.set()
@@ -5359,11 +5375,10 @@ class TestDynamicNodeJoinDiscovery:
 
         wq._thread.join = release_during_join
         done, returned = wq.discard_and_shutdown(
-            timeout=0.01, on_late_replay=late_items_seen.extend
+            timeout=0.01, return_pending_on_timeout=True
         )
         assert done is True
         assert [comm_id for _, comm_id, _ in returned] == [1]
-        assert late_items_seen == []
 
     def test_reset_master_port_respects_expected_port(self):
         """Conditional reset_master_port must not clear a port published by a newer epoch."""
@@ -5800,37 +5815,6 @@ class TestDynamicNodeJoinDiscovery:
         assert chained == ["ran"]
         assert work.get_next_work() is next_work
 
-    def test_late_replay_handler_closes_and_preserves_across_double_reset(self):
-        """_late_replay_handler must fail items when closed and preserve items across resets."""
-        conn = Connection(spec=None, name="cg-late", start_work_queues=True)
-        try:
-            # First simulate a second queue already shutting down (not yet exited).
-            block = threading.Event()
-            started = threading.Event()
-            wq = conn._send_work_queues[0]
-            wq.enqueue(
-                AsyncFuncWork(lambda: (started.set(), block.wait(timeout=5.0))),
-                comm_id=0,
-            )
-            assert started.wait(timeout=2.0)
-            thread = wq.begin_shutdown()
-
-            late_work = AsyncFuncWork(lambda: "late-ok")
-            handler = conn._late_replay_handler("_send_work_queues", 0)
-            handler([(late_work, 7, None)])
-
-            block.set()
-            done, items = wq.finish_shutdown(thread, timeout=2.0)
-            assert done is True
-            assert [cid for _, cid, _ in items] == [7]
-        finally:
-            conn.close(peer_dead=True)
-
-        closed_work = AsyncFuncWork(lambda: "never")
-        conn._late_replay_handler("_send_work_queues", 0)([(closed_work, 9, None)])
-        with pytest.raises(RuntimeError, match="closed"):
-            closed_work.wait()
-
     def test_advance_connection_epoch_updates_stored_spec_and_fences_expected_epoch(
         self,
     ):
@@ -5861,10 +5845,10 @@ class TestDynamicNodeJoinDiscovery:
         assert stored.master_port is None
         assert cm.get_master_port("cg-ab") is None
 
-    def test_abort_for_dead_peer_handles_self_subconn_and_recovers_surviving_subconn(
+    def test_abort_for_dead_peer_handles_self_subconn_and_preserves_surviving_subconn(
         self,
     ):
-        """2-rank self sub-connections must not recurse, and surviving N>=3 sub-connections must recover."""
+        """2-rank self sub-connections must not recurse, and healthy surviving N>=3 sub-connections must stay intact."""
         a = WorkerAddress("w", 0)
         b = WorkerAddress("w", 1)
         c = WorkerAddress("w", 2)
@@ -5896,8 +5880,8 @@ class TestDynamicNodeJoinDiscovery:
         finally:
             conn_ab.close(peer_dead=True)
 
-        # 2. N=3 broadcast [A, B, C]: when B dies, surviving sub-connection conn(A, C)
-        #    aborted via parent must advance epoch and rebuild working queues.
+        # 2. N=3 broadcast [A, B, C]: when B dies, healthy surviving sub-connection
+        #    conn(A, C) does not contain B and must remain untouched and usable.
         spec_abc = ConnectionSpec(
             "cg-w:0-w:1-w:2",
             (
@@ -5956,10 +5940,11 @@ class TestDynamicNodeJoinDiscovery:
             ):
                 worker.on_concerned_worker_death(b, dead_unique_id="ub")
 
-            # Dead-peer connection unregistered; surviving sub-connection epoch advanced and queues rebuilt!
+            # Dead-peer connection unregistered; healthy surviving sub-connection stays untouched at epoch 1!
             assert cm.get_connection(conn_abc.name) is None
             stored_ac = cm.get_connection(conn_ac.name)
-            assert stored_ac is not None and stored_ac.epoch == 2
+            assert stored_ac is not None and stored_ac.epoch == 1
+            assert not conn_ac._aborted_event.is_set()
             probe = AsyncFuncWork(lambda: "still-alive")
             conn_ac._send_work_queues[0].enqueue(probe, comm_id=1)
             assert probe.wait() == "still-alive"
@@ -5975,42 +5960,6 @@ class TestDynamicNodeJoinDiscovery:
             wq.begin_shutdown()
             with pytest.raises(TransportError, match="shutting down"):
                 wq.enqueue(AsyncFuncWork(lambda: "dropped"), comm_id=3)
-        finally:
-            conn.close(peer_dead=True)
-
-    def test_late_replay_during_active_reset_is_buffered_and_ordered(self):
-        """Late replay arriving mid-reset must be buffered and replayed in comm_id order on fresh queues."""
-        conn = Connection(spec=None, name="cg-mid-reset", start_work_queues=True)
-        try:
-            order: list[int] = []
-            w_late = AsyncFuncWork(lambda: (order.append(1), "late")[1])
-            w_cur = AsyncFuncWork(lambda: (order.append(2), "cur")[1])
-            late_handler = conn._late_replay_handler("_send_work_queues", 0)
-
-            orig_finish = conn._recv_work_queues[0].finish_shutdown
-
-            def finish_and_trigger_late_replay(*args, **kwargs):
-                # Simulate Q0 exiting after Q1's send queue already finished shutdown,
-                # while reset_on_failure is still draining recv queues.
-                late_handler([(w_late, 1, None)])
-                return orig_finish(*args, **kwargs)
-
-            # Put w_cur pending behind a blocker on send queue so Q1 collects it.
-            started = threading.Event()
-            release = threading.Event()
-            conn._send_work_queues[0].enqueue(
-                AsyncFuncWork(lambda: (started.set(), release.wait(timeout=5.0))),
-                comm_id=0,
-            )
-            conn._send_work_queues[0].enqueue(w_cur, comm_id=2)
-            assert started.wait(timeout=2.0)
-            conn._recv_work_queues[0].finish_shutdown = finish_and_trigger_late_replay
-            release.set()
-
-            conn.reset_on_failure(drain_timeout=2.0)
-            assert w_late.wait() == "late"
-            assert w_cur.wait() == "cur"
-            assert order == [1, 2]
         finally:
             conn.close(peer_dead=True)
 

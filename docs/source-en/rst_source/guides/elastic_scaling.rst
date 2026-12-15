@@ -138,15 +138,16 @@ By default (``failover=True``), an unrecoverable worker failure exits the driver
 
 To handle an error on a single remote call without changing group-wide failover settings—or without pruning a healthy worker such as a router or buffer service—set a per-call error policy:
 
-- **Raise without pruning** (``on_error=ErrorPolicy.RAISE``): raises an execution error from ``.wait()`` while keeping both the driver and the target workers alive.
-- **Prune failed ranks** (``on_error=ErrorPolicy.PRUNE``): prunes failed ranks and returns ``None`` in their slots without raising.
-- **Fail fast** (``on_error=ErrorPolicy.FAILOVER``): exits the driver on unrecoverable failure for that call.
+- **Raise without pruning** (``on_error=ErrorPolicy.RAISE``): bypasses the group's ``max_restarts`` / ``max_func_retries`` budgets and raises an execution error from ``.wait()`` on the first failure without terminating the driver or pruning the failing worker.
+- **Prune failed ranks** (``on_error=ErrorPolicy.PRUNE``): bypasses the group's ``max_restarts`` / ``max_func_retries`` budgets, prunes failed ranks on the first failure, and returns ``None`` in their slots without raising.
+- **Fail fast** (``on_error=ErrorPolicy.FAILOVER``): runs the group's auto-recovery budgets first, then exits the driver on unrecoverable failure for that call.
 
 .. code-block:: python
 
    from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
 
-   # Surface an RPC error to the caller without killing or pruning the target worker.
+   # Scale up a candidate rank and surface any setup error without killing or pruning it.
+   new_ranks = workers.scale_up(FlexiblePlacementStrategy([[2]]))
    try:
        workers.execute_on(*new_ranks, on_error=ErrorPolicy.RAISE).setup().wait()
    except WorkerGroupFuncExecutionError:

@@ -218,8 +218,15 @@ class Channel:
             return channel
 
         # Launch one replica per alive node
+        node_rank_to_channel_rank: dict[int, int] = {}
         if distributed:
             placement = NodePlacementStrategy(node_ranks=cluster.alive_node_ranks)
+            resolved_placements = placement.get_placement(
+                cluster, isolate_accelerator=True, worker_group_name=name
+            )
+            node_rank_to_channel_rank = {
+                p.cluster_node_rank: p.rank for p in resolved_placements
+            }
         else:
             if node_rank is None:
                 # Producer first: the collector runs here, so items are reduced
@@ -230,6 +237,7 @@ class Channel:
             if node_rank is None:
                 node_rank = 0
             placement = NodePlacementStrategy(node_ranks=[node_rank])
+            node_rank_to_channel_rank = {node_rank: 0}
         context = ChannelContext(
             name=name,
             cfg=cfg,
@@ -244,6 +252,7 @@ class Channel:
                 dispatcher=dispatcher,
                 context=context,
                 auto_recovery=auto_recovery,
+                node_rank_to_channel_rank=node_rank_to_channel_rank,
             ).launch(
                 cluster=cluster,
                 name=name,
@@ -390,11 +399,12 @@ class Channel:
             with self._actors_lock:
                 self._channel_actors_by_rank.clear()
                 self._main_channel_worker_actor = None
-        emit_scheduler_trace(
-            "ch_close",
-            channel_name=self._channel_name,
-            recovering_ranks=still_recovering,
-        )
+        if self._is_owner:
+            emit_scheduler_trace(
+                "ch_close",
+                channel_name=self._channel_name,
+                recovering_ranks=still_recovering,
+            )
 
     @property
     def is_local(self):
@@ -467,7 +477,7 @@ class Channel:
                     live_actors[rank] = ray.get_actor(
                         worker_info.actor_name, namespace=Cluster.NAMESPACE
                     )
-                except Exception:
+                except (ValueError, ray.exceptions.RayError):
                     continue
             if live_actors:
                 with self._actors_lock:
@@ -477,7 +487,7 @@ class Channel:
                         next(iter(self._channel_actors_by_rank.values())),
                     )
                 return
-        except Exception:
+        except (ray.exceptions.RayError, ValueError, RuntimeError):
             # Manager may lag during recovery; fall back to WorkerGroup snapshot.
             pass
         with self._actors_lock:
@@ -505,7 +515,7 @@ class Channel:
                 and worker_info.alive
                 and Worker.check_worker_alive(worker_info.actor_name)
             )
-        except Exception:
+        except (ray.exceptions.RayError, ValueError, RuntimeError, OSError):
             return False
 
     def _start_recovery_thread(self) -> None:
@@ -526,9 +536,10 @@ class Channel:
         while not self._recovery_stop_event.is_set():
             if not ray.is_initialized():
                 return
-            ranks = sorted(
-                self._expected_channel_ranks or self._channel_actors_by_rank.keys()
-            )
+            with self._actors_lock:
+                ranks = sorted(
+                    self._expected_channel_ranks or self._channel_actors_by_rank.keys()
+                )
             for rank in ranks:
                 if self._recovery_stop_event.is_set():
                     break
@@ -564,21 +575,27 @@ class Channel:
             self._recovery_condition.notify_all()
         recovered = False
         try:
-            self._channel_worker_group._scale_down_if_active([rank], force=True)
+            self._channel_worker_group._scale_down_if_active(
+                [rank], force=True, clear_auto_recovery=False
+            )
             if self._closed or (
                 self._recovery_stop_event is not None
                 and self._recovery_stop_event.is_set()
             ):
+                self._channel_worker_group._clear_dead_ranks_auto_recovery([rank])
                 return
             recovered_ranks = self._channel_worker_group._recover_failed_workers([rank])
             if rank not in recovered_ranks:
+                self._channel_worker_group._clear_dead_ranks_auto_recovery([rank])
                 Worker.logger.warning(
                     f"Channel {self._channel_name} failed to recover rank {rank}."
                 )
                 return
             if self._closed:
                 # Close raced with actor launch: tear down the newly created actor immediately.
-                self._channel_worker_group._scale_down_if_active([rank], force=True)
+                self._channel_worker_group._scale_down_if_active(
+                    [rank], force=True, clear_auto_recovery=True
+                )
                 return
             self._refresh_channel_actors()
             AsyncChannelCommWork.clear_peer_failure((self._channel_name, rank))
@@ -601,18 +618,33 @@ class Channel:
 
     def _wait_for_channel_actor(self, rank: int) -> ray.actor.ActorHandle:
         """Wait until the owner recovery thread has restored a channel rank."""
+        from ..manager import WorkerAddress, WorkerManager
+
+        addr = WorkerAddress(self._channel_name, rank)
         while True:
             if self._closed or not ray.is_initialized():
                 raise RuntimeError(
                     f"Channel {self._channel_name} rank {rank} closed before recovery completed."
                 )
             self._refresh_channel_actors()
-            actor = self._channel_actors_by_rank.get(rank)
+            with self._actors_lock:
+                actor = self._channel_actors_by_rank.get(rank)
             if actor is not None and self._is_channel_rank_alive(rank):
                 AsyncChannelCommWork.clear_peer_failure((self._channel_name, rank))
                 return actor
+            try:
+                worker_info = WorkerManager.get_proxy().get_worker_info(addr)
+            except (ray.exceptions.RayError, ValueError, RuntimeError):
+                worker_info = None
+            if worker_info is None or (
+                not worker_info.alive and not worker_info.auto_recovery
+            ):
+                raise RuntimeError(
+                    f"Channel {self._channel_name} rank {rank} is closed or "
+                    "unrecoverable."
+                )
             with self._recovery_condition:
-                self._recovery_condition.wait(timeout=1.0)
+                self._recovery_condition.wait(timeout=0.5)
 
     def _channel_actor_getter(
         self, rank: int
@@ -688,10 +720,9 @@ class Channel:
         """
         if self._local_channel is not None:
             return self._local_channel.queued_summary()
-        summaries = [
-            self._call_channel_actor(rank, "queued_summary")
-            for rank in sorted(self._channel_actors_by_rank.keys())
-        ]
+        with self._actors_lock:
+            ranks = sorted(self._channel_actors_by_rank.keys())
+        summaries = [self._call_channel_actor(rank, "queued_summary") for rank in ranks]
         return (
             sum(items for items, _ in summaries),
             sum(weight for _, weight in summaries),
@@ -751,9 +782,9 @@ class Channel:
             return
         channel_addr = WorkerAddress(self._channel_name, target_rank)
 
-        def _on_put_done(done_work: AsyncChannelWork) -> None:
+        def _on_put_done(done_future: Any) -> None:
             try:
-                done_work.wait()
+                done_future.wait()
                 return
             except asyncio.QueueFull:
                 # ChannelWorker.put raises QueueFull only after recv() finishes,
@@ -764,7 +795,17 @@ class Channel:
             send_work = current_send_work[0]
             if send_work is None or send_work.done():
                 return
-            send_work._fail_done(err)
+            from ..transport import TransportError
+            from .channel_worker import StaleGenerationError
+
+            send_err = (
+                err
+                if isinstance(err, (TransportError, StaleGenerationError))
+                else TransportError(
+                    f"channel put to {channel_addr.get_name()} failed: {err}"
+                )
+            )
+            send_work._fail_done(send_err)
             worker.abort_peer_connection(
                 channel_addr,
                 reason=f"channel put to {channel_addr.get_name()} failed: {err}",
@@ -785,6 +826,60 @@ class Channel:
                 src_addr=src_addr,
                 min_valid_generation=min_valid_generation,
             )
+
+    def _put_from_worker(
+        self,
+        item: Any,
+        weight: int,
+        key: Any,
+        target_rank: int,
+        target_actor: ray.actor.ActorHandle,
+        *,
+        nowait: bool = False,
+    ) -> AsyncChannelWork:
+        """Submit a worker-side P2P put, deferring send() until ordered RPC execution."""
+        assert self._current_worker is not None
+        put_kwargs: dict[str, Any] = {
+            "src_addr": self._current_worker.worker_address,
+        }
+        if nowait:
+            put_kwargs["nowait"] = True
+        if self._current_worker.generation > 0:
+            put_kwargs["src_generation"] = self._current_worker.generation
+        current_send_work: list[Optional[AsyncWork]] = [None]
+
+        def _ensure_send(work: AsyncChannelWork) -> None:
+            prev_send = current_send_work[0]
+            if prev_send is not None:
+                if not self._auto_recovery or not prev_send.done():
+                    return
+                try:
+                    prev_send.wait()
+                except Exception:
+                    return
+            send_work = self._current_worker.send(
+                item,
+                self._channel_name,
+                target_rank,
+                async_op=True,
+                piggyback_payload=(key, weight),
+            )
+            current_send_work[0] = send_work
+            self._fail_put_on_send_error(work, send_work)
+
+        async_channel_work = AsyncChannelWork(
+            channel_name=self._channel_name,
+            channel_key=key,
+            channel_actor=target_actor,
+            method="put",
+            channel_actor_getter=self._channel_actor_getter(target_rank),
+            on_execute=_ensure_send,
+            **put_kwargs,
+        )
+        self._abort_send_on_put_error(
+            async_channel_work, current_send_work, target_rank
+        )
+        return async_channel_work
 
     def put(
         self,
@@ -812,60 +907,13 @@ class Channel:
         target_rank = self._get_channel_rank_by_key(key)
         target_actor = self._get_channel_actor(target_rank)
 
-        # First run async put to avoid send blocking put
         if self._current_worker is not None:
-            # Inside a worker, use send/recv
-            put_kwargs: dict[str, Any] = {
-                "src_addr": self._current_worker.worker_address,
-            }
-            if self._current_worker.generation > 0:
-                put_kwargs["src_generation"] = self._current_worker.generation
-            current_send_work: list[Optional[AsyncWork]] = [None]
-
-            def _resend_if_completed() -> None:
-                prev_send = current_send_work[0]
-                if prev_send is None or not prev_send.done():
-                    return
-                try:
-                    prev_send.wait()
-                except Exception:
-                    return
-                new_send = self._current_worker.send(
-                    item,
-                    self._channel_name,
-                    target_rank,
-                    async_op=True,
-                    piggyback_payload=(key, weight),
-                )
-                current_send_work[0] = new_send
-                self._fail_put_on_send_error(async_channel_work, new_send)
-
-            async_channel_work = AsyncChannelWork(
-                channel_name=self._channel_name,
-                channel_key=key,
-                channel_actor=target_actor,
-                method="put",
-                channel_actor_getter=self._channel_actor_getter(target_rank),
-                on_retry=_resend_if_completed if self._auto_recovery else None,
-                **put_kwargs,
+            async_channel_work = self._put_from_worker(
+                item, weight, key, target_rank, target_actor, nowait=False
             )
-            send_work = self._current_worker.send(
-                item,
-                self._channel_name,
-                target_rank,
-                async_op=True,
-                piggyback_payload=(key, weight),
-            )
-            current_send_work[0] = send_work
-            self._fail_put_on_send_error(async_channel_work, send_work)
-            self._abort_send_on_put_error(
-                async_channel_work, current_send_work, target_rank
-            )
-
             if async_op:
                 return async_channel_work
-            else:
-                async_channel_work.wait()
+            async_channel_work.wait()
         else:
             # Outside a worker, use ray comm
             put_kwargs = {"item": item, "weight": weight, "key": key}
@@ -879,8 +927,7 @@ class Channel:
             )
             if async_op:
                 return async_channel_work
-            else:
-                async_channel_work.wait()
+            async_channel_work.wait()
 
     def put_nowait(self, item: Any, weight: int = 0, key: Any = DEFAULT_KEY):
         """Put an item into the channel queue without waiting. Raises asyncio.QueueFull if the queue is full.
@@ -904,52 +951,8 @@ class Channel:
         target_actor = self._get_channel_actor(target_rank)
 
         if self._current_worker is not None:
-            put_kwargs: dict[str, Any] = {
-                "src_addr": self._current_worker.worker_address,
-                "nowait": True,
-            }
-            if self._current_worker.generation > 0:
-                put_kwargs["src_generation"] = self._current_worker.generation
-            current_send_work: list[Optional[AsyncWork]] = [None]
-
-            def _resend_if_completed() -> None:
-                prev_send = current_send_work[0]
-                if prev_send is None or not prev_send.done():
-                    return
-                try:
-                    prev_send.wait()
-                except Exception:
-                    return
-                new_send = self._current_worker.send(
-                    item,
-                    self._channel_name,
-                    target_rank,
-                    async_op=True,
-                    piggyback_payload=(key, weight),
-                )
-                current_send_work[0] = new_send
-                self._fail_put_on_send_error(async_channel_work, new_send)
-
-            async_channel_work = AsyncChannelWork(
-                channel_name=self._channel_name,
-                channel_key=key,
-                channel_actor=target_actor,
-                method="put",
-                channel_actor_getter=self._channel_actor_getter(target_rank),
-                on_retry=_resend_if_completed if self._auto_recovery else None,
-                **put_kwargs,
-            )
-            send_work = self._current_worker.send(
-                item,
-                self._channel_name,
-                target_rank,
-                async_op=True,
-                piggyback_payload=(key, weight),
-            )
-            current_send_work[0] = send_work
-            self._fail_put_on_send_error(async_channel_work, send_work)
-            self._abort_send_on_put_error(
-                async_channel_work, current_send_work, target_rank
+            async_channel_work = self._put_from_worker(
+                item, weight, key, target_rank, target_actor, nowait=True
             )
             try:
                 async_channel_work.wait()
@@ -1234,7 +1237,9 @@ class Channel:
 
         if key is None:
             # Clear every replica of the (possibly distributed) channel.
-            for rank in sorted(self._channel_actors_by_rank.keys()):
+            with self._actors_lock:
+                ranks = sorted(self._channel_actors_by_rank.keys())
+            for rank in ranks:
                 self._call_channel_actor(rank, "clear", key=None)
         else:
             target_rank = self._get_channel_rank_by_key(key)

@@ -388,15 +388,16 @@ class TestWorkerGroup:
     def test_worker_group_pickle_excludes_runtime_locks(self):
         worker_group = DistributedTestWorker.create_group()
         worker_group._inflight_results["call"] = mock.Mock()
-        worker_group._recovering_ranks.add(1)
+        worker_group._active_recovery_ranks.add(1)
         worker_group._pending_recovery_ranks.add(2)
 
         restored = pickle.loads(pickle.dumps(worker_group))
 
         assert restored.worker_cls_name == worker_group.worker_cls_name
         assert restored.worker_group_name == worker_group.worker_group_name
+        assert restored._is_owner is False
         assert restored._inflight_results == {}
-        assert restored._recovering_ranks == set()
+        assert restored._active_recovery_ranks == set()
         assert restored._pending_recovery_ranks == set()
 
     def test_shutdown_worker_waits_for_actor_death(self):
@@ -404,11 +405,13 @@ class TestWorkerGroup:
         worker_group._worker_group_name = "shutdown_wait_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-ok"
-        worker_info = types.SimpleNamespace(rank=1, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=1, worker=worker, unique_id="test_uid", generation=1
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="test_uid"
+            unique_id="test_uid", alive=False
         )
         mock_wm.unregister_worker.return_value = ("req-shutdown-1", 2)
 
@@ -432,7 +435,9 @@ class TestWorkerGroup:
         mock_wm.unregister_worker.assert_called_once_with(
             WorkerAddress("shutdown_wait_group", 1),
             unique_id="test_uid",
+            generation=1,
             return_notify_request=True,
+            clear_auto_recovery=True,
         )
         wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
@@ -441,11 +446,13 @@ class TestWorkerGroup:
         worker_group._worker_group_name = "shutdown_timeout_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-hanging"
-        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=0, worker=worker, unique_id="timeout_uid", generation=2
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="timeout_uid"
+            unique_id="timeout_uid", alive=False
         )
         mock_wm.unregister_worker.return_value = None
 
@@ -466,10 +473,14 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        mock_wm.unregister_worker.assert_called_once_with(
+        # Pre-kill unregister returned None, so post-kill safety unregister also runs.
+        assert mock_wm.unregister_worker.call_count == 2
+        mock_wm.unregister_worker.assert_called_with(
             WorkerAddress("shutdown_timeout_group", 0),
             unique_id="timeout_uid",
+            generation=2,
             return_notify_request=True,
+            clear_auto_recovery=True,
         )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
@@ -919,6 +930,9 @@ class TestCallWorkerFunc:
         worker._group_name = "caller_group"
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
+        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="target_uid", generation=1, alive=True
+        )
 
         with mock.patch.object(
             Worker,
@@ -1200,6 +1214,75 @@ class TestCollectiveRaceGuards:
         }
         assert dispatched[0]["target_unique_ids"] == {watcher_addr: "a-uid"}
         assert dispatched[0]["target_generations"] == {watcher_addr: 1}
+
+    def test_unregister_worker_twice_without_identity_notifies_once(self):
+        """Calling unregister_worker twice without unique_id/generation notifies watchers once."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager(start_liveness_thread=False)
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        target_addr = WorkerAddress("RolloutGroup", 0)
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+        wm.register_worker(
+            target_addr, _make_info(target_addr, "RolloutGroup:0", "r-uid")
+        )
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [target_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(target_addr)
+            wm.unregister_worker(target_addr)
+
+        assert not wm.get_worker_info(target_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
 
     def test_worker_address_normalizes_sequence_ranks(self):
         """Tuple and list rank paths compare equal and share map lookups."""
@@ -2526,15 +2609,12 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
     w1 = mock.Mock()
     w1._shutdown.remote.return_value = "ref-1"
     workers = [
-        types.SimpleNamespace(rank=0, worker=w0),
-        types.SimpleNamespace(rank=1, worker=w1),
+        WorkerGroup.WorkerRank(worker=w0, rank=0, unique_id="uid-0", generation=1),
+        WorkerGroup.WorkerRank(worker=w1, rank=1, unique_id="uid-1", generation=1),
     ]
 
     mock_wm = mock.Mock()
-    mock_wm.get_worker_info.side_effect = [
-        types.SimpleNamespace(unique_id="uid-0"),
-        types.SimpleNamespace(unique_id="uid-1"),
-    ]
+    mock_wm.unregister_worker.return_value = ("req-id", 0)
 
     with (
         mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
@@ -2556,7 +2636,7 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
                 set(),
             ],
         ) as list_alive_mock,
-        mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+        mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
         mock.patch("time.sleep", return_value=None),
         mock.patch(
             "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -2572,10 +2652,23 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
-    assert unregister_mock.call_args_list == [
-        mock.call(0, unique_id="uid-0"),
-        mock.call(1, unique_id="uid-1"),
+    assert mock_wm.unregister_worker.call_args_list == [
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 0),
+            unique_id="uid-0",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 1),
+            unique_id="uid-1",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
     ]
+    assert wait_cmd_mock.call_count == 2
 
 
 def test_worker_list_alive_worker_names_filters_namespace_and_state():
@@ -2606,6 +2699,8 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     wm._root_workers = []
     wm._concerned_worker_map = {}
     wm._pending_death_notifications = {}
+    wm._slot_generations = {}
+    wm._fenced_generations = {}
     wm._worker_lifecycle_locks = {}
     wm._known_dead_workers = set()
     wm._slot_generations = {}
@@ -2634,17 +2729,12 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     alive_addr = WorkerAddress("BatchGroup", 0)
     dead_addr = WorkerAddress("BatchGroup", 1)
     restarting_addr = WorkerAddress("BatchGroup", 2)
-    revived_addr = WorkerAddress("BatchGroup", 3)
 
     wm.register_worker(alive_addr, _make_info(alive_addr, "BatchGroup:0", "u0"))
     wm.register_worker(dead_addr, _make_info(dead_addr, "BatchGroup:1", "u1"))
     wm.register_worker(
         restarting_addr, _make_info(restarting_addr, "BatchGroup:2", "u2")
     )
-    revived_info = _make_info(revived_addr, "BatchGroup:3", "u3")
-    wm.register_worker(revived_addr, revived_info)
-    revived_info.alive = False
-    wm._known_dead_workers.add(revived_addr)
 
     unregistered: list[tuple[WorkerAddress, str | None]] = []
 
@@ -2663,7 +2753,7 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
         mock.patch.object(
             Worker,
             "list_alive_worker_names",
-            return_value={"BatchGroup:0", "BatchGroup:3"},
+            return_value={"BatchGroup:0"},
         ) as batch_mock,
         mock.patch(
             "ray.util.state.list_actors", side_effect=_confirm_list_actors

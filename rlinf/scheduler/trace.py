@@ -17,9 +17,20 @@
 import json
 import os
 import time
+import uuid
 from typing import Any
 
 TRACE_PATH_ENV = "RLINF_SCHEDULER_TRACE_PATH"
+_PROC_ID_CACHE: tuple[int, str] | None = None
+
+
+def _get_process_id() -> str:
+    """Return a globally unique identifier for the current process incarnation."""
+    global _PROC_ID_CACHE
+    pid = os.getpid()
+    if _PROC_ID_CACHE is None or _PROC_ID_CACHE[0] != pid:
+        _PROC_ID_CACHE = (pid, f"{pid}-{uuid.uuid4().hex[:12]}")
+    return _PROC_ID_CACHE[1]
 
 
 def emit_scheduler_trace(event: str, **fields: Any) -> None:
@@ -40,6 +51,7 @@ def emit_scheduler_trace(event: str, **fields: Any) -> None:
         "ts": time.time(),
         "mono": time.monotonic(),
         "pid": os.getpid(),
+        "proc_id": _get_process_id(),
         "event": event,
         **fields,
     }

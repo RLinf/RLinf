@@ -65,6 +65,17 @@ if TYPE_CHECKING:
     from .rendezvous import ClusterRendezvous
 
 
+class _ActiveWorkContext(threading.local):
+    """Per-thread active :class:`AsyncFuncWork` and pinned :class:`Transport` handles."""
+
+    def __init__(self) -> None:
+        self.work: Optional[AsyncFuncWork] = None
+        self.pinned_transports: dict[int, Any] = {}
+
+
+_ACTIVE_WORK_CTX = _ActiveWorkContext()
+
+
 class ConnectionWorkQueue:
     """Dedicated FIFO thread queue for asynchronous connection operations."""
 
@@ -94,9 +105,6 @@ class ConnectionWorkQueue:
         self._exited = False
         self._active_item: Optional[ConnectionWorkQueue.WorkQueueItem] = None
         self._requeue_items: list[ConnectionWorkQueue.WorkQueueItem] = []
-        self._late_replay_sink: Optional[
-            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
-        ] = None
         self._type = comm_type
         self._logger = logger
         self._lock = threading.Lock()
@@ -240,18 +248,10 @@ class ConnectionWorkQueue:
         pending.sort(key=lambda item: item[1])
         return pending
 
-    def collect_unsettled_for_shutdown(self) -> list[WorkQueueItem]:
-        """Collect any remaining queued or active items from a detached queue on shutdown."""
-        with self._lock:
-            return self._pop_unsettled_locked()
-
     def finish_shutdown(
         self,
         thread: threading.Thread,
         timeout: float = 5.0,
-        on_late_replay: Optional[
-            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
-        ] = None,
         return_pending_on_timeout: bool = False,
     ) -> tuple[bool, list[WorkQueueItem]]:
         """Join the queue thread after :meth:`begin_shutdown` and collect replay items."""
@@ -259,7 +259,6 @@ class ConnectionWorkQueue:
             thread.join(timeout=timeout)
         with self._lock:
             if not self._exited:
-                self._late_replay_sink = on_late_replay
                 if return_pending_on_timeout:
                     return False, self._pop_unsettled_locked()
                 return False, []
@@ -270,9 +269,6 @@ class ConnectionWorkQueue:
     def discard_and_shutdown(
         self,
         timeout: float = 5.0,
-        on_late_replay: Optional[
-            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
-        ] = None,
         return_pending_on_timeout: bool = False,
     ) -> tuple[bool, list[WorkQueueItem]]:
         """Stop the worker thread and return pending/interrupted work for replay."""
@@ -280,17 +276,10 @@ class ConnectionWorkQueue:
         return self.finish_shutdown(
             thread,
             timeout=timeout,
-            on_late_replay=on_late_replay,
             return_pending_on_timeout=return_pending_on_timeout,
         )
 
-    def close(
-        self,
-        *,
-        on_late_drop: Optional[
-            Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]
-        ] = None,
-    ) -> list[WorkQueueItem]:
+    def close(self) -> list[WorkQueueItem]:
         """Stop the background worker thread idempotently and return any unfinished items."""
         with self._idle_cond:
             if self._closed:
@@ -313,7 +302,6 @@ class ConnectionWorkQueue:
             self._thread.join(timeout=1.0)
         with self._lock:
             if not self._exited:
-                self._late_replay_sink = on_late_drop
                 return self._pop_unsettled_locked()
             drained = sorted(self._requeue_items, key=lambda item: item[1])
             self._requeue_items = []
@@ -409,17 +397,6 @@ class ConnectionWorkQueue:
                 self._work_done = True
                 self._accel_streams.clear()
                 self._idle_cond.notify_all()
-                sink = self._late_replay_sink
-                self._late_replay_sink = None
-                late_items = (
-                    sorted(self._requeue_items, key=lambda item: item[1])
-                    if sink is not None
-                    else []
-                )
-                if sink is not None:
-                    self._requeue_items = []
-            if sink is not None:
-                sink(late_items)
 
 
 class Connection:
@@ -500,7 +477,6 @@ class Connection:
         self._init_lock = threading.Lock()
         self._state_trace_lock = threading.Lock()
         self._queue_lock = threading.Lock()
-        self._detached_slot_cond = threading.Condition(self._queue_lock)
         # Leaf lock (strictly after wq._lock) tracking traced async works until
         # their wq_settle trace has been emitted so pg_shutdown_complete never races.
         self._traced_works_lock = threading.Lock()
@@ -513,10 +489,7 @@ class Connection:
         self._resetting_count: int = 0
         self._shut_down: bool = False
         self._shutdown_trace_emitted: bool = False
-        self._detached_work_queues: list[tuple[str, ConnectionWorkQueue]] = []
-        self._detached_by_slot: dict[tuple[str, int], set[ConnectionWorkQueue]] = {}
-        self._completed_detached_queues: set[ConnectionWorkQueue] = set()
-        self._pending_late_replays: dict[
+        self._pending_reset_enqueues: dict[
             tuple[str, int], list[ConnectionWorkQueue.WorkQueueItem]
         ] = {}
         self._closed = False
@@ -764,12 +737,36 @@ class Connection:
                 return False
             return True
 
+    @contextmanager
+    def _bind_active_work(self, work: Optional[AsyncFuncWork]):
+        """Bind ``work`` to this thread and pin any transport it initializes."""
+        prev_work = _ACTIVE_WORK_CTX.work
+        prev_pinned = _ACTIVE_WORK_CTX.pinned_transports
+        _ACTIVE_WORK_CTX.work = work
+        _ACTIVE_WORK_CTX.pinned_transports = {}
+        try:
+            yield
+        finally:
+            _ACTIVE_WORK_CTX.work = prev_work
+            _ACTIVE_WORK_CTX.pinned_transports = prev_pinned
+
+    def _raise_if_active_work_settled(self) -> None:
+        """Stop a detached timed-out thread before it touches a replacement transport."""
+        active_work = _ACTIVE_WORK_CTX.work
+        if active_work is not None and active_work.done():
+            raise TransportError(
+                f"Connection {self._name!r} work was already settled before wire transfer."
+            )
+
     def _get_ready_transport(self) -> Transport:
         """Return the committed, un-aborted transport or raise retryable ``TransportError``."""
+        self._raise_if_active_work_settled()
+        pinned = _ACTIVE_WORK_CTX.pinned_transports.get(id(self))
         with self._state_trace_lock:
             t = self._transport
             ready = (
                 t is not None
+                and (pinned is None or t is pinned)
                 and t.is_initialized
                 and not t.is_aborted
                 and not self._aborted_event.is_set()
@@ -852,14 +849,17 @@ class Connection:
             pass
 
     def _ensure_initialized(self, options: Optional[ConnectionOptions] = None) -> None:
+        self._raise_if_active_work_settled()
         with self._lock:
             if self._is_transport_ready_locked():
+                _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
                 return
 
         # Serialize local init across concurrent queue threads without holding
         # self._lock across blocking rendezvous/store/transport init so
         # reset_on_failure cannot deadlock.
         with self._init_lock:
+            self._raise_if_active_work_settled()
             fail_fast_on_dead = not bool(
                 options is not None and options.retry_on_peer_death
             )
@@ -873,6 +873,7 @@ class Connection:
                         f"Connection {self._name!r} has been shut down."
                     )
                 if self._is_transport_ready_locked():
+                    _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
                     return
                 if self._worker is not None and self._worker._has_pending_death_handler(
                     self._worker_addresses
@@ -1041,6 +1042,7 @@ class Connection:
                 )
             with self._lock:
                 if self._is_transport_ready_locked():
+                    _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
                     return
             if self._rendezvous is None:
                 raise RuntimeError(
@@ -1124,6 +1126,7 @@ class Connection:
                                 )
                     else:
                         self._initialized_epoch = barrier_epoch
+                        _ACTIVE_WORK_CTX.pinned_transports[id(self)] = transport
                         if self._cur_worker_address is not None:
                             self._emit_trace(
                                 "pg_init_complete",
@@ -1149,6 +1152,7 @@ class Connection:
                     f"Connection {init_name} was reset during initialization; retrying"
                 )
 
+            self._raise_if_active_work_settled()
             self._logger.debug(
                 f"Transport for connection {init_name} initialized at epoch {barrier_epoch}."
             )
@@ -1204,9 +1208,9 @@ class Connection:
             queues = getattr(self, queue_attr)
             if self._closed or self._shut_down or not queues:
                 shut_down = True
-            elif self._reset_in_progress or self._detached_by_slot.get(slot):
+            elif self._reset_in_progress:
                 _mark_and_emit_enqueue(comm_id)
-                self._pending_late_replays.setdefault(slot, []).append(
+                self._pending_reset_enqueues.setdefault(slot, []).append(
                     (work, comm_id, event)
                 )
             else:
@@ -1216,7 +1220,7 @@ class Connection:
                     )
                 except TransportError:
                     _mark_and_emit_enqueue(comm_id)
-                    self._pending_late_replays.setdefault(slot, []).append(
+                    self._pending_reset_enqueues.setdefault(slot, []).append(
                         (work, comm_id, event)
                     )
                 except RuntimeError:
@@ -1228,110 +1232,6 @@ class Connection:
                     f"async {direction} {comm_id} could run."
                 )
             )
-
-    def _late_replay_handler(
-        self,
-        queue_attr: str,
-        index: int,
-        direction: str = "send",
-        detached_wq: Optional[ConnectionWorkQueue] = None,
-    ) -> Callable[[list[ConnectionWorkQueue.WorkQueueItem]], None]:
-        """Build the sink that releases a detached slot and replays late work in order."""
-        slot = (queue_attr, index)
-
-        def replay(items: list[ConnectionWorkQueue.WorkQueueItem]) -> None:
-            failed_items: list[ConnectionWorkQueue.WorkQueueItem] = []
-            requeued_ids: list[int] = []
-
-            def _emit_single_requeue(cid: int) -> None:
-                if self._cur_worker_address is not None:
-                    with self._traced_works_lock:
-                        if (direction, cid) in self._inflight_traced_works:
-                            self._emit_trace(
-                                "wq_requeue",
-                                worker_addr=self._cur_worker_address.get_name(),
-                                pg_name=self._name,
-                                direction=direction,
-                                comm_ids=[cid],
-                            )
-
-            with self._queue_lock:
-                if detached_wq is not None:
-                    slot_set = self._detached_by_slot.get(slot)
-                    if slot_set is not None and detached_wq in slot_set:
-                        slot_set.discard(detached_wq)
-                        if not slot_set:
-                            self._detached_by_slot.pop(slot, None)
-                    elif self._reset_in_progress:
-                        self._completed_detached_queues.add(detached_wq)
-
-                live_items = [
-                    item
-                    for item in sorted(items, key=lambda item: item[1])
-                    if not item[0].done()
-                ]
-                queues = getattr(self, queue_attr)
-                if self._closed or self._shut_down or not queues:
-                    buffered = self._pending_late_replays.pop(slot, [])
-                    failed_items = [
-                        item
-                        for item in sorted(
-                            live_items + buffered, key=lambda item: item[1]
-                        )
-                        if not item[0].done()
-                    ]
-                    self._detached_slot_cond.notify_all()
-                elif self._reset_in_progress or self._detached_by_slot.get(slot):
-                    if live_items:
-                        self._pending_late_replays.setdefault(slot, []).extend(
-                            live_items
-                        )
-                else:
-                    buffered = self._pending_late_replays.pop(slot, [])
-                    merged = [
-                        item
-                        for item in sorted(
-                            live_items + buffered, key=lambda item: item[1]
-                        )
-                        if not item[0].done()
-                    ]
-                    if merged:
-                        work_queue = queues[index]
-                        for pos, (work, comm_id, event) in enumerate(merged):
-                            try:
-                                work_queue.enqueue_or_defer(
-                                    work,
-                                    comm_id,
-                                    event,
-                                    on_accepted=_emit_single_requeue,
-                                )
-                                requeued_ids.append(comm_id)
-                            except RuntimeError:
-                                failed_items.extend(
-                                    item for item in merged[pos:] if not item[0].done()
-                                )
-                                break
-                            except TransportError:
-                                self._pending_late_replays.setdefault(slot, []).extend(
-                                    item for item in merged[pos:] if not item[0].done()
-                                )
-                                break
-                    self._detached_slot_cond.notify_all()
-            if requeued_ids:
-                self._logger.warning(
-                    f"Replayed {len(requeued_ids)} work item(s) onto {queue_attr}[{index}] of "
-                    f"connection {self._name} after its thread left a stale operation"
-                )
-            for work, comm_id, _ in failed_items:
-                if not work.done():
-                    work._fail_done(
-                        TransportError(
-                            f"Connection {self._name!r} is closed before late "
-                            f"async {direction} {comm_id} could replay."
-                        )
-                    )
-
-        return replay
 
     def _requeue_saved_work(
         self,
@@ -1345,7 +1245,7 @@ class Connection:
             zip(work_queues, replay_batches, strict=True)
         ):
             slot = (queue_attr, index)
-            pending_items = self._pending_late_replays.pop(slot, [])
+            pending_items = self._pending_reset_enqueues.pop(slot, [])
             merged = [
                 item
                 for item in sorted(
@@ -1354,11 +1254,6 @@ class Connection:
                 if not item[0].done()
             ]
             if not merged:
-                continue
-            if self._detached_by_slot.get(slot):
-                # Hold newer items until the detached queue exits so earlier
-                # comm_ids always flush onto the active queue first (CO-1).
-                self._pending_late_replays.setdefault(slot, []).extend(merged)
                 continue
             if self._cur_worker_address is not None:
                 with self._traced_works_lock:
@@ -1385,28 +1280,39 @@ class Connection:
             for work, comm_id, event in live_merged:
                 work_queue.enqueue(work, comm_id, event)
 
-    def _get_sync_work_queue(
-        self, queue_attr: str, comm_id: int
-    ) -> ConnectionWorkQueue:
-        """Resolve the current work queue for a synchronous op, waiting for detached slots."""
+    def _wait_for_sync_queue_idle(
+        self, queue_attr: str, direction: str, comm_id: int
+    ) -> None:
+        """Wait for prior async work on the matching queue slot before running sync work."""
         index = comm_id % Connection.POOL_SIZE
         slot = (queue_attr, index)
-        with self._detached_slot_cond:
-            while True:
-                if self._closed:
-                    raise RuntimeError(f"Connection {self._name!r} is closed.")
+        while True:
+            with self._queue_lock:
                 queues = getattr(self, queue_attr)
-                if self._shut_down or not queues:
+                if self._closed or self._shut_down or not queues:
                     raise TransportError(
-                        f"Connection {self._name!r} was shut down before synchronous op {comm_id}."
+                        f"Connection {self._name!r} was shut down before "
+                        f"sync {direction} {comm_id} could run."
                     )
-                if not self._detached_by_slot.get(slot):
-                    return queues[index]
-                if self._aborted_event.is_set() or self._reset_in_progress:
+                if self._aborted_event.is_set():
                     raise TransportError(
-                        f"Connection {self._name!r} is resetting while waiting for detached slot {slot}."
+                        f"Connection {self._name!r} was aborted before "
+                        f"sync {direction} {comm_id} could run."
                     )
-                self._detached_slot_cond.wait()
+                work_queue = queues[index]
+                if work_queue._retrying:
+                    raise TransportError(
+                        f"Prior async work on connection {self._name!r} queue is retrying."
+                    )
+                if (
+                    self._resetting_count == 0
+                    and not self._reset_in_progress
+                    and not work_queue.shutting_down
+                    and not self._pending_reset_enqueues.get(slot)
+                    and work_queue.done
+                ):
+                    return
+            time.sleep(0.001)
 
     def _async_retry_kwargs(
         self,
@@ -1486,7 +1392,6 @@ class Connection:
                         *self._recv_work_queues,
                         *self._collective_work_queues,
                     )
-                    self._detached_slot_cond.notify_all()
         for wq in queues:
             wq.mark_retrying()
         if transport is not None:
@@ -1532,7 +1437,6 @@ class Connection:
                         *self._recv_work_queues,
                         *self._collective_work_queues,
                     )
-                    self._detached_slot_cond.notify_all()
                 if spec is None:
                     # Even without a pinned spec, wake any thread currently blocked
                     # in rendezvous spec resolution or queue wait_idle so Phase B
@@ -1552,13 +1456,14 @@ class Connection:
                             dead_unique_id=dead_unique_id,
                         )
                 else:
-                    if dead_unique_id is not None and dead_worker_address is not None:
+                    if dead_worker_address is not None:
                         matched_peer = next(
                             (p for p in spec.peers if p.address == dead_worker_address),
                             None,
                         )
                         if matched_peer is None or (
-                            matched_peer.unique_id
+                            dead_unique_id is not None
+                            and matched_peer.unique_id
                             and matched_peer.unique_id != dead_unique_id
                         ):
                             return []
@@ -1593,11 +1498,11 @@ class Connection:
                 pass
         aborted: list[Connection] = [self]
         for sub in sub_conns:
-            if sub is not self:
+            if sub is not None and sub is not self:
                 aborted.extend(
                     sub.abort_for_dead_peer(
-                        dead_worker_address=None,
-                        dead_unique_id=None,
+                        dead_worker_address=dead_worker_address,
+                        dead_unique_id=dead_unique_id,
                         _visited=visited,
                     )
                 )
@@ -1636,7 +1541,6 @@ class Connection:
                 *self._recv_work_queues,
                 *self._collective_work_queues,
             ]
-            self._detached_slot_cond.notify_all()
 
         try:
             # Signal current queues and transports BEFORE waiting on _reset_lock so
@@ -1658,9 +1562,7 @@ class Connection:
                 with self._lock:
                     with self._state_trace_lock:
                         self._aborted_event.set()
-                        dead_transport = self._transport if peer_dead else None
-                        if peer_dead:
-                            self._transport = None
+                        transport_to_abort = self._transport if peer_dead else None
                     with self._queue_lock:
                         self._reset_in_progress = True
                         old_send_queues = list(self._send_work_queues)
@@ -1670,8 +1572,8 @@ class Connection:
                             recreate_queues and not self._shut_down and not self._closed
                         )
 
-                shutdown_dropped_works: list[
-                    tuple[str, ConnectionWorkQueue.WorkQueueItem]
+                failed_works: list[
+                    tuple[str, ConnectionWorkQueue.WorkQueueItem, str]
                 ] = []
                 try:
                     send_threads = [
@@ -1687,91 +1589,64 @@ class Connection:
                         for wq in old_coll_queues
                     ]
 
-                    if dead_transport is not None:
+                    if transport_to_abort is not None:
                         try:
-                            dead_transport.abort(reason="reset_on_failure")
-                        except Exception:
-                            pass
-                        try:
-                            dead_transport.shutdown(peer_dead=True)
+                            transport_to_abort.abort(reason="reset_on_failure")
                         except Exception:
                             pass
 
-                    send_replay_batches: list[
-                        list[ConnectionWorkQueue.WorkQueueItem]
-                    ] = []
-                    recv_replay_batches: list[
-                        list[ConnectionWorkQueue.WorkQueueItem]
-                    ] = []
-                    broadcast_replay_batches: list[
-                        list[ConnectionWorkQueue.WorkQueueItem]
-                    ] = []
-                    newly_detached: list[tuple[str, str, int, ConnectionWorkQueue]] = []
-
-                    for i, (wq, thread) in enumerate(
-                        zip(old_send_queues, send_threads)
-                    ):
-                        done, items = wq.finish_shutdown(
-                            thread,
-                            timeout=drain_timeout,
-                            on_late_replay=self._late_replay_handler(
-                                "_send_work_queues", i, "send", wq
-                            ),
-                            return_pending_on_timeout=not effective_recreate,
-                        )
-                        if not done:
-                            self._logger.warning(
-                                f"Send work queue {i} did not exit within {drain_timeout}s"
+                    def _drain_lane(
+                        direction: str,
+                        label: str,
+                        queues: list[ConnectionWorkQueue],
+                        threads: list[threading.Thread],
+                    ) -> list[list[ConnectionWorkQueue.WorkQueueItem]]:
+                        batches: list[list[ConnectionWorkQueue.WorkQueueItem]] = []
+                        for i, (wq, thread) in enumerate(zip(queues, threads)):
+                            done, items = wq.finish_shutdown(
+                                thread,
+                                timeout=drain_timeout,
+                                return_pending_on_timeout=True,
                             )
-                            if effective_recreate:
-                                newly_detached.append(
-                                    ("send", "_send_work_queues", i, wq)
+                            if not done:
+                                self._logger.warning(
+                                    f"{label} work queue {i} did not exit within {drain_timeout}s; "
+                                    "failing its unsettled items so replacement queues can proceed."
                                 )
-                        send_replay_batches.append(items)
+                                for item in items:
+                                    failed_works.append((direction, item, "timed out"))
+                                batches.append([])
+                            elif not effective_recreate:
+                                for item in items:
+                                    failed_works.append((direction, item, "shut down"))
+                                batches.append([])
+                            else:
+                                batches.append(items)
+                        return batches
 
-                    for i, (wq, thread) in enumerate(
-                        zip(old_recv_queues, recv_threads)
-                    ):
-                        done, items = wq.finish_shutdown(
-                            thread,
-                            timeout=drain_timeout,
-                            on_late_replay=self._late_replay_handler(
-                                "_recv_work_queues", i, "recv", wq
-                            ),
-                            return_pending_on_timeout=not effective_recreate,
-                        )
-                        if not done:
-                            self._logger.warning(
-                                f"Recv work queue {i} did not exit within {drain_timeout}s"
+                    send_replay_batches = _drain_lane(
+                        "send", "Send", old_send_queues, send_threads
+                    )
+                    recv_replay_batches = _drain_lane(
+                        "recv", "Recv", old_recv_queues, recv_threads
+                    )
+                    broadcast_replay_batches = _drain_lane(
+                        "broadcast", "Collective", old_coll_queues, coll_threads
+                    )
+
+                    # Fail timed-out / shut-down drained works BEFORE installing
+                    # replacement queues so earlier comm_ids always settle before
+                    # later pending works run and detached threads observe done().
+                    for direction, (work, comm_id, _), reason in failed_works:
+                        if not work.done():
+                            work._fail_done(
+                                TransportError(
+                                    f"Connection {self._name} reset ({reason}) before "
+                                    f"async {direction} {comm_id} completed."
+                                )
                             )
-                            if effective_recreate:
-                                newly_detached.append(
-                                    ("recv", "_recv_work_queues", i, wq)
-                                )
-                        recv_replay_batches.append(items)
+                    failed_works.clear()
 
-                    for i, (wq, thread) in enumerate(
-                        zip(old_coll_queues, coll_threads)
-                    ):
-                        done, items = wq.finish_shutdown(
-                            thread,
-                            timeout=drain_timeout,
-                            on_late_replay=self._late_replay_handler(
-                                "_collective_work_queues", i, "broadcast", wq
-                            ),
-                            return_pending_on_timeout=not effective_recreate,
-                        )
-                        if not done:
-                            self._logger.warning(
-                                f"Collective work queue {i} did not exit within {drain_timeout}s"
-                            )
-                            if effective_recreate:
-                                newly_detached.append(
-                                    ("broadcast", "_collective_work_queues", i, wq)
-                                )
-                        broadcast_replay_batches.append(items)
-
-                    sub_conns_to_reset: list[Connection] = []
                     remaining_transport: Optional[Transport] = None
                     emit_shutdown_now = False
                     with self._lock:
@@ -1805,31 +1680,10 @@ class Connection:
                                     self._closed = True
                                 if effective_recreate and self._resetting_count == 0:
                                     self._aborted_event.clear()
-                        sub_conns_to_reset = list(
-                            self._ipc_sub_connections.values()
-                        ) + [
-                            sub
-                            for sub, _ in self._diff_dev_broadcast_sub_connections.values()
-                        ]
                         self._ipc_sub_connections.clear()
                         self._diff_dev_broadcast_sub_connections.clear()
                         with self._queue_lock:
                             if effective_recreate:
-                                self._detached_work_queues = [
-                                    (d, q)
-                                    for d, q in self._detached_work_queues
-                                    if not q._exited
-                                ]
-                                for direction, q_attr, q_idx, q in newly_detached:
-                                    if q in self._completed_detached_queues:
-                                        self._completed_detached_queues.discard(q)
-                                    else:
-                                        self._detached_work_queues.append(
-                                            (direction, q)
-                                        )
-                                        self._detached_by_slot.setdefault(
-                                            (q_attr, q_idx), set()
-                                        ).add(q)
                                 self._reset_work_queues()
                                 self._requeue_saved_work(
                                     "_send_work_queues",
@@ -1849,7 +1703,6 @@ class Connection:
                                     self._collective_work_queues,
                                     broadcast_replay_batches,
                                 )
-                                self._detached_slot_cond.notify_all()
                             else:
                                 for direction, batches in (
                                     ("send", send_replay_batches),
@@ -1858,22 +1711,11 @@ class Connection:
                                 ):
                                     for batch in batches:
                                         for item in batch:
-                                            shutdown_dropped_works.append(
-                                                (direction, item)
+                                            failed_works.append(
+                                                (direction, item, "shut down")
                                             )
-                                for direction, detached_wq in (
-                                    *self._detached_work_queues,
-                                    *((d, q) for d, _, _, q in newly_detached),
-                                ):
-                                    for (
-                                        item
-                                    ) in detached_wq.collect_unsettled_for_shutdown():
-                                        shutdown_dropped_works.append((direction, item))
-                                self._detached_work_queues.clear()
-                                self._detached_by_slot.clear()
-                                self._completed_detached_queues.clear()
                                 for (q_attr, _), items in list(
-                                    self._pending_late_replays.items()
+                                    self._pending_reset_enqueues.items()
                                 ):
                                     direction = (
                                         "send"
@@ -1883,18 +1725,18 @@ class Connection:
                                         else "broadcast"
                                     )
                                     for item in items:
-                                        shutdown_dropped_works.append((direction, item))
-                                self._pending_late_replays.clear()
+                                        failed_works.append(
+                                            (direction, item, "shut down")
+                                        )
+                                self._pending_reset_enqueues.clear()
                                 self._send_work_queues = []
                                 self._recv_work_queues = []
                                 self._collective_work_queues = []
                                 emit_shutdown_now = True
-                                self._detached_slot_cond.notify_all()
                             self._reset_in_progress = False
                 except BaseException:
                     with self._queue_lock:
                         self._reset_in_progress = False
-                        self._detached_slot_cond.notify_all()
                     raise
 
                 # Shut down remaining transport strictly outside self._lock so
@@ -1905,18 +1747,17 @@ class Connection:
                     except Exception:
                         pass
 
-                for direction, (work, comm_id, _) in shutdown_dropped_works:
+                for direction, (work, comm_id, _), reason in failed_works:
                     if not work.done():
                         work._fail_done(
                             TransportError(
-                                f"Connection {self._name} was shut down before "
+                                f"Connection {self._name} reset ({reason}) before "
                                 f"async {direction} {comm_id} completed."
                             )
                         )
 
                 if emit_shutdown_now:
-                    # Also fail any traced async work caught mid-handoff (e.g.
-                    # popped by an exiting detached queue before _fail_done) and
+                    # Also fail any traced async work caught mid-handoff and
                     # wait until every wq_settle callback finishes emitting.
                     with self._traced_works_lock:
                         remaining_traced = list(self._inflight_traced_works.items())
@@ -1935,18 +1776,6 @@ class Connection:
                             if remaining_s <= 0:
                                 break
                             self._traced_works_cond.wait(timeout=remaining_s)
-
-                for sub in sub_conns_to_reset:
-                    if sub is not self:
-                        try:
-                            sub.reset_on_failure(
-                                drain_timeout=drain_timeout,
-                                peer_dead=peer_dead,
-                                recreate_queues=effective_recreate,
-                                _visited=visited,
-                            )
-                        except Exception:
-                            pass
 
                 if emit_shutdown_now:
                     with self._state_trace_lock:
@@ -1989,7 +1818,8 @@ class Connection:
                 f"an earlier {direction} in connection {self._name} "
                 f"failed ({failure!r}); later {direction}s in this connection are not run"
             ) from failure
-        return func(work, **kwargs)
+        with self._bind_active_work(work):
+            return func(work, **kwargs)
 
     def _watch_work(
         self,
@@ -2568,8 +2398,7 @@ class Connection:
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
             return send_work
-        work_queue = self._get_sync_work_queue("_send_work_queues", send_comm_id)
-        work_queue.wait_idle()
+        self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
         send_work(None)
         send_work.wait()
         return None
@@ -2629,8 +2458,7 @@ class Connection:
                 "_recv_work_queues", "recv", recv_work, recv_comm_id, None
             )
             return recv_work
-        work_queue = self._get_sync_work_queue("_recv_work_queues", recv_comm_id)
-        work_queue.wait_idle()
+        self._wait_for_sync_queue_idle("_recv_work_queues", "recv", recv_comm_id)
         recv_work(None)
         return recv_work.wait()
 
@@ -2682,8 +2510,7 @@ class Connection:
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
             return send_work
-        work_queue = self._get_sync_work_queue("_send_work_queues", send_comm_id)
-        work_queue.wait_idle()
+        self._wait_for_sync_queue_idle("_send_work_queues", "send_tensor", send_comm_id)
         send_work(None)
         send_work.wait()
         return None
@@ -2731,8 +2558,7 @@ class Connection:
                 "_recv_work_queues", "recv", recv_work, recv_comm_id, None
             )
             return recv_work
-        work_queue = self._get_sync_work_queue("_recv_work_queues", recv_comm_id)
-        work_queue.wait_idle()
+        self._wait_for_sync_queue_idle("_recv_work_queues", "recv_tensor", recv_comm_id)
         recv_work(None)
         return recv_work.wait()
 
@@ -3285,10 +3111,9 @@ class Connection:
                 broadcast_event,
             )
             return broadcast_work
-        work_queue = self._get_sync_work_queue(
-            "_collective_work_queues", broadcast_comm_id
+        self._wait_for_sync_queue_idle(
+            "_collective_work_queues", "broadcast", broadcast_comm_id
         )
-        work_queue.wait_idle()
         broadcast_work(None)
         return broadcast_work.wait()
 
@@ -3326,6 +3151,25 @@ class Connection:
         return self._decode_meta(memoryview(payload_tensor.numpy()).cast("B"))
 
     def _atomic_broadcast(
+        self,
+        work: Optional[AsyncFuncWork],
+        object: Any,
+        src_addr: WorkerAddress,
+        comm_id: int,
+        current_device: Optional[int],
+        options: Optional[ConnectionOptions] = None,
+    ) -> Any:
+        with self._bind_active_work(work):
+            return self._atomic_broadcast_impl(
+                work=work,
+                object=object,
+                src_addr=src_addr,
+                comm_id=comm_id,
+                current_device=current_device,
+                options=options,
+            )
+
+    def _atomic_broadcast_impl(
         self,
         work: Optional[AsyncFuncWork],
         object: Any,
