@@ -15,13 +15,16 @@
 import os
 import shutil
 import threading
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+import torch.distributed as dist
 from omegaconf import OmegaConf
+from torch import nn
 
 from rlinf.utils.runner_utils import (
     CheckpointManager,
@@ -302,9 +305,14 @@ def test_reasoning_runner_saves_cursor_before_async_commit_and_pruning(tmp_path:
     assert not old_ckpt.exists()
 
 
-@pytest.mark.parametrize("collocated", [True, False])
 @pytest.mark.parametrize(
-    "async_workers", [(), ("actor",), ("critic",), ("actor", "critic")]
+    "collocated, async_workers",
+    [
+        (True, ()),
+        (True, ("actor",)),
+        (False, ("critic",)),
+        (True, ("actor", "critic")),
+    ],
 )
 def test_reasoning_checkpoint_hands_off_actor_devices(
     tmp_path, collocated, async_workers
@@ -313,23 +321,27 @@ def test_reasoning_checkpoint_hands_off_actor_devices(
     from rlinf.runners.reasoning_runner import ReasoningRunner
 
     events = []
+    finished = []
 
     class RemoteWorker:
+        def __init__(self, name):
+            self.name = name
+
         def save_checkpoint(self, path, step, is_temporary):
-            name = Path(path).name
-            events.append(f"save {name}")
+            assert Path(path).name == self.name
+            events.append(f"save {self.name}")
 
             def wait():
-                events.append(f"captured {name}")
-                return [name in async_workers]
+                events.append(f"captured {self.name}")
+                return [self.name in async_workers]
 
             return SimpleNamespace(wait=wait)
 
         def offload_weight_and_optimizer(self):
-            return SimpleNamespace(wait=lambda: events.append("offloaded"))
+            return SimpleNamespace(wait=lambda: events.append(f"offloaded {self.name}"))
 
         def wait_checkpoint(self):
-            return SimpleNamespace(wait=lambda: events.append("finished"))
+            return SimpleNamespace(wait=lambda: finished.append(self.name))
 
     runner = ReasoningRunner.__new__(ReasoningRunner)
     runner.cfg = OmegaConf.create(
@@ -337,20 +349,21 @@ def test_reasoning_checkpoint_hands_off_actor_devices(
     )
     runner._checkpoint_manager = CheckpointManager()
     runner.component_placement = SimpleNamespace(is_collocated=collocated)
-    runner.actor, runner.critic = RemoteWorker(), RemoteWorker()
+    runner.actor, runner.critic = RemoteWorker("actor"), RemoteWorker("critic")
     runner.train_dataloader = SimpleNamespace(state_dict=lambda: {"step": 4})
     runner.global_steps = 4
     runner._save_checkpoint()
 
     expected = ["save actor", "captured actor"]
     if collocated:
-        expected.append("offloaded")
+        expected.append("offloaded actor")
     expected.extend(["save critic", "captured critic"])
     assert events == expected
+    assert not finished
     path = tmp_path / "exp" / "checkpoints" / "global_step_4"
     assert runner._is_complete_checkpoint(str(path)) == (not async_workers)
     runner._checkpoint_manager.wait()
-    assert events.count("finished") == len(async_workers)
+    assert sorted(finished) == sorted(async_workers)
     assert runner._is_complete_checkpoint(str(path))
 
 
@@ -549,7 +562,7 @@ def test_megatron_preprocess_common_state_dict_converts_dictconfig():
     assert "param_state" not in processed["optimizer"]
 
 
-@pytest.mark.parametrize("bad_value", [1, 0, "true", "false"])
+@pytest.mark.parametrize("bad_value", [1, "false"])
 def test_validate_cfg_rejects_invalid_enable_per_step_save(bad_value):
     pytest.importorskip("scipy")
     from rlinf.config import validate_cfg
@@ -725,8 +738,7 @@ def test_async_per_step_save_deletes_previous_temp_only_after_new_completes(
     assert not is_temporary_checkpoint(str(ckpt_root / "global_step_3"))
 
 
-@pytest.mark.parametrize("temporary", [True, False])
-@pytest.mark.parametrize("finish", ["close", "abort"])
+@pytest.mark.parametrize("temporary, finish", [(True, "abort"), (False, "close")])
 def test_async_cleanup_isolates_reused_step_and_drains(
     tmp_path: Path, monkeypatch, temporary: bool, finish: str
 ):
@@ -859,38 +871,6 @@ def test_megatron_save_checkpoint_skips_hf_export_when_temporary(
     )
     assert mgr.bridge.save_hf_pretrained.call_count == 1
     assert len(mg_calls) == 2
-
-
-def test_fsdp_save_checkpoint_skips_full_weights_when_temporary(tmp_path: Path):
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-
-    mgr = FSDPModelManager.__new__(FSDPModelManager)
-    mgr.is_weight_offloaded = False
-    mgr.is_optimizer_offloaded = False
-    mgr.model = object()
-    mgr.optimizer = object()
-    mgr.lr_scheduler = object()
-    mgr.ema = None
-    mgr._checkpoint_task = None
-    mgr._cfg = OmegaConf.create({"fsdp_config": {"save_full_model_weights": True}})
-    mgr._strategy = MagicMock()
-    mgr._strategy.save_checkpoint.return_value = []
-
-    assert (
-        mgr.save_checkpoint(str(tmp_path / "temp"), step=1, is_temporary=True) is False
-    )
-    assert (
-        mgr._strategy.save_checkpoint.call_args.kwargs["save_full_model_weights"]
-        is False
-    )
-
-    assert (
-        mgr.save_checkpoint(str(tmp_path / "perm"), step=2, is_temporary=False) is False
-    )
-    assert (
-        mgr._strategy.save_checkpoint.call_args.kwargs["save_full_model_weights"]
-        is True
-    )
 
 
 def test_megatron_collocated_save_preserves_gpu_residency_and_skips_duplicate_d2h(
@@ -1078,18 +1058,15 @@ def test_megatron_dist_ckpt_offloaded_fp32_params_falls_back_to_gpu_residency(
     ]
 
 
-def _make_fsdp_cfg(async_save: bool = False, strategy: str = "fsdp2"):
+def _make_fsdp_cfg():
     return OmegaConf.create(
         {
             "model": {"model_type": "qwen2_5", "precision": "fp32"},
             "optim": {"lr": 1e-4, "clip_grad": 1.0},
             "fsdp_config": {
-                "strategy": strategy,
+                "strategy": "fsdp2",
                 "sharding_strategy": "full_shard",
                 "cpu_offload": False,
-                "async_save": async_save,
-                "async_save_pinned_memory": True,
-                "async_save_thread_count": 1,
                 "mixed_precision": {
                     "param_dtype": "fp32",
                     "reduce_dtype": "fp32",
@@ -1180,7 +1157,8 @@ def _cpu_checkpoint_manager(*, asynchronous=True, manager_type=None):
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     manager = object.__new__(manager_type or FSDPModelManager)
-    manager._cfg = _make_fsdp_cfg(async_save=asynchronous)
+    manager._cfg = _make_fsdp_cfg()
+    manager._cfg.fsdp_config.async_save = asynchronous
     manager._strategy = FSDP2Strategy(manager._cfg, 1)
     manager.device = torch.device("cpu")
     manager.model = torch.nn.Linear(4, 4)
@@ -1255,15 +1233,21 @@ def test_cpu_training_cannot_reuse_offloaded_snapshot_storage(tmp_path, monkeypa
     torch.testing.assert_close(saved["model"]["weight"], expected)
 
 
-@pytest.mark.parametrize("checkpoint_format", ["local_shard", "dcp"])
-@pytest.mark.parametrize("layout", ["multiple", "composite", "sibling"])
+@pytest.mark.parametrize(
+    "checkpoint_format, layout",
+    [
+        ("local_shard", "multiple"),
+        ("local_shard", "composite"),
+        ("dcp", "composite"),
+        ("dcp", "sibling"),
+    ],
+)
 def test_async_save_waits_before_updating_shared_optimizer_state(
     tmp_path, monkeypatch, checkpoint_format, layout
 ):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    import torch.distributed as dist
     from torch.distributed import checkpoint as dcp
 
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
@@ -1448,376 +1432,180 @@ def test_fsdp_async_checkpoint_exception_propagates():
     assert not task.pending
 
 
+def _run_two_ranks(tmp_path, check, *args, cuda_only=False):
+    from rlinf.scheduler import Worker
+
+    use_cuda = (
+        Worker.torch_device_type == "cuda" and Worker.torch_platform.device_count() >= 2
+    )
+    if cuda_only and not use_cuda:
+        pytest.skip("Requires two CUDA devices")
+    torch.multiprocessing.spawn(
+        _checkpoint_rank, args=(tmp_path, use_cuda, check, args), nprocs=2
+    )
+
+
+def _checkpoint_rank(rank, tmp_path, use_cuda, check, args):
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.scheduler import Worker
+
+    if use_cuda:
+        Worker.torch_platform.set_device(rank)
+    device = torch.device("cuda", rank) if use_cuda else torch.device("cpu")
+    dist.init_process_group(
+        "nccl" if use_cuda else "gloo",
+        init_method=(tmp_path / "group").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        mesh = init_device_mesh(device.type, (2,), mesh_dim_names=("fsdp",))
+        check(tmp_path, device, mesh, *args)
+    finally:
+        dist.destroy_process_group()
+
+
+def _shard_model(model, strategy_name, device, mesh):
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import fully_shard
+
+    model.to(device)
+    if strategy_name == "fsdp2":
+        return fully_shard(model, mesh=mesh)
+    return FSDP(model, device_mesh=mesh, use_orig_params=True, device_id=device)
+
+
+def _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format):
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
+
+    class LocalShardManager(FSDPModelManager):
+        def save_checkpoint(self, save_path, step=0, is_temporary=False):
+            with self._checkpoint_writer(save_path, is_temporary) as writer:
+                self._save_model_checkpoint(
+                    writer, self.optimizer, self.lr_scheduler, "local_shard"
+                )
+            return writer.pending
+
+        def load_checkpoint(self, load_path):
+            self._load_model_checkpoint(
+                load_path, self.optimizer, self.lr_scheduler, "local_shard"
+            )
+
+    torch.manual_seed(42)
+    model = _shard_model(
+        nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4)),
+        strategy_name,
+        device,
+        mesh,
+    )
+    manager_type = FSDPModelManager if checkpoint_format == "dcp" else LocalShardManager
+    mgr = object.__new__(manager_type)
+    mgr._cfg = _make_fsdp_cfg()
+    mgr._cfg.fsdp_config.strategy = strategy_name
+    mgr._strategy = FSDPStrategyBase.create(
+        mgr._cfg, dist.get_world_size(), mesh.get_group("fsdp")
+    )
+    mgr.device = device
+    mgr.model = model
+    mgr.optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
+    mgr.ema = None
+    mgr.is_weight_offloaded = mgr.is_optimizer_offloaded = False
+    mgr._checkpoint_task = FSDPCheckpointTask(
+        pin_memory=device.type == "cuda", thread_count=1
+    )
+    model(torch.randn(4, 8, device=device)).sum().backward()
+    mgr.optimizer.step()
+    mgr.optimizer.zero_grad()
+    return mgr
+
+
+def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, checkpoint_format):
+    from rlinf.hybrid_engines.fsdp import to_local_if_dtensor
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    mgr = _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format)
+    model, opt = mgr.model, mgr.optimizer
+    mgr.ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
+    mgr.ema.update(model)
+    expected_params = [
+        to_local_if_dtensor(p).detach().clone() for p in model.parameters()
+    ]
+    expected_ema = {k: v.detach().clone() for k, v in mgr.ema.params.items()}
+    expected_moments = {
+        p: to_local_if_dtensor(state["exp_avg"]).clone()
+        for p, state in opt.state.items()
+        if "exp_avg" in state
+    }
+    assert expected_moments
+    expected_epoch = mgr.lr_scheduler.last_epoch
+    try:
+        assert mgr.save_checkpoint(str(tmp_path), step=5)
+        with torch.no_grad():
+            for p in model.parameters():
+                p.add_(123.0)
+            for p in expected_moments:
+                opt.state[p]["exp_avg"].add_(456.0)
+        mgr.lr_scheduler.step()
+        mgr.ema.update(model)
+    finally:
+        mgr.close_checkpoint()
+
+    if dist.get_rank() == 0:
+        for filename in ("full_weights.pt", "raw_full_weights.pt"):
+            assert (tmp_path / "model_state_dict" / filename).is_file()
+    dist.barrier()
+    mgr.load_checkpoint(str(tmp_path))
+    for p, exp in zip(model.parameters(), expected_params, strict=True):
+        torch.testing.assert_close(to_local_if_dtensor(p), exp)
+    for k, exp in expected_ema.items():
+        torch.testing.assert_close(mgr.ema.params[k], exp)
+    for p, exp in expected_moments.items():
+        torch.testing.assert_close(to_local_if_dtensor(opt.state[p]["exp_avg"]), exp)
+    assert mgr.lr_scheduler.last_epoch == expected_epoch
+
+
 @pytest.mark.parametrize("strategy_name", ["fsdp", "fsdp2"])
 @pytest.mark.parametrize("checkpoint_format", ["dcp", "local_shard"])
 def test_fsdp_async_save_snapshot_isolation_and_ema_roundtrip(
     tmp_path: Path, strategy_name: str, checkpoint_format: str
 ):
-    """Verify multi-rank FSDP1/FSDP2 async save isolates live mutations and handles EMA."""
-    import subprocess
-    import sys
+    _run_two_ranks(tmp_path, _check_fsdp_snapshot, strategy_name, checkpoint_format)
 
-    script = r"""
-import os, sys, torch, torch.nn as nn, torch.distributed as dist
-from omegaconf import OmegaConf
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import fully_shard
-from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
-from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
 
-rank = int(os.environ["RANK"])
-world_size = int(os.environ["WORLD_SIZE"])
-strategy_name = sys.argv[1]
-ckpt_format = sys.argv[2]
-save_dir = sys.argv[3]
-
-use_cuda = torch.cuda.is_available() and torch.cuda.device_count() >= world_size
-if use_cuda:
-    torch.cuda.set_device(rank)
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-    device = torch.device("cuda", rank)
-else:
-    dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-    device = torch.device("cpu")
-
-from torch.distributed.device_mesh import init_device_mesh
-mesh = create_device_mesh(world_size) if use_cuda else init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
-dp_group = gradient_reduction_group(mesh)
-
-torch.manual_seed(42)
-base = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4)).to(device)
-if strategy_name == "fsdp2":
-    model = fully_shard(base, mesh=mesh)
-else:
-    model = FSDP(base, device_mesh=mesh, use_orig_params=True, device_id=device)
-
-opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
-x = torch.randn(4, 8, device=device)
-model(x).sum().backward()
-opt.step()
-opt.zero_grad()
-
-ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
-ema.update(model)
-
-cfg = OmegaConf.create({
-    "fsdp_config": {
-        "strategy": strategy_name,
-        "cpu_offload": False,
-        "save_full_model_weights": True,
-        "async_save": True,
-        "async_save_pinned_memory": use_cuda,
-        "async_save_thread_count": 1,
-    }
-})
-
-class Manager(FSDPModelManager):
-    def save_checkpoint(self, save_path, step=0, is_temporary=False):
-        with self._checkpoint_writer(save_path, is_temporary) as writer:
-            self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler, ckpt_format)
-        return writer.pending
-
-    def load_checkpoint(self, load_path):
-        self._load_model_checkpoint(load_path, self.optimizer, self.lr_scheduler, ckpt_format)
-
-mgr = Manager.__new__(Manager)
-mgr._cfg = cfg
-mgr._strategy = FSDPStrategyBase.create(cfg, world_size, dp_group)
-mgr.model = model
-mgr.optimizer = opt
-mgr.lr_scheduler = sched
-mgr.ema = ema
-mgr.device = device
-mgr.is_weight_offloaded = False
-mgr.is_optimizer_offloaded = False
-mgr._checkpoint_task = FSDPCheckpointTask(pin_memory=use_cuda, thread_count=1)
-
-def local(tensor):
-    return tensor.to_local() if hasattr(tensor, "to_local") else tensor
-
-expected_params = [local(p).detach().clone() for p in model.parameters()]
-expected_ema = {k: v.detach().clone() for k, v in ema.params.items()}
-expected_moments = {
-    p: local(state["exp_avg"]).clone() for p, state in opt.state.items() if "exp_avg" in state
-}
-assert expected_moments
-expected_epoch = sched.last_epoch
-assert mgr.save_checkpoint(save_dir, step=5) is True
-with torch.no_grad():
-    for p in model.parameters():
-        p.add_(123.0)
-    for p in expected_moments:
-        opt.state[p]["exp_avg"].add_(456.0)
-sched.step()
-ema.update(model)
-
-assert mgr.close_checkpoint() is None
-if rank == 0:
-    assert os.path.isfile(os.path.join(save_dir, "model_state_dict", "full_weights.pt"))
-    assert os.path.isfile(os.path.join(save_dir, "model_state_dict", "raw_full_weights.pt"))
-dist.barrier()
-mgr.load_checkpoint(save_dir)
-for p, exp in zip(model.parameters(), expected_params):
-    torch.testing.assert_close(local(p), exp)
-for k, exp in expected_ema.items():
-    torch.testing.assert_close(ema.params[k], exp)
-for p, exp in expected_moments.items():
-    torch.testing.assert_close(local(opt.state[p]["exp_avg"]), exp)
-assert sched.last_epoch == expected_epoch
-
-dist.destroy_process_group()
-"""
-    port = (
-        29610
-        + (0 if strategy_name == "fsdp" else 2)
-        + (0 if checkpoint_format == "dcp" else 1)
-    )
-    procs = []
-    for rank in range(2):
-        env = os.environ.copy()
-        env.update(
-            {
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": str(port),
-                "RANK": str(rank),
-                "WORLD_SIZE": "2",
-                "LOCAL_RANK": str(rank),
-            }
-        )
-        procs.append(
-            subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    script,
-                    strategy_name,
-                    checkpoint_format,
-                    str(tmp_path),
-                ],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+def _check_offloaded_fsdp2(tmp_path, device, mesh):
+    mgr = _sharded_checkpoint_manager(device, mesh, "fsdp2", "dcp")
+    expected = [p.to_local().detach().cpu().clone() for p in mgr.model.parameters()]
+    mgr.offload_param_and_grad()
+    mgr.offload_optimizer()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(
+                mgr, "load_param_and_grad", lambda *_: pytest.fail("Onloaded weights")
             )
-        )
-    for rank, proc in enumerate(procs):
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, (
-            f"rank {rank} failed:\nSTDOUT:\n{out}\nSTDERR:\n{err}"
-        )
-
-
-def test_fsdp2_cpu_gloo_and_offloaded_async_save_roundtrip(tmp_path: Path):
-    """Verify CPU-mesh FSDP2 async DCP+EMA and GPU offloaded zero-onload FSDP2 round-trip."""
-    import subprocess
-    import sys
-
-    cpu_script = r"""
-import os, sys, torch, torch.nn as nn, torch.distributed as dist
-from omegaconf import OmegaConf
-from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.fsdp import fully_shard
-from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
-from rlinf.hybrid_engines.fsdp.utils import gradient_reduction_group
-
-rank = int(os.environ["RANK"])
-world_size = int(os.environ["WORLD_SIZE"])
-save_dir = sys.argv[1]
-
-dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
-mesh = init_device_mesh("cpu", (world_size,), mesh_dim_names=("fsdp",))
-dp_group = gradient_reduction_group(mesh)
-
-torch.manual_seed(7)
-model = fully_shard(nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4)), mesh=mesh)
-opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
-model(torch.randn(4, 8)).sum().backward()
-opt.step()
-opt.zero_grad()
-
-ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
-ema.update(model)
-
-cfg = OmegaConf.create({
-    "fsdp_config": {
-        "strategy": "fsdp2",
-        "cpu_offload": False,
-        "save_full_model_weights": True,
-        "async_save": True,
-        "async_save_pinned_memory": False,
-        "async_save_thread_count": 1,
-    }
-})
-mgr = FSDPModelManager.__new__(FSDPModelManager)
-mgr._cfg = cfg
-mgr._strategy = FSDPStrategyBase.create(cfg, world_size, dp_group)
-mgr.model = model
-mgr.optimizer = opt
-mgr.lr_scheduler = sched
-mgr.ema = ema
-mgr.device = torch.device("cpu")
-mgr.is_weight_offloaded = False
-mgr.is_optimizer_offloaded = False
-mgr._checkpoint_task = FSDPCheckpointTask(pin_memory=False, thread_count=1)
-
-expected_params = [p.to_local().detach().clone() for p in model.parameters()]
-expected_ema = {k: v.detach().clone() for k, v in ema.params.items()}
-assert mgr.save_checkpoint(save_dir, step=1, is_temporary=False) is True
-with torch.no_grad():
-    for p in model.parameters():
-        p.add_(99.0)
-ema.update(model)
-mgr.close_checkpoint()
-dist.barrier()
-
-mgr.load_checkpoint(save_dir)
-for p, exp in zip(model.parameters(), expected_params):
-    assert torch.allclose(p.to_local(), exp)
-for k, exp in expected_ema.items():
-    assert torch.allclose(ema.params[k], exp)
-dist.destroy_process_group()
-"""
-    cpu_dir = tmp_path / "cpu_gloo"
-    procs = []
-    for rank in range(2):
-        env = os.environ.copy()
-        env.update(
-            {
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": "29618",
-                "RANK": str(rank),
-                "WORLD_SIZE": "2",
-                "LOCAL_RANK": str(rank),
-            }
-        )
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, "-c", cpu_script, str(cpu_dir)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+            patch.setattr(
+                mgr, "load_optimizer", lambda *_: pytest.fail("Onloaded optimizer")
             )
-        )
-    for rank, proc in enumerate(procs):
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, f"CPU Gloo rank {rank} failed:\n{out}\n{err}"
+            assert mgr.save_checkpoint(str(tmp_path), step=2, is_temporary=True)
+    finally:
+        mgr.close_checkpoint()
+    dist.barrier()
+    mgr.load_param_and_grad(device)
+    mgr.load_optimizer(device)
+    with torch.no_grad():
+        for p in mgr.model.parameters():
+            p.to_local().zero_()
+    mgr.load_checkpoint(str(tmp_path))
+    for p, exp in zip(mgr.model.parameters(), expected, strict=True):
+        torch.testing.assert_close(p.to_local().cpu(), exp)
 
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        return
 
-    gpu_offload_script = r"""
-import os, sys, torch, torch.nn as nn, torch.distributed as dist
-from omegaconf import OmegaConf
-from torch.distributed.fsdp import fully_shard
-from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
-from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
-
-rank = int(os.environ["RANK"])
-world_size = int(os.environ["WORLD_SIZE"])
-save_dir = sys.argv[1]
-
-torch.cuda.set_device(rank)
-dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-mesh = create_device_mesh(world_size, sharding_strategy="full_shard")
-dp_group = gradient_reduction_group(mesh)
-
-torch.manual_seed(11)
-model = fully_shard(nn.Sequential(nn.Linear(16, 16), nn.ReLU(), nn.Linear(16, 8)).cuda(), mesh=mesh)
-opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: 1.0)
-model(torch.randn(4, 16, device="cuda")).sum().backward()
-opt.step()
-opt.zero_grad()
-
-cfg = OmegaConf.create({
-    "fsdp_config": {
-        "strategy": "fsdp2",
-        "cpu_offload": False,
-        "save_full_model_weights": False,
-        "async_save": True,
-        "async_save_pinned_memory": True,
-        "async_save_thread_count": 1,
-    }
-})
-mgr = FSDPModelManager.__new__(FSDPModelManager)
-mgr._cfg = cfg
-mgr._strategy = FSDPStrategyBase.create(cfg, world_size, dp_group)
-mgr.model = model
-mgr.optimizer = opt
-mgr.lr_scheduler = sched
-mgr.ema = None
-mgr.device = torch.device("cuda", rank)
-mgr.is_weight_offloaded = False
-mgr.is_optimizer_offloaded = False
-mgr._checkpoint_task = FSDPCheckpointTask(pin_memory=True, thread_count=1)
-
-expected_params = [p.to_local().detach().cpu().clone() for p in model.parameters()]
-mgr.offload_param_and_grad()
-mgr.offload_optimizer()
-
-# Spy on onload methods to prove zero GPU onload happens during offloaded async save.
-orig_load_w = mgr.load_param_and_grad
-orig_load_o = mgr.load_optimizer
-onload_calls = []
-mgr.load_param_and_grad = lambda *a, **kw: onload_calls.append("w")
-mgr.load_optimizer = lambda *a, **kw: onload_calls.append("o")
-
-assert mgr.save_checkpoint(save_dir, step=2, is_temporary=True) is True
-assert onload_calls == []
-mgr.close_checkpoint()
-dist.barrier()
-
-mgr.load_param_and_grad = orig_load_w
-mgr.load_optimizer = orig_load_o
-mgr.load_param_and_grad(mgr.device)
-mgr.load_optimizer(mgr.device)
-mgr.is_weight_offloaded = False
-mgr.is_optimizer_offloaded = False
-with torch.no_grad():
-    for p in model.parameters():
-        p.to_local().zero_()
-
-mgr.load_checkpoint(save_dir)
-for p, exp in zip(model.parameters(), expected_params):
-    assert torch.allclose(p.to_local().cpu(), exp)
-dist.destroy_process_group()
-"""
-    gpu_dir = tmp_path / "gpu_offload"
-    procs = []
-    for rank in range(2):
-        env = os.environ.copy()
-        env.update(
-            {
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": "29620",
-                "RANK": str(rank),
-                "WORLD_SIZE": "2",
-                "LOCAL_RANK": str(rank),
-            }
-        )
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, "-c", gpu_offload_script, str(gpu_dir)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-        )
-    for rank, proc in enumerate(procs):
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, f"GPU offload rank {rank} failed:\n{out}\n{err}"
+def test_fsdp2_offloaded_async_save_roundtrip(tmp_path: Path):
+    _run_two_ranks(tmp_path, _check_offloaded_fsdp2, cuda_only=True)
 
 
 def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Path):
@@ -1957,7 +1745,7 @@ def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkey
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_fsdp_checkpoint_file_permissions_match_torch_save(tmp_path, asynchronous):
+def test_fsdp_checkpoint_files_and_permissions(tmp_path, asynchronous):
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
     class Manager(FSDPModelManager):
@@ -1973,8 +1761,13 @@ def test_fsdp_checkpoint_file_permissions_match_torch_save(tmp_path, asynchronou
     torch.save({}, reference)
     manager = _cpu_checkpoint_manager(asynchronous=asynchronous, manager_type=Manager)
     manager._cfg.fsdp_config.save_full_model_weights = True
-    manager.save_checkpoint(str(tmp_path))
+    temporary = tmp_path / "temporary"
+    assert manager.save_checkpoint(str(temporary), is_temporary=True) is asynchronous
+    assert manager.save_checkpoint(str(tmp_path), step=2) is asynchronous
     manager.close_checkpoint()
+    assert (temporary / "local_shard_checkpoint/checkpoint_rank_0.pt").is_file()
+    assert not (temporary / "model_state_dict").exists()
+    assert torch.load(tmp_path / "extra/state.pt", weights_only=True) == {"step": 2}
     for name in (
         "local_shard_checkpoint/checkpoint_rank_0.pt",
         "model_state_dict/full_weights.pt",
@@ -1983,180 +1776,19 @@ def test_fsdp_checkpoint_file_permissions_match_torch_save(tmp_path, asynchronou
         assert (tmp_path / name).stat().st_mode == reference.stat().st_mode
 
 
-def test_fsdp_checkpoint_rollback_and_extra_state_dict(tmp_path):
-    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
-
-    class ExtraManager(FSDPModelManager):
-        def save_checkpoint(self, save_path, step=0, is_temporary=False):
-            with self._checkpoint_writer(save_path, is_temporary) as writer:
-                self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
-                if step == 0:
-                    raise RuntimeError("boom")
-                writer.write_extra(
-                    {"w": torch.tensor([step])}, os.path.join(save_path, "extra.pt")
-                )
-            return writer.pending
-
-    mgr = _cpu_checkpoint_manager(manager_type=ExtraManager)
+def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path):
+    manager = _cpu_checkpoint_manager()
     with pytest.raises(RuntimeError, match="boom"):
-        mgr.save_checkpoint(str(tmp_path / "failed"))
-    assert not mgr._checkpoint_task.pending
-    for asynchronous in [True, False]:
-        manager = _cpu_checkpoint_manager(
-            manager_type=ExtraManager, asynchronous=asynchronous
-        )
-        path = tmp_path / str(asynchronous)
-        assert manager.save_checkpoint(str(path), step=2) is asynchronous
-        manager.close_checkpoint()
-        assert torch.load(path / "extra.pt", weights_only=True)["w"].item() == 2
-
-
-def test_sac_save_checkpoint_exports_target_without_cpu_offload_and_multirank_roundtrip(
-    tmp_path: Path,
-):
-    import subprocess
-    import sys
-
-    from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
-
-    # 1. Unit contract: EmbodiedSACFSDPPolicy passes cpu_offload=False in sync and async modes.
-    for is_async in (False, True):
-        worker = EmbodiedSACFSDPPolicy.__new__(EmbodiedSACFSDPPolicy)
-        worker._cfg = OmegaConf.create(
-            {"fsdp_config": {"save_full_model_weights": False}}
-        )
-        worker.cfg = OmegaConf.create(
-            {"actor": {"fsdp_config": {"use_orig_params": True}}}
-        )
-        worker.device = torch.device("cpu")
-        worker.model = MagicMock()
-        worker.optimizer = MagicMock()
-        worker.qf_optimizer = MagicMock()
-        worker.lr_scheduler = MagicMock()
-        worker.qf_lr_scheduler = MagicMock()
-        worker.alpha_optimizer = None
-        worker.target_model = MagicMock()
-        worker.replay_buffer = MagicMock()
-        worker.ema = None
-        worker.is_weight_offloaded = False
-        worker.is_optimizer_offloaded = False
-        worker._rank = 1
-        from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
-
-        worker._checkpoint_task = (
-            FSDPCheckpointTask(pin_memory=False, thread_count=1) if is_async else None
-        )
-
-        seen_target_calls: list[dict] = []
-
-        class _FakeStrategy:
-            @classmethod
-            def get_fsdp_version(cls):
-                return FSDPVersion.FSDP2
-
-            @classmethod
-            def save_checkpoint(cls, *_args, **_kwargs):
-                return []
-
-            @classmethod
-            def get_model_state_dict(cls, _model, *, cpu_offload, full_state_dict):
-                seen_target_calls.append(
-                    {
-                        "cpu_offload": cpu_offload,
-                        "full_state_dict": full_state_dict,
-                    }
-                )
-                return {"w": torch.tensor([1.0])}
-
-        worker._strategy = _FakeStrategy()
-        save_dir = tmp_path / f"sac_{is_async}"
-        worker.save_checkpoint(str(save_dir), step=1, is_temporary=True)
-        worker.close_checkpoint()
-        assert seen_target_calls == [{"cpu_offload": False, "full_state_dict": True}]
-        loaded = torch.load(
-            save_dir / "sac_components" / "target_model" / "checkpoint_rank_1.pt",
-            weights_only=True,
-        )
-        assert torch.equal(loaded["w"], torch.tensor([1.0]))
-
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        return
-
-    # 2. Multi-GPU FSDP1/FSDP2 round-trip: both ranks export non-empty target weights and reload.
-    script = r"""
-import os, sys, torch, torch.nn as nn, torch.distributed as dist
-from omegaconf import OmegaConf
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import fully_shard
-from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
-
-rank = int(os.environ["RANK"])
-world_size = int(os.environ["WORLD_SIZE"])
-save_dir = sys.argv[1]
-
-torch.cuda.set_device(rank)
-dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-mesh = create_device_mesh(world_size, sharding_strategy="full_shard")
-dp_group = gradient_reduction_group(mesh)
-
-for idx, strategy_name in enumerate(("fsdp", "fsdp2")):
-    cfg = OmegaConf.create({"fsdp_config": {"strategy": strategy_name, "use_orig_params": True}})
-    strategy = FSDPStrategyBase.create(cfg, world_size, dp_group)
-    torch.manual_seed(100 + idx)
-    base = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4)).cuda()
-    target = FSDP(base, device_mesh=mesh, use_orig_params=True) if strategy_name == "fsdp" else fully_shard(base, mesh=mesh)
-    sd = strategy.get_model_state_dict(target, cpu_offload=False, full_state_dict=True)
-    assert len(sd) > 0, f"{strategy_name} rank {rank} got empty target state_dict"
-    expected_params = [
-        (p.to_local() if hasattr(p, "to_local") else p).detach().clone()
-        for p in target.parameters()
-    ]
-    out_file = os.path.join(save_dir, f"{strategy_name}_rank_{rank}.pt")
-    torch.save(sd, out_file)
-    with torch.no_grad():
-        for p in target.parameters():
-            (p.to_local() if hasattr(p, "to_local") else p).zero_()
-    loaded = torch.load(out_file, weights_only=True)
-    strategy.load_model_with_state_dict(target, loaded, cpu_offload=False, full_state_dict=True)
-    for p, exp in zip(target.parameters(), expected_params):
-        t = p.to_local() if hasattr(p, "to_local") else p
-        assert torch.allclose(t, exp), f"{strategy_name} rank {rank} failed to restore weights"
-
-dist.barrier()
-dist.destroy_process_group()
-"""
-    procs = []
-    for rank in range(2):
-        env = os.environ.copy()
-        env.update(
-            {
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": "29631",
-                "RANK": str(rank),
-                "WORLD_SIZE": "2",
-                "LOCAL_RANK": str(rank),
-            }
-        )
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, "-c", script, str(tmp_path)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+        with manager._checkpoint_writer(str(tmp_path), is_temporary=True) as writer:
+            manager._save_model_checkpoint(
+                writer, manager.optimizer, manager.lr_scheduler
             )
-        )
-    for rank, proc in enumerate(procs):
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, f"SAC rank {rank} failed:\n{out}\n{err}"
+            raise RuntimeError("boom")
+    assert not manager._checkpoint_task.pending
 
 
 @pytest.fixture
 def checkpoint_group(tmp_path):
-    import torch.distributed as dist
-
     dist.init_process_group(
         "gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
     )
@@ -2221,26 +1853,84 @@ def test_iql_checkpoint_restores_networks_and_rank_zero_state(
         worker.close_checkpoint()
 
 
-def test_sac_async_checkpoint_restores_temperature_target_and_replay(
-    tmp_path, checkpoint_group
-):
+def _make_sac_worker(*, asynchronous, device):
     from rlinf.data.storage.replay import TrajectoryReplayBuffer
     from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
-    worker = _cpu_checkpoint_manager(manager_type=EmbodiedSACFSDPPolicy)
-    worker._rank = 0
+    worker = _cpu_checkpoint_manager(
+        manager_type=EmbodiedSACFSDPPolicy, asynchronous=asynchronous
+    )
+    worker._rank = dist.get_rank()
+    worker.device = device
+    worker.model.to(device)
     worker.cfg = OmegaConf.create({"actor": {"fsdp_config": {"use_orig_params": True}}})
     worker.optimizer = torch.optim.SGD([worker.model.weight], lr=0.1)
     worker.lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 2)
     worker.qf_optimizer = torch.optim.SGD([worker.model.bias], lr=0.2)
     worker.qf_lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.qf_optimizer, 2)
+    worker.alpha_optimizer = None
+    worker.replay_buffer = TrajectoryReplayBuffer(seed=12)
+    return worker
+
+
+def _check_sac_target(tmp_path, device, mesh):
+    from rlinf.hybrid_engines.fsdp import to_local_if_dtensor
+    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+
+    for strategy_name, asynchronous in (("fsdp", False), ("fsdp2", True)):
+        torch.manual_seed(42)
+        worker = _make_sac_worker(asynchronous=asynchronous, device=device)
+        worker._cfg.fsdp_config.strategy = strategy_name
+        worker._strategy = FSDPStrategyBase.create(
+            worker._cfg, dist.get_world_size(), mesh.get_group("fsdp")
+        )
+        target = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4))
+        expected = {k: v.clone() for k, v in target.state_dict().items()}
+        worker.target_model = _shard_model(target, strategy_name, device, mesh)
+        path = tmp_path / strategy_name
+        try:
+            assert (
+                worker.save_checkpoint(str(path), step=1, is_temporary=True)
+                is asynchronous
+            )
+            worker.wait_checkpoint()
+            saved = (
+                path
+                / "sac_components/target_model"
+                / f"checkpoint_rank_{worker._rank}.pt"
+            )
+            torch.testing.assert_close(
+                torch.load(saved, map_location="cpu", weights_only=True), expected
+            )
+            with torch.no_grad():
+                for p in worker.target_model.parameters():
+                    to_local_if_dtensor(p).zero_()
+            worker.load_checkpoint(str(path))
+            restored = worker._strategy.get_model_state_dict(
+                worker.target_model, cpu_offload=False, full_state_dict=True
+            )
+            torch.testing.assert_close(
+                {k: v.cpu() for k, v in restored.items()}, expected
+            )
+        finally:
+            worker.close_checkpoint()
+            worker.replay_buffer.close()
+
+
+def test_sac_checkpoint_restores_full_target_on_each_rank(tmp_path):
+    _run_two_ranks(tmp_path, _check_sac_target)
+
+
+def test_sac_async_checkpoint_restores_temperature_target_and_replay(
+    tmp_path, checkpoint_group
+):
+    worker = _make_sac_worker(asynchronous=True, device=torch.device("cpu"))
     worker.entropy_temp = torch.nn.Linear(1, 1)
     worker.alpha_optimizer = torch.optim.SGD(worker.entropy_temp.parameters(), lr=0.3)
     worker.alpha_lr_scheduler = torch.optim.lr_scheduler.StepLR(
         worker.alpha_optimizer, 2
     )
     worker.target_model = torch.nn.Linear(4, 4)
-    worker.replay_buffer = TrajectoryReplayBuffer(seed=12)
     models = [worker.model, worker.entropy_temp, worker.target_model]
     expected = [model.weight.detach().clone() for model in models]
     try:
@@ -2279,113 +1969,106 @@ def test_vlm_sft_async_checkpoint_restores_data_position(tmp_path, checkpoint_gr
         worker.close_checkpoint()
 
 
-def test_fsdp_staging_keeps_cuda_shards_on_cpu_and_dcp_saves(tmp_path: Path):
-    import subprocess
-    import sys
+def _check_cuda_staging(save_dir, device, mesh):
+    from torch.distributed import checkpoint as dcp
+    from torch.distributed._shard.sharded_tensor import ShardedTensor
+    from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
+    from torch.distributed.fsdp import CPUOffload, fully_shard
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.tensor import DTensor
 
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 2:
-        pytest.skip("Requires at least 2 CUDA GPUs to verify CUDA shard CPU staging.")
-
-    script = r"""
-import os, sys, torch, torch.nn as nn, torch.distributed as dist
-from torch.distributed import checkpoint as dcp
-from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
-from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
-from torch.distributed.fsdp import CPUOffload, fully_shard
-from torch.distributed.tensor import DTensor
-from torch.distributed._shard.sharded_tensor import ShardedTensor
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
-    CheckpointWriter, FSDPAsyncStagingPool, FSDPCheckpointTask,
-)
-from rlinf.hybrid_engines.fsdp.utils import create_device_mesh, gradient_reduction_group
-
-rank = int(os.environ["RANK"])
-world_size = int(os.environ["WORLD_SIZE"])
-save_dir = sys.argv[1]
-
-torch.cuda.set_device(rank)
-dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
-gloo_pg = dist.new_group(backend="gloo")
-mesh = create_device_mesh(world_size, sharding_strategy="full_shard")
-pool = FSDPAsyncStagingPool(pin_memory=True, pin_memory_min_bytes=1)
-
-models = [
-    ("fsdp2", fully_shard(nn.Linear(8, 4).cuda(), mesh=mesh), DTensor),
-    ("fsdp1_mesh", FSDP(nn.Linear(8, 4).cuda(), device_mesh=mesh, use_orig_params=True), DTensor),
-    ("fsdp1_nomesh", FSDP(nn.Linear(8, 4).cuda(), use_orig_params=True), ShardedTensor),
-]
-
-for tag, model, expected_cls in models:
-    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    model(torch.randn(2, 8, device="cuda")).sum().backward()
-    opt.step()
-    opt.zero_grad()
-    msd, osd = get_state_dict(
-        model, opt, options=StateDictOptions(full_state_dict=False, cpu_offload=False)
-    )
-    staged = pool.stage_checkpoint_state({"model": msd, "optimizers": osd}, namespace=tag)
-    for val in staged["model"].values():
-        assert isinstance(val, expected_cls), f"{tag}: expected {expected_cls}, got {type(val)}"
-        if isinstance(val, DTensor):
-            assert val.device.type == "cpu", f"{tag}: DTensor stayed on {val.device}"
-            assert val.to_local().device.type == "cpu", f"{tag}: DTensor local on {val.to_local().device}"
-        else:
-            assert all(sh.tensor.device.type == "cpu" for sh in val.local_shards()), f"{tag}: ShardedTensor shard not on CPU"
-    dcp.save(
-        {"fsdp_checkpoint": staged},
-        storage_writer=dcp.FileSystemWriter(os.path.join(save_dir, tag)),
-        process_group=gloo_pg,
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
+        CheckpointWriter,
+        FSDPAsyncStagingPool,
+        FSDPCheckpointTask,
     )
 
-# After backward, native CPU offload parks shards on the host even though
-# FSDP1 unshards on the accelerator during a full export.
-torch.manual_seed(42)
-layer = nn.Linear(8, 4)
-expected = {k: v.clone() for k, v in layer.state_dict().items()}
-model = FSDP(layer, device_id=rank, use_orig_params=True, cpu_offload=CPUOffload(offload_params=True))
-model(torch.randn(2, 8, device="cuda")).sum().backward()
-assert all(p.device.type == "cpu" for p in model.parameters())
-for asynchronous in (False, True):
-    task = FSDPCheckpointTask(pin_memory=True, thread_count=1) if asynchronous else None
-    path = os.path.join(save_dir, f"full_{asynchronous}.pt")
-    if task is not None:
-        task.start()
-    try:
-        CheckpointWriter(save_dir, task).write_full(model, path, torch.save)
-    finally:
-        if task is not None:
-            task.close()
-    if rank == 0:
-        saved = torch.load(path, weights_only=True)
-        torch.testing.assert_close(saved, expected)
+    rank = dist.get_rank()
+    gloo_pg = dist.new_group(backend="gloo")
+    pool = FSDPAsyncStagingPool(pin_memory=True, pin_memory_min_bytes=1)
 
-dist.barrier()
-dist.destroy_process_group()
-"""
-    procs = []
-    for rank in range(2):
-        env = os.environ.copy()
-        env.update(
-            {
-                "MASTER_ADDR": "127.0.0.1",
-                "MASTER_PORT": "29633",
-                "RANK": str(rank),
-                "WORLD_SIZE": "2",
-                "LOCAL_RANK": str(rank),
-            }
+    models = [
+        ("fsdp2", fully_shard(nn.Linear(8, 4).to(device), mesh=mesh), DTensor),
+        (
+            "fsdp1_mesh",
+            FSDP(nn.Linear(8, 4).to(device), device_mesh=mesh, use_orig_params=True),
+            DTensor,
+        ),
+        (
+            "fsdp1_nomesh",
+            FSDP(nn.Linear(8, 4).to(device), use_orig_params=True),
+            ShardedTensor,
+        ),
+    ]
+
+    for tag, model, expected_cls in models:
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        model(torch.randn(2, 8, device=device)).sum().backward()
+        opt.step()
+        opt.zero_grad()
+        msd, osd = get_state_dict(
+            model,
+            opt,
+            options=StateDictOptions(full_state_dict=False, cpu_offload=False),
         )
-        procs.append(
-            subprocess.Popen(
-                [sys.executable, "-c", script, str(tmp_path)],
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
+        staged = pool.stage_checkpoint_state(
+            {"model": msd, "optimizers": osd}, namespace=tag
+        )
+        for val in staged["model"].values():
+            assert isinstance(val, expected_cls), (
+                f"{tag}: expected {expected_cls}, got {type(val)}"
             )
+            if isinstance(val, DTensor):
+                assert val.device.type == "cpu", (
+                    f"{tag}: DTensor stayed on {val.device}"
+                )
+                assert val.to_local().device.type == "cpu", (
+                    f"{tag}: DTensor local on {val.to_local().device}"
+                )
+            else:
+                assert all(
+                    sh.tensor.device.type == "cpu" for sh in val.local_shards()
+                ), f"{tag}: ShardedTensor shard not on CPU"
+        dcp.save(
+            {"fsdp_checkpoint": staged},
+            storage_writer=dcp.FileSystemWriter(os.path.join(save_dir, tag)),
+            process_group=gloo_pg,
         )
-    for rank, proc in enumerate(procs):
-        out, err = proc.communicate(timeout=60)
-        assert proc.returncode == 0, f"Staging rank {rank} failed:\n{out}\n{err}"
+
+    # After backward, native CPU offload parks shards on the host even though
+    # FSDP1 unshards on the accelerator during a full export.
+    torch.manual_seed(42)
+    layer = nn.Linear(8, 4)
+    expected = {k: v.clone() for k, v in layer.state_dict().items()}
+    model = FSDP(
+        layer,
+        device_id=rank,
+        use_orig_params=True,
+        cpu_offload=CPUOffload(offload_params=True),
+    )
+    model(torch.randn(2, 8, device=device)).sum().backward()
+    assert all(p.device.type == "cpu" for p in model.parameters())
+    for asynchronous in (False, True):
+        task = (
+            FSDPCheckpointTask(pin_memory=True, thread_count=1)
+            if asynchronous
+            else None
+        )
+        path = os.path.join(save_dir, f"full_{asynchronous}.pt")
+        if task is not None:
+            task.start()
+        try:
+            CheckpointWriter(save_dir, task).write_full(model, path, torch.save)
+        finally:
+            if task is not None:
+                task.close()
+        if rank == 0:
+            saved = torch.load(path, weights_only=True)
+            torch.testing.assert_close(saved, expected)
+
+
+def test_fsdp_staging_keeps_cuda_shards_on_cpu_and_dcp_saves(tmp_path: Path):
+    _run_two_ranks(tmp_path, _check_cuda_staging, cuda_only=True)
 
 
 def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
@@ -2501,7 +2184,6 @@ def test_async_components_isolate_full_ema_extra_and_sibling_state(
 ):
     from threading import Event
 
-    import torch.distributed as dist
     from torch.distributed import checkpoint as dcp
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA

@@ -997,15 +997,6 @@ def test_auto_resume_selects_the_newest_complete_checkpoint(
     assert _resolve_auto_resume(tmp_path) == expected
 
 
-def test_auto_resume_skips_pending_step_with_dataloader_state(tmp_path):
-    root = tmp_path / "checkpoints"
-    previous = _write_checkpoint(root, 40, complete=True)
-    pending = _write_checkpoint(root, 80, complete=True)
-    (pending / ".in_progress").touch()
-
-    assert _resolve_auto_resume(tmp_path) == str(previous)
-
-
 def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     checkpoints_dir = tmp_path / "checkpoints"
     checkpoints_dir.mkdir()

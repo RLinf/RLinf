@@ -681,25 +681,18 @@ class TestCheckpoint:
         worker._pending_fetch = None
         return worker
 
-    def test_save_then_load_resumes_the_iteration_position(self):
+    def test_save_then_load_resumes_the_iteration_position(self, tmp_path):
         """After a reload, the dataloader continues after the saved batch."""
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            worker = self._make_worker(_cfg(rollout_batch_size=4))
-
-            data_iter = iter(worker.buffer.dataloader)
-            first = next(data_iter)["idx"].tolist()
-            asyncio.run(worker.save_checkpoint(tmp_dir))
-
-            reloaded = self._make_worker(_cfg(rollout_batch_size=4))
-            asyncio.run(reloaded.load_checkpoint(tmp_dir, start_step=1))
-            second = next(iter(reloaded.buffer.dataloader))["idx"].tolist()
-            assert second[0] == first[0] + 4
-
-    def test_save_checkpoint_creates_data_directory(self, tmp_path):
-        worker = self._make_worker(_cfg(rollout_batch_size=4))
         data_dir = tmp_path / "data"
+        worker = self._make_worker(_cfg(rollout_batch_size=4))
+        first = next(iter(worker.buffer.dataloader))["idx"].tolist()
         asyncio.run(worker.save_checkpoint(str(data_dir)))
         assert (data_dir / "data.pt").is_file()
+
+        reloaded = self._make_worker(_cfg(rollout_batch_size=4))
+        asyncio.run(reloaded.load_checkpoint(str(data_dir), start_step=1))
+        second = next(iter(reloaded.buffer.dataloader))["idx"].tolist()
+        assert second[0] == first[0] + 4
 
     def test_missing_state_warns(self):
         """Without data.pt the dataset restarts, with a warning."""
