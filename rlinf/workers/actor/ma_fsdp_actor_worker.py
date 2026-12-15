@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import inspect
 from typing import Any, Optional
 
 import torch
@@ -82,8 +83,11 @@ class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
-    _dummy_visual_row: Optional[
-        tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]
+    _dummy_visual_rows: Optional[
+        dict[
+            tuple[str, ...],
+            tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]],
+        ]
     ] = None
 
     @staticmethod
@@ -102,7 +106,7 @@ class MAFSDPActor(FSDPActor):
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor = None
-        self._dummy_visual_row = None
+        self._dummy_visual_rows = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
@@ -305,55 +309,96 @@ class MAFSDPActor(FSDPActor):
         """Return the underlying HuggingFace module across FSDP1 and FSDP2."""
         return getattr(self.model, "module", self.model)
 
-    def _needs_dummy_visual_row(
+    def _get_rope_index_fn(self) -> Optional[Any]:
+        """Return the model's ``get_rope_index`` callable when present."""
+        base = self._unwrap_hf_model()
+        rope_owner = getattr(base, "model", base)
+        fn = getattr(rope_owner, "get_rope_index", None)
+        return fn if callable(fn) else None
+
+    @staticmethod
+    def _callable_accepts_param(fn: Any, name: str) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            return name in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+    def _accepts_mm_token_type_ids(self) -> bool:
+        """Return True when the model's M-RoPE / forward contract uses ``mm_token_type_ids``."""
+        get_rope_index = self._get_rope_index_fn()
+        if get_rope_index is not None:
+            return self._callable_accepts_param(get_rope_index, "mm_token_type_ids")
+        base = self._unwrap_hf_model()
+        return self._callable_accepts_param(
+            getattr(base, "forward", None), "mm_token_type_ids"
+        )
+
+    def _dummy_visual_modalities(
         self,
         mm_list: Optional[list[Optional[dict[str, Any]]]],
         device: torch.device | str,
-    ) -> bool:
-        """Return True when sibling DP ranks run the sharded visual tower on
-        this micro-batch while this rank has no visual inputs."""
+    ) -> tuple[str, ...]:
+        """Return dummy visual modalities needed so FSDP visual collectives match across DP ranks."""
         if (
             not torch.distributed.is_initialized()
             or torch.distributed.get_world_size() <= 1
         ):
-            return False
+            return ()
         base = self._unwrap_hf_model()
         if not (
             hasattr(base, "visual") or hasattr(getattr(base, "model", None), "visual")
         ):
-            return False
-        local_has_visual = int(
+            return ()
+        local_has_image = int(
             bool(mm_list)
             and any(
-                inputs is not None
-                and ("pixel_values" in inputs or "pixel_values_videos" in inputs)
+                inputs is not None and "pixel_values" in inputs for inputs in mm_list
+            )
+        )
+        local_has_video = int(
+            bool(mm_list)
+            and any(
+                inputs is not None and "pixel_values_videos" in inputs
                 for inputs in mm_list
             )
         )
-        flag = torch.tensor(local_has_visual, dtype=torch.int32, device=device)
+        local_calls = local_has_image + local_has_video
+        max_calls = torch.tensor(local_calls, dtype=torch.int32, device=device)
         torch.distributed.all_reduce(
-            flag, op=torch.distributed.ReduceOp.MAX, group=torch.distributed.group.WORLD
+            max_calls,
+            op=torch.distributed.ReduceOp.MAX,
+            group=torch.distributed.group.WORLD,
         )
-        return bool(flag.item()) and not local_has_visual
+        target_calls = int(max_calls.item())
+        if target_calls == 0 or local_calls >= target_calls:
+            return ()
+        if target_calls == 1:
+            return ("image",)
+        missing: list[str] = []
+        if not local_has_image:
+            missing.append("image")
+        if not local_has_video:
+            missing.append("video")
+        return tuple(missing)
 
     def _build_dummy_visual_row(
         self,
+        modalities: tuple[str, ...] = ("image",),
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Build one minimal 1-image CPU row so FSDP visual collectives match."""
+        """Build one minimal CPU visual row so FSDP visual collectives match."""
         base = self._unwrap_hf_model()
         config = getattr(base, "config", None)
         vcfg = getattr(config, "vision_config", None)
-        image_token_id = getattr(config, "image_token_id", None)
         if (
             vcfg is None
-            or not isinstance(image_token_id, int)
-            or isinstance(image_token_id, bool)
             or not hasattr(vcfg, "spatial_merge_size")
             or not hasattr(vcfg, "patch_size")
         ):
             raise RuntimeError(
                 "Cannot synthesize a dummy visual row for FSDP collective alignment: "
-                "model config lacks image_token_id or Qwen-VL vision_config patch parameters."
+                "model config lacks Qwen-VL vision_config patch parameters."
             )
         merge = int(vcfg.spatial_merge_size)
         patch_size = int(vcfg.patch_size)
@@ -361,22 +406,60 @@ class MAFSDPActor(FSDPActor):
         in_ch = int(getattr(vcfg, "in_channels", getattr(vcfg, "in_chans", 3)))
         num_patches = merge * merge
         patch_dim = in_ch * t_patch * patch_size * patch_size
-        dummy_ids = torch.tensor([image_token_id], dtype=torch.long)
-        dummy_pos = torch.tensor([0], dtype=torch.long)
-        dummy_mm = {
-            "pixel_values": torch.zeros((num_patches, patch_dim), dtype=torch.float32),
-            "image_grid_thw": torch.tensor([[1, merge, merge]], dtype=torch.long),
-            "mm_token_type_ids": torch.tensor([1], dtype=torch.long),
-        }
+        vision_start_id = getattr(config, "vision_start_token_id", None)
+        has_vision_start = isinstance(vision_start_id, int) and not isinstance(
+            vision_start_id, bool
+        )
+
+        token_ids: list[int] = []
+        mm_types: list[int] = []
+        dummy_mm: dict[str, torch.Tensor] = {}
+        for modality in modalities:
+            if modality == "image":
+                token_attr = "image_token_id"
+                pix_key, grid_key, type_id = "pixel_values", "image_grid_thw", 1
+            elif modality == "video":
+                token_attr = "video_token_id"
+                pix_key, grid_key, type_id = "pixel_values_videos", "video_grid_thw", 2
+            else:
+                raise ValueError(f"Unsupported dummy visual modality: {modality!r}")
+            media_token_id = getattr(config, token_attr, None)
+            if not isinstance(media_token_id, int) or isinstance(media_token_id, bool):
+                raise RuntimeError(
+                    "Cannot synthesize a dummy visual row for FSDP collective alignment: "
+                    f"model config lacks integer {token_attr}."
+                )
+            if has_vision_start:
+                token_ids.append(vision_start_id)
+                mm_types.append(0)
+            token_ids.append(media_token_id)
+            mm_types.append(type_id)
+            dummy_mm[pix_key] = torch.zeros(
+                (num_patches, patch_dim), dtype=torch.float32
+            )
+            dummy_mm[grid_key] = torch.tensor([[1, merge, merge]], dtype=torch.long)
+
+        if self._accepts_mm_token_type_ids():
+            dummy_mm["mm_token_type_ids"] = torch.tensor(mm_types, dtype=torch.long)
+        dummy_ids = torch.tensor(token_ids, dtype=torch.long)
+        dummy_pos = torch.arange(len(token_ids), dtype=torch.long)
         return dummy_ids, dummy_pos, dummy_mm
 
     def _get_dummy_visual_row(
-        self, device: torch.device | str
+        self,
+        device: torch.device | str,
+        modalities: tuple[str, ...] = ("image",),
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Return a cached minimal visual row moved to ``device``."""
-        if self._dummy_visual_row is None:
-            self._dummy_visual_row = self._build_dummy_visual_row()
-        ids, pos, mm = self._dummy_visual_row
+        cache = self._dummy_visual_rows
+        if cache is None:
+            cache = {}
+            self._dummy_visual_rows = cache
+        cached = cache.get(modalities)
+        if cached is None:
+            cached = self._build_dummy_visual_row(modalities)
+            cache[modalities] = cached
+        ids, pos, mm = cached
         return (
             ids.to(device),
             pos.to(device),
@@ -398,23 +481,39 @@ class MAFSDPActor(FSDPActor):
         Qwen2.5-VL / Qwen3-VL / Qwen3.5 skip ``compute_3d_position_ids`` when
         2D ``position_ids`` is passed explicitly. In padded mode, returning
         ``None`` lets the model compute exact 3D M-RoPE from ``image_grid_thw``
-        and ``mm_token_type_ids``. In packed mode (``enable_dynamic_batch_size``),
-        stack packed 1D ``text_position_ids`` ahead of per-row 3D M-RoPE indices
-        as shape ``(4, 1, total_len)`` so FlashAttention sequence boundaries and
-        spatial-temporal M-RoPE both stay exact.
+        (and ``mm_token_type_ids`` on ``transformers`` 5.x). In packed mode
+        (``enable_dynamic_batch_size``), stack packed 1D ``text_position_ids``
+        ahead of per-row 3D M-RoPE indices as shape ``(4, 1, total_len)`` so
+        FlashAttention sequence boundaries and spatial-temporal M-RoPE both stay
+        exact.
         """
-        if not multi_modal_inputs or "mm_token_type_ids" not in multi_modal_inputs:
-            return position_ids
-        if (
+        if not multi_modal_inputs or (
             "image_grid_thw" not in multi_modal_inputs
             and "video_grid_thw" not in multi_modal_inputs
         ):
             return position_ids
-        base = self._unwrap_hf_model()
-        rope_owner = getattr(base, "model", base)
-        get_rope_index = getattr(rope_owner, "get_rope_index", None)
-        if not callable(get_rope_index):
+        get_rope_index = self._get_rope_index_fn()
+        if get_rope_index is None:
             return position_ids
+        rope_params = inspect.signature(get_rope_index).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in rope_params.values()
+        )
+        accepts_mm_types = "mm_token_type_ids" in rope_params
+        if accepts_mm_types and "mm_token_type_ids" not in multi_modal_inputs:
+            return position_ids
+        if accepts_mm_types and mm_list is not None:
+            for row_mm in mm_list:
+                if (
+                    row_mm is not None
+                    and ("image_grid_thw" in row_mm or "video_grid_thw" in row_mm)
+                    and "mm_token_type_ids" not in row_mm
+                ):
+                    raise ValueError(
+                        "Multimodal row carries image/video grid metadata without "
+                        "mm_token_type_ids required by get_rope_index()."
+                    )
         if not self.enable_dynamic_batch_size:
             return None
 
@@ -431,13 +530,14 @@ class MAFSDPActor(FSDPActor):
                         "video_grid_thw",
                         "second_per_grid_ts",
                     )
-                    if key in row_mm
+                    if key in row_mm and (has_var_kw or key in rope_params)
                 }
-                rope_kwargs["mm_token_type_ids"] = (
-                    row_mm["mm_token_type_ids"]
-                    .reshape(1, -1)
-                    .to(device=device, dtype=torch.long)
-                )
+                if accepts_mm_types:
+                    rope_kwargs["mm_token_type_ids"] = (
+                        row_mm["mm_token_type_ids"]
+                        .reshape(1, -1)
+                        .to(device=device, dtype=torch.long)
+                    )
                 row_rope, _ = get_rope_index(row_ids.unsqueeze(0), **rope_kwargs)
                 rope_chunks.append(row_rope.to(device=device, dtype=torch.long))
             else:
@@ -465,9 +565,13 @@ class MAFSDPActor(FSDPActor):
         lengths = list(map(len, rows))
         idx_starts, idx_ends = [0] * len(rows), lengths
         raw_mm_list = m_batch.get("multi_modal_inputs")
-        append_dummy_visual = self._needs_dummy_visual_row(raw_mm_list, device)
-        if append_dummy_visual:
-            dummy_ids, dummy_pos, dummy_mm = self._get_dummy_visual_row(device)
+        dummy_modalities = self._dummy_visual_modalities(raw_mm_list, device)
+        dummy_len = 0
+        if dummy_modalities:
+            dummy_ids, dummy_pos, dummy_mm = self._get_dummy_visual_row(
+                device, dummy_modalities
+            )
+            dummy_len = len(dummy_ids)
             model_rows = [*rows, dummy_ids]
             model_positions = [*positions, dummy_pos]
             model_mm_list: Optional[list[Optional[dict[str, Any]]]] = [
@@ -525,16 +629,17 @@ class MAFSDPActor(FSDPActor):
             )
         logits = outputs.logits
         dummy_zero: Optional[torch.Tensor] = None
-        if append_dummy_visual:
+        if dummy_modalities:
             if self.enable_dynamic_batch_size:
                 real_tokens = sum(lengths)
                 dummy_logits = logits[:, real_tokens:, :]
                 logits = logits[:, :real_tokens, :]
                 input_ids = input_ids[:, :real_tokens]
             else:
-                dummy_logits = logits[len(rows) :, :, :]
-                logits = logits[: len(rows), :, :]
-                input_ids = input_ids[: len(rows), :]
+                real_width = max(lengths)
+                dummy_logits = logits[len(rows) :, :dummy_len, :]
+                logits = logits[: len(rows), :real_width, :]
+                input_ids = input_ids[: len(rows), :real_width]
             if torch.is_grad_enabled():
                 dummy_zero = dummy_logits.sum() * 0.0
         logits = logits / self.cfg.algorithm.sampling_params.temperature
