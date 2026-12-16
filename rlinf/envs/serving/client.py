@@ -65,11 +65,27 @@ class _InProcessHTTPClient:
     def transport(self) -> str:
         return "in-process"
 
-    async def get(self, path: str, *, timeout_s: float | None = None) -> Any:
-        coro = self._server._dispatch_local("GET", path, None)
-        if timeout_s is not None:
+    async def _call(
+        self,
+        method: str,
+        path: str,
+        payload: Any,
+        *,
+        timeout_s: float | None,
+    ) -> Any:
+        coro = self._server._dispatch_local(method, path, payload)
+        if timeout_s is None:
+            return await coro
+        try:
             return await asyncio.wait_for(coro, timeout=timeout_s)
-        return await coro
+        except asyncio.TimeoutError as exc:
+            # Normalize asyncio.TimeoutError to built-in TimeoutError on Python 3.10.
+            raise TimeoutError(
+                f"In-process {method} {path} timed out after {timeout_s}s."
+            ) from exc
+
+    async def get(self, path: str, *, timeout_s: float | None = None) -> Any:
+        return await self._call("GET", path, None, timeout_s=timeout_s)
 
     async def post(
         self,
@@ -78,10 +94,7 @@ class _InProcessHTTPClient:
         *,
         timeout_s: float | None = None,
     ) -> Any:
-        coro = self._server._dispatch_local("POST", path, payload)
-        if timeout_s is not None:
-            return await asyncio.wait_for(coro, timeout=timeout_s)
-        return await coro
+        return await self._call("POST", path, payload, timeout_s=timeout_s)
 
     async def close(self) -> None:
         return None
