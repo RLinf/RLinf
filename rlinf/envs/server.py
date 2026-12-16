@@ -81,6 +81,22 @@ logger = logging.getLogger(__name__)
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
 # server event loop stays alive and EnvClient can re-raise KeyboardInterrupt.
 STOPPED_HTTP_STATUS: int = 499
+_RELEASING_LEASE_SENTINEL: str = "__releasing__"
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Publish ``payload`` to ``path`` atomically via a sibling temp file + ``os.replace``."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}-", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps(payload))
+        os.replace(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 async def _await_or_interrupt(awaitable: Any) -> Any:
@@ -502,13 +518,35 @@ class _EnvInspector:
             for f in dataclasses.fields(worker_info):
                 val = getattr(worker_info, f.name)
                 if f.name == "hardware_infos":
-                    if val:
-                        raise RuntimeError(
-                            "Isolated subprocess EnvServer cannot serialize non-empty "
-                            "worker_info.hardware_infos; run real-world hardware envs "
-                            "in the worker's own Python environment or via a resident server."
-                        )
-                    out[f.name] = []
+                    if not val:
+                        out[f.name] = []
+                        continue
+                    from rlinf.scheduler.hardware.hardware import HardwareInfo
+
+                    serialized_hw: list[Any] = []
+                    for item in val:
+                        if (
+                            isinstance(item, HardwareInfo)
+                            and type(item) is not HardwareInfo
+                        ):
+                            raise RuntimeError(
+                                f"Isolated subprocess EnvServer cannot serialize "
+                                f"{type(item).__name__} in worker_info.hardware_infos; "
+                                "run real-world hardware envs in the worker's own Python "
+                                "environment or via a resident server."
+                            )
+                        if dataclasses.is_dataclass(item) and not isinstance(
+                            item, type
+                        ):
+                            serialized_hw.append(dataclasses.asdict(item))
+                        elif isinstance(item, Mapping):
+                            serialized_hw.append(dict(item))
+                        else:
+                            raise RuntimeError(
+                                f"Isolated subprocess EnvServer cannot serialize "
+                                f"{type(item).__name__} in worker_info.hardware_infos."
+                            )
+                    out[f.name] = serialized_hw
                     continue
                 if isinstance(val, (bool, int, float, str, type(None))):
                     out[f.name] = val
@@ -1280,12 +1318,31 @@ class EnvServer:
         if self._is_vector_mode or self._resolve_factory() is not None:
             return 0
         created = 0
-        while len(self._warm_sandboxes) < target:
+        while not self._closed:
+            if self._lease_lock is not None:
+                async with self._lease_lock:
+                    if len(self._warm_sandboxes) >= target:
+                        break
+            elif len(self._warm_sandboxes) >= target:
+                break
             sb = await self._create_sandbox_instance(
                 lease_id=f"warm-{uuid.uuid4().hex[:10]}"
             )
-            self._warm_sandboxes.append(sb)
-            created += 1
+            kept = False
+            if self._lease_lock is not None:
+                async with self._lease_lock:
+                    if not self._closed and len(self._warm_sandboxes) < target:
+                        self._warm_sandboxes.append(sb)
+                        kept = True
+            elif not self._closed and len(self._warm_sandboxes) < target:
+                self._warm_sandboxes.append(sb)
+                kept = True
+            if kept:
+                created += 1
+            else:
+                with contextlib.suppress(Exception):
+                    await sb.close()
+                break
         return created
 
     async def _close_uncommitted_runtime(
@@ -1393,52 +1450,128 @@ class EnvServer:
         if created_sb and sb is not None:
             slot.sandbox = sb
 
-    async def _release_lease_locked(self, lease_id: str) -> int:
-        """Release all slots held by ``lease_id`` (caller holds ``self._lease_lock``)."""
+    def _detach_lease_locked(
+        self, lease_id: str
+    ) -> tuple[
+        int, list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]]
+    ]:
+        """Detach ``lease_id`` and its slot resources synchronously under ``_lease_lock``.
+
+        Slots requiring async teardown (physical ``hold()``, ``close()``, or sandbox
+        reset/close) are held with ``_RELEASING_LEASE_SENTINEL`` until
+        :meth:`_finalize_detached_slots` completes outside ``_lease_lock``.
+        """
         record = self._leases.pop(lease_id, None)
         if record is None:
-            return 0
+            return 0, []
         released = 0
+        work: list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]] = []
         for sid in record.slot_ids:
             slot = self._slots[sid]
             if slot.owner_lease_id != lease_id:
                 continue
-            slot.owner_lease_id = None
             slot.step_count = 0
             slot.last_options = None
             was_forked = slot.is_forked
             slot.is_forked = False
             released += 1
-            if slot.env is not None and _EnvInspector.is_physical(slot.env):
-                hold_fn = _EnvInspector.resolve_method(slot.env, "hold")
+
+            env_to_hold = (
+                slot.env
+                if (slot.env is not None and _EnvInspector.is_physical(slot.env))
+                else None
+            )
+            should_close_env = not self._is_vector_mode and (
+                slot.sandbox is not None or was_forked
+            )
+            env_to_close = slot.env if should_close_env else None
+            if should_close_env:
+                slot.env = None
+            sb = slot.sandbox
+            slot.sandbox = None
+
+            if env_to_hold is not None or env_to_close is not None or sb is not None:
+                slot.owner_lease_id = _RELEASING_LEASE_SENTINEL
+                work.append((slot, env_to_hold, env_to_close, sb, was_forked))
+            else:
+                slot.owner_lease_id = None
+        return released, work
+
+    async def _finalize_one_detached_slot(
+        self,
+        slot: _SlotState,
+        env_to_hold: Any | None,
+        env_to_close: Any | None,
+        sb: Sandbox | None,
+        was_forked: bool,
+    ) -> None:
+        """Run detached slot teardown outside ``_lease_lock``, then clear the sentinel."""
+        try:
+            if env_to_hold is not None:
+                hold_fn = _EnvInspector.resolve_method(env_to_hold, "hold")
                 if callable(hold_fn):
                     with contextlib.suppress(Exception):
-                        await slot.run_sync(hold_fn)
-            if not self._is_vector_mode and (slot.sandbox is not None or was_forked):
-                if slot.env is not None:
-                    close_fn = _EnvInspector.resolve_method(slot.env, "close")
-                    if callable(close_fn):
-                        with contextlib.suppress(Exception):
+                        if inspect.iscoroutinefunction(hold_fn):
+                            await hold_fn()
+                        else:
+                            # Run out-of-band so a wedged step()/reset() on slot.executor
+                            # never blocks physical hold() or unrelated slots.
+                            await asyncio.to_thread(hold_fn)
+            if env_to_close is not None:
+                close_fn = _EnvInspector.resolve_method(env_to_close, "close")
+                if callable(close_fn):
+                    with contextlib.suppress(Exception):
+                        if inspect.iscoroutinefunction(close_fn):
+                            await close_fn()
+                        else:
                             await slot.run_sync(close_fn)
-                    slot.env = None
-            if slot.sandbox is not None:
-                sb = slot.sandbox
-                slot.sandbox = None
+            if sb is not None:
+                recycled = False
                 if (
                     not was_forked
+                    and not self._closed
                     and len(self._warm_sandboxes) < self._warm_size
                     and await sb.health()
                 ):
                     try:
                         await sb.reset()
-                        self._warm_sandboxes.append(sb)
+                        if self._lease_lock is not None:
+                            async with self._lease_lock:
+                                if (
+                                    not self._closed
+                                    and len(self._warm_sandboxes) < self._warm_size
+                                ):
+                                    self._warm_sandboxes.append(sb)
+                                    recycled = True
+                        elif (
+                            not self._closed
+                            and len(self._warm_sandboxes) < self._warm_size
+                        ):
+                            self._warm_sandboxes.append(sb)
+                            recycled = True
                     except Exception:
-                        with contextlib.suppress(Exception):
-                            await sb.close()
-                else:
+                        recycled = False
+                if not recycled:
                     with contextlib.suppress(Exception):
                         await sb.close()
-        return released
+        finally:
+            if self._lease_lock is not None:
+                async with self._lease_lock:
+                    if slot.owner_lease_id == _RELEASING_LEASE_SENTINEL:
+                        slot.owner_lease_id = None
+            elif slot.owner_lease_id == _RELEASING_LEASE_SENTINEL:
+                slot.owner_lease_id = None
+
+    async def _finalize_detached_slots(
+        self,
+        work: list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]],
+    ) -> None:
+        """Complete async teardown for all detached slots concurrently outside ``_lease_lock``."""
+        if not work:
+            return
+        await asyncio.gather(
+            *(self._finalize_one_detached_slot(*item) for item in work)
+        )
 
     async def _reap_expired_leases_loop(self) -> None:
         interval = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
@@ -1447,6 +1580,9 @@ class EnvServer:
             if self._lease_lock is None:
                 continue
             now = time.monotonic()
+            reap_work: list[
+                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
+            ] = []
             async with self._lease_lock:
                 expired = [
                     lid
@@ -1460,7 +1596,10 @@ class EnvServer:
                         lid,
                         self._lease_ttl_s,
                     )
-                    await self._release_lease_locked(lid)
+                    _, work = self._detach_lease_locked(lid)
+                    reap_work.extend(work)
+            if reap_work:
+                await self._finalize_detached_slots(reap_work)
 
     def _resolve_owned_lease_locked(
         self, lease_id: str, slot_id: int | None
@@ -1602,7 +1741,12 @@ class EnvServer:
             "num_envs": self._num_envs,
             "num_slots": self._capacity,
             "capacity": self._capacity,
-            "active_slots": sum(1 for s in self._slots if s.owner_lease_id is not None),
+            "active_slots": sum(
+                1
+                for s in self._slots
+                if s.owner_lease_id is not None
+                and s.owner_lease_id != _RELEASING_LEASE_SENTINEL
+            ),
             "warm_count": len(self._warm_sandboxes),
             "slots": self.slot_descriptors(),
             "methods": sorted(self._allowed_methods),
@@ -1619,7 +1763,12 @@ class EnvServer:
             "episode_id": (active.owner_lease_id or "") if active else "",
             "env_name": self._manifest.name,
             "step_count": active.step_count if active else 0,
-            "active_slots": sum(1 for s in self._slots if s.owner_lease_id is not None),
+            "active_slots": sum(
+                1
+                for s in self._slots
+                if s.owner_lease_id is not None
+                and s.owner_lease_id != _RELEASING_LEASE_SENTINEL
+            ),
         }
 
     async def _handle_reset(self, payload: Any) -> dict[str, Any]:
@@ -1659,78 +1808,87 @@ class EnvServer:
         assert self._lease_lock is not None
         newly_claimed: list[int] = []
         created_lease = False
-        async with self._lease_lock:
-            existing = self._leases.get(lease_id)
-            if existing is not None:
-                if slot_id is not None and existing.slot_ids != [slot_id]:
-                    raise RPCError(
-                        409,
-                        f"Lease {lease_id!r} already owns slots {existing.slot_ids}, "
-                        f"cannot switch to slot {slot_id}.",
-                    )
-                if batch_size is not None and len(existing.slot_ids) != batch_size:
-                    free_ids_now = [
-                        s.slot_id for s in self._slots if s.owner_lease_id is None
-                    ]
-                    if len(free_ids_now) + len(existing.slot_ids) < batch_size:
+        while True:
+            resize_work: list[
+                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
+            ] = []
+            async with self._lease_lock:
+                existing = self._leases.get(lease_id)
+                if existing is not None:
+                    if slot_id is not None and existing.slot_ids != [slot_id]:
                         raise RPCError(
                             409,
-                            f"Cannot resize lease to {batch_size} slot(s): only "
-                            f"{len(free_ids_now) + len(existing.slot_ids)} of "
-                            f"{len(self._slots)} would be available.",
+                            f"Lease {lease_id!r} already owns slots {existing.slot_ids}, "
+                            f"cannot switch to slot {slot_id}.",
                         )
-                    await self._release_lease_locked(lease_id)
-                    existing = None
-            if existing is None:
-                if slot_id is not None:
-                    target_slot = self._slots[slot_id]
-                    if (
-                        target_slot.owner_lease_id is not None
-                        and target_slot.owner_lease_id != lease_id
-                    ):
-                        raise RPCError(
-                            409,
-                            f"Slot {slot_id} is already leased by another client.",
-                        )
-                    chosen_ids = [slot_id]
-                else:
-                    needed = batch_size if batch_size is not None else 1
-                    free_ids = [
-                        s.slot_id for s in self._slots if s.owner_lease_id is None
-                    ]
-                    if len(free_ids) < needed:
-                        raise RPCError(
-                            409,
-                            f"Requested {needed} slot(s) but only {len(free_ids)} of "
-                            f"{len(self._slots)} are free.",
-                        )
-                    chosen_ids = free_ids[:needed]
+                    if batch_size is not None and len(existing.slot_ids) != batch_size:
+                        free_ids_now = [
+                            s.slot_id for s in self._slots if s.owner_lease_id is None
+                        ]
+                        if len(free_ids_now) + len(existing.slot_ids) < batch_size:
+                            raise RPCError(
+                                409,
+                                f"Cannot resize lease to {batch_size} slot(s): only "
+                                f"{len(free_ids_now) + len(existing.slot_ids)} of "
+                                f"{len(self._slots)} would be available.",
+                            )
+                        _, resize_work = self._detach_lease_locked(lease_id)
+                        existing = None
+                if not resize_work:
+                    if existing is None:
+                        if slot_id is not None:
+                            target_slot = self._slots[slot_id]
+                            if (
+                                target_slot.owner_lease_id is not None
+                                and target_slot.owner_lease_id != lease_id
+                            ):
+                                raise RPCError(
+                                    409,
+                                    f"Slot {slot_id} is already leased by another client.",
+                                )
+                            chosen_ids = [slot_id]
+                        else:
+                            needed = batch_size if batch_size is not None else 1
+                            free_ids = [
+                                s.slot_id
+                                for s in self._slots
+                                if s.owner_lease_id is None
+                            ]
+                            if len(free_ids) < needed:
+                                raise RPCError(
+                                    409,
+                                    f"Requested {needed} slot(s) but only {len(free_ids)} of "
+                                    f"{len(self._slots)} are free.",
+                                )
+                            chosen_ids = free_ids[:needed]
 
-                for sid in chosen_ids:
-                    self._slots[sid].owner_lease_id = lease_id
-                newly_claimed = list(chosen_ids)
-                created_lease = True
-                self._lease_gen += 1
-                existing = _LeaseRecord(
-                    lease_id=lease_id,
-                    slot_ids=chosen_ids,
-                    generation=self._lease_gen,
-                    group_id=str(group_id) if group_id is not None else None,
-                    is_batch=(batch_size is not None),
-                )
-                self._leases[lease_id] = existing
-            else:
-                existing.last_heartbeat = time.monotonic()
-                if group_id is not None:
-                    existing.group_id = str(group_id)
-                if batch_size is not None:
-                    existing.is_batch = True
-                elif len(existing.slot_ids) == 1:
-                    existing.is_batch = False
-            lease_gen = existing.generation
-            target_slots = [self._slots[sid] for sid in existing.slot_ids]
-            is_batch_lease = existing.is_batch
-            slot_snapshots = [(s, s.env, s.sandbox) for s in target_slots]
+                        for sid in chosen_ids:
+                            self._slots[sid].owner_lease_id = lease_id
+                        newly_claimed = list(chosen_ids)
+                        created_lease = True
+                        self._lease_gen += 1
+                        existing = _LeaseRecord(
+                            lease_id=lease_id,
+                            slot_ids=chosen_ids,
+                            generation=self._lease_gen,
+                            group_id=str(group_id) if group_id is not None else None,
+                            is_batch=(batch_size is not None),
+                        )
+                        self._leases[lease_id] = existing
+                    else:
+                        existing.last_heartbeat = time.monotonic()
+                        if group_id is not None:
+                            existing.group_id = str(group_id)
+                        if batch_size is not None:
+                            existing.is_batch = True
+                        elif len(existing.slot_ids) == 1:
+                            existing.is_batch = False
+                    lease_gen = existing.generation
+                    target_slots = [self._slots[sid] for sid in existing.slot_ids]
+                    is_batch_lease = existing.is_batch
+                    slot_snapshots = [(s, s.env, s.sandbox) for s in target_slots]
+                    break
+            await self._finalize_detached_slots(resize_work)
 
         try:
             # Construct any missing env/sandbox into local values outside _lease_lock,
@@ -1811,10 +1969,15 @@ class EnvServer:
                 )
         except BaseException:
             if created_lease and newly_claimed:
+                rb_work: list[
+                    tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
+                ] = []
                 async with self._lease_lock:
                     cur = self._leases.get(lease_id)
                     if cur is not None and cur.generation == lease_gen:
-                        await self._release_lease_locked(lease_id)
+                        _, rb_work = self._detach_lease_locked(lease_id)
+                if rb_work:
+                    await self._finalize_detached_slots(rb_work)
             raise
 
         # Re-verify lease ownership in case cancel_group() or TTL reaping revoked
@@ -2155,6 +2318,7 @@ class EnvServer:
                     raise
 
                 # Atomically verify both branch and parent leases before committing.
+                displaced_env: Any | None = None
                 async with self._lease_lock:
                     cur_branch = self._leases.get(b_lease_id)
                     cur_parent = self._leases.get(lease_id)
@@ -2166,6 +2330,8 @@ class EnvServer:
                         and cur_parent.generation == parent_gen
                     )
                     if still_valid:
+                        if b_slot.env is not None and b_slot.env is not b_env:
+                            displaced_env = b_slot.env
                         b_slot.sandbox = b_sb
                         b_slot.env = b_env
                         b_slot.step_count = parent_step_count
@@ -2176,6 +2342,10 @@ class EnvServer:
                             self._allowed_methods.update(
                                 _EnvInspector.collect_methods(b_env)
                             )
+                if displaced_env is not None:
+                    await self._close_uncommitted_runtime(
+                        b_slot, env_obj=displaced_env, sandbox=None
+                    )
                 if not still_valid:
                     await self._close_uncommitted_runtime(
                         b_slot, env_obj=b_env, sandbox=b_sb
@@ -2194,11 +2364,17 @@ class EnvServer:
                     }
                 )
         except BaseException:
+            rb_work: list[
+                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
+            ] = []
             async with self._lease_lock:
                 for b_lid, b_gen, _ in branch_specs:
                     cur = self._leases.get(b_lid)
                     if cur is not None and cur.generation == b_gen:
-                        await self._release_lease_locked(b_lid)
+                        _, work = self._detach_lease_locked(b_lid)
+                        rb_work.extend(work)
+            if rb_work:
+                await self._finalize_detached_slots(rb_work)
             raise
 
         return {"branches": branches_out}
@@ -2350,7 +2526,9 @@ class EnvServer:
         lease_id = str(body.get("lease_id") or "")
         assert self._lease_lock is not None
         async with self._lease_lock:
-            released = await self._release_lease_locked(lease_id)
+            released, work = self._detach_lease_locked(lease_id)
+        if work:
+            await self._finalize_detached_slots(work)
         return {"released": released}
 
     async def _handle_heartbeat(self, payload: Any) -> dict[str, Any]:
@@ -2406,9 +2584,7 @@ class EnvServer:
         tasks = body.get("tasks") or []
         count = int(body.get("count", len(tasks) or self._warm_size))
         target = max(self._warm_size, count)
-        assert self._lease_lock is not None
-        async with self._lease_lock:
-            created = await self._fill_warm_pool(target)
+        created = await self._fill_warm_pool(target)
         return {"warm_count": len(self._warm_sandboxes), "created": created}
 
     async def _handle_cancel_group(self, payload: Any) -> dict[str, Any]:
@@ -2416,12 +2592,19 @@ class EnvServer:
         group_id = str(body.get("group_id") or "")
         assert self._lease_lock is not None
         cancelled = 0
+        cancel_work: list[
+            tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
+        ] = []
         async with self._lease_lock:
             matching = [
                 lid for lid, rec in self._leases.items() if rec.group_id == group_id
             ]
             for lid in matching:
-                cancelled += await self._release_lease_locked(lid)
+                rel, work = self._detach_lease_locked(lid)
+                cancelled += rel
+                cancel_work.extend(work)
+        if cancel_work:
+            await self._finalize_detached_slots(cancel_work)
         return {"cancelled": cancelled}
 
     def _register_routes(self, http: HTTPServer) -> None:
@@ -2906,22 +3089,18 @@ def _run_subprocess_server(spec_path: Path) -> int:
             await server.start()
         except BaseException as exc:
             if ready_path is not None:
-                ready_path.write_text(
-                    json.dumps({"error": repr(exc)}), encoding="utf-8"
-                )
+                _atomic_write_json(ready_path, {"error": repr(exc)})
             raise
         if ready_path is not None:
-            ready_path.write_text(
-                json.dumps(
-                    {
-                        "url": server.url,
-                        "pid": os.getpid(),
-                        "slots": server.slot_descriptors(),
-                        "methods": sorted(server.allowed_methods),
-                        "meta": dict(server.meta),
-                    }
-                ),
-                encoding="utf-8",
+            _atomic_write_json(
+                ready_path,
+                {
+                    "url": server.url,
+                    "pid": os.getpid(),
+                    "slots": server.slot_descriptors(),
+                    "methods": sorted(server.allowed_methods),
+                    "meta": dict(server.meta),
+                },
             )
         if spec.get("announce_banner"):
             sys.stdout.write(

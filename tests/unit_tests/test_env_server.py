@@ -2235,3 +2235,257 @@ def test_build_subprocess_env_activates_venv_and_cli_serve_delegation(
         "env",
         "serve",
     ]
+
+
+def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_none(
+    tmp_path: Path,
+):
+    from rlinf.envs import get_env_cls
+    from rlinf.envs.server import _atomic_write_json, _EnvInspector
+    from rlinf.envs.sim.maniskill.maniskill_offload_env import ManiskillOffloadEnv
+    from rlinf.robotics.discovery.registry import RobotInfo
+    from rlinf.scheduler.hardware import AcceleratorType, HardwareInfo
+    from rlinf.scheduler.manager.worker_manager import WorkerInfo
+
+    # 1. ManiskillOffloadEnv declares explicit forwarding methods discoverable by _EnvInspector (F1).
+    for name in ("reset", "step", "chunk_step", "update_reset_state_ids"):
+        assert name in ManiskillOffloadEnv.__dict__
+    exported = _EnvInspector.collect_class_methods(ManiskillOffloadEnv)
+    assert "update_reset_state_ids" in exported
+    assert "capture_image" in exported
+
+    # 2. serialize_worker_info preserves GPU HardwareInfo and rejects RobotInfo subclasses (F2).
+    gpu_wi = WorkerInfo(
+        address=None,
+        actor_name="env-0",
+        rank=0,
+        group_world_size=1,
+        cluster_node_rank=0,
+        accelerator_type=AcceleratorType.NV_GPU,
+        accelerator_model="NVIDIA_A100",
+        accelerator_rank=0,
+        node_ip="127.0.0.1",
+        node_port=0,
+        available_accelerators=[0],
+        hardware_infos=[HardwareInfo(type="Accelerator", model="NVIDIA_A100")],
+    )
+    serialized = _EnvInspector.serialize_worker_info(gpu_wi)
+    assert serialized is not None
+    assert serialized["hardware_infos"] == [
+        {"type": "Accelerator", "model": "NVIDIA_A100"}
+    ]
+
+    # Also verify live isolated-subprocess launch succeeds with GPU HardwareInfo in WorkerInfo.
+    wrapper_py = tmp_path / "gpu_wi_py"
+    wrapper_py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    wrapper_py.chmod(0o755)
+
+    async def _run_gpu_wi_subprocess():
+        async with EnvServer(
+            CounterEnv,
+            num_envs=1,
+            sandbox=VenvSandbox(python=str(wrapper_py)),
+            shard=ShardConfig(seed_offset=0, total_num_processes=1, worker_info=gpu_wi),
+        ) as srv:
+            async with srv.client() as c:
+                obs, _ = await c.reset(seed=4)
+                assert obs == {"pos": 4}
+
+    asyncio.run(_run_gpu_wi_subprocess())
+
+    robot_wi = WorkerInfo(
+        address=None,
+        actor_name="env-0",
+        rank=0,
+        group_world_size=1,
+        cluster_node_rank=0,
+        accelerator_type=AcceleratorType.NV_GPU,
+        accelerator_model="NVIDIA_A100",
+        accelerator_rank=0,
+        node_ip="127.0.0.1",
+        node_port=0,
+        available_accelerators=[0],
+        hardware_infos=[
+            RobotInfo(type="Robot", model="franka", config={"ip": "1.2.3.4"})
+        ],
+    )
+    with pytest.raises(RuntimeError, match="RobotInfo"):
+        _EnvInspector.serialize_worker_info(robot_wi)
+
+    # 3. get_env_cls("maniskill", None) never raises AttributeError (F7).
+    try:
+        cls = get_env_cls("maniskill", None)
+        assert cls.__name__ == "ManiskillEnv"
+    except ImportError:
+        pass
+
+    # 4. _atomic_write_json publishes cleanly with no leftover temp files (F8).
+    ready_file = tmp_path / "ready.json"
+    _atomic_write_json(ready_file, {"url": "http://127.0.0.1:9000", "slots": []})
+    assert (
+        json.loads(ready_file.read_text(encoding="utf-8"))["url"]
+        == "http://127.0.0.1:9000"
+    )
+    assert [p.name for p in tmp_path.iterdir() if p.name != "gpu_wi_py"] == [
+        "ready.json"
+    ]
+
+
+def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_container(
+    tmp_path: Path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from rlinf.envs._cluster import EnvServerShardWorker
+
+    # 1. TTL expiry on a wedged physical slot runs hold() out-of-band without deadlocking
+    #    unrelated slots or /stop (F3).
+    step_entered = threading.Event()
+    step_release = threading.Event()
+    hold_called = threading.Event()
+
+    class WedgedPhysicalEnv(Env):
+        physical = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"ok": True}, {}
+
+        def step(self, action):
+            if action == "block":
+                step_entered.set()
+                step_release.wait(timeout=5.0)
+            return {"action": action}, 0.0, False, False, {}
+
+        def hold(self) -> None:
+            hold_called.set()
+
+        def request_stop(self) -> None:
+            step_release.set()
+
+    # 2. Tracking session env verifies _handle_fork closes displaced env on reused slot (F4).
+    next_eid = 0
+    closed_eids: list[int] = []
+
+    class TrackingSessionEnv(Env):
+        def __init__(self) -> None:
+            nonlocal next_eid
+            self.eid = next_eid
+            next_eid += 1
+            self.val = 0
+
+        def reset(self, *, seed=None, options=None):
+            del options
+            self.val = int(seed or 0)
+            return {"val": self.val, "eid": self.eid}, {}
+
+        def step(self, action):
+            self.val += int(action)
+            return {"val": self.val}, float(self.val), False, False, {}
+
+        def close(self) -> None:
+            closed_eids.append(self.eid)
+
+    async def _run():
+        # F3: Wedged slot 0 expires while blocked; hold() fires and slot 1 keeps stepping.
+        async with EnvServer(
+            WedgedPhysicalEnv, num_envs=2, lease_ttl_s=0.3
+        ) as phys_srv:
+            async with (
+                EnvClient(phys_srv.url, heartbeat_interval_s=0.0) as c1,
+                EnvClient(phys_srv.url, heartbeat_interval_s=0.05) as c2,
+            ):
+                await c1.reset()
+                await c2.reset()
+                blocked_task = asyncio.create_task(c1.step("block"))
+                await asyncio.to_thread(step_entered.wait, 5.0)
+                assert step_entered.is_set()
+                assert await asyncio.to_thread(hold_called.wait, 3.0)
+                obs2, *_ = await asyncio.wait_for(c2.step("fast"), timeout=2.0)
+                assert obs2 == {"action": "fast"}
+                step_release.set()
+                await asyncio.wait_for(blocked_task, timeout=2.0)
+
+        # F4: _handle_fork closes displaced env on reused slot.
+        closed_eids.clear()
+        async with EnvServer(TrackingSessionEnv, num_envs=2) as track_srv:
+            async with track_srv.client() as c1, track_srv.client() as c2:
+                await c1.reset(seed=1)
+                await c2.reset(seed=2)
+                assert await c2.release() == 1
+                (branch,) = await c1.fork(1)
+                assert 1 in closed_eids
+                await branch.close()
+
+        # F5: Closing intermediate forked branch keeps grandchildren alive and trims root views.
+        async with EnvServer(CounterEnv, num_envs=4) as fork_srv:
+            async with fork_srv.client() as root:
+                await root.reset(seed=10)
+                (b0,) = await root.fork(1)
+                (gc,) = await b0.fork(1)
+                assert b0 in root._child_views and gc in root._child_views
+                await b0.close()
+                assert b0 not in root._child_views
+                obs_gc, *_ = await gc.step(5)
+                assert obs_gc == {"pos": 15}
+                assert gc in root._child_views
+            async with fork_srv.client() as check_c:
+                assert (await check_c.health())["active_slots"] == 0
+
+        # F9: ContainerSandbox.exec() timeout taints the container so health() is False.
+        sb = ContainerSandbox(image="python:3.11-slim")
+        sb._cli = "docker"
+        sb.container_id = "cid-taint"
+        sb.workdir = tmp_path
+        sb._started = True
+        sb._alive = True
+
+        async def _fake_timeout(argv, *, cwd, env, timeout_s=30.0):
+            del argv, cwd, env, timeout_s
+            return ExecResult(exit_code=-9, stdout="", stderr="", timed_out=True)
+
+        monkeypatch.setattr(sb, "run_subprocess_exec", _fake_timeout)
+        res = await sb.exec("sleep 999", timeout_s=0.1)
+        assert res.timed_out is True
+        assert await sb.health() is False
+
+    asyncio.run(_run())
+
+    # F6: EnvServerShardWorker.start_shard() sets per-shard CollectEpisode rank without mutating spec.
+    w = object.__new__(EnvServerShardWorker)
+    w._rank = 2
+    w._world_size = 3
+    w._worker_info = SimpleNamespace(node_ip="127.0.0.1")
+    w._server = None
+    w._loop = None
+    w._thread = None
+    monkeypatch.setattr(
+        EnvServerShardWorker, "has_accelerator", property(lambda _s: False)
+    )
+    spec = {
+        "manifest": EnvManifest(
+            name="shard_rank_test",
+            mode="session",
+            sandbox="venv",
+            loader="test_env_server:CounterEnv",
+        ).to_dict(),
+        "num_envs": 1,
+        "num_slots": 1,
+        "seed_offset": 0,
+        "dir": str(tmp_path),
+        "warm_size": 0,
+        "compression": "none",
+        "device": None,
+        "lease_ttl_s": 30.0,
+        "wrapper_cfg": {"data_collection": {"enabled": False}},
+    }
+    w._shard_spec = spec
+    try:
+        info = w.start_shard()
+        assert info["rank"] == 2
+        assert w._server is not None
+        assert w._server._wrapper_cfg is not None
+        assert w._server._wrapper_cfg["rank"] == 2
+        assert "rank" not in spec["wrapper_cfg"]
+    finally:
+        w.stop_shard()

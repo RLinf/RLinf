@@ -423,6 +423,27 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
             raise RuntimeError(result.get("error", "Unknown offload RPC error"))
         return result.get("data")
 
+    def reset(self, *args, **kwargs):
+        return self._rpc("reset", args=args, kwargs=kwargs)
+
+    def step(self, *args, **kwargs):
+        return self._rpc("step", args=args, kwargs=kwargs)
+
+    def chunk_step(self, chunk_actions):
+        return self._rpc("chunk_step", args=[chunk_actions])
+
+    def update_reset_state_ids(self):
+        return self._rpc("update_reset_state_ids")
+
+    def capture_image(self, infos=None):
+        return self._rpc("capture_image", args=[infos])
+
+    def render(self, info, rew=None):
+        return self._rpc("render", args=[info, rew])
+
+    def sample_action_space(self):
+        return self._rpc("sample_action_space")
+
     def get_wrapper_attr(self, name: str):
         """Resolve attributes for gymnasium wrapper compatibility.
 

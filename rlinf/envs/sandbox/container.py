@@ -83,6 +83,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._cli: str = ""
         self._owns_workdir: bool = False
         self._paused: bool = False
+        self._tainted: bool = False
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -268,6 +269,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._started = True
         self._alive = True
         self._paused = False
+        self._tainted = False
         return self
 
     async def exec(
@@ -296,12 +298,15 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             cwd_in_container=cwd_in_container,
             env=env,
         )
-        return await self.run_subprocess_exec(
+        res = await self.run_subprocess_exec(
             argv,
             cwd=self.workdir,
             env=dict(os.environ),
             timeout_s=timeout_s,
         )
+        if res.timed_out:
+            self._tainted = True
+        return res
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         self._require_alive()
@@ -317,7 +322,12 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         return target.read_bytes()
 
     async def health(self) -> bool:
-        if not self._alive or self.container_id is None or not self._cli:
+        if (
+            not self._alive
+            or self._tainted
+            or self.container_id is None
+            or not self._cli
+        ):
             return False
         rc, stdout, _ = await self._run_cli(
             [self._cli, "inspect", "-f", "{{.State.Running}}", self.container_id]
@@ -362,6 +372,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def close(self) -> None:
         self._alive = False
         self._paused = False
+        self._tainted = False
         cid = self.container_id
         self.container_id = None
         if cid is not None and self._cli:

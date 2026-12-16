@@ -37,6 +37,7 @@ import inspect
 import logging
 import threading
 import uuid
+import weakref
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -97,6 +98,7 @@ class EnvClient(Generic[EnvT]):
             managed_server=None,
             shared_clients=None,
             root_owner=True,
+            root_client=None,
             slot_table=None,
             methods=None,
             meta=None,
@@ -120,6 +122,7 @@ class EnvClient(Generic[EnvT]):
         managed_server: EnvServer | None,
         shared_clients: dict[str, HTTPClient] | None,
         root_owner: bool,
+        root_client: EnvClient[Any] | None,
         slot_table: list[dict[str, Any]] | None,
         methods: frozenset[str] | None,
         meta: dict[str, Any] | None,
@@ -144,7 +147,10 @@ class EnvClient(Generic[EnvT]):
             shared_clients if shared_clients is not None else {}
         )
         self._root_owner: bool = root_owner
-        self._child_views: list[EnvClient[Any]] = []
+        self._root_client: EnvClient[Any] = (
+            self if root_owner or root_client is None else root_client
+        )
+        self._child_views: weakref.WeakSet[EnvClient[Any]] = weakref.WeakSet()
 
         self._slot_table: list[dict[str, Any]] = (
             list(slot_table) if slot_table is not None else []
@@ -186,6 +192,7 @@ class EnvClient(Generic[EnvT]):
             managed_server=server,
             shared_clients=None,
             root_owner=True,
+            root_client=None,
             slot_table=None,
             methods=None,
             meta=None,
@@ -221,6 +228,7 @@ class EnvClient(Generic[EnvT]):
             managed_server=None,
             shared_clients=parent._shared_clients,
             root_owner=False,
+            root_client=parent._root_client,
             slot_table=slot_table,
             methods=parent._methods,
             meta=parent._meta,
@@ -588,7 +596,7 @@ class EnvClient(Generic[EnvT]):
             slot_table=[entry],
             lease_active=False,
         )
-        self._child_views.append(child)
+        self._root_client._child_views.add(child)
         return child
 
     def _candidate_reset_urls(self) -> list[str]:
@@ -834,7 +842,7 @@ class EnvClient(Generic[EnvT]):
                 endpoints=dict(item.get("endpoints") or {}),
             )
             branch._ensure_heartbeat_running()
-            self._child_views.append(branch)
+            self._root_client._child_views.add(branch)
             branches.append(branch)
         return branches
 
@@ -975,6 +983,8 @@ class EnvClient(Generic[EnvT]):
                         await child.close()
                 self._child_views.clear()
                 await self._cleanup_owned_resources()
+            else:
+                self._root_client._child_views.discard(self)
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
@@ -1039,10 +1049,13 @@ class EnvClient(Generic[EnvT]):
                 await self._heartbeat_task
             self._heartbeat_task = None
 
-        for child in list(self._child_views):
-            with contextlib.suppress(Exception):
-                await child.close()
-        self._child_views.clear()
+        if self._root_owner:
+            for child in list(self._child_views):
+                with contextlib.suppress(Exception):
+                    await child.close()
+            self._child_views.clear()
+        else:
+            self._root_client._child_views.discard(self)
 
         if self._lease_active:
             with contextlib.suppress(Exception):

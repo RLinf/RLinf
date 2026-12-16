@@ -69,6 +69,15 @@ class EnvServerShardWorker(Worker):
             if spec.get("device") is not None
             else (self._resolve_http_local_device() if self.has_accelerator else None)
         )
+        raw_wrapper_cfg = spec.get("wrapper_cfg")
+        wrapper_cfg = (
+            {
+                **raw_wrapper_cfg,
+                "rank": raw_wrapper_cfg.get("rank", self._rank),
+            }
+            if isinstance(raw_wrapper_cfg, Mapping)
+            else None
+        )
         server = EnvServer.from_manifest(
             manifest,
             num_envs=int(spec["num_envs"]),
@@ -86,7 +95,7 @@ class EnvServerShardWorker(Worker):
                 seed_offset=base_seed_offset,
                 total_num_processes=total_procs,
                 worker_info=self.worker_info,
-                wrapper_cfg=spec.get("wrapper_cfg"),
+                wrapper_cfg=wrapper_cfg,
             ),
         )
         loop = asyncio.new_event_loop()

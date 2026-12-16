@@ -131,7 +131,7 @@ def get_env_cls(env_type: str, env_cfg=None):
     env_type = SupportedEnvType(env_type)
 
     if env_type == SupportedEnvType.MANISKILL:
-        if env_cfg.get("enable_offload", False):
+        if env_cfg is not None and env_cfg.get("enable_offload", False):
             from rlinf.envs.sim.maniskill.maniskill_offload_env import (
                 ManiskillOffloadEnv,
             )
