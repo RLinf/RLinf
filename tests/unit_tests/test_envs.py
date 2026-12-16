@@ -1117,6 +1117,7 @@ def generate_episode_descriptions(name, info, episodes):
         {
             "path": os.environ.get("PATH", ""),
             "virtual_env": os.environ.get("VIRTUAL_ENV"),
+            "pythonutf8": os.environ.get("PYTHONUTF8"),
             "cwd": os.getcwd(),
         }
     )
@@ -1278,6 +1279,7 @@ def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
     sim_python = _make_fake_sim_python(sim_venv, with_pyvenv_cfg=has_pyvenv)
 
     monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "openpi_venv"))
+    monkeypatch.setenv("PYTHONUTF8", "0")
     monkeypatch.setenv(
         "PATH",
         os.pathsep.join(
@@ -1302,6 +1304,7 @@ def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
 
         child_env = json.loads(obs["task_descriptions"][0])
         assert child_env["path"].split(os.pathsep)[0] == str(sim_python.parent)
+        assert child_env["pythonutf8"] == "1"
         assert Path(child_env["cwd"]) == rmbench_dir.resolve()
         if has_pyvenv:
             assert child_env["virtual_env"] == str(sim_venv)
@@ -1333,9 +1336,34 @@ def test_rmbench_env_sanitizes_sim_env_and_runs_pipe_ipc(
     env.close()
 
 
-def test_rmbench_env_works_with_record_video(tmp_path):
+def test_rmbench_env_works_with_record_video(tmp_path, monkeypatch):
     from rlinf.envs.sim.rmbench.rmbench_env import RMBenchEnv
+    from rlinf.envs.wrappers import record_video as record_video_mod
     from rlinf.envs.wrappers.record_video import RecordVideo
+
+    writers = []
+
+    class _FakeVideoWriter:
+        def __init__(self, path, fps):
+            self.path = Path(path)
+            self.fps = fps
+            self.frames = []
+            self.closed = False
+
+        def append_data(self, frame):
+            self.frames.append(frame)
+
+        def close(self):
+            self.closed = True
+            self.path.write_bytes(b"fake-mp4")
+
+    def _fake_get_writer(path, fps=30, **kwargs):
+        del kwargs
+        writer = _FakeVideoWriter(path, fps)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(record_video_mod.imageio, "get_writer", _fake_get_writer)
 
     rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
     sim_python = _make_fake_sim_python(tmp_path / "sim_venv", with_pyvenv_cfg=True)
@@ -1357,6 +1385,11 @@ def test_rmbench_env_works_with_record_video(tmp_path):
         env.close()
 
     mp4_path = video_dir / "seed_0" / "0.mp4"
+    assert len(writers) == 1
+    assert writers[0].path == mp4_path
+    assert writers[0].fps == 4
+    assert len(writers[0].frames) == 5
+    assert writers[0].closed
     assert mp4_path.is_file() and mp4_path.stat().st_size > 0
 
 
@@ -1432,9 +1465,12 @@ def test_rmbench_env_close_terminates_process_group(
     rmbench_dir = _make_fake_rmbench_checkout(tmp_path / "RMBench")
     pid_file = tmp_path / "grandchild.pid"
     term_file = tmp_path / "grandchild.term"
+    pid_tmp = tmp_path / "grandchild.pid.tmp"
     grandchild_code = (
-        "import signal, sys, time; "
+        "import os, signal, sys, time; "
         f"signal.signal(signal.SIGTERM, lambda *_: (open({str(term_file)!r}, 'w').write('term'), sys.exit(0))); "
+        f"open({str(pid_tmp)!r}, 'w').write(str(os.getpid())); "
+        f"os.replace({str(pid_tmp)!r}, {str(pid_file)!r}); "
         "time.sleep(30)"
     )
     worker_body = "conn.recv()" if worker_exits_early else "time.sleep(30)"
@@ -1442,14 +1478,15 @@ def test_rmbench_env_close_terminates_process_group(
     worker_script.write_text(
         f"""
 from multiprocessing.connection import Connection
+import os
 import subprocess
 import sys
 import time
 
 child = subprocess.Popen([sys.executable, "-c", {grandchild_code!r}])
-with open({str(pid_file)!r}, "w") as handle:
-    handle.write(str(child.pid))
-time.sleep(0.1)
+deadline = time.monotonic() + 5.0
+while not os.path.exists({str(pid_file)!r}) and time.monotonic() < deadline:
+    time.sleep(0.01)
 with Connection(int(sys.argv[3])) as conn:
     conn.send("ready")
     try:

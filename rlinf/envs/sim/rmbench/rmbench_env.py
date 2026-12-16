@@ -111,6 +111,7 @@ class RMBenchEnv:
             env["VIRTUAL_ENV"] = str(sim_python.parent.parent)
         else:
             env.pop("VIRTUAL_ENV", None)
+        env["PYTHONUTF8"] = "1"
         repo_path = str(Path(__file__).resolve().parents[4])
         env["PYTHONPATH"] = os.pathsep.join(
             filter(None, (repo_path, env.get("PYTHONPATH")))

@@ -8366,8 +8366,9 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     from types import ModuleType, SimpleNamespace
 
     import datasets
-    import h5py
     import pyarrow.parquet as pq
+
+    h5py = pytest.importorskip("h5py")
 
     from toolkits.rmbench.prepare_data import CAMERAS, FEATURES, prepare_data
 
