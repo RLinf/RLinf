@@ -21,7 +21,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.distributed.tensor import DTensor
 
-from rlinf.scheduler import CollectiveGroupOptions, Worker
+from rlinf.scheduler import ConnectionOptions, Worker
 
 SendFn = Callable[[Any], Awaitable[None]]
 RecvFn = Callable[[], Awaitable[Any]]
@@ -31,11 +31,11 @@ class WeightSyncer(ABC):
     def __init__(self):
         self._sender_initialized: bool = False
         self._receiver_initialized: bool = False
-        self._comm_options: Optional[CollectiveGroupOptions] = None
+        self._comm_options: Optional[ConnectionOptions] = None
 
     @property
-    def comm_options(self) -> Optional[CollectiveGroupOptions]:
-        """``CollectiveGroupOptions`` to pass to broadcast/send/recv calls
+    def comm_options(self) -> Optional[ConnectionOptions]:
+        """``ConnectionOptions`` to pass to broadcast/send/recv calls
         performed during weight sync. Populated by :meth:`create` from the
         ``use_ring_sync``, ``nccl_max_ctas`` and ``nccl_min_ctas`` keys on
         the weight syncer config; ``None`` if every option is at its default
@@ -144,17 +144,17 @@ class WeightSyncer(ABC):
     @staticmethod
     def _build_comm_options(
         config: DictConfig,
-    ) -> Optional[CollectiveGroupOptions]:
-        """Build ``CollectiveGroupOptions`` from the weight syncer config.
+    ) -> Optional[ConnectionOptions]:
+        """Build ``ConnectionOptions`` from the weight syncer config.
 
         Reads three top-level keys (all optional, all default to the equivalent
-        of the underlying ``CollectiveGroupOptions`` default):
+        of the underlying ``ConnectionOptions`` default):
 
         - ``use_ring_sync`` (bool): route the broadcast through the ring
           algorithm (one cross-group hop + parallel fan-out from the first
-          receiver) by setting ``CollectiveGroupOptions.use_ring_broadcast``.
+          receiver) by setting ``ConnectionOptions.use_ring_broadcast``.
         - ``nccl_max_ctas`` / ``nccl_min_ctas`` (int): forwarded to
-          ``CollectiveGroupOptions.accel_max_ctas`` / ``accel_min_ctas`` to
+          ``ConnectionOptions.accel_max_ctas`` / ``accel_min_ctas`` to
           cap how much GPU SM resource NCCL consumes during weight sync.
         """
         use_ring = OmegaConf.select(config, "use_ring_sync", default=False)
@@ -162,7 +162,7 @@ class WeightSyncer(ABC):
         min_ctas = OmegaConf.select(config, "nccl_min_ctas", default=None)
         if not use_ring and max_ctas is None and min_ctas is None:
             return None
-        return CollectiveGroupOptions(
+        return ConnectionOptions(
             use_ring_broadcast=bool(use_ring),
             accel_max_ctas=max_ctas,
             accel_min_ctas=min_ctas,

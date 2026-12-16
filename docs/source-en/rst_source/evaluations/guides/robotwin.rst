@@ -180,6 +180,8 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       The default placement runs eight rollout and eight environment workers on GPUs 0–7, one worker per GPU, so each GPU hosts 8 of the 64 environments; this fits 40 GB cards. The 64-seed results in :doc:`../../examples/embodied/lingbotvlav2` used four GPUs with 16 environments per worker, which you get by passing ``cluster.component_placement.rollout=0-3`` and ``cluster.component_placement.env=0-3``. Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package.
 
+      For an SFT checkpoint, follow :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`.
+
 .. note::
 
    **Memory & full-seed coverage:** Most default configs run ``total_num_envs: 128`` (``64`` for LingbotVLA 2.0), and ``use_fixed_reset_state_ids: True`` evaluates that many of the 150–320 task seeds.
@@ -224,7 +226,10 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0 (released / PPO)
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0 (SFT)
 
    If ``evaluations/robotwin/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs defining ``rollout.model``. The bundled ``eval_seeds.json`` covers **22 tasks**; to evaluate a training-only config, adapt it per :doc:`../reference/configuration`.
 
@@ -344,6 +349,6 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - GPU out of memory
      - Set ``env.eval.enable_offload: True`` and ``rollout.enable_offload: True``, or lower ``env.eval.total_num_envs``.
    * - Incomplete seed coverage
-     - Default 128 envs with ``use_fixed_reset_state_ids: True`` covers only a subset of seeds; see :ref:`Evaluation Configuration <robotwin-eval-config>`.
+     - Fixed reset states cover a subset of seeds. See :ref:`Evaluation Configuration <robotwin-eval-config>`.
    * - EGL rendering errors
      - ``rlinf eval`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.

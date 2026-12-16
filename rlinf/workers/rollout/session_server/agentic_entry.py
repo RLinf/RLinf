@@ -90,8 +90,8 @@ _REPORTED_HISTORY_LIMIT = 4096
 class AgenticHttpResponse:
     """Pure-Python HTTP response returned by :class:`AgenticEntry`.
 
-    ``http_server.py`` converts this into a FastAPI ``JSONResponse`` or
-    ``Response``, keeping :class:`AgenticEntry` free of FastAPI imports.
+    ``http_server.py`` converts this into an ``aiohttp.web`` response or
+    structured payload for :class:`HTTPServer`.
     """
 
     status_code: int

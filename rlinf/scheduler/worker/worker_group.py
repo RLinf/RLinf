@@ -104,6 +104,11 @@ class WorkerGroupFuncExecutionError(RuntimeError):
             for rank, error in last_errors.items()
             if rank in failed_ranks
         }
+        self.last_exceptions: dict[int, BaseException] = {
+            rank: error
+            for rank, error in last_errors.items()
+            if rank in failed_ranks and isinstance(error, BaseException)
+        }
         details = ", ".join(
             (
                 f"rank={rank} restarts={self.restart_counts.get(rank, 0)} "
@@ -161,6 +166,7 @@ class WorkerGroup(Generic[WorkerClsType]):
 
         self._data_io_ranks = None
         self._http_server = None
+        self._http_server_loop = None
         self._http_server_thread = None
         self._http_server_host = None
         self._http_server_port = None
@@ -194,6 +200,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             "_inflight_results_lock",
             "_recovery_state_lock",
             "_http_server",
+            "_http_server_loop",
             "_http_server_thread",
             "_inflight_results",
             "_active_recovery_ranks",
@@ -214,6 +221,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._inflight_results_lock = threading.RLock()
         self._recovery_state_lock = threading.Lock()
         self._http_server = None
+        self._http_server_loop = None
         self._http_server_thread = None
         self._inflight_results = {}
         self._active_recovery_ranks = set()
@@ -1719,8 +1727,9 @@ class WorkerGroup(Generic[WorkerClsType]):
                 known_ranks = list(self._placements_by_rank)
             if already_shut_down and not workers_to_shutdown and not http_running:
                 return
-            self._shutdown_workers(workers_to_shutdown, clear_auto_recovery=True)
-            self._clear_dead_ranks_auto_recovery(known_ranks)
+            if ray.is_initialized():
+                self._shutdown_workers(workers_to_shutdown, clear_auto_recovery=True)
+                self._clear_dead_ranks_auto_recovery(known_ranks)
         emit_scheduler_trace(
             "group_shutdown",
             group_name=self._worker_group_name,
@@ -2091,14 +2100,15 @@ class WorkerGroup(Generic[WorkerClsType]):
         port: Optional[int] = None,
         path: str = "/call",
     ) -> HttpServerInfo:
-        """Start a Flask HTTP server that dispatches registered worker functions."""
+        """Start an :class:`HTTPServer` that dispatches registered worker functions."""
         if self._http_server is not None:
             raise RuntimeError(
                 f"HTTP server for worker group {self._worker_group_name} is already running."
             )
 
-        from flask import Flask, request
-        from werkzeug.serving import make_server
+        from aiohttp import web
+
+        from ..connection import HTTPServer
 
         self._http_registered_functions = self._worker_cls.get_public_worker_methods()
         if not self._http_registered_functions:
@@ -2107,32 +2117,54 @@ class WorkerGroup(Generic[WorkerClsType]):
             )
 
         normalized_path = path if path.startswith("/") else f"/{path}"
-        self_ref = self
-        app = Flask(f"{self._worker_group_name}_http_server")
+        server = HTTPServer(host=host, port=0 if port is None else port)
 
-        @app.post(normalized_path)
-        def handle_call():
-            payload = request.get_json(force=True, silent=False)
-            return self_ref._handle_http_call(payload)
+        @server.post(normalized_path)
+        async def handle_call(payload):
+            response_payload, status_code = await asyncio.to_thread(
+                self._handle_http_call, payload
+            )
+            if status_code == 200:
+                return response_payload
+            return web.json_response(response_payload, status=status_code)
 
-        @app.get("/healthz")
+        @server.get("/healthz")
         def healthz():
             return {
                 "status": "ok",
-                "worker_group": self_ref._worker_group_name,
-                "registered_functions": sorted(
-                    self_ref._http_registered_functions.keys()
-                ),
+                "worker_group": self._worker_group_name,
+                "registered_functions": sorted(self._http_registered_functions.keys()),
             }
 
-        server = make_server(host, 0 if port is None else port, app, threaded=False)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
+
+        def _run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            loop_ready.set()
+            loop.run_forever()
+            loop.close()
+
+        thread = threading.Thread(
+            target=_run_loop,
+            name=f"{self._worker_group_name}_http_server",
+            daemon=True,
+        )
         thread.start()
+        loop_ready.wait()
+
+        try:
+            asyncio.run_coroutine_threadsafe(server.start(), loop).result(timeout=30)
+        except BaseException:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            raise
 
         self._http_server = server
+        self._http_server_loop = loop
         self._http_server_thread = thread
         self._http_server_host = host
-        self._http_server_port = server.server_port
+        self._http_server_port = server.port
         self._http_server_path = normalized_path
         current_node_address = ray.util.get_node_ip_address()
 
@@ -2241,19 +2273,29 @@ class WorkerGroup(Generic[WorkerClsType]):
         return response_payload, status_code
 
     def stop_http_server(self):
-        """Stop the Flask HTTP server."""
-        if self._http_server is None:
+        """Stop the worker group's :class:`HTTPServer`."""
+        server = self._http_server
+        loop = self._http_server_loop
+        thread = self._http_server_thread
+        if server is None:
             return
 
-        self._http_server.shutdown()
-        if self._http_server_thread is not None:
-            self._http_server_thread.join(timeout=5)
-
         self._http_server = None
+        self._http_server_loop = None
         self._http_server_thread = None
         self._http_server_host = None
         self._http_server_port = None
         self._http_registered_functions = {}
+
+        if loop is not None and not loop.is_closed():
+            try:
+                asyncio.run_coroutine_threadsafe(server.close(), loop).result(
+                    timeout=10
+                )
+            finally:
+                loop.call_soon_threadsafe(loop.stop)
+        if thread is not None:
+            thread.join(timeout=5)
 
 
 class HiddenWorkerGroupFunc:

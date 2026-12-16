@@ -421,20 +421,25 @@ class SessionServerWorker(Worker):
         self._fatal_error = None
         if self._http_server is None:
             self._setup_http_routes()
-        http_task = asyncio.create_task(self._run_http_server())
-        self._http_server_task = http_task
+        http_server = self._http_server
         try:
-            await self._wait_until_serving()
-        except BaseException:
-            self._http_server_task = None
-            http_server = self._http_server
+            await http_server.start()
+        except BaseException as exc:
+            err = RuntimeError(
+                f"session server {self._server_index} failed to start on "
+                f"{self._host}:{self._port}: {exc}"
+            )
+            self._serve_error = err
+            self._serve_ended = True
             self._http_server = None
-            if http_server is not None:
-                http_server.should_exit = True
-            if not http_task.done():
-                http_task.cancel()
-            await asyncio.gather(http_task, return_exceptions=True)
-            raise
+            try:
+                await http_server.close()
+            except BaseException:
+                pass
+            raise err from exc
+        if http_server.port:
+            self._port = http_server.port
+        self._http_server_task = asyncio.create_task(self._wait_http_server_loop())
         self.log_info(
             f"Session server {self._server_index} serving on {self._host}:{self._port}"
         )
@@ -739,20 +744,10 @@ class SessionServerWorker(Worker):
         if self._fatal_error is not None:
             raise self._fatal_error
 
-    async def _run_http_server(self) -> None:
-        """Run uvicorn, turning its process-exit startup failures into errors."""
+    async def _wait_http_server_loop(self) -> None:
+        """Stay pending until :meth:`stop` or :meth:`_fail_serving` cancels the server."""
         try:
-            await self._http_server.serve()
-        except SystemExit as exc:
-            err = RuntimeError(
-                f"session server {self._server_index} failed to start on "
-                f"{self._host}:{self._port} (see the uvicorn error above)"
-            )
-            self._serve_error = err
-            raise err from exc
-        except BaseException as exc:
-            self._serve_error = exc
-            raise
+            await asyncio.Event().wait()
         finally:
             self._serve_ended = True
 
@@ -795,10 +790,11 @@ class SessionServerWorker(Worker):
             self._http_server_task = None
             self._http_server = None
             try:
+                if http_task is not None and not http_task.done():
+                    http_task.cancel()
+                    await asyncio.gather(http_task, return_exceptions=True)
                 if http_server is not None:
-                    http_server.should_exit = True
-                if http_task is not None:
-                    await http_task
+                    await http_server.close()
             except BaseException as exc:
                 self.log_error(f"Failed stopping HTTP server: {exc!r}")
                 if first_error is None:
@@ -827,20 +823,6 @@ class SessionServerWorker(Worker):
 
         if first_error is not None:
             raise first_error
-
-    async def _wait_until_serving(self) -> None:
-        """Wait until the HTTP server accepts connections.
-
-        Raises when serving ends before that, chaining serve()'s exception
-        if it had one.
-        """
-        while self._http_server is None or not self._http_server.started:
-            if self._serve_ended:
-                raise RuntimeError(
-                    f"session server {self._server_index} stopped serving "
-                    f"before accepting connections on {self._host}:{self._port}"
-                ) from self._serve_error
-            await asyncio.sleep(0.05)
 
     def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
         host = self._host
@@ -877,8 +859,8 @@ class SessionServerWorker(Worker):
         if self._fatal_error is None:
             self._fatal_error = RuntimeError(f"{context} failed: {exc!r}")
         self.log_error(f"{context} failed ({exc!r}); stopping the session server.")
-        if self._http_server is not None:
-            self._http_server.should_exit = True
+        if self._http_server_task is not None and not self._http_server_task.done():
+            self._http_server_task.cancel()
         if (
             self._channel_server_task is not None
             and not self._channel_server_task.done()
