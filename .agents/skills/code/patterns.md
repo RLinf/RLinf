@@ -52,7 +52,7 @@ Flag model-specific preprocessing in a generic worker, env-specific logic in a r
 Expect:
 
 - One responsibility and one stable name per class or function, and one name per concept across code, config, and docs.
-- Minimal, intuitive public APIs: expose only caller-facing choices, keep internal buffer sizes, byte thresholds, and implementation tuning knobs private with sensible defaults, and unify one operation across payload types and sync/async handlers rather than splitting per-format methods.
+- Minimal, intuitive public APIs: judge from a first-time caller's perspective—expose only caller-facing choices, keep internal buffer sizes, byte thresholds, and implementation tuning knobs private with sensible defaults, and unify one operation across payload types and sync/async handlers rather than splitting per-format methods.
 - Object-oriented code: a function that acts on a class's state is a method of that class, and one that does not use `self` is a `@staticmethod`. Module-level functions belong in utility modules.
 - Callers that drive a component through its declared interface. If the interface cannot express what a caller needs, the interface is extended.
 - Explicit ownership and lifecycle: one owner per resource, a defined create, start, and stop order, idempotent cleanup, and rollback on partial failure.
@@ -70,7 +70,13 @@ Flag:
 
 ### Fix at the owning layer
 
-Expect a fix in the layer that owns the invariant, so every consumer benefits. Flag a fix at the one call site that surfaced the bug, a `# noqa` that silences a linter instead of fixing what it reports, and a workaround in a model for a bug in shared code.
+Expect a fix in the layer that owns the invariant, so every consumer benefits. When a module accumulates repeated edge-case patches or defensive workarounds, step back and fix the underlying abstraction, ownership, or protocol boundary instead of stacking another patch.
+
+Flag:
+
+- A fix at the one call site that surfaced the bug, or repeated symptom patches layered over a flawed design.
+- Brittle string parsing, error-message substring matching, magic-prefix checks, or ad-hoc heuristics where an explicit data structure, enum, protocol field, or existing authoritative parser applies.
+- A `# noqa` that silences a linter instead of fixing what it reports, or a workaround in a model for a bug in shared code.
 
 ### No unnecessary protection code
 
@@ -85,6 +91,7 @@ Flag:
 - Retries, sleeps, or fallbacks for failures the PR never demonstrates.
 - Runtime safety nets, polling/retry loops, background daemon sweep threads, or extra locks/tracking sets added so non-canonical or invalid callers (such as non-owner handles mutating lifecycle state, or contradictory policies racing on the same resource) can limp along instead of enforcing a single-owner contract at the API boundary and failing fast.
 - Cascading defensive bypass flags (`ignore_*`, `skip_*`, `allow_*`) piled onto internal helpers because an earlier runtime guard falsely rejected a legitimate caller; step back and simplify the ownership or lock boundary instead.
+- Artificial sandbox restrictions or mandatory type-registration boilerplate on internal framework paths (such as rejecting fallback serialization of custom Python objects in a training framework); keep the fast path automatic and fall back cleanly for uncommon inputs.
 
 ### Keep the common path direct
 
@@ -107,7 +114,7 @@ Simulators, robot SDKs, and model-specific packages are imported inside the func
 - Logging uses `self.log_info`, `self.log_warning`, and `self.log_error` in a `Worker`, and `rlinf.utils.logging.get_logger()` elsewhere. Product code has no `print`.
 - Accelerator code uses `self.torch_platform` (or `Worker.torch_platform`), not `torch.cuda`.
 - Public APIs have type hints, accepted input types, return types, and short Google-style docstrings.
-- Comments are sparse and direct. Module docstrings state the module's responsibility, not negative dependency lists or internal mechanics. Comments state contracts, invariants, ownership, and non-obvious reasons; they do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix.
+- Comments are sparse and direct. Module docstrings state the module's responsibility, not negative dependency lists or internal mechanics. Comments state contracts, invariants, ownership, and non-obvious reasons; they do not narrate the code, repeat the signature, hedge with defensive disclaimers, or tell the history of a fix. On core hot paths and multi-stage routines (send/recv, codec loops, handshakes, cross-device IPC/barriers), include brief phase comments stating what each block does, its routing conditions, and lifecycle or concurrency invariants.
 - Assertion and exception messages say what was expected and what was found.
 - New files carry `# Copyright <current year> The RLinf Authors.`; moved or renamed files keep their year, and vendored files keep their upstream header.
 - Every added or refactored product file, class, function, method, field, compat alias, and config key has a non-test caller or consumer (unless it is a documented public API or registry entry). No commented-out code, debug output, or copied legacy helpers stay behind.
