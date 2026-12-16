@@ -13,18 +13,14 @@
 # limitations under the License.
 
 
+from typing import Optional
+
 from omegaconf import DictConfig
 
 from rlinf.scheduler import Worker
-from rlinf.scheduler.dynamic_scheduler.manager import (
-    ComponentManager,
-    create_component_manager,
-)
-from rlinf.scheduler.dynamic_scheduler.utils import (
-    get_global_scheduer_state,
-    set_global_scheduer_state,
-)
 from rlinf.utils.placement import ComponentPlacement
+from rlinf.workers.dynamic_scheduler.manager import ComponentManager
+from rlinf.workers.dynamic_scheduler.utils import DynamicSchedulerState
 
 
 class SchedulerWorker(Worker):
@@ -34,14 +30,18 @@ class SchedulerWorker(Worker):
         self,
         config: DictConfig,
         component_placement: ComponentPlacement,
-        workflow: list[str] = ["rollout", "inference", "actor"],
+        workflow: Optional[list[str]] = None,
     ):
         """Initialize the SchedulerWorker."""
         super().__init__()
         self.cfg = config
         self.component_placement = component_placement
         self.components = self.component_placement.components
-        self.workflow = workflow
+        self.workflow = (
+            list(workflow)
+            if workflow is not None
+            else ["rollout", "inference", "actor"]
+        )
 
         assert self.cfg.rollout.rollout_backend in ["sglang", "vllm"], (
             "only sglang and vllm are supported for dynamic scheduler"
@@ -73,16 +73,17 @@ class SchedulerWorker(Worker):
         for component in self.components:
             if component == "reward":
                 continue
-            self.component_managers[component] = create_component_manager(
-                component, component_manager_kwargs
+            self.component_managers[component] = ComponentManager.create(
+                component, **component_manager_kwargs
             )
 
-        set_global_scheduer_state(
+        self.scheduler_state = DynamicSchedulerState(
             self.cfg,
             self.component_placement._cluster_num_gpus,
             self.component_managers,
         )
-        self.scheduler_state = get_global_scheduer_state()
+        for manager in self.component_managers.values():
+            manager.bind_scheduler_state(self.scheduler_state)
 
     async def schedule(self):
         """Run the scheduler."""

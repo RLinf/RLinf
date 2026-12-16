@@ -20,7 +20,7 @@ from omegaconf import DictConfig
 
 if TYPE_CHECKING:
     from rlinf.data.schema.reasoning_requests import SeqGroupInfo
-    from rlinf.scheduler.dynamic_scheduler.manager import ComponentManager
+    from rlinf.workers.dynamic_scheduler.manager import ComponentManager
 
 
 def get_valid_dp_sizes(cfg, total_gpus, model_parallel_size_with_cp) -> list[int]:
@@ -99,7 +99,7 @@ class RolloutScheduleInfo:
     action: RolloutAction = RolloutAction.Default
 
 
-class _DynamicSchedulerState:
+class DynamicSchedulerState:
     """GPU resource state and components' state."""
 
     def __init__(
@@ -131,7 +131,10 @@ class _DynamicSchedulerState:
 
     def update(self, component: str, released_gpu_num: int, incremental_gpu_num: int):
         """Update current state."""
-        assert released_gpu_num == 0 or incremental_gpu_num == 0
+        assert released_gpu_num == 0 or incremental_gpu_num == 0, (
+            f"Expected at most one of released_gpu_num ({released_gpu_num}) or "
+            f"incremental_gpu_num ({incremental_gpu_num}) to be non-zero."
+        )
         self.available_gpu_num += released_gpu_num - incremental_gpu_num
         self.components_instance_num[component] = self.component_managers[
             component
@@ -142,21 +145,3 @@ class _DynamicSchedulerState:
 
     def get_component_model_parallel_size(self, component: str):
         return self.components_model_parallel_size[component]
-
-
-DynamicSchedulerState = None
-
-
-def set_global_scheduer_state(
-    cfg: DictConfig, total_gpus: int, component_managers: dict[str, "ComponentManager"]
-):
-    """Set DynamicSchedulerState."""
-    global DynamicSchedulerState
-    DynamicSchedulerState = _DynamicSchedulerState(cfg, total_gpus, component_managers)
-
-
-def get_global_scheduer_state() -> _DynamicSchedulerState:
-    """Get DynamicSchedulerState."""
-    global DynamicSchedulerState
-    assert DynamicSchedulerState is not None
-    return DynamicSchedulerState
