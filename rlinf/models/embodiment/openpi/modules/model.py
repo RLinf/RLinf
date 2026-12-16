@@ -274,7 +274,12 @@ def preprocess_observation(
 
                     # Random rotation (-5 to 5 degrees)
                     angle = torch.rand(1, generator=rng).item() * 10 - 5
-                    aug_image = TF.rotate(aug_image, angle, fill=0)
+                    aug_image = TF.rotate(
+                        aug_image,
+                        angle,
+                        interpolation=TF.InterpolationMode.BILINEAR,
+                        fill=0,
+                    )
 
                 # Color jitter
                 # Simulate augmax ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5)

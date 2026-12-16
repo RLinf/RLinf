@@ -30,7 +30,11 @@ from rlinf.scheduler import WorkerGroupFuncResult as Handle
 from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
-from rlinf.utils.runner_utils import check_progress, local_mkdir_safe
+from rlinf.utils.runner_utils import (
+    check_progress,
+    cleanup_old_checkpoints,
+    local_mkdir_safe,
+)
 from rlinf.utils.timers import Timer
 
 if typing.TYPE_CHECKING:
@@ -408,6 +412,12 @@ class ReasoningRunner:
             if os.path.exists(dataloader_tmp_path):
                 os.remove(dataloader_tmp_path)
             raise
+
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_steps},
+        )
 
     def _set_max_steps(self):
         self.num_steps_per_epoch = len(self.train_dataloader)

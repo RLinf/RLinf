@@ -1,8 +1,12 @@
 model_type: lingbotvlav2
+# Rollout and evaluation defaults; training configs override these when needed.
+precision: bf16
 num_action_chunks: 50
 action_dim: 14
 is_lora: false
 num_steps: 10
+# Keep the default rollout batch shape compatible with SFT evaluation configs.
+forward_micro_batch_size: 1
 noise_level: 0.3
 add_value_head: true
 value_type: chunk_level

@@ -513,6 +513,7 @@ class RoboTwinEnv(gym.Env):
 
     def _init_reset_state_ids(self):
         seeds_path = self.cfg.get("seeds_path", None)
+        using_bundled_seeds = seeds_path is None
         if seeds_path is None:
             # Seed lists ship with RLinf, so a config can leave seeds_path unset.
             is_eval = self.cfg.get("is_eval", False)
@@ -521,7 +522,12 @@ class RoboTwinEnv(gym.Env):
         if os.path.exists(seeds_path):
             with open(seeds_path, "r") as f:
                 data = json.load(f)
-            success_seeds = data[self.task_name].get("success_seeds", None)
+            task_entry = (
+                data.get(self.task_name, {})
+                if using_bundled_seeds
+                else data[self.task_name]
+            )
+            success_seeds = task_entry.get("success_seeds", None)
             if success_seeds is not None:
                 success_seeds = torch.as_tensor(success_seeds, dtype=torch.long)
                 self.success_seeds = partition_success_seeds(

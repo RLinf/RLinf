@@ -24,17 +24,11 @@ Rollout 后端与服务
 
       以异步 HTTP 方式对接外部或远程推理服务。
 
-   .. grid-item-card:: Session Server
-      :link: ../session_server
-      :link-type: doc
-
-      在 rollout 节点上收集 Agent 轨迹，提供 SGLang 路由与 OpenAI chat completions 接口。
-
    .. grid-item-card:: PhyAI 具身推理后端
       :link: phyai
       :link-type: doc
 
-      在 LIBERO 上用 CUDA Graph 与 FlashInfer 加速 OpenPI π₀.₅ PPO Rollout。
+      使用 PhyAI 加速 LIBERO 上 π₀.₅ 的 policy 推理，支持 PPO 训练和独立 HTTP 服务评测。
 
    .. grid-item-card:: ApxInf 具身评测后端
       :link: ../apxinf
@@ -48,6 +42,5 @@ Rollout 后端与服务
    SGLang 与 vLLM 版本选择 <../version>
    SGLang 服务与路由 <../sglang_server>
    异步 HTTP 推理客户端 <../inference_http_client>
-   Session Server <../session_server>
    PhyAI 具身推理后端 <phyai>
    ApxInf 具身评测后端 <../apxinf>

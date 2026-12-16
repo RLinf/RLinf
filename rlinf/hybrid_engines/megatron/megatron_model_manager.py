@@ -318,6 +318,11 @@ class MegatronModelManager:
         self.is_running = True
 
         self.is_dedicated_critic_model = self._cfg.get("use_critic_model", False)
+        self.lm_head_chunk_size = (
+            0
+            if self.is_dedicated_critic_model
+            else self._cfg.model.get("lm_head_chunk_size", 0)
+        )
 
         self.is_weight_offloaded = False
         self.is_grad_offloaded = False
@@ -477,6 +482,17 @@ class MegatronModelManager:
         ddp_config.finalize()
 
         # Get Megatron Model
+        if self.lm_head_chunk_size and not self.is_dedicated_critic_model:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            def prepare(models):
+                for m in models:
+                    install_chunked_projection(m, bridge=True)
+                return models
+
+            self.provider.register_pre_wrap_hook(prepare)
         with _bridge_shared_embeddings():
             model = self.provider.provide_distributed_model(ddp_config=ddp_config)
         if self.trains_mtp:
@@ -565,6 +581,12 @@ class MegatronModelManager:
                 weight_init=self._cfg.get("value_head_init", "normal"),
                 init_std=self._cfg.model.get("init_method_std", 0.02),
             )
+        elif self.lm_head_chunk_size and post_process:
+            from rlinf.hybrid_engines.megatron.output_projection import (
+                install_chunked_projection,
+            )
+
+            install_chunked_projection(model)
 
         return model
 
@@ -763,6 +785,48 @@ class MegatronModelManager:
             return [extract_module(self.model)]
 
     @staticmethod
+    def _chunked_model_forward(
+        model,
+        *,
+        input_ids,
+        attention_mask,
+        position_ids,
+        packed_seq_params,
+        label,
+        label_mask,
+        temperature,
+        chunk_size,
+        calculate_entropy,
+        model_forward_kwargs,
+    ):
+        from rlinf.hybrid_engines.megatron.output_projection import chunked_scoring
+
+        ddp_config = getattr(model, "ddp_config", None)
+        need_dummy_grad = (
+            bool(ddp_config.overlap_grad_reduce) if ddp_config is not None else True
+        )
+        with chunked_scoring(
+            unwrap_model(model),
+            labels=label,
+            label_mask=label_mask,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            calculate_entropy=calculate_entropy,
+            need_dummy_grad=need_dummy_grad,
+        ) as captured:
+            scores = model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                packed_seq_params=packed_seq_params,
+                **model_forward_kwargs,
+            )
+        output = {"log_probs": scores.squeeze(-1).contiguous()}
+        if calculate_entropy:
+            output["entropy"] = captured["entropy"].detach().contiguous()
+        return output
+
+    @staticmethod
     def custom_forward(
         model,
         input_ids,
@@ -780,6 +844,8 @@ class MegatronModelManager:
         packed_seq_params: Optional[PackedSeqParams] = None,
         mtp_labels: Optional[torch.Tensor] = None,
         mtp_loss_mask: Optional[torch.Tensor] = None,
+        lm_head_chunk_size: int = 0,
+        calculate_entropy: bool = False,
         **model_forward_kwargs,
     ):
         """Default forward pass for GPT models with optional sequence packing."""
@@ -791,6 +857,28 @@ class MegatronModelManager:
                 model_forward_kwargs["labels"] = mtp_labels
                 if mtp_loss_mask is not None:
                     model_forward_kwargs["loss_mask"] = mtp_loss_mask.float()
+            if lm_head_chunk_size and post_process:
+                if (
+                    logits_processor_args is None
+                    or "label" not in logits_processor_args
+                    or "label_mask" not in logits_processor_args
+                ):
+                    raise ValueError(
+                        "Chunked LM head requires label and label_mask in logits_processor_args"
+                    )
+                return MegatronModelManager._chunked_model_forward(
+                    model,
+                    input_ids=input_ids.contiguous(),
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    packed_seq_params=packed_seq_params,
+                    label=logits_processor_args["label"],
+                    label_mask=logits_processor_args["label_mask"],
+                    temperature=temperature,
+                    chunk_size=lm_head_chunk_size,
+                    calculate_entropy=calculate_entropy,
+                    model_forward_kwargs=model_forward_kwargs,
+                )
             output = model(
                 input_ids=input_ids.contiguous(),
                 attention_mask=attention_mask,
@@ -835,6 +923,51 @@ class MegatronModelManager:
                 )
                 model_attention_mask = None
             input_ids_rmpad = input_ids_rmpad.contiguous()
+            if lm_head_chunk_size and post_process:
+                if (
+                    logits_processor_args is None
+                    or "label" not in logits_processor_args
+                    or "label_mask" not in logits_processor_args
+                ):
+                    raise ValueError(
+                        "Chunked LM head requires label and label_mask in logits_processor_args"
+                    )
+                packed_label = preprocess_packed_seqs(
+                    logits_processor_args["label"],
+                    attention_mask,
+                    pre_process=True,
+                    padding_seqlen=padding_seqlen,
+                )[0]
+                packed_label_mask = preprocess_packed_seqs(
+                    logits_processor_args["label_mask"],
+                    attention_mask,
+                    pre_process=True,
+                    padding_seqlen=padding_seqlen,
+                )[0]
+                output_dict = MegatronModelManager._chunked_model_forward(
+                    model,
+                    input_ids=input_ids_rmpad,
+                    attention_mask=model_attention_mask,
+                    position_ids=position_ids,
+                    packed_seq_params=packed_seq_params,
+                    label=packed_label,
+                    label_mask=packed_label_mask,
+                    temperature=temperature,
+                    chunk_size=lm_head_chunk_size,
+                    calculate_entropy=calculate_entropy,
+                    model_forward_kwargs=model_forward_kwargs,
+                )
+                return {
+                    k: postprocess_packed_seqs(
+                        v,
+                        packed_seq_params,
+                        attention_mask,
+                        batch_size,
+                        seq_len,
+                        post_process=post_process,
+                    )
+                    for k, v in output_dict.items()
+                }
             output_orig = model(
                 input_ids=input_ids_rmpad,
                 attention_mask=model_attention_mask,
@@ -876,6 +1009,8 @@ class MegatronModelManager:
                     post_process=post_process,
                 )
         else:
+            if lm_head_chunk_size:
+                raise ValueError("Chunked LM head requires pack_seqs=True")
             batch_size, sequence_length = attention_mask.shape
             # if keep_left_padding is True, we will handle new_input_ids of all pp stages
             new_input_ids, new_attention_mask, new_position_ids = remove_left_padding(

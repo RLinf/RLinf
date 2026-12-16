@@ -6,12 +6,12 @@ Start from the launch command you just ran and work inward in three steps: where
 1. From a Launch Command to the Repository
 ------------------------------------------
 
-Every RLinf run follows the same pattern: pick a launcher and a YAML config name, optionally override keys on the CLI, and inspect results under ``logs/``.
+Every RLinf run follows the same pattern: pick a subcommand (``rlinf train``, ``rlinf eval``, or ``rlinf collect``) and a recipe name, optionally override Hydra keys on the CLI, and inspect results under ``logs/``.
 
 .. raw:: html
 
    <div style="margin: 1rem 0 1.25rem 0;">
-     <svg viewBox="0 0 920 198" width="100%" role="img" aria-label="Anatomy of an RLinf launch command mapped to examples/, rlinf/, logs/, and toolkits/" style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
+     <svg viewBox="0 0 920 198" width="100%" role="img" aria-label="Anatomy of an rlinf CLI launch command mapped to examples/, rlinf/, logs/, and toolkits/" style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
        <defs>
          <marker id="w3-pur-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
@@ -20,23 +20,22 @@ Every RLinf run follows the same pattern: pick a launcher and a YAML config name
 
        <!-- Command bar -->
        <rect x="16" y="10" width="888" height="44" rx="10" fill="var(--rlinf-code-bg, #f8fafc)" stroke="var(--rlinf-border-strong, #cbd5e1)" stroke-width="1.5"/>
-       <text x="36" y="37" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" fill="var(--pst-color-text-muted, #64748b)">bash</text>
-       <rect x="78" y="18" width="322" height="28" rx="6" fill="rgba(124,58,237,0.12)"/>
-       <text x="239" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">examples/embodiment/run_embodiment.sh</text>
-       <rect x="410" y="18" width="166" height="28" rx="6" fill="rgba(59,130,246,0.12)"/>
-       <text x="493" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="#3b82f6">maniskill_ppo_mlp</text>
-       <rect x="586" y="18" width="300" height="28" rx="6" fill="rgba(16,185,129,0.12)"/>
-       <text x="736" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="12.5" font-weight="700" fill="#10b981">actor.model.model_path=...</text>
+       <rect x="44" y="18" width="176" height="28" rx="6" fill="rgba(124,58,237,0.12)"/>
+       <text x="132" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">rlinf train</text>
+       <rect x="236" y="18" width="236" height="28" rx="6" fill="rgba(59,130,246,0.12)"/>
+       <text x="354" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#3b82f6">maniskill_ppo_mlp</text>
+       <rect x="488" y="18" width="388" height="28" rx="6" fill="rgba(16,185,129,0.12)"/>
+       <text x="682" y="37" text-anchor="middle" font-family="var(--pst-font-family-monospace,monospace)" font-size="13" font-weight="700" fill="#10b981">env.train.total_num_envs=64</text>
 
        <!-- Command part captions -->
-       <text x="239" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">▲ Launcher script</text>
-       <text x="493" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3b82f6">▲ YAML config name</text>
-       <text x="736" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#10b981">▲ Hydra CLI override</text>
+       <text x="132" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-primary, #6d28d9)">▲ Unified CLI (train / eval / collect)</text>
+       <text x="354" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#3b82f6">▲ Recipe name (or local YAML)</text>
+       <text x="682" y="72" text-anchor="middle" font-size="10.5" font-weight="600" fill="#10b981">▲ Hydra CLI override</text>
 
        <!-- 4 Folder cards -->
        <rect x="16" y="96" width="206" height="86" rx="12" fill="var(--rlinf-surface, #ffffff)" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.6"/>
        <text x="32" y="124" font-size="13" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">examples/ · evaluations/</text>
-       <text x="32" y="146" font-size="11.5" fill="var(--pst-color-text-muted, #64748b)">Launchers &amp; Hydra YAMLs</text>
+       <text x="32" y="146" font-size="11.5" fill="var(--pst-color-text-muted, #64748b)">Recipes &amp; Hydra YAMLs</text>
        <text x="32" y="166" font-size="11" fill="var(--pst-color-text-muted, #64748b)">Train &amp; eval configs</text>
 
        <line x1="222" y1="139" x2="244" y2="139" stroke="var(--pst-color-primary, #6d28d9)" stroke-width="1.8" marker-end="url(#w3-pur-en)"/>
@@ -202,12 +201,12 @@ RLinf ships built-in runners for sync/async embodied RL, reasoning, agents, SFT,
 3. Core Abstractions: Hardware, Robotics & Registries
 -----------------------------------------------------
 
-The same color-coded workers map onto any hardware topology through ``cluster.component_placement``—from one shared GPU to eight accelerator vendors and physical robot hosts. On real robots, modular parts snap into one Robot object with a single read/write API shared across self-check, data collection, online RL, and real-world evaluation.
+The same color-coded workers map onto any hardware topology through ``cluster.component_placement``—from one shared GPU to nine accelerator vendors and physical robot hosts. On real robots, modular parts snap into one Robot object with a single read/write API shared across self-check, data collection, online RL, and real-world evaluation.
 
 .. raw:: html
 
    <div style="margin: 1.25rem 0;">
-     <svg viewBox="0 0 920 308" width="100%" role="img" aria-label="Left: Hardware placement across GPUs, 8 accelerators, and robot hosts. Right: Modular robotics parts snapping into one Robot API." style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
+     <svg viewBox="0 0 920 340" width="100%" role="img" aria-label="Left: Hardware placement across GPUs, 9 accelerators, and robot hosts. Right: Modular robotics parts snapping into one Robot API." style="display:block;max-width:920px;margin:0 auto;background:transparent;font-family:var(--pst-font-family-base,Inter,sans-serif);">
        <defs>
          <marker id="w2-pur-en" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
            <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="var(--pst-color-primary, #6d28d9)"/>
@@ -260,29 +259,32 @@ The same color-coded workers map onto any hardware topology through ``cluster.co
 
        <!-- Hardware Abstraction Rail -->
        <rect x="16" y="220" width="416" height="24" rx="12" fill="var(--rlinf-nav-active-bg, rgba(109,40,217,0.12))"/>
-       <text x="224" y="236" text-anchor="middle" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">Hardware Layer  ·  8 Accelerator Backends</text>
+       <text x="224" y="236" text-anchor="middle" font-size="11" font-weight="700" fill="var(--pst-color-primary, #6d28d9)">Hardware Layer  ·  9 Accelerator Backends</text>
 
-       <!-- 8 Vendor Pills (2 rows of 4) -->
-       <rect x="16" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="65" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">NVIDIA CUDA</text>
-       <rect x="122" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="171" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">AMD ROCm</text>
-       <rect x="228" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="277" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Ascend CANN</text>
-       <rect x="334" y="252" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="383" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MUSA</text>
+       <!-- 9 Vendor Pills (3 rows of 3) -->
+       <rect x="16" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">NVIDIA CUDA</text>
+       <rect x="158" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">AMD ROCm</text>
+       <rect x="300" y="252" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="267" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Ascend CANN</text>
 
-       <rect x="16" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="65" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Intel XPU</text>
-       <rect x="122" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="171" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Kunlunxin</text>
-       <rect x="228" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="277" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MetaX</text>
-       <rect x="334" y="280" width="98" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
-       <text x="383" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Biren</text>
+       <rect x="16" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MUSA</text>
+       <rect x="158" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Intel XPU</text>
+       <rect x="300" y="280" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="295" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Kunlunxin</text>
+
+       <rect x="16" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="82" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">MetaX</text>
+       <rect x="158" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="224" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Biren</text>
+       <rect x="300" y="308" width="132" height="22" rx="6" fill="var(--rlinf-surface, #ffffff)" stroke="var(--rlinf-border, #e2e8f0)"/>
+       <text x="366" y="323" text-anchor="middle" font-size="10.5" font-weight="600" fill="var(--pst-color-text-base, #0f172a)">Iluvatar</text>
 
        <!-- Center Divider -->
-       <line x1="460" y1="16" x2="460" y2="298" stroke="var(--rlinf-border, #e2e8f0)" stroke-width="1.5" stroke-dasharray="4 4"/>
+       <line x1="460" y1="16" x2="460" y2="330" stroke="var(--rlinf-border, #e2e8f0)" stroke-width="1.5" stroke-dasharray="4 4"/>
 
        <!-- RIGHT PANEL: Robotics Composable Bricks -->
        <text x="488" y="22" font-size="13.5" font-weight="700" fill="var(--pst-color-text-base, #0f172a)">Robotics Composable Interface</text>

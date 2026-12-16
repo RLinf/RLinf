@@ -22,12 +22,30 @@ produces one sequence — the layout the agent loop's
 ``get_rollout_result`` produced on the channel path.
 """
 
-from typing import Any
+from typing import Any, Callable, Optional
 
-from rlinf.data.schema.reasoning_results import DynamicRolloutResult
-from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+from omegaconf import DictConfig, OmegaConf
 
-__all__ = ["assemble_group_payload", "verify_group_assembly"]
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupDelivery,
+    RolloutResult,
+)
+from rlinf.scheduler import Channel
+from rlinf.workers.rollout.session_server.multimodal_assembly import (
+    assemble_multimodal_trajectory,
+)
+from rlinf.workers.rollout.session_server.payload import (
+    GroupPayload,
+    PayloadPart,
+    payload_channel_for,
+)
+
+__all__ = [
+    "assemble_group_payload",
+    "receive_rollout_result",
+    "verify_group_assembly",
+]
 
 # Compared against the agent-side reference, field by field. The version
 # fields stay out: the reference carries None for them (the agent never saw
@@ -47,24 +65,46 @@ _COMPARED_FIELDS = (
 
 
 def assemble_group_payload(
-    payload: GroupPayload, return_logprobs: bool
+    payload: GroupPayload,
+    return_logprobs: bool,
+    *,
+    expect_topk: bool = False,
+    processor: Any = None,
+    processor_factory: Optional[Callable[[], Any]] = None,
+    response_budget: Optional[int] = None,
+    pixel_dtype: Optional[str] = None,
 ) -> DynamicRolloutResult:
     """Assemble one group's parts into a `DynamicRolloutResult`.
 
-    One sequence per generate call: the sequence's input is the call's
-    input ids followed by the kept part of its output, its logprobs and
-    length fields sliced the same way, its reward the trajectory's reward
-    from the finalize part, and its weight versions the call's
-    `version_start` and `weight_version`. A turn the agent declared
-    continuous with its predecessor stays its own sequence; continuity is
-    only re-checked, not merged. A structurally inconsistent payload fails
-    an assert instead of assembling wrong training data.
+    For token-ID payloads, produces one sequence per generate call: the
+    sequence's input is the call's input ids followed by the kept part of its
+    output, its logprobs and length fields sliced the same way, its reward the
+    trajectory's reward from the finalize part, and its weight versions the
+    call's ``version_start`` and ``weight_version``.
+
+    When a group carries multimodal / text-mode ``delta_text`` parts,
+    delegates per-trajectory folding to
+    :func:`~rlinf.workers.rollout.session_server.multimodal_assembly.assemble_multimodal_trajectory`
+    to produce one episode sequence per trajectory with a multi-turn
+    ``response_mask``, concatenated ``multi_modal_inputs``, and aligned
+    ``rollout_logprobs``.
 
     Args:
         payload: The group's emitted container: the per-turn parts and the
             finalize part.
         return_logprobs: Whether the result must carry per-token logprobs;
             the parts must then have recorded them.
+        expect_topk: Whether the result must carry per-token top-K candidate
+            ids and logprobs; when False, top-K fields are still assembled if
+            recorded consistently across all trained turns.
+        processor: HuggingFace multimodal processor used to tokenize
+            incremental ``delta_text`` / ``image_data`` turns on read-side
+            assembly.
+        response_budget: Optional episode token budget forwarded to
+            ``IncrementalEpisodeTokens`` when assembling multimodal turns
+            (``None`` keeps replay unbounded).
+        pixel_dtype: Optional target dtype precision for assembled
+            ``pixel_values`` tensors.
 
     Returns:
         The assembled result, without group identity — the caller sets it
@@ -92,13 +132,19 @@ def assemble_group_payload(
     for part in parts:
         turns_by_traj.setdefault(part.traj_index, []).append(part)
 
+    any_multimodal = any(part.delta_text is not None for part in parts)
+
     idx_to_traj: list[int] = []
     prompt_lengths: list[int] = []
     response_lengths: list[int] = []
     input_ids: list[list[int]] = []
-    rollout_logprobs = None
-    if return_logprobs:
-        rollout_logprobs = []
+    rollout_logprobs = [] if return_logprobs else None
+    rollout_topk_ids: Optional[list[list[list[int]]]] = [] if expect_topk else None
+    rollout_topk_logprobs: Optional[list[list[list[float]]]] = (
+        [] if expect_topk else None
+    )
+    response_mask: Optional[list[list[bool]]] = [] if any_multimodal else None
+    multi_modal_inputs: list[Optional[dict[str, Any]]] = []
     is_end: list[bool] = []
     rewards: list[Any] = []
     version_start: list[int] = []
@@ -129,7 +175,80 @@ def assemble_group_payload(
             f"extra_fields_train names: {sorted(names)} vs "
             f"{sorted(declared_fields)}"
         )
+        traj_is_multimodal = any(part.delta_text is not None for part in traj_parts)
         trained_turns = [part for part in traj_parts if part.turn_index not in dropped]
+        if traj_is_multimodal:
+            if any(part.delta_text is None for part in traj_parts):
+                raise ValueError(
+                    f"trajectory {traj_index} of group {payload.group_id} mixes "
+                    "multimodal delta_text turns with token-ID turns"
+                )
+            for dropped_index in sorted(dropped):
+                if int(dropped_index) < len(traj_parts) - 1:
+                    raise ValueError(
+                        f"trajectory {traj_index} of group {payload.group_id} "
+                        f"dropped non-final turn {dropped_index} in stateless "
+                        "multimodal mode"
+                    )
+            if not trained_turns:
+                continue
+            is_tito_traj = bool(trained_turns[0].input_ids)
+            needs_processor = (not is_tito_traj) or any(
+                bool(part.image_data) for part in trained_turns
+            )
+            if needs_processor and processor is None and processor_factory is not None:
+                processor = processor_factory()
+            seq = assemble_multimodal_trajectory(
+                payload.group_id,
+                traj_index,
+                trained_turns,
+                kept_lens,
+                ended,
+                finalize.rewards[traj_index],
+                return_logprobs,
+                processor,
+                response_budget=response_budget,
+                pixel_dtype=pixel_dtype,
+                expect_topk=rollout_topk_ids is not None,
+            )
+            for name, values in traj_fields.items():
+                assert len(values) == 1, (
+                    f"extra_fields_train {name!r} of multimodal trajectory "
+                    f"{traj_index} in group {payload.group_id} covers "
+                    f"{len(values)} sequences, expected 1"
+                )
+                extra_fields_train.setdefault(name, []).append(values[0])
+            idx_to_traj.append(traj_index)
+            input_ids.append(seq["input_ids"])
+            prompt_lengths.append(seq["prompt_length"])
+            response_lengths.append(seq["response_length"])
+            assert response_mask is not None
+            response_mask.append(seq["response_mask"])
+            if return_logprobs:
+                assert rollout_logprobs is not None
+                rollout_logprobs.append(seq["rollout_logprobs"])
+            if seq["rollout_topk_ids"] is not None:
+                if rollout_topk_ids is None:
+                    assert len(idx_to_traj) == 1, (
+                        f"group {payload.group_id} has inconsistent topk_ids "
+                        "presence across trajectories"
+                    )
+                    rollout_topk_ids = []
+                    rollout_topk_logprobs = []
+                assert rollout_topk_logprobs is not None
+                rollout_topk_ids.append(seq["rollout_topk_ids"])
+                rollout_topk_logprobs.append(seq["rollout_topk_logprobs"])
+            elif rollout_topk_ids is not None:
+                raise AssertionError(
+                    f"trajectory {traj_index} of group {payload.group_id} is "
+                    "missing topk_ids / topk_logprobs"
+                )
+            multi_modal_inputs.append(seq["multi_modal_inputs"])
+            is_end.append(seq["is_end"])
+            rewards.append(seq["reward"])
+            version_start.append(seq["version_start"])
+            version_end.append(seq["version_end"])
+            continue
         for name, values in traj_fields.items():
             assert len(values) == len(trained_turns), (
                 f"extra_fields_train {name!r} of trajectory {traj_index} in "
@@ -167,6 +286,9 @@ def assemble_group_payload(
             input_ids.append(part.input_ids + response_ids)
             prompt_lengths.append(len(part.input_ids))
             response_lengths.append(kept)
+            if response_mask is not None:
+                response_mask.append([False] * len(part.input_ids) + [True] * kept)
+            multi_modal_inputs.append(None)
             if return_logprobs:
                 assert part.logprobs is not None, (
                     f"trajectory {traj_index} turn {part.turn_index} of group "
@@ -174,6 +296,32 @@ def assemble_group_payload(
                     f"carry them"
                 )
                 rollout_logprobs.append(part.logprobs[:kept])
+            has_part_topk = part.topk_ids is not None and part.topk_logprobs is not None
+            assert (part.topk_ids is None) == (part.topk_logprobs is None), (
+                f"trajectory {traj_index} turn {part.turn_index} of group "
+                f"{payload.group_id} has mismatched topk_ids / topk_logprobs presence"
+            )
+            if has_part_topk:
+                assert len(part.topk_ids) >= kept and len(part.topk_logprobs) >= kept, (
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{payload.group_id} has top-K length "
+                    f"{len(part.topk_ids)}/{len(part.topk_logprobs)} < kept {kept}"
+                )
+                if rollout_topk_ids is None:
+                    assert len(idx_to_traj) == 1, (
+                        f"group {payload.group_id} has inconsistent topk_ids "
+                        "presence across turns"
+                    )
+                    rollout_topk_ids = []
+                    rollout_topk_logprobs = []
+                assert rollout_topk_logprobs is not None
+                rollout_topk_ids.append(part.topk_ids[:kept])
+                rollout_topk_logprobs.append(part.topk_logprobs[:kept])
+            elif rollout_topk_ids is not None:
+                raise AssertionError(
+                    f"trajectory {traj_index} turn {part.turn_index} of group "
+                    f"{payload.group_id} is missing topk_ids / topk_logprobs"
+                )
             is_end.append(ended[part.turn_index])
             rewards.append(finalize.rewards[traj_index])
             version_start.append(part.version_start)
@@ -184,6 +332,11 @@ def assemble_group_payload(
             f"extra_fields_train {name!r} of group {payload.group_id} covers "
             f"{len(values)} sequences, the payload holds {len(idx_to_traj)}"
         )
+    resolved_mm_inputs = (
+        multi_modal_inputs
+        if any(item is not None for item in multi_modal_inputs)
+        else None
+    )
     return DynamicRolloutResult(
         num_sequence=len(idx_to_traj),
         group_size=len(verdicts),
@@ -192,11 +345,15 @@ def assemble_group_payload(
         response_lengths=response_lengths,
         input_ids=input_ids,
         rollout_logprobs=rollout_logprobs,
+        rollout_topk_ids=rollout_topk_ids,
+        rollout_topk_logprobs=rollout_topk_logprobs,
         is_end=is_end,
         rewards=rewards,
         version_start=version_start or None,
         version_end=version_end or None,
         extra_fields_train=extra_fields_train,
+        response_mask=response_mask,
+        multi_modal_inputs=resolved_mm_inputs,
     )
 
 
@@ -261,3 +418,63 @@ def verify_group_assembly(result: DynamicRolloutResult, verify: dict, cfg) -> No
                 f"with the caller's override: forwarded {got!r}, expected "
                 f"{expected!r}"
             )
+
+
+def receive_rollout_result(
+    channel: Channel,
+    payload_channels: Optional[list[Channel]],
+    cfg: DictConfig,
+    *,
+    processor: Any = None,
+    processor_factory: Optional[Callable[[], Any]] = None,
+    response_budget: Optional[int] = None,
+    pixel_dtype: Optional[str] = None,
+) -> RolloutResult | DynamicRolloutResult:
+    """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
+
+    Inline results pass through unchanged. For a :class:`GroupDelivery`, the
+    payload is fetched from its payload channel, removed from that key,
+    assembled into a :class:`DynamicRolloutResult`, and verified when the
+    finalize part carries a verify record.
+    """
+    result = channel.get()
+    if not isinstance(result, GroupDelivery):
+        return result
+    assert payload_channels is not None, (
+        "a group arrived as a GroupDelivery but no payload channels were "
+        "passed to run_training: run_training must receive them when the "
+        "session server is enabled."
+    )
+    payload_channel = payload_channel_for(result.payload_ref.locator, payload_channels)
+    payload = payload_channel.get(key=result.payload_ref.key)
+    # Remove the now-empty keyed queue; the synchronous get above has already
+    # consumed the single delivery for this group.
+    payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
+    rollout_cfg = cfg.get("rollout", None)
+    return_logprobs = (
+        bool(rollout_cfg.return_logprobs)
+        if rollout_cfg is not None
+        and rollout_cfg.get("return_logprobs", None) is not None
+        else not cfg.algorithm.recompute_logprobs
+    )
+    expect_topk = bool(
+        int(OmegaConf.select(cfg, "session_server.topk_log_probs", default=0) or 0) > 0
+        or OmegaConf.select(cfg, "algorithm.score_centering", default=False)
+    )
+    if pixel_dtype is None:
+        pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
+    assembled = assemble_group_payload(
+        payload,
+        return_logprobs,
+        expect_topk=expect_topk,
+        processor=processor,
+        processor_factory=processor_factory,
+        response_budget=response_budget,
+        pixel_dtype=pixel_dtype,
+    )
+    assembled.group_id = result.group_id
+    assembled.task_name = result.task_name
+    verify = next(part.verify for part in payload.parts if part.last)
+    if verify is not None:
+        verify_group_assembly(assembled, verify, cfg)
+    return assembled

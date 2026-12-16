@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional
+import inspect
+from typing import Any, Optional
 
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -24,7 +25,13 @@ from rlinf.algorithms.registry import (
     get_loss_scales,
     policy_loss,
 )
+from rlinf.algorithms.score_centering import (
+    build_score_centering_kwargs,
+    gather_train_head_logprobs,
+)
 from rlinf.algorithms.utils import (
+    build_dynamic_advantage_kwargs,
+    build_policy_loss_kwargs,
     kl_penalty,
 )
 from rlinf.data.schema.actor_batch import (
@@ -34,6 +41,7 @@ from rlinf.data.schema.actor_batch import (
 )
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
+    RolloutResult,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
@@ -47,29 +55,45 @@ from rlinf.utils.data_iter_utils import (
     split_dynamic_batch_size,
 )
 from rlinf.utils.distributed import (
-    balance_rollout_groups,
     compute_rollout_metrics_dynamic,
+    receive_balanced_groups,
+)
+from rlinf.utils.metric_utils import (
+    compute_dp_staleness_metrics,
 )
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
+    PlacementMode,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
+    validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
 )
+from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
 
 
 class MAFSDPActor(FSDPActor):
-    """FSDP actor for Search-R1 multi-agent dynamic rollouts.
+    """FSDP actor for multi-agent dynamic rollouts."""
 
-    The actor requires collocated placement because dynamic rollout batches are
-    consumed and trained within the same actor group.
-    """
+    _score_centering: bool = False
+    _dummy_visual_rows: Optional[
+        dict[
+            tuple[str, ...],
+            tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]],
+        ]
+    ] = None
+
+    @staticmethod
+    def _is_reinforce_loss(algorithm_cfg: Any) -> bool:
+        loss_type = algorithm_cfg.get("loss_type", None)
+        return isinstance(loss_type, str) and loss_type.lower() == "reinforce"
 
     def __init__(
         self,
@@ -78,13 +102,22 @@ class MAFSDPActor(FSDPActor):
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
         super().__init__(cfg, placement, cfg_fsdp)
+        # Set by run_training for the duration of get_step_batch and read by
+        # _receive_rollout_result.
+        self._payload_channels: Optional[list[Channel]] = None
+        self._mm_processor = None
+        self._dummy_visual_rows = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
         )
         self.placement = placement
-        assert self.placement.is_collocated, (
-            "Only collocated placement is supported for multi-agent actor"
+        assert self.placement.placement_mode in (
+            PlacementMode.COLLOCATED,
+            PlacementMode.DISAGGREGATED,
+        ), (
+            "Multi-agent FSDP actor supports only collocated or disaggregated "
+            f"placement, got {self.placement.placement_mode}"
         )
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             raise ValueError(
@@ -93,6 +126,61 @@ class MAFSDPActor(FSDPActor):
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
+        self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+
+    def _use_streaming_pipeline(self) -> bool:
+        """MAFSDPActor gathers the full step batch instead of streaming chunks."""
+        return False
+
+    def _preserve_row_mean(self) -> bool:
+        """Keep per-row normalization when row-level or pack-traj scaling is active.
+
+        ``pack_traj_batch`` injects per-turn ``masked_count_all / masked_counts[i]``
+        factors intended for per-row ``masked_mean`` (matching static ``mbs=1``).
+        Enabling ``use_valid_token_scale=True`` resets folded ``loss_scales`` to
+        uniform action-token weights instead.
+        """
+        return bool(self.loss_scale_fns) or bool(self.pack_traj)
+
+    def _get_mm_processor(self) -> Any:
+        """Lazily load the HuggingFace processor when a multimodal payload arrives."""
+        if self._mm_processor is None:
+            from transformers import AutoProcessor
+
+            model_path = (
+                OmegaConf.select(self.cfg, "actor.model.model_path", default=None)
+                or OmegaConf.select(
+                    self.cfg, "actor.tokenizer.tokenizer_model", default=None
+                )
+                or OmegaConf.select(self.cfg, "rollout.model.model_path", default=None)
+            )
+            if not model_path:
+                raise ValueError(
+                    "Cannot load multimodal AutoProcessor: none of "
+                    "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
+                    "rollout.model.model_path is configured."
+                )
+            trust_remote_code = bool(
+                OmegaConf.select(
+                    self.cfg, "actor.model.trust_remote_code", default=True
+                )
+            )
+            self._mm_processor = AutoProcessor.from_pretrained(
+                model_path,
+                trust_remote_code=trust_remote_code,
+            )
+        return self._mm_processor
+
+    def _receive_rollout_result(
+        self, channel: Channel
+    ) -> RolloutResult | DynamicRolloutResult:
+        """Fetch one rollout result, assembling delivered groups when needed."""
+        return receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_factory=self._get_mm_processor,
+        )
 
     def _get_num_rollout_results_per_dp(self) -> int:
         """Count question groups; each group can contain a different turn count."""
@@ -113,17 +201,15 @@ class MAFSDPActor(FSDPActor):
         Unlike get_batch, which receives one rollout result, this receives
         all of the step's groups and returns them as a list.
         """
-        results = [channel.get() for _ in range(self._get_num_rollout_results_per_dp())]
-        if not channel.is_local:
-            for result in results:
-                result.extra_fields_train["source_dp"] = [
-                    torch.distributed.get_rank()
-                ] * result.num_sequence
-            if self.enable_dp_load_balance:
-                with self.worker_timer("group_dp_balance"):
-                    results = balance_rollout_groups(
-                        results, torch.distributed.group.WORLD
-                    )
+        results = receive_balanced_groups(
+            lambda: self._receive_rollout_result(channel),
+            self._get_num_rollout_results_per_dp(),
+            is_local=channel.is_local,
+            source_rank=(None if channel.is_local else torch.distributed.get_rank()),
+            dp_group=(None if channel.is_local else torch.distributed.group.WORLD),
+            balance=self.enable_dp_load_balance,
+            timer_ctx=self.worker_timer,
+        )
         batch = DynamicRolloutResult.merge_batches(
             [result.to_actor_batch() for result in results],
             self.cfg.algorithm.group_size,
@@ -154,48 +240,408 @@ class MAFSDPActor(FSDPActor):
             None,
         )
 
+    def _collate_multi_modal_inputs(
+        self,
+        mm_list: Optional[list[Optional[dict[str, Any]]]],
+        *,
+        lengths: list[int],
+        width: Optional[int],
+        device: torch.device | str,
+    ) -> dict[str, torch.Tensor]:
+        """Collate per-row multimodal tensors for packed or padded FSDP forward.
+
+        Rows with ``None`` (text-only or DP-padded rows) contribute no vision
+        tensors and zero-filled ``mm_token_type_ids`` aligned with ``input_ids``.
+        """
+        if not mm_list:
+            return {}
+        assert len(mm_list) == len(lengths), (
+            f"multi_modal_inputs length ({len(mm_list)}) must match "
+            f"input_ids batch size ({len(lengths)})"
+        )
+        non_none = [inputs for inputs in mm_list if inputs is not None]
+        if not non_none:
+            return {}
+
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for inputs in non_none:
+            for key in inputs:
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    all_keys.append(key)
+
+        collated: dict[str, torch.Tensor] = {}
+        for key in all_keys:
+            if key == "mm_token_type_ids":
+                type_rows: list[torch.Tensor] = []
+                for inputs, seq_len in zip(mm_list, lengths):
+                    if inputs is not None and "mm_token_type_ids" in inputs:
+                        row = (
+                            inputs["mm_token_type_ids"]
+                            .reshape(-1)
+                            .to(device=device, dtype=torch.long)
+                        )
+                        if row.numel() != seq_len:
+                            raise ValueError(
+                                "mm_token_type_ids length must match input_ids "
+                                f"length, got {row.numel()} vs {seq_len}."
+                            )
+                    else:
+                        row = torch.zeros(seq_len, dtype=torch.long, device=device)
+                    type_rows.append(row)
+                if self.enable_dynamic_batch_size:
+                    collated[key] = torch.cat(type_rows, dim=0).unsqueeze(0)
+                else:
+                    assert width is not None
+                    collated[key] = batch_pad_to_fixed_len(type_rows, width, 0)
+            else:
+                chunks = [
+                    inputs[key]
+                    for inputs in mm_list
+                    if inputs is not None and key in inputs
+                ]
+                if chunks:
+                    collated[key] = torch.cat(chunks, dim=0).to(device)
+        return collated
+
+    def _unwrap_hf_model(self) -> Any:
+        """Return the underlying HuggingFace module across FSDP1 and FSDP2."""
+        return getattr(self.model, "module", self.model)
+
+    def _get_rope_index_fn(self) -> Optional[Any]:
+        """Return the model's ``get_rope_index`` callable when present."""
+        base = self._unwrap_hf_model()
+        rope_owner = getattr(base, "model", base)
+        fn = getattr(rope_owner, "get_rope_index", None)
+        return fn if callable(fn) else None
+
+    @staticmethod
+    def _callable_accepts_param(fn: Any, name: str) -> bool:
+        if not callable(fn):
+            return False
+        try:
+            return name in inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+
+    def _accepts_mm_token_type_ids(self) -> bool:
+        """Return True when the model's M-RoPE / forward contract uses ``mm_token_type_ids``."""
+        get_rope_index = self._get_rope_index_fn()
+        if get_rope_index is not None:
+            return self._callable_accepts_param(get_rope_index, "mm_token_type_ids")
+        base = self._unwrap_hf_model()
+        return self._callable_accepts_param(
+            getattr(base, "forward", None), "mm_token_type_ids"
+        )
+
+    def _dummy_visual_modalities(
+        self,
+        mm_list: Optional[list[Optional[dict[str, Any]]]],
+        device: torch.device | str,
+    ) -> tuple[str, ...]:
+        """Return dummy visual modalities needed so FSDP visual collectives match across DP ranks."""
+        if (
+            not torch.distributed.is_initialized()
+            or torch.distributed.get_world_size() <= 1
+        ):
+            return ()
+        base = self._unwrap_hf_model()
+        if not (
+            hasattr(base, "visual") or hasattr(getattr(base, "model", None), "visual")
+        ):
+            return ()
+        local_has_image = int(
+            bool(mm_list)
+            and any(
+                inputs is not None and "pixel_values" in inputs for inputs in mm_list
+            )
+        )
+        local_has_video = int(
+            bool(mm_list)
+            and any(
+                inputs is not None and "pixel_values_videos" in inputs
+                for inputs in mm_list
+            )
+        )
+        local_calls = local_has_image + local_has_video
+        max_calls = torch.tensor(local_calls, dtype=torch.int32, device=device)
+        torch.distributed.all_reduce(
+            max_calls,
+            op=torch.distributed.ReduceOp.MAX,
+            group=torch.distributed.group.WORLD,
+        )
+        target_calls = int(max_calls.item())
+        if target_calls == 0 or local_calls >= target_calls:
+            return ()
+        if target_calls == 1:
+            return ("image",)
+        missing: list[str] = []
+        if not local_has_image:
+            missing.append("image")
+        if not local_has_video:
+            missing.append("video")
+        return tuple(missing)
+
+    def _build_dummy_visual_row(
+        self,
+        modalities: tuple[str, ...] = ("image",),
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Build one minimal CPU visual row so FSDP visual collectives match."""
+        base = self._unwrap_hf_model()
+        config = getattr(base, "config", None)
+        vcfg = getattr(config, "vision_config", None)
+        if (
+            vcfg is None
+            or not hasattr(vcfg, "spatial_merge_size")
+            or not hasattr(vcfg, "patch_size")
+        ):
+            raise RuntimeError(
+                "Cannot synthesize a dummy visual row for FSDP collective alignment: "
+                "model config lacks Qwen-VL vision_config patch parameters."
+            )
+        merge = int(vcfg.spatial_merge_size)
+        patch_size = int(vcfg.patch_size)
+        t_patch = int(getattr(vcfg, "temporal_patch_size", 2))
+        in_ch = int(getattr(vcfg, "in_channels", getattr(vcfg, "in_chans", 3)))
+        num_patches = merge * merge
+        patch_dim = in_ch * t_patch * patch_size * patch_size
+        vision_start_id = getattr(config, "vision_start_token_id", None)
+        has_vision_start = isinstance(vision_start_id, int) and not isinstance(
+            vision_start_id, bool
+        )
+
+        token_ids: list[int] = []
+        mm_types: list[int] = []
+        dummy_mm: dict[str, torch.Tensor] = {}
+        for modality in modalities:
+            if modality == "image":
+                token_attr = "image_token_id"
+                pix_key, grid_key, type_id = "pixel_values", "image_grid_thw", 1
+            elif modality == "video":
+                token_attr = "video_token_id"
+                pix_key, grid_key, type_id = "pixel_values_videos", "video_grid_thw", 2
+            else:
+                raise ValueError(f"Unsupported dummy visual modality: {modality!r}")
+            media_token_id = getattr(config, token_attr, None)
+            if not isinstance(media_token_id, int) or isinstance(media_token_id, bool):
+                raise RuntimeError(
+                    "Cannot synthesize a dummy visual row for FSDP collective alignment: "
+                    f"model config lacks integer {token_attr}."
+                )
+            if has_vision_start:
+                token_ids.append(vision_start_id)
+                mm_types.append(0)
+            token_ids.append(media_token_id)
+            mm_types.append(type_id)
+            dummy_mm[pix_key] = torch.zeros(
+                (num_patches, patch_dim), dtype=torch.float32
+            )
+            dummy_mm[grid_key] = torch.tensor([[1, merge, merge]], dtype=torch.long)
+
+        if self._accepts_mm_token_type_ids():
+            dummy_mm["mm_token_type_ids"] = torch.tensor(mm_types, dtype=torch.long)
+        dummy_ids = torch.tensor(token_ids, dtype=torch.long)
+        dummy_pos = torch.arange(len(token_ids), dtype=torch.long)
+        return dummy_ids, dummy_pos, dummy_mm
+
+    def _get_dummy_visual_row(
+        self,
+        device: torch.device | str,
+        modalities: tuple[str, ...] = ("image",),
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+        """Return a cached minimal visual row moved to ``device``."""
+        cache = self._dummy_visual_rows
+        if cache is None:
+            cache = {}
+            self._dummy_visual_rows = cache
+        cached = cache.get(modalities)
+        if cached is None:
+            cached = self._build_dummy_visual_row(modalities)
+            cache[modalities] = cached
+        ids, pos, mm = cached
+        return (
+            ids.to(device),
+            pos.to(device),
+            {key: value.to(device) for key, value in mm.items()},
+        )
+
+    def _resolve_multimodal_position_ids(
+        self,
+        *,
+        rows: list[torch.Tensor],
+        positions: list[torch.Tensor],
+        mm_list: Optional[list[Optional[dict[str, Any]]]],
+        position_ids: torch.Tensor,
+        multi_modal_inputs: dict[str, torch.Tensor],
+        device: torch.device | str,
+    ) -> Optional[torch.Tensor]:
+        """Resolve M-RoPE ``position_ids`` for multimodal batches.
+
+        Qwen2.5-VL / Qwen3-VL / Qwen3.5 skip ``compute_3d_position_ids`` when
+        2D ``position_ids`` is passed explicitly. In padded mode, returning
+        ``None`` lets the model compute exact 3D M-RoPE from ``image_grid_thw``
+        (and ``mm_token_type_ids`` on ``transformers`` 5.x). In packed mode
+        (``enable_dynamic_batch_size``), stack packed 1D ``text_position_ids``
+        ahead of per-row 3D M-RoPE indices as shape ``(4, 1, total_len)`` so
+        FlashAttention sequence boundaries and spatial-temporal M-RoPE both stay
+        exact.
+        """
+        if not multi_modal_inputs or (
+            "image_grid_thw" not in multi_modal_inputs
+            and "video_grid_thw" not in multi_modal_inputs
+        ):
+            return position_ids
+        get_rope_index = self._get_rope_index_fn()
+        if get_rope_index is None:
+            return position_ids
+        rope_params = inspect.signature(get_rope_index).parameters
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in rope_params.values()
+        )
+        accepts_mm_types = "mm_token_type_ids" in rope_params
+        if accepts_mm_types and "mm_token_type_ids" not in multi_modal_inputs:
+            return position_ids
+        if accepts_mm_types and mm_list is not None:
+            for row_mm in mm_list:
+                if (
+                    row_mm is not None
+                    and ("image_grid_thw" in row_mm or "video_grid_thw" in row_mm)
+                    and "mm_token_type_ids" not in row_mm
+                ):
+                    raise ValueError(
+                        "Multimodal row carries image/video grid metadata without "
+                        "mm_token_type_ids required by get_rope_index()."
+                    )
+        if not self.enable_dynamic_batch_size:
+            return None
+
+        assert mm_list is not None
+        rope_chunks: list[torch.Tensor] = []
+        for row_ids, row_pos, row_mm in zip(rows, positions, mm_list):
+            if row_mm is not None and (
+                "image_grid_thw" in row_mm or "video_grid_thw" in row_mm
+            ):
+                rope_kwargs = {
+                    key: row_mm[key].to(device)
+                    for key in (
+                        "image_grid_thw",
+                        "video_grid_thw",
+                        "second_per_grid_ts",
+                    )
+                    if key in row_mm and (has_var_kw or key in rope_params)
+                }
+                if accepts_mm_types:
+                    rope_kwargs["mm_token_type_ids"] = (
+                        row_mm["mm_token_type_ids"]
+                        .reshape(1, -1)
+                        .to(device=device, dtype=torch.long)
+                    )
+                row_rope, _ = get_rope_index(row_ids.unsqueeze(0), **rope_kwargs)
+                rope_chunks.append(row_rope.to(device=device, dtype=torch.long))
+            else:
+                rope_chunks.append(row_pos.view(1, 1, -1).expand(3, 1, -1))
+        return torch.cat(
+            [position_ids.unsqueeze(0), torch.cat(rope_chunks, dim=-1)], dim=0
+        )
+
     def forward_batch(
         self,
         m_batch: DynamicActorBatch,
         calculate_entropy: bool = False,
-    ) -> TokenRows | tuple[TokenRows, TokenRows]:
+        *,
+        collect_heads: bool = False,
+    ) -> (
+        TokenRows
+        | tuple[TokenRows, TokenRows]
+        | tuple[TokenRows, Optional[list[torch.Tensor]]]
+        | tuple[TokenRows, TokenRows, Optional[list[torch.Tensor]]]
+    ):
         """Return probabilities and optional entropy aligned with each token row."""
         device = self.torch_platform.current_device()
         rows = [row.to(device) for row in m_batch["input_ids"]]
         positions = [row.to(device) for row in m_batch["position_ids"]]
         lengths = list(map(len, rows))
         idx_starts, idx_ends = [0] * len(rows), lengths
-        multi_modal_inputs = {}
-        if "multi_modal_inputs" in m_batch:
-            for key in m_batch["multi_modal_inputs"][0]:
-                multi_modal_inputs[key] = torch.cat(
-                    [inputs[key] for inputs in m_batch["multi_modal_inputs"]], dim=0
-                ).to(device)
+        raw_mm_list = m_batch.get("multi_modal_inputs")
+        dummy_modalities = self._dummy_visual_modalities(raw_mm_list, device)
+        dummy_len = 0
+        if dummy_modalities:
+            dummy_ids, dummy_pos, dummy_mm = self._get_dummy_visual_row(
+                device, dummy_modalities
+            )
+            dummy_len = len(dummy_ids)
+            model_rows = [*rows, dummy_ids]
+            model_positions = [*positions, dummy_pos]
+            model_mm_list: Optional[list[Optional[dict[str, Any]]]] = [
+                *(raw_mm_list if raw_mm_list is not None else [None] * len(rows)),
+                dummy_mm,
+            ]
+        else:
+            model_rows = rows
+            model_positions = positions
+            model_mm_list = raw_mm_list
+        model_lengths = list(map(len, model_rows))
+        model_idx_starts, model_idx_ends = [0] * len(model_rows), model_lengths
         if self.enable_dynamic_batch_size:
             input_ids, position_ids, attention_mask = pack_fsdp_input(
-                rows,
-                positions,
-                idx_starts=idx_starts,
-                idx_ends=idx_ends,
+                model_rows,
+                model_positions,
+                idx_starts=model_idx_starts,
+                idx_ends=model_idx_ends,
                 max_seq_len_pack=self.max_tokens_per_mbs,
                 eos_token_id=self.tokenizer.eos_token_id,
             )
+            width = None
         else:
-            width = max(lengths)
-            input_ids = batch_pad_to_fixed_len(rows, width, self.tokenizer.eos_token_id)
-            position_ids = batch_pad_to_fixed_len(positions, width, 0)
-            attention_mask = batch_pad_to_fixed_len(
-                [torch.ones_like(row, dtype=torch.bool) for row in rows], width, 0
+            width = max(model_lengths)
+            input_ids = batch_pad_to_fixed_len(
+                model_rows, width, self.tokenizer.eos_token_id
             )
+            position_ids = batch_pad_to_fixed_len(model_positions, width, 0)
+            attention_mask = batch_pad_to_fixed_len(
+                [torch.ones_like(row, dtype=torch.bool) for row in model_rows],
+                width,
+                0,
+            )
+        multi_modal_inputs = self._collate_multi_modal_inputs(
+            model_mm_list,
+            lengths=model_lengths,
+            width=width,
+            device=device,
+        )
+        model_position_ids = self._resolve_multimodal_position_ids(
+            rows=model_rows,
+            positions=model_positions,
+            mm_list=model_mm_list,
+            position_ids=position_ids,
+            multi_modal_inputs=multi_modal_inputs,
+            device=device,
+        )
         with self.amp_context:
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
-                position_ids=position_ids,
+                position_ids=model_position_ids,
                 use_cache=False,
                 **multi_modal_inputs,
             )
         logits = outputs.logits
+        dummy_zero: Optional[torch.Tensor] = None
+        if dummy_modalities:
+            if self.enable_dynamic_batch_size:
+                real_tokens = sum(lengths)
+                dummy_logits = logits[:, real_tokens:, :]
+                logits = logits[:, :real_tokens, :]
+                input_ids = input_ids[:, :real_tokens]
+            else:
+                real_width = max(lengths)
+                dummy_logits = logits[len(rows) :, :dummy_len, :]
+                logits = logits[: len(rows), :real_width, :]
+                input_ids = input_ids[: len(rows), :real_width]
+            if torch.is_grad_enabled():
+                dummy_zero = dummy_logits.sum() * 0.0
         logits = logits / self.cfg.algorithm.sampling_params.temperature
         if self.enable_dynamic_batch_size:
             probabilities = unpack_fsdp_logprobs(
@@ -229,6 +675,25 @@ class MAFSDPActor(FSDPActor):
                     torch.cat((row.new_zeros(1), row[: n - 1]))
                     for row, n in zip(values, lengths)
                 ]
+        if dummy_zero is not None and logprobs:
+            logprobs[0] = logprobs[0] + dummy_zero.to(dtype=logprobs[0].dtype)
+        if collect_heads:
+            train_head_rows = (
+                gather_train_head_logprobs(
+                    logits,
+                    m_batch["response_mask"],
+                    m_batch["rollout_topk_ids"],
+                    lengths=lengths,
+                    packed=self.enable_dynamic_batch_size,
+                )
+                if "rollout_topk_ids" in m_batch
+                else None
+            )
+            return (
+                (logprobs, entropy, train_head_rows)
+                if calculate_entropy
+                else (logprobs, train_head_rows)
+            )
         return (logprobs, entropy) if calculate_entropy else logprobs
 
     def inference_step(
@@ -277,7 +742,6 @@ class MAFSDPActor(FSDPActor):
         compute_ref_logprobs: bool,
     ):
         """Compute real-length probabilities and retain the balanced group order."""
-        assert not self.is_pipeline, "MAFSDPActor supports collocated inference."
         batch, results = self.get_step_batch(input_channel)
         self._load_weight_and_optimizer()
         self.model.eval()
@@ -303,6 +767,8 @@ class MAFSDPActor(FSDPActor):
         idx: int,
         m_batch: DynamicActorBatch,
         micro_batch_cnt: int,
+        *,
+        loss_ctx: Optional[MicrobatchLossContext] = None,
     ) -> dict[str, torch.Tensor]:
         """Run one dynamic-rollout micro-batch with trajectory loss scaling."""
         backward_ctx = self.before_micro_batch(
@@ -310,16 +776,24 @@ class MAFSDPActor(FSDPActor):
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
         # batch for forward
-        logprobs, entropy = self.forward_batch(m_batch, True)
+        device = self.torch_platform.current_device()
+        train_head_rows: Optional[list[torch.Tensor]] = None
+        if self._score_centering:
+            logprobs, entropy, train_head_rows = self.forward_batch(
+                m_batch, True, collect_heads=True
+            )
+        else:
+            logprobs, entropy = self.forward_batch(m_batch, True)
 
         width = self.cfg.actor.model.encoder_seq_length
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        raw_topk_logprobs = m_batch.get("rollout_topk_logprobs")
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {
                 key: value
@@ -336,71 +810,79 @@ class MAFSDPActor(FSDPActor):
             },
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
         )
         # batch for backward
         old_logprobs = m_batch.get("recomputed_logprobs")
         if old_logprobs is None:
-            old_logprobs = m_batch["rollout_logprobs"]
+            old_logprobs = (
+                m_batch.get("rollout_logprobs")
+                if self._is_reinforce_loss(self.cfg.algorithm)
+                else m_batch["rollout_logprobs"]
+            )
         advantages = m_batch["advantages"] * m_batch["loss_scales"]
         ref_logprobs = None
         if "ref_logprobs" in m_batch:
             ref_logprobs = m_batch["ref_logprobs"]
 
         loss_mask = self.get_response_loss_mask(m_batch)
-
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-
-        loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+        loss_agg_func = (
+            loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
         )
 
-        entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        extra_loss_kwargs: dict[str, Any] = {}
+        if self._score_centering:
+            extra_loss_kwargs.update(
+                build_score_centering_kwargs(
+                    logprobs,
+                    loss_mask,
+                    train_head_rows,
+                    raw_topk_logprobs,
+                    device=device,
+                )
+            )
+
+        loss, mbs_metrics_data = policy_loss(
+            **build_policy_loss_kwargs(
+                task_type=self.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                loss_agg_func=loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
+                **extra_loss_kwargs,
+            )
+        )
+
+        entropy_loss = torch.tensor(0.0, device=loss.device)
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=loss.device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
+            kl_loss = loss_agg_func(kld * m_batch["loss_scales"], loss_mask)
             loss = loss + kl_loss * self.kl_beta
-
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
-        loss = loss / self.gradient_accumulation
-
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
 
         mbs_metrics_data.update(
             {
-                "actor/final_loss": final_loss_metric,
                 "actor/entropy_loss": entropy_loss.detach(),
                 "actor/kl_loss": kl_loss.detach(),
             }
         )
-
-        return mbs_metrics_data
+        return self._scale_and_backward_microbatch(
+            loss=loss,
+            mbs_metrics_data=mbs_metrics_data,
+            loss_mask=loss_mask,
+            loss_ctx=loss_ctx,
+            backward_ctx=backward_ctx,
+            m_batch=m_batch,
+        )
 
     def _compute_rollout_metrics(self, batch: DynamicActorBatch):
         rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
@@ -436,19 +918,26 @@ class MAFSDPActor(FSDPActor):
         return rollout_metrics
 
     def run_training(
-        self, input_channel: Channel, do_offload=False
+        self,
+        input_channel: Channel,
+        do_offload: bool = False,
+        version: Optional[int] = None,
+        payload_channels: Optional[list[Channel]] = None,
     ) -> tuple[dict, list]:
         assert not do_offload, (
             "do_offload argument of run_inference/run_training is not supported in FSDP for now"
         )
-        assert not self.is_pipeline, (
-            "MAFSDPActor currently only supports collocated training"
-        )
 
-        global_batch, _ = self.get_step_batch(input_channel)
-        assert (
-            "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
-        )
+        self._payload_channels = payload_channels
+        try:
+            global_batch, rollout_results = self.get_step_batch(input_channel)
+        finally:
+            self._payload_channels = None
+        if not self._is_reinforce_loss(self.cfg.algorithm):
+            assert (
+                "recomputed_logprobs" in global_batch
+                or "rollout_logprobs" in global_batch
+            )
 
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [
@@ -461,6 +950,13 @@ class MAFSDPActor(FSDPActor):
             )
 
         rollout_metrics = self._compute_rollout_metrics(global_batch)
+        staleness_metrics = compute_dp_staleness_metrics(
+            rollout_results, version, self.get_rollout_metrics_group(global_batch)
+        )
+        if staleness_metrics is not None:
+            if rollout_metrics is None:
+                rollout_metrics = {}
+            rollout_metrics.update(staleness_metrics)
 
         scale_context = {
             "folding_scale": [],
@@ -472,12 +968,18 @@ class MAFSDPActor(FSDPActor):
             ),
             "data_parallel_world_size": torch.distributed.get_world_size(),
         }
+        use_valid_token_scale = validate_valid_token_scale_cfg(self.cfg.algorithm)
         for loss_scale_fn in self.loss_scale_fns:
             global_batch = loss_scale_fn(scale_context, global_batch)
         if self.pack_traj:
             global_batch = DynamicRolloutResult.pack_traj_batch(
                 scale_context, global_batch
             )
+            if use_valid_token_scale:
+                # Uniform token-weighted objectives weight action tokens equally across folded turns.
+                global_batch["loss_scales"] = [
+                    mask.float() for mask in global_batch["response_mask"]
+                ]
         restore_source_dp_normalization(
             global_batch,
             scale_context,
@@ -506,7 +1008,7 @@ class MAFSDPActor(FSDPActor):
 
         self.model.train()
         training_metrics_list = []
-        with self.worker_timer():
+        with self.worker_timer("run_training"):
             for mini_batch in mini_batches:
                 if not mini_batch["input_ids"]:
                     continue
@@ -529,36 +1031,15 @@ class MAFSDPActor(FSDPActor):
         """
         with self.worker_timer():
             if batch.get("advantages", None) is None:
-                mask = batch["response_mask"]
-                logprob = batch.get("recomputed_logprobs")
-                if logprob is None:
-                    logprob = batch.get("rollout_logprobs")
-
                 advantages, _ = calculate_adv_and_returns(
-                    task_type=self.task_type,
-                    adv_type=self.cfg.algorithm.adv_type,
-                    advantage_mode=self.cfg.algorithm.advantage_mode,
-                    rewards=batch["rewards"].to(self.torch_platform.current_device()),
-                    loss_mask=[
-                        row.to(self.torch_platform.current_device()) for row in mask
-                    ],
-                    num_sequence=len(batch["input_ids"]),
-                    group_size=self.cfg.algorithm.group_size,
-                    idx_to_traj=batch["idx_to_traj"],
-                    kl_beta=self.reinpp_kl_beta,
-                    kl_penalty_type=self.kl_penalty_type,
-                    logprob=[
-                        row.to(self.torch_platform.current_device()) for row in logprob
-                    ],
-                    ref_logprob=[
-                        row.to(self.torch_platform.current_device())
-                        for row in batch["ref_logprobs"]
-                    ]
-                    if "ref_logprobs" in batch
-                    else None,
-                    use_reinpp_baseline=self.cfg.algorithm.get(
-                        "use_reinpp_baseline", False
-                    ),
+                    **build_dynamic_advantage_kwargs(
+                        batch,
+                        self.cfg.algorithm,
+                        task_type=self.task_type,
+                        device=self.torch_platform.current_device(),
+                        kl_beta=self.reinpp_kl_beta,
+                        kl_penalty_type=self.kl_penalty_type,
+                    )
                 )
                 batch["advantages"] = [row.cpu() for row in advantages]
 

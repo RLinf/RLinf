@@ -1,7 +1,7 @@
 Guides
 ======
 
-Follow these guides in the order you scale a run: get logging and checkpoints right, expand to multiple nodes, diagnose bottlenecks and speed up throughput, and customize rollout backends when needed.
+Follow these guides in the order you scale a run: get logging and checkpoints right, expand to multiple nodes, diagnose bottlenecks and speed up throughput, run multi-turn agentic workflows, and customize rollout backends when needed.
 
 Where Are You in Your Run?
 --------------------------
@@ -20,10 +20,13 @@ Where Are You in Your Run?
      - Multi-node Ray, heterogeneous clusters, cloud-edge, placement, 5D parallelism, dynamic scheduling
      - :doc:`Scale to a Cluster <launch-scale/index>`
    * - Training is slow or GPUs sit idle
-     - Profiling first, then pipeline mode, decoupled envs, observation compression, async Agent RL, RTC, FUSCO
+     - Profiling first, then pipeline mode, decoupled envs, observation compression, RTC, FUSCO
      - :doc:`Profile & Speed Up <performance/index>`
+   * - Run asynchronous multi-turn agent RL
+     - Async Agentic RL admission & staleness tuning, session server data plane, OpenAI chat endpoint
+     - :doc:`Agentic Workflows <agent-workflows/index>`
    * - Switch or serve a dedicated rollout engine
-     - SGLang & vLLM versions, SGLang server, HTTP inference client, Session Server, PhyAI, ApxInf
+     - SGLang & vLLM versions, SGLang server, HTTP inference client, PhyAI, ApxInf
      - :doc:`Rollout Backends <rollout-engines/index>`
 
 .. grid:: 1 2 2 2
@@ -45,9 +48,15 @@ Where Are You in Your Run?
       :link: performance/index
       :link-type: doc
 
-      Profile bottlenecks first, then enable pipelining, decoupled envs, observation compression, async Agent RL, RTC, or FUSCO.
+      Profile bottlenecks first, then enable pipelining, decoupled envs, observation compression, RTC, or FUSCO.
 
-   .. grid-item-card:: 4. Rollout Backends
+   .. grid-item-card:: 4. Agentic Workflows
+      :link: agent-workflows/index
+      :link-type: doc
+
+      Run asynchronous multi-turn RL with the rollout buffer and keep trajectory payloads on rollout nodes with the session server.
+
+   .. grid-item-card:: 5. Rollout Backends
       :link: rollout-engines/index
       :link-type: doc
 

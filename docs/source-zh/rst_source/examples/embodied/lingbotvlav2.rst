@@ -96,7 +96,8 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
          git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support
          (cd RoboTwin && bash script/_download_assets.sh)
 
@@ -142,7 +143,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_ppo_lingbotvlav2 \
+         rlinf train robotwin_click_bell_ppo_lingbotvlav2 \
            env.train.assets_path=$ROBOTWIN_PATH \
            env.eval.assets_path=$ROBOTWIN_PATH
 
@@ -150,7 +151,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh robotwin_click_bell_grpo_lingbotvlav2 \
+         rlinf train robotwin_click_bell_grpo_lingbotvlav2 \
            env.train.assets_path=$ROBOTWIN_PATH \
            env.eval.assets_path=$ROBOTWIN_PATH
 
@@ -167,14 +168,14 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 
               export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
               # PPO checkpoint
-              bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
                 cluster.component_placement.rollout=0-3 \
                 cluster.component_placement.env=0-3 \
                 env.eval.assets_path=$ROBOTWIN_PATH \
                 runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
 
               # GRPO checkpoint
-              bash evaluations/run_eval.sh robotwin robotwin_click_bell_lingbotvlav2_eval \
+              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
                 cluster.component_placement.rollout=0-3 \
                 cluster.component_placement.env=0-3 \
                 rollout.model.add_value_head=false \
