@@ -241,6 +241,7 @@ def assemble_multimodal_trajectory(
     response_budget: Optional[int] = None,
     pixel_dtype: Optional[str] = None,
     expect_topk: bool = False,
+    image_processor_device: Optional[str] = None,
 ) -> dict[str, Any]:
     """Fold one multimodal/text-mode trajectory into a single episode sequence.
 
@@ -315,12 +316,17 @@ def assemble_multimodal_trajectory(
                 "input_ids": [int(tok) for tok in part.input_ids]
             }
         else:
+            # Scope the device to the HF image processor, leaving text handling unchanged.
+            kwargs = {}
+            if turn_images and image_processor_device is not None:
+                kwargs["images_kwargs"] = {"device": image_processor_device}
             turn_inputs = processor(
                 text=[part.delta_text],
                 images=turn_images,
                 return_tensors="pt",
                 padding=True,
                 add_special_tokens=False,
+                **kwargs,
             )
             if is_tito:
                 _verify_tito_input_ids(

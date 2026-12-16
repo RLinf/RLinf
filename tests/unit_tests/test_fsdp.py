@@ -8647,7 +8647,8 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
     assert captured_kwargs[-1]["kwargs"] == {"use_cache": False}
 
 
-def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
+@pytest.mark.parametrize("image_device", [None, "cuda"])
+def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
     """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
     and lazily loads it once when a multimodal GroupDelivery arrives."""
     import base64
@@ -8664,7 +8665,10 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
         def __call__(
             self, *, text, images=None, return_tensors="pt", padding=True, **kw
         ):
-            del return_tensors, padding, kw
+            if image_device is None:
+                assert "images_kwargs" not in kw
+            else:
+                assert kw["images_kwargs"] == {"device": image_device}
             toks = [ord(ch) for ch in text[0]]
             out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
             if images:
@@ -8757,6 +8761,9 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
                 ),
             ],
         )
+
+    if image_device is not None:
+        actor.cfg.data.image_processor_device = image_device
 
     # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
     actor._payload_channels = [
