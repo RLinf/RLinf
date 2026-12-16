@@ -482,7 +482,7 @@ class ReasoningRunner:
 
     def run(self):
         epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
-        if len(epoch_iter) <= 0:
+        if len(epoch_iter) <= 0 or self.global_steps >= self.max_steps:
             # epoch done
             self._checkpoint_manager.close()
             self._stop_rollouts()
