@@ -19,6 +19,8 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    import torch
+
     from rlinf.data.schema.embodied_types import Trajectory
 
 
@@ -141,6 +143,12 @@ class BasePolicy(ABC):
             DRQ. The default returns the input and False without consuming RNG.
         """
         return batch, False
+
+    def sac_query_reward(
+        self, rewards: torch.Tensor, terminations: torch.Tensor
+    ) -> torch.Tensor:
+        """Reduce substep rewards to the one-step SAC backup for a query."""
+        return rewards.sum(dim=-1, keepdim=True)
 
     def select_sac_target_parameter(self, name: str) -> bool | None:
         """Select a wrapped parameter for a model-specific target update.

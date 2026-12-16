@@ -30,6 +30,7 @@ from rlinf.models.embodiment.modules.gaussian_policy import GaussianPolicy
 from rlinf.models.embodiment.openpi.env_io import EnvIO
 from rlinf.models.embodiment.openpi.pi0 import Pi0
 from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+from rlinf.utils.nested_dict_process import select_nested_rows
 
 if TYPE_CHECKING:
     from rlinf.data.schema.embodied_types import Trajectory
@@ -248,17 +249,18 @@ class Pi0DSRL(EnvIO, Pi0):
                         setattr(
                             single,
                             name,
-                            {k: v[:keep].contiguous() for k, v in value.items()},
+                            select_nested_rows(value, slice(keep)),
                         )
                 noise = single.forward_inputs.get("action")
-                if noise is None or noise.ndim != 4 or noise.shape[-1] != 32:
+                noise_dim = self.dsrl_cfg.action_noise_dim
+                if noise is None or noise.ndim != 4 or noise.shape[-1] != noise_dim:
                     raise ValueError(
-                        "Expected DSRL latent noise shaped [T,B,H,32]; "
+                        f"Expected DSRL latent noise shaped [T,B,H,{noise_dim}]; "
                         f"got {None if noise is None else tuple(noise.shape)}"
                     )
                 if not torch.equal(noise, noise[:, :, :1].expand_as(noise)):
                     raise ValueError(
-                        "Expected identical 32D noise across the horizon; "
+                        "Expected identical noise across the horizon; "
                         f"got unequal slices in shape {tuple(noise.shape)}"
                     )
                 single.actions = noise[:, :, :1].contiguous()

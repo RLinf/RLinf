@@ -220,9 +220,9 @@ def prepare_pixels(images: torch.Tensor | list[torch.Tensor]) -> torch.Tensor:
 
 
 def _hsv(rgb: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    r, g, b = rgb.unbind(0)
-    v = rgb.amax(0)
-    span = v - rgb.amin(0)
+    r, g, b = rgb.unbind(-3)
+    v = rgb.amax(-3)
+    span = v - rgb.amin(-3)
     s = torch.where(v > 0, span / v.clamp_min(1e-30), 0)
     norm = torch.where(span != 0, 1 / (6 * span.clamp_min(1e-30)), 1e9)
     h = torch.where(
@@ -243,7 +243,7 @@ def _rgb(h: torch.Tensor, s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     r = torch.where((k == 0) | (k == 5), c, torch.where((k == 1) | (k == 4), x, 0)) + m
     g = torch.where((k == 1) | (k == 2), c, torch.where((k == 0) | (k == 3), x, 0)) + m
     b = torch.where((k == 3) | (k == 4), c, torch.where((k == 2) | (k == 5), x, 0)) + m
-    return torch.stack([r, g, b])
+    return torch.stack([r, g, b], dim=-3)
 
 
 def augment_pixels(
@@ -252,46 +252,44 @@ def augment_pixels(
     color_jitter: bool = True,
     offsets: torch.Tensor | list[list[int]] | None = None,
 ) -> torch.Tensor:
-    """Apply an edge-padded random crop and optional color jitter."""
-    n, _, h, w = pixels.shape
+    """Apply an edge-padded crop and independently ordered jitter per image."""
+    n, channels, h, w = pixels.shape
     device = pixels.device
     if offsets is None:
         offsets = torch.randint(0, 9, (n, 2), device=device)
-    padded = F.pad(pixels, (4, 4, 4, 4), mode="replicate")
-    cropped = torch.stack(
-        [
-            padded[i, :, int(y) : int(y) + h, int(x) : int(x) + w]
-            for i, (y, x) in enumerate(offsets)
-        ]
+    else:
+        offsets = torch.as_tensor(offsets, device=device)
+    rows = (torch.arange(h, device=device) + offsets[:, :1] - 4).clamp(0, h - 1)
+    cols = (torch.arange(w, device=device) + offsets[:, 1:] - 4).clamp(0, w - 1)
+    indices = (rows[:, :, None] * w + cols[:, None, :]).reshape(n, 1, h * w)
+    cropped = (
+        pixels.flatten(2).gather(2, indices.expand(-1, channels, -1)).view_as(pixels)
     )
     if not color_jitter:
         return cropped
-    color_params = torch.rand(n, 4, device=device) * torch.tensor(
-        [0.4, 0.2, 0.2, 0.06], device=device
-    ) + torch.tensor([-0.2, 0.9, 0.9, -0.03], device=device)
-    orders = torch.stack([torch.randperm(4, device=device) for _ in range(n)])
-    apply_color = torch.rand(n, device=device) <= 0.8
-    result = []
-    for i in range(n):
-        rgb = cropped[i].float() / 255
-        if apply_color[i]:
-            brightness, contrast, saturation, hue = color_params[i]
-            for operation in orders[i].tolist():
-                if operation == 0:
-                    rgb = rgb + brightness
-                elif operation == 1:
-                    mean = rgb.mean((-2, -1), keepdim=True)
-                    rgb = contrast * (rgb - mean) + mean
-                else:
-                    hh, ss, vv = _hsv(rgb)
-                    if operation == 2:
-                        ss = (ss * saturation).clamp(0, 1)
-                    else:
-                        hh = (hh + hue) % 1
-                    rgb = _rgb(hh, ss, vv)
-                rgb = rgb.clamp(0, 1)
-        result.append((rgb * 255).to(torch.uint8))
-    return torch.stack(result)
+
+    brightness, contrast, saturation, hue = torch.rand(n, 4, device=device).unbind(1)
+    brightness = brightness * 0.4 - 0.2
+    contrast = contrast * 0.2 + 0.9
+    saturation = saturation * 0.2 + 0.9
+    hue = hue * 0.06 - 0.03
+    # Relative ranks in disjoint blocks of a uniform permutation are independent.
+    orders = torch.randperm(4 * n, device=device).reshape(n, 4).argsort(dim=1)
+    apply_color = (torch.rand(n, device=device) <= 0.8).view(n, 1, 1, 1)
+    rgb = cropped.float() / 255
+    for operation in orders.unbind(1):
+        op = operation.view(n, 1, 1)
+        hh, ss, vv = _hsv(rgb)
+        ss = torch.where(op == 2, (ss * saturation[:, None, None]).clamp(0, 1), ss)
+        hh = torch.where(op == 3, (hh + hue[:, None, None]) % 1, hh)
+        mean = rgb.mean((-2, -1), keepdim=True)
+        intensity = torch.where(
+            op[:, None] == 0,
+            rgb + brightness[:, None, None, None],
+            contrast[:, None, None, None] * (rgb - mean) + mean,
+        )
+        rgb = torch.where(op[:, None] < 2, intensity, _rgb(hh, ss, vv)).clamp(0, 1)
+    return torch.where(apply_color, (rgb * 255).to(torch.uint8), cropped)
 
 
 def query_reward(terminations: torch.Tensor) -> torch.Tensor:

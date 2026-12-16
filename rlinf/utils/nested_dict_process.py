@@ -294,7 +294,7 @@ def process_nested_dict_for_train(nested_dict, shuffle_id=None):
     return ret_dict
 
 
-def select_nested_rows(nested_dict: dict, index: torch.Tensor) -> dict:
+def select_nested_rows(nested_dict: dict, index: torch.Tensor | slice) -> dict:
     """Return ``nested_dict`` with every tensor leaf indexed by ``index`` on dim 0."""
     ret_dict = {}
     for key, value in nested_dict.items():

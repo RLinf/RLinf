@@ -5900,7 +5900,6 @@ def test_prefix_losses_use_fsdp_forward(tmp_path, algorithm_name, critic_head):
         worker._accelerator_type = AcceleratorType.NO_ACCEL
         worker._timer_metrics = {}
         worker.enable_drq = False
-        worker.reference_dsrl = False
         worker.target_model_initialized = True
         worker.target_update_type = "all"
         worker.critic_actor_ratio = 2
@@ -10871,19 +10870,29 @@ def test_dsrl_reference_rollout_checkpoint_profile(public, tmp_path):
     with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
         cfg = compose(
             config_name=name + ("_public" if public else ""),
-            overrides=[f"actor.model.model_path={tmp_path}"],
+            overrides=[f"actor.model.model_path={tmp_path}"]
+            + (
+                []
+                if public
+                else [
+                    "actor.model.openpi.discrete_state_input=true",
+                    f"actor.model.openpi_data.norm_stats_path={tmp_path}/private/norm_stats.json",
+                ]
+            ),
         )
     model = cfg.rollout.model
     validate_only_eval_rollout_model(model)
     assert model == cfg.actor.model
     assert model.openpi.dsrl_architecture == "reference"
-    assert model.openpi.config_name == (
-        "pi05_libero" if public else "pi05_libero_state"
-    )
+    assert model.openpi.config_name == "pi05_libero"
     assert model.openpi.discrete_state_input is (not public)
     if public:
         assert model.openpi_data.norm_stats_path == str(
             tmp_path / "physical-intelligence/libero/norm_stats.json"
+        )
+    else:
+        assert model.openpi_data.norm_stats_path == str(
+            tmp_path / "private/norm_stats.json"
         )
     # Global FP16 would cast the trainable Reference convolutions to half.
     torch.save({}, tmp_path / "full_weights.pt")
@@ -11008,6 +11017,7 @@ def test_sac_hook_defaults_resolve_for_existing_policy_classes():
         for name in (
             "prepare_sac_trajectories",
             "prepare_sac_batch",
+            "sac_query_reward",
             "select_sac_target_parameter",
             "after_sac_actor_update",
         ):
@@ -11016,6 +11026,10 @@ def test_sac_hook_defaults_resolve_for_existing_policy_classes():
     trajectories, batch = [], {"curr_obs": {"states": torch.ones(2, 4)}}
     state = {name: value.clone() for name, value in policy.state_dict().items()}
     rng = torch.get_rng_state()
+    rewards = torch.tensor([[-1.0, 0.0], [2.0, 3.0]])
+    assert torch.equal(
+        policy.sac_query_reward(rewards, rewards == 0), torch.tensor([[-1.0], [5.0]])
+    )
     assert policy.prepare_sac_trajectories(trajectories) is trajectories
     result, handled = policy.prepare_sac_batch(batch)
     assert result is batch and not handled
@@ -11027,3 +11041,49 @@ def test_sac_hook_defaults_resolve_for_existing_policy_classes():
     assert torch.equal(torch.get_rng_state(), rng)
     for name, value in policy.state_dict().items():
         assert torch.equal(value, state[name])
+
+
+def test_reference_batched_jitter_matches_scalar_operations(monkeypatch):
+    import itertools
+
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        _hsv,
+        _rgb,
+        augment_pixels,
+    )
+
+    g = torch.Generator().manual_seed(17)
+    orders = torch.tensor(list(itertools.permutations(range(4))))
+    n = len(orders)
+    pixels = torch.randint(0, 256, (n, 3, 8, 7), generator=g, dtype=torch.uint8)
+    factors = torch.rand(n, 4, generator=g)
+    gates = torch.linspace(0.01, 0.99, n)
+    offsets = torch.randint(0, 9, (n, 2), generator=g)
+    padded = torch.nn.functional.pad(pixels, (4, 4, 4, 4), mode="replicate")
+    result = []
+    for i, (y, x) in enumerate(offsets.tolist()):
+        rgb = padded[i, :, y : y + 8, x : x + 7].float() / 255
+        if gates[i] <= 0.8:
+            a, b, c, d = factors[i]
+            for op in orders[i].tolist():
+                if op == 0:
+                    rgb = rgb + (a * 0.4 - 0.2)
+                elif op == 1:
+                    mean = rgb.mean((-2, -1), keepdim=True)
+                    rgb = (b * 0.2 + 0.9) * (rgb - mean) + mean
+                else:
+                    h, s, v = _hsv(rgb)
+                    if op == 2:
+                        s = (s * (c * 0.2 + 0.9)).clamp(0, 1)
+                    else:
+                        h = (h + (d * 0.06 - 0.03)) % 1
+                    rgb = _rgb(h, s, v)
+                rgb = rgb.clamp(0, 1)
+        result.append((rgb * 255).to(torch.uint8))
+
+    draws = iter((factors, gates))
+    monkeypatch.setattr(torch, "rand", lambda *a, **kw: next(draws))
+    keys = (orders.argsort(1) + 4 * torch.arange(n)[:, None]).flatten()
+    monkeypatch.setattr(torch, "randperm", lambda *a, **kw: keys)
+    actual = augment_pixels(pixels, offsets=offsets)
+    torch.testing.assert_close(actual, torch.stack(result), rtol=0, atol=0)

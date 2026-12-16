@@ -6,12 +6,3 @@ defaults:
 runner:
   logger:
     experiment_name: libero_spatial_dsrl_reference_openpi_pi05_public
-
-actor:
-  model:
-    model_path: /path/to/RLinf-Pi05-LIBERO-SFT
-    openpi:
-      config_name: pi05_libero
-      discrete_state_input: false
-    openpi_data:
-      norm_stats_path: ${actor.model.model_path}/physical-intelligence/libero/norm_stats.json

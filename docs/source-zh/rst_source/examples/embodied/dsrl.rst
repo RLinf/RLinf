@@ -133,38 +133,37 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
    .. tab-item:: OpenPI π₀.₅（参考实现）
 
-      这个可选的 PyTorch 版本在单张 A800 上使用 8 个环境训练 Spatial Task0。网络来自罗熙在 RLinf-Striding 中的实现，对齐 jaxrl2 参考实现，可训练参数约 256 万。
+      **1. 安装环境**
 
-      OpenPI 与 LIBERO 的安装步骤见 :doc:`pi0`。公开配方使用 `RLinf 发布的 π₀.₅ LIBERO SFT 权重 <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT/tree/45ccfcc4e28634f1576ebf78cab0fbe2fd82432d>`_、随附的 ``physical-intelligence/libero/norm_stats.json`` 和 ``pi05_libero``，其中 ``discrete_state_input=False``。
-
-      .. code-block:: bash
-
-         MODEL_DIR="$PWD/models/RLinf-Pi05-LIBERO-SFT"
-         RECIPE=libero_spatial_dsrl_reference_openpi_pi05_public
-         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir "$MODEL_DIR"
-         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference" -- actor.model.model_path="$MODEL_DIR"
-
-      同步 Runner 每十轮评估并保存一次。将 ``SNAPSHOT`` 指向已经写完的外轮目录，可在独立进程中评估已保存的 Actor，或从该外轮继续训练。评估使用 Task0 的八个有序初态。Actor 更新前使用高斯先验，更新后采用随机策略。
+      请先按照 :doc:`/rst_source/start/installation` 配置 CLI，再从 RLinf 仓库目录安装 OpenPI 和 LIBERO 环境。
 
       .. code-block:: bash
 
-         SNAPSHOT="$PWD/runs/reference/$RECIPE/checkpoints/global_step_10"
-         rlinf eval "$RECIPE" --log-dir "$PWD/runs/reference-eval" -- actor.model.model_path="$MODEL_DIR" runner.ckpt_path="$SNAPSHOT/actor/model_state_dict/full_weights.pt"
-         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference-resumed" -- actor.model.model_path="$MODEL_DIR" runner.resume_dir="$SNAPSHOT"
+         rlinf install embodied --model openpi --env maniskill_libero
 
-      持有私有 SFT600 资产时，可用历史配方 ``libero_spatial_dsrl_reference_openpi_pi05``，分别指定 ``actor.model.model_path`` 和 ``actor.model.openpi_data.norm_stats_path``。该配方采用 ``pi05_libero_state``、``discrete_state_input=True`` 和 SFT600 自身的归一化统计。
+      **2. 下载模型**
+
+      下载公开检查点及随附的归一化统计。配方使用 ``pi05_libero``，并设置 ``discrete_state_input=False``。
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir ./models/RLinf-Pi05-LIBERO-SFT
+
+      **3. 启动训练**
+
+      在 LIBERO Spatial Task0 上启动训练。同步运行器每十轮在八个有序初态上评估一次，并保存检查点。
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
+
+      独立评估见 :doc:`/rst_source/evaluations/index`。恢复训练时，通过 ``runner.resume_dir`` 指定已写完的轮次目录，并使用与存档相同的 actor 进程数。完整存档包含回放数据及各进程的查询调度状态。环境和采样随机数流不保证逐步重现。
 
       .. dropdown:: 训练设置
 
-         此配置预测并执行 10 步动作，使用 4 步 Euler 去噪。actor、critic、target critic 和可学习温度采用 FP32；冻结的 decoder 沿用 OpenPI 的选择性混合精度。训练轮换初态。
+         每次查询执行十个动作，解码器运行四个 Euler 步。actor、critic、目标网络及温度参数使用 FP32。冻结的解码器沿用 OpenPI 精度。累计有效查询超过 500 后，每个新增有效查询对应五次更新。采集进程收到首次 actor 更新前使用高斯噪声。
 
-         保持 ``env.train.ignore_terminations=False``，让成功终止标志进入 Query 奖励计算。回合长度须能被实际动作块长度整除，本例分别为 400 和 10。
-
-         全局累计有效模型查询（query）超过 500 次后，每轮每新增一次 query，执行 5 次 SAC 更新。每个环境仅统计到该轮首个回合结束为止的 query。rollout 收到首次更新后的 actor 前，使用标准高斯先验探索。
-
-      .. warning::
-
-         默认 Replay 异步落盘，已逐出缓存的轨迹依赖 `PR #1976 <https://github.com/RLinf/RLinf/pull/1976>`_ 等待写入完成。恢复时须使用原 Actor rank 数。新存档按 rank 保存待处理的有效 Query 数和 Worker 更新计数。旧存档缺少这两项，恢复时从零计数。Replay 采样、随机策略、图像增强和环境的随机流仍可能与未中断训练不同。
+         保留 ``env.train.ignore_terminations=False``，并确保单回合步数可被动作块长度整除。该配方分别取 400 和 10。
 
 .. dropdown:: 进阶配置（可选）
 
@@ -209,7 +208,7 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 可视化与结果
 ----------------------------------------
 
-历史 SFT600 Reference 在单张 A800 上训练，第 90 和 130 轮的独立评估均在八个固定 Task0 初态取得 8/8。最终第 140 轮存档包含 104,675 次 SAC 更新，该轮评估为 7/8。更早的参考实现在 173,455 次更新时取得 8/8，最终模型保存于 174,730 次更新。以上为私有 SFT600 的历史随机评估；公开权重在这份整合代码上的学习表现仍待 GPU 验证。
+一次单张 A800 公开权重验收完成了 1,415 次 SAC 更新，在新进程中加载检查点后继续到 2,215 次。初始和恢复后的策略在八个固定初态上均取得 8/8。该结果验证了训练和恢复流程，长期成功率增益尚无对照证据。
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 曲线，通过 ``env.eval.video_cfg.save_video=True`` 开启评测视频录制，完整指标和日志后端配置见 :doc:`训练指标 <../../reference/metrics>`。
 

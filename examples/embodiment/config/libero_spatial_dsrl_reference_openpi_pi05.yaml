@@ -1,5 +1,4 @@
 # Single-GPU Spatial Task0; 8 environments, dynamic UTD5, Gaussian warmup.
-# Supply compatible state-token SFT600 weights and their matching NormStats.
 # H10/C10/E4: decoder horizon / executed action chunk / Euler denoising steps.
 defaults:
 - env/libero_spatial@env.train
@@ -127,7 +126,7 @@ actor:
   seed: 0
   enable_offload: false
   model:
-    model_path: /path/to/compatible-sft600-model
+    model_path: /path/to/RLinf-Pi05-LIBERO-SFT
     num_action_chunks: 10
     num_steps: 4
     add_value_head: false
@@ -149,11 +148,11 @@ actor:
       dsrl_color_jitter: true
       action_horizon: 10
       torch_compile: false
-      config_name: pi05_libero_state
-      discrete_state_input: true
+      config_name: pi05_libero
+      discrete_state_input: false
     precision: null
     openpi_data:
-      norm_stats_path: /path/to/compatible-sft600-model/norm_stats.json
+      norm_stats_path: ${actor.model.model_path}/physical-intelligence/libero/norm_stats.json
   optim:
     lr: 0.0001
     adam_beta1: 0.9

@@ -9434,7 +9434,9 @@ def _dsrl_query_budget_check(rank, world_size, rendezvous):
     from rlinf.data.schema.embodied_types import Trajectory
     from rlinf.data.storage.replay import TrajectoryReplayBuffer
     from rlinf.data.storage.replay.env_buffer import EnvReplayBuffer
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
 
     dist.init_process_group(
         "gloo",
@@ -9445,7 +9447,7 @@ def _dsrl_query_budget_check(rank, world_size, rendezvous):
     )
     try:
         # Exercise the real budget planner and replay without starting Ray/FSDP.
-        worker = object.__new__(EmbodiedSACFSDPPolicy)
+        worker = object.__new__(ReferenceSACFSDPPolicy)
         worker.cfg = OmegaConf.create(
             {
                 "algorithm": {
@@ -9483,30 +9485,30 @@ def _dsrl_query_budget_check(rank, world_size, rendezvous):
             worker._pending_dsrl_queries += length
 
         collect(500 // world_size)
-        assert worker._reference_dsrl_training_plan() == (0, False)
+        assert worker._training_plan() == (None, False)
         assert worker._pending_dsrl_queries == 0
         if rank == 0:
             collect(1)
-        assert worker._reference_dsrl_training_plan() == (5, world_size == 1)
+        assert worker._training_plan() == (5, world_size == 1)
         assert worker._pending_dsrl_queries == 0
         collect(1)
-        assert worker._reference_dsrl_training_plan() == (5 * world_size, True)
-        assert worker._reference_dsrl_training_plan() == (0, True)
+        assert worker._training_plan() == (5 * world_size, True)
+        assert worker._training_plan() == (None, True)
 
         # A shard below the sampling gate retains pending queries on all ranks.
         worker.cfg.algorithm.replay_buffer.min_buffer_size = 4
         collect(1)
         if world_size > 1:
-            assert worker._reference_dsrl_training_plan() == (0, False)
+            assert worker._training_plan() == (None, False)
             assert worker._pending_dsrl_queries == 1
             if rank != 0:
                 collect(1)
-            assert worker._reference_dsrl_training_plan() == (
+            assert worker._training_plan() == (
                 5 * (2 * world_size - 1),
                 True,
             )
         else:
-            assert worker._reference_dsrl_training_plan() == (5, True)
+            assert worker._training_plan() == (5, True)
         assert worker._pending_dsrl_queries == 0
     finally:
         dist.destroy_process_group()
@@ -9627,10 +9629,11 @@ def test_sac_reference_fsdp_config(
 
     from hydra import compose, initialize_config_dir
 
-    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
-    from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.config import validate_reference_dsrl_cfg
+    from rlinf.workers.actor import get_sac_worker
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
 
     config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
     monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
@@ -9648,17 +9651,9 @@ def test_sac_reference_fsdp_config(
         cfg.actor.fsdp_config.use_orig_params = effective_orig_params
     before = OmegaConf.to_container(cfg)
 
-    def init_without_runtime(self, cfg):
-        self.cfg = cfg
-        self._rollout_geometry = RolloutGeometry(
-            EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
-        )
-
-    # Isolate Ray/device setup; execute the real SAC constructor and config checks.
-    monkeypatch.setattr(EmbodiedFSDPActor, "__init__", init_without_runtime)
     if rejected:
         with pytest.raises(ValueError) as error:
-            EmbodiedSACFSDPPolicy(cfg)
+            validate_reference_dsrl_cfg(cfg)
         message = str(error.value)
         assert (
             "strategy='fsdp', sharding_strategy='no_shard', use_orig_params=True"
@@ -9671,9 +9666,13 @@ def test_sac_reference_fsdp_config(
             f"use_orig_params={fsdp_cfg.use_orig_params!r}"
         ) in message
     else:
-        worker = EmbodiedSACFSDPPolicy(cfg)
-        assert worker.reference_dsrl == (model_kind == "reference")
-        if worker.reference_dsrl:
+        validate_reference_dsrl_cfg(cfg)
+        assert (get_sac_worker(cfg) is ReferenceSACFSDPPolicy) == (
+            model_kind == "reference"
+        )
+        if model_kind == "reference":
+            with pytest.raises(ValueError, match="synchronous"):
+                get_sac_worker(cfg, asynchronous=True)
             assert cfg.actor.fsdp_config.use_orig_params is True
     assert OmegaConf.to_container(cfg) == before
 
@@ -9685,15 +9684,12 @@ def test_sac_reference_fsdp_config(
         (["env.train.max_episode_steps=395"], "max_episode_steps"),
     ],
 )
-def test_reference_requires_observable_episode_end(overrides, message, monkeypatch):
+def test_reference_requires_observable_episode_end(overrides, message):
     from pathlib import Path
 
     from hydra import compose, initialize_config_dir
 
-    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
-    from rlinf.envs.layout import EnvLayout
-    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.config import validate_reference_dsrl_cfg
 
     config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
     with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
@@ -9701,15 +9697,8 @@ def test_reference_requires_observable_episode_end(overrides, message, monkeypat
             config_name="libero_spatial_dsrl_reference_openpi_pi05", overrides=overrides
         )
 
-    def init_without_runtime(worker, cfg):
-        worker.cfg = cfg
-        worker._rollout_geometry = RolloutGeometry(
-            EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
-        )
-
-    monkeypatch.setattr(EmbodiedFSDPActor, "__init__", init_without_runtime)
     with pytest.raises(ValueError, match=message):
-        EmbodiedSACFSDPPolicy(cfg)
+        validate_reference_dsrl_cfg(cfg)
 
 
 @pytest.fixture
@@ -9730,7 +9719,7 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
         DSRLReferenceImageEncoder,
         DSRLReferenceQEnsemble,
     )
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.workers.actor import get_sac_worker
 
     monkeypatch.setattr(
         Worker,
@@ -9811,7 +9800,7 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
                 num_q_heads=10,
                 output_dim=1,
             ).bfloat16()
-        worker = object.__new__(EmbodiedSACFSDPPolicy)
+        worker = object.__new__(get_sac_worker(cfg))
         worker.cfg = cfg
         worker.device = torch.device("cpu")
         worker.torch_dtype = (
@@ -9823,7 +9812,6 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
         worker._rollout_geometry = RolloutGeometry(
             EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
         )
-        worker.reference_dsrl = architecture == "reference"
         worker.use_dsrl = True
         worker.enable_drq = False
         worker._pending_dsrl_queries = worker.update_step = 0
@@ -9844,7 +9832,7 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
         worker.demo_buffer = None
         worker.build_lr_schedulers()
         worker.setup_sac_components()
-        if not worker.reference_dsrl:
+        if architecture == "compact":
             worker._init_target_shadow()
         yield worker
     finally:
@@ -10183,14 +10171,16 @@ def _dsrl_fsdp_worker(cfg, policy, target):
     from rlinf.data.schema.embodied_trajectory import RolloutGeometry
     from rlinf.envs.layout import EnvLayout
     from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
 
-    w = object.__new__(EmbodiedSACFSDPPolicy)
+    w = object.__new__(ReferenceSACFSDPPolicy)
     w.cfg, w.model, w.target_model = cfg, policy, target
     w._rollout_geometry = RolloutGeometry(
         EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
     )
-    w.use_dsrl = w.reference_dsrl = w.target_model_initialized = True
+    w.use_dsrl = w.target_model_initialized = True
     w.device, w.torch_dtype = torch.device("cpu"), torch.float32
     w.critic_subsample_size = 0
     w.target_update_type = "all"
@@ -10250,20 +10240,6 @@ def _check_distributed_reference(rank, world_size, rendezvous, config_dir):
             "q_head",
         ):
             assert isinstance(getattr(live.model.module, name), FSDP)
-        if rank == 0:
-            print(
-                "Reference SAC wrappers",
-                [
-                    (name, type(sub.module).__name__)
-                    for name, sub in live.model.module.named_modules()
-                    if isinstance(sub, FSDP)
-                    and any(
-                        key in name
-                        for key in ("q_head", "dsrl_action_noise_net", "image_encoder")
-                    )
-                ],
-                flush=True,
-            )
         torch.manual_seed(103 + rank)
         obs = {
             "main_images": torch.randint(256, (2, 64, 64, 3), dtype=torch.uint8),
@@ -10319,10 +10295,6 @@ def _check_distributed_reference(rank, world_size, rendezvous, config_dir):
                 ):
                     assert a.grad is not None
                     grad_error = max(grad_error, (a.grad - b.grad).abs().max().item())
-                print(
-                    f"rank={rank} step={step + 1} {phase} loss={loss.mean().item():.8f} max_gradient_error={grad_error:.9g}",
-                    flush=True,
-                )
                 assert grad_error < 2e-5
                 actual.step()
                 expected.step()
@@ -10408,7 +10380,7 @@ def test_reference_query_schedule_checkpoint(dsrl_cpu_worker, tmp_path, monkeypa
     trajectory = _dsrl_cpu_trajectory(40, envs=8)
     for _ in range(2):
         _deliver_dsrl_trajectory(learner, trajectory)
-        assert learner._reference_dsrl_training_plan() == (0, False)
+        assert learner._training_plan() == (None, False)
     assert learner.replay_buffer.total_samples == 640
     assert learner._pending_dsrl_queries == 320
     # Exercise nonempty Adam state for the storage round trip. Bypass only the
@@ -10451,23 +10423,63 @@ def test_reference_query_schedule_checkpoint(dsrl_cpu_worker, tmp_path, monkeypa
     for _ in range(2):
         for branch in (learner, resumed):
             _deliver_dsrl_trajectory(branch, trajectory)
-        plans = [
-            branch._reference_dsrl_training_plan() for branch in (learner, resumed)
-        ]
+        plans = [branch._training_plan() for branch in (learner, resumed)]
         assert plans[0] == plans[1]
     assert plans == [(4800, True), (4800, True)]
-    print(
-        "checkpoint: 640 replay queries, 320 pending + 640 new, both plans = 4800; model, target, alpha, 3 optimizers, 3 schedulers and rollout weights matched"
-    )
-    # Legacy format has no schedule at all; a missing rank in a new checkpoint
-    # must not be mistaken for a legacy checkpoint.
     schedule_dir = ckpt / "sac_components/query_schedule"
     rank_state = schedule_dir / "rank_0.pt"
+    saved = torch.load(rank_state, weights_only=True)
     rank_state.rename(schedule_dir / "withheld")
+    resumed._pending_dsrl_queries, resumed.update_step = 91, 7
     with pytest.raises(FileNotFoundError):
         resumed.load_checkpoint(str(ckpt))
-    schedule_dir.rename(ckpt / "legacy-omitted-schedule")
-    resumed._pending_dsrl_queries = 91
-    resumed.load_checkpoint(str(ckpt))
-    assert resumed._pending_dsrl_queries == resumed.update_step == 0
+    schedule_dir.rename(ckpt / "omitted-schedule")
+    with pytest.raises(FileNotFoundError):
+        resumed.load_checkpoint(str(ckpt))
+    schedule_dir.mkdir()
+    for key in saved:
+        torch.save({k: v for k, v in saved.items() if k != key}, rank_state)
+        with pytest.raises(KeyError, match=key):
+            resumed.load_checkpoint(str(ckpt))
+    torch.save({**saved, "world_size": 2}, rank_state)
+    with pytest.raises(ValueError, match="world size"):
+        resumed.load_checkpoint(str(ckpt))
+    assert (resumed._pending_dsrl_queries, resumed.update_step) == (91, 7)
     assert resumed.model.dsrl_updates.item() == 1
+
+
+@pytest.mark.parametrize(
+    "width,first,termination", [(7, 0, True), (16, 2, False), (32, None, False)]
+)
+def test_reference_nested_trajectory_width_and_boundaries(
+    dsrl_cpu_worker, width, first, termination
+):
+    import dataclasses
+
+    policy = dsrl_cpu_worker.model.module
+    policy.dsrl_cfg = dataclasses.replace(policy.dsrl_cfg, action_noise_dim=width)
+    trajectory = _dsrl_cpu_trajectory(3, end="open")
+    nested = torch.arange(3).reshape(3, 1, 1)
+    trajectory.trajectory_infos = {"sensor": {"capture": {"frame": nested}}}
+    trajectory.curr_obs["aux"] = {"sensor": nested}
+    trajectory.next_obs["aux"] = {"sensor": nested}
+    trajectory.forward_inputs["aux"] = {"sensor": nested}
+    noise = torch.randn(3, 1, 1, width)
+    trajectory.forward_inputs["action"] = noise.expand(-1, -1, 10, -1)
+    if first is not None:
+        flags = trajectory.terminations if termination else trajectory.truncations
+        flags[first + 1, :, -1] = True
+        trajectory.dones = trajectory.terminations | trajectory.truncations
+    kept = 3 if first is None else first + 1
+    (episode,) = policy.prepare_sac_trajectories([trajectory])
+    assert torch.equal(
+        episode.trajectory_infos["sensor"]["capture"]["frame"], nested[:kept]
+    )
+    assert torch.equal(episode.actions, noise[:kept])
+    assert torch.equal(episode.terminations, trajectory.terminations[1 : kept + 1])
+    assert torch.equal(episode.truncations, trajectory.truncations[1 : kept + 1])
+    assert trajectory.trajectory_infos["sensor"]["capture"]["frame"].shape[0] == 3
+    assert policy.prepare_sac_trajectories([]) == []
+    trajectory.forward_inputs["action"] = torch.zeros(3, 1, 10, width + 1)
+    with pytest.raises(ValueError, match=rf"T,B,H,{width}"):
+        policy.prepare_sac_trajectories([trajectory])

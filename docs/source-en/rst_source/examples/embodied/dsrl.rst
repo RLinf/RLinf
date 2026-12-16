@@ -134,38 +134,37 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
    .. tab-item:: OpenPI π₀.₅ (Reference)
 
-      This optional PyTorch variant trains on Spatial Task0 with eight environments on one A800. It uses the networks contributed by Luoxi in RLinf-Striding, aligned with the jaxrl2 reference implementation, with about 2.56M trainable parameters.
+      **1. Install**
 
-      Install the OpenPI and LIBERO dependencies as described in :doc:`pi0`. The public recipe uses the released `RLinf π₀.₅ LIBERO SFT checkpoint <https://huggingface.co/RLinf/RLinf-Pi05-LIBERO-SFT/tree/45ccfcc4e28634f1576ebf78cab0fbe2fd82432d>`_, its bundled ``physical-intelligence/libero/norm_stats.json``, and the ``pi05_libero`` preset with ``discrete_state_input=False``.
-
-      .. code-block:: bash
-
-         MODEL_DIR="$PWD/models/RLinf-Pi05-LIBERO-SFT"
-         RECIPE=libero_spatial_dsrl_reference_openpi_pi05_public
-         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir "$MODEL_DIR"
-         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference" -- actor.model.model_path="$MODEL_DIR"
-
-      The synchronous runner evaluates and saves every ten rounds. In a separate process, evaluate the saved actor on the eight ordered Task0 initial states, or resume training from the corresponding step directory. Set ``SNAPSHOT`` to a completed checkpoint. Reference evaluates with a stochastic actor after the first actor update. At zero actor updates it uses the Gaussian prior.
+      See :doc:`/rst_source/start/installation` for CLI setup. Install the OpenPI model and LIBERO environment from the RLinf checkout.
 
       .. code-block:: bash
 
-         SNAPSHOT="$PWD/runs/reference/$RECIPE/checkpoints/global_step_10"
-         rlinf eval "$RECIPE" --log-dir "$PWD/runs/reference-eval" -- actor.model.model_path="$MODEL_DIR" runner.ckpt_path="$SNAPSHOT/actor/model_state_dict/full_weights.pt"
-         rlinf train "$RECIPE" --log-dir "$PWD/runs/reference-resumed" -- actor.model.model_path="$MODEL_DIR" runner.resume_dir="$SNAPSHOT"
+         rlinf install embodied --model openpi --env maniskill_libero
 
-      With access to the private SFT600 assets, use ``libero_spatial_dsrl_reference_openpi_pi05`` with ``actor.model.model_path`` and ``actor.model.openpi_data.norm_stats_path`` pointing to that checkpoint and its own statistics. This historical profile uses ``pi05_libero_state`` and ``discrete_state_input=True``.
+      **2. Download**
 
-      .. dropdown:: Training Settings
+      Download the public checkpoint and its bundled normalization statistics. The recipe uses ``pi05_libero`` with ``discrete_state_input=False``.
 
-         The recipe uses a 10-step action horizon and chunk, four Euler denoising steps, and FP32 actor, critic, target critic, and learned temperature. The frozen decoder keeps OpenPI's selective mixed precision. Training cycles through initial poses.
+      .. code-block:: bash
 
-         Keep ``env.train.ignore_terminations=False`` so a successful termination remains visible to the query reward. Use an episode length divisible by the executed chunk length (400 and 10 here).
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir ./models/RLinf-Pi05-LIBERO-SFT
 
-         After collecting more than 500 valid queries globally, each round runs five SAC updates per newly collected query. Queries through the first episode end count toward this budget. Gaussian-prior exploration continues until the first actor update reaches rollout.
+      **3. Launch**
 
-      .. warning::
+      Train on LIBERO Spatial Task0. The synchronous runner evaluates on eight ordered initial states and saves a checkpoint every ten rounds.
 
-         For the default asynchronous replay, reliable disk reads of evicted trajectories depend on `PR #1976 <https://github.com/RLinf/RLinf/pull/1976>`_. Resume with the original number of actor ranks. New checkpoints save each rank's pending valid queries and worker update count. Older checkpoints restart those two counts at zero. Replay sampling RNG, the stochastic policy, augmentations and environment streams are outside this checkpoint's reproducibility guarantee.
+      .. code-block:: bash
+
+         rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
+
+      For standalone evaluation, see :doc:`/rst_source/evaluations/index`. To resume, pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
+
+      .. dropdown:: Training settings
+
+         The policy executes ten actions per query and runs four Euler steps. The actor, critic, target and temperature use FP32. The frozen decoder retains its OpenPI precision. After more than 500 valid queries, the learner runs five updates per newly collected query. The rollout uses Gaussian noise until it receives the first actor update.
+
+         Keep ``env.train.ignore_terminations=False`` and choose an episode length divisible by the action chunk (400 and 10 in this recipe).
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -210,7 +209,7 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 Visualization and Results
 -------------------------
 
-The historical SFT600 Reference run on one A800 scored 8/8 on the eight fixed Task0 initial states at rounds 90 and 130. Its final checkpoint at round 140 contained 104,675 SAC updates, with 7/8 in that round's independent evaluation. The earlier reference implementation reached 8/8 at 173,455 SAC updates and saved its final model at 174,730. These are historical stochastic evaluations with private SFT600. Learning performance with the public checkpoint and this integration awaits a GPU run.
+A single-A800 run with the public checkpoint completed 1,415 SAC updates, reloaded the checkpoint in a new process, and continued to 2,215 updates. The initial and resumed policies both succeeded on all eight fixed starts. This run verifies training and recovery; it does not establish a long-term success-rate gain.
 
 Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, enable rollout video recording with ``env.eval.video_cfg.save_video=True``, and see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 

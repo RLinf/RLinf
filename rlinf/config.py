@@ -2000,6 +2000,65 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
         raise ValueError("SGLang patch sync requires resident serving weights")
 
 
+def is_openpi_dsrl(cfg: DictConfig) -> bool:
+    """True when YAML selects DSRL via ``openpi.task=dsrl`` or the legacy flag."""
+    openpi_cfg = cfg.actor.model.get("openpi", {}) or {}
+    if bool(openpi_cfg.get("use_dsrl", False)):
+        return True
+    return str(openpi_cfg.get("task", "")).lower() == "dsrl"
+
+
+def is_reference_dsrl(cfg: DictConfig) -> bool:
+    """Return whether the actor selects the OpenPI Reference DSRL task."""
+    return (
+        is_openpi_dsrl(cfg)
+        and cfg.actor.model.openpi.get("dsrl_architecture", "compact") == "reference"
+    )
+
+
+def validate_reference_dsrl_cfg(cfg: DictConfig) -> None:
+    """Validate the effective training configuration after FSDP normalization."""
+    if not is_reference_dsrl(cfg):
+        return
+    envs = EnvLayout.env_cfgs(cfg.env.train, "env.train")
+    if len(envs) != 1:
+        raise ValueError(
+            f"Reference DSRL requires one environment configuration; got {len(envs)}"
+        )
+    train = next(iter(envs.values()))
+    fsdp_cfg = cfg.actor.fsdp_config
+    if (
+        fsdp_cfg.strategy != "fsdp"
+        or fsdp_cfg.sharding_strategy != "no_shard"
+        or fsdp_cfg.use_orig_params is not True
+    ):
+        raise ValueError(
+            "Reference DSRL requires strategy='fsdp', "
+            "sharding_strategy='no_shard', use_orig_params=True; "
+            f"got strategy={fsdp_cfg.strategy!r}, "
+            f"sharding_strategy={fsdp_cfg.sharding_strategy!r}, "
+            f"use_orig_params={fsdp_cfg.use_orig_params!r}"
+        )
+    if train.auto_reset or train.rollout_epoch != 1:
+        raise ValueError(
+            "Reference DSRL requires auto_reset=False and rollout_epoch=1; "
+            f"got {train.auto_reset=} and {train.rollout_epoch=}"
+        )
+    if train.get("ignore_terminations", False):
+        raise ValueError(
+            "Reference query rewards require env.train.ignore_terminations=False"
+        )
+    if train.max_episode_steps % cfg.actor.model.num_action_chunks:
+        raise ValueError(
+            "Reference replay requires max_episode_steps divisible by num_action_chunks"
+        )
+    if cfg.algorithm.critic_actor_ratio != 1 or cfg.algorithm.target_update_freq != 1:
+        raise ValueError(
+            "Reference DSRL requires critic_actor_ratio=1 and target_update_freq=1; "
+            f"got {cfg.algorithm.critic_actor_ratio=} and {cfg.algorithm.target_update_freq=}"
+        )
+
+
 def validate_embodied_cfg(cfg):
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
@@ -4743,6 +4802,13 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
+
+    if (
+        cfg.runner.task_type == "embodied"
+        and not cfg.runner.get("only_eval", False)
+        and cfg.algorithm.loss_type == "embodied_sac"
+    ):
+        validate_reference_dsrl_cfg(cfg)
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":

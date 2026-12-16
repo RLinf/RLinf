@@ -385,6 +385,7 @@ jobs:
               - 'tests/e2e_tests/embodied/*gsenv*'
               - 'tests/e2e_tests/evaluations/*libero*'
             embodied_openpi: &embodied_openpi
+              - 'rlinf/workers/actor/fsdp_reference_sac_policy_worker.py'
               - 'rlinf/models/embodiment/openpi/**'
               - 'rlinf/models/embodiment/pi0_fast/**'
               - 'rlinf/models/diffusion/**'
