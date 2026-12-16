@@ -27,7 +27,7 @@ Cosmos3 SGLang 评测
    .. grid-item-card:: 关联训练
       :text-align: center
 
-      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
+      :doc:`Cosmos3 SFT <../../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>` · :ref:`DiffusionART <diffusion-art-cosmos3>`
 
 安装与运行
 ----------
@@ -227,6 +227,7 @@ Cosmos3 SGLang 评测
 
 - :doc:`Cosmos3 监督微调 </rst_source/examples/embodied/sft_cosmos3>`：训练 Cosmos3-Edge 或 Cosmos3-Nano SFT 权重并导出 ``model_diffusers`` 目录。
 - :ref:`Cosmos3-Edge Diffusion-NFT 训练 <diffusion-nft-cosmos3>`：使用 SGLang rollout 后端对 Cosmos3-Edge 做 Diffusion-NFT 训练。
+- :ref:`Cosmos3-Edge DiffusionART 训练 <diffusion-art-cosmos3>`：使用 SGLang rollout 后端对 Cosmos3-Edge 做 DiffusionART 训练。
 - :doc:`LIBERO 评测指南 </rst_source/evaluations/guides/libero>`：LIBERO 测试集覆盖规则以及 LIBERO-PRO / LIBERO-PLUS 评测。
 - :doc:`评测配置参考 </rst_source/evaluations/reference/configuration>`：``env.eval`` 字段说明。
 - :doc:`评测结果与日志 </rst_source/evaluations/reference/results>`：评测指标定义与视频输出目录说明。

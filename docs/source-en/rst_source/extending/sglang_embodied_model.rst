@@ -378,13 +378,14 @@ RLinf ships two built-in SGLang adapters registered lazily in ``rlinf/models/emb
 
 Reference configs follow the Step 5 parallelism rules (with GPUs per server derived automatically):
 
-- **Cosmos3**: ``examples/embodiment/config/model/cosmos3*.yaml``, ``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``, and ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``.
+- **Cosmos3**: ``examples/embodiment/config/model/cosmos3*.yaml``, ``evaluations/libero/libero_spatial_cosmos3_{edge,nano}_eval_sglang.yaml``, ``examples/embodiment/config/libero_spatial_nft_cosmos3_edge_sglang.yaml``, and ``examples/embodiment/config/libero_spatial_art_cosmos3_edge_sglang.yaml``.
 - **DreamZero**: ``examples/embodiment/config/model/dreamzero_5b.yaml`` and ``evaluations/libero/libero_spatial_dreamzero_eval_sglang.yaml``.
 
 For complete environment setup, commands, and benchmark results:
 
 - Cosmos3 evaluation: :doc:`../evaluations/guides/cosmos3_sglang`
 - Cosmos3 Diffusion-NFT RL training: :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-nft-cosmos3>`
+- Cosmos3 DiffusionART RL training: :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-art-cosmos3>`
 - DreamZero evaluation: :doc:`../evaluations/guides/dreamzero_sglang`
 
 Troubleshooting

@@ -4858,6 +4858,18 @@ def test_cosmos3_flow_sde_transition_and_action_model_cpu_paths(monkeypatch):
     assert nft_out["v_theta"].shape == (2, 2, 10)
     assert torch.allclose(nft_out["v_theta"], torch.full((2, 2, 10), 0.25))
 
+    art_out = policy(
+        forward_type=ForwardType.ART,
+        forward_inputs=replay["forward_inputs"],
+        art_inputs={
+            "x_t": torch.ones(2, 28, dtype=torch.bfloat16),
+            "timesteps": torch.tensor([0.5, 0.5]),
+        },
+    )
+    assert art_out["v_theta"].shape == (2, 2, 10)
+    assert art_out["v_theta"].dtype == torch.float32
+    assert torch.allclose(art_out["v_theta"], torch.full((2, 2, 10), 0.25))
+
     eval_actions = policy.generate_eval_actions(images, prompts)
     assert len(eval_actions) == 2 and eval_actions[0].shape == (2, 10)
 
@@ -6744,6 +6756,138 @@ def test_cosmos3_sglang_training_returns_nft_endpoints_without_logprobs():
     assert not info["prev_logprobs"].any()
     assert info["prev_values"] is None
     assert not {"latent", "next_latent", "step"}.intersection(inputs)
+
+
+def test_cosmos3_sglang_art_preselects_timesteps_and_decodes_joint_states(monkeypatch):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    from safetensors.torch import save
+
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import shifted_timesteps
+    from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    cfg = _cosmos3_sglang_cfg(batching_max_size=2)
+    model_fields = {
+        "model_type": "cosmos3",
+        "model_variant": "edge",
+        "ema_enabled": False,
+        "num_action_chunks": 2,
+        "num_frames": 3,
+        "num_inference_steps": 4,
+        "size": "32x32",
+        "raw_action_dim": 10,
+        "action_dim": 7,
+        "action_mode": "policy",
+        "domain_name": "libero",
+        "domain_id": None,
+        "action_view_point": "ego_view",
+        "action_normalization": "none",
+        "action_stats_path": None,
+        "resolution": "256",
+        "fps": 20,
+        "action_fps": 20.0,
+        "shift": 10.0,
+        "noise_level": 0.5,
+        "prompt_bytes": 64,
+        "tokenizer_path": None,
+    }
+    cfg.rollout.model.update(model_fields)
+    cfg.actor = OmegaConf.create({"model": dict(model_fields)})
+    cfg.algorithm = OmegaConf.create(
+        {
+            "adv_type": "grpo",
+            "loss_type": "embodied_art",
+            "art_timestep_fraction": 0.5,
+            "art_exclude_final_step": False,
+            "entropy_bonus": 0,
+            "kl_beta": 0,
+        }
+    )
+
+    adapter = Cosmos3SGLangAdapter(cfg, rank=0)
+    obs = {
+        "main_images": torch.zeros(2, 32, 32, 3, dtype=torch.uint8),
+        "task_descriptions": ["pick the bowl", "pick the bowl"],
+    }
+    ctx = adapter.prepare_request_context(obs, RequestContext(mode="train"))
+    sampled_steps = ctx.extra["art_step_indices"]
+    assert len(sampled_steps) == 2
+    assert sampled_steps == sorted(set(sampled_steps))
+    assert all(0 <= step < 4 for step in sampled_steps)
+    assert "nft_noise_seed" not in ctx.extra
+
+    payload, state = adapter.encode_request(
+        obs,
+        mode="train",
+        context=RequestContext(
+            mode="train", extra={"seed": 7, "art_step_indices": [1, 3]}
+        ),
+    )
+    assert payload["rollout_sde_type"] == "sde"
+    assert payload["rollout_noise_level"] == 0.5
+    assert payload["rollout_return_step_indices"] == [1, 3]
+
+    def tensor(value):
+        return {"__tensor__": True, "data": save({"t": value})}
+
+    times = shifted_timesteps(4, 10.0, torch.device("cpu"))
+    raw_actions = torch.zeros(2, 2, 10)
+    raw_actions[:, :, 3] = 1.0
+    raw_actions[:, :, 7] = 1.0
+    raw_actions[0, :, 9] = -0.5
+    raw_actions[1, :, 9] = 0.5
+    step_states = torch.arange(2 * 2 * 28, dtype=torch.float32).reshape(2, 2, 28)
+    response = [
+        {
+            "generated_output": tensor(raw_actions[i]),
+            "dit_trajectory": {
+                "timesteps": tensor(times[[1, 3]] * 1000.0),
+                "sigmas": tensor(times),
+                "latents": tensor(step_states[i]),
+            },
+        }
+        for i in range(2)
+    ]
+
+    actions, info = adapter.decode_response(response, state, mode="train")
+    assert actions.shape == (2, 2, 7)
+    torch.testing.assert_close(actions[:, :, 6], raw_actions[:, :, 9])
+    inputs = info["forward_inputs"]
+    torch.testing.assert_close(inputs["art_endpoint"], raw_actions)
+    assert inputs["art_endpoint"].dtype == torch.float32
+    assert inputs["art_states"].shape == (2, 2, 28)
+    assert inputs["art_states"].dtype == torch.bfloat16
+    torch.testing.assert_close(inputs["art_states"], step_states.to(torch.bfloat16))
+    torch.testing.assert_close(inputs["art_sigmas"], times[[1, 3]].expand(2, -1))
+    torch.testing.assert_close(inputs["art_sigmas_next"], times[[2, 4]].expand(2, -1))
+    assert torch.equal(
+        inputs["art_timesteps_selected"], torch.ones(2, dtype=torch.bool)
+    )
+    assert not any(key.startswith("nft_") for key in inputs)
+
+    stage_mod = types.ModuleType(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3"
+    )
+    stage_mod.Cosmos3DenoisingStage = SimpleNamespace(supports_action_rollout=True)
+    for mod_name in (
+        "sglang",
+        "sglang.multimodal_gen",
+        "sglang.multimodal_gen.runtime",
+        "sglang.multimodal_gen.runtime.pipelines_core",
+        "sglang.multimodal_gen.runtime.pipelines_core.stages",
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages",
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
+    monkeypatch.setitem(sys.modules, stage_mod.__name__, stage_mod)
+
+    Cosmos3SGLangAdapter.validate_training(cfg)
+    bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_cfg.actor.model.noise_level = 0.2
+    with pytest.raises(ValueError, match="model.noise_level"):
+        Cosmos3SGLangAdapter.validate_training(bad_cfg)
 
 
 def test_psi0_rtc_prefix_survives_the_last_denoise_step():

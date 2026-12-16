@@ -2495,12 +2495,15 @@ def validate_embodied_cfg(cfg):
         assert not algorithm_cfg.get("filter_rewards", False), (
             "DiffusionART requires algorithm.filter_rewards=False; got True."
         )
-        assert model_type in DIFFUSION_MODELS or model_type == SupportedModel.OPENPI, (
-            "algorithm.loss_type='embodied_art' requires SD3, Wan, or OpenPi."
-        )
-        action_art = model_type == SupportedModel.OPENPI
-        if action_art:
+        assert model_type in DIFFUSION_MODELS or model_type in {
+            SupportedModel.OPENPI,
+            SupportedModel.COSMOS3,
+        }, "algorithm.loss_type='embodied_art' requires SD3, Wan, OpenPi, or Cosmos3."
+        action_art = model_type in {SupportedModel.OPENPI, SupportedModel.COSMOS3}
+        if model_type == SupportedModel.OPENPI:
             validate_openpi_art_cfg(cfg)
+        elif model_type == SupportedModel.COSMOS3:
+            validate_cosmos3_art_cfg(cfg)
         assert cfg.actor.training_backend == "fsdp", (
             "algorithm.loss_type='embodied_art' currently requires actor.training_backend='fsdp'."
         )
@@ -2630,15 +2633,16 @@ def validate_embodied_cfg(cfg):
         assert algorithm_cfg.get("art_reward_reduction", "mean") in {"mean", "sum"}, (
             "algorithm.art_reward_reduction must be 'mean' or 'sum'."
         )
-        model_options = model_cfg.get(model_type.value)
-        assert model_options.get("rl_mode") == "art", (
-            f"actor.model.{model_type.value}.rl_mode must be 'art'."
-        )
-        if model_type == SupportedModel.SD3:
-            assert (
-                model_options.get("train_sampler") == "ode"
-                and float(model_options.get("noise_level", 0.0)) == 0.0
-            ), "SD3 DiffusionART requires deterministic ODE rollout."
+        if model_type != SupportedModel.COSMOS3:
+            model_options = model_cfg.get(model_type.value)
+            assert model_options.get("rl_mode") == "art", (
+                f"actor.model.{model_type.value}.rl_mode must be 'art'."
+            )
+            if model_type == SupportedModel.SD3:
+                assert (
+                    model_options.get("train_sampler") == "ode"
+                    and float(model_options.get("noise_level", 0.0)) == 0.0
+                ), "SD3 DiffusionART requires deterministic ODE rollout."
 
     use_reward_model = cfg.get("reward", {}).get("use_reward_model", False)
     standalone_realworld = cfg.get("reward", {}).get("standalone_realworld", False)
@@ -2825,14 +2829,47 @@ def validate_embodied_cfg(cfg):
     return cfg
 
 
+def _validate_libero_action_art_cfg(cfg: DictConfig, label: str) -> str:
+    """Validate LIBERO multi-step trajectory settings shared by action-ART models."""
+    train = cfg.env.train
+    model = cfg.actor.model
+    assert train.env_type == "libero", (
+        f"{label} currently requires env.train.env_type='libero'."
+    )
+    assert not train.auto_reset and not train.ignore_terminations, (
+        f"{label} requires auto_reset=False and ignore_terminations=False for training."
+    )
+    assert train.get("use_fixed_reset_state_ids", False), (
+        f"{label} requires use_fixed_reset_state_ids=True to group identical initial states."
+    )
+    assert cfg.algorithm.group_size >= 2, f"{label} requires algorithm.group_size >= 2."
+    assert cfg.algorithm.get("art_reward_reduction", "sum") == "sum", (
+        f"{label} uses episode returns and requires art_reward_reduction='sum'."
+    )
+    assert train.rollout_epoch == 1, (
+        f"{label} treats each episode column as one trajectory; rollout_epoch must be 1."
+    )
+    assert (
+        train.max_steps_per_rollout_epoch > 0
+        and train.max_steps_per_rollout_epoch % model.num_action_chunks == 0
+    ), (
+        f"{label} requires max_steps_per_rollout_epoch to be a positive multiple of num_action_chunks."
+    )
+    assert train.max_steps_per_rollout_epoch >= train.max_episode_steps, (
+        f"{label} requires complete episodes: max_steps_per_rollout_epoch >= max_episode_steps."
+    )
+    assert not cfg.actor.get("enable_sft_co_train", False), (
+        f"{label} currently requires actor.enable_sft_co_train=False."
+    )
+    return cfg.algorithm.get("art_grouping", "index")
+
+
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:
     """Validate grouped, finite-horizon LIBERO rollouts for OpenPi ART."""
     train = cfg.env.train
     model = cfg.actor.model
     options = model.openpi
-    assert train.env_type == "libero", (
-        "OpenPi ART currently requires env.train.env_type='libero'."
-    )
+    grouping = _validate_libero_action_art_cfg(cfg, "OpenPi ART")
     assert options.get("task", "rl") == "rl", "OpenPi ART requires openpi.task='rl'."
     assert options.get("rl_mode") == "art", "OpenPi ART requires openpi.rl_mode='art'."
     assert not options.get("is_nft", False), "OpenPi ART requires openpi.is_nft=False."
@@ -2840,24 +2877,8 @@ def validate_openpi_art_cfg(cfg: DictConfig) -> None:
         options.get("noise_method") == "flow_ode"
         and float(options.get("noise_level", 0)) == 0
     ), "OpenPi ART requires noise_method='flow_ode' and noise_level=0.0."
-    assert not train.auto_reset and not train.ignore_terminations, (
-        "OpenPi ART requires auto_reset=False and ignore_terminations=False for training."
-    )
-    assert train.get("use_fixed_reset_state_ids", False), (
-        "OpenPi ART requires use_fixed_reset_state_ids=True to group identical initial states."
-    )
-    assert cfg.algorithm.group_size >= 2, (
-        "OpenPi ART requires algorithm.group_size >= 2."
-    )
-    assert cfg.algorithm.get("art_reward_reduction", "sum") == "sum", (
-        "OpenPi ART uses episode returns and requires art_reward_reduction='sum'."
-    )
-    grouping = cfg.algorithm.get("art_grouping", "index")
     assert grouping in {"index", "cluster"}, (
         "algorithm.art_grouping must be 'index' (natural_anchor) or 'cluster'."
-    )
-    assert train.rollout_epoch == 1, (
-        "OpenPi ART treats each episode column as one trajectory; rollout_epoch must be 1."
     )
     if grouping == "cluster":
         supported_suites = {"libero_object", "libero_spatial", "libero_10"}
@@ -2884,22 +2905,31 @@ def validate_openpi_art_cfg(cfg: DictConfig) -> None:
     assert action_dim == model.action_dim and action_dim <= int(
         options.model_action_dim
     ), "OpenPi ART requires action_env_dim=action_dim <= model_action_dim."
-    assert (
-        train.max_steps_per_rollout_epoch > 0
-        and train.max_steps_per_rollout_epoch % model.num_action_chunks == 0
-    ), (
-        "OpenPi ART requires max_steps_per_rollout_epoch to be a positive multiple of num_action_chunks."
-    )
-    assert train.max_steps_per_rollout_epoch >= train.max_episode_steps, (
-        "OpenPi ART requires complete episodes: max_steps_per_rollout_epoch >= max_episode_steps."
-    )
-    assert not cfg.actor.get("enable_sft_co_train", False), (
-        "OpenPi ART currently requires actor.enable_sft_co_train=False."
-    )
     # Training starts from aligned reset groups; only cluster needs state features.
     with open_dict(cfg):
         train.art_grouping = grouping
         train.art_grouped_reset = True
+
+
+def validate_cosmos3_art_cfg(cfg: DictConfig) -> None:
+    """Validate Cosmos3 multi-step LIBERO DiffusionART settings."""
+    grouping = _validate_libero_action_art_cfg(cfg, "Cosmos3 ART")
+    assert grouping == "index", (
+        f"Cosmos3 ART requires algorithm.art_grouping='index', got {grouping!r}."
+    )
+    noise_level = cfg.actor.model.get("noise_level", 0.5)
+    assert (
+        isinstance(noise_level, (int, float))
+        and not isinstance(noise_level, bool)
+        and math.isfinite(noise_level)
+        and noise_level > 0
+    ), (
+        "Cosmos3 ART requires positive finite actor.model.noise_level, "
+        f"got {noise_level!r}."
+    )
+    with open_dict(cfg):
+        cfg.env.train.art_grouping = grouping
+        cfg.env.train.art_grouped_reset = True
 
 
 def validate_offline_cfg(cfg: DictConfig) -> DictConfig:

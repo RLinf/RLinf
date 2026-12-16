@@ -11,12 +11,12 @@ Fine-tune SD3 or Wan2.2 with DiffusionART to improve text rendering in images
 and videos using OCR rewards. Complete the :doc:`shared setup <video_models>`,
 then launch the image or video config.
 
-For OpenPI π₀ robot policies, see the :ref:`LIBERO Object and Spatial recipes <diffusion-art-libero>`.
+For robot policies on LIBERO, see :ref:`LIBERO Object and Spatial (OpenPI π₀) <diffusion-art-libero>` and :ref:`Cosmos3-Edge on LIBERO-Spatial <diffusion-art-cosmos3>`.
 
 Overview
 --------
 
-The image and video configs use LoRA, FSDP2, and deterministic ODE sampling, with OCR rewards for text accuracy. LIBERO trains OpenPI π₀ with FSDP and sparse task-success rewards.
+The image and video configs use LoRA, FSDP2, and deterministic ODE sampling, with OCR rewards for text accuracy. The LIBERO configs train OpenPI π₀ with FSDP or Cosmos3-Edge with FSDP2 and SGLang rollout, using sparse task-success rewards.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -29,7 +29,7 @@ The image and video configs use LoRA, FSDP2, and deterministic ODE sampling, wit
    .. grid-item-card:: Models
       :text-align: center
 
-      SD3 / Wan2.2 / OpenPI π₀
+      SD3 / Wan2.2 / OpenPI π₀ / Cosmos3-Edge
 
    .. grid-item-card:: Environments / Data
       :text-align: center
@@ -519,3 +519,71 @@ Run ``tensorboard --logdir ./logs`` and watch ``eval/success_once``. For cluster
 The defaults evaluate during training and leave checkpoint saving disabled. For :doc:`standalone LIBERO evaluation <../evaluations/guides/libero>`, enable ``runner.save_interval=10`` and adapt the π₀ configuration ``libero_goal_openpi_eval`` to your task suite and episode budget. The guide's Spatial/Object OpenPI presets use π₀.₅.
 
 Keep ``rollout.model.model_path`` pointed at the downloaded SFT model for its normalization statistics. Set ``runner.ckpt_path`` to the saved ``actor/model_state_dict/full_weights.pt``.
+
+.. _diffusion-art-cosmos3:
+
+Cosmos3-Edge on LIBERO-Spatial
+------------------------------
+
+Train a Cosmos3-Edge SFT policy on LIBERO-Spatial with DiffusionART using ``libero_spatial_art_cosmos3_edge_sglang``. This recipe runs on 4× NVIDIA A800 / A100 80 GB GPUs with natural-anchor grouping (``algorithm.art_grouping: index``) and the SGLang rollout backend.
+
+Setup and Run
+~~~~~~~~~~~~~
+
+Prepare an exported Cosmos3-Edge SFT ``model_diffusers`` directory (:ref:`Export Checkpoint <cosmos3-checkpoint-conversion>` in :doc:`Cosmos3 SFT <embodied/sft_cosmos3>`) and ``Wan2.2_VAE.pth``. If you already built ``.venv-sglang`` in :ref:`Cosmos3-Edge Diffusion-NFT <cosmos3-sglang-install>`, activate it and skip installation.
+
+.. tab-set::
+
+   .. tab-item:: SGLang Rollout
+
+      **1. Install**
+
+      Install LIBERO, SGLang 0.5.19 with Cosmos3 action rollout, and ``cosmos-framework`` into ``.venv-sglang``:
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         unset PYTHONPATH
+         rlinf install embodied --model cosmos3 --env libero --engine sglang --venv .venv-sglang && source .venv-sglang/bin/activate
+
+      **2. Launch**
+
+      Launch training with your local checkpoint, VAE, and action statistics paths:
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_art_cosmos3_edge_sglang --venv .venv-sglang \
+           actor.model.model_path=./assets/cosmos3-edge-policy-liberoall-10k/model_diffusers \
+           actor.model.wan_vae_path=./assets/Wan2.2-TI2V-5B/Wan2.2_VAE.pth \
+           actor.model.action_stats_path=./.venv-sglang/cosmos-framework/cosmos_framework/data/generator/action/normalizer_stats/libero_native_frame_wise_relative_rot6d.json
+
+      At startup, RLinf launches one SGLang server per rollout GPU and shuts them down when training finishes. RLinf saves logs and checkpoints under ``logs/<timestamp>-libero_spatial_art_cosmos3_edge_sglang/``.
+
+.. dropdown:: Key Settings and Checkpoint Export
+
+   Main settings in ``examples/embodiment/config/libero_spatial_art_cosmos3_edge_sglang.yaml``:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 38 62
+
+      * - Field
+        - Meaning
+      * - ``algorithm.art_timestep_fraction``
+        - Defaults to ``0.25``, preselecting 7 of 30 denoising steps per decision on the SGLang server.
+      * - ``actor.global_batch_size``
+        - Set to ``512`` for 64 environments × 16 decisions split across two disjoint ART updates.
+      * - ``rollout.enable_offload`` / ``actor.enable_offload``
+        - Enable both if shared GPUs run out of GPU memory between the rollout and actor phases.
+
+   After training finishes, export the saved actor weights to a ``model_diffusers`` directory for :doc:`Cosmos3 SGLang Evaluation <../evaluations/guides/cosmos3_sglang>`:
+
+   .. code-block:: bash
+
+      python -m toolkits.cosmos3.convert_checkpoint \
+        --src ./logs/<timestamp>-libero_spatial_art_cosmos3_edge_sglang/libero_spatial_art_cosmos3_edge_sglang/checkpoints/global_step_50/actor/model_state_dict/full_weights.pt \
+        --base-model-path ./assets/Cosmos3-Edge \
+        --out ./assets/cosmos3-edge-art-step50
+
+Run ``tensorboard --logdir ./logs`` to monitor ``env/success_once`` and ``env/return`` (see :doc:`../reference/metrics`). After exporting the checkpoint above, run 500-trajectory evaluation with :doc:`Cosmos3 SGLang Evaluation <../evaluations/guides/cosmos3_sglang>`.

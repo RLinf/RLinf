@@ -1,7 +1,7 @@
 Cosmos3 SFT
 ===========
 
-Fine-tune NVIDIA Cosmos3-Edge or Cosmos3-Nano (OmniMoT video world model) on LIBERO demonstrations with FSDP2 SFT, and export the trained weights to a ``model_diffusers`` directory for :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`.
+Fine-tune NVIDIA Cosmos3-Edge or Cosmos3-Nano (OmniMoT video world model) on LIBERO demonstrations with FSDP2 SFT, and export the trained weights to a ``model_diffusers`` directory for :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>`, :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`, or :ref:`Cosmos3-Edge DiffusionART <diffusion-art-cosmos3>`.
 
 Overview
 --------
@@ -228,7 +228,7 @@ Running ``rlinf install`` clones the validated ``NVIDIA/cosmos-framework`` revis
 Export Checkpoint
 ~~~~~~~~~~~~~~~~~
 
-SFT saves FSDP2 weights to ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Export them to a ``model_diffusers`` directory before running :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` or :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`:
+SFT saves FSDP2 weights to ``logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``. Export them to a ``model_diffusers`` directory before running :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>`, :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>`, or :ref:`Cosmos3-Edge DiffusionART <diffusion-art-cosmos3>`:
 
 .. code-block:: bash
 
@@ -311,6 +311,7 @@ Related Docs
 ------------
 
 - :ref:`Cosmos3-Edge Diffusion-NFT <diffusion-nft-cosmos3>` — run Diffusion-NFT RL post-training on an exported Cosmos3-Edge ``model_diffusers`` directory with the SGLang rollout backend.
+- :ref:`Cosmos3-Edge DiffusionART <diffusion-art-cosmos3>` — run DiffusionART RL post-training on an exported Cosmos3-Edge ``model_diffusers`` directory with the SGLang rollout backend.
 - :doc:`Cosmos3 SGLang Evaluation </rst_source/evaluations/guides/cosmos3_sglang>` — evaluate exported Cosmos3-Edge and Cosmos3-Nano ``model_diffusers`` directories on LIBERO-Spatial.
 - :doc:`Training Metrics </rst_source/reference/metrics>` — definitions for training and evaluation scalars.
 - :doc:`Resume Training </rst_source/guides/resume>` — configure checkpoint cadence and resume with ``runner.resume_dir``.

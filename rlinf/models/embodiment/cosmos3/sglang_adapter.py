@@ -21,7 +21,7 @@ returns the N action chunks in one response
 supplies the HTTP client and delegates request handling to this adapter.
 
 Training uses JSON ``POST /rollout/generate`` and a msgpack response carrying
-joint endpoints for NFT resampling.
+joint endpoints for NFT resampling or preselected denoising states for ART.
 
 The server only batches prompts of equal token length, up to
 ``--batching-max-size``; :meth:`Cosmos3SGLangAdapter.request_groups` groups
@@ -70,6 +70,8 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         self.cfg_rollout = cfg.rollout
         self.model_cfg = cfg.rollout.model
         self.rank = rank
+        self._algorithm_cfg = cfg.get("algorithm") or {}
+        self._loss_type = str(self._algorithm_cfg.get("loss_type", "embodied_nft"))
 
         c = self.model_cfg
         self._codec = Cosmos3ActionCodec(c)
@@ -108,22 +110,33 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         model_cfg = cfg.rollout.model
         if str(model_cfg.model_type) != "cosmos3":
             raise ValueError("SGLang embodied RL currently requires model_type=cosmos3")
-        if (
-            cfg.algorithm.get("adv_type") != "grpo"
-            or cfg.algorithm.get("loss_type") != "embodied_nft"
-        ):
-            raise ValueError(
-                "Cosmos3 SGLang training requires GRPO advantages with embodied_nft loss"
-            )
-        for key, expected in (
-            ("nft_xcur_source", "resample"),
-            ("nft_target_space", "x0"),
-        ):
-            if cfg.algorithm.get(key) != expected:
+        loss_type = cfg.algorithm.get("loss_type")
+        adv_type = cfg.algorithm.get("adv_type")
+        if loss_type == "embodied_nft":
+            if adv_type != "grpo":
                 raise ValueError(
-                    f"Cosmos3 NFT requires {key}={expected!r}, "
-                    f"got {cfg.algorithm.get(key)!r}"
+                    "Cosmos3 SGLang training requires GRPO advantages with embodied_nft loss"
                 )
+            for key, expected in (
+                ("nft_xcur_source", "resample"),
+                ("nft_target_space", "x0"),
+            ):
+                if cfg.algorithm.get(key) != expected:
+                    raise ValueError(
+                        f"Cosmos3 NFT requires {key}={expected!r}, "
+                        f"got {cfg.algorithm.get(key)!r}"
+                    )
+        elif loss_type == "embodied_art":
+            if adv_type not in {"grpo", "raw"}:
+                raise ValueError(
+                    "Cosmos3 SGLang ART training requires adv_type 'grpo' or 'raw', "
+                    f"got {adv_type!r}"
+                )
+        else:
+            raise ValueError(
+                "Cosmos3 SGLang training requires loss_type='embodied_nft' or "
+                f"'embodied_art', got {loss_type!r}"
+            )
         if (
             cfg.algorithm.get("entropy_bonus", 0) != 0
             or cfg.algorithm.get("kl_beta", 0) != 0
@@ -226,19 +239,29 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             for start in range(0, len(indices), size)
         ]
 
+    def _sample_art_step_indices(self) -> list[int]:
+        """Pre-sample sorted Cosmos3 denoising step indices for ART."""
+        from rlinf.algorithms.diffusion.art import art_timestep_pool_and_count
+
+        pool, count = art_timestep_pool_and_count(
+            self._num_inference_steps, self._algorithm_cfg
+        )
+        return torch.sort(torch.randperm(pool)[:count]).values.tolist()
+
     def prepare_request_context(
         self, env_obs: dict, context: RequestContext
     ) -> RequestContext:
         del env_obs
         if context.mode == "train":
-            return replace(
-                context,
-                extra={
-                    **context.extra,
-                    "seed": int(torch.randint(2**31 - 1, (1,)).item()),
-                    "nft_noise_seed": int(torch.randint(2**31 - 1, (1,)).item()),
-                },
-            )
+            extra = {
+                **context.extra,
+                "seed": int(torch.randint(2**31 - 1, (1,)).item()),
+            }
+            if self._loss_type == "embodied_art":
+                extra["art_step_indices"] = self._sample_art_step_indices()
+            else:
+                extra["nft_noise_seed"] = int(torch.randint(2**31 - 1, (1,)).item())
+            return replace(context, extra=extra)
         return context
 
     def encode_request(
@@ -254,6 +277,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
                 env_obs,
                 seed=extra.get("seed"),
                 nft_noise_seed=extra.get("nft_noise_seed"),
+                art_step_indices=extra.get("art_step_indices"),
             )
         if mode != "eval":
             raise ValueError(f"Unsupported Cosmos3 rollout mode: {mode}")
@@ -307,6 +331,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         *,
         seed: int | None = None,
         nft_noise_seed: int | None = None,
+        art_step_indices: list[int] | None = None,
     ) -> tuple[dict, dict]:
         """Build a JSON /rollout/generate request and retain actor observations."""
         tasks = self._codec.extract_tasks(env_obs)
@@ -328,11 +353,21 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         if noise_level <= 0:
             raise ValueError("Cosmos3 RL noise_level must be positive")
         seed = int(torch.randint(2**31 - 1, (1,)).item()) if seed is None else int(seed)
-        nft_noise_seed = (
-            int(torch.randint(2**31 - 1, (1,)).item())
-            if nft_noise_seed is None
-            else int(nft_noise_seed)
-        )
+        if self._loss_type == "embodied_art":
+            return_step_indices = (
+                self._sample_art_step_indices()
+                if art_step_indices is None
+                else [int(index) for index in art_step_indices]
+            )
+            state_extra: dict[str, Any] = {"art_step_indices": return_step_indices}
+        else:
+            nft_noise_seed = (
+                int(torch.randint(2**31 - 1, (1,)).item())
+                if nft_noise_seed is None
+                else int(nft_noise_seed)
+            )
+            return_step_indices = [self._num_inference_steps]
+            state_extra = {"nft_noise_seed": nft_noise_seed}
         payload = {
             "prompt": prompts[0],
             "image_path": self._codec.encode_prepared_images(images, len(tasks)),
@@ -349,7 +384,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             "rollout_noise_level": noise_level,
             "rollout_debug_mode": False,
             "rollout_return_dit_trajectory": True,
-            "rollout_return_step_indices": [self._num_inference_steps],
+            "rollout_return_step_indices": return_step_indices,
             "extra_sampling_params": {
                 "action_mode": "policy",
                 "domain_name": self._domain_name,
@@ -368,7 +403,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
             "prompts": encode_prompts(
                 prompts, int(self.model_cfg.get("prompt_bytes", 512))
             ),
-            "nft_noise_seed": nft_noise_seed,
+            **state_extra,
         }
 
     def decode_response(
@@ -387,7 +422,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
     def _decode_rollout_response(
         self, response: list[dict], state: dict
     ) -> tuple[torch.Tensor, dict]:
-        """Restore NFT actions and joint endpoints in environment order."""
+        """Restore NFT endpoints or ART denoising states in environment order."""
         from safetensors.torch import load
 
         def tensor(value):
@@ -399,59 +434,90 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
 
         if not isinstance(response, list) or len(response) != len(state["images"]):
             raise ValueError("Cosmos3 rollout response batch size differs from request")
-        actions = []
-        nft_actions, nft_endpoints = [], []
+        is_art = self._loss_type == "embodied_art"
         times = shifted_timesteps(
             self._num_inference_steps, self._shift, torch.device("cpu")
         )
+        if is_art:
+            index_tensor = torch.tensor(state["art_step_indices"], dtype=torch.long)
+            expected_times = times[index_tensor] * 1000.0
+        else:
+            expected_times = times[-1:] * 1000.0
+
+        actions, raw_actions, recorded_states = [], [], []
         for item in response:
             trajectory = item.get("dit_trajectory")
             if not trajectory:
                 raise ValueError(
                     "SGLang did not return Cosmos3 action replay data; install the modified SGLang 0.5.19 source in the serving environment"
                 )
-            endpoint_times = tensor(trajectory["timesteps"]).float()
-            expected_times = times[-1:] * 1000.0
-            if endpoint_times.shape != expected_times.shape or not torch.allclose(
-                endpoint_times, expected_times
+            recorded_times = tensor(trajectory["timesteps"]).float()
+            if recorded_times.shape != expected_times.shape or not torch.allclose(
+                recorded_times, expected_times
             ):
-                raise ValueError("Cosmos3 server did not return the final NFT endpoint")
+                raise ValueError(
+                    "Cosmos3 server did not return the requested ART timesteps"
+                    if is_art
+                    else "Cosmos3 server did not return the final NFT endpoint"
+                )
             sigmas = tensor(trajectory["sigmas"]).float()
             if sigmas.shape != times.shape or not torch.allclose(sigmas, times):
                 raise ValueError(
                     "Cosmos3 server and actor use different flow schedules"
                 )
-            endpoint_state = tensor(trajectory["latents"]).float()
-            if endpoint_state.ndim != 2 or endpoint_state.shape[0] != 1:
+            traj_states = tensor(trajectory["latents"]).float()
+            if traj_states.ndim != 2 or traj_states.shape[0] != len(expected_times):
                 raise ValueError(
-                    f"Invalid Cosmos3 NFT endpoint shape: {endpoint_state.shape}"
+                    f"Invalid Cosmos3 rollout state shape: {traj_states.shape}"
                 )
             action = tensor(item["generated_output"]).float()
             if tuple(action.shape) != (self._num_action_chunks, self._raw_action_dim):
                 raise ValueError(f"Invalid Cosmos3 action shape: {action.shape}")
-            if not all(torch.isfinite(t).all() for t in (endpoint_state, action)):
+            if not all(torch.isfinite(t).all() for t in (traj_states, action)):
                 raise ValueError(
                     "Cosmos3 rollout contains nonfinite actions or replay tensors"
                 )
             actions.append(self._codec.action_to_env(action.numpy()))
-            nft_actions.append(action)
-            nft_endpoints.append(endpoint_state[0])
-        endpoint = torch.stack(nft_endpoints)
-        generator = torch.Generator().manual_seed(state["nft_noise_seed"])
-        return torch.from_numpy(np.stack(actions)).float(), {
-            "prev_logprobs": torch.zeros(
-                len(actions), self._num_action_chunks, self._action_dim
-            ),
-            "prev_values": None,
-            "forward_inputs": {
+            raw_actions.append(action)
+            recorded_states.append(
+                traj_states.to(dtype=torch.bfloat16) if is_art else traj_states[0]
+            )
+
+        batch_size = len(actions)
+        if is_art:
+            forward_inputs = {
                 "images": state["images"],
                 "prompts": state["prompts"],
-                "nft_x0": torch.stack(nft_actions),
+                "art_endpoint": torch.stack(raw_actions),
+                "art_states": torch.stack(recorded_states),
+                "art_sigmas": times[index_tensor]
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+                .clone(),
+                "art_sigmas_next": times[index_tensor + 1]
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+                .clone(),
+                "art_timesteps_selected": torch.ones(batch_size, dtype=torch.bool),
+            }
+        else:
+            endpoint = torch.stack(recorded_states)
+            generator = torch.Generator().manual_seed(state["nft_noise_seed"])
+            forward_inputs = {
+                "images": state["images"],
+                "prompts": state["prompts"],
+                "nft_x0": torch.stack(raw_actions),
                 "nft_joint_x0": endpoint,
                 "nft_joint_noise": torch.randn(endpoint.shape, generator=generator),
                 # Resampled linear flow matching has no SDE drift correction.
-                "nft_noise_level": torch.zeros(len(actions)),
-            },
+                "nft_noise_level": torch.zeros(batch_size),
+            }
+        return torch.from_numpy(np.stack(actions)).float(), {
+            "prev_logprobs": torch.zeros(
+                batch_size, self._num_action_chunks, self._action_dim
+            ),
+            "prev_values": None,
+            "forward_inputs": forward_inputs,
         }
 
     def _decode_eval_response(

@@ -109,7 +109,7 @@ SGLang 服务评测指南
    * - :doc:`Cosmos3（SGLang） <guides/cosmos3_sglang>`
      - LIBERO-Spatial（SGLang rollout 后端）
      - ``libero/libero_spatial_cosmos3_edge_eval_sglang.yaml``、``libero/libero_spatial_cosmos3_nano_eval_sglang.yaml``
-     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>`
+     - :doc:`Cosmos3 SFT <../examples/embodied/sft_cosmos3>` · :ref:`Diffusion-NFT <diffusion-nft-cosmos3>` · :ref:`DiffusionART <diffusion-art-cosmos3>`
    * - :doc:`DreamZero（SGLang） <guides/dreamzero_sglang>`
      - LIBERO-Spatial（SGLang rollout 后端）
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
