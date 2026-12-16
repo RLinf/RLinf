@@ -13,8 +13,6 @@
 # limitations under the License.
 
 import copy
-import itertools
-import os
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -24,7 +22,6 @@ from typing import Any, Union
 import torch
 from torch.distributed.checkpoint.state_dict import (
     StateDictOptions,
-    get_model_state_dict,
     get_state_dict,
     set_state_dict,
 )
@@ -194,83 +191,6 @@ class FSDPCheckpointTask(CheckpointTask):
             gate.set_result(False)
             raise
         gate.set_result(True)
-
-
-def save_dcp(
-    state: Stateful,
-    path: str,
-    key: str,
-    async_task: FSDPCheckpointTask | None,
-) -> None:
-    """Capture shards on every rank before starting any background collective."""
-    from torch.distributed import checkpoint as dcp
-
-    if async_task is None:
-        dcp.save({key: state}, checkpoint_id=path)
-        if torch.distributed.is_initialized():
-            torch.distributed.barrier()
-        return
-
-    async_task.start()
-    with async_task.stage_shards() as gate:
-        snapshot = stage_checkpoint_state(
-            state.state_dict(),
-            pin_memory=async_task.pin_memory,
-            streamed_adamw=isinstance(state, Checkpoint)
-            and isinstance(state.optimizers, StreamedAdamW),
-        )
-        writer = dcp.FileSystemWriter(
-            path, thread_count=async_task.thread_count, per_thread_copy_ahead=0
-        )
-
-        @torch.no_grad()
-        def write() -> None:
-            if gate is None or gate.result():
-                dcp.save(
-                    {key: snapshot},
-                    storage_writer=writer,
-                    process_group=async_task.group,
-                )
-
-        async_task.submit(write)
-
-
-def save_full_weights(
-    model: torch.nn.Module,
-    path: str,
-    npu_save: Callable[[Any, str], None],
-    async_task: FSDPCheckpointTask | None,
-) -> None:
-    """Gather full weights on rank zero and isolate live CPU views before writing."""
-    # FSDP1 can keep shards on the host while unsharding on an accelerator.
-    # Only CPU execution must avoid offloading the gathered storage to itself.
-    on_cpu = isinstance(model, FSDP) and model.compute_device.type == "cpu"
-    state = get_model_state_dict(
-        model,
-        options=StateDictOptions(full_state_dict=True, cpu_offload=not on_cpu),
-    )
-    distributed = torch.distributed.is_initialized()
-    if not distributed or torch.distributed.get_rank() == 0:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        save = npu_save if Worker.torch_device_type == "npu" else torch.save
-        if async_task is None:
-            save(state, path)
-        else:
-            # Gathered tensors own their storage unless they alias live CPU state.
-            live = {
-                to_local_if_dtensor(t).untyped_storage().data_ptr()
-                for t in itertools.chain(model.parameters(), model.buffers())
-                if t.device.type == "cpu"
-            }
-            independent = {
-                id(t): t
-                for t in state.values()
-                if torch.is_tensor(t) and t.untyped_storage().data_ptr() not in live
-            }
-            snapshot = copy.deepcopy(state, independent)
-            async_task.submit(lambda: save(snapshot, path))
-    if async_task is None and distributed:
-        torch.distributed.barrier()
 
 
 class Checkpoint(Stateful):

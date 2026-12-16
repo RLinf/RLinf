@@ -34,11 +34,13 @@
            fsdp_config:
              async_save: true
 
-      每个 rank 先在 CPU 上创建快照，再由后台线程写盘。即使开启了 CPU offload，也要为权重和优化器状态的副本预留内存。
+      定期保存时，rank 0 默认导出完整权重，启用 EMA 后还会导出 EMA 权重。同步和异步保存都要等导出完成后才开始保存分片。
+
+      开启异步保存后，各 rank 会创建 CPU 快照并在后台写入分片。即使开启了 CPU offload，也要为权重和优化器状态的副本预留内存。
 
       使用 StreamedAdamW 时，后台线程直接读取 FP32 一阶矩、二阶矩和主权重，无需额外复制这些张量。下一次优化器更新会等写盘完成。
 
-      若只需续训或想节省 rank 0 CPU 内存，可将 ``actor.fsdp_config.save_full_model_weights`` 设为 ``false``\ ，后续仍可用 :doc:`convertor` 从分片提取权重。
+      若只需续训或想减少 rank 0 的内存占用，可将 ``actor.fsdp_config.save_full_model_weights`` 设为 ``false``\ ，后续仍可用 :doc:`convertor` 从分片提取权重。
 
    .. tab-item:: Megatron
 

@@ -1844,9 +1844,9 @@ def _check_partial_staging_failure(tmp_path, device, mesh):
     def fail(*args, **kwargs):
         raise MemoryError("CPU staging failed")
 
-    from rlinf.hybrid_engines.fsdp.strategy import checkpoint
+    from rlinf.hybrid_engines.fsdp.strategy import base
 
-    for owner, method in [(checkpoint, "stage_checkpoint_state"), (task, "submit")]:
+    for owner, method in [(base, "stage_checkpoint_state"), (task, "submit")]:
         with pytest.MonkeyPatch.context() as patch:
             if dist.get_rank() == 0:
                 patch.setattr(owner, method, fail)
@@ -1859,58 +1859,71 @@ def _check_partial_staging_failure(tmp_path, device, mesh):
         assert not (tmp_path / "dcp_checkpoint" / ".metadata").exists()
         dist.barrier()
 
+    if dist.get_rank() == 0:
+        (tmp_path / "model_state_dict").touch()
+        error, message = FileExistsError, "model_state_dict"
+    else:
+        error, message = RuntimeError, "Rank zero failed to export"
+    with pytest.raises(error, match=message):
+        manager.save_checkpoint(str(tmp_path))
+    assert not task.pending and task.group is None
+    assert not (tmp_path / "dcp_checkpoint" / ".metadata").exists()
+    dist.barrier()
+
 
 def test_fsdp_staging_failure_prevents_partial_collective(tmp_path):
     _run_two_ranks(tmp_path, _check_partial_staging_failure)
 
 
-def test_full_export_reuses_independent_tensors_and_isolates_views(
-    tmp_path, monkeypatch
-):
-    from rlinf.hybrid_engines.fsdp.strategy import checkpoint as backend
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("with_ema", [False, True])
+def test_fsdp_export_failure_prevents_shard_save(tmp_path, asynchronous, with_ema):
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
-    model = nn.Linear(4, 2)
-    model.register_buffer("running", torch.ones(3))
-    gathered = model.weight.detach().clone()
+    manager = _cpu_checkpoint_manager(asynchronous=asynchronous)
+    if with_ema:
+        manager.ema = FSDPEMA(manager.model, decay=0.9, device_mode="cpu")
+        manager.ema.params["weight"].fill_(42.0)
+    live = manager.model.weight.detach().clone()
+    # Block the final export, after the raw weights have been saved with EMA.
+    (tmp_path / "model_state_dict" / "full_weights.pt").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Is a directory|cannot be opened"):
+        manager.save_checkpoint(str(tmp_path))
+    torch.testing.assert_close(manager.model.weight, live)
+    assert not manager._checkpoint_task.pending
+    assert not (tmp_path / "dcp_checkpoint").exists()
+    assert not (tmp_path / "ema_checkpoint").exists()
 
-    def gather(module, state, prefix, metadata):
-        state["weight"] = gathered
-        state["running"] = module.running[1:]
 
-    model.register_state_dict_post_hook(gather)
-    task = backend.FSDPCheckpointTask(pin_memory=False, thread_count=1)
-    task.start()
-    gate = threading.Event()
-    original_save = torch.save
-    path = tmp_path / "full.pt"
-
-    def save(state, path):
-        assert gate.wait(timeout=10)
-        assert state["weight"] is gathered
-        original_save(state, path)
-
-    monkeypatch.setattr(torch, "save", save)
-    try:
-        backend.save_full_weights(model, str(path), save, task)
-        model.running.zero_()
-    finally:
-        gate.set()
-        task.close()
-    torch.testing.assert_close(
-        torch.load(path, weights_only=True)["running"], torch.ones(2)
+def test_fsdp_full_weights_precede_local_shard(tmp_path):
+    manager = _cpu_checkpoint_manager(asynchronous=False)
+    (tmp_path / "local_shard_checkpoint").touch()
+    with pytest.raises(FileExistsError, match="local_shard_checkpoint"):
+        manager._strategy.save_checkpoint(
+            manager.model,
+            manager.optimizer,
+            manager.lr_scheduler,
+            str(tmp_path),
+            checkpoint_format="local_shard",
+        )
+    weights = torch.load(
+        tmp_path / "model_state_dict/full_weights.pt", weights_only=True
     )
+    torch.testing.assert_close(weights, manager.model.state_dict())
 
 
 def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path, monkeypatch):
-    from rlinf.hybrid_engines.fsdp.strategy import base
-
-    def fail_export(*args, **kwargs):
-        raise RuntimeError("boom")
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
     manager = _cpu_checkpoint_manager()
-    monkeypatch.setattr(base, "save_full_weights", fail_export)
+    manager.ema = FSDPEMA(manager.model, decay=0.9, device_mode="cpu")
+
+    def fail_ema(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(manager.ema, "save_checkpoint", fail_ema)
     with pytest.raises(RuntimeError, match="boom"):
-        manager.save_checkpoint(str(tmp_path))
+        manager.save_checkpoint(str(tmp_path), is_temporary=True)
     assert not manager._checkpoint_task.pending
     assert (tmp_path / "dcp_checkpoint/.metadata").is_file()
 
@@ -1934,11 +1947,8 @@ def _check_cuda_staging(save_dir, device, mesh):
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     from torch.distributed.tensor import DTensor
 
-    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
-        FSDPCheckpointTask,
-        save_full_weights,
-        stage_checkpoint_state,
-    )
+    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
+    from rlinf.hybrid_engines.fsdp.strategy.checkpoint import stage_checkpoint_state
 
     rank = dist.get_rank()
     gloo_pg = dist.new_group(backend="gloo")
@@ -2004,23 +2014,11 @@ def _check_cuda_staging(save_dir, device, mesh):
     )
     model(torch.randn(2, 8, device=device)).sum().backward()
     assert all(p.device.type == "cpu" for p in model.parameters())
-    for asynchronous in (False, True):
-        task = (
-            FSDPCheckpointTask(pin_memory=True, thread_count=1)
-            if asynchronous
-            else None
-        )
-        path = os.path.join(save_dir, f"full_{asynchronous}.pt")
-        if task is not None:
-            task.start()
-        try:
-            save_full_weights(model, path, torch.save, task)
-        finally:
-            if task is not None:
-                task.close()
-        if rank == 0:
-            saved = torch.load(path, weights_only=True)
-            torch.testing.assert_close(saved, expected)
+    path = os.path.join(save_dir, "full.pt")
+    FSDPStrategyBase.save_full_weights(model, path)
+    if rank == 0:
+        saved = torch.load(path, weights_only=True)
+        torch.testing.assert_close(saved, expected)
 
 
 def test_fsdp_staging_keeps_cuda_shards_on_cpu_and_dcp_saves(tmp_path: Path):
@@ -2091,7 +2089,7 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
     assert not runner._is_complete_checkpoint(str(ckpt_root / "global_step_100"))
 
 
-def test_async_save_isolates_full_and_ema_state(
+def test_fsdp_async_save_exports_weights_before_staging(
     tmp_path, monkeypatch, checkpoint_group
 ):
     from threading import Event
@@ -2107,23 +2105,22 @@ def test_async_save_isolates_full_and_ema_state(
     raw = mgr.model.weight.detach().clone()
     gate = Event()
     original_save = dcp.save
-    original_torch_save = torch.save
+    model_dir = tmp_path / "model_state_dict"
 
     def delayed_save(*args, **kwargs):
         assert gate.wait(timeout=20)
         return original_save(*args, **kwargs)
 
-    def delayed_torch_save(obj, path, *args, **kwargs):
-        if isinstance(path, str) and path.endswith(".pt"):
-            assert gate.wait(timeout=20)
-        return original_torch_save(obj, path, *args, **kwargs)
-
     monkeypatch.setattr(dcp, "save", delayed_save)
-    monkeypatch.setattr(torch, "save", delayed_torch_save)
     try:
         try:
             assert mgr.save_checkpoint(str(tmp_path), step=9)
             assert not mgr.poll_checkpoint()
+            saved = torch.load(model_dir / "full_weights.pt", weights_only=True)
+            saved_raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
+            assert saved["running"].item() == saved_raw["running"].item() == 5
+            torch.testing.assert_close(saved_raw["weight"], raw)
+            assert torch.all(saved["weight"] == 42)
             with torch.no_grad():
                 mgr.model.running.fill_(8.0)
                 mgr.model.weight.zero_()
@@ -2131,12 +2128,6 @@ def test_async_save_isolates_full_and_ema_state(
         finally:
             gate.set()
         mgr.close_checkpoint()
-        model_dir = tmp_path / "model_state_dict"
-        saved = torch.load(model_dir / "full_weights.pt", weights_only=True)
-        saved_raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
-        assert saved["running"].item() == saved_raw["running"].item() == 5
-        torch.testing.assert_close(saved_raw["weight"], raw)
-        assert torch.all(saved["weight"] == 42)
         mgr.load_checkpoint(str(tmp_path))
         assert mgr.model.running.item() == 5
         torch.testing.assert_close(mgr.model.weight, raw)

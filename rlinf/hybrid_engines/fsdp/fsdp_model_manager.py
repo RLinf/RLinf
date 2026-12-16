@@ -537,23 +537,32 @@ class FSDPModelManager:
                     self.load_optimizer(self.device)
                     stack.callback(self.offload_optimizer)
 
+                # Export both sets of weights before saving shards, with one EMA swap.
+                if with_ema and export:
+                    self._strategy.save_full_weights(
+                        self.model,
+                        os.path.join(
+                            save_path, "model_state_dict", "raw_full_weights.pt"
+                        ),
+                    )
+                    self.ema.save_checkpoint(
+                        self.model, self._strategy, save_path, async_task=async_task
+                    )
+
                 self._strategy.save_checkpoint(
                     self.model,
                     self.optimizer,
                     self.lr_scheduler,
                     save_path,
-                    save_full_model_weights=export,
+                    save_full_model_weights=export and not with_ema,
                     async_task=async_task,
-                    full_weights_filename="raw_full_weights.pt"
-                    if with_ema
-                    else "full_weights.pt",
                 )
-                if with_ema:
+                if with_ema and not export:
                     self.ema.save_checkpoint(
                         self.model,
                         self._strategy,
                         save_path,
-                        save_full_model_weights=export,
+                        save_full_model_weights=False,
                         async_task=async_task,
                     )
         except BaseException:

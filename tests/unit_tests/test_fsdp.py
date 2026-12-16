@@ -2771,6 +2771,7 @@ def _make_ema_model_manager(
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     cfg = OmegaConf.create(
         {
@@ -2791,7 +2792,7 @@ def _make_ema_model_manager(
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
-    mgr.lr_scheduler = MagicMock()
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 0
@@ -2800,37 +2801,18 @@ def _make_ema_model_manager(
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
     mgr._checkpoint_task = FSDPCheckpointTask()
 
-    strategy = MagicMock()
-    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
-        None
-    )
-    strategy.offload_optimizer.side_effect = lambda opt: None
-    strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
-    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
-
-    def _fake_save_checkpoint(
-        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
-    ):
-        if save_full_model_weights:
-            sd_dir = os.path.join(save_path, "model_state_dict")
-            os.makedirs(sd_dir, exist_ok=True)
-            torch.save(
-                m.state_dict(), os.path.join(sd_dir, kwargs["full_weights_filename"])
-            )
-
-    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
-    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    strategy = FSDP2Strategy(cfg, world_size=1)
+    strategy.clip_grad_norm_ = MagicMock()
+    strategy.offload_param_and_grad = MagicMock()
+    strategy.onload_param_and_grad = MagicMock()
+    strategy.load_checkpoint = MagicMock()
     mgr._strategy = strategy
     return mgr
 
 
 def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
     torch.manual_seed(0)
@@ -2881,8 +2863,13 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # NPU path delegates full_weights save to strategy.save_npu_weight.
     npu_ckpt = tmp_path / "ckpt_npu"
     monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    npu_save = MagicMock(side_effect=torch.save)
+    monkeypatch.setattr(type(mgr._strategy), "save_npu_weight", npu_save)
     mgr.save_checkpoint(str(npu_ckpt))
-    assert mgr._strategy.save_npu_weight.called
+    assert [call.args[1] for call in npu_save.call_args_list] == [
+        str(npu_ckpt / "model_state_dict" / "raw_full_weights.pt"),
+        str(npu_ckpt / "model_state_dict" / "full_weights.pt"),
+    ]
 
     # load_checkpoint restores exact EMA weights without mutating live weights.
     with torch.no_grad():

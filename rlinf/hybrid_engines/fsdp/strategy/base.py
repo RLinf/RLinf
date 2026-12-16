@@ -26,20 +26,19 @@ from torch.distributed.checkpoint.state_dict import (
     get_model_state_dict,
     set_model_state_dict,
 )
+from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
+from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
     Checkpoint,
     FSDPCheckpointTask,
-    save_dcp,
-    save_full_weights,
+    stage_checkpoint_state,
 )
-from rlinf.hybrid_engines.fsdp.utils import (
-    FSDPVersion,
-)
+from rlinf.hybrid_engines.fsdp.utils import FSDPVersion
 from rlinf.scheduler import Worker
 from rlinf.utils.utils import clear_memory
 
@@ -183,6 +182,72 @@ class FSDPStrategyBase(ABC):
             raise ValueError("value type error")
         torch.save(obj, path, _use_new_zipfile_serialization=True)
 
+    @staticmethod
+    def save_dcp(
+        state: Stateful,
+        path: str,
+        key: str,
+        async_task: FSDPCheckpointTask | None,
+    ) -> None:
+        """Capture shards on every rank before starting any background collective."""
+        from torch.distributed import checkpoint as dcp
+
+        if async_task is None:
+            dcp.save({key: state}, checkpoint_id=path)
+            if torch.distributed.is_initialized():
+                torch.distributed.barrier()
+            return
+
+        async_task.start()
+        with async_task.stage_shards() as gate:
+            snapshot = stage_checkpoint_state(
+                state.state_dict(),
+                pin_memory=async_task.pin_memory,
+                streamed_adamw=isinstance(state, Checkpoint)
+                and isinstance(state.optimizers, StreamedAdamW),
+            )
+            writer = dcp.FileSystemWriter(
+                path, thread_count=async_task.thread_count, per_thread_copy_ahead=0
+            )
+
+            @torch.no_grad()
+            def write() -> None:
+                if gate is None or gate.result():
+                    dcp.save(
+                        {key: snapshot},
+                        storage_writer=writer,
+                        process_group=async_task.group,
+                    )
+
+            async_task.submit(write)
+
+    @classmethod
+    def save_full_weights(cls, model: nn.Module, path: str) -> None:
+        """Gather full weights and wait for rank zero to finish writing them."""
+        # FSDP1 can keep shards on the host while unsharding on an accelerator.
+        # Only CPU execution must avoid offloading the gathered storage to itself.
+        on_cpu = isinstance(model, FSDP) and model.compute_device.type == "cpu"
+        state = get_model_state_dict(
+            model,
+            options=StateDictOptions(full_state_dict=True, cpu_offload=not on_cpu),
+        )
+        distributed = torch.distributed.is_initialized()
+        written = [False]
+        try:
+            if not distributed or torch.distributed.get_rank() == 0:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if Worker.torch_device_type == "npu":
+                    cls.save_npu_weight(state, path)
+                else:
+                    torch.save(state, path)
+                written[0] = True
+        finally:
+            if distributed:
+                # All ranks must skip shard writes if rank zero fails to export.
+                torch.distributed.broadcast_object_list(written, src=0)
+        if not written[0]:
+            raise RuntimeError(f"Rank zero failed to export full weights to {path}.")
+
     @classmethod
     def save_checkpoint(
         cls,
@@ -197,7 +262,7 @@ class FSDPStrategyBase(ABC):
         full_weights_filename: str = "full_weights.pt",
     ) -> None:
         """
-        Save the training state checkpoint and optionally export full model weights.
+        Export full weights if requested, then save the training state shards.
 
         Assumes:
             The strategy implements ``get_fsdp_version()`` and the optimizers have
@@ -215,7 +280,7 @@ class FSDPStrategyBase(ABC):
                 weights and export them on rank zero.
             checkpoint_format (str): Use "dcp" for a distributed checkpoint or
                 "local_shard" for one file per rank.
-            async_task: Optional queue for background DCP and full-weight writes.
+            async_task: Optional queue for DCP writes after synchronous export.
             full_weights_filename (str): The filename for the optional export
                 under ``save_path/model_state_dict/``. Defaults to "full_weights.pt".
         """
@@ -231,6 +296,7 @@ class FSDPStrategyBase(ABC):
                 clear_memory()
             if torch.distributed.is_initialized():
                 torch.distributed.barrier()
+
         training_state = Checkpoint(
             model,
             optimizers,
@@ -239,6 +305,11 @@ class FSDPStrategyBase(ABC):
             fsdp_version=cls.get_fsdp_version(),
             checkpoint_format=checkpoint_format,
         )
+        if save_full_model_weights:
+            cls.save_full_weights(
+                model,
+                os.path.join(save_path, "model_state_dict", full_weights_filename),
+            )
         if checkpoint_format == "local_shard":
             directory = os.path.join(save_path, "local_shard_checkpoint")
             os.makedirs(directory, exist_ok=True)
@@ -251,17 +322,10 @@ class FSDPStrategyBase(ABC):
             if distributed:
                 torch.distributed.barrier()
         else:
-            save_dcp(
+            cls.save_dcp(
                 training_state,
                 os.path.join(save_path, "dcp_checkpoint"),
                 "fsdp_checkpoint",
-                async_task,
-            )
-        if save_full_model_weights:
-            save_full_weights(
-                model,
-                os.path.join(save_path, "model_state_dict", full_weights_filename),
-                cls.save_npu_weight,
                 async_task,
             )
 

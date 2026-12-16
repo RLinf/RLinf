@@ -34,11 +34,13 @@ Merge the block for your training backend into the actor config. If a separate M
            fsdp_config:
              async_save: true
 
-      Each rank takes a CPU snapshot before writing it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
+      On periodic saves, rank 0 exports the full weights by default, including EMA weights if enabled. Both synchronous and asynchronous saves wait for the export to finish before saving shards.
+
+      With asynchronous saving, each rank takes a CPU snapshot and writes it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
 
       With StreamedAdamW, the writer reads the FP32 moments and master weights directly, so these tensors need no extra copy. The next optimizer update waits for the write to finish.
 
-      If you only need resumable checkpoints or want lower rank-0 CPU memory, set ``actor.fsdp_config.save_full_model_weights`` to ``false``. You can extract full weights from shards later with :doc:`convertor`.
+      To skip the export and reduce CPU memory use on rank 0, set ``actor.fsdp_config.save_full_model_weights`` to ``false``. You can extract full weights from shards later with :doc:`convertor`.
 
    .. tab-item:: Megatron
 
