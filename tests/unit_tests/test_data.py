@@ -9107,11 +9107,21 @@ def test_openpi_vqa_collator_masks_bucketing_and_truncation():
     assert obs.token_ar_mask[1, :8].tolist() == [False] * 8
     assert obs.token_ar_mask[1, 8:].tolist() == [True] * 4
 
-    # 64-token bucketing & empty-image slot elision for text-only batches.
+    # 64-token bucketing keeps fixed image slots across ranks (masked False when absent),
+    # while max_images=0 disables image slots cleanly for pure text-only VQA runs.
     bucketed = OpenPIVqaCollator(
         tokenizer=_DummyTokenizer(), max_token_len=256, max_images=2
     )
-    text_only_obs = bucketed([VqaSample(images=[], question="q", answer="a")])
+    mixed_text_obs = bucketed([VqaSample(images=[], question="q", answer="a")])
+    assert mixed_text_obs.tokenized_prompt.shape == (1, 64)
+    assert set(mixed_text_obs.images) == {"base_0_rgb", "left_wrist_0_rgb"}
+    assert not mixed_text_obs.image_masks["base_0_rgb"].any()
+    assert not mixed_text_obs.image_masks["left_wrist_0_rgb"].any()
+
+    text_only_collator = OpenPIVqaCollator(
+        tokenizer=_DummyTokenizer(), max_token_len=256, max_images=0
+    )
+    text_only_obs = text_only_collator([VqaSample(images=[], question="q", answer="a")])
     assert text_only_obs.tokenized_prompt.shape == (1, 64)
     assert text_only_obs.images == {}
 

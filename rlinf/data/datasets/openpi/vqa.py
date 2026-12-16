@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Sequence
 from typing import Any
 
@@ -104,9 +105,9 @@ class OpenPIVqaCollator:
             raise ValueError(
                 f"max_token_len must be >= 2 for next-token prediction; got {max_token_len}."
             )
-        if not 1 <= max_images <= len(IMAGE_KEYS):
+        if not 0 <= max_images <= len(IMAGE_KEYS):
             raise ValueError(
-                f"max_images must be between 1 and {len(IMAGE_KEYS)}; got {max_images}."
+                f"max_images must be between 0 and {len(IMAGE_KEYS)}; got {max_images}."
             )
         self._tokenizer = tokenizer
         self._tokenizer_path = tokenizer_path
@@ -124,16 +125,17 @@ class OpenPIVqaCollator:
         self, question: str, answer: str
     ) -> tuple[list[int], list[int], int]:
         tok = self.tokenizer
-        if hasattr(tok, "bos_id") and hasattr(tok, "eos_id"):
+        sp = sys.modules.get("sentencepiece")
+        if sp is not None and isinstance(tok, sp.SentencePieceProcessor):
             prefix_ids = tok.encode(question.strip(), add_bos=True) + tok.encode("\n")
             answer_ids = tok.encode(answer.strip(), add_eos=True)
             pad_id = tok.pad_id()
             pad_id = int(pad_id) if pad_id >= 0 else 0
             return list(prefix_ids), list(answer_ids), pad_id
 
-        bos_id = getattr(tok, "bos_token_id", None)
-        eos_id = getattr(tok, "eos_token_id", None)
-        pad_id = getattr(tok, "pad_token_id", None)
+        bos_id = tok.bos_token_id
+        eos_id = tok.eos_token_id
+        pad_id = tok.pad_token_id
         prefix_ids = ([int(bos_id)] if bos_id is not None else []) + list(
             tok.encode(f"{question.strip()}\n", add_special_tokens=False)
         )
@@ -196,9 +198,9 @@ class OpenPIVqaCollator:
         height, width = self.image_resolution
         images: dict[str, torch.Tensor] = {}
         image_masks: dict[str, torch.Tensor] = {}
+        # Always emit every configured slot so all FSDP ranks invoke the vision
+        # tower the same number of times even on mixed image/text-only batches.
         for slot_idx, key in enumerate(self.image_slots):
-            if not any(slot_idx < len(sample.images) for sample in samples):
-                continue
             slot_images = torch.zeros(
                 (batch_size, height, width, 3), dtype=torch.float32
             )

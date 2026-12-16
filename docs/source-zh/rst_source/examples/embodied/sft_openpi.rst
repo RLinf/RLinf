@@ -25,7 +25,7 @@ OpenPI 监督微调
    .. grid-item-card:: 方法
       :text-align: center
 
-      全量 SFT · VQA 联合训练 · EMA
+      全量 SFT · VQA co-training · EMA
 
    .. grid-item-card:: 数据集
       :text-align: center
@@ -319,10 +319,10 @@ OpenPI 监督微调
 
       训练 π₀.₅ 时可复制 ``examples/sft/config/libero_sft_openpi_pi05.yaml`` 作为起点，替换 ``config_name``、``action_dim``、``num_action_chunks`` 与 ``discrete_state_input``。
 
-Action 与 VQA 联合训练
-----------------------
+Action 与 VQA co-training
+-------------------------
 
-在配置中添加 ``data.vqa``，即可同时用机器人 action 数据和 VQA 数据微调 policy。训练步会分别计算 action loss 和 VQA cross-entropy loss，按 ``data.vqa.loss_weight`` 加权合并并在一次反向传播中一起反传。
+在 config 中添加 ``data.vqa``，即可同时用机器人 action 数据和 VQA 数据微调 policy。训练步会分别计算 action loss 和 VQA cross-entropy loss，按 ``data.vqa.loss_weight`` 加权合并并在一次反向传播中一起反传。
 
 VQA 数据支持 JSON、JSONL 和 Parquet 格式。每条样本既可用扁平问答字段（问题、可选选项与答案），也可用对话式的 ``messages`` 结构；图片字段支持文件路径或原始字节，留空则为纯文本样本。
 
@@ -352,11 +352,11 @@ VQA 数据支持 JSON、JSONL 和 Parquet 格式。每条样本既可用扁平�
    * - ``data.vqa.max_token_len``
      - 问答拼接后的最大 token 长度（默认 ``256``）。超长时优先截断问题，保留答案部分计算 loss，并按 64 token 分桶对齐以兼顾 Tensor Core 效率与 ``torch.compile`` 复用。
    * - ``data.vqa.max_images``
-     - 单条 VQA 样本最多编码的图片数量，取值 1 到 3（默认 ``1``）。
+     - 单条 VQA 样本固定编码的图片槽位数，取值 0 到 3（默认 ``1``；纯文本 VQA 可设为 ``0``）。
    * - ``data.vqa.tokenizer_path``
      - 可选的本地 SentencePiece ``.model`` 文件或 Hugging Face tokenizer 目录（默认使用 PaliGemma tokenizer）。
 
-完成上方 LIBERO 环境安装、数据准备与基座权重转换后，使用内置配置启动 LIBERO π₀.₅ 的 action 与 VQA 联合训练：
+完成上方 LIBERO 环境安装、数据准备与基座权重转换后，使用内置 config 启动 LIBERO π₀.₅ 的 action 与 VQA co-training：
 
 .. code-block:: bash
 
@@ -365,7 +365,7 @@ VQA 数据支持 JSON、JSONL 和 Parquet 格式。每条样本既可用扁平�
      data.vqa.train_data_paths=./vqa-data \
      actor.model.model_path=./pi05_base_openpi
 
-联合训练时保持 ``actor.model.openpi.train_expert_only: False``，确保 VQA 梯度能更新 VLM 主干。训练过程中 TensorBoard 会记录 ``train/loss``、\ ``train/action_loss`` 和 ``train/vqa_loss``。
+co-training 时保持 ``actor.model.openpi.train_expert_only: False``，确保 VQA 梯度能更新 VLM backbone。训练过程中 TensorBoard 会记录 ``train/loss``、\ ``train/action_loss`` 和 ``train/vqa_loss``。
 
 JAX 对齐与收敛关键配置
 ----------------------

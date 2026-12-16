@@ -297,10 +297,10 @@ VLM SFT 配置改用 ``rlinf train <config_name>``。短程试跑通过后，再
 
    SFT check passed: samples=8, loss=0.8288, eval_accuracy=0.50
 
-5. 接入 Action 与 VQA 联合训练（可选）
---------------------------------------
+5. 接入 VQA co-training（可选）
+-------------------------------
 
-配置包含 ``data.vqa`` 时，\ ``FSDPVlaSftWorker`` 会自动开启 Action 与 VQA 联合训练。接入自定义 VLA 模型不需要修改 worker 代码，只需实现两个接口：
+config 包含 ``data.vqa`` 时，\ ``FSDPVlaSftWorker`` 会自动开启 Action 与 VQA co-training。接入自定义 VLA 模型不需要修改 worker 代码，只需实现两个接口：
 
 1. 在 ``forward`` 中将 ``ForwardType.VQA_SFT`` 分发到 ``vqa_sft_forward(data=...)``，返回标量 loss 或包含 ``loss`` 键的字典。
 2. 调用 ``register_model`` 时传入 ``vqa_dataloader_builder``。builder 可复用 ``rlinf.data.datasets.common.vqa`` 中的 ``VqaRecordDataset`` 读取 JSON、JSONL 和 Parquet 数据，并返回 ``StatefulDataLoader`` 支持从 checkpoint 断点续训。

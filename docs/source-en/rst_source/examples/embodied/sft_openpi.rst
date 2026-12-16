@@ -322,7 +322,7 @@ Reference SFT configs under ``examples/sft/config/``:
 Action and VQA Co-Training
 --------------------------
 
-Add a ``data.vqa`` block to train the policy on robot actions and VQA data together. Each micro-batch computes the action loss and VQA cross-entropy loss, then combines them with ``data.vqa.loss_weight`` in one backward pass.
+Add a ``data.vqa`` block to train the policy on robot actions and VQA data together. Each training step computes the action loss and VQA cross-entropy loss, then combines them with ``data.vqa.loss_weight`` in one backward pass.
 
 Prepare JSON, JSONL, or Parquet files (or a directory) with flat QA records (question, optional choices, and answer) or chat-style ``messages`` records. Images can be file paths, raw bytes, or omitted for text-only samples.
 
@@ -352,7 +352,7 @@ Configure the VQA stream under ``data.vqa``:
    * - ``data.vqa.max_token_len``
      - Maximum combined question and answer token length (default ``256``). Long questions are trimmed first so answer tokens stay supervised, and batches pad to 64-token buckets for Tensor Core alignment.
    * - ``data.vqa.max_images``
-     - Number of image slots per VQA sample, from 1 to 3 (default ``1``).
+     - Number of image slots per VQA sample, from 0 to 3 (default ``1``; set ``0`` for pure text-only VQA).
    * - ``data.vqa.tokenizer_path``
      - Optional local SentencePiece ``.model`` file or Hugging Face tokenizer directory (defaults to the standard PaliGemma tokenizer).
 

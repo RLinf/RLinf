@@ -219,9 +219,13 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             self.gradient_accumulation / self.vqa_micro_batches_per_step
         )
         total_loss = action_loss + vqa_scale * vqa_loss
-        total_val, action_val, vqa_val = (
-            torch.stack([total_loss, action_loss, vqa_loss]).detach().tolist()
-        )
+        total_val, action_val, vqa_val = torch.stack(
+            [
+                total_loss.detach().float(),
+                action_loss.detach().float(),
+                vqa_loss.detach().float(),
+            ]
+        ).tolist()
         step_metrics = {
             "loss": total_val,
             "action_loss": action_val,

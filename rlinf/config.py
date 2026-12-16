@@ -3117,8 +3117,8 @@ def _validate_vqa_cotrain_cfg(cfg: DictConfig) -> None:
 
     max_images = vqa_cfg.get("max_images", None)
     if max_images is not None:
-        assert int(max_images) >= 1, (
-            f"data.vqa.max_images must be >= 1; got {max_images}."
+        assert int(max_images) >= 0, (
+            f"data.vqa.max_images must be >= 0; got {max_images}."
         )
 
     model_type = cfg.actor.model.get("model_type", None)
