@@ -951,6 +951,7 @@ class MAFSDPActor(FSDPActor):
         staleness_metrics = compute_dp_staleness_metrics(
             rollout_results, version, self.get_rollout_metrics_group(global_batch)
         )
+        del rollout_results
         if staleness_metrics is not None:
             if rollout_metrics is None:
                 rollout_metrics = {}

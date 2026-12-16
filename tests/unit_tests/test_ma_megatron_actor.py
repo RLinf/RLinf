@@ -4462,69 +4462,25 @@ def test_megatron_pp2_process_fwd_bwd_outputs_broadcasts_token_weighted_metrics(
     )
 
 
-def test_ma_megatron_actor_rejects_multimodal_payloads_fast():
-    """MAMegatronActor fails fast with NotImplementedError when a multimodal
-    GroupDelivery, inline DynamicRolloutResult, or forward batch arrives."""
+def test_ma_megatron_actor_multimodal_receive_and_ragged_dispatch(monkeypatch):
+    """MAMegatronActor accepts multimodal payloads and dispatches ragged inputs cleanly."""
     pytest.importorskip("megatron.core")
+    from rlinf.hybrid_engines.megatron import utils as megatron_utils
+    from rlinf.hybrid_engines.megatron.multimodal_inputs import (
+        build_ragged_model_inputs,
+    )
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
     actor = MAMegatronActor.__new__(MAMegatronActor)
-    actor.cfg = OmegaConf.create({"algorithm": {"recompute_logprobs": False}})
-
-    # 1. Multimodal GroupDelivery fails fast at receive time.
-    mm_payload = GroupPayload(
-        group_id=9,
-        parts=[
-            PayloadPart(
-                group_id=9,
-                traj_index=0,
-                turn_index=0,
-                input_ids=[],
-                output_ids=[3],
-                logprobs=[-0.1],
-                version_start=1,
-                weight_version=1,
-                finish_reason={"type": "stop"},
-                delta_text="hello",
-                image_data=None,
-                output_text="ok",
-                prompt_tokens=1,
-            ),
-            PayloadPart(
-                group_id=9,
-                traj_index=-1,
-                turn_index=-1,
-                input_ids=[],
-                output_ids=[],
-                logprobs=None,
-                version_start=1,
-                weight_version=1,
-                finish_reason={},
-                last=True,
-                rewards=[1.0],
-                verdicts={
-                    0: {
-                        "kept_lens": {0: 1},
-                        "continues_prev": [False],
-                        "is_end": {0: True},
-                        "not_training": {},
-                        "extra_fields_train": {},
-                    }
-                },
-            ),
-        ],
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {"recompute_logprobs": False},
+            "actor": {"model": {"model_path": "/tmp/fake-vlm"}},
+        }
     )
-    payload_ch = _StubPayloadChannel("Payload", {9: mm_payload})
-    actor._payload_channels = [payload_ch]
-    delivery = GroupDelivery(
-        group_id=9,
-        task_name="mm",
-        payload_ref=PayloadRef(locator="channel://Payload", key=9),
-    )
-    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
-        actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
+    actor._payload_channels = None
+    actor._mm_processor = None
 
-    # 2. Inline DynamicRolloutResult with multi_modal_inputs fails fast too.
     inline_mm = DynamicRolloutResult(
         num_sequence=1,
         group_size=1,
@@ -4536,13 +4492,299 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_fast():
         rewards=[1.0],
         multi_modal_inputs=[{"pixel_values": torch.ones(1, 3)}],
     )
-    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
-        actor._receive_rollout_result(_LocalDeliveryChannel(inline_mm))
+    received = actor._receive_rollout_result(_LocalDeliveryChannel(inline_mm))
+    assert received is inline_mm
 
-    # 3. Direct forward step rejects batches carrying multi_modal_inputs.
-    fwd_fn = actor.get_forward_step_func()
-    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
-        fwd_fn(
-            iter([{"multi_modal_inputs": [{"pixel_values": torch.ones(1, 3)}]}]),
+    # Text-only ragged microbatch routes to prepare_ragged_model_inputs.
+    text_rows = [torch.tensor([1, 2, 3]), torch.tensor([4, 5])]
+    sentinel_params = object()
+    monkeypatch.setattr(
+        megatron_utils,
+        "prepare_ragged_model_inputs",
+        lambda rows, model: (
+            torch.tensor([[1, 2, 3, 4, 5]]),
             None,
+            torch.tensor([[0, 1, 2, 0, 1]]),
+            sentinel_params,
+        ),
+    )
+    text_inputs = build_ragged_model_inputs(
+        {"input_ids": text_rows}, torch.nn.Linear(2, 2), text_rows
+    )
+    assert text_inputs["packed_seq_params"] is sentinel_params
+    assert "pixel_values" not in text_inputs
+
+    # Multimodal microbatch with aligned mm_token_type_ids routes through Bridge VLM path.
+    class _FakeBridgeVLM(torch.nn.Module):
+        image_token_id = 99
+        vision_start_token_id = 98
+
+    fake_vlm = _FakeBridgeVLM()
+    monkeypatch.setattr(megatron_utils, "model_packs_inputs", lambda model: True)
+    monkeypatch.setattr(
+        megatron_utils,
+        "prepare_full_model_inputs",
+        lambda raw_ids, raw_mask: (raw_ids, raw_mask, sentinel_params),
+    )
+    mm_rows = [torch.tensor([1, 98, 99, 99, 2]), torch.tensor([3, 4])]
+    mm_batch = {
+        "input_ids": mm_rows,
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.ones(2, 4),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 1, 0], dtype=torch.uint8),
+            },
+            None,
+        ],
+    }
+    mm_inputs = build_ragged_model_inputs(mm_batch, fake_vlm, mm_rows)
+    assert mm_inputs["packed_seq_params"] is sentinel_params
+    assert mm_inputs["pixel_values"].shape == (2, 4)
+    assert mm_inputs["image_grid_thw"].shape == (1, 3)
+    assert mm_inputs["mm_token_type_ids"].shape == (2, 5)
+    assert mm_inputs["mm_token_type_ids"][0].tolist() == [0, 0, 1, 1, 0]
+    assert mm_inputs["mm_token_type_ids"][1].tolist() == [0, 0, 0, 0, 0]
+
+    # Literal visual special token outside real image spans is rejected.
+    bad_rows = [torch.tensor([1, 99, 2])]
+    bad_batch = {
+        "input_ids": bad_rows,
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.ones(1, 4),
+                "image_grid_thw": torch.tensor([[1, 1, 1]]),
+                "mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8),
+            }
+        ],
+    }
+    with pytest.raises(ValueError, match="literal visual special token"):
+        build_ragged_model_inputs(bad_batch, fake_vlm, bad_rows)
+
+
+def test_build_transformer_config_validates_mcore_customization_and_attention_backend(
+    monkeypatch,
+):
+    """Invalid mcore_customization_config keys and attention_backend values fail fast."""
+    pytest.importorskip("megatron.core")
+    from megatron.core.transformer.enums import AttnBackend
+
+    from rlinf.config import build_transformer_config
+
+    monkeypatch.setattr("megatron.training.global_vars.get_timers", lambda: None)
+
+    base_cfg = OmegaConf.create(
+        {
+            "num_layers": 2,
+            "hidden_size": 64,
+            "num_attention_heads": 4,
+            "ffn_hidden_size": 128,
+            "precision": "bf16",
+            "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
+            "virtual_pipeline_model_parallel_size": None,
+            "sequence_parallel": False,
+            "context_parallel_size": 1,
+            "expert_model_parallel_size": 1,
+            "expert_tensor_parallel_size": 1,
+            "use_cpu_initialization": False,
+            "gradient_accumulation_fusion": False,
+            "bias_activation_fusion": False,
+            "bias_dropout_fusion": False,
+            "masked_softmax_fusion": False,
+            "persist_layer_norm": False,
+            "apply_rope_fusion": False,
+            "recompute_granularity": None,
+            "recompute_method": None,
+            "recompute_num_layers": None,
+        }
+    )
+
+    cfg_top = OmegaConf.merge(base_cfg, {"attention_backend": "flash"})
+    tc_top = build_transformer_config(cfg_top)
+    assert tc_top.attention_backend == AttnBackend.flash
+
+    cfg_custom = OmegaConf.merge(
+        base_cfg, {"mcore_customization_config": {"attention_backend": "fused"}}
+    )
+    tc_custom = build_transformer_config(cfg_custom)
+    assert tc_custom.attention_backend == AttnBackend.fused
+
+    with pytest.raises(ValueError, match="Unknown Megatron attention backend"):
+        build_transformer_config(
+            OmegaConf.merge(base_cfg, {"attention_backend": "not_a_backend"})
         )
+
+    with pytest.raises(ValueError, match="Unknown Megatron attention backend"):
+        build_transformer_config(
+            OmegaConf.merge(
+                base_cfg,
+                {"mcore_customization_config": {"attention_backend": "not_a_backend"}},
+            )
+        )
+
+    with pytest.raises(
+        ValueError,
+        match="Unknown TransformerConfig field\\(s\\) in mcore_customization_config",
+    ):
+        build_transformer_config(
+            OmegaConf.merge(
+                base_cfg,
+                {"mcore_customization_config": {"attention_backnd": "flash"}},
+            )
+        )
+
+    with pytest.raises(
+        ValueError, match="mcore_customization_config must be a mapping"
+    ):
+        build_transformer_config(
+            OmegaConf.merge(base_cfg, {"mcore_customization_config": ["flash"]})
+        )
+
+
+def test_patch_mcore_cpu_offload_checkpoint_load():
+    """CPU-offload checkpoint helper handles native fp32 params and HDO state keys."""
+    pytest.importorskip("megatron.core")
+    from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+        HybridDeviceOptimizer,
+    )
+    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        _patch_mcore_cpu_offload_checkpoint_load,
+    )
+
+    orig_hdo_update = HybridDeviceOptimizer._update_fp32_params_by_new_state
+    orig_dist_set = DistributedOptimizer._set_main_param_and_optimizer_states
+
+    with _patch_mcore_cpu_offload_checkpoint_load(False):
+        assert HybridDeviceOptimizer._update_fp32_params_by_new_state is orig_hdo_update
+        assert (
+            DistributedOptimizer._set_main_param_and_optimizer_states is orig_dist_set
+        )
+
+    with _patch_mcore_cpu_offload_checkpoint_load(True):
+        # Native fp32 param missing from param_to_fp32_param falls back to inner param.
+        native_fp32 = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+        inner_copy = torch.zeros(4, dtype=torch.float32)
+        hdo_stub = SimpleNamespace(
+            param_update_in_fp32=True,
+            state={native_fp32: {"master_param": torch.full((4,), 3.5)}},
+            param_to_fp32_param={},
+            param_to_inner_param={native_fp32: inner_copy},
+        )
+        HybridDeviceOptimizer._update_fp32_params_by_new_state(hdo_stub)
+        torch.testing.assert_close(inner_copy, torch.full((4,), 3.5))
+
+        # DistributedOptimizer skips step, copies master_param from param, and syncs inner.
+        model_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+        main_param = torch.zeros(4, dtype=torch.float32)
+        inner_main = torch.zeros(4, dtype=torch.float32)
+        exp_avg = torch.zeros(4, dtype=torch.float32)
+        exp_avg_sq = torch.zeros(4, dtype=torch.float32)
+        master_param = torch.zeros(4, dtype=torch.float32)
+        step_tensor = torch.tensor(7.0)
+        dist_opt_stub = SimpleNamespace(
+            config=SimpleNamespace(
+                use_precision_aware_optimizer_no_fp8_or_ds_fp8=False
+            ),
+            model_param_group_index_map={model_param: (0, 0)},
+            optimizer=SimpleNamespace(
+                param_groups=[{"params": [main_param]}],
+                state={
+                    main_param: {
+                        "exp_avg": exp_avg,
+                        "exp_avg_sq": exp_avg_sq,
+                        "master_param": master_param,
+                        "step": step_tensor,
+                    }
+                },
+                param_to_inner_param={main_param: inner_main},
+            ),
+        )
+        DistributedOptimizer._set_main_param_and_optimizer_states(
+            dist_opt_stub,
+            model_param,
+            {
+                "param": torch.full((4,), 1.25),
+                "exp_avg": torch.full((4,), 0.5),
+                "exp_avg_sq": torch.full((4,), 0.25),
+            },
+        )
+        torch.testing.assert_close(main_param, torch.full((4,), 1.25))
+        torch.testing.assert_close(inner_main, torch.full((4,), 1.25))
+        torch.testing.assert_close(master_param, torch.full((4,), 1.25))
+        torch.testing.assert_close(exp_avg, torch.full((4,), 0.5))
+        torch.testing.assert_close(exp_avg_sq, torch.full((4,), 0.25))
+        torch.testing.assert_close(step_tensor, torch.tensor(7.0))
+
+    assert HybridDeviceOptimizer._update_fp32_params_by_new_state is orig_hdo_update
+    assert DistributedOptimizer._set_main_param_and_optimizer_states is orig_dist_set
+
+
+def test_ensure_onloaded_and_then_offload_respects_config():
+    pytest.importorskip("megatron.core")
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+
+    def _make_mgr(
+        *,
+        is_w=False,
+        is_g=False,
+        is_o=False,
+        offload_w=False,
+        offload_g=False,
+        offload_o=False,
+    ):
+        events = []
+        mgr = MegatronModelManager.__new__(MegatronModelManager)
+        mgr.is_weight_offloaded = is_w
+        mgr.is_grad_offloaded = is_g
+        mgr.is_optimizer_offloaded = is_o
+        mgr.offload_weight = offload_w
+        mgr.offload_grad = offload_g
+        mgr.offload_optimizer = offload_o
+        mgr.onload_model_weights_and_grad = lambda load_grad=True: events.append(
+            ("onload_w", load_grad)
+        )
+        mgr.onload_megatron_optimizer = lambda: events.append(("onload_opt",))
+        mgr.offload_model_weights_and_grad = (
+            lambda offload_grad=True, offload_weight=True: events.append(
+                ("offload_w", offload_grad, offload_weight)
+            )
+        )
+        mgr.offload_megatron_optimizer = lambda: events.append(("offload_opt",))
+        return mgr, events
+
+    # Disaggregated mode (all offload flags False): never offload on exit.
+    mgr, events = _make_mgr()
+    with mgr.ensure_onloaded_and_then_offload():
+        events.append(("body",))
+    assert events == [("body",)]
+
+    # Collocated PPO with critic (entered on GPU after do_offload=False): must
+    # still offload configured buffers on exit so critic checkpointing fits.
+    mgr, events = _make_mgr(offload_w=True, offload_g=True, offload_o=True)
+    with mgr.ensure_onloaded_and_then_offload():
+        events.append(("body",))
+    assert events == [
+        ("body",),
+        ("offload_w", True, True),
+        ("offload_opt",),
+    ]
+
+    # Collocated mixed config (weight + optimizer offloaded, offload_grad=False):
+    # onload weights without touching grad, re-offload only weight + optimizer.
+    mgr, events = _make_mgr(
+        is_w=True, is_o=True, offload_w=True, offload_g=False, offload_o=True
+    )
+    with mgr.ensure_onloaded_and_then_offload():
+        events.append(("body",))
+    assert events == [
+        ("onload_w", False),
+        ("onload_opt",),
+        ("body",),
+        ("offload_w", False, True),
+        ("offload_opt",),
+    ]

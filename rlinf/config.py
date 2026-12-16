@@ -4952,6 +4952,9 @@ def build_transformer_config(cfg) -> "TransformerConfig":
         "enable_cuda_graph": cfg.get("enable_cuda_graph", False),
     }
 
+    valid_transformer_fields = {
+        field.name for field in dataclasses.fields(TransformerConfig)
+    }
     # populate the transformer config dict
     for field in dataclasses.fields(TransformerConfig):
         # config mapping has second highest priority
@@ -4966,14 +4969,41 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
-    transformer_config = TransformerConfig(**transformer_config_dict)
+    # Validate and apply explicit mcore customization overrides before constructing
+    # TransformerConfig so unknown keys fail fast and __post_init__ checks apply.
+    mcore_customization_config_dict = cfg.get("mcore_customization_config", None)
+    if mcore_customization_config_dict is not None:
+        if not isinstance(mcore_customization_config_dict, (dict, DictConfig)):
+            raise ValueError(
+                "mcore_customization_config must be a mapping, "
+                f"got {type(mcore_customization_config_dict).__name__}."
+            )
+        unknown_keys = sorted(
+            str(key)
+            for key in mcore_customization_config_dict
+            if key not in valid_transformer_fields
+        )
+        if unknown_keys:
+            raise ValueError(
+                "Unknown TransformerConfig field(s) in mcore_customization_config: "
+                f"{unknown_keys}."
+            )
+        for key, value in mcore_customization_config_dict.items():
+            transformer_config_dict[key] = value
 
-    # pass mcore customization configs directly to mcore
-    mcore_customization_config_dict = cfg.get("mcore_customization_config", {})
-    for key, value in mcore_customization_config_dict.items():
-        setattr(transformer_config, key, value)
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
 
-    return transformer_config
+        backend = transformer_config_dict["attention_backend"]
+        try:
+            transformer_config_dict["attention_backend"] = AttnBackend[backend]
+        except KeyError as error:
+            valid = ", ".join(AttnBackend.__members__)
+            raise ValueError(
+                f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
+            ) from error
+
+    return TransformerConfig(**transformer_config_dict)
 
 
 def _build_model_parallel_config(cfg: DictConfig) -> "ModelParallelConfig":

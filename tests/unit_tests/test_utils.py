@@ -2158,6 +2158,95 @@ def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
     )
 
 
+def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_file):
+    world_size = len(counts) * num_groups
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        dp_group = dist.group.WORLD
+        if num_groups > 1:
+            groups = [
+                dist.new_group(list(range(i, world_size, num_groups)))
+                for i in range(num_groups)
+            ]
+            dp_group = groups[rank % num_groups]
+        dp_rank = dist.get_rank(dp_group)
+        total = sum(counts)
+        first_identity = (rank % num_groups) * total
+        start = first_identity + sum(counts[:dp_rank])
+        results = []
+        for i in range(counts[dp_rank]):
+            identity = start + i
+            length = 11 + identity * 7
+            results.append(
+                DynamicRolloutResult(
+                    num_sequence=2,
+                    group_size=2,
+                    idx_to_traj=[0, 1],
+                    input_ids=[[identity] * length, [identity] * (length + 1)],
+                    prompt_lengths=[3, 3],
+                    response_lengths=[length - 3, length - 2],
+                    is_end=[True, True],
+                    rewards=[float(identity), -float(identity)],
+                    rollout_logprobs=[
+                        [-0.5] * (length - 3),
+                        [-0.25] * (length - 2),
+                    ],
+                    group_id=identity,
+                    task_name="osworld",
+                    extra_fields_group={"identity": identity},
+                    extra_fields_train={
+                        "pixel_values": [
+                            torch.full((4, 8), float(identity)),
+                            torch.full((2, 8), float(identity) + 0.5),
+                        ]
+                    },
+                )
+            )
+        output = balance_rollout_groups(results, dp_group, chunk_bytes=chunk_bytes)
+        assert len(output) == total // len(counts)
+        for result in output:
+            identity = result.extra_fields_group["identity"]
+            pvs = result.extra_fields_train["pixel_values"]
+            assert len(pvs) == 2
+            torch.testing.assert_close(pvs[0], torch.full((4, 8), float(identity)))
+            torch.testing.assert_close(
+                pvs[1], torch.full((2, 8), float(identity) + 0.5)
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("counts", "num_groups"),
+    [
+        pytest.param((2, 2), 1, id="dp2-chunked"),
+        pytest.param((1, 2, 0, 5), 1, id="dp4-uneven-empty-middle-chunked"),
+        pytest.param((0, 0, 0, 8), 1, id="dp4-single-source-chunked"),
+        pytest.param((1, 3), 2, id="dp2-interleaved-subgroups-chunked"),
+    ],
+)
+def test_balance_complete_rollout_groups_chunked(tmp_path, counts, num_groups):
+    mp.spawn(
+        _balance_groups_chunked_process,
+        args=(counts, num_groups, 128, str(tmp_path / "rendezvous")),
+        nprocs=len(counts) * num_groups,
+        join=True,
+    )
+
+
+def test_balance_complete_rollout_groups_rejects_nonpositive_chunk_bytes():
+    with pytest.raises(ValueError, match="chunk_bytes must be positive"):
+        balance_rollout_groups([], None, chunk_bytes=0)
+    with pytest.raises(ValueError, match="chunk_bytes must be positive"):
+        balance_rollout_groups([], None, chunk_bytes=-1)
+
+
 def _source_weights_process(rank, redistribute, init_file):
     import torch
 
