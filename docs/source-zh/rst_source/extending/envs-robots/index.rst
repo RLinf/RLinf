@@ -3,8 +3,14 @@
 
 按改动面从小到大切入：如果目标真机已在支持列表中，直接定义真机任务即可；如需接入新仿真 Env 或新真机硬件，再按对应指南开发。
 
-.. grid:: 1 3 3 3
+.. grid:: 1 2 2 2
    :gutter: 2
+
+   .. grid-item-card:: 自定义环境与沙箱
+      :link: ../env_server
+      :link-type: doc
+
+      编写自定义 ``Env``、``VectorEnv`` 或纯 Python ``Sandbox`` 后端并通过 ``EnvServer`` 托管。
 
    .. grid-item-card:: 仿真 Env
       :link: ../new_env
@@ -27,6 +33,7 @@
 .. toctree::
    :hidden:
 
+   自定义环境与沙箱 <../env_server>
    仿真 Env <../new_env>
    真机硬件 <../new_robot>
    真机任务 <../new_task>
