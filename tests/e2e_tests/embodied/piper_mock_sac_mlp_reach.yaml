@@ -42,6 +42,7 @@ cluster:
             camera_serials: [MOCK0001, MOCK0002]
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/piper_mock_sac_mlp_reach

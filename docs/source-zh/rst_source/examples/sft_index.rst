@@ -46,6 +46,14 @@ SFT 与模仿学习
 
       使用 LIBERO 示范数据全参数微调 GR00T-N1.7。
 
+   .. grid-item-card:: LingbotVLA 2.0 监督微调
+      :img-top: https://raw.githubusercontent.com/robbyant/lingbot-vla-v2/ecca77bb259b9592d5fc0eb2b4972d4a236ed2c8/assets/lingbot_vla2_framework.png
+      :img-alt: LingbotVLA 2.0 SFT
+      :link: embodied/sft_lingbotvlav2
+      :link-type: doc
+
+      从 Foundation Base 出发，在 RoboTwin 上做全参数 SFT。
+
    .. grid-item-card:: OpenWAM 监督微调
       :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg
       :img-alt: OpenWAM 概览
@@ -71,5 +79,6 @@ SFT 与模仿学习
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
    GR00T-N1.7 <embodied/sft_gr00t>
+   LingbotVLA 2.0 <embodied/sft_lingbotvlav2>
    OpenWAM <embodied/sft_openwam>
    Qwen-VL <embodied/sft_vlm>

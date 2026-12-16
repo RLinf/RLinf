@@ -25,6 +25,7 @@ cluster:
     rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/maniskill_libero_grpo_openvlaoft

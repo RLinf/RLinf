@@ -11,6 +11,7 @@ cluster:
     actor: 0-1
 
 runner:
+  type: sft/vla
   max_steps: 1
   save_interval: 1
   logger:
