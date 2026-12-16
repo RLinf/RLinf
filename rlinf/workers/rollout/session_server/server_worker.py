@@ -255,6 +255,10 @@ class SessionServerWorker(Worker):
             else 0
         )
         metrics["session_server/pending_payload_bytes"] = pending
+        if self._agentic_entry is not None:
+            history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
+            metrics["session_server/retained_history_bytes"] = history_bytes
+            metrics["session_server/media_store_bytes"] = media_bytes
         return metrics
 
     async def init_worker(self) -> None:
@@ -279,6 +283,7 @@ class SessionServerWorker(Worker):
             metrics=self._metrics,
             generate_timeout_s=self._generate_timeout_s,
             payload_put_timeout_s=self._payload_put_timeout_s,
+            get_media_base_url=self._get_media_base_url,
         )
 
     def _init_embodied_entry(self) -> None:
@@ -817,6 +822,9 @@ class SessionServerWorker(Worker):
             if first_error is None:
                 first_error = exc
 
+        if self._agentic_entry is not None:
+            self._agentic_entry.clear_media_and_history()
+
         if first_error is not None:
             raise first_error
 
@@ -834,14 +842,28 @@ class SessionServerWorker(Worker):
                 ) from self._serve_error
             await asyncio.sleep(0.05)
 
+    def _resolve_advertised_host(self, *, fallback_loopback: bool = False) -> str:
+        host = self._host
+        if host in ("0.0.0.0", "::"):
+            try:
+                import ray.util
+
+                host = ray.util.get_node_ip_address()
+            except Exception:
+                if not fallback_loopback:
+                    raise
+                host = "::1" if host == "::" else "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return host
+
     def get_server_address(self) -> str:
         """Return the ``host:port`` callers reach this server on."""
-        host = self._host
-        if host == "0.0.0.0":
-            import ray.util
+        return f"{self._resolve_advertised_host()}:{self._port}"
 
-            host = ray.util.get_node_ip_address()
-        return f"{host}:{self._port}"
+    def _get_media_base_url(self) -> str:
+        """Return ``http://host:port`` for content-addressed ``/media/<digest>`` URLs."""
+        return f"http://{self._resolve_advertised_host(fallback_loopback=True)}:{self._port}"
 
     def _fail_serving(self, context: str, exc: BaseException) -> None:
         """Record a fatal serving error and stop the active serving loop.

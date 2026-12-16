@@ -24,63 +24,50 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla --env maniskill_libero
 
       - name: ManiSkill SAC test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh maniskill_sac_mlp
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp.yaml
 
       - name: ManiSkill Async SAC test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async.yaml
 
       - name: ManiSkill Async SAC test with env decoupled mode
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async_decoupled
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled.yaml
 
       - name: ManiSkill Async SAC test with env decoupled mode and real simulator delay
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh maniskill_sac_mlp_async_decoupled_with_delay
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_mlp_async_decoupled_with_delay.yaml
 
       - name: ManiSkill Async SAC eval test with env decoupled mode
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh maniskill_sac_mlp_async_decoupled_eval 
+          rlinf eval tests/e2e_tests/evaluations/maniskill_sac_mlp_async_decoupled_eval.yaml
 
       - name: ManiSkill SAC Flow State test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh maniskill_sac_flow_state
+          rlinf train tests/e2e_tests/embodied/maniskill_sac_flow_state.yaml
 
       - name: ManiSkill OpenVLA PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh maniskill_ppo_openvla
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_openvla.yaml
 
       - name: Clean up
         if: always()
@@ -100,23 +87,20 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env d4rl
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env d4rl
 
       - name: D4RL Offline IQL test (no FSDP wrap)
         timeout-minutes: 15
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_offline.sh d4rl_iql_mujoco
+          rlinf train tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml
 
       - name: D4RL Offline IQL test (FSDP wrap)
         timeout-minutes: 15
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_offline.sh d4rl_iql_mujoco egl actor.use_fsdp_wrap=true
+          rlinf train tests/e2e_tests/embodied/d4rl_iql_mujoco.yaml actor.use_fsdp_wrap=true
 
       - name: Clean up
         if: always()
@@ -137,47 +121,41 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla --env maniskill_libero
 
       - name: Franka SAC dummy test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_dummy_sac_cnn
+          rlinf train tests/e2e_tests/embodied/realworld_dummy_sac_cnn.yaml
 
       - name: Xsquare-turtle2 SAC dummy test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_dummy_sac_cnn
+          rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_dummy_sac_cnn.yaml
 
       - name: Dual Franka SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_dual_franka_mock_sac_cnn
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/realworld_dual_franka_mock_sac_cnn.yaml
 
       - name: GimArm SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh gim_arm_mock_sac_cnn
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/gim_arm_mock_sac_cnn.yaml
 
       - name: Xsquare-turtle2 SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_xsquare_turtle2_mock_sac_cnn
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/realworld_xsquare_turtle2_mock_sac_cnn.yaml
 
       - name: Clean up
         if: always()
@@ -197,23 +175,21 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env dosw1
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env dosw1
 
       - name: DOSW1 Pick SAC dummy test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh dosw1_dummy_sac_mlp_pick
+          rlinf train tests/e2e_tests/embodied/dosw1_dummy_sac_mlp_pick.yaml
 
       - name: DOSW1 Pick SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh dosw1_mock_sac_mlp_pick
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/dosw1_mock_sac_mlp_pick.yaml
 
       - name: Clean up
         if: always()
@@ -233,32 +209,30 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env franka
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env franka
 
       - name: Franka SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_mock_sac_cnn
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/realworld_mock_sac_cnn.yaml
 
       - name: Real-world data collection mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh realworld_collect_data_mock
+          export RLINF_ROBOT_MOCKS=1
+          rlinf collect tests/e2e_tests/embodied/realworld_collect_data_mock.yaml
 
       - name: Reward-dataset labelling mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export RLINF_FAKE_KEYS=c,a,a
-          bash tests/e2e_tests/embodied/run.sh realworld_collect_dataset_mock
+          export RLINF_ROBOT_MOCKS=1
+          rlinf collect tests/e2e_tests/embodied/realworld_collect_dataset_mock.yaml
 
       - name: Clean up
         if: always()
@@ -278,15 +252,15 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env so101
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env so101
 
       - name: SO-101 Reach SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh so101_mock_sac_mlp_reach
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/so101_mock_sac_mlp_reach.yaml
 
       - name: Clean up
         if: always()
@@ -307,7 +281,8 @@ jobs:
           export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --model openpi --env ur5e
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env ur5e
 
       - name: UR5e LeRobot and OpenPI data contract tests
         timeout-minutes: 10
@@ -321,13 +296,12 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export RAY_ADDRESS=local
           export RLINF_FAKE_KEYS=a,b,c
           export RLINF_FAKE_KEY_DWELL=0.5
-          source .venv/bin/activate
           rm -rf /workspace/results/realworld_ur5e_collect_data_mock
-          bash tests/e2e_tests/embodied/run.sh realworld_ur5e_collect_data_mock
+          export RLINF_ROBOT_MOCKS=1
+          rlinf collect tests/e2e_tests/embodied/realworld_ur5e_collect_data_mock.yaml
 
       - name: Clean up
         if: always()
@@ -348,27 +322,26 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export I2RT_PATH=/workspace/dataset/i2rt
-          python3 -m rlinf.cli install embodied --model openpi --env yam
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env yam
 
       - name: Dual-YAM data collection mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           # resume is off, so LeRobot always creates rank_0/id_0. This runner
           # keeps /workspace/results across jobs. Delete before create(); a
           # cleanup step after this one never runs if create() raises here.
           rm -rf /workspace/results/realworld_dual_yam_collect_data_mock
-          bash tests/e2e_tests/embodied/run.sh realworld_dual_yam_collect_data_mock
+          export RLINF_ROBOT_MOCKS=1
+          rlinf collect tests/e2e_tests/embodied/realworld_dual_yam_collect_data_mock.yaml
 
       - name: Dual-YAM OpenPI Pi05 mock-robot evaluation test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh realworld_dual_yam_openpi_pi05_mock_eval
+          export RLINF_ROBOT_MOCKS=1
+          rlinf eval tests/e2e_tests/evaluations/realworld_dual_yam_openpi_pi05_mock_eval.yaml
 
       - name: Clean up
         if: always()
@@ -388,15 +361,15 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env piper
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env piper
 
       - name: Piper Reach SAC mock-robot test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh piper_mock_sac_mlp_reach
+          export RLINF_ROBOT_MOCKS=1
+          rlinf train tests/e2e_tests/embodied/piper_mock_sac_mlp_reach.yaml
 
       - name: Clean up
         if: always()
@@ -417,23 +390,20 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export SERL_PATH=/workspace/dataset/serl
-          python3 -m rlinf.cli install embodied --model openvla --env frankasim
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla --env frankasim
 
       - name: MLP PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh frankasim_ppo_mlp
+          rlinf train tests/e2e_tests/embodied/frankasim_ppo_mlp.yaml
 
       - name: CNN SAC test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh frankasim_sac_cnn_async
+          rlinf train tests/e2e_tests/embodied/frankasim_sac_cnn_async.yaml
 
       - name: Clean up
         if: always()
@@ -453,15 +423,14 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env genesis
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env genesis
 
       - name: Run Genesis CubePick PPO MLP e2e test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh genesis_cubepick_ppo_mlp
+          rlinf train tests/e2e_tests/embodied/genesis_cubepick_ppo_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -483,7 +452,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env supermimic
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env supermimic
 
       - name: SuperMimic unit tests with mjlab
         timeout-minutes: 10
@@ -522,17 +492,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic.yaml
 
       - name: SuperMimic resume test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic \
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic.yaml \
             runner.max_epochs=7 \
             runner.resume_dir=/workspace/results/g1_mimic_supermimic/ci-test/checkpoints/global_step_5
 
@@ -568,17 +534,13 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh g1_mimic_supermimic_maxcoord
+          rlinf train tests/e2e_tests/embodied/g1_mimic_supermimic_maxcoord.yaml
 
       - name: SuperMimic evaluation test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh g1_mimic_supermimic_eval
+          rlinf eval tests/e2e_tests/evaluations/g1_mimic_supermimic_eval.yaml
 
       - name: Clean up
         if: always()
@@ -598,15 +560,14 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env mujoco_warp
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env mujoco_warp
 
       - name: Run MuJoCo Warp PPO MLP e2e test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh mujoco_warp_ppo_mlp
+          rlinf train tests/e2e_tests/embodied/mujoco_warp_ppo_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -627,15 +588,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export DEXJOCO_PATH=/workspace/dataset/dexjoco
-          python3 -m rlinf.cli install embodied --env dexjoco
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env dexjoco
 
       - name: DexJoCo PPO CNN test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh dexjoco_ppo_cnn
+          rlinf train tests/e2e_tests/embodied/dexjoco_ppo_cnn.yaml
 
       - name: Clean up
         if: always()
@@ -656,15 +616,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export DEXJOCO_PATH=/workspace/dataset/dexjoco
-          python3 -m rlinf.cli install embodied --model openpi --env dexjoco
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env dexjoco
 
       - name: DexJoCo PPO OpenPI Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh dexjoco_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/dexjoco_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -685,16 +644,15 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openvla-oft --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env maniskill_libero
 
       - name: ManiSkill + Libero-Goal heterogeneous env GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
-          bash tests/e2e_tests/embodied/run.sh maniskill_libero_grpo_openvlaoft
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          rlinf train tests/e2e_tests/embodied/maniskill_libero_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -716,17 +674,18 @@ jobs:
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model openpi --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openpi --env libero
 
       - name: LIBERO-10 PPO OpenPI Pi05 test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOT_PLATFORM=LIBERO
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_ppo_openpi_pi05_musa osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -749,16 +708,17 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model gr00t --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model gr00t --env libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -778,28 +738,29 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --model openpi --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openpi --env maniskill_libero
 
       - name: LIBERO-10 PPO OpenPI Pi05 test
         timeout-minutes: 60
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOT_PLATFORM=LIBERO
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_ppo_openpi_pi05_musa osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: ManiSkill PPO OpenPI Pi05 test
         timeout-minutes: 60
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOT_PLATFORM=BRIDGE
-          source .venv/bin/activate
-          cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
-          bash tests/e2e_tests/embodied/run.sh maniskill_async_ppo_openpi_pi05_musa osmesa
-          ray stop
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -820,16 +781,17 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
-          python3 -m rlinf.cli install --platform musa embodied --model gr00t --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model gr00t --env libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 60
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -850,23 +812,20 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --env maniskill_libero --model qwen3_vl --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env maniskill_libero --model qwen3_vl --torch 2.8.0 --sglang 0.5.4 --transformers 4.57.1
 
       - name: ManiSkill VLM Trend Reward PPO test (managed SGLang)
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh maniskill_ppo_mlp_vlm_trend_reward_sglang
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_vlm_trend_reward_sglang.yaml
 
       - name: ManiSkill ResNet Reward PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh maniskill_ppo_mlp_resnet_reward
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_resnet_reward.yaml
 
       - name: Clean up
         if: always()
@@ -886,29 +845,26 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --model openvla-oft --env robotwin
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env robotwin
 
       - name: RoboTwin-OpenVLA-OFT test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=ALOHA
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
-          bash tests/e2e_tests/embodied/run.sh robotwin_grpo_openvlaoft
+          rlinf train tests/e2e_tests/embodied/robotwin_grpo_openvlaoft.yaml
 
       - name: RoboTwin-OpenVLA-OFT eval test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=ALOHA
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
-          bash tests/e2e_tests/evaluations/run.sh robotwin_place_empty_cup_openvlaoft_eval
+          rlinf eval tests/e2e_tests/evaluations/robotwin_place_empty_cup_openvlaoft_eval.yaml
 
       - name: Clean up
         if: always()
@@ -930,27 +886,24 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export BEHAVIOR_PATH=/workspace/dataset/BEHAVIOR-1K
           export ISAAC_SIM_WHEEL_PATH=/workspace/dataset/isaac_sim_wheels
-          python3 -m rlinf.cli install embodied --model openpi --env behavior
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env behavior
 
       - name: BEHAVIOR OpenPI PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
           export ISAAC_PATH=/workspace/dataset/isaac-sim
-          bash tests/e2e_tests/embodied/run.sh behavior_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/behavior_ppo_openpi.yaml
 
       - name: BEHAVIOR OpenPI eval test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export OMNIGIBSON_DATA_PATH=/workspace/dataset/behavior-datasets
           export ISAAC_PATH=/workspace/dataset/isaac-sim
-          bash tests/e2e_tests/evaluations/run.sh behavior_openpi_eval
+          rlinf eval tests/e2e_tests/evaluations/behavior_openpi_eval.yaml
 
       - name: Clean up
         if: always()
@@ -972,15 +925,14 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model gr00t --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model gr00t --env maniskill_libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
 
       - name: Clean up
         if: always()
@@ -1000,17 +952,18 @@ jobs:
           export DECORD_PATH=/workspace/dataset/decord
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model gr00t --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model gr00t --env libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 20
         run: |
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -1028,18 +981,19 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model openpi --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openpi --env libero
 
       - name: LIBERO-10 PPO OpenPI Pi05 test
         timeout-minutes: 30
         run: |
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOT_PLATFORM=LIBERO
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_ppo_openpi_pi05_musa osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -1061,16 +1015,15 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ISAAC_LAB_PATH=/workspace/dataset/IsaacLab
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
-          python3 -m rlinf.cli install embodied --model gr00t --env isaaclab
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model gr00t --env isaaclab
 
       - name: ISAACLAB PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          bash tests/e2e_tests/embodied/run.sh isaaclab_ppo_gr00t
+          rlinf train tests/e2e_tests/embodied/isaaclab_ppo_gr00t.yaml
 
       - name: Clean up
         if: always()
@@ -1091,16 +1044,15 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ISAAC_LAB_PATH=/workspace/dataset/IsaacLab
-          python3 -m rlinf.cli install embodied --model openpi --env isaaclab
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env isaaclab
 
       - name: ISAACLAB OpenPI PPO Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          bash tests/e2e_tests/embodied/run.sh isaaclab_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/isaaclab_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1121,75 +1073,60 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env maniskill_libero
 
       - name: ManiSkill PPO OpenPI Pi05 training pipeline test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
-          bash tests/e2e_tests/embodied/run.sh maniskill_ppo_openpi05_pipeline
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_openpi05_pipeline.yaml
 
       - name: Libero-Spatial PPO OpenPI offload/reload test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi.yaml
 
       - name: Libero-Object NFT OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_object_nft_openpi
+          rlinf train tests/e2e_tests/embodied/libero_object_nft_openpi.yaml
 
       - name: Libero-Spatial DAgger OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_dagger_openpi
+          rlinf train tests/e2e_tests/embodied/libero_spatial_dagger_openpi.yaml
 
       - name: ManiSkill Async PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
-          bash tests/e2e_tests/embodied/run_async.sh maniskill_async_ppo_openpi
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi.yaml
 
       - name: Libero-Spatial DSRL OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_dsrl_openpi
+          rlinf train tests/e2e_tests/embodied/libero_spatial_dsrl_openpi.yaml
 
       - name: ManiSkill PPO Co-Training OpenPI Pi05 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cp -r /workspace/dataset/RLCo-maniskill-assets/custom_assets ${REPO_PATH}/rlinf/envs/sim/maniskill/assets
-          bash tests/e2e_tests/embodied/run.sh maniskill_ppo_co_training_openpi_pi05
+          cp -r /workspace/dataset/RLCo-maniskill-assets/custom_assets rlinf/envs/sim/maniskill/assets
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_co_training_openpi_pi05.yaml
 
       - name: ManiSkill RLT Stage2 AC MLP test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          cp -r /workspace/dataset/maniskill_assets/assets ${REPO_PATH}/rlinf/envs/sim/maniskill/
-          bash tests/e2e_tests/embodied/run.sh maniskill_rlt_stage2_ac_mlp
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          rlinf train tests/e2e_tests/embodied/maniskill_rlt_stage2_ac_mlp.yaml
 
       - name: Clean up
         if: always()
@@ -1213,7 +1150,8 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           rm -rf "$GITHUB_WORKSPACE/.venv"
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install \
+          pip install -U --pre rlinf-cli
+          rlinf install \
             --python 3.12 \
             --venv .venv \
             --install-rlinf \
@@ -1233,18 +1171,14 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_openpi_pi05_phyai_ci
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi_pi05_phyai_ci.yaml
 
       - name: Libero-Spatial PhyAI HTTP evaluation test
         timeout-minutes: 10
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          ray stop --force || true
-          bash tests/e2e_tests/evaluations/run.sh libero_spatial_pi05_eval_phyai
+          PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
+          rlinf eval tests/e2e_tests/evaluations/libero_spatial_pi05_eval_phyai.yaml
 
       - name: Clean up
         if: always()
@@ -1267,7 +1201,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env maniskill_libero
 
           source .venv/bin/activate
           cd /workspace/dataset/ManiSkill-GS
@@ -1279,9 +1214,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh gsenv_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/gsenv_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1301,15 +1234,14 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --model openpi --env metaworld
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env metaworld
 
       - name: Metaworld PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh metaworld_50_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/metaworld_50_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1330,15 +1262,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export CALVIN_PATH=/workspace/dataset/calvin
-          python3 -m rlinf.cli install embodied --model openpi --env calvin
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env calvin
 
       - name: Calvin PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh calvin_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/calvin_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1359,15 +1290,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOCASA_PATH=/workspace/dataset/robocasa
-          python3 -m rlinf.cli install embodied --model openpi --env robocasa
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env robocasa
 
       - name: RoboCasa PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh robocasa_closedrawer_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/robocasa_closedrawer_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1389,16 +1319,15 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOVERSE_PATH=/workspace/dataset/roboverse
           export PYROKI_PATH=/workspace/dataset/pyroki
-          python3 -m rlinf.cli install embodied --model openpi --env roboverse
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env roboverse
 
       - name: RoboVerse PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           cp -r /workspace/dataset/roboverse_data .
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh roboverse_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/roboverse_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1420,18 +1349,17 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOCASA_PATH=/workspace/dataset/robocasa365
           export ROBOCASA_ASSETS_PATH=/workspace/dataset/robocasa365_assets
-          python3 -m rlinf.cli install embodied --model openpi --env robocasa365
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env robocasa365
 
       - name: RoboCasa365 PPO OpenPI test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBOCASA_PATH=/workspace/dataset/robocasa365
           export ROBOCASA_ASSETS_PATH=/workspace/dataset/robocasa365_assets
           export ROBOCASA365_OPENPI_CKPT=/workspace/dataset/pi0-robocasa-pretrain-human300
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh robocasa365_ppo_openpi
+          rlinf train tests/e2e_tests/embodied/robocasa365_ppo_openpi.yaml
 
       - name: Clean up
         if: always()
@@ -1453,25 +1381,22 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
           export ROBODOJO_ISAACLAB_PATH=/workspace/dataset/robodojo-isaaclab
-          python3 -m rlinf.cli install embodied --model openpi --env robodojo
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env robodojo
 
       - name: RoboDojo OpenPI Pi05 eval test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh robodojo_put_bottles_into_dustbin_pi05_eval
+          rlinf eval tests/e2e_tests/evaluations/robodojo_put_bottles_into_dustbin_pi05_eval.yaml
 
       - name: RoboDojo OpenPI Pi05 PPO smoke test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export ROBODOJO_ASSETS_ROOT=/workspace/dataset/robodojo
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh robodojo_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/robodojo_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1493,15 +1418,14 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export DEXBOTIC_PATH=/workspace/dataset/dexbotic
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model dexbotic --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model dexbotic --env maniskill_libero
 
       - name: Libero-Spatial PPO Dexbotic test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_dexbotic_pi0
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_dexbotic_pi0.yaml
 
       - name: Clean up
         if: always()
@@ -1523,15 +1447,14 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export STARVLA_PATH=/workspace/dataset/starVLA-v1.6
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model starvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model starvla --env maniskill_libero
 
       - name: Libero-10 GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_grpo_starvla
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
 
       - name: Clean up
         if: always()
@@ -1551,17 +1474,18 @@ jobs:
           export DECORD_PATH=/workspace/dataset/decord
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model starvla --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model starvla --env libero
 
       - name: Libero-10 GRPO test
         timeout-minutes: 20
         run: |
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_grpo_starvla osmesa
-          ray stop
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_starvla.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()
@@ -1582,15 +1506,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export OPENSORA_PATH=/workspace/dataset/opensora
-          python3 -m rlinf.cli install embodied --model openvla-oft --env opensora
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env opensora
 
       - name: OpenSora GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh opensora_libero_spatial_grpo_openvlaoft
+          rlinf train tests/e2e_tests/embodied/opensora_libero_spatial_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1611,15 +1534,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export WAN_PATH=/workspace/dataset/wan
-          python3 -m rlinf.cli install embodied --model openvla-oft --env wan
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env wan
 
       - name: Wan GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh wan_libero_spatial_grpo_openvlaoft
+          rlinf train tests/e2e_tests/embodied/wan_libero_spatial_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1641,19 +1563,18 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOTWIN_PATH=/workspace/dataset/RoboTwin
           export LINGBOT_PATH=/workspace/dataset/lingbot-vla
-          python3 -m rlinf.cli install embodied --model lingbotvla --env robotwin
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model lingbotvla --env robotwin
 
       - name: RoboTwin-LingBotVLA GRPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=ALOHA
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
           export LINGBOT_VLA_PATH="/workspace/dataset/lingbot-vla"
-          bash tests/e2e_tests/embodied/run.sh robotwin_grpo_lingbotvla
+          rlinf train tests/e2e_tests/embodied/robotwin_grpo_lingbotvla.yaml
 
       - name: Clean up
         if: always()
@@ -1675,16 +1596,15 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           export LIBERO_PRO_ASSET_PATH=/workspace/dataset/LIBERO-PRO/liberopro/liberopro/assets
-          python3 -m rlinf.cli install embodied --model openvla-oft --env liberopro
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env liberopro
 
       - name: LIBERO-Pro GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export LIBERO_TYPE=pro
-          bash tests/e2e_tests/embodied/run.sh liberopro_10_grpo_openvlaoft
+          rlinf train tests/e2e_tests/embodied/liberopro_10_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1706,16 +1626,15 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           export LIBERO_PLUS_ASSET_PATH=/workspace/dataset/LIBERO-PLUS/liberoplus/liberoplus/assets
-          python3 -m rlinf.cli install embodied --model openvla-oft --env liberoplus
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openvla-oft --env liberoplus
 
       - name: LIBERO-Plus GRPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export LIBERO_TYPE=plus
-          bash tests/e2e_tests/embodied/run.sh liberoplus_10_grpo_openvlaoft
+          rlinf train tests/e2e_tests/embodied/liberoplus_10_grpo_openvlaoft.yaml
 
       - name: Clean up
         if: always()
@@ -1737,17 +1656,16 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export EVO1_PATH=/workspace/dataset/Evo-1
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model evo1 --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model evo1 --env libero
 
       - name: LIBERO Evo-1 GRPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=LIBERO
           export LIBERO_TYPE=standard
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_grpo_evo1
+          rlinf train tests/e2e_tests/embodied/libero_spatial_grpo_evo1.yaml
 
       - name: Clean up
         if: always()
@@ -1770,17 +1688,16 @@ jobs:
           export ABOT_PATH=/workspace/dataset/ABot-Manipulation
           export VGGT_PATH=/workspace/dataset/vggt
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model abot_m0 --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model abot_m0 --env maniskill_libero
 
       - name: LIBERO ABot-M0 PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export LIBERO_TYPE=standard
           export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
-          bash tests/e2e_tests/embodied/run.sh libero_10_ppo_abot_m0
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_abot_m0.yaml
 
       - name: Clean up
         if: always()
@@ -1804,17 +1721,16 @@ jobs:
           export VGGT_PATH=/workspace/dataset/vggt
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           export LIBERO_PLUS_ASSET_PATH=/workspace/dataset/LIBERO-PLUS/liberoplus/liberoplus/assets
-          python3 -m rlinf.cli install embodied --model abot_m0 --env liberoplus
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model abot_m0 --env liberoplus
 
       - name: LIBERO-Plus ABot-M0 PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export LIBERO_TYPE=plus
           export VGGT_MODEL_PATH=/workspace/dataset/VGGT-1B
-          bash tests/e2e_tests/embodied/run.sh liberoplus_10_ppo_abot_m0
+          rlinf train tests/e2e_tests/embodied/liberoplus_10_ppo_abot_m0.yaml
 
       - name: Clean up
         if: always()
@@ -1834,19 +1750,18 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install embodied --env embodichain
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env embodichain
 
       - name: EmbodiChain CartPole PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
           export EMBODICHAIN_DATA_ROOT=/workspace/dataset/embodichain_data
-          python -m embodichain.data download --name CartPole
-          python -m embodichain.data download --name SimResources
-          bash tests/e2e_tests/embodied/run.sh embodichain_ppo_cart_pole
+          .venv/bin/python -m embodichain.data download --name CartPole
+          .venv/bin/python -m embodichain.data download --name SimResources
+          rlinf train tests/e2e_tests/embodied/embodichain_ppo_cart_pole.yaml
 
       - name: Clean up
         if: always()
@@ -1868,15 +1783,14 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.6/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model gr00t_n1d6 --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model gr00t_n1d6 --env maniskill_libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t_n1d6
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d6.yaml
 
       - name: Clean up
         if: always()
@@ -1898,15 +1812,14 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export GR00T_PATH=/workspace/dataset/Isaac-GR00T-1.7/
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model gr00t_n1d7 --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model gr00t_n1d7 --env maniskill_libero
 
       - name: Libero-Spatial PPO test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_spatial_ppo_gr00t_n1d7
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t_n1d7.yaml
 
       - name: Clean up
         if: always()
@@ -1927,17 +1840,16 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export POLARIS_PATH=/workspace/dataset/polaris
-          python3 -m rlinf.cli install embodied --model openpi --env polaris
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env polaris
 
       - name: PolaRiS PPO OpenPI Pi05 test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export POLARIS_DATA_PATH=/workspace/dataset/PolaRiS-Hub
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          bash tests/e2e_tests/embodied/run.sh polaris_tapeintocontainer_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/polaris_tapeintocontainer_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
@@ -1963,39 +1875,34 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOLAB_PATH=/workspace/dataset/RoboLab
-          python3 -m rlinf.cli install embodied --model openpi --env robolab
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env robolab
 
       - name: RoboLab OpenPI Pi05 evaluation
         timeout-minutes: 30
         run: |
           set -o pipefail
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh robolab_openpi_eval
+          rlinf eval tests/e2e_tests/evaluations/robolab_openpi_eval.yaml
 
       - name: RoboLab truncation and reset evaluation
         timeout-minutes: 15
         run: |
           set -o pipefail
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh robolab_openpi_truncation_eval
+          rlinf eval tests/e2e_tests/evaluations/robolab_openpi_truncation_eval.yaml
 
       - name: RoboLab OpenPI Pi05 PPO smoke test
         timeout-minutes: 30
         run: |
           set -o pipefail
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh robolab_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/robolab_ppo_openpi_pi05.yaml
 
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv ../results
+          rm -rf .venv ../results ./logs
 
   embodied-molmoact2-libero-eval-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).molmoact2 == 'true' }}
@@ -2012,17 +1919,16 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MOLMOACT2_LEROBOT_PATH=/workspace/dataset/lerobot-molmoact2
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model molmoact2 --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model molmoact2 --env libero
 
       - name: LIBERO MolmoAct2 evaluation test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=LIBERO
           export LIBERO_TYPE=standard
-          bash tests/e2e_tests/embodied/run_eval.sh libero_10_molmoact2_eval
+          rlinf eval tests/e2e_tests/embodied/libero_10_molmoact2_eval.yaml
 
       - name: Clean up
         if: always()
@@ -2044,19 +1950,18 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export UV_TORCH_BACKEND=cu128
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model pi0_fast --env libero \
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model pi0_fast --env libero \
             --python 3.12.12 --torch 2.11.0 --no-flash-attn
 
       - name: PI0-Fast LIBERO GRPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export PI0FAST_MODEL_PATH=/workspace/dataset/pi0_fast/pi0fast-libero
           export PI0FAST_TEXT_TOKENIZER=/workspace/dataset/pi0_fast/paligemma-3b-pt-224
           export PI0FAST_ACTION_TOKENIZER=/workspace/dataset/pi0_fast/tokenizer-lib-mean
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh libero_10_grpo_pi0_fast egl
+          rlinf train tests/e2e_tests/embodied/libero_10_grpo_pi0_fast.yaml
 
       - name: Clean up
         if: always()
@@ -2078,20 +1983,19 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ROBOTWIN_PATH=/workspace/dataset/RoboTwin
           export LINGBOT_VLA_V2_PATH=/workspace/dataset/lingbot-vla-v2
-          python3 -m rlinf.cli install embodied --model lingbotvlav2 --env robotwin
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model lingbotvlav2 --env robotwin
 
       - name: RoboTwin-LingBotVLA V2 PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export ROBOT_PLATFORM=ALOHA
           export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
           export ROBOTWIN_ASSETS_PATH="/workspace/dataset/RoboTwin"
           export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
           export LINGBOT_VLA_V2_PATH="/workspace/dataset/lingbot-vla-v2"
-          bash tests/e2e_tests/embodied/run.sh robotwin_ppo_lingbotvlav2
+          rlinf train tests/e2e_tests/embodied/robotwin_ppo_lingbotvlav2.yaml
 
       - name: Clean up
         if: always()
@@ -2114,25 +2018,22 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export SIMPLE_PATH=/workspace/dataset/psi0_simple/SIMPLE
           export PSI0_PATH=/workspace/dataset/psi0_simple/Psi0
-          python3 -m rlinf.cli install embodied --model psi0 --env simple
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model psi0 --env simple
 
       - name: SIMPLE OpenOven Psi0 PPO test
         timeout-minutes: 60
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export HF_HOME=/workspace/dataset/.cache/huggingface
-          bash tests/e2e_tests/embodied/run.sh simple_openoven_ppo_psi0
+          rlinf train tests/e2e_tests/embodied/simple_openoven_ppo_psi0.yaml
 
       - name: SIMPLE OpenOven Psi0 evaluation test
         timeout-minutes: 60
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export HF_HOME=/workspace/dataset/.cache/huggingface
-          bash tests/e2e_tests/evaluations/run.sh simple_openoven_psi0_eval
+          rlinf eval tests/e2e_tests/evaluations/simple_openoven_psi0_eval.yaml
 
       - name: Clean up
         if: always()

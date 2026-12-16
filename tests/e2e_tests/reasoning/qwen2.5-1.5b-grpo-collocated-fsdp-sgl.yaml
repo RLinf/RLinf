@@ -16,6 +16,7 @@ cluster:
     actor,rollout,reward: all
 
 runner:
+  type: reasoning
   task_type: reasoning
   logger:
     log_path: /workspace/results/
