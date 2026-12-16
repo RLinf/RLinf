@@ -22,7 +22,7 @@ Look up RLinf's public Python interfaces, listed alphabetically across schedulin
    * - :doc:`Embodied Data <embodied_data>`
      - Embodied environment and rollout data structures.
    * - :doc:`Env <env>`
-     - Environment worker, factory (``get_env_cls``, ``SupportedEnvType``), and ``RealWorldEnv``.
+     - Environment worker, registry and factory (``register_env``, ``get_env_cls``, ``SupportedEnvType``), and ``RealWorldEnv``.
    * - :doc:`Model <models>`
      - Model registry (``register_model``, ``get_model``) and embodied ``BasePolicy`` contract.
    * - :doc:`Placement <placement>`

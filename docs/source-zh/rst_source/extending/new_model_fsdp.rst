@@ -104,7 +104,9 @@
 - ``forward(forward_type=ForwardType.DEFAULT, **kwargs)``：训练 worker 调用的统一入口。``BasePolicy.forward`` 将 ``ForwardType.DEFAULT`` 分发到 ``default_forward``，将 ``ForwardType.REFL`` 分发到 ``refl_forward``。如果 policy 还需要支持 ``ForwardType.SFT`` 或 ``ForwardType.SAC``，可重写 ``forward``。
 - ``default_forward(forward_inputs, **kwargs)``：PPO 或 GRPO 更新时在梯度模式下调用。它读取 ``forward_inputs`` 中缓存的张量（扩散或迭代采样模型常见 ``chains``、``denoise_inds``、``tokenized_prompt`` 与 ``model_action`` 等键），返回所选损失函数所需的 ``logprobs``、``values`` 和 ``entropy``。
 
-自定义模型可以自行约定 ``forward_inputs`` 中的键名，只要 ``predict_action_batch`` 缓存的内容足以让 ``default_forward`` 重建训练输入即可。模型专属的动作后处理放在 ``predict_action_batch`` 内完成，让 ``actions`` 直接满足环境格式，无需在 ``rlinf/envs/action_utils.py`` 的 ``prepare_actions`` 中增加新分支。
+自定义模型可以自行约定 ``forward_inputs`` 中的键名，只要 ``predict_action_batch`` 缓存的内容足以让 ``default_forward`` 重建训练输入即可。
+
+模型专属的动作后处理放在 ``predict_action_batch`` 内完成，让 ``actions`` 直接满足环境格式；环境侧的通用动作适配则通过 ``register_env(..., prepare_actions=...)`` 注册。
 
 注册模型前，先在本地 CPU 上验证输出 shape、rollout 与训练重算对数概率的一致性以及反向传播梯度：
 

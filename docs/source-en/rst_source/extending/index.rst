@@ -23,7 +23,7 @@ Which Guide Should I Read?
      - ``AcceleratorManager`` + ``install.sh --platform``
      - :doc:`Accelerator Backend <new_accelerator>`
    * - New physics simulator
-     - ``SupportedEnvType`` + ``get_env_cls()``
+     - ``register_env`` + ``gym.Env``
      - :doc:`Simulator Env <new_env>`
    * - New sensor, arm, or physical robot
      - Local part → robot tree → remote placement
@@ -67,7 +67,7 @@ Which Guide Should I Read?
 
 .. tip::
 
-   **No fork needed:** To register a custom model, advantage, policy loss, rule reward, or tool-call parser from your own repository, expose a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching (see :ref:`out-of-tree-extensions` in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>` and :doc:`Advantage & Policy Loss <new_algorithm>`).
+   **No fork needed:** To register a custom model, simulator env, advantage, policy loss, rule reward, or tool-call parser from your own repository, define a ``register()`` hook and export ``RLINF_EXT_MODULE=<your_pkg.module>`` before launching. See :ref:`out-of-tree-extensions` (in :doc:`Embodied RL Model (FSDP) <new_model_fsdp>`), :doc:`Simulator Env <new_env>`, and :doc:`Advantage & Policy Loss <new_algorithm>` for examples.
 
 Choose an Extension Area
 ------------------------
