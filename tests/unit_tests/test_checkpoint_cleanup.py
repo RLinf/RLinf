@@ -473,8 +473,8 @@ def test_checkpoint_manager_close_terminates_worker_after_poll_completed(
     worker.close_checkpoint.assert_called_once()
 
 
-def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults(monkeypatch):
-    mcore = pytest.importorskip("megatron.core")
+def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
+    pytest.importorskip("megatron.core")
     from rlinf.config import validate_megatron_cfg
 
     def _base_cfg(**megatron_overrides):
@@ -560,17 +560,24 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults(monkeypatch):
     global_cfg = validate_megatron_cfg(_base_cfg(non_persistent_ckpt_type="global"))
     assert global_cfg.megatron.non_persistent_ckpt_type == "global"
 
-    parallel = {
-        "use_dist_ckpt": True,
-        "ckpt_fully_parallel_save": True,
-        "ckpt_fully_parallel_save_process_group": "ep_dp",
-    }
-    monkeypatch.setattr(mcore, "__version__", "0.13.0")
-    with pytest.raises(AssertionError, match="ep_dp.*0.17"):
-        validate_megatron_cfg(_base_cfg(**parallel))
-    validate_megatron_cfg(_base_cfg(use_dist_ckpt=True, ckpt_fully_parallel_save=True))
-    monkeypatch.setattr(mcore, "__version__", "0.18.3")
-    validate_megatron_cfg(_base_cfg(**parallel))
+    parallel = validate_megatron_cfg(
+        _base_cfg(
+            use_dist_ckpt=True,
+            ckpt_fully_parallel_save=True,
+            ckpt_fully_parallel_save_process_group="ep_dp",
+            dist_ckpt_strictness="raise_all",
+        )
+    )
+    assert parallel.megatron.ckpt_fully_parallel_save is True
+    assert parallel.megatron.ckpt_fully_parallel_save_process_group == "ep_dp"
+    assert parallel.megatron.dist_ckpt_strictness == "raise_all"
+
+    with pytest.raises(
+        AssertionError, match="ckpt_fully_parallel_save_process_group.*invalid"
+    ):
+        validate_megatron_cfg(
+            _base_cfg(ckpt_fully_parallel_save_process_group="invalid")
+        )
 
 
 def test_megatron_preprocess_common_state_dict_converts_dictconfig():

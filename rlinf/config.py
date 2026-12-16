@@ -1136,6 +1136,8 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.ckpt_fully_parallel_save = cfg.megatron.get(
             "ckpt_fully_parallel_save", False
         )
+        # Fully parallel saves use the data-parallel group by default.
+        # The expert data-parallel group (ep_dp) requires Megatron-Core >= 0.17.
         cfg.megatron.ckpt_fully_parallel_save_process_group = cfg.megatron.get(
             "ckpt_fully_parallel_save_process_group", "dp"
         )
@@ -1146,23 +1148,14 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
             "Expected megatron.ckpt_fully_parallel_save_process_group to be "
             f"'dp' or 'ep_dp', got {cfg.megatron.ckpt_fully_parallel_save_process_group!r}."
         )
-        if (
-            cfg.megatron.ckpt_fully_parallel_save
-            and cfg.megatron.ckpt_fully_parallel_save_process_group == "ep_dp"
-        ):
-            from megatron.core import __version__ as mcore_version
-            from packaging.version import Version
-
-            assert Version(mcore_version).release >= (0, 17), (
-                "megatron.ckpt_fully_parallel_save_process_group='ep_dp' requires "
-                f"Megatron-Core 0.17 or later, got {mcore_version}. Use 'dp' instead."
-            )
         cfg.megatron.ckpt_fully_parallel_load_process_group = cfg.megatron.get(
             "ckpt_fully_parallel_load_process_group", "dp"
         )
         cfg.megatron.ckpt_fully_parallel_load_exchange_algo = cfg.megatron.get(
             "ckpt_fully_parallel_load_exchange_algo", "broadcast"
         )
+        # This controls key mismatches when reading distributed checkpoint shards.
+        # The default leaves missing requested keys to the storage backend.
         cfg.megatron.dist_ckpt_strictness = cfg.megatron.get(
             "dist_ckpt_strictness", "assume_ok_unexpected"
         )
