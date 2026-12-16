@@ -2896,10 +2896,15 @@ class HTTPClient:
                     )
                 if resp.status == 204:
                     return None
-                raw_json = await resp.json()
-                return (
-                    HTTPServer._from_json_compatible(raw_json) if tagged else raw_json
-                )
+                ct = (resp.content_type or "").lower()
+                if ct == "application/json" or ct.endswith("+json"):
+                    raw_json = await resp.json()
+                    return (
+                        HTTPServer._from_json_compatible(raw_json)
+                        if tagged
+                        else raw_json
+                    )
+                return await resp.read()
 
         # http-frame
         headers = {"Accept": BinaryFrameCodec.CONTENT_TYPE}
@@ -2943,7 +2948,9 @@ class HTTPClient:
                 return self._codec.decode(bytearray(raw))
             if resp.status == 204:
                 return None
-            return await resp.json()
+            if ct == "application/json" or ct.endswith("+json"):
+                return await resp.json()
+            return await resp.read()
 
     async def get(
         self,

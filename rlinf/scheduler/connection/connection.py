@@ -2684,16 +2684,27 @@ class Connection:
                     comm_id,
                     sync_ack=self._require_delivery_ack and not is_cpu,
                 )
-                with self._track_payload_time(work):
-                    if is_cpu:
-                        self._send_raw(
-                            wire_tensors[0],
-                            self.CPU,
-                            comm_id,
-                            sync_ack=self._require_delivery_ack,
-                        )
-                    else:
-                        self._send_accel_tensors([object], comm_id)
+                try:
+                    with self._track_payload_time(work):
+                        if is_cpu:
+                            self._send_raw(
+                                wire_tensors[0],
+                                self.CPU,
+                                comm_id,
+                                sync_ack=self._require_delivery_ack,
+                            )
+                        else:
+                            self._send_accel_tensors([object], comm_id)
+                except (EOFError, ConnectionError, OSError, TransportError):
+                    raise
+                except Exception as exc:
+                    # Header is already on the wire; abort so peers do not desync.
+                    self._abort_mid_transfer(
+                        f"mid-transfer bare tensor send failed: {exc}"
+                    )
+                    raise TransportError(
+                        f"Mid-transfer send failed on connection {self._name}: {exc}"
+                    ) from exc
             finally:
                 for lease in leases:
                     lease.release()
@@ -2752,21 +2763,30 @@ class Connection:
                 not wire_cpu or bool(accel_tensors)
             )
             self._send_meta_bytes(header, comm_id, sync_ack=ack_on_header)
-            with self._track_payload_time(work):
-                last_cpu_idx = len(wire_cpu) - 1
-                for idx, tensor in enumerate(wire_cpu):
-                    self._send_raw(
-                        tensor,
-                        self.CPU,
-                        comm_id,
-                        sync_ack=(
-                            self._require_delivery_ack
-                            and not ack_on_header
-                            and idx == last_cpu_idx
-                        ),
-                    )
-                if accel_tensors:
-                    self._send_accel_tensors(accel_tensors, comm_id)
+            try:
+                with self._track_payload_time(work):
+                    last_cpu_idx = len(wire_cpu) - 1
+                    for idx, tensor in enumerate(wire_cpu):
+                        self._send_raw(
+                            tensor,
+                            self.CPU,
+                            comm_id,
+                            sync_ack=(
+                                self._require_delivery_ack
+                                and not ack_on_header
+                                and idx == last_cpu_idx
+                            ),
+                        )
+                    if accel_tensors:
+                        self._send_accel_tensors(accel_tensors, comm_id)
+            except (EOFError, ConnectionError, OSError, TransportError):
+                raise
+            except Exception as exc:
+                # Header is already on the wire; abort so peers do not desync.
+                self._abort_mid_transfer(f"mid-transfer structured send failed: {exc}")
+                raise TransportError(
+                    f"Mid-transfer send failed on connection {self._name}: {exc}"
+                ) from exc
         finally:
             for lease in leases:
                 lease.release()
@@ -3070,6 +3090,13 @@ class Connection:
             self._sync_accel_devices(results)
         return results
 
+    def _abort_mid_transfer(self, reason: str) -> None:
+        """Abort the active transport after a partial frame has hit the wire."""
+        try:
+            self._get_ready_transport().abort(reason=reason)
+        except Exception:
+            pass
+
     def _send_accel_list_via_ipc(
         self, tensors: list[torch.Tensor], comm_id: int
     ) -> None:
@@ -3082,7 +3109,13 @@ class Connection:
             AccelPlane.sync_current_stream(dev)
         # 2. Export IPC handles (zero-pickle dicts on CUDA/ROCm, reducer tuples
         #    on other vendors) and send them over the CPU metadata channel.
-        handles = [AccelPlane.pack_ipc_tensor(t) for t in tensors]
+        try:
+            handles = [AccelPlane.pack_ipc_tensor(t) for t in tensors]
+        except RuntimeError as exc:
+            self._abort_mid_transfer(f"CUDA IPC send failed: {exc}")
+            raise TransportError(
+                f"CUDA IPC send failed on connection {self._name}: {exc}"
+            ) from exc
         self._send_meta_bytes(handles, comm_id)
         # 3. Rendezvous barrier: wait until receiver finishes copying from the
         #    shared handles and drops remote references before releasing memory.
@@ -3725,7 +3758,13 @@ class Connection:
         if self._rank == src_rank:
             for t in accel_tensors:
                 AccelPlane.sync_current_stream(t.device)
-            handles = [AccelPlane.pack_ipc_tensor(t) for t in accel_tensors]
+            try:
+                handles = [AccelPlane.pack_ipc_tensor(t) for t in accel_tensors]
+            except RuntimeError as exc:
+                self._abort_mid_transfer(f"CUDA IPC broadcast send failed: {exc}")
+                raise TransportError(
+                    f"CUDA IPC broadcast send failed on connection {self._name}: {exc}"
+                ) from exc
             self._broadcast_meta_object(handles, comm_id, src_rank)
             ack = torch.empty(1, dtype=torch.uint8, device="cpu")
             self._broadcast_raw(ack, self.CPU, comm_id, dst_rank)

@@ -825,7 +825,7 @@ class BinaryFrameCodec:
                 return {marker_key: "set", "v": [_transform(v) for v in obj]}
             # Dataclasses and msgspec.Struct: recurse over fields so nested
             # tensors stay in the zero-pickle slab; cache class wire refs.
-            if not isinstance(obj, type):
+            if not strict and not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
                     state: dict[str, Any] = {}
@@ -1242,6 +1242,10 @@ class BinaryFrameCodec:
                         od.__dict__.update(_reconstruct(obj["attrs"]))
                     return od
                 if kind == "dataclass":
+                    if self.strict_types:
+                        raise ValueError(
+                            "BinaryFrameCodec(strict_types=True) refuses dataclass markers."
+                        )
                     dc_cls = self._decode_type_ref(obj["cls"])
                     fields_map = obj["fields"]
                     if dataclasses.is_dataclass(dc_cls):
@@ -1251,6 +1255,10 @@ class BinaryFrameCodec:
                         return inst
                     return dc_cls(**{k: _reconstruct(v) for k, v in fields_map.items()})
                 if kind == "pkl":
+                    if self.strict_types:
+                        raise ValueError(
+                            "BinaryFrameCodec(strict_types=True) refuses pickled payloads."
+                        )
                     import pickle
 
                     return pickle.loads(obj["v"])

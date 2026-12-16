@@ -4063,3 +4063,139 @@ def test_http_handshake_burst_and_cpu_group_timeout_and_wildcard_register():
         assert mgr.get_http_endpoint("svc_wild") is None
 
     asyncio.run(_wildcard_register())
+
+
+def test_codec_strict_types_rejects_pickle_and_dataclass_encode_and_decode():
+    """strict_types=True refuses dataclasses and pickled payloads on both encode and decode."""
+    import base64
+
+    from rlinf.models.embodiment.reward.vlm_reward_utils.video_transport import (
+        VIDEO_INPUT_KEY,
+        decode_video_inputs,
+    )
+
+    executed: list[bool] = []
+
+    class _SentinelPickle:
+        def __reduce__(self):
+            return (executed.append, (True,))
+
+    @dataclass
+    class _SampleDC:
+        x: int
+
+    default_codec = BinaryFrameCodec()
+    strict_codec = BinaryFrameCodec(strict_types=True)
+
+    # Default codec (strict_types=False) stays permissive.
+    assert default_codec.decode(default_codec.encode(_SampleDC(7))) == _SampleDC(7)
+
+    # strict_types=True rejects dataclass on encode and dataclass/pkl frames on decode.
+    with pytest.raises(TypeError, match="strict_types=True"):
+        strict_codec.encode(_SampleDC(7))
+
+    dc_frame = default_codec.encode(_SampleDC(7))
+    with pytest.raises(ValueError, match="dataclass"):
+        strict_codec.decode(dc_frame)
+
+    pkl_frame = default_codec.encode(_SentinelPickle())
+    with pytest.raises(ValueError, match="pickled"):
+        strict_codec.decode(pkl_frame)
+    assert executed == []
+
+    # video_transport preserves its no-pickle contract on crafted frames.
+    for frame in (dc_frame, pkl_frame):
+        encoded = {VIDEO_INPUT_KEY: base64.b64encode(frame).decode("ascii")}
+        with pytest.raises(ValueError):
+            decode_video_inputs(encoded)
+    assert executed == []
+
+
+def test_http_non_json_web_response_parity_across_all_modes():
+    """Routes returning non-JSON aiohttp web.Response return raw bytes across all 4 modes."""
+    from aiohttp import web
+
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        @srv.get("/media/{digest}")
+        async def get_media(params: dict[str, Any]) -> web.Response:
+            assert params["digest"] == "abc"
+            return web.Response(body=b"\x89PNGraw", content_type="image/png")
+
+        @srv.post("/stream")
+        async def post_stream(_data: Any) -> web.Response:
+            return web.Response(
+                text="data: hello\n\n", content_type="text/event-stream"
+            )
+
+        async with srv:
+            for mode in ("connection", "ws-stream", "http-frame", "http-json"):
+                async with HTTPClient(srv.url, transport=mode) as cli:
+                    img = await cli.get("/media/abc")
+                    assert cli.transport == mode
+                    assert img == b"\x89PNGraw", f"{mode}: got {img!r}"
+
+                    sse = await cli.post("/stream", {"prompt": "hi"})
+                    assert sse == b"data: hello\n\n", f"{mode}: got {sse!r}"
+
+    asyncio.run(_run())
+
+
+def test_http_connection_mid_transfer_send_failure_aborts_cleanly(monkeypatch):
+    """Mid-transfer send/IPC failure aborts the Connection instead of injecting a stray RLS1 frame."""
+    import pickle
+
+    from rlinf.scheduler.connection.connection import Connection
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+    from rlinf.scheduler.transport.errors import TransportError
+
+    # 1. HTTPServer over connection: RuntimeError raised after TAG_STRUCTURED header hits wire
+    #    must abort the connection and surface TransportError/EOF/ConnectionError, never UnpicklingError.
+    orig_send_raw = Connection._send_raw
+    fail_once = {"armed": True}
+
+    def _fail_first_server_tensor(self, tensor, backend, comm_id, **kwargs):
+        if fail_once["armed"] and self._rank == 0 and tensor.numel() == 16:
+            fail_once["armed"] = False
+            raise RuntimeError("simulated mid-transfer IPC/send failure")
+        return orig_send_raw(self, tensor, backend, comm_id, **kwargs)
+
+    monkeypatch.setattr(Connection, "_send_raw", _fail_first_server_tensor)
+
+    async def _run_http() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        @srv.post("/tensor")
+        def get_tensor(_data):
+            return {"t": torch.arange(16, dtype=torch.float32)}
+
+        async with srv:
+            async with HTTPClient(srv.url, transport="connection") as cli:
+                with pytest.raises(
+                    (TransportError, ConnectionError, EOFError, OSError)
+                ) as exc_info:
+                    await cli.post("/tensor", {"ok": True})
+                assert not isinstance(exc_info.value, pickle.UnpicklingError)
+
+    asyncio.run(_run_http())
+
+    # 2. _send_accel_list_via_ipc wraps RuntimeError from pack_ipc_tensor into TransportError and aborts.
+    aborted: list[str] = []
+
+    class _DummyTransport:
+        def abort(self, reason: str = "") -> None:
+            aborted.append(reason)
+
+    conn = Connection.__new__(Connection)
+    conn._name = "ipc_abort_probe"
+    conn._supports_native_tensor_ipc = lambda: True
+    conn._get_ready_transport = lambda: _DummyTransport()
+    monkeypatch.setattr(
+        AccelPlane,
+        "pack_ipc_tensor",
+        staticmethod(lambda _t: (_ for _ in ()).throw(RuntimeError("ipc limit"))),
+    )
+    with pytest.raises(TransportError, match="CUDA IPC send failed"):
+        conn._send_accel_list_via_ipc([torch.zeros(4)], comm_id=0)
+    assert aborted and "ipc limit" in aborted[0]
