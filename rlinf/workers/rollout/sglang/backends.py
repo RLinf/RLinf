@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Callable, Optional
 import aiohttp
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import align_multimodal_inputs_enabled
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
@@ -294,14 +293,6 @@ class SGLangServerBackend(RolloutBackend):
                     # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s,
                     # which can time out on a rare /media/<sha256> fallback fetch.
                     extra_env.setdefault("REQUEST_TIMEOUT", "30")
-        if self._server_type == "srt" and align_multimodal_inputs_enabled(
-            OmegaConf.select(self._rlinf_ctx.cfg, "rollout.sglang")
-        ):
-            from rlinf.utils.multimodal_image import EXTERNAL_MM_PROCESSOR_PACKAGE
-
-            extra_env.setdefault(
-                "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE", EXTERNAL_MM_PROCESSOR_PACKAGE
-            )
         extra_env_arg = extra_env or None
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"

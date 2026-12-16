@@ -12,23 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Compare a local SGLang router with the FSDP actor on the same image turns.
+"""Compare native SGLang 0.5.22 and the FSDP actor on the same image turns.
 
-Start the server from the repository root on an isolated GPU.
+Run from the repository root on one isolated GPU. The local SGLang server
+exits before the single-rank actor loads the same checkpoint.
 
-    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=rlinf.hybrid_engines.sglang.multimodal.processors \
-    SGLANG_MM_AVOID_RETOKENIZE=1 CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. \
-        python -m sglang.launch_server --model-path /path/to/checkpoint \
-        --host 127.0.0.1 --port 30000 --weight-version 1
+    CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. torchrun --standalone --nproc-per-node=1 \\
+        tests/parity_tests/qwen35_image_alignment/check_image_alignment.py \\
+        --model /path/to/checkpoint
 
-Check the server log for "Loaded AlignedQwenVLProcessor". In another shell,
-run the single-rank actor on a different GPU with the same checkpoint.
-
-    CUDA_VISIBLE_DEVICES=1 PYTHONPATH=. torchrun --standalone --nproc-per-node=1 \
-        tests/parity_tests/qwen35_image_alignment/check_image_alignment.py \
-        --model /path/to/checkpoint --url http://127.0.0.1:30000
-
-The session and its payload collector run in-process. Images are sent inline.
+The Session Server sends new images inline and reuses /media/<sha256> URLs
+for history. To reuse a local RLinf SGLang server, pass --url. It must use
+the same model, weight version 1, and the cache settings in _sample_local.
 Each generated response is also scored via SGLang prefill. Structural errors,
 nonfinite values and an ineffective optimizer step always fail the check.
 Use --max-prefill-mae for the mean absolute error on identical prefixes and
@@ -38,7 +33,9 @@ Use --max-prefill-mae for the mean absolute error on identical prefixes and
 import argparse
 import asyncio
 import base64
+import hashlib
 import io
+import os
 from collections import Counter
 from contextlib import nullcontext
 
@@ -49,11 +46,13 @@ from PIL import Image
 from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
+from rlinf.scheduler import Cluster
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.utils.logging import get_logger
 from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
 from rlinf.workers.rollout.session_server.assembly import assemble_group_payload
+from rlinf.workers.rollout.session_server.http_server import build_http_server
 from rlinf.workers.rollout.session_server.payload import (
     PayloadCollector,
     PayloadPart,
@@ -106,14 +105,14 @@ def _fail(*args):
 
 
 async def _score_response(
-    client, compact, encoded, reference, visual, image_token_id, length
+    client, compact, media_urls, reference, visual, image_token_id, length
 ):
     """Check SGLang's own prefill token stream before comparing scores."""
     reply = await client.async_post(
         "/generate",
         {
             "input_ids": list(compact),
-            "image_data": list(encoded),
+            "image_data": list(media_urls),
             "return_logprob": True,
             "logprob_start_len": 0,
             "sampling_params": {
@@ -156,15 +155,18 @@ async def _sample(url, processor):
             "session_server": {
                 "per_task": {},
                 "verify_assembly": False,
-                "use_media_urls": False,
+                "use_media_urls": True,
                 "chat_template_kwargs": {},
             },
         }
     )
+    port = Cluster.find_free_port()
+    media_base = f"http://127.0.0.1:{port}"
     entry = AgenticEntry(
         cfg,
         rank=0,
         select_backend_client=lambda _: client,
+        get_media_base_url=lambda: media_base,
         get_min_loaded_version=lambda: 1,
         record_forward=lambda *args: None,
         fail_serving=_fail,
@@ -191,13 +193,23 @@ async def _sample(url, processor):
     prompts = ["Describe the picture.", "Name a color.", "Compare the images."]
     reference = []
     compact = []
-    encoded = []
+    media_urls = []
     forced = []
     visual = []
     mask = []
     images = []
     kept = {}
+    server = build_http_server(
+        entry, server_index=0, host="127.0.0.1", port=port, keep_alive_s=5
+    )
+    task = asyncio.create_task(server.serve())
     try:
+        while not server.started:
+            if task.done():
+                await task
+                raise RuntimeError("Session Server exited before startup")
+            await asyncio.sleep(0.01)
+
         for i, (question, frame) in enumerate(zip(prompts, frames, strict=True)):
             text = ("<|im_end|>\n" if i else "") + "<|im_start|>user\n"
             if frame:
@@ -208,7 +220,9 @@ async def _sample(url, processor):
             compact.extend(ids)
             if frame:
                 request["image_data"] = [base64.b64encode(frame).decode("ascii")]
-                encoded += request["image_data"]
+                media_urls.append(
+                    f"{media_base}/media/{hashlib.sha256(frame).hexdigest()}"
+                )
                 image = Image.open(io.BytesIO(frame)).convert("RGB")
                 images.append(image)
                 grid = processor.image_processor(images=[image], return_tensors="pt")[
@@ -238,7 +252,7 @@ async def _sample(url, processor):
                 await _score_response(
                     client,
                     compact,
-                    encoded,
+                    media_urls,
                     reference,
                     visual,
                     processor.image_token_id,
@@ -254,7 +268,9 @@ async def _sample(url, processor):
             assert resp.status_code == 200, resp.content
         await writer.flush()
     finally:
+        server.should_exit = True
         await client.aclose()
+        await task
 
     [(_, payload)] = channel.groups
     result = assemble_group_payload(payload, return_logprobs=True, processor=processor)
@@ -269,6 +285,32 @@ async def _sample(url, processor):
         types[start:end] = 1
     assert torch.equal(mm["mm_token_type_ids"].flatten(), types)
     return result.to_actor_batch(), list(kept.values()), torch.tensor(forced)
+
+
+def _sample_local(model_path, processor):
+    """Use RLinf's URL hash handling with SGLang's built-in image processor."""
+    from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+
+    if os.environ.get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"):
+        raise ValueError("Unset SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE for native replay")
+    server = SGLangServerProcess(
+        server_args_kwargs={
+            "model_path": model_path,
+            "weight_version": "1",
+            "mm_preprocess_cache_size_mb": 32,
+            "trust_mm_content_hashes": True,
+        },
+        acquire_free_port=Cluster.find_free_port,
+        bind_host="127.0.0.1",
+        advertise_host="127.0.0.1",
+        apply_rlinf_patch=True,
+        extra_env={"SGLANG_MM_AVOID_RETOKENIZE": "1"},
+    )
+    server.start()
+    try:
+        return asyncio.run(_sample(server.get_server_url(), processor))
+    finally:
+        server.terminate()
 
 
 def _report(name, diff):
@@ -347,7 +389,7 @@ def _replay(model_path, processor, batch, counts, forced, tolerance, max_prefill
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--url", required=True)
+    parser.add_argument("--url", help="Reuse an existing local RLinf SGLang server")
     parser.add_argument(
         "--max-abs-diff",
         type=float,
@@ -360,7 +402,10 @@ def main():
     )
     args = parser.parse_args()
     processor = AutoProcessor.from_pretrained(args.model)
-    batch, counts, forced = asyncio.run(_sample(args.url, processor))
+    if args.url:
+        batch, counts, forced = asyncio.run(_sample(args.url, processor))
+    else:
+        batch, counts, forced = _sample_local(args.model, processor)
     logger.info(
         "Checked %d prompt/response tokens, response lengths %s",
         len(batch["input_ids"][0]),

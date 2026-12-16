@@ -348,35 +348,6 @@ def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     ), f"mtp_loss_scaling_factor must be a finite number, got {scale!r}."
 
 
-def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
-    """Check the SGLang options that determine image preprocessing."""
-    if cfg is None:
-        return False
-    enabled = cfg.get("align_multimodal_inputs", False)
-    if not isinstance(enabled, bool):
-        raise ValueError(
-            f"rollout.sglang.align_multimodal_inputs must be a boolean, got {enabled!r}."
-        )
-    if not enabled:
-        return False
-    if cfg.get("disable_fast_image_processor", False):
-        raise ValueError(
-            "rollout.sglang.align_multimodal_inputs=True requires "
-            "disable_fast_image_processor=False. Selecting PIL at startup "
-            "can change resized pixels relative to the training processor."
-        )
-    from rlinf.utils.multimodal_image import EXTERNAL_MM_PROCESSOR_PACKAGE
-
-    key = "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"
-    env = cfg.get("env") or {}
-    if key in env and env[key] != EXTERNAL_MM_PROCESSOR_PACKAGE:
-        raise ValueError(
-            f"rollout.sglang.env.{key} is set to {env[key]!r}. "
-            f"Image alignment requires {EXTERNAL_MM_PROCESSOR_PACKAGE!r}."
-        )
-    return True
-
-
 def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
     """Normalize rollout options using the actor's already validated model options."""
     SupportedModel(cfg.model.model_type)  # To validate model_type is supported
@@ -481,17 +452,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
         )
         if cfg.rollout_backend == "sglang":
             cfg.sglang = validate_sglang_cfg(cfg.sglang)
-            if align_multimodal_inputs_enabled(cfg.sglang):
-                from rlinf.utils.multimodal_image import validate_aligned_model
-
-                validate_aligned_model(
-                    cfg.model.model_type,
-                    cfg.model.model_path,
-                    OmegaConf.select(actor_cfg, "model.model_path")
-                    if actor_cfg is not None
-                    and actor_cfg.get("training_backend") == "fsdp"
-                    else None,
-                )
             if qwen_megatron:
                 cfg.sync_mtp = load_mtp
                 algorithm = cfg.sglang.get("speculative_algorithm")
@@ -531,11 +491,6 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                             cfg.sglang[name] = value
 
         else:
-            if align_multimodal_inputs_enabled(cfg.get("sglang")):
-                raise ValueError(
-                    "rollout.sglang.align_multimodal_inputs requires "
-                    f"rollout_backend='sglang', got {cfg.rollout_backend!r}."
-                )
             if qwen_megatron and load_mtp:
                 raise ValueError(
                     "Qwen3.5 MTP weight synchronization requires "
@@ -2046,11 +2001,6 @@ def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
 
 
 def validate_embodied_cfg(cfg):
-    if align_multimodal_inputs_enabled(cfg.rollout.get("sglang")):
-        raise ValueError(
-            "rollout.sglang.align_multimodal_inputs is not supported by embodied "
-            "rollouts, which use the model adapter for image preprocessing."
-        )
     with open_dict(cfg.rollout):
         cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     if cfg.rollout.rollout_backend == "sglang":

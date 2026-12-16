@@ -22,11 +22,7 @@ from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.config import (
-    EMBODIED_SESSION_TASK_TYPES,
-    align_multimodal_inputs_enabled,
-    torch_dtype_from_precision,
-)
+from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
@@ -375,16 +371,6 @@ class SGLangWorker(Worker):
             self._cfg_rollout.max_running_requests,
         )
 
-        backend_type = self._cfg_rollout.sglang.get("backend_type", "engine")
-        if align_multimodal_inputs_enabled(self._cfg_rollout.sglang):
-            from sglang.version import __version__ as sglang_version
-
-            from rlinf.utils.multimodal_image import ensure_multimodal_processor_env
-
-            ensure_multimodal_processor_env(
-                sglang_version, in_process=backend_type == "engine"
-            )
-
         server_args = ServerArgs(
             model_path=self._cfg_rollout.model.model_path,
             disable_cuda_graph=not use_cudagraph,
@@ -433,7 +419,7 @@ class SGLangWorker(Worker):
             **version_dependent_args,
         )
 
-        if backend_type == "server":
+        if self._cfg_rollout.sglang.get("backend_type", "engine") == "server":
             # Skip sglang's HTTP warmup: the Engine backend never runs it,
             # and the cache state it leaves makes Server outputs differ from
             # Engine. Readiness is checked via /health.

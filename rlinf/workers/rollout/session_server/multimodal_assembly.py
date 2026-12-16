@@ -17,11 +17,6 @@
 import io
 from typing import Any, Optional
 
-from rlinf.data.multimodal_episode import (
-    IncrementalEpisodeTokens,
-    image_token_ranges,
-    matches_image_token_expansion,
-)
 from rlinf.workers.rollout.session_server.media_store import decode_base64_image
 from rlinf.workers.rollout.session_server.payload import PayloadPart
 
@@ -58,6 +53,32 @@ def _resolve_image_token_id(
         if len(vision_ids) == 1:
             return next(iter(vision_ids))
     return None
+
+
+def _matches_single_placeholder_expansion(
+    recorded: list[int], proc_ids: list[int], image_token_id: int
+) -> bool:
+    """Return True iff ``proc_ids`` expands ``image_token_id`` runs of ``recorded``."""
+    i = 0
+    j = 0
+    n_rec = len(recorded)
+    n_proc = len(proc_ids)
+    while i < n_rec and j < n_proc:
+        if recorded[i] == image_token_id:
+            rec_start = i
+            while i < n_rec and recorded[i] == image_token_id:
+                i += 1
+            proc_start = j
+            while j < n_proc and proc_ids[j] == image_token_id:
+                j += 1
+            if (j - proc_start) < (i - rec_start):
+                return False
+        else:
+            if recorded[i] != proc_ids[j]:
+                return False
+            i += 1
+            j += 1
+    return i == n_rec and j == n_proc
 
 
 def _matches_mm_type_segments(
@@ -122,9 +143,9 @@ def _expand_image_placeholders(
     merge_size: int,
     location: str,
 ) -> tuple[list[int], list[int]]:
-    """Expand compact markers and check pre-expanded runs against each image grid."""
+    """Expand one marker per image according to its grid, preserving the text IDs."""
     grids = image_grid_thw.reshape(-1, 3).tolist()
-    markers = image_token_ranges(recorded, image_token_id, image_count)
+    markers = [i for i, token in enumerate(recorded) if token == image_token_id]
     if len(markers) != image_count or len(grids) != image_count:
         raise ValueError(
             f"{location}: expected one placeholder and grid per image, "
@@ -133,23 +154,18 @@ def _expand_image_placeholders(
     ids = []
     types = []
     cursor = 0
-    for (pos, end), (t, h, w) in zip(markers, grids, strict=True):
+    for pos, (t, h, w) in zip(markers, grids, strict=True):
         width, remainder = divmod(t * h * w, merge_size**2)
         if remainder or width <= 0:
             raise ValueError(
                 f"{location}: image_grid_thw {[t, h, w]} is incompatible "
                 f"with merge_size={merge_size}."
             )
-        if end - pos not in (1, width):
-            raise ValueError(
-                f"{location}: image placeholder at token {pos} has {end - pos} tokens, "
-                f"expected 1 or {width} from image_grid_thw."
-            )
         ids.extend(recorded[cursor:pos])
         types.extend([0] * (pos - cursor))
         ids.extend([image_token_id] * width)
         types.extend([1] * width)
-        cursor = end
+        cursor = pos + 1
     ids.extend(recorded[cursor:])
     types.extend([0] * (len(recorded) - cursor))
     return ids, types
@@ -169,8 +185,8 @@ def _verify_tito_input_ids(
 ) -> None:
     """Verify actor processor token IDs match caller-supplied TITO ``input_ids``.
 
-    With an image grid, each image must occupy one placeholder or its full
-    grid width. Check the type mask even when the supplied IDs match exactly.
+    When the processor exposes a grid and merge size, check the position
+    and width of each image rather than just the total sequence length.
     """
     mm_types = (
         _extract_1d_ints(mm_token_type_ids) if mm_token_type_ids is not None else None
@@ -197,7 +213,9 @@ def _verify_tito_input_ids(
     elif proc_ids == recorded:
         return
     elif image_token_id is not None:
-        matched = matches_image_token_expansion(recorded, proc_ids, image_token_id)
+        matched = _matches_single_placeholder_expansion(
+            recorded, proc_ids, image_token_id
+        )
     elif mm_types is not None and len(mm_types) == len(proc_ids) and any(mm_types):
         matched = _matches_mm_type_segments(recorded, proc_ids, mm_types)
     else:
@@ -242,19 +260,16 @@ def assemble_multimodal_trajectory(
             f"Multimodal trajectory {traj_index} of group {group_id} mixes "
             "TITO input_ids with text-only multimodal turns."
         )
-    has_images = any(part.image_data for part in trained_turns)
-    if not is_tito and has_images and len(trained_turns) > 1:
-        raise ValueError(
-            f"Group {group_id} trajectory {traj_index}: multi-turn image training "
-            "requires input_ids from the first turn. Re-tokenizing the decoded "
-            "history can change previously sampled token IDs."
-        )
-    needs_processor = (not is_tito) or has_images
+    needs_processor = (not is_tito) or any(
+        bool(part.image_data) for part in trained_turns
+    )
     if needs_processor:
         assert processor is not None, (
             f"group {group_id} trajectory {traj_index} carries multimodal delta_text "
             "parts, which require a HuggingFace processor for read-side assembly"
         )
+    from rlinf.data.multimodal_episode import IncrementalEpisodeTokens
+
     # Replay assembly defaults to an unbounded budget so turns that were
     # already generated and kept are never silently dropped on the read side.
     budget = int(response_budget) if response_budget is not None else 10**9

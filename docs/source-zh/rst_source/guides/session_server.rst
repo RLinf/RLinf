@@ -117,17 +117,11 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 在自定义 Agent 中逐轮传图
 -------------------------
 
-使用 FSDP Actor 和 HTTP Session Server 训练多轮图文 Agent 时，保持 ``session_server.verify_assembly=false``。从第一轮起就调用 ``generate_multimodal``，即使首轮只有文字。每轮只传新增的 ``text`` 和对应的 ``input_ids``，有新图时再传 ``image_data``。Session Server 会保留之前的图片和回复。
+使用 FSDP Actor 和 HTTP Session Server 时，从首轮起调用 ``generate_multimodal``，即使首轮只有文字。每轮只发送新增的 ``text`` 和新图 ``image_data``。Session Server 会保留历史图片和回复。保持 ``session_server.verify_assembly=false``。
 
-Qwen3-VL 和 Qwen3.5 在 SGLang 0.5.12.post1 及以上版本可开启图片对齐，让推理端保留原始 token ID，并与训练端一样在 CPU 上缩放图片。该选项默认关闭。使用 0.5.12.post1 时建议开启，避免默认处理器对历史回复重新分词。
+多轮训练建议使用 SGLang 0.5.22，每轮同时传入新增文本的 ``input_ids``。这样 Session Server 可以直接复用模型生成的 token ID。每张图只放一个图片占位符，无需自行展开。
 
-.. code-block:: yaml
-
-   rollout:
-     sglang:
-       align_multimodal_inputs: true
-
-推理端与训练端应使用相同的图片缩放和归一化参数。开启对齐后，如果模型分别位于两个本地目录，RLinf 会在启动时核对这些参数。
+如果 Agent 没有分词器，可设置 ``rollout.detokenize=true``，每轮都省略 ``input_ids``。此时推理端会对历史文本重新分词，得到的 token ID 可能与模型生成时不同。同一会话中不能切换这两种方式。
 
 下例在 ``run_session_trajectory`` 中发送一张 Base64 编码的图片 ``image_b64``，再追问图片中物体的颜色。首轮文本 ``first_text`` 已套用对话模板，包含问题和图片标记 ``<|vision_start|><|image_pad|><|vision_end|>``。追问时根据首轮回复是否已有结束符选择分隔方式，避免重复添加结束符。
 
@@ -158,10 +152,10 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
 
 .. dropdown:: 排查图片或 token ID 不一致
 
-   - 每张新图在 ``text`` 中对应一个完整标记。按标记出现的顺序传入图片，省略历史回复。
-   - 开启对齐后，``input_ids`` 中每张图可用一个 ``<|image_pad|>`` 或已展开的全部图片 token。请逐张核对展开后的 token 数。两张图的 token 数即使对调，总数也不会变。
-   - 保持 ``disable_fast_image_processor=false``。改用 PIL 后端可能改变缩放结果。
-   - 若 Qwen 在回复中生成了图片或视频占位符的保留 ID，Session Server 会丢弃该组，避免 Actor 将回复当作图片或视频处理。
+   - 每张新图在 ``text`` 中对应一个完整标记。按标记出现的顺序传图。即使总长度相同，两张图各自占用的 token 数也可能对调。
+   - 确认推理端和训练端使用相同的图片缩放与归一化参数。
+   - 使用 SGLang 0.5.12.post1 时，推理端即使收到了 ``input_ids``，也可能对历史回复重新分词。请逐个核对 token ID，只比较总长度可能漏掉差异。
+   - 如果回复中出现模型配置里保留的图片或视频占位符 ID，Session Server 会丢弃该组，避免 Actor 将回复中的 token 当作视觉特征处理。
 
 选择路由策略
 ------------

@@ -517,11 +517,10 @@ class HttpSessionProxy(SessionProxy):
     ) -> dict:
         """Run one multimodal / text generate call on a session.
 
-        Send only the new text and images for this turn.
-        For multi-turn image sessions, supply the new text's token IDs in ``input_ids``
-        from the first turn. The server retains earlier images and sampled token IDs.
-        Single-turn image requests and text-only sessions may omit ``input_ids``
-        when ``rollout.detokenize=True``.
+        Send only this turn's text and new images. Pass the new text's
+        ``input_ids`` on every turn to preserve sampled IDs in the history.
+        With ``rollout.detokenize=True``, you can omit them on every turn to
+        forward accumulated text instead.
         """
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}

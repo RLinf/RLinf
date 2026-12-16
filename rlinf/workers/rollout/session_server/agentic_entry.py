@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from omegaconf import DictConfig
@@ -44,7 +46,6 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.logging import get_logger
-from rlinf.utils.multimodal_image import visual_placeholder_ids
 from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
@@ -85,6 +86,33 @@ _SESSION_BUSY = (
 # Bounded history of groups whose completion metadata was sent; guards a
 # straggler abort from producing a second record for the buffer worker.
 _REPORTED_HISTORY_LIMIT = 4096
+
+
+def _visual_placeholder_ids(model_path: Optional[str]) -> frozenset[int]:
+    """Read visual feature IDs from a local checkpoint or an offline Hub cache."""
+    if not model_path:
+        return frozenset()
+    config = Path(model_path) / "config.json"
+    if not config.is_file():
+        if config.is_absolute() or Path(model_path).is_dir():
+            return frozenset()
+        from huggingface_hub import try_to_load_from_cache
+        from huggingface_hub.errors import HFValidationError
+
+        try:
+            cached = try_to_load_from_cache(model_path, "config.json")
+        except HFValidationError:
+            return frozenset()
+        if not isinstance(cached, str):
+            return frozenset()
+        config = Path(cached)
+
+    metadata = json.loads(config.read_text())
+    return frozenset(
+        token_id
+        for key in ("image_token_id", "video_token_id")
+        if type(token_id := metadata.get(key)) is int and token_id >= 0
+    )
 
 
 @dataclass(frozen=True)
@@ -238,7 +266,10 @@ class AgenticEntry:
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
-        self._visual_placeholder_ids = visual_placeholder_ids(cfg.rollout)
+        model = cfg.rollout.get("model")
+        self._visual_placeholder_ids = _visual_placeholder_ids(
+            model.get("model_path") if model else None
+        )
         self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
@@ -695,17 +726,6 @@ class AgenticEntry:
                 400,
                 "cannot mix token-id (TITO) and text-only multimodal turns "
                 "within the same session",
-            )
-        if (
-            is_text_mode
-            and not use_tito_ids
-            and session.turns
-            and (session.all_image_data or image_data)
-        ):
-            return None, (
-                400,
-                "Multi-turn image training requires input_ids from the first turn. "
-                "Start a new session and pass the new text and its token IDs on every turn.",
             )
         if prev_kept_len is not None and (
             not isinstance(prev_kept_len, int) or prev_kept_len < 0

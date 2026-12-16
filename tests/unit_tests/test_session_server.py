@@ -4400,12 +4400,6 @@ def test_validate_session_server_cfg_embodied_single_source(monkeypatch):
     with pytest.raises(ValueError, match="sglang_router"):
         validate_session_server_cfg(_base_cfg(router={"enable": True}))
 
-    # Embodied adapters do not use the SRT image processor.
-    image_cfg = _base_cfg()
-    image_cfg.rollout.sglang.align_multimodal_inputs = True
-    with pytest.raises(ValueError, match="align_multimodal_inputs.*embodied"):
-        validate_embodied_cfg(image_cfg)
-
     # validate_embodied_cfg must not silently bypass session_server/sglang validation.
     with pytest.raises(ValueError, match="rollout.sglang"):
         validate_embodied_cfg(
@@ -7102,51 +7096,6 @@ class TestSessionMediaStore:
         assert extract_content_hash_from_url(_mm_b64(_MM_PNG_A)) is None
 
 
-def _make_synthetic_qwen35_model_dir(target_dir) -> str:
-    """Create a tiny weight-free Qwen3.5 config + processor dir for CI."""
-    from tokenizers import Tokenizer, decoders
-    from tokenizers.models import WordLevel
-    from tokenizers.pre_tokenizers import Whitespace
-    from transformers import (
-        PreTrainedTokenizerFast,
-        Qwen2VLImageProcessor,
-        Qwen2VLVideoProcessor,
-        Qwen3_5Config,
-        Qwen3VLProcessor,
-    )
-
-    tokens = [
-        "<unk>",
-        "<|vision_start|>",
-        "<|image_pad|>",
-        "<|vision_end|>",
-        "<|video_pad|>",
-        "A",
-        "B",
-    ]
-    tok = Tokenizer(
-        WordLevel(vocab={t: i for i, t in enumerate(tokens)}, unk_token="<unk>")
-    )
-    tok.pre_tokenizer, tok.decoder = Whitespace(), decoders.Fuse()
-    tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=tok,
-        unk_token="<unk>",
-        pad_token="<unk>",
-        additional_special_tokens=tokens[1:5],
-    )
-    Qwen3VLProcessor(
-        Qwen2VLImageProcessor(), tokenizer, video_processor=Qwen2VLVideoProcessor()
-    ).save_pretrained(target_dir)
-    Qwen3_5Config(
-        architectures=["Qwen3_5ForConditionalGeneration"],
-        vision_start_token_id=1,
-        image_token_id=2,
-        vision_end_token_id=3,
-        video_token_id=4,
-    ).save_pretrained(target_dir)
-    return str(target_dir)
-
-
 class TestMultimodalSessionServer:
     """Stateless multimodal turns, TITO input_ids, /media route, and assembly."""
 
@@ -7292,53 +7241,6 @@ class TestMultimodalSessionServer:
                     )
                 )
 
-    @pytest.mark.parametrize("image_turn", [0, 1, None])
-    def test_image_turn_requires_ids_before_forward(self, image_turn):
-        from unittest.mock import AsyncMock
-
-        router = SimpleNamespace(
-            async_post=AsyncMock(
-                return_value={
-                    "text": "A",
-                    "output_ids": [65],
-                    "meta_info": {
-                        "finish_reason": {"type": "stop"},
-                        "weight_version": 1,
-                        "output_token_logprobs": [(-0.2, 65)],
-                    },
-                }
-            )
-        )
-        entry, parts = self._make_entry(router_client=router)
-
-        async def run():
-            created = await entry.create_session(
-                {"group_id": 7, "traj_index": 0, "group_size": 1, "task_name": "mm"}
-            )
-            sid = created.content["session_id"]
-            turns = [{"text": "X"}, {"text": "Y"}]
-            if image_turn is not None:
-                turns[image_turn]["image_data"] = [_mm_b64(_MM_PNG_A)]
-            assert (await entry.generate(sid, turns[0])).status_code == 200
-            before = entry.multimodal_storage_bytes()
-            result = await entry.generate(sid, turns[1])
-            if image_turn is None:
-                assert result.status_code == 200
-                assert router.async_post.call_args.args[1]["text"] == "XAY"
-            else:
-                assert result.status_code == 400
-                assert "input_ids from the first turn" in result.content["error"]
-                assert entry.multimodal_storage_bytes() == before
-            n = 2 if image_turn is None else 1
-            assert router.async_post.await_count == len(parts) == n
-            closed = await entry.close_session(
-                sid, {"kept_lens": dict.fromkeys(range(n), 1)}
-            )
-            assert closed.status_code == 200
-            assert entry.multimodal_storage_bytes() == (0, 0)
-
-        asyncio.run(run())
-
     def test_stateless_multiturn_media_urls_and_cleanup(self):
         calls: list[tuple[str, dict, dict]] = []
 
@@ -7381,8 +7283,7 @@ class TestMultimodalSessionServer:
             sid = created.content["session_id"]
 
             r1 = await entry.generate(
-                sid,
-                {"text": "SYS+U0", "input_ids": [1, 2], "image_data": [b64_a, b64_b]},
+                sid, {"text": "SYS+U0", "image_data": [b64_a, b64_b]}
             )
             assert r1.status_code == 200
             assert r1.content["text"] == "A0"
@@ -7391,11 +7292,9 @@ class TestMultimodalSessionServer:
             assert entry.get_media(dig_a).status_code == 200
             assert entry.get_media(dig_a).content == _MM_PNG_A
 
-            r2 = await entry.generate(
-                sid, {"text": "+U1", "input_ids": [3], "image_data": [b64_c]}
-            )
+            r2 = await entry.generate(sid, {"text": "+U1", "image_data": [b64_c]})
             assert r2.status_code == 200
-            assert calls[1][1]["input_ids"] == [1, 2, 101, 3]
+            assert calls[1][1]["text"] == "SYS+U0A0+U1"
             assert calls[1][1]["image_data"] == [
                 f"http://127.0.0.1:8030/media/{dig_a}",
                 f"http://127.0.0.1:8030/media/{dig_b}",
@@ -7564,26 +7463,23 @@ class TestMultimodalSessionServer:
                 )
             ).content["session_id"]
             assert (
-                await entry.generate(
-                    sid, {"text": "U0", "input_ids": [1], "image_data": [b64_a]}
-                )
+                await entry.generate(sid, {"text": "U0", "image_data": [b64_a]})
             ).status_code == 200
             assert entry.get_media(dig_a).status_code == 200
 
             # Turn 1 fails with exception -> dig_b rolled back, dig_a preserved.
-            followup = {"text": "U1", "input_ids": [2], "image_data": [b64_b]}
-            r_err = await entry.generate(sid, followup)
+            r_err = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
             assert r_err.status_code == 500
             assert entry.get_media(dig_b).status_code == 404
             assert entry.get_media(dig_a).status_code == 200
 
             # Turn 1 retry fails with weight_version="default" -> dig_b rolled back.
-            r_def = await entry.generate(sid, followup)
+            r_def = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
             assert r_def.status_code == 500
             assert entry.get_media(dig_b).status_code == 404
 
             # Turn 1 second retry succeeds -> distinct rid across all attempts.
-            r_ok = await entry.generate(sid, followup)
+            r_ok = await entry.generate(sid, {"text": "U1", "image_data": [b64_b]})
             assert r_ok.status_code == 200
             assert entry.get_media(dig_b).status_code == 200
             assert len(seen_rids) == 4
@@ -7693,7 +7589,9 @@ class TestMultimodalSessionServer:
     def test_visual_placeholder_ids_from_hub_cache(self, tmp_path, monkeypatch):
         from huggingface_hub import constants
 
-        from rlinf.utils.multimodal_image import visual_placeholder_ids
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
+        )
 
         monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
         repo = tmp_path / "models--rlinf--tiny-qwen"
@@ -7702,32 +7600,23 @@ class TestMultimodalSessionServer:
         (repo / "refs" / "main").write_text(revision)
         config = repo / "snapshots" / revision / "config.json"
         config.parent.mkdir(parents=True)
-        rollout = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen3_5", "model_path": "rlinf/tiny-qwen"},
-                "sglang": {"align_multimodal_inputs": False},
-            }
-        )
-        assert not visual_placeholder_ids(rollout)
+        model = "rlinf/tiny-qwen"
+        assert not _visual_placeholder_ids(model)
         config.write_text(json.dumps({"image_token_id": 77, "video_token_id": 78}))
-        assert visual_placeholder_ids(rollout) == {77, 78}
+        assert _visual_placeholder_ids(model) == {77, 78}
         config.write_text("{")
-        with pytest.raises(OSError, match="JSON"):
-            visual_placeholder_ids(rollout)
+        with pytest.raises(json.JSONDecodeError):
+            _visual_placeholder_ids(model)
 
-    def test_visual_placeholder_ids_with_null_sglang(self, tmp_path):
-        from rlinf.utils.multimodal_image import visual_placeholder_ids
-
-        rollout = OmegaConf.create(
-            {
-                "model": {
-                    "model_type": "qwen3_5",
-                    "model_path": str(tmp_path / "missing"),
-                },
-                "sglang": None,
-            }
+    def test_visual_placeholder_ids_without_checkpoint(self, tmp_path):
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
         )
-        assert not visual_placeholder_ids(rollout)
+
+        assert not _visual_placeholder_ids(None)
+        assert not _visual_placeholder_ids(str(tmp_path / "missing"))
+        (tmp_path / "config.json").write_text('{"image_token_id": null}')
+        assert not _visual_placeholder_ids(str(tmp_path))
 
     @pytest.mark.parametrize("bad_turn", [0, 1])
     def test_generated_image_pad_discards_only_its_group(self, tmp_path, bad_turn):
@@ -7751,7 +7640,7 @@ class TestMultimodalSessionServer:
         router = Router()
         entry, parts = self._make_entry(
             router_client=router,
-            model={"model_type": "qwen3_5", "model_path": str(tmp_path)},
+            model={"model_type": "qwen2_5_vl", "model_path": str(tmp_path)},
             detokenize=False,
             reports=reports,
         )
@@ -8092,7 +7981,6 @@ class TestMultimodalSessionServer:
             3,
             0,
             0,
-            input_ids=[65, 66],
             output_ids=[201, 202],
             logprobs=[-0.5, -0.25],
             delta_text="AB",
@@ -8104,7 +7992,6 @@ class TestMultimodalSessionServer:
             3,
             0,
             1,
-            input_ids=[67, 68],
             output_ids=[203],
             logprobs=[-0.75],
             weight_version=2,
@@ -8143,34 +8030,6 @@ class TestMultimodalSessionServer:
         )
         assert mm["image_grid_thw"].shape == (2, 3)
         assert mm["mm_token_type_ids"].tolist() == [1, 0, 0, 0, 1, 0, 0]
-
-        # Text replay can change the previous response IDs at equal prompt length.
-        for first, second in [(img0, None), (None, img1), (img0, img1)]:
-            with pytest.raises(ValueError, match="input_ids from the first turn"):
-                assemble_group_payload(
-                    GroupPayload(
-                        group_id=3,
-                        parts=[
-                            _part(
-                                3,
-                                0,
-                                0,
-                                delta_text="AB",
-                                image_data=[first] if first else None,
-                            ),
-                            _part(
-                                3,
-                                0,
-                                1,
-                                delta_text="CD",
-                                image_data=[second] if second else None,
-                            ),
-                            _finalize(3, [1.0], {0: _verdict({0: 1, 1: 1})}),
-                        ],
-                    ),
-                    return_logprobs=True,
-                    processor=_FakeProcessor(),
-                )
 
         # Image-free delta_text trajectory omits multi_modal_inputs (None, not [None]).
         res_text = assemble_group_payload(
@@ -8303,7 +8162,7 @@ class TestMultimodalSessionServer:
             group_id=10,
             traj_index=0,
             turn_index=0,
-            input_ids=[ord(c) for c in "<bos>AB"],
+            input_ids=[],
             output_ids=[201],
             logprobs=[-0.2],
             version_start=1,
@@ -8318,7 +8177,7 @@ class TestMultimodalSessionServer:
             group_id=10,
             traj_index=0,
             turn_index=1,
-            input_ids=[ord(c) for c in "CD"],
+            input_ids=[],
             output_ids=[202],
             logprobs=[-0.3],
             version_start=1,
@@ -8356,7 +8215,7 @@ class TestMultimodalSessionServer:
             return_logprobs=True,
             processor=_BosPrependingProcessor(),
         )
-        assert seen_add_special == [False]  # The text-only delta reuses its IDs.
+        assert seen_add_special == [False, False]
         assert result.prompt_lengths == [7]
         assert result.input_ids == [
             [ord(c) for c in "<bos>AB"] + [201] + [ord(c) for c in "CD"] + [202]
@@ -8527,19 +8386,6 @@ class TestMultimodalSessionServer:
         assert res_no_img.input_ids == [[10, 20, 30, 40]]
         assert res_no_img.multi_modal_inputs is None
 
-        # A complete run of image tokens is also a valid TITO input.
-        expanded = replace(t0, input_ids=res.input_ids[0][:5])
-        replay = assemble_group_payload(
-            GroupPayload(
-                group_id=11, parts=[expanded, t1, _finalize(11, {0: 2, 1: 1})]
-            ),
-            return_logprobs=True,
-            processor=_ExpandingProcessor(),
-        )
-        assert replay.input_ids == res.input_ids
-        assert replay.response_mask == res.response_mask
-        assert replay.rollout_logprobs == res.rollout_logprobs
-
         def assemble_image_turn(turn, processor):
             return assemble_group_payload(
                 GroupPayload(group_id=11, parts=[turn, _finalize(11, {0: 2})]),
@@ -8547,7 +8393,7 @@ class TestMultimodalSessionServer:
                 processor=processor,
             )
 
-        for width in (2, 4):
+        for width in (0, 2, 3):
             bad_turn = replace(t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")])
             with pytest.raises(ValueError, match="placeholder"):
                 assemble_image_turn(bad_turn, _ExpandingProcessor())
@@ -8561,13 +8407,7 @@ class TestMultimodalSessionServer:
 
         two_images = replace(
             t0,
-            input_ids=[
-                ord("A"),
-                *([img_tok] * 3),
-                ord("B"),
-                *([img_tok] * 3),
-                ord("C"),
-            ],
+            input_ids=[ord("A"), img_tok, ord("B"), img_tok, ord("C")],
             delta_text="A@B@C",
             image_data=[img0, img0],
             prompt_tokens=9,
@@ -8577,9 +8417,8 @@ class TestMultimodalSessionServer:
 
         bad_grid = _ExpandingProcessor()
         bad_grid.image_processor = SimpleNamespace(merge_size=1)
-        for turn in (t0, expanded):
-            with pytest.raises(ValueError, match="image_grid_thw"):
-                assemble_image_turn(turn, bad_grid)
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(t0, bad_grid)
 
         class _ShiftedImageTypes(_ExpandingProcessor):
             def __call__(self, **kwargs):
@@ -8589,9 +8428,8 @@ class TestMultimodalSessionServer:
                 )
                 return result
 
-        for turn in (t0, expanded):
-            with pytest.raises(ValueError, match="mm_token_type_ids"):
-                assemble_image_turn(turn, _ShiftedImageTypes())
+        with pytest.raises(ValueError, match="mm_token_type_ids"):
+            assemble_image_turn(t0, _ShiftedImageTypes())
 
         # A missing image mask must not be filled with text zeros across turns.
         class _MissingImageTypes(_ExpandingProcessor):
@@ -8745,191 +8583,6 @@ class TestMultimodalSessionServer:
         monkeypatch.setattr(ray.util, "get_node_ip_address", _boom)
         assert worker._get_media_base_url() == "http://[::1]:8030"
 
-    def test_image_processor_registration(self, monkeypatch):
-        import os
-
-        from rlinf.utils.multimodal_image import (
-            EXTERNAL_MM_PROCESSOR_PACKAGE,
-            ensure_multimodal_processor_env,
-        )
-
-        key = "SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"
-        monkeypatch.delenv(key, raising=False)
-        with pytest.raises(ValueError, match="0.5.12.post1"):
-            ensure_multimodal_processor_env("0.5.4")
-        ensure_multimodal_processor_env("0.5.22", in_process=False)
-        assert key not in os.environ
-        ensure_multimodal_processor_env("0.5.22")
-        assert os.environ[key] == EXTERNAL_MM_PROCESSOR_PACKAGE
-        monkeypatch.setenv(key, "another.processor")
-        with pytest.raises(ValueError, match=key):
-            ensure_multimodal_processor_env("0.5.22")
-
-    def test_aligned_qwen_image_inputs(self, tmp_path, monkeypatch):
-        """Compare each Qwen image and the intervening text with the training inputs."""
-        from contextlib import nullcontext
-
-        monkeypatch.setenv("SGLANG_MM_AVOID_RETOKENIZE", "0")
-        pytest.importorskip("sglang.srt.multimodal.processors.qwen_vl")
-        pytest.importorskip("transformers.models.qwen3_5.configuration_qwen3_5")
-        from transformers import AutoConfig, AutoProcessor
-
-        from rlinf.hybrid_engines.sglang.multimodal.processors.qwen_vl import (
-            AlignedQwenVLProcessor,
-        )
-
-        path = _make_synthetic_qwen35_model_dir(tmp_path / "qwen35")
-        hf = AutoProcessor.from_pretrained(path, local_files_only=True)
-        config = AutoConfig.from_pretrained(path, local_files_only=True)
-        context = nullcontext()
-        if importlib.util.find_spec("sglang.srt.runtime_context") is not None:
-            from sglang.srt import runtime_context
-            from sglang.srt.server_args import ServerArgs
-
-            server = ServerArgs(
-                model_path=path,
-                mm_process_config={},
-                skip_tokenizer_init=True,
-                mm_preprocess_cache_size_mb=0,
-            )
-            # Only the image processor needs a context. Resolving the entire
-            # server would also select hardware-specific attention kernels.
-            ctx = runtime_context.RuntimeContext(runtime_context.ParallelContext())
-            ctx.set_server_args(server)
-            context = runtime_context.use_context(ctx)
-        else:
-            server = SimpleNamespace(
-                mm_process_config={},
-                skip_tokenizer_init=True,
-                disable_fast_image_processor=False,
-                keep_mm_feature_on_device=False,
-                tokenizer_worker_num=1,
-            )
-        with context:
-            processor = AlignedQwenVLProcessor(
-                config, server, hf, "cpu", skip_mm_pool=True
-            )
-            try:
-                self._check_qwen_image_inputs(processor, hf)
-                assert not server.disable_fast_image_processor
-            finally:
-                processor.io_executor.shutdown()
-                processor.cpu_executor.shutdown()
-
-    @staticmethod
-    def _check_qwen_image_inputs(processor, hf):
-        import base64
-        import io
-
-        from PIL import Image
-
-        img = Image.new("RGB", (260, 64))
-        img.putdata(
-            [(x % 256, y, (x * 7 + y) % 256) for y in range(64) for x in range(260)]
-        )
-        images = [img, Image.new("RGB", (256, 256), color="green")]
-        encoded = []
-        for image in images:
-            buf = io.BytesIO()
-            image.save(buf, format="PNG")
-            encoded.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-
-        def process(ids, data):
-            request = SimpleNamespace(
-                input_ids=ids, audio_data=None, video_data=None, rid="qwen-test"
-            )
-            return asyncio.run(processor.process_mm_data_async(data, ids, request))
-
-        marker = "<|vision_start|><|image_pad|><|vision_end|>"
-        text = f"A{marker}B{marker}A"
-        compact = hf.tokenizer.encode(text, add_special_tokens=False)
-        ref = hf(
-            text=[text], images=images, return_tensors="pt", add_special_tokens=False
-        )
-        output = process(compact, encoded)
-        expected_ids = ref.input_ids[0].tolist()
-        assert list(output.input_ids) == expected_ids
-        starts = [
-            i + 1
-            for i, t in enumerate(expected_ids)
-            if t == processor.vision_start_token_id
-        ]
-        widths = ref.image_grid_thw.prod(dim=1) // hf.image_processor.merge_size**2
-        assert widths[0] != widths[1]
-        cursor = 0
-        for item, grid, start, width in zip(
-            output.mm_items, ref.image_grid_thw, starts, widths.tolist(), strict=True
-        ):
-            assert item.offsets == [(start, start + width - 1)]
-            assert item.feature.device.type == "cpu"
-            end = cursor + int(grid.prod())
-            assert torch.equal(item.feature, ref.pixel_values[cursor:end])
-            assert torch.equal(item.image_grid_thw.reshape(-1), grid)
-            cursor = end
-        assert cursor == len(ref.pixel_values)
-
-        # A history may include both pre-expanded images and new placeholders.
-        first, second = starts
-        mixed = expected_ids[: second + 1] + expected_ids[second + int(widths[1]) :]
-        for ids in (expected_ids, mixed):
-            original = ids.copy()
-            replay = process(ids, encoded)
-            assert ids == original
-            assert list(replay.input_ids) == expected_ids
-            for actual, expected in zip(replay.mm_items, output.mm_items, strict=True):
-                assert actual.offsets == expected.offsets
-                assert torch.equal(actual.feature, expected.feature)
-
-        # A sampled "A" and "B" would merge into one token after a text round trip.
-        hf.tokenizer.add_tokens(["AB"])
-        reply = hf.tokenizer.convert_tokens_to_ids(["A", "B"])
-        assert len(hf.tokenizer.encode(hf.tokenizer.decode(reply))) == 1
-
-        def with_reply(ids):
-            start = ids.index(processor.vision_end_token_id) + 1
-            return ids[:start] + reply + ids[start + 1 :]
-
-        expected = with_reply(expected_ids)
-        for ids in (compact, mixed, expected_ids):
-            replay = process(with_reply(ids), encoded)
-            assert list(replay.input_ids) == expected
-            assert replay.mm_items[0].offsets == output.mm_items[0].offsets
-            assert replay.mm_items[1].offsets == [(second + 1, second + int(widths[1]))]
-            assert torch.equal(
-                replay.mrope_positions[..., second + 1 :],
-                output.mrope_positions[..., second:] + 1,
-            )
-            assert torch.equal(replay.mrope_position_delta, output.mrope_position_delta)
-
-        with pytest.raises(ValueError, match="image"):
-            process(expected_ids[:first] + expected_ids[first + 1 :], encoded)
-        with pytest.raises(ValueError, match="image"):
-            process(expected_ids, encoded[::-1])
-        with pytest.raises(ValueError, match="placeholder per image"):
-            process(compact + [processor.IM_TOKEN_ID], encoded)
-        with pytest.raises(ValueError, match="Incomplete image placeholder"):
-            process([processor.IM_TOKEN_ID] * 2, encoded)
-
-    def test_sglang_preserves_text_tokens_around_images(self):
-        pytest.importorskip("sglang.srt.managers.tokenizer_manager")
-        from sglang.srt.managers.io_struct import GenerateReqInput
-
-        from rlinf.data.multimodal_episode import matches_image_token_expansion
-        from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
-            TokenizerManager,
-        )
-
-        # Qwen can encode "morning" as two different pairs of token IDs.
-        prompt = [10, 99, 11, 76, 76833, 12]
-        assert matches_image_token_expansion(prompt, [10, 99, 99, *prompt[2:]], 99)
-        manager = object.__new__(TokenizerManager)
-        manager.mm_processor = SimpleNamespace(
-            mm_tokens=SimpleNamespace(image_token_id=99)
-        )
-        req = GenerateReqInput(input_ids=prompt, image_data=[_mm_b64(_MM_PNG_A)])
-        with pytest.raises(ValueError, match="supplied prompt token IDs"):
-            manager._validate_one_request(req, [10, 99, 99, 11, 54903, 1187, 12])
-
     def test_sglang_content_hash_hook(self):
         pytest.importorskip("sglang.srt.managers.tokenizer_manager")
         from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
@@ -8973,7 +8626,7 @@ class TestMultimodalSessionServer:
                 group_id=9,
                 traj_index=0,
                 turn_index=0,
-                input_ids=[ord(c) % 16 for c in "AB"],
+                input_ids=[],
                 output_ids=[4, 5],
                 logprobs=[-0.2, -0.3],
                 topk_ids=[[4, 1], [5, 2]],
@@ -8990,7 +8643,7 @@ class TestMultimodalSessionServer:
                 group_id=9,
                 traj_index=0,
                 turn_index=1,
-                input_ids=[ord(c) % 16 for c in "CD"],
+                input_ids=[],
                 output_ids=[6, 7],
                 logprobs=[-0.4, -0.5],
                 topk_ids=[[6, 3], [7, 0]],

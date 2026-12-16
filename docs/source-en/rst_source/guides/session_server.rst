@@ -117,17 +117,11 @@ Weight sync and control calls still go straight from each rollout worker to its 
 Send Images from a Custom Agent
 -------------------------------
 
-For multi-turn image training with an FSDP actor and an HTTP session server, keep ``session_server.verify_assembly=false``. Call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and matching ``input_ids`` each turn. Pass ``image_data`` only for new images. The server retains earlier images and replies.
+With an FSDP actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
 
-On SGLang 0.5.12.post1 or later, Qwen3-VL and Qwen3.5 can preserve the original token IDs and resize images on the CPU during both rollout and training. Image alignment is off by default. Enable it on 0.5.12.post1 to prevent the default processor from re-tokenizing earlier replies.
+For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
 
-.. code-block:: yaml
-
-   rollout:
-     sglang:
-       align_multimodal_inputs: true
-
-Use the same resize and normalization settings for rollout and training. With alignment enabled, RLinf checks these settings at startup when the models are in different local directories.
+Agents without a tokenizer can set ``rollout.detokenize=true`` and omit ``input_ids`` on every turn. The engine then tokenizes the accumulated text again, which can change earlier token IDs. Use the same mode throughout the session.
 
 This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
 
@@ -158,10 +152,10 @@ The runner closes the session and reports the reward. All turns form a single tr
 
 .. dropdown:: Troubleshoot mismatched images or token IDs
 
-   - Supply one complete marker in ``text`` per new image. Send images in marker order and omit previous replies.
-   - With alignment enabled, ``input_ids`` can contain one ``<|image_pad|>`` per image or all its expanded tokens. Check the token count for each image. Swapping the counts for two images leaves the total unchanged.
-   - Keep ``disable_fast_image_processor=false``. The PIL backend can produce different resized pixels.
-   - If Qwen generates an image or video placeholder ID, the session server drops the group so the actor cannot mistake a reply token for a visual feature.
+   - Send new images in the order of their markers in ``text``. Swapping two images' token counts can leave the total length unchanged.
+   - Use the same resize and normalization settings for rollout and training.
+   - SGLang 0.5.12.post1 can re-tokenize earlier replies even when you pass ``input_ids``. Compare individual token IDs because the total length may stay the same.
+   - If a reply contains an image or video placeholder ID from the model configuration, the session server drops that group so the actor cannot mistake a reply token for a visual feature.
 
 Choose a Routing Policy
 -----------------------
