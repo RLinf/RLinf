@@ -220,9 +220,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             or (manifest.image if manifest is not None else None)
             or self.DEFAULT_IMAGE
         )
-        if resolved.task:
-            with contextlib.suppress(KeyError, ValueError):
+        if "{" in image:
+            try:
                 image = image.format(**resolved.task)
+            except (KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"Failed to format container image template {image!r} with task keys "
+                    f"{sorted(resolved.task)}: {exc}"
+                ) from exc
 
         workdir = self.create_workspace(
             lease_id=resolved.lease_id,

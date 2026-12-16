@@ -76,7 +76,7 @@ Then launch training pointing at that single URL (match the env worker count to 
 
    rlinf train examples/embodiment/config/maniskill_ppo_openvla.yaml \
        cluster.component_placement.env=0 \
-       env.train.endpoint=http://127.0.0.1:8000
+       +env.train.endpoint=http://127.0.0.1:8000
 
 The table below shows how slots map across two nodes with ``pipeline_stage_num: 2``:
 

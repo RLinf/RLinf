@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 import yaml
 
+from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError
 from rlinf.scheduler.transport.codec import CompressionCodec
 
@@ -67,6 +68,7 @@ from .registry import EnvRegistry
 from .sandbox import (
     LeaseSpec,
     Sandbox,
+    SandboxCapabilities,
     SandboxRegistry,
     VenvSandbox,
 )
@@ -116,322 +118,558 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _sanitize_env_name(raw: str | None) -> str:
-    """Normalize an inferred class or callable name to a valid ``EnvManifest.name``."""
-    if not raw:
-        return "custom_env"
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).lstrip("._-")
-    cleaned = cleaned.replace("..", "_")[:128]
-    return cleaned if cleaned and cleaned[0].isalnum() else "custom_env"
+# Gymnasium in-process wrapper introspection methods return or mutate live Python
+# objects and must never be exposed over the zero-pickle RPC boundary.
+_GYM_WRAPPER_INTROSPECTION_METHODS: frozenset[str] = frozenset(
+    {"get_wrapper_attr", "has_wrapper_attr", "set_wrapper_attr"}
+)
 
 
-def _walk_env_chain(obj: Any):
-    """Yield ``obj`` followed by each wrapped ``.env`` object without cycles."""
-    seen: set[int] = set()
-    cur = obj
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        yield cur
-        cur = getattr(cur, "env", None)
+class _EnvInspector:
+    """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
-
-def _python_env_identity(exe: str | Path) -> Path:
-    """Return the virtual-env root (or executable path) without dereferencing python symlinks."""
-    path = Path(exe)
-    resolved_dir = path.parent.resolve()
-    venv_root = resolved_dir.parent
-    if (venv_root / "pyvenv.cfg").is_file():
-        return venv_root
-    return resolved_dir / path.name
-
-
-def _normalize_device(device: Any) -> Any:
-    """Normalize bare integer accelerator indices to ``<device_type>:<index>``."""
-    if device is None:
-        return None
-    if isinstance(device, int) and not isinstance(device, bool):
-        device_type = "cuda"
-        try:
-            from rlinf.scheduler.worker.worker import Worker
-
-            if Worker.torch_device_type:
-                device_type = str(Worker.torch_device_type)
-        except Exception:
-            pass
-        return f"{device_type}:{device}"
-    return device
-
-
-def _set_thread_device(device: Any) -> None:
-    """Bind the slot affinity thread to ``device`` when PyTorch is already loaded."""
-    if device is None or "torch" not in sys.modules:
-        return
-    torch_mod = sys.modules["torch"]
-    try:
-        dev = torch_mod.device(device)
-    except Exception:
-        return
-    if dev.type == "cpu" or dev.index is None:
-        return
-    platform = getattr(torch_mod, dev.type, None)
-    set_dev = getattr(platform, "set_device", None)
-    if callable(set_dev):
-        with contextlib.suppress(Exception):
-            set_dev(dev.index)
-
-
-def _collect_class_public_methods(cls_obj: type[Any]) -> set[str]:
-    """Collect public callable method names declared on ``cls_obj`` and its bases."""
-    methods: set[str] = set()
-    for cls in cls_obj.__mro__:
-        if cls is object:
-            continue
-        for name, attr in vars(cls).items():
-            if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
-                continue
-            if isinstance(attr, property):
-                continue
-            if isinstance(attr, (classmethod, staticmethod)) or callable(attr):
-                methods.add(name)
-    return methods
-
-
-def _collect_public_methods(env_obj: Any) -> set[str]:
-    """Collect public callable method names along ``env_obj`` and its wrapper chain."""
-    methods: set[str] = set()
-    for target in _walk_env_chain(env_obj):
-        methods.update(_collect_class_public_methods(type(target)))
-        for name, val in getattr(target, "__dict__", {}).items():
-            if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
-                continue
-            if callable(val):
-                methods.add(name)
-    return methods
-
-
-def _resolve_chain_method(env_obj: Any, method_name: str) -> Callable[..., Any] | None:
-    """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
-    for target in _walk_env_chain(env_obj):
-        for cls in type(target).__mro__:
-            if cls is object:
-                continue
-            if method_name in vars(cls):
-                if isinstance(vars(cls)[method_name], property):
-                    break
-                attr = getattr(target, method_name, None)
-                if callable(attr):
-                    return attr
-                break
-        if method_name in getattr(target, "__dict__", {}):
-            val = target.__dict__[method_name]
-            if callable(val):
-                return val
-    return None
-
-
-def _extract_static_meta(env_obj: Any, *, default_num_envs: int) -> dict[str, Any]:
-    """Extract read-only metadata cached once on ``GET /health``."""
-    meta: dict[str, Any] = {
-        "num_envs": default_num_envs,
-        "device": None,
-        "supports_cooperative_stop": False,
-        "spec": {},
-    }
-    for target in _walk_env_chain(env_obj):
-        num_envs_val = getattr(target, "num_envs", None)
-        if isinstance(num_envs_val, int) and not isinstance(num_envs_val, bool):
-            meta["num_envs"] = num_envs_val
-            break
-    for target in _walk_env_chain(env_obj):
-        dev_val = getattr(target, "device", None)
-        if dev_val is not None:
-            meta["device"] = str(dev_val)
-            break
-    for target in _walk_env_chain(env_obj):
-        coop_val = getattr(target, "supports_cooperative_stop", None)
-        if isinstance(coop_val, bool):
-            meta["supports_cooperative_stop"] = coop_val
-            break
-    spec_fn = _resolve_chain_method(env_obj, "spec")
-    if callable(spec_fn):
-        raw_spec = spec_fn()
-        if isinstance(raw_spec, Mapping):
-            meta["spec"] = dict(raw_spec)
-    return meta
-
-
-def _instantiate_env(
-    factory: Callable[..., Any],
-    *,
-    is_vector_mode: bool,
-    env_cfg: Any,
-    num_envs: int,
-    seed_offset: int,
-    total_num_processes: int,
-    worker_info: Any,
-    sandbox: Sandbox | None,
-) -> Any:
-    """Construct one environment instance according to its explicit mode contract.
-
-    - Vectorized environments (``VectorEnv`` subclasses and built-in embodied
-      simulators) receive the standard embodied arguments accepted by their
-      constructor (``cfg``, ``num_envs``, ``seed_offset``, ``total_num_processes``,
-      ``worker_info``).
-    - Single-instance environments and zero-arg user factories are called
-      directly with ``()`` (passing ``sandbox`` only when an explicit non-venv
-      sandbox is attached and declared in the signature).
-    """
-    try:
-        sig = inspect.signature(factory)
-    except (TypeError, ValueError):
-        return factory()
-
-    params = sig.parameters
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-
-    if not is_vector_mode:
-        if sandbox is not None and (has_var_kw or "sandbox" in params):
-            return factory(sandbox=sandbox)
-        return factory()
-
-    vector_args: dict[str, Any] = {
-        "cfg": env_cfg,
-        "num_envs": num_envs,
-        "seed_offset": seed_offset,
-        "total_num_processes": total_num_processes,
-        "worker_info": worker_info,
-    }
-    kwargs: dict[str, Any] = {}
-    for key, val in vector_args.items():
-        if key in params:
-            param = params[key]
-            if val is not None or param.default is inspect.Parameter.empty:
-                kwargs[key] = val
-        elif has_var_kw and val is not None:
-            kwargs[key] = val
-    return factory(**kwargs)
-
-
-def _apply_server_wrappers(
-    env: Any,
-    *,
-    wrapper_cfg: Mapping[str, Any] | None,
-    num_envs: int,
-) -> Any:
-    """Apply server-side wrappers (``InsertDelay``, ``RecordVideo``, ``CollectEpisode``)."""
-    if not wrapper_cfg:
-        return env
-
-    delay_sampler = wrapper_cfg.get("delay_sampler")
-    if delay_sampler:
-        from .wrappers import InsertDelay
-
-        env = InsertDelay(env, _to_cfg_obj(delay_sampler))
-
-    video_cfg = wrapper_cfg.get("video_cfg")
-    if video_cfg and _cfg_get(video_cfg, "save_video", False):
-        from .wrappers import RecordVideo
-
-        env = RecordVideo(
-            env,
-            _to_cfg_obj(video_cfg),
-            video_sub_dir=wrapper_cfg.get("video_sub_dir"),
-        )
-
-    data_collection = wrapper_cfg.get("data_collection")
-    if data_collection and _cfg_get(data_collection, "enabled", False):
-        from .wrappers import CollectEpisode
-
-        dc = _to_cfg_obj(data_collection)
-        env = CollectEpisode(
-            env,
-            save_dir=_cfg_get(dc, "save_dir"),
-            rank=int(wrapper_cfg.get("rank", 0)),
-            num_envs=num_envs,
-            export_format=_cfg_get(dc, "export_format", "pickle_episode"),
-            robot_type=_cfg_get(dc, "robot_type", "panda"),
-            fps=_cfg_get(dc, "fps", 10),
-            only_success=_cfg_get(dc, "only_success", False),
-            finalize_interval=_cfg_get(dc, "finalize_interval", 100),
-            resume=bool(_cfg_get(dc, "resume", False)),
-            streaming=_cfg_get(dc, "streaming", False),
-        )
-    return env
-
-
-def _is_physical_env(env_obj: Any) -> bool:
-    return any(
-        isinstance(target, Env) and target.physical
-        for target in _walk_env_chain(env_obj)
+    EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
+        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS
     )
 
+    @staticmethod
+    def sanitize_env_name(raw: str | None) -> str:
+        """Normalize an inferred class or callable name to a valid ``EnvManifest.name``."""
+        if not raw:
+            return "custom_env"
+        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).lstrip("._-")
+        cleaned = cleaned.replace("..", "_")[:128]
+        return cleaned if cleaned and cleaned[0].isalnum() else "custom_env"
 
-def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-    if isinstance(cfg, Mapping):
-        return cfg.get(key, default)
-    return getattr(cfg, key, default)
-
-
-def _to_cfg_obj(value: Any) -> Any:
-    """Convert plain dicts into OmegaConf DictConfig when OmegaConf is installed."""
-    if not isinstance(value, Mapping):
-        return value
-    try:
-        from omegaconf import OmegaConf
-
-        return OmegaConf.create(dict(value))
-    except ImportError:
-        return dict(value)
-
-
-def _to_plain_data(value: Any) -> Any:
-    """Convert OmegaConf containers and Paths into JSON-serializable structures."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    try:
-        from omegaconf import OmegaConf
-
-        if OmegaConf.is_config(value):
-            return OmegaConf.to_container(value, resolve=True)
-    except ImportError:
-        pass
-    if isinstance(value, Mapping):
-        return {str(k): _to_plain_data(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_plain_data(v) for v in value]
-    if isinstance(value, Path):
-        return str(value)
-    return value
-
-
-def _serialize_worker_info(worker_info: Any) -> dict[str, Any] | None:
-    if worker_info is None:
-        return None
-    if isinstance(worker_info, Mapping):
-        return dict(worker_info)
-    if dataclasses.is_dataclass(worker_info) and not isinstance(worker_info, type):
-        out: dict[str, Any] = {}
-        for f in dataclasses.fields(worker_info):
-            val = getattr(worker_info, f.name)
-            if f.name == "hardware_infos":
-                if val:
-                    raise RuntimeError(
-                        "Isolated subprocess EnvServer cannot serialize non-empty "
-                        "worker_info.hardware_infos; run real-world hardware envs "
-                        "in the worker's own Python environment or via a resident server."
-                    )
-                out[f.name] = []
+    @staticmethod
+    def _own_attr(obj: Any, name: str) -> tuple[bool, Any]:
+        """Look up ``name`` on ``obj`` without invoking ``gym.Wrapper.__getattr__``."""
+        try:
+            obj_dict = object.__getattribute__(obj, "__dict__")
+        except AttributeError:
+            obj_dict = {}
+        if name in obj_dict:
+            return True, obj_dict[name]
+        for cls in type(obj).__mro__:
+            if cls is object:
                 continue
-            if isinstance(val, (bool, int, float, str, type(None))):
-                out[f.name] = val
-            elif isinstance(val, (list, tuple, dict)):
-                try:
-                    json.dumps(val)
+            if name in cls.__dict__:
+                attr = cls.__dict__[name]
+                if isinstance(attr, property):
+                    return True, attr.fget(obj) if attr.fget is not None else None
+                return True, attr
+        return False, None
+
+    @classmethod
+    def walk_chain(cls, obj: Any):
+        """Yield ``obj`` followed by each wrapped ``.env`` object without cycles."""
+        seen: set[int] = set()
+        cur = obj
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            yield cur
+            found, inner = cls._own_attr(cur, "env")
+            cur = inner if found else None
+
+    @staticmethod
+    def normalize_device(device: Any) -> Any:
+        """Normalize bare integer accelerator indices to ``<device_type>:<index>``."""
+        if device is None:
+            return None
+        if isinstance(device, int) and not isinstance(device, bool):
+            from rlinf.scheduler.worker.worker import Worker
+
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+                and Worker.torch_device_type
+            ):
+                return f"{Worker.torch_device_type}:{device}"
+            raise ValueError(
+                f"Cannot resolve integer device index {device} without an active "
+                f"accelerator platform; pass an explicit device string (e.g. 'cpu')."
+            )
+        return device
+
+    @staticmethod
+    def set_thread_device(device: Any) -> None:
+        """Bind the slot affinity thread to ``device`` when PyTorch is already loaded."""
+        if device is None or "torch" not in sys.modules:
+            return
+        torch_mod = sys.modules["torch"]
+        try:
+            dev = torch_mod.device(device)
+        except Exception:
+            return
+        if dev.type == "cpu" or dev.index is None:
+            return
+        platform = getattr(torch_mod, dev.type, None)
+        set_dev = getattr(platform, "set_device", None)
+        if callable(set_dev):
+            with contextlib.suppress(Exception):
+                set_dev(dev.index)
+
+    @classmethod
+    def collect_class_methods(cls, cls_obj: type[Any]) -> set[str]:
+        """Collect public callable method names declared on ``cls_obj`` and its bases."""
+        methods: set[str] = set()
+        for base in cls_obj.__mro__:
+            if base is object:
+                continue
+            for name, attr in vars(base).items():
+                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
+                    continue
+                if isinstance(attr, property):
+                    continue
+                if isinstance(attr, (classmethod, staticmethod)) or callable(attr):
+                    methods.add(name)
+        return methods
+
+    @classmethod
+    def collect_methods(cls, env_obj: Any) -> set[str]:
+        """Collect public callable method names along ``env_obj`` and its wrapper chain."""
+        methods: set[str] = set()
+        for target in cls.walk_chain(env_obj):
+            methods.update(cls.collect_class_methods(type(target)))
+            try:
+                target_dict = object.__getattribute__(target, "__dict__")
+            except AttributeError:
+                target_dict = {}
+            for name, val in target_dict.items():
+                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
+                    continue
+                if callable(val):
+                    methods.add(name)
+        return methods
+
+    @classmethod
+    def resolve_method(
+        cls, env_obj: Any, method_name: str
+    ) -> Callable[..., Any] | None:
+        """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
+        for target in cls.walk_chain(env_obj):
+            for base in type(target).__mro__:
+                if base is object:
+                    continue
+                if method_name in vars(base):
+                    if isinstance(vars(base)[method_name], property):
+                        break
+                    attr = getattr(target, method_name, None)
+                    if callable(attr):
+                        return attr
+                    break
+            try:
+                target_dict = object.__getattribute__(target, "__dict__")
+            except AttributeError:
+                target_dict = {}
+            if method_name in target_dict:
+                val = target_dict[method_name]
+                if callable(val):
+                    return val
+        return None
+
+    @classmethod
+    def extract_static_meta(
+        cls, env_obj: Any, *, default_num_envs: int
+    ) -> dict[str, Any]:
+        """Extract read-only metadata cached once on ``GET /health``."""
+        meta: dict[str, Any] = {
+            "num_envs": default_num_envs,
+            "device": None,
+            "supports_cooperative_stop": False,
+            "spec": {},
+        }
+        chain = list(cls.walk_chain(env_obj))
+        for target in chain:
+            found, num_envs_val = cls._own_attr(target, "num_envs")
+            if (
+                found
+                and isinstance(num_envs_val, int)
+                and not isinstance(num_envs_val, bool)
+            ):
+                meta["num_envs"] = num_envs_val
+                break
+        for target in chain:
+            found, dev_val = cls._own_attr(target, "device")
+            if found and dev_val is not None:
+                meta["device"] = str(dev_val)
+                break
+        for target in chain:
+            found, coop_val = cls._own_attr(target, "supports_cooperative_stop")
+            if found and isinstance(coop_val, bool):
+                meta["supports_cooperative_stop"] = coop_val
+                break
+        spec_fn = cls.resolve_method(env_obj, "spec")
+        if callable(spec_fn):
+            raw_spec = spec_fn()
+            if isinstance(raw_spec, Mapping):
+                meta["spec"] = dict(raw_spec)
+        return meta
+
+    @staticmethod
+    def filter_reset_kwargs(
+        reset_fn: Callable[..., Any],
+        *,
+        seed: Any,
+        options: Any,
+        env_ids: Any,
+        extra_kwargs: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Filter reset kwargs against ``reset_fn``'s signature (shared by sync/async)."""
+        try:
+            sig = inspect.signature(reset_fn)
+            has_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            accepted = set(sig.parameters.keys())
+        except (TypeError, ValueError):
+            has_var_kw = True
+            accepted = set()
+        call_kw: dict[str, Any] = {}
+        if seed is not None and (has_var_kw or "seed" in accepted):
+            call_kw["seed"] = seed
+        if options is not None and (has_var_kw or "options" in accepted):
+            call_kw["options"] = options
+        if env_ids is not None and (has_var_kw or "env_ids" in accepted):
+            call_kw["env_ids"] = env_ids
+        for k, v in extra_kwargs.items():
+            if has_var_kw or k in accepted:
+                call_kw[k] = v
+        return call_kw
+
+    @staticmethod
+    def instantiate(
+        factory: Callable[..., Any],
+        *,
+        is_vector_mode: bool,
+        env_cfg: Any,
+        num_envs: int,
+        seed_offset: int,
+        total_num_processes: int,
+        worker_info: Any,
+        sandbox: Sandbox | None,
+    ) -> Any:
+        """Construct one environment instance according to its explicit mode contract."""
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return factory()
+
+        params = sig.parameters
+        has_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+        if not is_vector_mode:
+            if sandbox is not None and (has_var_kw or "sandbox" in params):
+                return factory(sandbox=sandbox)
+            return factory()
+
+        vector_args: dict[str, Any] = {
+            "cfg": env_cfg,
+            "num_envs": num_envs,
+            "seed_offset": seed_offset,
+            "total_num_processes": total_num_processes,
+            "worker_info": worker_info,
+        }
+        kwargs: dict[str, Any] = {}
+        for key, val in vector_args.items():
+            if key in params:
+                param = params[key]
+                if val is not None or param.default is inspect.Parameter.empty:
+                    kwargs[key] = val
+            elif has_var_kw and val is not None:
+                kwargs[key] = val
+        return factory(**kwargs)
+
+    @classmethod
+    def apply_wrappers(
+        cls,
+        env: Any,
+        *,
+        wrapper_cfg: Mapping[str, Any] | None,
+        num_envs: int,
+    ) -> Any:
+        """Apply server-side wrappers (``InsertDelay``, ``RecordVideo``, ``CollectEpisode``)."""
+        if not wrapper_cfg:
+            return env
+
+        delay_sampler = wrapper_cfg.get("delay_sampler")
+        if delay_sampler:
+            from .wrappers import InsertDelay
+
+            env = InsertDelay(env, cls.to_cfg_obj(delay_sampler))
+
+        video_cfg = wrapper_cfg.get("video_cfg")
+        if video_cfg and cls.cfg_get(video_cfg, "save_video", False):
+            from .wrappers import RecordVideo
+
+            env = RecordVideo(
+                env,
+                cls.to_cfg_obj(video_cfg),
+                video_sub_dir=wrapper_cfg.get("video_sub_dir"),
+            )
+
+        data_collection = wrapper_cfg.get("data_collection")
+        if data_collection and cls.cfg_get(data_collection, "enabled", False):
+            from .wrappers import CollectEpisode
+
+            dc = cls.to_cfg_obj(data_collection)
+            env = CollectEpisode(
+                env,
+                save_dir=cls.cfg_get(dc, "save_dir"),
+                rank=int(wrapper_cfg.get("rank", 0)),
+                num_envs=num_envs,
+                export_format=cls.cfg_get(dc, "export_format", "pickle_episode"),
+                robot_type=cls.cfg_get(dc, "robot_type", "panda"),
+                fps=cls.cfg_get(dc, "fps", 10),
+                only_success=cls.cfg_get(dc, "only_success", False),
+                finalize_interval=cls.cfg_get(dc, "finalize_interval", 100),
+                resume=bool(cls.cfg_get(dc, "resume", False)),
+                streaming=cls.cfg_get(dc, "streaming", False),
+            )
+        return env
+
+    @classmethod
+    def is_physical(cls, env_obj: Any) -> bool:
+        return any(
+            isinstance(target, Env) and target.physical
+            for target in cls.walk_chain(env_obj)
+        )
+
+    @staticmethod
+    def cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+        if isinstance(cfg, Mapping):
+            return cfg.get(key, default)
+        return getattr(cfg, key, default)
+
+    @staticmethod
+    def to_cfg_obj(value: Any) -> Any:
+        """Convert plain dicts into OmegaConf DictConfig when OmegaConf is installed."""
+        if not isinstance(value, Mapping):
+            return value
+        try:
+            from omegaconf import OmegaConf
+
+            return OmegaConf.create(dict(value))
+        except ImportError:
+            return dict(value)
+
+    @classmethod
+    def to_plain_data(cls, value: Any) -> Any:
+        """Convert OmegaConf containers and Paths into JSON-serializable structures."""
+        if value is None or isinstance(value, (bool, int, float, str)):
+            return value
+        try:
+            from omegaconf import OmegaConf
+
+            if OmegaConf.is_config(value):
+                return OmegaConf.to_container(value, resolve=True)
+        except ImportError:
+            pass
+        if isinstance(value, Mapping):
+            return {str(k): cls.to_plain_data(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [cls.to_plain_data(v) for v in value]
+        if isinstance(value, Path):
+            return str(value)
+        return value
+
+    @staticmethod
+    def serialize_worker_info(worker_info: Any) -> dict[str, Any] | None:
+        if worker_info is None:
+            return None
+        if isinstance(worker_info, Mapping):
+            return dict(worker_info)
+        if dataclasses.is_dataclass(worker_info) and not isinstance(worker_info, type):
+            out: dict[str, Any] = {}
+            for f in dataclasses.fields(worker_info):
+                val = getattr(worker_info, f.name)
+                if f.name == "hardware_infos":
+                    if val:
+                        raise RuntimeError(
+                            "Isolated subprocess EnvServer cannot serialize non-empty "
+                            "worker_info.hardware_infos; run real-world hardware envs "
+                            "in the worker's own Python environment or via a resident server."
+                        )
+                    out[f.name] = []
+                    continue
+                if isinstance(val, (bool, int, float, str, type(None))):
                     out[f.name] = val
-                except TypeError:
-                    pass
-        return out
-    return None
+                elif isinstance(val, (list, tuple, dict)):
+                    try:
+                        json.dumps(val)
+                        out[f.name] = val
+                    except TypeError:
+                        pass
+            return out
+        return None
+
+
+class _YamlConfigLoader:
+    """Scoped Hydra/YAML loader resolving only the slices owned by :class:`EnvServer`."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _repo_path_env(yaml_path: Path):
+        """Temporarily populate standard RLinf repo path env vars when unset."""
+        from rlinf.cli.catalog import RecipeCatalog
+
+        repo_root: Path | None = None
+        for parent in (yaml_path.parent, *yaml_path.parents):
+            if (parent / "rlinf").is_dir() and (parent / "examples").is_dir():
+                repo_root = parent
+                break
+        if repo_root is None:
+            with contextlib.suppress(FileNotFoundError):
+                repo_root = RecipeCatalog.find_repo_root(None)
+
+        defaults: dict[str, str] = {}
+        if repo_root is not None:
+            defaults = {
+                "REPO_PATH": str(repo_root),
+                "EMBODIED_PATH": str(repo_root / "examples" / "embodiment"),
+                "EVALUATIONS_PATH": str(repo_root / "evaluations"),
+            }
+        added: list[str] = []
+        for key, value in defaults.items():
+            if key not in os.environ:
+                os.environ[key] = value
+                added.append(key)
+        try:
+            yield
+        finally:
+            for key in added:
+                os.environ.pop(key, None)
+
+    @classmethod
+    def load_slices(
+        cls,
+        yaml_path: Path,
+        *,
+        split: str,
+        overrides: Sequence[str] | None,
+    ) -> dict[str, Any]:
+        """Compose ``yaml_path`` and resolve only the env, sandbox, and rollout slices."""
+        probe_raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        has_hydra_defaults = isinstance(probe_raw, Mapping) and "defaults" in probe_raw
+
+        with cls._repo_path_env(yaml_path):
+            if has_hydra_defaults:
+                from hydra import compose, initialize_config_dir
+                from hydra.core.global_hydra import GlobalHydra
+
+                if GlobalHydra.instance().is_initialized():
+                    GlobalHydra.instance().clear()
+                with initialize_config_dir(
+                    version_base="1.1",
+                    config_dir=str(yaml_path.parent),
+                ):
+                    cfg = compose(
+                        config_name=yaml_path.stem,
+                        overrides=list(overrides or ()),
+                    )
+                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
+
+            try:
+                from omegaconf import OmegaConf
+
+                cfg = OmegaConf.load(yaml_path)
+                if overrides:
+                    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
+                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
+            except ImportError:
+                return cls._extract_plain_slices(probe_raw, yaml_path, split)
+
+    @staticmethod
+    def _extract_omegaconf_slices(
+        cfg: Any, yaml_path: Path, split: str
+    ) -> dict[str, Any]:
+        from omegaconf import OmegaConf
+
+        env_node = OmegaConf.select(cfg, "env", default=None)
+        if env_node is None or not OmegaConf.is_dict(env_node):
+            raise ValueError(f"Expected 'env.{split}' section in {yaml_path}.")
+        split_node = OmegaConf.select(cfg, f"env.{split}", default=None)
+        if split_node is None or not OmegaConf.is_dict(split_node):
+            raise ValueError(
+                f"Expected 'env.{split}' section in {yaml_path}; found keys "
+                f"{list(env_node.keys())}."
+            )
+        split_dict = OmegaConf.to_container(split_node, resolve=True)
+        if not isinstance(split_dict, dict):
+            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
+
+        sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
+        sandboxes = (
+            OmegaConf.to_container(sandboxes_node, resolve=True)
+            if sandboxes_node is not None
+            else None
+        )
+        delay_node = OmegaConf.select(cfg, "env.delay_sampler", default=None)
+        delay_sampler = (
+            OmegaConf.to_container(delay_node, resolve=True)
+            if delay_node is not None
+            else None
+        )
+        env_dir = OmegaConf.select(cfg, "env.dir", default=None)
+        stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
+        policy_setup = OmegaConf.select(
+            cfg, "actor.model.policy_setup", default=None
+        ) or OmegaConf.select(cfg, "rollout.model.policy_setup", default=None)
+        has_env_placement = (
+            OmegaConf.select(cfg, "cluster.component_placement.env", default=None)
+            is not None
+        )
+        return {
+            "cfg": cfg,
+            "split_dict": split_dict,
+            "sandboxes": sandboxes,
+            "env_dir": env_dir,
+            "delay_sampler": delay_sampler,
+            "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
+            "policy_setup": policy_setup,
+            "has_env_placement": has_env_placement,
+        }
+
+    @staticmethod
+    def _extract_plain_slices(
+        raw_dict: Any, yaml_path: Path, split: str
+    ) -> dict[str, Any]:
+        if not isinstance(raw_dict, Mapping):
+            raise ValueError(f"Expected YAML mapping in {yaml_path}.")
+        env_root = raw_dict.get("env")
+        if not isinstance(env_root, Mapping) or split not in env_root:
+            raise ValueError(
+                f"Expected 'env.{split}' section in {yaml_path}; found keys "
+                f"{list(env_root.keys()) if isinstance(env_root, Mapping) else None}."
+            )
+        split_dict = env_root[split]
+        if not isinstance(split_dict, Mapping):
+            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
+        rollout_cfg = raw_dict.get("rollout") or {}
+        stage_raw = (
+            rollout_cfg.get("pipeline_stage_num", 1)
+            if isinstance(rollout_cfg, Mapping)
+            else 1
+        )
+        policy_setup = None
+        for section in ("actor", "rollout"):
+            sec = raw_dict.get(section)
+            if isinstance(sec, Mapping) and isinstance(sec.get("model"), Mapping):
+                policy_setup = sec["model"].get("policy_setup")
+                if policy_setup:
+                    break
+        return {
+            "cfg": raw_dict,
+            "split_dict": dict(split_dict),
+            "sandboxes": raw_dict.get("sandboxes"),
+            "env_dir": env_root.get("dir"),
+            "delay_sampler": env_root.get("delay_sampler"),
+            "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
+            "policy_setup": policy_setup,
+            "has_env_placement": False,
+        }
 
 
 @dataclass
@@ -456,7 +694,7 @@ class _SlotState:
             self.executor = ThreadPoolExecutor(
                 max_workers=1,
                 thread_name_prefix=f"rlinf-env-slot-{self.slot_id}",
-                initializer=_set_thread_device,
+                initializer=_EnvInspector.set_thread_device,
                 initargs=(dev,),
             )
         return self.executor
@@ -478,6 +716,7 @@ class _LeaseRecord:
 
     lease_id: str
     slot_ids: list[int]
+    generation: int = 0
     group_id: str | None = None
     is_batch: bool = False
     last_heartbeat: float = field(default_factory=time.monotonic)
@@ -528,7 +767,9 @@ class EnvServer:
         )
         manifest = EnvManifest(
             name=name
-            or _sanitize_env_name(getattr(env_cls_or_factory, "__name__", None)),
+            or _EnvInspector.sanitize_env_name(
+                getattr(env_cls_or_factory, "__name__", None)
+            ),
             mode="vector" if is_vector else "session",
             sandbox=sandbox.sandbox_name if sandbox is not None else "venv",
             loader=env_cls_or_factory,
@@ -607,7 +848,7 @@ class EnvServer:
         self._cluster = cluster
         self._placement = placement
         self._compression: CompressionCodec = compression
-        self._device = _normalize_device(device)
+        self._device = _EnvInspector.normalize_device(device)
         self._lease_ttl_s = float(lease_ttl_s)
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
@@ -627,6 +868,7 @@ class EnvServer:
                 f"Sandbox {self._sandbox_blueprint.sandbox_name!r} for "
                 f"{manifest.name!r} is unavailable: {caps.reason}"
             )
+        self._sandbox_caps: SandboxCapabilities = caps
 
         self._is_vector_mode = manifest.mode == "vector"
         self._capacity = (
@@ -644,6 +886,7 @@ class EnvServer:
 
         self._slots: list[_SlotState] = []
         self._leases: dict[str, _LeaseRecord] = {}
+        self._lease_gen: int = 0
         self._warm_sandboxes: list[Sandbox] = []
         self._allowed_methods: set[str] = set()
         self._meta: dict[str, Any] = {
@@ -765,92 +1008,57 @@ class EnvServer:
         if not yaml_path.is_file():
             raise FileNotFoundError(f"YAML config not found: {yaml_path}")
 
-        probe_raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        has_hydra_defaults = isinstance(probe_raw, Mapping) and "defaults" in probe_raw
-
-        cfg: Any
-        if has_hydra_defaults:
-            from hydra import compose, initialize_config_dir
-            from hydra.core.global_hydra import GlobalHydra
-            from omegaconf import OmegaConf
-
-            if GlobalHydra.instance().is_initialized():
-                GlobalHydra.instance().clear()
-            with initialize_config_dir(
-                version_base="1.1",
-                config_dir=str(yaml_path.parent),
-            ):
-                cfg = compose(
-                    config_name=yaml_path.stem,
-                    overrides=list(overrides or ()),
-                )
-            raw_dict = OmegaConf.to_container(cfg, resolve=True)
-        else:
-            try:
-                from omegaconf import OmegaConf
-
-                cfg = OmegaConf.load(yaml_path)
-                if overrides:
-                    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
-                raw_dict = OmegaConf.to_container(cfg, resolve=True)
-            except ImportError:
-                raw_dict = probe_raw
-                cfg = raw_dict
-
-        if not isinstance(raw_dict, Mapping):
-            raise ValueError(f"Expected YAML mapping in {yaml_path}.")
-
-        env_root = raw_dict.get("env")
-        if not isinstance(env_root, Mapping) or split not in env_root:
-            raise ValueError(
-                f"Expected 'env.{split}' section in {yaml_path}; found keys "
-                f"{list(env_root.keys()) if isinstance(env_root, Mapping) else None}."
-            )
-        split_dict = env_root[split]
-        if not isinstance(split_dict, Mapping):
-            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
-
+        slices = _YamlConfigLoader.load_slices(
+            yaml_path, split=split, overrides=overrides
+        )
+        split_dict = slices["split_dict"]
         env_name = str(split_dict.get("env_type") or "")
         if not env_name:
             raise ValueError(f"Missing 'env.{split}.env_type' in {yaml_path}.")
 
-        # Derive embodied defaults (such as ManiSkill control_mode) when full RLinf
-        # config helpers are available.
+        # Derive embodied defaults (such as ManiSkill control_mode) without resolving
+        # unrelated actor/runner config keys.
         split_dict_mutable = dict(split_dict)
         try:
             from rlinf.config import resolve_embodied_env_defaults
 
+            minimal_full: dict[str, Any] = {}
+            if slices["policy_setup"]:
+                minimal_full["actor"] = {
+                    "model": {"policy_setup": slices["policy_setup"]}
+                }
             resolve_embodied_env_defaults(
-                env_name, split_dict_mutable, dict(raw_dict), mode=split
+                env_name, split_dict_mutable, minimal_full, mode=split
             )
         except ImportError:
             pass
 
         resolved_dir = (
-            dir or split_dict_mutable.get("dir") or env_root.get("dir") or ".rlinf"
+            dir or split_dict_mutable.get("dir") or slices["env_dir"] or ".rlinf"
         )
-        total_num_envs = int(split_dict_mutable.get("total_num_envs", 1))
-        rollout_cfg = raw_dict.get("rollout") or {}
-        stage_num = max(
-            1,
-            int(
-                rollout_cfg.get("pipeline_stage_num", 1)
-                if isinstance(rollout_cfg, Mapping)
-                else 1
-            ),
-        )
+        raw_total = split_dict_mutable.get("total_num_envs")
+        total_num_envs = int(raw_total) if raw_total is not None else 1
+        stage_num = int(slices["stage_num"])
+
+        resolved_placement = placement
         shard_count = 1
         if cluster is not None:
-            if placement is not None and hasattr(placement, "_node_ranks"):
-                shard_count = max(1, len(placement._node_ranks))
+            if resolved_placement is None and slices["has_env_placement"]:
+                from rlinf.utils.placement import EmbodiedComponentPlacement
+
+                resolved_placement = EmbodiedComponentPlacement(
+                    slices["cfg"], cluster
+                ).get_strategy("env")
+            if resolved_placement is not None:
+                shard_count = max(1, len(resolved_placement.get_placement(cluster)))
             else:
-                shard_count = max(1, int(getattr(cluster, "num_nodes", 1)))
+                shard_count = max(1, int(cluster.num_nodes))
         total_slots = shard_count * stage_num
         num_envs_per_slot = max(1, total_num_envs // total_slots)
 
         sandbox_override: Sandbox | None = None
         sandbox_ref = split_dict_mutable.get("sandbox")
-        sandboxes_root = raw_dict.get("sandboxes")
+        sandboxes_root = slices["sandboxes"]
         if sandbox_ref is not None:
             if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
                 raise ValueError(
@@ -872,17 +1080,18 @@ class EnvServer:
                 sandboxes_root[ref], path=f"sandboxes.{ref}"
             )
 
-        warm_size = int(split_dict_mutable.get("warm_size", 0))
+        raw_warm = split_dict_mutable.get("warm_size")
+        warm_size = int(raw_warm) if raw_warm is not None else 0
         wrapper_cfg: dict[str, Any] = {}
-        if split == "train" and env_root.get("delay_sampler"):
-            wrapper_cfg["delay_sampler"] = env_root["delay_sampler"]
+        if split == "train" and slices["delay_sampler"]:
+            wrapper_cfg["delay_sampler"] = slices["delay_sampler"]
         if split_dict_mutable.get("video_cfg"):
             wrapper_cfg["video_cfg"] = split_dict_mutable["video_cfg"]
             wrapper_cfg["video_sub_dir"] = split
         if split_dict_mutable.get("data_collection"):
             wrapper_cfg["data_collection"] = split_dict_mutable["data_collection"]
 
-        split_env_cfg = _to_cfg_obj(split_dict_mutable)
+        split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
         return cls.from_name(
             env_name,
             num_envs=num_envs_per_slot,
@@ -894,7 +1103,7 @@ class EnvServer:
             warm_size=warm_size,
             env_cfg=split_env_cfg,
             cluster=cluster,
-            placement=placement,
+            placement=resolved_placement,
             compression=compression,
             device=device,
             lease_ttl_s=lease_ttl_s,
@@ -958,7 +1167,9 @@ class EnvServer:
         py_exec = artifact.python_executable
         if not py_exec:
             return None
-        if _python_env_identity(py_exec) == _python_env_identity(sys.executable):
+        if VenvResolver.python_env_identity(
+            py_exec
+        ) == VenvResolver.python_env_identity(sys.executable):
             return None
         return py_exec
 
@@ -1076,7 +1287,7 @@ class EnvServer:
             try:
 
                 def _build() -> Any:
-                    env = _instantiate_env(
+                    env = _EnvInspector.instantiate(
                         factory,
                         is_vector_mode=self._is_vector_mode,
                         env_cfg=self._env_cfg,
@@ -1086,7 +1297,7 @@ class EnvServer:
                         worker_info=self._worker_info,
                         sandbox=sb,
                     )
-                    return _apply_server_wrappers(
+                    return _EnvInspector.apply_wrappers(
                         env,
                         wrapper_cfg=self._wrapper_cfg,
                         num_envs=self._num_envs,
@@ -1100,8 +1311,10 @@ class EnvServer:
                         await sb.close()
                 slot.shutdown_executor()
                 raise
-            self._allowed_methods.update(_collect_public_methods(slot.env))
-            self._meta = _extract_static_meta(slot.env, default_num_envs=self._num_envs)
+            self._allowed_methods.update(_EnvInspector.collect_methods(slot.env))
+            self._meta = _EnvInspector.extract_static_meta(
+                slot.env, default_num_envs=self._num_envs
+            )
             return
 
         if slot.sandbox is None:
@@ -1126,14 +1339,14 @@ class EnvServer:
             was_forked = slot.is_forked
             slot.is_forked = False
             released += 1
-            if slot.env is not None and _is_physical_env(slot.env):
-                hold_fn = _resolve_chain_method(slot.env, "hold")
+            if slot.env is not None and _EnvInspector.is_physical(slot.env):
+                hold_fn = _EnvInspector.resolve_method(slot.env, "hold")
                 if callable(hold_fn):
                     with contextlib.suppress(Exception):
                         await slot.run_sync(hold_fn)
             if not self._is_vector_mode and (slot.sandbox is not None or was_forked):
                 if slot.env is not None:
-                    close_fn = _resolve_chain_method(slot.env, "close")
+                    close_fn = _EnvInspector.resolve_method(slot.env, "close")
                     if callable(close_fn):
                         with contextlib.suppress(Exception):
                             await slot.run_sync(close_fn)
@@ -1192,8 +1405,13 @@ class EnvServer:
                         f"Slot {slot_id} is not initialized; call reset() first.",
                     )
                 if slot.owner_lease_id is None:
+                    self._lease_gen += 1
                     slot.owner_lease_id = lease_id
-                    rec = _LeaseRecord(lease_id=lease_id, slot_ids=[slot_id])
+                    rec = _LeaseRecord(
+                        lease_id=lease_id,
+                        slot_ids=[slot_id],
+                        generation=self._lease_gen,
+                    )
                     self._leases[lease_id] = rec
                 else:
                     raise RPCError(
@@ -1226,44 +1444,25 @@ class EnvServer:
         extra_kwargs: dict[str, Any],
     ) -> tuple[Any, dict[str, Any]]:
         if slot.env is not None:
-
-            def _do_reset() -> Any:
+            reset_fn = slot.env.reset
+            call_kw = _EnvInspector.filter_reset_kwargs(
+                reset_fn,
+                seed=seed,
+                options=options,
+                env_ids=env_ids,
+                extra_kwargs=extra_kwargs,
+            )
+            if inspect.iscoroutinefunction(reset_fn):
                 if is_start is not None:
                     slot.env.is_start = bool(is_start)
-                reset_fn = slot.env.reset
-                try:
-                    sig = inspect.signature(reset_fn)
-                    has_var_kw = any(
-                        p.kind == inspect.Parameter.VAR_KEYWORD
-                        for p in sig.parameters.values()
-                    )
-                    accepted = set(sig.parameters.keys())
-                except (TypeError, ValueError):
-                    has_var_kw = True
-                    accepted = set()
-                call_kw: dict[str, Any] = {}
-                if seed is not None and (has_var_kw or "seed" in accepted):
-                    call_kw["seed"] = seed
-                if options is not None and (has_var_kw or "options" in accepted):
-                    call_kw["options"] = options
-                if env_ids is not None and (has_var_kw or "env_ids" in accepted):
-                    call_kw["env_ids"] = env_ids
-                for k, v in extra_kwargs.items():
-                    if has_var_kw or k in accepted:
-                        call_kw[k] = v
-                return reset_fn(**call_kw)
-
-            if inspect.iscoroutinefunction(slot.env.reset):
-                call_kw: dict[str, Any] = {}
-                if seed is not None:
-                    call_kw["seed"] = seed
-                if options is not None:
-                    call_kw["options"] = options
-                if env_ids is not None:
-                    call_kw["env_ids"] = env_ids
-                call_kw.update(extra_kwargs)
-                res = await slot.env.reset(**call_kw)
+                res = await reset_fn(**call_kw)
             else:
+
+                def _do_reset() -> Any:
+                    if is_start is not None:
+                        slot.env.is_start = bool(is_start)
+                    return reset_fn(**call_kw)
+
                 res = await slot.run_sync(_do_reset)
             slot.step_count = 0
             slot.last_options = dict(options) if isinstance(options, Mapping) else None
@@ -1435,9 +1634,11 @@ class EnvServer:
                     self._slots[sid].owner_lease_id = lease_id
                 newly_claimed = list(chosen_ids)
                 created_lease = True
+                self._lease_gen += 1
                 existing = _LeaseRecord(
                     lease_id=lease_id,
                     slot_ids=chosen_ids,
+                    generation=self._lease_gen,
                     group_id=str(group_id) if group_id is not None else None,
                     is_batch=(batch_size is not None and batch_size > 1),
                 )
@@ -1446,6 +1647,7 @@ class EnvServer:
                 existing.last_heartbeat = time.monotonic()
                 if group_id is not None:
                     existing.group_id = str(group_id)
+            lease_gen = existing.generation
             target_slots = [self._slots[sid] for sid in existing.slot_ids]
             is_batch_lease = existing.is_batch
 
@@ -1487,8 +1689,25 @@ class EnvServer:
         except BaseException:
             if created_lease and newly_claimed:
                 async with self._lease_lock:
-                    await self._release_lease_locked(lease_id)
+                    cur = self._leases.get(lease_id)
+                    if cur is not None and cur.generation == lease_gen:
+                        await self._release_lease_locked(lease_id)
             raise
+
+        # Re-verify lease ownership in case cancel_group() or TTL reaping revoked
+        # this lease while slot initialization or reset was awaiting I/O.
+        async with self._lease_lock:
+            current = self._leases.get(lease_id)
+            if (
+                current is None
+                or current.generation != lease_gen
+                or any(s.owner_lease_id != lease_id for s in target_slots)
+            ):
+                raise RPCError(
+                    409,
+                    f"Lease {lease_id!r} was cancelled or expired during reset.",
+                )
+            current.last_heartbeat = time.monotonic()
 
         reply: dict[str, Any] = {
             "obs": obs,
@@ -1569,7 +1788,7 @@ class EnvServer:
                 400,
                 f"Environment {self.name!r} does not implement chunk_step().",
             )
-        chunk_fn = _resolve_chain_method(slot.env, "chunk_step")
+        chunk_fn = _EnvInspector.resolve_method(slot.env, "chunk_step")
         if not callable(chunk_fn):
             raise RPCError(
                 400,
@@ -1675,7 +1894,7 @@ class EnvServer:
             slots = self._resolve_owned_slots_locked(lease_id, slot_id)
         slot = slots[0]
         eval_fn = (
-            _resolve_chain_method(slot.env, "evaluate")
+            _EnvInspector.resolve_method(slot.env, "evaluate")
             if slot.env is not None
             else None
         )
@@ -1721,6 +1940,27 @@ class EnvServer:
             parent_slots = self._resolve_owned_slots_locked(lease_id, slot_id)
             parent_slot = parent_slots[0]
             parent_rec = self._leases[lease_id]
+            has_state_api = False
+            get_state_fn: Callable[..., Any] | None = None
+            if parent_slot.env is not None:
+                get_state_fn = _EnvInspector.resolve_method(
+                    parent_slot.env, "get_state"
+                )
+                load_state_fn = _EnvInspector.resolve_method(
+                    parent_slot.env, "load_state"
+                )
+                has_state_api = callable(get_state_fn) and callable(load_state_fn)
+                if parent_slot.sandbox is not None and not has_state_api:
+                    raise RPCError(
+                        400,
+                        f"Cannot fork {self.name!r}: Python Env paired with a Sandbox "
+                        "must implement get_state() and load_state().",
+                    )
+            if parent_slot.sandbox is not None and parent_slot.sandbox.workdir is None:
+                raise RPCError(
+                    400,
+                    f"Sandbox {parent_slot.sandbox.sandbox_name!r} has no forkable workspace.",
+                )
             free_ids = [s.slot_id for s in self._slots if s.owner_lease_id is None]
             if len(free_ids) < n:
                 raise RPCError(
@@ -1731,12 +1971,14 @@ class EnvServer:
             branch_specs: list[tuple[str, _SlotState]] = []
             for sid in free_ids[:n]:
                 b_lease_id = f"fork-{uuid.uuid4().hex[:12]}"
+                self._lease_gen += 1
                 b_slot = self._slots[sid]
                 b_slot.owner_lease_id = b_lease_id
                 b_slot.is_forked = True
                 self._leases[b_lease_id] = _LeaseRecord(
                     lease_id=b_lease_id,
                     slot_ids=[sid],
+                    generation=self._lease_gen,
                     group_id=parent_rec.group_id,
                 )
                 claimed_branch_leases.append(b_lease_id)
@@ -1745,22 +1987,12 @@ class EnvServer:
         try:
             branches_out: list[dict[str, Any]] = []
             parent_state: Any = None
-            has_state_api = False
-            if parent_slot.env is not None:
-                get_state_fn = _resolve_chain_method(parent_slot.env, "get_state")
-                load_state_fn = _resolve_chain_method(parent_slot.env, "load_state")
-                if callable(get_state_fn) and callable(load_state_fn):
-                    parent_state = await parent_slot.run_sync(get_state_fn)
-                    has_state_api = True
+            if has_state_api and callable(get_state_fn):
+                parent_state = await parent_slot.run_sync(get_state_fn)
 
             for b_lease_id, b_slot in branch_specs:
                 b_endpoints: dict[str, str] = {}
                 if parent_slot.sandbox is not None:
-                    if parent_slot.sandbox.workdir is None:
-                        raise RPCError(
-                            400,
-                            f"Sandbox {parent_slot.sandbox.sandbox_name!r} has no forkable workspace.",
-                        )
                     b_sb = await self._create_sandbox_instance(
                         lease_id=b_lease_id,
                         base_workdir=parent_slot.sandbox.workdir,
@@ -1771,7 +2003,7 @@ class EnvServer:
                 if parent_slot.env is not None:
                     if has_state_api:
                         await self._ensure_slot_env(b_slot)
-                        load_fn = _resolve_chain_method(b_slot.env, "load_state")
+                        load_fn = _EnvInspector.resolve_method(b_slot.env, "load_state")
                         assert callable(load_fn)
                         await b_slot.run_sync(load_fn, copy.deepcopy(parent_state))
                     else:
@@ -1816,7 +2048,7 @@ class EnvServer:
                 f"Private method {method_name!r} cannot be invoked over EnvServer /rpc.",
             )
         if (
-            method_name in RESERVED_CLIENT_NAMES
+            method_name in _EnvInspector.EXCLUDED_RPC_METHODS
             or method_name not in self._allowed_methods
         ):
             raise RPCError(
@@ -1832,7 +2064,7 @@ class EnvServer:
         slot = slots[0]
         if slot.env is None:
             raise RPCError(400, f"Slot {slot.slot_id} has no Python env instance.")
-        fn = _resolve_chain_method(slot.env, method_name)
+        fn = _EnvInspector.resolve_method(slot.env, method_name)
         if not callable(fn):
             raise RPCError(
                 404,
@@ -1846,34 +2078,43 @@ class EnvServer:
                 result = await result
         return {"result": result}
 
+    def _select_controlled_slots_locked(
+        self, lease_id: str, slot_id: int | None
+    ) -> list[_SlotState]:
+        """Resolve slots for ``/stop`` or ``/close_slot`` while enforcing lease ownership."""
+        if slot_id is not None:
+            sid = int(slot_id)
+            if sid < 0 or sid >= len(self._slots):
+                raise RPCError(
+                    400,
+                    f"slot_id {sid} out of range [0, {len(self._slots)}).",
+                )
+            slot = self._slots[sid]
+            if slot.owner_lease_id is not None and slot.owner_lease_id != lease_id:
+                raise RPCError(
+                    409,
+                    f"Slot {sid} is owned by another active lease.",
+                )
+            return [slot]
+        rec = self._leases.get(lease_id)
+        if rec is None:
+            return []
+        return [self._slots[sid] for sid in rec.slot_ids]
+
     async def _handle_stop(self, payload: Any) -> dict[str, Any]:
         """Invoke cooperative ``request_stop()`` out-of-band outside the slot executor."""
         body = dict(payload) if isinstance(payload, Mapping) else {}
         lease_id = str(body.get("lease_id") or "")
         slot_id = body.get("slot_id")
-        if slot_id is not None:
-            slot_id = int(slot_id)
-            if slot_id < 0 or slot_id >= len(self._slots):
-                raise RPCError(
-                    400,
-                    f"slot_id {slot_id} out of range [0, {len(self._slots)}).",
-                )
-            target_slots = [self._slots[slot_id]]
-        else:
-            assert self._lease_lock is not None
-            async with self._lease_lock:
-                rec = self._leases.get(lease_id)
-                target_slots = (
-                    [self._slots[sid] for sid in rec.slot_ids]
-                    if rec is not None
-                    else list(self._slots)
-                )
+        assert self._lease_lock is not None
+        async with self._lease_lock:
+            target_slots = self._select_controlled_slots_locked(lease_id, slot_id)
 
         stopped = 0
         for slot in target_slots:
             if slot.env is None:
                 continue
-            stop_fn = _resolve_chain_method(slot.env, "request_stop")
+            stop_fn = _EnvInspector.resolve_method(slot.env, "request_stop")
             if callable(stop_fn):
                 if inspect.iscoroutinefunction(stop_fn):
                     await stop_fn()
@@ -1884,32 +2125,36 @@ class EnvServer:
         return {"stopped": stopped}
 
     async def _handle_close_slot(self, payload: Any) -> dict[str, Any]:
-        """Close the slot's hosted env/sandbox, propagating any ``close()`` error."""
+        """Close the caller's slot env/sandbox atomically, propagating any ``close()`` error."""
         body = dict(payload) if isinstance(payload, Mapping) else {}
         lease_id = str(body.get("lease_id") or "")
         slot_id = body.get("slot_id")
-        if slot_id is not None:
-            slot_id = int(slot_id)
-            if slot_id < 0 or slot_id >= len(self._slots):
-                raise RPCError(
-                    400,
-                    f"slot_id {slot_id} out of range [0, {len(self._slots)}).",
-                )
-            target_slots = [self._slots[slot_id]]
-        else:
-            assert self._lease_lock is not None
-            async with self._lease_lock:
-                rec = self._leases.get(lease_id)
-                target_slots = (
-                    [self._slots[sid] for sid in rec.slot_ids]
-                    if rec is not None
-                    else []
-                )
+
+        assert self._lease_lock is not None
+        async with self._lease_lock:
+            target_slots = self._select_controlled_slots_locked(lease_id, slot_id)
+            rec = self._leases.get(lease_id)
+            if rec is not None:
+                closed_ids = {s.slot_id for s in target_slots}
+                remaining = [sid for sid in rec.slot_ids if sid not in closed_ids]
+                if remaining:
+                    rec.slot_ids = remaining
+                else:
+                    self._leases.pop(lease_id, None)
+            detached: list[tuple[_SlotState, Any, Sandbox | None]] = []
+            for slot in target_slots:
+                detached.append((slot, slot.env, slot.sandbox))
+                slot.env = None
+                slot.sandbox = None
+                slot.owner_lease_id = None
+                slot.step_count = 0
+                slot.last_options = None
+                slot.is_forked = False
 
         first_error: BaseException | None = None
-        for slot in target_slots:
-            if slot.env is not None:
-                close_fn = _resolve_chain_method(slot.env, "close")
+        for slot, env_obj, sb in detached:
+            if env_obj is not None:
+                close_fn = _EnvInspector.resolve_method(env_obj, "close")
                 if callable(close_fn):
                     try:
                         if inspect.iscoroutinefunction(close_fn):
@@ -1919,28 +2164,16 @@ class EnvServer:
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc
-                slot.env = None
-            if slot.sandbox is not None:
-                sb = slot.sandbox
-                slot.sandbox = None
+            if sb is not None:
                 try:
                     await sb.close()
                 except BaseException as exc:
                     if first_error is None:
                         first_error = exc
-            slot.owner_lease_id = None
-            slot.step_count = 0
-            slot.last_options = None
-            slot.is_forked = False
-
-        if lease_id:
-            assert self._lease_lock is not None
-            async with self._lease_lock:
-                self._leases.pop(lease_id, None)
 
         if first_error is not None:
             raise RPCError(500, f"Slot close failed: {first_error}") from first_error
-        return {"closed": len(target_slots)}
+        return {"closed": len(detached)}
 
     async def _handle_release(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -1982,21 +2215,21 @@ class EnvServer:
             target_slots = [self._slots[sid]]
         else:
             target_slots = list(self._slots)
-        self._phase = phase
+            self._phase = phase
         offloading = phase in (EnvPhase.ACTOR_UPDATE, EnvPhase.IDLE)
         for slot in target_slots:
             if slot.env is not None:
-                hook = _resolve_chain_method(
+                hook = _EnvInspector.resolve_method(
                     slot.env, "offload" if offloading else "onload"
                 )
                 if callable(hook):
                     await slot.run_sync(hook)
-            if slot.sandbox is not None and type(slot.sandbox).probe().supports_pause:
+            if slot.sandbox is not None and self._sandbox_caps.supports_pause:
                 if offloading:
                     await slot.sandbox.pause()
                 else:
                     await slot.sandbox.resume()
-        return {"phase": self._phase.value}
+        return {"phase": phase.value}
 
     async def _handle_prefetch(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2068,12 +2301,15 @@ class EnvServer:
             with contextlib.suppress(Exception):
                 stream.close()
 
-    async def _start_isolated_venv_subprocess(self, target_python: str) -> str:
-        """Spawn ``<target_python> -m rlinf.envs.server`` and return its bound URL."""
-        spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-envsrv-"))
-        os.chmod(spec_dir, 0o700)
-        spec_path = spec_dir / "spec.json"
-        ready_path = spec_dir / "ready.json"
+    def write_launch_spec(
+        self,
+        spec_path: Path,
+        *,
+        ready_path: Path | None = None,
+        announce_banner: bool = False,
+        unlink_spec: bool = False,
+    ) -> None:
+        """Write a JSON launch specification for ``python -m rlinf.envs.server``."""
         spec_data = {
             "manifest": self._serialize_manifest_for_remote(
                 context="Isolated venv EnvServer"
@@ -2085,18 +2321,22 @@ class EnvServer:
             "sandbox": self._sandbox_blueprint.to_config(),
             "dir": str(self._env_dir),
             "warm_size": self._warm_size,
-            "env_cfg": _to_plain_data(self._env_cfg),
+            "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
             "compression": self._compression,
             "device": str(self._device) if self._device is not None else None,
             "lease_ttl_s": self._lease_ttl_s,
             "seed_offset": self._seed_offset,
             "total_num_processes": self._total_num_processes,
-            "worker_info": _serialize_worker_info(self._worker_info),
-            "wrapper_cfg": _to_plain_data(self._wrapper_cfg),
-            "ready_file": str(ready_path),
+            "worker_info": _EnvInspector.serialize_worker_info(self._worker_info),
+            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
+            "ready_file": str(ready_path) if ready_path is not None else None,
+            "announce_banner": announce_banner,
+            "unlink_spec": unlink_spec,
         }
         spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
 
+    def build_subprocess_env(self) -> dict[str, str]:
+        """Build the environment dict for launching this server in an isolated interpreter."""
         repo_root = str(Path(__file__).resolve().parents[2])
         child_env = dict(os.environ)
         existing_pp = child_env.get("PYTHONPATH", "")
@@ -2107,6 +2347,16 @@ class EnvServer:
             child_env.update(self._manifest.env_vars)
         if self._sandbox_blueprint.env_vars:
             child_env.update(self._sandbox_blueprint.env_vars)
+        return child_env
+
+    async def _start_isolated_venv_subprocess(self, target_python: str) -> str:
+        """Spawn ``<target_python> -m rlinf.envs.server`` and return its bound URL."""
+        spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-envsrv-"))
+        os.chmod(spec_dir, 0o700)
+        spec_path = spec_dir / "spec.json"
+        ready_path = spec_dir / "ready.json"
+        self.write_launch_spec(spec_path, ready_path=ready_path)
+        child_env = self.build_subprocess_env()
 
         self._child_log_tail.clear()
         proc = subprocess.Popen(
@@ -2191,12 +2441,12 @@ class EnvServer:
             "sandbox": self._sandbox_blueprint.to_config(),
             "dir": str(self._env_dir),
             "warm_size": self._warm_size,
-            "env_cfg": _to_plain_data(self._env_cfg),
+            "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
             "compression": self._compression,
             "device": str(self._device) if self._device is not None else None,
             "lease_ttl_s": self._lease_ttl_s,
             "seed_offset": self._seed_offset,
-            "wrapper_cfg": _to_plain_data(self._wrapper_cfg),
+            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
         }
         placement = self._placement or NodePlacementStrategy(
             list(range(self._cluster.num_nodes))
@@ -2213,6 +2463,8 @@ class EnvServer:
         except BaseException:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(lambda: workers.stop_shard().wait())
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(workers.shutdown)
             self._cluster_workers = None
             raise
 
@@ -2319,7 +2571,9 @@ class EnvServer:
             else:
                 factory = self._resolve_factory()
                 if factory is not None and isinstance(factory, type):
-                    self._allowed_methods.update(_collect_class_public_methods(factory))
+                    self._allowed_methods.update(
+                        _EnvInspector.collect_class_methods(factory)
+                    )
                 if self._warm_size > 0:
                     await self._fill_warm_pool(self._warm_size)
 
@@ -2365,15 +2619,17 @@ class EnvServer:
             self._cluster_workers = None
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(lambda: workers.stop_shard().wait())
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(workers.shutdown)
 
         for slot in self._slots:
             if slot.env is not None:
-                if _is_physical_env(slot.env):
-                    hold_fn = _resolve_chain_method(slot.env, "hold")
+                if _EnvInspector.is_physical(slot.env):
+                    hold_fn = _EnvInspector.resolve_method(slot.env, "hold")
                     if callable(hold_fn):
                         with contextlib.suppress(Exception):
                             await slot.run_sync(hold_fn)
-                close_fn = _resolve_chain_method(slot.env, "close")
+                close_fn = _EnvInspector.resolve_method(slot.env, "close")
                 if callable(close_fn):
                     with contextlib.suppress(Exception):
                         await slot.run_sync(close_fn)
@@ -2401,9 +2657,14 @@ class EnvServer:
 
 
 def _run_subprocess_server(spec_path: Path) -> int:
-    """Entry point invoked inside an isolated ``.venv`` by :meth:`EnvServer.start`."""
+    """Entry point invoked inside an isolated ``.venv`` by :meth:`EnvServer.start` or CLI."""
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    ready_path = Path(spec["ready_file"])
+    if spec.get("unlink_spec"):
+        with contextlib.suppress(OSError):
+            spec_path.unlink(missing_ok=True)
+            spec_path.parent.rmdir()
+    ready_file = spec.get("ready_file")
+    ready_path = Path(ready_file) if ready_file else None
 
     async def _main() -> int:
         manifest = EnvManifest.from_dict(spec["manifest"])
@@ -2421,7 +2682,9 @@ def _run_subprocess_server(spec_path: Path) -> int:
                 warm_size=sandbox.warm_size,
             )
         raw_env_cfg = spec.get("env_cfg")
-        env_cfg = _to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
+        env_cfg = (
+            _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
+        )
         raw_wi = spec.get("worker_info")
         worker_info = (
             argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
@@ -2454,11 +2717,22 @@ def _run_subprocess_server(spec_path: Path) -> int:
         try:
             await server.start()
         except BaseException as exc:
-            ready_path.write_text(json.dumps({"error": repr(exc)}), encoding="utf-8")
+            if ready_path is not None:
+                ready_path.write_text(
+                    json.dumps({"error": repr(exc)}), encoding="utf-8"
+                )
             raise
-        ready_path.write_text(
-            json.dumps({"url": server.url, "pid": os.getpid()}), encoding="utf-8"
-        )
+        if ready_path is not None:
+            ready_path.write_text(
+                json.dumps({"url": server.url, "pid": os.getpid()}), encoding="utf-8"
+            )
+        if spec.get("announce_banner"):
+            sys.stdout.write(
+                f"Serving env={server.name} (num_envs={server.num_envs}, "
+                f"num_slots={server.num_slots}, warm={server.warm_count}) "
+                f"at {server.url}\n"
+            )
+            sys.stdout.flush()
         try:
             await stop_event.wait()
         finally:

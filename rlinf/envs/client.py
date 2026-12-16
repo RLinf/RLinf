@@ -46,7 +46,7 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 
 from .env import EnvPhase, EvalResult, ShardConfig
 from .sandbox import ExecResult, Sandbox
-from .server import RESERVED_CLIENT_NAMES, EnvServer, _normalize_device
+from .server import RESERVED_CLIENT_NAMES, EnvServer, _EnvInspector
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,7 @@ class EnvClient(Generic[EnvT]):
         self._lease_id: str = lease_id or f"lease-{uuid.uuid4().hex[:12]}"
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
-        self._device = _normalize_device(device)
+        self._device = _EnvInspector.normalize_device(device)
         self._timeout_s = float(timeout_s)
         self._heartbeat_interval_s = float(heartbeat_interval_s)
 
@@ -484,63 +484,80 @@ class EnvClient(Generic[EnvT]):
         async with self._connect_lock:
             if self._discovered:
                 return self
-            if self._managed_server is not None and not self._managed_server.is_running:
-                await self._managed_server.start()
-                self._seed_urls = [self._managed_server.url.rstrip("/")]
-
-            all_slots: list[dict[str, Any]] = []
-            methods: set[str] = set()
-            meta: dict[str, Any] = {}
-            env_name = ""
-            for seed_url in self._seed_urls:
-                http = self._get_http_client(seed_url)
-                info = await http.get("/health", timeout_s=self._timeout_s)
-                env_name = str(info.get("env_name", env_name))
-                methods.update(info.get("methods") or ())
-                if isinstance(info.get("meta"), Mapping):
-                    meta.update(info["meta"])
-                raw_slots = info.get("slots")
-                if isinstance(raw_slots, list) and raw_slots:
-                    for item in raw_slots:
-                        all_slots.append(dict(item))
-                else:
-                    cap = int(info.get("capacity", info.get("num_slots", 1)))
-                    for idx in range(cap):
-                        all_slots.append(
-                            {
-                                "url": seed_url,
-                                "slot_id": idx,
-                                "global_slot_id": len(all_slots),
-                                "seed_offset": idx,
-                                "total_num_processes": cap,
-                            }
-                        )
-
-            self._validate_discovered_shard(
-                env_name,
-                all_slots,
-                expected_env_name=expected_env_name,
-                expected_seed_offset=expected_seed_offset,
-                expected_total_num_processes=expected_total_num_processes,
-            )
-            self._slot_table = all_slots
-            self._methods = frozenset(methods)
-            self._meta = meta
-            if self._requested_slot_id is not None:
-                if self._requested_slot_id < 0 or self._requested_slot_id >= len(
-                    all_slots
+            started_managed = False
+            try:
+                if (
+                    self._managed_server is not None
+                    and not self._managed_server.is_running
                 ):
-                    raise IndexError(
-                        f"slot_id {self._requested_slot_id} out of range for "
-                        f"{len(all_slots)} discovered slot(s)."
-                    )
-                entry = all_slots[self._requested_slot_id]
-                self._bound_url = str(entry["url"]).rstrip("/")
-                self._local_slot_id = int(entry["slot_id"])
-            elif all_slots:
-                self._bound_url = str(all_slots[0]["url"]).rstrip("/")
-            self._discovered = True
-            return self
+                    await self._managed_server.start()
+                    started_managed = True
+                    self._seed_urls = [self._managed_server.url.rstrip("/")]
+
+                all_slots: list[dict[str, Any]] = []
+                methods: set[str] = set()
+                meta: dict[str, Any] = {}
+                env_name = ""
+                for seed_url in self._seed_urls:
+                    http = self._get_http_client(seed_url)
+                    info = await http.get("/health", timeout_s=self._timeout_s)
+                    env_name = str(info.get("env_name", env_name))
+                    methods.update(info.get("methods") or ())
+                    if isinstance(info.get("meta"), Mapping):
+                        meta.update(info["meta"])
+                    raw_slots = info.get("slots")
+                    if isinstance(raw_slots, list) and raw_slots:
+                        for item in raw_slots:
+                            all_slots.append(dict(item))
+                    else:
+                        cap = int(info.get("capacity", info.get("num_slots", 1)))
+                        for idx in range(cap):
+                            all_slots.append(
+                                {
+                                    "url": seed_url,
+                                    "slot_id": idx,
+                                    "global_slot_id": len(all_slots),
+                                    "seed_offset": idx,
+                                    "total_num_processes": cap,
+                                }
+                            )
+
+                self._validate_discovered_shard(
+                    env_name,
+                    all_slots,
+                    expected_env_name=expected_env_name,
+                    expected_seed_offset=expected_seed_offset,
+                    expected_total_num_processes=expected_total_num_processes,
+                )
+                self._slot_table = all_slots
+                self._methods = frozenset(methods)
+                self._meta = meta
+                if self._requested_slot_id is not None:
+                    if self._requested_slot_id < 0 or self._requested_slot_id >= len(
+                        all_slots
+                    ):
+                        raise IndexError(
+                            f"slot_id {self._requested_slot_id} out of range for "
+                            f"{len(all_slots)} discovered slot(s)."
+                        )
+                    entry = all_slots[self._requested_slot_id]
+                    self._bound_url = str(entry["url"]).rstrip("/")
+                    self._local_slot_id = int(entry["slot_id"])
+                elif all_slots:
+                    self._bound_url = str(all_slots[0]["url"]).rstrip("/")
+                self._discovered = True
+                return self
+            except BaseException:
+                if self._root_owner:
+                    await self._cleanup_owned_resources()
+                elif started_managed and self._managed_server is not None:
+                    srv = self._managed_server
+                    self._managed_server = None
+                    with contextlib.suppress(Exception):
+                        await srv.close()
+                if started_managed:
+                    self._seed_urls = []
+                raise
 
     def slot(self, index: int) -> EnvClient[EnvT]:
         """Return a same-type :class:`EnvClient` bound directly to global slot ``index``."""
@@ -922,6 +939,12 @@ class EnvClient(Generic[EnvT]):
         finally:
             self._lease_active = False
             self._assigned_slot_id = None
+            if self._root_owner:
+                for child in list(self._child_views):
+                    with contextlib.suppress(Exception):
+                        await child.close()
+                self._child_views.clear()
+                await self._cleanup_owned_resources()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
@@ -960,6 +983,20 @@ class EnvClient(Generic[EnvT]):
         )
         return int(reply.get("released", 0))
 
+    async def _cleanup_owned_resources(self) -> None:
+        if not self._root_owner:
+            return
+        clients = list(self._shared_clients.values())
+        self._shared_clients.clear()
+        for http in clients:
+            with contextlib.suppress(Exception):
+                await http.close()
+        if self._managed_server is not None:
+            srv = self._managed_server
+            self._managed_server = None
+            with contextlib.suppress(Exception):
+                await srv.close()
+
     async def close(self) -> None:
         """Idempotently release this client's lease and clean up owned resources."""
         if self._closed:
@@ -981,24 +1018,18 @@ class EnvClient(Generic[EnvT]):
             with contextlib.suppress(Exception):
                 await self.release()
 
-        if self._root_owner:
-            clients = list(self._shared_clients.values())
-            self._shared_clients.clear()
-            for http in clients:
-                with contextlib.suppress(Exception):
-                    await http.close()
-            if self._managed_server is not None:
-                srv = self._managed_server
-                self._managed_server = None
-                with contextlib.suppress(Exception):
-                    await srv.close()
+        await self._cleanup_owned_resources()
 
     def sync(self) -> SyncEnvClient[EnvT]:
         """Return a synchronous facade backed by a dedicated event-loop thread."""
         return SyncEnvClient(self)
 
     async def __aenter__(self) -> EnvClient[EnvT]:
-        return await self.connect()
+        try:
+            return await self.connect()
+        except BaseException:
+            await self.close()
+            raise
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb
@@ -1261,8 +1292,14 @@ class SyncEnvClient(Generic[EnvT]):
 
     def close_slot(self) -> None:
         """Close the remote slot's hosted environment and propagate any close error."""
+        if self._closed:
+            return
         self._closed = True
-        self._runner.run(self._client.close_slot())
+        try:
+            self._runner.run(self._client.close_slot())
+        finally:
+            if self._owns_runner:
+                self._runner.close()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
@@ -1293,7 +1330,11 @@ class SyncEnvClient(Generic[EnvT]):
             self._runner.close()
 
     def __enter__(self) -> SyncEnvClient[EnvT]:
-        return self.connect()
+        try:
+            return self.connect()
+        except BaseException:
+            self.close()
+            raise
 
     def __exit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb

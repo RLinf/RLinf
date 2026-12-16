@@ -346,7 +346,6 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
     worker.update_env_cfg()
     envs = worker._setup_env_and_wrappers(
         worker.train_assignment,
-        mode_cfg=mode_cfg,
         num_envs_per_stage=2,
         insert_delay=False,
     )

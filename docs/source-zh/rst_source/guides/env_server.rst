@@ -76,7 +76,7 @@
 
    rlinf train examples/embodiment/config/maniskill_ppo_openvla.yaml \
        cluster.component_placement.env=0 \
-       env.train.endpoint=http://127.0.0.1:8000
+       +env.train.endpoint=http://127.0.0.1:8000
 
 以两台机器、``pipeline_stage_num: 2`` 为例，各进程分工与数据面路径如下：
 

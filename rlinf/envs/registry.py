@@ -69,66 +69,18 @@ class EnvRegistry:
     @classmethod
     def register(
         cls,
-        manifest_or_name: EnvManifest | str,
+        manifest: EnvManifest,
         *,
-        mode: EnvMode = "session",
-        sandbox: str = "venv",
-        loader: str | Callable[..., Any] | None = None,
-        action_preparer: str | Callable[..., Any] | None = None,
-        image: str | None = None,
-        command: tuple[str, ...] = (),
-        deps: tuple[str, ...] = (),
-        env_vars: dict[str, str] | None = None,
-        network: bool = False,
-        resources: ResourceSpec | None = None,
-        python: str | None = None,
-        verify_import: str | None = None,
         override: bool = False,
-    ) -> EnvManifest | Callable[[Any], Any]:
-        """Register an :class:`EnvManifest` directly or return a class decorator."""
-        if isinstance(manifest_or_name, EnvManifest):
-            cls._register_manifest(manifest_or_name, override=override)
-            return manifest_or_name
-
-        if loader is not None or image is not None or command:
-            manifest = EnvManifest(
-                name=manifest_or_name,
-                mode=mode,
-                sandbox=sandbox,
-                loader=loader,
-                action_preparer=action_preparer,
-                image=image,
-                command=tuple(command),
-                deps=tuple(deps),
-                env_vars=dict(env_vars or {}),
-                network=network,
-                resources=resources or ResourceSpec(),
-                python=python,
-                verify_import=verify_import,
+    ) -> EnvManifest:
+        """Register a declarative :class:`EnvManifest` in the process registry."""
+        if not isinstance(manifest, EnvManifest):
+            raise TypeError(
+                f"Expected EnvManifest in EnvRegistry.register(), got {type(manifest).__name__}; "
+                "use @register_env(...) to register an environment class or factory."
             )
-            cls._register_manifest(manifest, override=override)
-            return manifest
-
-        def _decorator(target: Any) -> Any:
-            manifest = EnvManifest(
-                name=manifest_or_name,
-                mode=mode,
-                sandbox=sandbox,
-                loader=target,
-                action_preparer=action_preparer,
-                image=image,
-                command=tuple(command),
-                deps=tuple(deps),
-                env_vars=dict(env_vars or {}),
-                network=network,
-                resources=resources or ResourceSpec(),
-                python=python,
-                verify_import=verify_import,
-            )
-            cls._register_manifest(manifest, override=override)
-            return target
-
-        return _decorator
+        cls._register_manifest(manifest, override=override)
+        return manifest
 
     @classmethod
     def _register_manifest(cls, manifest: EnvManifest, *, override: bool) -> None:
@@ -317,20 +269,24 @@ def register_env(
     override: bool = False,
 ) -> Callable[[Any], Any]:
     """Decorator registering an environment class or factory in :class:`EnvRegistry`."""
-    decorator = EnvRegistry.register(
-        name,
-        mode=mode,
-        sandbox=sandbox,
-        action_preparer=action_preparer,
-        image=image,
-        command=command,
-        deps=deps,
-        env_vars=env_vars,
-        network=network,
-        resources=resources,
-        python=python,
-        verify_import=verify_import,
-        override=override,
-    )
-    assert callable(decorator)
-    return decorator
+
+    def _decorator(target: Any) -> Any:
+        manifest = EnvManifest(
+            name=name,
+            mode=mode,
+            sandbox=sandbox,
+            loader=target,
+            action_preparer=action_preparer,
+            image=image,
+            command=tuple(command),
+            deps=tuple(deps),
+            env_vars=dict(env_vars or {}),
+            network=network,
+            resources=resources or ResourceSpec(),
+            python=python,
+            verify_import=verify_import,
+        )
+        EnvRegistry.register(manifest, override=override)
+        return target
+
+    return _decorator

@@ -22,6 +22,7 @@ variables or Rust toolchain dependencies.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import fcntl
 import json
@@ -368,6 +369,18 @@ class EnvInstaller:
                     shutil.rmtree(backup_dir, ignore_errors=True)
                 return record, report
 
+    async def ainstall(
+        self,
+        plan: EnvInstallPlan,
+        *,
+        dry_run: bool = False,
+        verify: bool = True,
+    ) -> tuple[InstalledEnvRecord, VerifyReport | None]:
+        """Asynchronous counterpart to :meth:`install` safe inside a running event loop."""
+        return await asyncio.to_thread(
+            self.install, plan, dry_run=dry_run, verify=verify
+        )
+
     def execute(
         self,
         plan: EnvInstallPlan,
@@ -480,13 +493,22 @@ class EnvInstaller:
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Synchronous convenience wrapper around :meth:`verify`."""
-        return asyncio.run(
-            self.verify(
-                name,
-                sandbox=sandbox,
-                manifest=manifest,
+
+        def _run() -> VerifyReport:
+            return asyncio.run(
+                self.verify(
+                    name,
+                    sandbox=sandbox,
+                    manifest=manifest,
+                )
             )
-        )
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return _run()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(_run).result()
 
     def render_doctor(self, name: str | None = None) -> str:
         """Format a human-readable host and environment diagnostic report."""

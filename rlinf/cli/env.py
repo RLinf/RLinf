@@ -24,9 +24,11 @@ import argparse
 import asyncio
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import TextIO
 
@@ -215,20 +217,11 @@ class EnvCLI:
             help="Optional Hydra/OmegaConf dotlist overrides (e.g. env.train.total_num_envs=8).",
         )
 
-    @staticmethod
-    def _python_env_identity(exe: str | Path) -> Path:
-        path = Path(exe)
-        resolved_dir = path.parent.resolve()
-        venv_root = resolved_dir.parent
-        if (venv_root / "pyvenv.cfg").is_file():
-            return venv_root
-        return resolved_dir / path.name
-
     @classmethod
     def _current_python_is(cls, target_python: Path) -> bool:
-        return cls._python_env_identity(sys.executable) == cls._python_env_identity(
-            target_python
-        )
+        return VenvResolver.python_env_identity(
+            sys.executable
+        ) == VenvResolver.python_env_identity(target_python)
 
     @classmethod
     def _maybe_delegate_to_venv(
@@ -241,13 +234,13 @@ class EnvCLI:
         err_stream: TextIO,
     ) -> int | None:
         """Delegate to the resolved RLinf venv when invoked from another Python."""
-        if os.environ.get("RLINF_ENV_EXECV_DONE") == "1":
+        if os.environ.get("_RLINF_ENV_CLI_DELEGATED") == "1":
             return None
         explicit_venv: Path | None = args.venv
         resolved_root = RecipeCatalog.find_repo_root(repo_root)
 
         if explicit_venv is not None:
-            target_python_str, _ = VenvResolver.resolve_python(
+            target_python_str, resolved_venv = VenvResolver.resolve_python(
                 resolved_root, venv=explicit_venv
             )
             target_python = Path(target_python_str)
@@ -257,23 +250,59 @@ class EnvCLI:
                 import msgpack  # noqa: F401
                 import yaml  # noqa: F401
 
+                if args.env_command == "serve":
+                    import hydra  # noqa: F401
+                    import omegaconf  # noqa: F401
+
                 return None
             except ImportError:
-                target_python_str, _ = VenvResolver.resolve_python(resolved_root)
+                candidate_venv: Path | None = None
+                raw_dir = getattr(args, "env_dir", None)
+                if raw_dir:
+                    dir_venv = Path(raw_dir).expanduser() / "venv"
+                    if VenvResolver.venv_python_path(dir_venv).is_file():
+                        candidate_venv = dir_venv
+                target_python_str, resolved_venv = VenvResolver.resolve_python(
+                    resolved_root, venv=candidate_venv
+                )
                 target_python = Path(target_python_str)
 
         if cls._current_python_is(target_python):
             return None
 
-        env = dict(os.environ)
+        env = (
+            VenvResolver.load_activate_env(resolved_venv, os.environ)
+            if resolved_venv is not None
+            else dict(os.environ)
+        )
+        env["_RLINF_ENV_CLI_DELEGATED"] = "1"
+        env["REPO_PATH"] = str(resolved_root)
+        env["RLINF_REPO_PATH"] = str(resolved_root)
         existing_pp = env.get("PYTHONPATH", "")
         root_str = str(resolved_root)
         env["PYTHONPATH"] = (
             f"{root_str}{os.pathsep}{existing_pp}" if existing_pp else root_str
         )
-        cmd = [str(target_python), "-m", "rlinf.cli.main", "env", *raw_env_args]
+        cmd = [str(target_python), "-m", "rlinf.cli", "env", *raw_env_args]
+        custom_streams = stream is not sys.stdout or err_stream is not sys.stderr
+        if custom_streams:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.stdout:
+                stream.write(proc.stdout)
+                stream.flush()
+            if proc.stderr:
+                err_stream.write(proc.stderr)
+                err_stream.flush()
+            return proc.returncode
         proc = subprocess.run(cmd, env=env, check=False)
-        del stream, err_stream
         return proc.returncode
 
     @classmethod
@@ -420,20 +449,31 @@ class EnvCLI:
             if not args.cluster:
                 target_py = server.target_python
                 if target_py is not None and not os.environ.get("RLINF_ENV_EXECV_DONE"):
-                    env = dict(os.environ)
-                    env["RLINF_ENV_EXECV_DONE"] = "1"
-                    repo_root = str(Path(__file__).resolve().parents[2])
-                    existing_pp = env.get("PYTHONPATH", "")
-                    env["PYTHONPATH"] = (
-                        f"{repo_root}{os.pathsep}{existing_pp}"
-                        if existing_pp
-                        else repo_root
-                    )
-                    os.execve(
-                        target_py,
-                        [target_py, "-m", "rlinf.cli.main", "env", *raw_env_args],
-                        env,
-                    )
+                    spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-env-serve-"))
+                    spec_path = spec_dir / "spec.json"
+                    try:
+                        server.write_launch_spec(
+                            spec_path,
+                            ready_path=None,
+                            announce_banner=True,
+                            unlink_spec=True,
+                        )
+                        env = server.build_subprocess_env()
+                        env["RLINF_ENV_EXECV_DONE"] = "1"
+                        os.execve(
+                            target_py,
+                            [
+                                target_py,
+                                "-m",
+                                "rlinf.envs.server",
+                                "--spec-file",
+                                str(spec_path),
+                            ],
+                            env,
+                        )
+                    except BaseException:
+                        shutil.rmtree(spec_dir, ignore_errors=True)
+                        raise
 
             async def _serve_forever() -> int:
                 stop_event = asyncio.Event()

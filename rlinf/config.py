@@ -2912,18 +2912,25 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     if env_root is None:
         return
     valid_compressions = get_args(CompressionCodec)
+    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
     blocks: list[tuple[str, Any]] = [("env", env_root)]
     for mode in ("train", "eval"):
         sub = env_root.get(mode, None)
-        if sub is not None:
+        if sub is None:
+            continue
+        if EnvLayout.is_heterogeneous(sub):
+            for key in serving_keys:
+                if sub.get(key, None) is not None:
+                    raise ValueError(
+                        f"env.{mode} lists its envs under env.{mode}.{EnvLayout.ENVS_KEY}, "
+                        f"so env.{mode}.{key} cannot be set at mode level; set it on each "
+                        f"env under env.{mode}.{EnvLayout.ENVS_KEY} instead."
+                    )
+            for item_path, item in EnvLayout.env_cfgs(sub, f"env.{mode}").items():
+                if isinstance(item, (dict, DictConfig)):
+                    blocks.append((item_path, item))
+        else:
             blocks.append((f"env.{mode}", sub))
-            envs_map = sub.get(EnvLayout.ENVS_KEY, None)
-            if isinstance(envs_map, (dict, DictConfig)):
-                for env_name, item in envs_map.items():
-                    if isinstance(item, (dict, DictConfig)):
-                        blocks.append(
-                            (f"env.{mode}.{EnvLayout.ENVS_KEY}.{env_name}", item)
-                        )
     for path, block in blocks:
         resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
         comp = block.get("transport_compression", None)
@@ -2966,12 +2973,21 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         train_enabled = train_sub is not None and (
             runner_cfg is None or not runner_cfg.get("only_eval", False)
         )
+
+        def _mode_has_explicit_endpoints(sub: Any, path: str) -> bool:
+            env_cfgs = EnvLayout.env_cfgs(sub, path)
+            return bool(env_cfgs) and all(
+                isinstance(item, (dict, DictConfig))
+                and item.get("endpoint", None) is not None
+                for item in env_cfgs.values()
+            )
+
         if (
             train_enabled
             and eval_enabled
             and (
-                train_sub.get("endpoint", None) is None
-                or eval_sub.get("endpoint", None) is None
+                not _mode_has_explicit_endpoints(train_sub, "env.train")
+                or not _mode_has_explicit_endpoints(eval_sub, "env.eval")
             )
         ):
             raise ValueError(

@@ -46,7 +46,7 @@ class EnvServerShardWorker(Worker):
     def start_shard(self) -> dict[str, Any]:
         """Start the local :class:`EnvServer` shard and return its slot descriptors."""
         from .env import ShardConfig
-        from .server import EnvServer, _to_cfg_obj
+        from .server import EnvServer, _EnvInspector
 
         spec = dict(self._shard_spec)
         slots_per_shard = int(spec["num_slots"])
@@ -61,7 +61,14 @@ class EnvServerShardWorker(Worker):
         )
         manifest = EnvManifest.from_dict(spec["manifest"])
         raw_env_cfg = spec.get("env_cfg")
-        env_cfg = _to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
+        env_cfg = (
+            _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
+        )
+        shard_device = (
+            spec["device"]
+            if spec.get("device") is not None
+            else (self._resolve_http_local_device() if self.has_accelerator else None)
+        )
         server = EnvServer.from_manifest(
             manifest,
             num_envs=int(spec["num_envs"]),
@@ -73,7 +80,7 @@ class EnvServerShardWorker(Worker):
             warm_size=int(spec["warm_size"]),
             env_cfg=env_cfg,
             compression=spec["compression"],
-            device=spec.get("device"),
+            device=shard_device,
             lease_ttl_s=float(spec["lease_ttl_s"]),
             shard=ShardConfig(
                 seed_offset=base_seed_offset,
@@ -111,7 +118,7 @@ class EnvServerShardWorker(Worker):
         self._loop = loop
         self._thread = thread
 
-        node_ip = SocketStreamIO.resolve_local_ip("127.0.0.1")
+        node_ip = SocketStreamIO.resolve_local_ip(self._worker_info.node_ip)
         port = int(server.url.rsplit(":", 1)[1])
         advertised_url = f"http://{node_ip}:{port}"
         return {

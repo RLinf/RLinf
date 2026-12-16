@@ -84,8 +84,6 @@ class EnvWorker(Worker):
     should_stop = False
     _session_proxy = None
     _root_env_clients: list[SyncEnvClient] | None = None
-    _train_root_client: SyncEnvClient | None = None
-    _eval_root_client: SyncEnvClient | None = None
 
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
@@ -105,8 +103,6 @@ class EnvWorker(Worker):
         self.env_list = []
         self.eval_env_list = []
         self._root_env_clients = []
-        self._train_root_client = None
-        self._eval_root_client = None
 
         self.last_obs_list = []
         self.last_intervened_info_list = []
@@ -285,7 +281,6 @@ class EnvWorker(Worker):
         if self.enable_train:
             self.env_list = self._setup_env_and_wrappers(
                 self.train_assignment,
-                mode_cfg=self.cfg.env.train,
                 num_envs_per_stage=self.train_num_envs_per_stage,
                 insert_delay=True,
                 split="train",
@@ -298,7 +293,6 @@ class EnvWorker(Worker):
         if self.enable_eval:
             self.eval_env_list = self._setup_env_and_wrappers(
                 self.eval_assignment,
-                mode_cfg=self.cfg.env.eval,
                 num_envs_per_stage=self.eval_num_envs_per_stage,
                 insert_delay=False,
                 split="eval",
@@ -431,49 +425,29 @@ class EnvWorker(Worker):
         num_envs_per_stage: int,
         insert_delay: bool,
         *,
-        mode_cfg: DictConfig | None = None,
         split: Literal["train", "eval"] = "train",
     ) -> list[SyncEnvClient]:
         from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
 
         env_cfg = assignment.cfg
-        mode_block = mode_cfg if mode_cfg is not None else self.cfg.env.get(split, None)
-        env_dir = (
-            env_cfg.get("dir", None)
-            or (mode_block.get("dir", None) if mode_block is not None else None)
-            or self.cfg.env.get("dir", None)
-            or ".rlinf"
+        env_path = (
+            f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
+            if assignment.name is not None
+            else f"env.{split}"
         )
+        env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
         sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
-        sandbox_ref = (
-            env_cfg.get("sandbox", None)
-            or (mode_block.get("sandbox", None) if mode_block is not None else None)
-            or self.cfg.env.get("sandbox", None)
-        )
-        sandbox_override = resolve_env_sandbox(
-            sandbox_ref, sandboxes, path=f"env.{split}"
-        )
+        sandbox_ref = env_cfg.get("sandbox", None) or self.cfg.env.get("sandbox", None)
+        sandbox_override = resolve_env_sandbox(sandbox_ref, sandboxes, path=env_path)
         compression = str(
             env_cfg.get("transport_compression", None)
-            or (
-                mode_block.get("transport_compression", None)
-                if mode_block is not None
-                else None
-            )
             or self.cfg.env.get("transport_compression", None)
             or "none"
         )
         warm_size = int(
-            env_cfg.get("warm_size", None)
-            or (mode_block.get("warm_size", None) if mode_block is not None else None)
-            or self.cfg.env.get("warm_size", None)
-            or 0
+            env_cfg.get("warm_size", None) or self.cfg.env.get("warm_size", None) or 0
         )
-        endpoint = (
-            env_cfg.get("endpoint", None)
-            or (mode_block.get("endpoint", None) if mode_block is not None else None)
-            or self.cfg.env.get("endpoint", None)
-        )
+        endpoint = env_cfg.get("endpoint", None) or self.cfg.env.get("endpoint", None)
         worker_device = None
         if self.torch_platform is not None and self.torch_platform.is_available():
             worker_device = torch.device(
@@ -532,10 +506,6 @@ class EnvWorker(Worker):
                             )
                     env_list = [root.slot(idx) for idx in slot_indices]
                     self._root_env_clients.append(root)
-                    if split == "train":
-                        self._train_root_client = root
-                    else:
-                        self._eval_root_client = root
                 elif isinstance(endpoint, (list, tuple, ListConfig)):
                     ep_list = [str(u) for u in endpoint]
                     if len(ep_list) == expected_total_stages:
@@ -592,10 +562,6 @@ class EnvWorker(Worker):
                 root.connect()
                 env_list = [root.slot(s) for s in range(self.stage_num)]
                 self._root_env_clients.append(root)
-                if split == "train":
-                    self._train_root_client = root
-                else:
-                    self._eval_root_client = root
             cleanup_stack.pop_all()
         return env_list
 
@@ -659,7 +625,6 @@ class EnvWorker(Worker):
             env_cfg=self.train_assignment.cfg,
             env_dir=(
                 self.train_assignment.cfg.get("dir", None)
-                or self.cfg.env.train.get("dir", None)
                 or self.cfg.env.get("dir", None)
                 or ".rlinf"
             ),
@@ -766,7 +731,6 @@ class EnvWorker(Worker):
             env_cfg=self.eval_assignment.cfg,
             env_dir=(
                 self.eval_assignment.cfg.get("dir", None)
-                or self.cfg.env.eval.get("dir", None)
                 or self.cfg.env.get("dir", None)
                 or ".rlinf"
             ),
@@ -2170,8 +2134,6 @@ class EnvWorker(Worker):
             self._close_env_safely(root)
         if self._root_env_clients is not None:
             self._root_env_clients.clear()
-        self._train_root_client = None
-        self._eval_root_client = None
         self.env_list.clear()
         self.eval_env_list.clear()
 

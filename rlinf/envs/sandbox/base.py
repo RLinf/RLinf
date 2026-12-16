@@ -244,20 +244,6 @@ class CoWWorkspaceMixin:
             else:
                 shutil.copy2(entry, target, follow_symlinks=False)
 
-    @staticmethod
-    def fork_workspace(
-        src_workdir: Path,
-        *,
-        new_lease_id: str,
-        scratch_root: Path | None = None,
-    ) -> Path:
-        """Create a CoW fork of an active workspace directory."""
-        return CoWWorkspaceMixin.create_workspace(
-            lease_id=new_lease_id,
-            base_workdir=src_workdir,
-            scratch_root=scratch_root or src_workdir.parent,
-        )
-
     @classmethod
     def remove_workspace(cls, workdir: Path) -> None:
         """Remove a workspace directory idempotently."""
