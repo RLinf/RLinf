@@ -2866,10 +2866,8 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     npu_save = MagicMock(side_effect=torch.save)
     monkeypatch.setattr(type(mgr._strategy), "save_npu_weight", npu_save)
     mgr.save_checkpoint(str(npu_ckpt))
-    assert [call.args[1] for call in npu_save.call_args_list] == [
-        str(npu_ckpt / "model_state_dict" / "raw_full_weights.pt"),
-        str(npu_ckpt / "model_state_dict" / "full_weights.pt"),
-    ]
+    full_path = npu_ckpt / "model_state_dict" / "full_weights.pt"
+    assert [call.args[1] for call in npu_save.call_args_list] == [str(full_path)] * 2
 
     # load_checkpoint restores exact EMA weights without mutating live weights.
     with torch.no_grad():

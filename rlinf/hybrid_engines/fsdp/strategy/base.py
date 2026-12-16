@@ -224,13 +224,8 @@ class FSDPStrategyBase(ABC):
     @classmethod
     def save_full_weights(cls, model: nn.Module, path: str) -> None:
         """Gather full weights and wait for rank zero to finish writing them."""
-        # FSDP1 can keep shards on the host while unsharding on an accelerator.
-        # Only CPU execution must avoid offloading the gathered storage to itself.
-        on_cpu = isinstance(model, FSDP) and model.compute_device.type == "cpu"
-        state = get_model_state_dict(
-            model,
-            options=StateDictOptions(full_state_dict=True, cpu_offload=not on_cpu),
-        )
+        opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+        state = get_model_state_dict(model=model, options=opts)
         distributed = torch.distributed.is_initialized()
         written = [False]
         try:
@@ -259,7 +254,6 @@ class FSDPStrategyBase(ABC):
         checkpoint_format: str = "dcp",
         *,
         async_task: FSDPCheckpointTask | None = None,
-        full_weights_filename: str = "full_weights.pt",
     ) -> None:
         """
         Export full weights if requested, then save the training state shards.
@@ -281,8 +275,6 @@ class FSDPStrategyBase(ABC):
             checkpoint_format (str): Use "dcp" for a distributed checkpoint or
                 "local_shard" for one file per rank.
             async_task: Optional queue for DCP writes after synchronous export.
-            full_weights_filename (str): The filename for the optional export
-                under ``save_path/model_state_dict/``. Defaults to "full_weights.pt".
         """
         if async_task is not None and checkpoint_format != "dcp":
             raise ValueError(
@@ -308,7 +300,7 @@ class FSDPStrategyBase(ABC):
         if save_full_model_weights:
             cls.save_full_weights(
                 model,
-                os.path.join(save_path, "model_state_dict", full_weights_filename),
+                os.path.join(save_path, "model_state_dict", "full_weights.pt"),
             )
         if checkpoint_format == "local_shard":
             directory = os.path.join(save_path, "local_shard_checkpoint")

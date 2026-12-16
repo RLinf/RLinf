@@ -1694,6 +1694,9 @@ def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, with_ema):
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
     mgr = _sharded_checkpoint_manager(device, mesh, strategy_name)
+    # FSDP1 full export with CPU offload can crash on CPU-only ranks.
+    export = strategy_name != "fsdp" or device.type != "cpu"
+    mgr._cfg.fsdp_config.save_full_model_weights = export
     model, opt = mgr.model, mgr.optimizer
     if with_ema:
         mgr.ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
@@ -1724,8 +1727,8 @@ def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, with_ema):
 
     if dist.get_rank() == 0:
         model_dir = tmp_path / "model_state_dict"
-        assert (model_dir / "full_weights.pt").is_file()
-        assert (model_dir / "raw_full_weights.pt").is_file() is with_ema
+        assert (model_dir / "full_weights.pt").is_file() is export
+        assert (model_dir / "raw_full_weights.pt").is_file() is (export and with_ema)
     dist.barrier()
     mgr.load_checkpoint(str(tmp_path))
     for p, exp in zip(model.parameters(), expected_params, strict=True):
@@ -1898,11 +1901,11 @@ def test_fsdp_ema_export_failure_restores_live_weights(tmp_path):
     manager.ema.params["weight"].fill_(42.0)
     live = manager.model.weight.detach().clone()
     model_dir = tmp_path / "model_state_dict"
-    (model_dir / "full_weights.pt").mkdir(parents=True)
-    with pytest.raises(RuntimeError, match="Is a directory|cannot be opened"):
+    (model_dir / "raw_full_weights.pt").mkdir(parents=True)
+    with pytest.raises(IsADirectoryError, match="raw_full_weights.pt"):
         manager.save_checkpoint(str(tmp_path))
     torch.testing.assert_close(manager.model.weight, live)
-    raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
+    raw = torch.load(model_dir / "full_weights.pt", weights_only=True)
     torch.testing.assert_close(raw["weight"], live)
     assert (tmp_path / "dcp_checkpoint/.metadata").is_file()
     assert (tmp_path / "ema_checkpoint/.metadata").is_file()

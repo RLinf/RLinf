@@ -531,7 +531,6 @@ class FSDPModelManager:
             else None
         )
         export = config.get("save_full_model_weights", True) and not is_temporary
-        with_ema = self.ema is not None and bool(self.ema.params)
         try:
             with ExitStack() as stack:
                 if self.is_weight_offloaded and (
@@ -550,18 +549,10 @@ class FSDPModelManager:
                     self.optimizer,
                     self.lr_scheduler,
                     save_path,
-                    save_full_model_weights=export and not with_ema,
+                    save_full_model_weights=export,
                     async_task=async_task,
                 )
-                if with_ema:
-                    # Finish the live checkpoint before swapping in the EMA weights.
-                    if export:
-                        self._strategy.save_full_weights(
-                            self.model,
-                            os.path.join(
-                                save_path, "model_state_dict", "raw_full_weights.pt"
-                            ),
-                        )
+                if self.ema is not None:
                     self.ema.save_checkpoint(
                         self.model,
                         self._strategy,
