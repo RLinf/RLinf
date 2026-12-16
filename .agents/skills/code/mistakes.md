@@ -22,6 +22,7 @@ Coding agents repeat a small set of mistakes in RLinf, and reviewers send them b
 | Replacing direct member access (`obj.attr`) with `getattr`/`hasattr` or adding guards in product code so incomplete test mocks or stubs pass | Access members directly and trust the contract; fix the test to use a real object or complete fixture | § No unnecessary protection code |
 | `try: ... except Exception:` that logs and continues, bare `except`, `except: pass` | Let the error surface, or handle the specific exception with a clear message | § No unnecessary protection code |
 | Retries, sleeps, fallbacks, and compatibility shims for failures nobody demonstrated | Remove them, or add the test that shows the failure | § No unnecessary protection code |
+| Runtime safety nets, background sweep threads, or cascading bypass flags (`ignore_*`/`skip_*`/`allow_*`) built to let non-canonical or invalid callers limp along | Enforce an explicit single-owner contract at the API boundary and fail fast on invalid calls | § Small abstractions with one owner, § No unnecessary protection code |
 | Unused parameters, fields, helpers, and config keys; commented-out code; leftover debug output | Delete them | patterns.md § Code |
 | Reformatting, renames, and drive-by refactors in code the change does not need | Keep the diff to what the task requires | patterns.md § Code |
 

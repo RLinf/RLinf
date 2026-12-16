@@ -375,6 +375,28 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        raw_env = cfg.get("env", None)
+        if raw_env is not None:
+            if not isinstance(raw_env, (dict, DictConfig)):
+                raise ValueError(
+                    f"rollout.sglang.env must be a mapping, found {raw_env!r}."
+                )
+            for key, value in raw_env.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(
+                        "rollout.sglang.env keys must be non-empty strings, "
+                        f"found {key!r}."
+                    )
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"rollout.sglang.env[{key!r}] must be a string, "
+                        f"found {value!r}."
+                    )
+            if len(raw_env) > 0 and backend_type != "server":
+                raise ValueError(
+                    "rollout.sglang.env is only supported with "
+                    f"rollout.sglang.backend_type='server', found {backend_type!r}."
+                )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -452,7 +474,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                         "actor.model.load_mtp=True requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
+                    mamba_strategy = cfg.sglang.get(
+                        "mamba_scheduler_strategy"
+                    ) or cfg.sglang.get("mamba_radix_cache_strategy")
                     if mamba_strategy is None:
                         mamba_strategy = "no_buffer"
                     defaults = {
@@ -2141,6 +2165,10 @@ def validate_embodied_cfg(cfg):
             _validate_psi0_train_cfg(cfg, model_cfg, only_eval)
 
     if model_type == SupportedModel.LINGBOTVLAV2:
+        if model_cfg.get("is_sft", False) or cfg.rollout.model.get("is_sft", False):
+            raise ValueError(
+                "Expected is_sft=false for LingBot-VLA V2 PPO and evaluation."
+            )
         # V2 always computes in bf16; only the FSDP actor stores fp32 weights,
         # because the rollout has no FSDP cast to bring them back to bf16.
         rollout_precision = cfg.rollout.model.get("precision", model_cfg.precision)
@@ -3069,6 +3097,12 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             )
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+        elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
+            from rlinf.models.embodiment.lingbotvlav2.utils import (
+                validate_lingbotvlav2_sft_cfg,
+            )
+
+            validate_lingbotvlav2_sft_cfg(cfg)
 
         _validate_steam_ensemble_cfg(cfg.actor)
 
@@ -4007,6 +4041,19 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.topk_log_probs = _coerce_cfg_int(
             session_cfg, "topk_log_probs", 0, path="session_server"
         )
+        raw_use_media_urls = session_cfg.get("use_media_urls", True)
+        session_cfg.use_media_urls = (
+            True if raw_use_media_urls is None else bool(raw_use_media_urls)
+        )
+        if "max_media_store_bytes" not in session_cfg:
+            session_cfg.max_media_store_bytes = 8 * 1024**3
+        elif session_cfg.max_media_store_bytes is not None:
+            session_cfg.max_media_store_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_media_store_bytes",
+                8 * 1024**3,
+                path="session_server",
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -4093,6 +4140,14 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"found {cfg.session_server.max_pending_payload_bytes!r}."
         )
     if (
+        cfg.session_server.max_media_store_bytes is not None
+        and cfg.session_server.max_media_store_bytes <= 0
+    ):
+        raise ValueError(
+            "session_server.max_media_store_bytes must be a positive int "
+            f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
         cfg.session_server.max_concurrent_requests is not None
         and cfg.session_server.max_concurrent_requests < 1
     ):
@@ -4134,6 +4189,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"session_server.enable requires rollout.sglang.backend_type "
             f"'server', found {backend_type!r}: the session servers forward "
             "generates to the engines' HTTP frontends."
+        )
+    sglang_env = OmegaConf.select(cfg, "rollout.sglang.env", default=None)
+    if isinstance(sglang_env, (dict, DictConfig)) and (
+        "SGLANG_TIMEOUT_KEEP_ALIVE" in sglang_env
+    ):
+        raise ValueError(
+            "rollout.sglang.env must not set 'SGLANG_TIMEOUT_KEEP_ALIVE' when "
+            "session_server.enable is true; configure "
+            "session_server.engine_keep_alive_s instead."
         )
 
     session_task_type = resolve_session_task_type(cfg)

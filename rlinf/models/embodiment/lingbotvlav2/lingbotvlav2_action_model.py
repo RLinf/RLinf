@@ -21,37 +21,20 @@ from typing import Any
 import torch
 import torch.nn as nn
 import yaml
-from lingbotvla.checkpoint_metadata import (
-    build_checkpoint_config,
-    read_checkpoint_config,
-)
-from lingbotvla.data.vla_data.utils import FeatureTransform
-from lingbotvla.distributed.parallel_state import (
-    get_parallel_state,
-    init_parallel_state,
-)
-from lingbotvla.models import build_processor
-from lingbotvla.models.vla.lingbot_vla.modeling_lingbot_vla_v2 import (
-    LingbotVlaV2Policy,
-)
-from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
-    apply_lingbot_qwen2_patch,
-)
-from lingbotvla.models.vla.lingbot_vla.qwen3vl_in_vla import (
-    apply_lingbot_qwen3_vl_patch,
-)
 from omegaconf import DictConfig, OmegaConf
-from safetensors.torch import load_model
-from transformers.modeling_utils import load_sharded_checkpoint
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.lingbotvlav2.utils import (
+    build_vla_policy,
+    init_vla_parallel_state,
     is_rl_trainable,
+    read_checkpoint_metadata,
+    resolve_image_size,
     sample_with_one_sde_step,
     score_sde_step,
+    validate_model_config,
 )
 from rlinf.models.embodiment.modules.value_head import ValueHead
-from rlinf.scheduler import Worker
 from rlinf.utils.logging import get_logger
 
 # Rollout and actor both compute in bf16. ``torch_dtype`` only sets how the
@@ -96,14 +79,11 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
 
     def __init__(self, config: DictConfig, torch_dtype: torch.dtype):
         super().__init__()
-        if torch_dtype not in (torch.bfloat16, torch.float32):
-            raise ValueError(
-                "Expected model.precision bf16 (rollout) or fp32 (actor), "
-                f"got {torch_dtype}."
-            )
-        for key in _REQUIRED_PATHS:
-            if not OmegaConf.select(config, key):
-                raise ValueError(f"Expected an absolute path in model.{key}, got none.")
+        from lingbotvla.checkpoint_metadata import build_checkpoint_config
+        from lingbotvla.data.vla_data.utils import FeatureTransform
+        from lingbotvla.models import build_processor
+
+        validate_model_config(config, torch_dtype, _REQUIRED_PATHS)
         self.config = config
         self.num_steps = int(config.num_steps)
         self.forward_micro_batch_size = int(config.forward_micro_batch_size)
@@ -112,35 +92,15 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self.noise_level = float(config.noise_level)
         if self.num_steps < 2 or not self.noise_level > 0:
             raise ValueError("V2 flow-SDE requires num_steps >= 2 and noise_level > 0")
-        if config.is_lora:
-            raise ValueError("V2 LoRA is not supported")
-        # Rollout and standalone evaluation workers have no process group.
-        # Actors initialize theirs before constructing the model.
-        if torch.distributed.is_initialized():
-            # RLinf owns the process group and parameter sharding. The native
-            # MoE runtime still needs a matching topology to disable EP/TP.
-            world_size = torch.distributed.get_world_size()
-            init_parallel_state(
-                dp_size=world_size,
-                dp_shard_size=world_size,
-                dp_mode="fsdp2",
-                device_type=Worker.torch_device_type,
-            )
-            state = get_parallel_state()
-            if (
-                state.dp_size != world_size
-                or state.dp_shard_size != world_size
-                or state.ep_enabled
-                or state.tp_enabled
-                or state.pp_enabled
-                or state.sp_enabled
-            ):
-                raise ValueError("V2 parallel state must match RLinf data parallelism")
+        init_vla_parallel_state()
 
-        weights = Path(config.model_path).expanduser()
-        model_config = build_checkpoint_config(
-            read_checkpoint_config(weights), config.tokenizer_path
+        checkpoint_dir = Path(config.model_path).expanduser()
+        checkpoint_meta = read_checkpoint_metadata(
+            checkpoint_dir,
+            config.lingbotvlav2.training_config_path,
+            int(config.num_action_chunks),
         )
+        model_config = build_checkpoint_config(checkpoint_meta, config.tokenizer_path)
         model_config.attention_implementation = (
             config.lingbotvlav2.attention_implementation
         )
@@ -152,30 +112,16 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         model_config.bias_update_speed = 0.0
         model_config.train_expert_only = True
         model_config.freeze_vision_encoder = True
-        self.horizon = int(model_config.n_action_steps)
-        self.latent_dim = int(model_config.max_action_dim)
-        if config.num_action_chunks != self.horizon:
-            raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
-        if config.action_dim != 14 or model_config.max_state_dim != 55:
-            raise ValueError(
-                "This V2 adapter requires RoboTwin 14D controls and 55D state"
-            )
-
-        apply_lingbot_qwen3_vl_patch()
-        apply_lingbot_qwen2_patch()
-        self.vla_model = LingbotVlaV2Policy(model_config, eval=True)
-        if (weights / "model.safetensors.index.json").is_file():
-            load_sharded_checkpoint(
-                self.vla_model, str(weights), strict=True, prefer_safe=True
-            )
-        elif (weights / "model.safetensors").is_file():
-            load_model(self.vla_model, str(weights / "model.safetensors"), strict=True)
-        else:
-            raise FileNotFoundError(f"No safetensors checkpoint in {weights}")
+        self.enable_alignment_heads = bool(
+            OmegaConf.select(config, "enable_alignment_heads", default=True)
+        )
+        self.vla_model, self.horizon, self.latent_dim = build_vla_policy(
+            model_config,
+            config,
+            checkpoint_dir,
+            enable_alignment_heads=self.enable_alignment_heads,
+        )
         self.vla_model.to(dtype=_COMPUTE_DTYPE)
-        # No-grad inference kernels can have different numerical reductions.
-        # The source package exposes a common differentiable MoE backend.
-        self.vla_model.set_moe_forward_backend("differentiable")
         for name, param in self.vla_model.named_parameters():
             trainable = is_rl_trainable(name)
             param.requires_grad_(trainable)
@@ -202,7 +148,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
                 str(item) if isinstance(item, dict) else item
                 for item in data_config[key]
             ]
-        self.image_size = int(data_config["img_size"])
+        data_config["img_size"] = resolve_image_size(data_config)
+        self.image_size = data_config["img_size"]
         self.processor = build_processor(config.tokenizer_path)
         self.transform = FeatureTransform(
             config.lingbotvlav2.robot_config_path,
