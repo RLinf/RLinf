@@ -42,6 +42,10 @@ class FSDP2Strategy(FSDPStrategyBase):
         """
         Wrap the model with FSDP2's fully_shard.
 
+        If ``model`` implements ``apply_fsdp2(device_mesh, fsdp_config)``, that
+        hook may return an ``FSDPModule`` on ``device_mesh`` or ``None`` to fall
+        back to RLinf's generic FSDP2 wrapping.
+
         Args:
             - model (nn.Module): The model to be wrapped.
             - device_mesh (DeviceMesh): The device mesh for FSDP2.
@@ -49,6 +53,17 @@ class FSDP2Strategy(FSDPStrategyBase):
         Returns:
             - FSDPModule: The FSDP2 wrapped model.
         """
+        apply_fsdp2 = getattr(model, "apply_fsdp2", None)
+        if callable(apply_fsdp2):
+            wrapped = apply_fsdp2(device_mesh, self.cfg.fsdp_config)
+            if wrapped is not None:
+                if not isinstance(wrapped, FSDPModule):
+                    raise TypeError(
+                        f"{type(model).__name__}.apply_fsdp2 must return an "
+                        f"FSDPModule or None, got {type(wrapped).__name__}."
+                    )
+                return wrapped
+
         mp_policy = build_global_fsdp2_mixed_precision(
             self.cfg.fsdp_config.mixed_precision
         )

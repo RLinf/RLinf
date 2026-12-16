@@ -5,25 +5,27 @@ RLinf 支持将不同的生成后端接入强化学习流水线，同时支持 *
 
 .. note::
 
-   RLinf 兼容 **SGLang 0.4.4 → 0.5.13**\ （具身 ``--engine sglang`` 使用 **SGLang 0.5.19**）与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
+   RLinf 兼容 **SGLang 0.4.4 → 0.5.22** 与 **vLLM 0.8.5 → 0.23.x**，无需手动打补丁，框架会自动检测已安装的版本并加载匹配的 shim。
 
 支持的引擎版本
 -------------------------
 
 RLinf 能安装的每个引擎版本都对应 ``requirements/agentic/`` 下的一个文件，命名为 ``<engine>_<version>_<cu12|cu13>.txt``。目录中的文件集合就是受支持的版本集合，列出该目录即可知道可以安装哪些版本。
 
-============  ==============  =========  =======
-引擎          版本            CUDA 分支  torch
-============  ==============  =========  =======
-SGLang        0.5.12.post1    cu12,cu13  2.11.0
-SGLang        0.5.4           cu12       2.8.0
-SGLang        0.5.2           cu12       2.8.0
-SGLang        0.4.6.post5     cu12       2.6.0
-vLLM          0.23.0          cu12,cu13  2.11.0
-vLLM          0.8.5           cu12       2.6.0
-============  ==============  =========  =======
+============  ==============  =========  =======  ===================================================
+引擎          版本            CUDA 分支  torch    适用目标 / 默认
+============  ==============  =========  =======  ===================================================
+SGLang        0.5.22          cu13       2.14.1   ``agentic --sglang 0.5.22``、``embodied`` Qwen3-VL
+SGLang        0.5.19          cu12,cu13  2.13.0   仅 ``embodied --engine sglang``
+SGLang        0.5.12.post1    cu12,cu13  2.11.0   ``agentic`` 默认
+SGLang        0.5.4           cu12       2.8.0    ``agentic`` / ``embodied`` Qwen3-VL
+SGLang        0.5.2           cu12       2.8.0    ``agentic``
+SGLang        0.4.6.post5     cu12       2.6.0    ``agentic``
+vLLM          0.23.0          cu12,cu13  2.11.0   ``agentic --engine vllm`` 默认
+vLLM          0.8.5           cu12       2.6.0    ``agentic --engine vllm``
+============  ==============  =========  =======  ===================================================
 
-默认版本是上表中最高的版本（目前为 torch 2.11 上的 SGLang 0.5.12.post1 与 vLLM 0.23.0），该默认值直接由这些文件推导得出，因此新增更高版本文件即可更新默认值。CUDA 分支跟随 torch wheel 而非驱动，没有 cu13 构建的 torch 版本即使在 CUDA 13 主机上也会留在 cu12 分支。
+``agentic`` 默认安装同时支持 CUDA 12/13 的 SGLang 0.5.12.post1 与 vLLM 0.23.0（均基于 torch 2.11）。SGLang 0.5.22 仅提供 CUDA 13 wheel（需驱动 580 及以上），在 CUDA 13 主机上显式传 ``--sglang 0.5.22`` 即可安装。CUDA 分支跟随 torch wheel 而非驱动，没有 cu13 构建的 torch 版本即使在 CUDA 13 主机上也会留在 cu12 分支。
 
 每个 venv 只装一个引擎
 -------------------------
@@ -55,6 +57,17 @@ reason Docker 镜像同时提供两者：``reason``\ （SGLang，默认激活）
    rlinf install agentic --engine vllm --vllm 0.8.5
 
 传入不受支持的版本会立即报错并列出实际存在的版本，而不会解析出一个不可用的环境。
+
+SGLang 0.5.22 仅提供 CUDA 13 wheel（需驱动 580 及以上），同时支持 ``agentic`` 与 Qwen3-VL 具身目标：
+
+.. code-block:: bash
+
+   # agentic 目标（Python 3.12、torch 2.14.1 cu13、Megatron-Core 0.18、TE 2.17）
+   rlinf install agentic --sglang 0.5.22
+
+   # Qwen3-VL 具身目标
+   rlinf install embodied --model qwen3_vl --env libero \
+       --sglang 0.5.22 --torch 2.14.1 --transformers 5.19.0
 
 .. note::
 
