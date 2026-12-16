@@ -96,8 +96,6 @@ The matrix below covers benchmarks with ready-to-run configs under ``evaluations
 SGLang Serving Guides
 ---------------------
 
-Dedicated guides for world-action models served through RLinf's SGLang embodied backend on LIBERO:
-
 .. list-table::
    :header-rows: 1
    :widths: 22 26 32 20
@@ -114,6 +112,10 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
      - LIBERO-Spatial (SGLang rollout backend)
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
      - :doc:`DreamZero SFT <../examples/embodied/sft_dreamzero>`
+   * - :doc:`GR00T N1.5 (SGLang) <guides/gr00t_sglang>`
+     - LIBERO-Spatial
+     - ``libero/libero_spatial_gr00t_eval_sglang.yaml``, ``libero/libero_spatial_gr00t_eval_hf.yaml``
+     - :doc:`GR00T PPO <../examples/embodied/gr00t>`
 
 .. note::
 

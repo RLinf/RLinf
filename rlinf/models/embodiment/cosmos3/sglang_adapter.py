@@ -189,7 +189,7 @@ class Cosmos3SGLangAdapter(SGLangEmbodiedAdapter):
         return actor_to_sglang_key(name)
 
     @classmethod
-    def create_weight_target(cls, load_weights, model_path: str):
+    def create_weight_target(cls, load_weights, model_path: str, *, model_config=None):
         from pathlib import Path
 
         from rlinf.hybrid_engines.sglang.common.weight_target import (

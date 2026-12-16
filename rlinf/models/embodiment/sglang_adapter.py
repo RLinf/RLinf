@@ -91,7 +91,7 @@ class SGLangEmbodiedAdapter:
             raise ValueError(f"{cls.__name__} supports evaluation only")
 
     @classmethod
-    def create_weight_target(cls, load_weights, model_path: str):
+    def create_weight_target(cls, load_weights, model_path: str, *, model_config=None):
         """Return a SGLangWeightTarget using the server-local loading callback."""
         raise NotImplementedError(
             f"{cls.__name__} must implement create_weight_target() "
@@ -236,6 +236,17 @@ def _register_builtin_sglang_adapters():
     register_sglang_adapter(
         SupportedModel.COSMOS3.value,
         _build_cosmos3_sglang_adapter,
+        force=True,
+    )
+
+    def _build_gr00t_sglang_adapter():
+        from rlinf.models.embodiment.gr00t.sglang_adapter import GR00TSGLangAdapter
+
+        return GR00TSGLangAdapter
+
+    register_sglang_adapter(
+        SupportedModel.GR00T.value,
+        _build_gr00t_sglang_adapter,
         force=True,
     )
 

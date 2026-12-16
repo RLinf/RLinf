@@ -162,6 +162,20 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
          - **流式 RL 参数**：可通过 ``actor.model.num_action_chunks``、``actor.model.denoising_steps``、``rl_head_config.noise_level`` 与 ``rl_head_config.noise_method``\ （`flow-sde <https://arxiv.org/abs/2505.05470>`__ 或 `flow-noise <https://arxiv.org/abs/2505.22094>`__）调整采样与噪声强度。保持 ``rl_head_config.disable_dropout: True``，避免动作头内的 dropout 干扰对数概率计算。
          - **适配新具身**：GR00T N1.5 通过 ``modality.json``、``DataConfig`` 与 ``embodiment_tag`` 解耦数据集和机器人配置。微调后会生成推理与 RL 必需的 ``experiment_cfg/metadata.json``，详见官方 `微调指南 <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/finetune_new_embodiment.md>`__ 与 `推理示例 <https://github.com/NVIDIA/Isaac-GR00T/blob/main/getting_started/GR00T_inference.ipynb>`__。
 
+   .. tab-item:: GR00T N1.5 (SGLang)
+
+      按照 :doc:`GR00T N1.5 评测指南 <../../evaluations/guides/gr00t_sglang>` 下载 LIBERO-Spatial checkpoint 并安装两个虚拟环境，跳过评测命令。actor 和仿真器使用 ``.venv``，rollout 和会话服务使用 ``.venv-sglang``。两个环境需使用相同版本的 Ray 和同一套 NCCL 库。
+
+      默认用 GPU 0–3 运行 actor，用 GPU 4–7 运行 rollout 和仿真器。在仓库根目录启动训练。
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t_sglang \
+           actor.model.model_path="$PWD/assets/gr00t-spatial" \
+           cluster.node_groups.0.env_configs.0.python_interpreter_path="$PWD/.venv-sglang/bin/python"
+
+      每轮 PPO 更新前，actor 会重新计算采样动作在旧 policy 下的对数概率。查看 ``actor/rollout_train_joint_ratio_gap``，了解 actor 和服务端对同一批动作算出的概率之比偏离 1 有多远。
+
    .. tab-item:: GR00T N1.6
       :sync: gr00t_n1d6
 
