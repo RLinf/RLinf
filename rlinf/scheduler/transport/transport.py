@@ -20,7 +20,7 @@ import itertools
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -605,6 +605,73 @@ class Transport:
         if not async_op and is_accel and self._no_accel_ccl and self._rank != src:
             tensor.copy_(broadcast_tensor, non_blocking=True)
         return work, broadcast_tensor
+
+    @property
+    def max_shm_chunk_bytes(self) -> int:
+        """Return the maximum single-chunk byte size eligible for CPU SHM offload."""
+        cpu_plane = self._cpu_plane
+        if cpu_plane is not None:
+            return cpu_plane.max_shm_chunk_bytes
+        return CPUTensorGroup.DEFAULT_SHM_POOL_BYTES // 2
+
+    def send_cpu_pipelined(
+        self,
+        tensor_iter: Iterable[torch.Tensor],
+        channel_id: int,
+        *,
+        total_count: int,
+        max_inflight: int = 2,
+        sync_ack_last: bool = False,
+    ) -> None:
+        """Stream CPU tensors to peer over P2P channel with pipelined SHM ACKs."""
+        self._validate_channel(channel_id)
+        try:
+            self._cpu_plane.send_channels[channel_id].send_pipelined(
+                tensor_iter,
+                dst_rank=self._peer_rank,
+                total_count=total_count,
+                max_inflight=max_inflight,
+                sync_ack_last=sync_ack_last,
+            )
+        except Exception as exc:
+            self.abort(reason=f"CPU pipelined send failed: {exc}")
+            raise TransportError(
+                f"Transport CPU pipelined send failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during CPU pipelined send: {self._abort_reason}"
+            )
+
+    def broadcast_cpu_pipelined(
+        self,
+        tensor_iter: Iterable[torch.Tensor],
+        channel_id: int,
+        *,
+        dst_rank: int,
+        total_count: int,
+        max_inflight: int = 2,
+        sync_ack_last: bool = False,
+    ) -> None:
+        """Stream CPU tensors to ``dst_rank`` over 2-rank collective channel with pipelined SHM ACKs."""
+        self._validate_channel(channel_id)
+        try:
+            self._cpu_plane.collective_channels[channel_id].send_pipelined(
+                tensor_iter,
+                dst_rank=dst_rank,
+                total_count=total_count,
+                max_inflight=max_inflight,
+                sync_ack_last=sync_ack_last,
+            )
+        except Exception as exc:
+            self.abort(reason=f"CPU pipelined broadcast failed: {exc}")
+            raise TransportError(
+                f"Transport CPU pipelined broadcast failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during CPU pipelined broadcast: {self._abort_reason}"
+            )
 
     def copy_staged_to_accel(
         self, device: str, accel_tensor: torch.Tensor, staged_tensor: torch.Tensor

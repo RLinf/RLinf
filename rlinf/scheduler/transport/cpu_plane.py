@@ -36,7 +36,9 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, ClassVar
@@ -382,6 +384,37 @@ class CPUTensorChannel:
 
         self._run_sync(_op)
 
+    def send_pipelined(
+        self,
+        tensor_iter: Iterable[torch.Tensor],
+        *,
+        dst_rank: int,
+        total_count: int,
+        max_inflight: int = 2,
+        sync_ack_last: bool = False,
+    ) -> None:
+        """Stream a sequence of CPU tensors to ``dst_rank`` with pipelined SHM ACKs.
+
+        Keeps up to ``max_inflight`` SHM descriptors in flight on the underlying
+        FIFO socket so producer staging, SHM memcpy, and receiver draining
+        overlap while preserving wire compatibility with single-tensor recv.
+        """
+        if self._group.world_size <= 1 or total_count <= 0:
+            return
+
+        def _op() -> None:
+            self._group._execute_send_pipelined(
+                tensor_iter,
+                dst_rank=dst_rank,
+                channel_id=self._channel_id,
+                role=self._role,
+                total_count=total_count,
+                max_inflight=max_inflight,
+                sync_ack_last=sync_ack_last,
+            )
+
+        self._run_sync(_op)
+
     def close(self) -> None:
         """Stop the optional async worker thread idempotently."""
         with self._queue_lock:
@@ -394,6 +427,16 @@ class CPUTensorChannel:
             q.put(None)
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
+
+
+@dataclass(slots=True)
+class _PendingSend:
+    """In-flight CPU-plane frame awaiting its receiver 1B ACK."""
+
+    key: tuple[int, int, int]
+    sock: socket.socket
+    shm_pool: SHMBufferPool | None
+    shm_ref: SHMTensorRef | None
 
 
 class CPUTensorGroup:
@@ -1136,7 +1179,12 @@ class CPUTensorGroup:
         with contextlib.suppress(OSError):
             sock.close()
 
-    def _send_raw_view(
+    @property
+    def max_shm_chunk_bytes(self) -> int:
+        """Return the largest single frame size eligible for POSIX SHM offload."""
+        return self._shm_pool_bytes // 2
+
+    def _send_raw_view_begin(
         self,
         mv: memoryview,
         *,
@@ -1144,14 +1192,16 @@ class CPUTensorGroup:
         channel_id: int,
         role: int,
         sync_ack: bool = False,
-    ) -> None:
+        on_shm_full: Callable[[], None] | None = None,
+    ) -> _PendingSend | None:
+        """Write frame header (and payload or SHM descriptor), returning ACK state if needed."""
         key = (dst_rank, channel_id, role)
         sock = self._get_outgoing_socket(dst_rank, channel_id, role)
         nbytes = len(mv)
         # Same-host transfers between 256 KB and half the SHM pool offload data
-        # into POSIX shared memory: write bytes to the sender's pool, send a 20B
-        # descriptor + pool name over UDS, wait for a 1B copy-done ACK, then
-        # release the SHM slot for reuse.
+        # into POSIX shared memory: write bytes to the sender's pool synchronously
+        # (so caller buffers can be reused right after begin returns), then send
+        # a 20B descriptor + pool name over UDS.
         same_host = self._peer_endpoints[dst_rank].get("host_id") == self._host_id
         if (
             same_host
@@ -1162,7 +1212,14 @@ class CPUTensorGroup:
             ref: SHMTensorRef | None = None
             try:
                 shm_pool = self._get_or_create_shm_pool()
-                ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
+                try:
+                    ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
+                except MemoryError:
+                    if on_shm_full is not None:
+                        on_shm_full()
+                        ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
+                    else:
+                        ref = None
             except (MemoryError, OSError):
                 ref = None
             if ref is not None and shm_pool is not None:
@@ -1172,15 +1229,12 @@ class CPUTensorGroup:
                         self._MODE_SHM, 0, len(pool_name_b), nbytes, ref.offset
                     )
                     SocketStreamIO.send_chunks(sock, [hdr, pool_name_b])
-                    ack = bytearray(1)
-                    SocketStreamIO.recv_exact_into(sock, memoryview(ack))
                 except (OSError, TimeoutError, EOFError):
-                    self._evict_outgoing_socket(key, sock)
-                    raise
-                finally:
                     with contextlib.suppress(KeyError, RuntimeError):
                         shm_pool.release(ref)
-                return
+                    self._evict_outgoing_socket(key, sock)
+                    raise
+                return _PendingSend(key=key, sock=sock, shm_pool=shm_pool, shm_ref=ref)
 
         # Inline socket path (small same-host frames < 256 KB, oversized frames
         # > pool/2, or cross-host TCP): gather-write [20B header, raw view].
@@ -1191,12 +1245,90 @@ class CPUTensorGroup:
                 SocketStreamIO.send_chunks(sock, [hdr])
             else:
                 SocketStreamIO.send_chunks(sock, [hdr, mv])
-            if sync_ack:
-                ack = bytearray(1)
-                SocketStreamIO.recv_exact_into(sock, memoryview(ack))
         except (OSError, TimeoutError, EOFError):
             self._evict_outgoing_socket(key, sock)
             raise
+        if sync_ack:
+            return _PendingSend(key=key, sock=sock, shm_pool=None, shm_ref=None)
+        return None
+
+    def _send_raw_view_finish(self, pending: _PendingSend) -> None:
+        """Await the receiver's 1B ACK for ``pending`` and release its SHM slot."""
+        try:
+            ack = bytearray(1)
+            SocketStreamIO.recv_exact_into(pending.sock, memoryview(ack))
+        except (OSError, TimeoutError, EOFError):
+            self._evict_outgoing_socket(pending.key, pending.sock)
+            raise
+        finally:
+            if pending.shm_pool is not None and pending.shm_ref is not None:
+                with contextlib.suppress(KeyError, RuntimeError):
+                    pending.shm_pool.release(pending.shm_ref)
+
+    def _drain_pending_sends(self, pending: deque[_PendingSend]) -> None:
+        """Await ACKs and release SHM slots for every frame in ``pending``."""
+        while pending:
+            self._send_raw_view_finish(pending.popleft())
+
+    def _send_raw_view(
+        self,
+        mv: memoryview,
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+        sync_ack: bool = False,
+    ) -> None:
+        pending = self._send_raw_view_begin(
+            mv,
+            dst_rank=dst_rank,
+            channel_id=channel_id,
+            role=role,
+            sync_ack=sync_ack,
+        )
+        if pending is not None:
+            self._send_raw_view_finish(pending)
+
+    def _execute_send_pipelined(
+        self,
+        tensor_iter: Iterable[torch.Tensor],
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+        total_count: int,
+        max_inflight: int = 2,
+        sync_ack_last: bool = False,
+    ) -> None:
+        """Stream tensors to ``dst_rank`` keeping up to ``max_inflight`` ACKs open."""
+        depth = max(1, int(max_inflight))
+        pending: deque[_PendingSend] = deque()
+        try:
+            for idx, tensor in enumerate(tensor_iter):
+                is_last = idx == total_count - 1
+                owner, mv = self._tensor_raw_view(tensor)
+                try:
+                    entry = self._send_raw_view_begin(
+                        mv,
+                        dst_rank=dst_rank,
+                        channel_id=channel_id,
+                        role=role,
+                        sync_ack=sync_ack_last and is_last,
+                        on_shm_full=lambda: self._drain_pending_sends(pending),
+                    )
+                finally:
+                    del owner
+                if entry is not None:
+                    pending.append(entry)
+                    while len(pending) >= depth:
+                        self._send_raw_view_finish(pending.popleft())
+            self._drain_pending_sends(pending)
+        finally:
+            while pending:
+                entry = pending.popleft()
+                if entry.shm_pool is not None and entry.shm_ref is not None:
+                    with contextlib.suppress(KeyError, RuntimeError):
+                        entry.shm_pool.release(entry.shm_ref)
 
     def _send_to_peer(
         self,

@@ -96,11 +96,13 @@ def iter_named_tensor_buckets(
     for bucket_items in bucket_plan:
         for key, value, transport_dtype in bucket_items:
             tensor = materialize_tensor(value)
-
+            use_non_blocking = tensor.device == bucket_device or (
+                tensor.device.type == "cpu" and tensor.is_pinned()
+            )
             bucket[key] = tensor.to(
                 device=bucket_device,
                 dtype=transport_dtype,
-                non_blocking=False,
+                non_blocking=use_non_blocking,
             )
         yield bucket
         bucket = {}
@@ -108,6 +110,54 @@ def iter_named_tensor_buckets(
     if bucket:
         yield bucket
         bucket = {}
+
+
+def _build_fast_copy_targets(
+    model: torch.nn.Module,
+) -> dict[str, torch.Tensor] | None:
+    """Return a flat parameter/buffer map if ``model`` can bypass ``load_state_dict``.
+
+    Returns ``None`` whenever the model or any submodule overrides
+    ``load_state_dict``, ``_load_from_state_dict``, or ``set_extra_state``,
+    registers load hooks, holds lazy/meta/subclass tensors, or enables
+    PyTorch's swap-tensors conversion mode.
+    """
+    if torch.__future__.get_swap_module_params_on_conversion():
+        return None
+    if type(model).load_state_dict is not torch.nn.Module.load_state_dict:
+        return None
+
+    target_map: dict[str, torch.Tensor] = {}
+    for prefix, mod in model.named_modules(remove_duplicate=False):
+        if type(mod)._load_from_state_dict is not torch.nn.Module._load_from_state_dict:
+            return None
+        if type(mod).set_extra_state is not torch.nn.Module.set_extra_state:
+            return None
+        if mod._load_state_dict_pre_hooks or mod._load_state_dict_post_hooks:
+            return None
+
+        key_prefix = f"{prefix}." if prefix else ""
+        for name, param in mod._parameters.items():
+            if param is None:
+                continue
+            if (
+                torch.nn.parameter.is_lazy(param)
+                or param.is_meta
+                or type(param) not in (torch.Tensor, torch.nn.Parameter)
+            ):
+                return None
+            target_map[f"{key_prefix}{name}"] = param
+        for name, buf in mod._buffers.items():
+            if buf is None or name in mod._non_persistent_buffers_set:
+                continue
+            if (
+                torch.nn.parameter.is_lazy(buf)
+                or buf.is_meta
+                or type(buf) not in (torch.Tensor, torch.nn.Parameter)
+            ):
+                return None
+            target_map[f"{key_prefix}{name}"] = buf
+    return target_map
 
 
 class BucketWeightSyncer(WeightSyncer):
@@ -278,6 +328,69 @@ class BucketWeightSyncer(WeightSyncer):
             await send(bucket)
             del bucket
 
+    @staticmethod
+    def _apply_bucket_fast(
+        model: torch.nn.Module,
+        bucket: dict[str, torch.Tensor],
+        target_map: dict[str, torch.Tensor],
+        pinned_keepalive: list[torch.Tensor],
+        async_sync_devices: set[torch.device],
+    ) -> None:
+        """Copy bucket tensors directly into ``target_map`` without recursive dict walks."""
+        fallback_bucket: dict[str, torch.Tensor] = {}
+        foreach_groups: dict[
+            tuple[torch.device, torch.dtype],
+            tuple[list[torch.Tensor], list[torch.Tensor]],
+        ] = {}
+        with torch.no_grad():
+            for key, value in bucket.items():
+                target = target_map.get(key)
+                if target is None:
+                    continue
+                if (
+                    type(value) not in (torch.Tensor, torch.nn.Parameter)
+                    or value.shape != target.shape
+                ):
+                    fallback_bucket[key] = value
+                    continue
+                same_device = value.device == target.device
+                if (
+                    same_device
+                    and value.dtype == target.dtype
+                    and target.device.type != "cpu"
+                ):
+                    group = foreach_groups.get((target.device, target.dtype))
+                    if group is None:
+                        group = ([], [])
+                        foreach_groups[(target.device, target.dtype)] = group
+                    group[0].append(target)
+                    group[1].append(value)
+                    async_sync_devices.add(target.device)
+                    continue
+                pinned_h2d = (
+                    value.device.type == "cpu"
+                    and value.is_pinned()
+                    and target.device.type != "cpu"
+                )
+                target.copy_(value, non_blocking=(same_device or pinned_h2d))
+                if pinned_h2d:
+                    pinned_keepalive.append(value)
+                    async_sync_devices.add(target.device)
+                elif same_device and target.device.type != "cpu":
+                    async_sync_devices.add(target.device)
+
+            for dsts, srcs in foreach_groups.values():
+                if len(dsts) == 1:
+                    dsts[0].copy_(srcs[0], non_blocking=True)
+                else:
+                    try:
+                        torch._foreach_copy_(dsts, srcs)
+                    except RuntimeError:
+                        for dst, src in zip(dsts, srcs):
+                            dst.copy_(src, non_blocking=True)
+        if fallback_bucket:
+            model.load_state_dict(fallback_bucket, strict=False)
+
     async def apply(self, model: torch.nn.Module, recv: RecvFn) -> int:
         """
         Apply the synchronized weights to the model by receiving buckets of parameters from the sender.
@@ -296,6 +409,8 @@ class BucketWeightSyncer(WeightSyncer):
         applied_version = int(bucket.pop(self._SYNCER_VERSION_KEY).item())
 
         fallback_keepalive: list[torch.Tensor] = []
+        pinned_keepalive: list[torch.Tensor] = []
+        async_sync_devices: set[torch.device] = set()
         current_stream: torch.Stream | None = None
         # NOTE:
         # actually only accel -> accel could return without finishing copy (if non_blocking=False)
@@ -304,13 +419,26 @@ class BucketWeightSyncer(WeightSyncer):
         need_record = (
             self.load_instant and self.bucket_device.type == Worker.torch_device_type
         )
+        fast_targets = _build_fast_copy_targets(model) if self.load_instant else None
+        cpu_buffer: dict[str, torch.Tensor] = {}
 
-        if self.load_instant:
-            model.load_state_dict(bucket, strict=False)
-        else:
-            cpu_buffer: dict[str, torch.Tensor] = {}
-            for key, value in bucket.items():
-                cpu_buffer[key] = value.to("cpu")
+        def _consume_bucket(cur_bucket: dict[str, torch.Tensor]) -> None:
+            if self.load_instant:
+                if fast_targets is not None:
+                    self._apply_bucket_fast(
+                        model,
+                        cur_bucket,
+                        fast_targets,
+                        pinned_keepalive,
+                        async_sync_devices,
+                    )
+                else:
+                    model.load_state_dict(cur_bucket, strict=False)
+            else:
+                for key, value in cur_bucket.items():
+                    cpu_buffer[key] = value.to("cpu")
+
+        _consume_bucket(bucket)
         if need_record:
             current_stream = Worker.torch_platform.current_stream(self.bucket_device)
             fallback_keepalive.extend(tensors_record_stream(bucket.values()))
@@ -318,12 +446,7 @@ class BucketWeightSyncer(WeightSyncer):
 
         for _ in range(total_buckets - 1):
             bucket = await recv()
-            if self.load_instant:
-                model.load_state_dict(bucket, strict=False)
-            else:
-                for key, value in bucket.items():
-                    cpu_buffer[key] = value.to("cpu")
-
+            _consume_bucket(bucket)
             if need_record:
                 fallback_keepalive.extend(tensors_record_stream(bucket.values()))
             del bucket
@@ -335,5 +458,9 @@ class BucketWeightSyncer(WeightSyncer):
         if fallback_keepalive:
             current_stream.synchronize()
             del fallback_keepalive
+        if async_sync_devices:
+            for dev in async_sync_devices:
+                Worker.torch_platform.current_stream(dev).synchronize()
+            del pinned_keepalive
 
         return applied_version

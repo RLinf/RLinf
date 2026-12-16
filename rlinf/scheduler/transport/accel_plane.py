@@ -26,6 +26,7 @@ import logging
 import os
 import threading
 import warnings
+from collections.abc import Iterator
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -285,6 +286,41 @@ class AccelPlane:
             accel.current_stream(device).synchronize()
 
     @classmethod
+    def create_event(cls, device: torch.device) -> Any | None:
+        """Return a new accelerator stream event for ``device``, or ``None`` if unsupported."""
+        if device.type == "cpu":
+            return None
+        mod = cls.torch_platform_for(device.type)
+        if mod is not None:
+            event_cls = getattr(mod, "Event", None)
+            if callable(event_cls):
+                return event_cls()
+        accel = getattr(torch, "accelerator", None)
+        if accel is not None:
+            event_cls = getattr(accel, "Event", None)
+            if callable(event_cls):
+                return event_cls()
+        return None
+
+    @classmethod
+    @contextlib.contextmanager
+    def dedicated_stream(cls, device: torch.device) -> Iterator[None]:
+        """Run body on a fresh non-default accelerator stream for ``device`` when supported."""
+        if device.type == "cpu":
+            yield
+            return
+        mod = cls.torch_platform_for(device.type)
+        stream_cls = getattr(mod, "Stream", None) if mod is not None else None
+        stream_ctx = getattr(mod, "stream", None) if mod is not None else None
+        if not callable(stream_cls) or not callable(stream_ctx):
+            yield
+            return
+        stream = stream_cls(device=device)
+        with stream_ctx(stream):
+            yield
+        stream.synchronize()
+
+    @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:
         """Trigger accelerator IPC handle reclamation when supported by the runtime."""
         dev_type = (
@@ -382,34 +418,38 @@ class AccelPlane:
         }
 
     @classmethod
-    def unpack_ipc_tensor(
+    def _resolve_ipc_device(
+        cls, target_device: torch.device | str | int
+    ) -> torch.device:
+        if isinstance(target_device, int):
+            dev_type = cls.current_device_type() or "cuda"
+            return torch.device(f"{dev_type}:{target_device}")
+        return torch.device(target_device)
+
+    @classmethod
+    @contextlib.contextmanager
+    def open_ipc_tensor(
         cls,
         handle: Any,
         target_device: torch.device | str | int,
-        *,
-        out: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Reconstruct and clone an accelerator tensor from :meth:`pack_ipc_tensor`."""
-        if isinstance(target_device, int):
-            dev_type = cls.current_device_type() or "cuda"
-            dev = torch.device(f"{dev_type}:{target_device}")
-        else:
-            dev = torch.device(target_device)
+    ) -> Iterator[torch.Tensor]:
+        """Yield a temporary view over a remote IPC tensor and drop it on exit.
+
+        Callers must copy any needed bytes out and synchronize ``target_device``
+        before exiting the context so the remote handle can be released safely.
+        """
+        dev = cls._resolve_ipc_device(target_device)
         cls.set_current_device(dev)
 
-        # Path 1: Structured CUDA/ROCm dict handle — rebuild remote tensor view,
-        # copy into receiver-owned storage, sync stream, and drop remote view.
+        # Path 1: Structured CUDA/ROCm dict handle.
         if isinstance(handle, dict) and (
             "storage_handle" in handle or handle.get("empty") is True
         ):
             dtype = BinaryFrameCodec.wire_name_to_dtype(str(handle["dtype"]))
             shape = tuple(int(d) for d in handle["size"])
             if handle.get("empty"):
-                return (
-                    out
-                    if out is not None
-                    else torch.empty(shape, dtype=dtype, device=dev)
-                )
+                yield torch.empty(shape, dtype=dtype, device=dev)
+                return
             if dev.index is not None:
                 local_device_idx = dev.index
             else:
@@ -437,31 +477,49 @@ class AccelPlane:
                 bool(handle["event_sync_required"]),
             )
             try:
-                dest = (
-                    out
-                    if out is not None
-                    else torch.empty(shape, dtype=dtype, device=dev)
-                )
-                dest.copy_(remote_tensor)
-                cls.sync_current_stream(dev)
-                return dest
+                yield remote_tensor
             finally:
                 del remote_tensor
+            return
 
-        # Path 2: Vendor reducer tuple (rebuild_fn, args) — invoke rebuilder,
-        # clone/copy into target_device, sync stream, and release remote view.
+        # Path 2: Vendor reducer tuple (rebuild_fn, args).
         remote_tensor_func, remote_tensor_args = handle
         remote_tensor = remote_tensor_func(*remote_tensor_args)
         try:
+            yield remote_tensor
+        finally:
+            del remote_tensor
+
+    @classmethod
+    def unpack_ipc_tensor(
+        cls,
+        handle: Any,
+        target_device: torch.device | str | int,
+        *,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Reconstruct and clone an accelerator tensor from :meth:`pack_ipc_tensor`."""
+        dev = cls._resolve_ipc_device(target_device)
+        if isinstance(handle, dict) and handle.get("empty") is True:
+            dtype = BinaryFrameCodec.wire_name_to_dtype(str(handle["dtype"]))
+            shape = tuple(int(d) for d in handle["size"])
+            return (
+                out if out is not None else torch.empty(shape, dtype=dtype, device=dev)
+            )
+        with cls.open_ipc_tensor(handle, dev) as remote_tensor:
             if out is not None:
                 out.copy_(remote_tensor)
                 cls.sync_current_stream(dev)
                 return out
-            cloned = remote_tensor.clone().detach().to(dev)
+            if remote_tensor.device == dev:
+                dest = torch.empty(
+                    remote_tensor.shape, dtype=remote_tensor.dtype, device=dev
+                )
+                dest.copy_(remote_tensor)
+            else:
+                dest = remote_tensor.clone().detach().to(dev)
             cls.sync_current_stream(dev)
-            return cloned
-        finally:
-            del remote_tensor
+            return dest
 
     def __init__(
         self,

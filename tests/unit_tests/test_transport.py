@@ -4199,3 +4199,553 @@ def test_http_connection_mid_transfer_send_failure_aborts_cleanly(monkeypatch):
     with pytest.raises(TransportError, match="CUDA IPC send failed"):
         conn._send_accel_list_via_ipc([torch.zeros(4)], comm_id=0)
     assert aborted and "ipc limit" in aborted[0]
+
+
+def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
+    """Chunk planners align/split mixed tensors cleanly and send_pipelined recycles SHM slots."""
+    import threading
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.connection.connection import (
+        _SLAB_ALIGN,
+        _plan_accel_chunks,
+        _plan_byte_stream_chunks,
+    )
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
+    # 1. _plan_accel_chunks: single tensor stays direct; empty omitted; mixed small dtypes align to 16B.
+    assert _plan_accel_chunks([], 1024) == []
+    assert _plan_accel_chunks([((0, 4), torch.float32)], 1024) == []
+    assert _plan_accel_chunks([((8,), torch.float32)], 1024) == [("direct", 0, 32)]
+
+    mixed_specs = [
+        ((3,), torch.bool),  # 3B -> offset 0
+        ((5,), torch.uint8),  # 5B -> offset 16
+        ((0, 2), torch.float32),  # 0B -> skipped
+        ((4096,), torch.float32),  # 16384B > 1024 -> direct
+        ((7,), torch.bfloat16),  # 14B -> offset 32
+        ((4,), torch.int64),  # 32B -> offset 48
+    ]
+    plan = _plan_accel_chunks(mixed_specs, max_chunk_bytes=1024)
+    assert plan[0] == ("direct", 3, 16384)
+    assert len(plan) == 2 and plan[1][0] == "slab"
+    slab_entries = plan[1][1]
+    assert [idx for idx, _, _ in slab_entries] == [0, 1, 4, 5]
+    assert all(off % _SLAB_ALIGN == 0 for _, off, _ in slab_entries)
+
+    # 2. _plan_byte_stream_chunks: oversized tensor spans multiple fixed chunks seamlessly.
+    stream_specs = [
+        ((3,), torch.uint8),
+        ((0,), torch.float32),
+        ((500,), torch.float32),  # 2000B with 512B chunks -> spans 4 chunks
+        ((16,), torch.int64),  # 128B
+    ]
+    stream_chunks = _plan_byte_stream_chunks(stream_specs, chunk_bytes=512)
+    assert all(1 <= c_len <= 512 for c_len, _ in stream_chunks)
+    covered: dict[int, list[tuple[int, int]]] = {0: [], 2: [], 3: []}
+    for c_len, ops in stream_chunks:
+        for t_idx, t_off, c_off, take in ops:
+            assert 0 <= c_off and c_off + take <= c_len
+            covered[t_idx].append((t_off, t_off + take))
+    for t_idx, expected_bytes in ((0, 3), (2, 2000), (3, 128)):
+        pos = 0
+        for start, end in covered[t_idx]:
+            assert start == pos
+            pos = end
+        assert pos == expected_bytes
+
+    # 3. CPUTensorChannel.send_pipelined across 2 threads/groups with real POSIX SHM
+    #    verifying exact payloads across mixed inline+SHM frames and full SHM release.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    payloads = [
+        torch.arange(1024, dtype=torch.float32) + 1.0,  # 4 KB inline
+        torch.arange(128 * 1024, dtype=torch.float32) + 2.0,  # 512 KB SHM
+        torch.arange(256 * 1024, dtype=torch.float32) + 3.0,  # 1 MB SHM
+        torch.arange(192 * 1024, dtype=torch.float32) + 4.0,  # 768 KB SHM
+        torch.arange(256, dtype=torch.uint8),  # 256 B inline (last, sync_ack)
+    ]
+    received: list[torch.Tensor] = []
+    errors: list[BaseException] = []
+
+    def _run_rank(rank: int) -> None:
+        store = dist.TCPStore(
+            "127.0.0.1", port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20)
+        )
+        grp = CPUTensorGroup(
+            store=store,
+            rank=rank,
+            world_size=2,
+            num_channels=1,
+            group_name=f"pipe_shm_{port}",
+            timeout=timedelta(seconds=20),
+        )
+        try:
+            if rank == 0:
+                grp.send_channels[0].send_pipelined(
+                    iter(payloads),
+                    dst_rank=1,
+                    total_count=len(payloads),
+                    max_inflight=2,
+                    sync_ack_last=True,
+                )
+                pool = grp._shm_pool_box[0]
+                assert pool is not None
+                assert len(pool._allocated) == 0, (
+                    f"Expected all SHM slots released after send_pipelined, got {pool._allocated}"
+                )
+            else:
+                for ref in payloads:
+                    buf = torch.empty_like(ref)
+                    grp.recv_channels[0].broadcast(buf, src=0)
+                    received.append(buf)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            grp.close()
+
+    t0 = threading.Thread(target=_run_rank, args=(0,))
+    t1 = threading.Thread(target=_run_rank, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join(timeout=30)
+    t1.join(timeout=30)
+    assert not errors, f"send_pipelined failed: {errors!r}"
+    assert len(received) == len(payloads)
+    for got, exp in zip(received, payloads):
+        assert torch.equal(got, exp)
+
+
+def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
+    """Multi-tensor >32 MB payloads round-trip bit-exact over pipelined CPU-SHM, coalesced CUDA IPC, and concurrent 3-rank broadcast."""
+    if not torch.cuda.is_available():
+        pytest.skip(
+            "CUDA device required for accelerator coalescing and SHM pipeline test."
+        )
+
+    # Subtest A: 2-process non-IPC same-device pipelined flat-slab CPU-SHM (120 mixed tensors + 40 MB oversized tensor)
+    # and native CUDA IPC flat-slab coalescing (120 mixed tensors spanning >64 MB across 2 slabs).
+    worker_2rank = "\n".join(
+        [
+            "import os, sys, torch",
+            "from collections import OrderedDict",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "mode = sys.argv[1]",
+            "rank = int(sys.argv[2])",
+            "port = int(sys.argv[3])",
+            "torch.cuda.set_device(0)",
+            "host_id = SocketStreamIO.get_host_id()",
+            "other_pid = os.getpid() + 1",
+            "accel_type = AcceleratorType.INTEL_GPU if mode == 'non_ipc' else AcceleratorType.NV_GPU",
+            "addr0 = WorkerAddress(f'Coal_{mode}', 0)",
+            "addr1 = WorkerAddress(f'Coal_{mode}', 1)",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addr0.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 1 else os.getpid(), node_rank=0, global_accelerator_ids=(0,), accelerator_type=accel_type, device_uuid='shared-dev-0', address=addr0),",
+            "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), node_rank=0, global_accelerator_ids=(0,), accelerator_type=accel_type, device_uuid='shared-dev-0', address=addr1),",
+            ")",
+            "spec = ConnectionSpec(name=f'coal_{mode}_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
+            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=30))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, require_contiguous=False, local_device=torch.device('cuda:0'))",
+            "try:",
+            "    g = torch.Generator(device='cuda:0').manual_seed(2026)",
+            "    sd = OrderedDict()",
+            "    sd['empty'] = torch.empty((0, 4), dtype=torch.float32, device='cuda:0')",
+            "    sd['flag'] = torch.tensor([True, False, True], dtype=torch.bool, device='cuda:0')",
+            "    sd['u8'] = torch.arange(17, dtype=torch.uint8, device='cuda:0')",
+            "    sd['i64'] = torch.arange(9, dtype=torch.int64, device='cuda:0') * 13",
+            "    sd['noncontig'] = torch.arange(120, dtype=torch.float32, device='cuda:0').view(10, 12).t()",
+            "    # Include a 40 MB tensor (> 32 MB SHM pool half) + 115 medium bf16/fp32 tensors (~75 MB total).",
+            "    sd['oversized'] = torch.randn((10 * 1024 * 1024,), dtype=torch.float32, device='cuda:0', generator=g)",
+            "    for i in range(115):",
+            "        dt = torch.bfloat16 if i % 2 == 0 else torch.float32",
+            "        sd[f'layer.{i}.w'] = torch.randn((256, 512), dtype=dt, device='cuda:0', generator=g)",
+            "    oversized_ref = sd['oversized'] * 2.0",
+            "    if rank == 0:",
+            "        conn.send(sd)",
+            "        conn.send_tensor(oversized_ref)",
+            "        conn.broadcast(sd, src_addr=addr0)",
+            "    else:",
+            "        rx = conn.recv()",
+            "        assert list(rx.keys()) == list(sd.keys())",
+            "        for k, exp in sd.items():",
+            "            assert rx[k].device == torch.device('cuda:0') and rx[k].dtype == exp.dtype and rx[k].shape == exp.shape",
+            "            assert torch.equal(rx[k], exp), f'{mode} P2P mismatch on {k}'",
+            "        dst_oversized = torch.empty_like(oversized_ref)",
+            "        conn.recv_tensor(dst_oversized)",
+            "        assert torch.equal(dst_oversized, oversized_ref)",
+            "        bc = conn.broadcast(None, src_addr=addr0)",
+            "        for k, exp in sd.items():",
+            "            assert torch.equal(bc[k], exp), f'{mode} bcast mismatch on {k}'",
+            "    print(f'COAL_{mode}_OK_{rank}')",
+            "finally:",
+            "    conn.close()",
+        ]
+    )
+
+    for mode in ("non_ipc", "cuda_ipc"):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_2rank, mode, str(r), str(port)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for r in (0, 1)
+        ]
+        try:
+            outs = [p.communicate(timeout=60) for p in procs]
+            for r, (out, err) in enumerate(outs):
+                assert procs[r].returncode == 0, (
+                    f"{mode} rank {r} failed rc={procs[r].returncode}\n{out}\n{err}"
+                )
+                assert f"COAL_{mode}_OK_{r}" in out
+        finally:
+            _cleanup_procs(procs)
+
+    # Subtest B: 3-rank concurrent same-GPU IPC + cross-GPU NCCL coalesced broadcast (requires >=2 GPUs).
+    if torch.cuda.device_count() < 2:
+        return
+
+    worker_3rank = "\n".join(
+        [
+            "import os, sys, torch",
+            "from collections import OrderedDict",
+            "from datetime import timedelta",
+            "import torch.distributed as dist",
+            "from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress",
+            "from rlinf.scheduler.hardware import AcceleratorType",
+            "from rlinf.scheduler.transport.cpu_plane import SocketStreamIO",
+            "rank = int(sys.argv[1])",
+            "port = int(sys.argv[2])",
+            "sub_port_ipc = int(sys.argv[3])",
+            "sub_port_ccl = int(sys.argv[4])",
+            "dev_idx = 0 if rank in (0, 1) else 1",
+            "torch.cuda.set_device(dev_idx)",
+            "dev = torch.device(f'cuda:{dev_idx}')",
+            "host_id = SocketStreamIO.get_host_id()",
+            "addrs = [WorkerAddress('FanOut', i) for i in range(3)]",
+            "peers = (",
+            "    PeerSpec(rank=0, name=addrs[0].get_name(), ip='127.0.0.1', host_id=host_id, pid=1000, node_rank=0, global_accelerator_ids=(0,), accelerator_type=AcceleratorType.NV_GPU, device_uuid='dev-0', address=addrs[0]),",
+            "    PeerSpec(rank=1, name=addrs[1].get_name(), ip='127.0.0.1', host_id=host_id, pid=1001, node_rank=0, global_accelerator_ids=(0,), accelerator_type=AcceleratorType.NV_GPU, device_uuid='dev-0', address=addrs[1]),",
+            "    PeerSpec(rank=2, name=addrs[2].get_name(), ip='127.0.0.1', host_id=host_id, pid=1002, node_rank=0, global_accelerator_ids=(1,), accelerator_type=AcceleratorType.NV_GPU, device_uuid='dev-1', address=addrs[2]),",
+            ")",
+            "created_subs = []",
+            "def sub_factory(sub_addrs, *, name, start_work_queues=False):",
+            "    sub_ranks = [addrs.index(a) for a in sub_addrs]",
+            "    sub_rank = sub_ranks.index(rank)",
+            "    sub_peers = tuple(PeerSpec(rank=i, name=peers[r].name, ip=peers[r].ip, host_id=peers[r].host_id, pid=peers[r].pid, node_rank=0, global_accelerator_ids=peers[r].global_accelerator_ids, accelerator_type=AcceleratorType.NV_GPU, device_uuid=peers[r].device_uuid, address=peers[r].address) for i, r in enumerate(sub_ranks))",
+            "    use_port = sub_port_ipc if sub_ranks == [0, 1] else sub_port_ccl",
+            "    sub_spec = ConnectionSpec(name=name, peers=sub_peers, master_addr='127.0.0.1', master_port=use_port)",
+            "    sub_store = dist.TCPStore('127.0.0.1', use_port, len(sub_ranks), is_master=(sub_rank == 0), timeout=timedelta(seconds=30))",
+            "    sub_c = Connection(sub_spec, rank=sub_rank, store=sub_store, start_work_queues=start_work_queues, local_device=dev)",
+            "    created_subs.append(sub_c)",
+            "    return sub_c",
+            "spec = ConnectionSpec(name=f'fanout3_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
+            "store = dist.TCPStore('127.0.0.1', port, 3, is_master=(rank == 0), timeout=timedelta(seconds=30))",
+            "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=dev, sub_connection_factory=sub_factory)",
+            "try:",
+            "    g = torch.Generator(device=dev).manual_seed(777)",
+            "    expected = OrderedDict()",
+            "    expected['empty'] = torch.empty((0, 3), dtype=torch.float32, device=dev)",
+            "    for i in range(96):",
+            "        dt = torch.bfloat16 if i % 2 == 0 else torch.float32",
+            "        expected[f'p.{i}'] = torch.randn((256, 512), dtype=dt, device=dev, generator=g)",
+            "    expected['cpu_meta'] = torch.arange(8, dtype=torch.int64)",
+            "    out = conn.broadcast(expected if rank == 0 else None, src_addr=addrs[0])",
+            "    assert list(out.keys()) == list(expected.keys())",
+            "    for k, exp in expected.items():",
+            "        if k == 'cpu_meta':",
+            "            assert out[k].is_cpu and torch.equal(out[k], exp)",
+            "        else:",
+            "            assert out[k].device == dev and torch.equal(out[k], exp), f'rank {rank} mismatch on {k}'",
+            "    print(f'FANOUT3_OK_{rank}')",
+            "finally:",
+            "    for sc in created_subs:",
+            "        sc.close()",
+            "    conn.close()",
+        ]
+    )
+    ports = []
+    for _ in range(3):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            ports.append(int(s.getsockname()[1]))
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", worker_3rank, str(r), *(str(p) for p in ports)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for r in (0, 1, 2)
+    ]
+    try:
+        outs = [p.communicate(timeout=60) for p in procs]
+        for r, (out, err) in enumerate(outs):
+            assert procs[r].returncode == 0, (
+                f"3-rank fanout rank {r} failed rc={procs[r].returncode}\n{out}\n{err}"
+            )
+            assert f"FANOUT3_OK_{r}" in out
+    finally:
+        _cleanup_procs(procs)
+
+
+def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypatch):
+    """AscendIpcRuntime manages persistent slabs, copies D2D, falls back cleanly on container import rejection, and honors close order."""
+    import ctypes
+    import threading
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
+    from rlinf.scheduler.connection import connection as conn_mod
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    class _FakeAscendCLLib:
+        """In-process CPU-memory fake of libascendcl.so aclrtIpcMem* C ABI."""
+
+        def __init__(self, *, fail_import: bool = False, fail_set_pid: bool = False):
+            self.fail_import = fail_import
+            self.fail_set_pid = fail_set_pid
+            self.allocs: dict[int, ctypes.Array] = {}
+            self.exported: dict[bytes, tuple[int, int]] = {}
+            self.imported: set[bytes] = set()
+            self.events: list[tuple[str, Any]] = []
+            self._next_id = 0
+            self._lock = threading.Lock()
+
+        def aclrtMalloc(self, dev_ptr_ref, size, _policy):
+            with self._lock:
+                buf = (ctypes.c_ubyte * int(size))()
+                addr = ctypes.addressof(buf)
+                self.allocs[addr] = buf
+                dev_ptr_ref._obj.value = addr
+                self.events.append(("malloc", addr))
+            return 0
+
+        def aclrtFree(self, dev_ptr):
+            addr = int(dev_ptr.value)
+            with self._lock:
+                # Exporter must not free while an importer still holds a key to this ptr.
+                assert all(
+                    not (k in self.imported and p == addr)
+                    for k, (p, _) in self.exported.items()
+                ), "aclrtFree called before importer closed IPC key"
+                self.allocs.pop(addr)
+                self.events.append(("free", addr))
+            return 0
+
+        def aclrtIpcMemGetExportKey(self, dev_ptr, size, key_buf, key_len, flag):
+            with self._lock:
+                self._next_id += 1
+                key = f"ascend-ipc-key-{self._next_id}-f{int(flag)}".encode("ascii")
+                assert len(key) < int(key_len)
+                key_buf.value = key
+                self.exported[key] = (int(dev_ptr.value), int(size))
+                self.events.append(("export", key))
+            return 0
+
+        def aclrtIpcMemSetImportPid(self, key_buf, pid_arr, num):
+            self.events.append(
+                ("set_pid", (bytes(key_buf.value), int(pid_arr[0]), int(num)))
+            )
+            return 507001 if self.fail_set_pid else 0
+
+        def aclrtIpcMemImportByKey(self, dev_ptr_ref, key, _flags):
+            key_b = bytes(key)
+            with self._lock:
+                if self.fail_import:
+                    self.events.append(("import_fail", key_b))
+                    return 507002
+                addr, _ = self.exported[key_b]
+                self.imported.add(key_b)
+                dev_ptr_ref._obj.value = addr
+                self.events.append(("import", key_b))
+            return 0
+
+        def aclrtIpcMemClose(self, key):
+            key_b = bytes(key)
+            with self._lock:
+                if key_b in self.imported:
+                    self.imported.remove(key_b)
+                    self.events.append(("close_rx", key_b))
+                else:
+                    self.exported.pop(key_b, None)
+                    self.events.append(("close_tx", key_b))
+            return 0
+
+        def aclrtMemcpyAsync(self, dst_ptr, dst_max, src_ptr, count, kind, _stream):
+            assert int(kind) == AscendIpcRuntime.ACL_MEMCPY_DEVICE_TO_DEVICE
+            assert int(count) <= int(dst_max)
+            ctypes.memmove(int(dst_ptr.value), int(src_ptr.value), int(count))
+            return 0
+
+        def aclrtSynchronizeStream(self, _stream):
+            return 0
+
+        def aclrtDeviceGetBareTgid(self, pid_ref):
+            pid_ref._obj.value = 42424
+            return 0
+
+    # 1. Direct AscendIpcRuntime unit checks: PID whitelisting & fallback to flag=1.
+    lib_fallback = _FakeAscendCLLib(fail_set_pid=True)
+    rt_fb = AscendIpcRuntime(
+        lib_fallback, stream_provider=lambda _d: 1, device_setter=lambda _d: None
+    )
+    assert rt_fb.get_peer_pid() == 42424
+    ptr, key = rt_fb.alloc_exported_slab(4096, torch.device("cpu"), peer_pid=9999)
+    assert key.endswith(b"-f1")
+    rt_fb.free_exported_slab(ptr, key)
+    assert len(lib_fallback.allocs) == 0
+
+    # 2. Full Connection P2P round-trip using persistent double-buffered slabs
+    #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
+    def _run_pair(fake_lib: _FakeAscendCLLib, expect_disabled: bool) -> None:
+        rt = AscendIpcRuntime(
+            fake_lib, stream_provider=lambda _d: 1, device_setter=lambda _d: None
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(conn_mod, "_DEVICE_IPC_SLAB_BYTES", 4096)
+            mp.setattr(
+                AcceleratorUtil,
+                "get_device_ipc_runtime",
+                staticmethod(lambda _t: rt),
+            )
+            mp.setattr(
+                AcceleratorUtil,
+                "supports_tensor_ipc",
+                staticmethod(lambda _t: False),
+            )
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+
+            host_id = SocketStreamIO.get_host_id()
+            addr0 = WorkerAddress("AscendIpc", 0)
+            addr1 = WorkerAddress("AscendIpc", 1)
+            peers = (
+                PeerSpec(
+                    rank=0,
+                    name=addr0.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=1111,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=addr0,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name=addr1.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=2222,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=addr1,
+                ),
+            )
+            spec = ConnectionSpec(
+                name=f"ascend_ipc_{port}",
+                peers=peers,
+                master_addr="127.0.0.1",
+                master_port=port,
+            )
+
+            # Spans 4 chunks of 4 KB + small mixed dtypes + 0-byte + non-contiguous tensor.
+            tensors_step1 = [
+                torch.empty((0, 2), dtype=torch.float32),
+                torch.tensor([True, False, True], dtype=torch.bool),
+                torch.arange(3500, dtype=torch.float32),  # 14 KB (> 3 x 4 KB slabs)
+                torch.arange(60, dtype=torch.float32).view(5, 12).t(),  # non-contiguous
+            ]
+            tensors_step2 = [
+                torch.arange(1800, dtype=torch.int64) * 3,
+                torch.linspace(-1.0, 1.0, 512, dtype=torch.bfloat16),
+            ]
+            conns: dict[int, Connection] = {}
+            rx_steps: list[list[torch.Tensor]] = []
+            errs: list[BaseException] = []
+
+            def _worker(rank: int) -> None:
+                store = dist.TCPStore(
+                    "127.0.0.1",
+                    port,
+                    2,
+                    is_master=(rank == 0),
+                    timeout=timedelta(seconds=20),
+                )
+                c = Connection(
+                    spec,
+                    rank=rank,
+                    store=store,
+                    start_work_queues=False,
+                    local_device=torch.device("cpu"),
+                )
+                conns[rank] = c
+                try:
+                    if rank == 0:
+                        c._send_accel_list_via_ipc(tensors_step1, comm_id=0)
+                        c._send_accel_list_via_ipc(tensors_step2, comm_id=1)
+                    else:
+                        out1 = c._recv_accel_list_via_ipc(
+                            torch.device("cpu"), comm_id=0
+                        )
+                        out2 = [torch.empty_like(t) for t in tensors_step2]
+                        c._recv_accel_list_via_ipc(
+                            torch.device("cpu"), comm_id=1, out_tensors=out2
+                        )
+                        rx_steps.extend([out1, out2])
+                except BaseException as exc:
+                    errs.append(exc)
+
+            t0 = threading.Thread(target=_worker, args=(0,))
+            t1 = threading.Thread(target=_worker, args=(1,))
+            t0.start()
+            t1.start()
+            t0.join(timeout=20)
+            t1.join(timeout=20)
+            try:
+                assert not errs, f"Ascend IPC transfer failed: {errs!r}"
+                assert len(rx_steps) == 2
+                for exp_list, got_list in zip((tensors_step1, tensors_step2), rx_steps):
+                    assert len(got_list) == len(exp_list)
+                    for exp, got in zip(exp_list, got_list):
+                        assert got.dtype == exp.dtype and got.shape == exp.shape
+                        assert torch.equal(got, exp)
+
+                assert conns[0]._device_ipc_slab_disabled is expect_disabled
+                assert conns[1]._device_ipc_slab_disabled is expect_disabled
+                if not expect_disabled:
+                    # Persistent slabs allocated exactly once (2 slabs) and reused on step 2.
+                    malloc_count = sum(1 for ev, _ in fake_lib.events if ev == "malloc")
+                    import_count = sum(1 for ev, _ in fake_lib.events if ev == "import")
+                    assert malloc_count == 2 and import_count == 2
+            finally:
+                # Close importer (rank 1) before exporter (rank 0) to mirror CANN lifecycle.
+                if 1 in conns:
+                    conns[1].close()
+                if 0 in conns:
+                    conns[0].close()
+            assert len(fake_lib.allocs) == 0, (
+                f"Leaked device IPC slabs after close: {fake_lib.allocs}"
+            )
+            assert len(fake_lib.imported) == 0
+
+    _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
+    _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
