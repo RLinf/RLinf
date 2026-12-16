@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,21 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Asynchronous work handles and peer communication errors."""
+
 import asyncio
 import itertools
+import logging
+import sys
 import threading
 import time
 import traceback
 from concurrent.futures import Future as ConcurrentFuture
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Optional, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, overload
 
-import ray.actor
 import torch.distributed as dist
 from torch.futures import Future
 
 from ..trace import emit_scheduler_trace
-from ..worker import Worker
+
+if TYPE_CHECKING:
+    import ray
+    import ray.actor
 
 
 class AsyncWorkRetryInterrupted(RuntimeError):
@@ -38,7 +44,7 @@ def _clear_exception_frames(exc: BaseException) -> None:
 
     ``torch.futures.Future`` does not participate in Python's cyclic GC, so a
     traceback stored inside it pins every frame local on the failing call stack
-    (including ``ProcessGroupGloo`` sockets and tensors) for the process lifetime.
+    (including sockets and tensors) for the process lifetime.
     """
     seen: set[int] = set()
     stack: list[BaseException | None] = [exc]
@@ -61,44 +67,39 @@ def _clear_exception_frames(exc: BaseException) -> None:
         stack.append(cur.__context__)
 
 
-async def _await_torch_future(future: Future) -> None:
-    """Wait for a torch Future without occupying an executor thread.
-
-    A run_in_executor(None, future.wait) submission parks one default-executor
-    thread per pending wait, so more concurrent waits than pool threads
-    serialize even when their futures are already done.
-    """
-    if future.done():
-        return
-    loop = asyncio.get_running_loop()
-    waiter = loop.create_future()
-
-    def _wake(_fut: Future) -> None:
-        # Runs in the thread completing the future. The loop may already be
-        # closed at shutdown; nobody is waiting then.
-        try:
-            loop.call_soon_threadsafe(lambda: waiter.done() or waiter.set_result(None))
-        except RuntimeError:
-            pass
-
-    future.add_done_callback(_wake)
-    await waiter
+def _get_worker_logger() -> logging.Logger:
+    """Return ``Worker.logger`` when loaded without eagerly importing Ray."""
+    worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
+    if worker_mod is not None:
+        return worker_mod.Worker.logger
+    return logging.getLogger(__name__)
 
 
 class PeerCommunicationError(RuntimeError):
-    """A collective direction failed earlier, so its later operations do not run.
-
-    One direction of a collective group (send or recv) has one failure state,
-    shared by every pool queue of that direction: the exception of the first
-    operation that failed there. Every later operation of that direction
-    raises this error, chained to that first exception, instead of running.
-    The data stream of a failed direction may have lost messages, so later
-    receives on it cannot be trusted either.
-    """
+    """A connection direction failed earlier, so its later operations do not run."""
 
 
 class AsyncWork:
     """Base class for asynchronous work."""
+
+    @staticmethod
+    async def _await_torch_future(future: Future) -> None:
+        """Wait for a torch Future without occupying an executor thread."""
+        if future.done():
+            return
+        loop = asyncio.get_running_loop()
+        waiter = loop.create_future()
+
+        def _wake(_fut: Future) -> None:
+            try:
+                loop.call_soon_threadsafe(
+                    lambda: waiter.done() or waiter.set_result(None)
+                )
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(_wake)
+        await waiter
 
     @overload
     async def async_wait(self) -> Any:
@@ -110,7 +111,7 @@ class AsyncWork:
 
     @overload
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        raise NotImplementedError("AsyncWork must implement wait method")
+        raise NotImplementedError("AsyncWork must implement then method")
 
     @overload
     def done(self):
@@ -131,7 +132,7 @@ class AsyncWork:
 
 
 class AsyncFuncWork(AsyncWork):
-    """Async work class for chaining callback function."""
+    """Async work class for chaining callback functions."""
 
     def __init__(
         self,
@@ -187,26 +188,24 @@ class AsyncFuncWork(AsyncWork):
         self._done = Future()
         self._settle_lock = threading.Lock()
         self._settled = False
+        self._wq_traced = False
+        self._accel_device_index: Optional[int] = None
+        self._torch_platform: Any = None
         self._result = None
         self._next_work = None
         self._cuda_event = None
-        self._exec_time = None  # Time spent in the function execution
-        self._perf_time = None  # Time set externally
+        self._exec_time = None
+        self._perf_time = None
 
     @property
     def time(self) -> float:
         """Get the performance time of the function."""
         if self._perf_time is not None:
             return self._perf_time
-        else:
-            return self._exec_time
+        return self._exec_time
 
     def add_perf_time(self, perf_time: float):
-        """Accumulate ``perf_time`` into the work's payload-transfer time.
-
-        Used by collective payload-tracking helpers that may fire multiple times
-        per work (e.g. dataclass sends that ship a tensor list and a skeleton).
-        """
+        """Accumulate ``perf_time`` into the work's payload-transfer time."""
         if self._perf_time is None:
             self._perf_time = perf_time
         else:
@@ -222,9 +221,6 @@ class AsyncFuncWork(AsyncWork):
         """
         start = time.perf_counter()
         if future is not None:
-            # A work chained with then() is called with the previous step's
-            # done future; when that step failed, this one has no input to
-            # work on.
             try:
                 future.wait()
             except Exception as exc:
@@ -248,9 +244,6 @@ class AsyncFuncWork(AsyncWork):
             self._fail_done(exc)
             return
         if isinstance(self._result, AsyncWork):
-            # If the result is another AsyncWork, find the last work in the
-            # chain and complete only after all of them are done; an error
-            # anywhere in the chain reaches this work's waiter.
             last_work_in_chain = self._result.get_last_work()
             last_work_in_chain.add_done_callback(
                 lambda _: self._complete_after_chain(last_work_in_chain)
@@ -281,11 +274,6 @@ class AsyncFuncWork(AsyncWork):
         return True
 
     def _complete_after_chain(self, last_work: "AsyncWork") -> None:
-        """Complete this work once the AsyncWork it returned has finished.
-
-        Registered with add_done_callback, so it also runs when the chain
-        failed and passes that failure on to this work's waiters.
-        """
         try:
             last_work.wait()
         except Exception as exc:
@@ -294,19 +282,7 @@ class AsyncFuncWork(AsyncWork):
             self._complete_done()
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        """Set a callback function to be called when the work is completed.
-
-        A work chained with then() does not run its function when the work
-        before it failed; it passes the exception on.
-
-        Args:
-            func (Callable): The function to call when the work is completed. Currently doesn't support return values.
-            *args: Positional arguments to pass to the function.
-            **kwargs: Keyword arguments to pass to the function.
-
-        """
-        # NOTE: If the _done flag is already set, the next work will be executed in the current thread
-        # Do not make any assumptions about which thread the next work will be executed
+        """Register a callback to run after this work succeeds."""
         next_work = AsyncFuncWork(func, *args, **kwargs)
         self._next_work = next_work
         self._done.then(next_work)
@@ -325,7 +301,7 @@ class AsyncFuncWork(AsyncWork):
         return True
 
     def _reset_for_retry(self) -> None:
-        """Reset transient state so the work can be executed again."""
+        """Reset transient execution state while preserving chained ``.then()`` work."""
         self._result = None
         self._cuda_event = None
 
@@ -343,12 +319,18 @@ class AsyncFuncWork(AsyncWork):
         else:
             self._result = func(*args, **kwargs)
         self._exec_time = time.perf_counter() - start
-        if (
-            Worker.current_worker is not None
-            and Worker.current_worker.has_accelerator
-            and Worker.torch_platform.is_initialized()
-        ):
-            self._cuda_event = Worker.torch_platform.Event()
+        platform = self._torch_platform
+        if platform is None:
+            worker_mod = sys.modules.get("rlinf.scheduler.worker.worker")
+            if worker_mod is not None:
+                worker_cls = worker_mod.Worker
+                if (
+                    worker_cls.current_worker is not None
+                    and worker_cls.current_worker.has_accelerator
+                ):
+                    platform = worker_cls.torch_platform
+        if platform is not None and platform.is_initialized():
+            self._cuda_event = platform.Event()
             self._cuda_event.record()
         return self._result
 
@@ -377,7 +359,7 @@ class AsyncFuncWork(AsyncWork):
 
                 retry_count += 1
                 elapsed_s = time.monotonic() - start_time
-                retry_logger = Worker.logger
+                retry_logger = _get_worker_logger()
                 if retry_count == 1 or (
                     next_warn_after_s is not None and elapsed_s >= next_warn_after_s
                 ):
@@ -404,48 +386,28 @@ class AsyncFuncWork(AsyncWork):
                 time.sleep(self._retry_time)
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
-        """Call ``func`` when this work completes, whether it succeeded or failed.
-
-        Unlike :meth:`then`, the callback also runs after a failure, so it can
-        pass the error on. It is called with this work's done future; calling
-        ``wait()`` on that future raises the work's exception. It runs in the
-        thread that completes the work.
-        """
+        """Call ``func`` when this work completes, whether it succeeded or failed."""
         self._done.add_done_callback(func)
 
     async def async_wait(self):
-        """Async wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Async wait for the work to complete."""
         if not self._done.done():
-            await _await_torch_future(self._done)
-        # Waiting above does not read the future; this raises when the work
-        # failed, as wait() does.
+            await AsyncWork._await_torch_future(self._done)
         self._done.wait()
         if self._cuda_event is not None:
             self._cuda_event.wait()
         result = self._result
         if isinstance(result, AsyncWork):
-            # If the result is another AsyncWork, wait for it to complete
             return result.wait()
         return result
 
     def wait(self):
-        """Wait for the work to complete.
-
-        Returns:
-            Any: The result of the work if applicable, otherwise None.
-
-        """
+        """Wait for the work to complete."""
         self._done.wait()
         if self._cuda_event is not None:
             self._cuda_event.wait()
         result = self._result
         if isinstance(result, AsyncWork):
-            # If the result is another AsyncWork, wait for it to complete
             return result.wait()
         return result
 
@@ -459,89 +421,77 @@ class AsyncFuncWork(AsyncWork):
 
 
 class AsyncCollWork(AsyncWork):
-    """Wrapper for dist.Work to allow asyncio-like awaitables."""
+    """Wrapper for ``dist.Work`` / ``SocketDistWork`` handles."""
 
     def __init__(
         self,
         works: list[dist.Work] | dist.Work,
-        mc_group: Any = None,
+        transport: Any = None,
         sync_device: Any = None,
     ):
-        """Initialize the AsyncCollWork with a list of dist.Work objects.
+        """Initialize the AsyncCollWork with one or more underlying work handles.
 
         Args:
-            works (List[dist.Work]): The list of dist.Work objects to wrap.
-            mc_group (Any): Optional owning MultiChannelProcessGroup used to
-                detect out-of-band aborts after ``work.wait()``.
-            sync_device (Any): Optional accelerator device whose current stream
-                must be synchronized in ``wait()`` before checking abort state.
-
+            works: One or more ``dist.Work`` / ``SocketDistWork`` handles.
+            transport: Optional owning :class:`Transport` used to detect
+                out-of-band aborts after ``work.wait()``.
+            sync_device: Optional accelerator device whose current stream must
+                be synchronized in ``wait()`` before checking abort state.
         """
         super().__init__()
         if not isinstance(works, list):
             works = [works]
         self._works = works
-        self._mc_group = mc_group
+        self._transport = transport
         self._sync_device = sync_device
         self._next_work = None
         self._futures = [work.get_future() for work in works]
 
     async def async_wait(self):
         """Async wait for the work to complete."""
-        # Keep the executor wait: NCCL work.wait() only synchronizes the
-        # current stream with the work's completion, which is not equivalent
-        # to the completion of work.get_future().
         await asyncio.get_event_loop().run_in_executor(None, self.wait)
 
     def wait(self):
         """Wait for the work to complete."""
-        from .multi_channel_pg import MCProcessGroupError
+        from ..transport import AccelPlane, TransportError
 
         try:
             for work in self._works:
                 work.wait()
             if self._sync_device is not None:
-                Worker.torch_platform.current_stream(self._sync_device).synchronize()
-        except MCProcessGroupError:
+                AccelPlane.sync_current_stream(self._sync_device)
+        except TransportError:
             raise
         except Exception as error:
-            if self._mc_group is not None:
-                self._mc_group.abort(reason=f"async collective failed: {error}")
-            raise MCProcessGroupError(
-                f"Async collective work failed: {error}"
-            ) from error
-        if self._mc_group is not None and self._mc_group.is_aborted:
-            raise MCProcessGroupError(
-                f"Async collective work aborted: {self._mc_group.abort_reason or 'peer dead'}"
+            if self._transport is not None:
+                self._transport.abort(reason=f"async collective failed: {error}")
+            raise TransportError(f"Async collective work failed: {error}") from error
+        if self._transport is not None and self._transport.is_aborted:
+            raise TransportError(
+                f"Async collective work aborted: {self._transport.abort_reason or 'peer dead'}"
             )
 
     def then(self, func: Callable, *args, **kwargs) -> "AsyncFuncWork":
-        """Set a callback function to be called when the work is completed.
+        """Register a callback to run after this work succeeds.
 
-        Enforces the same stream sync, abort check, and ``MCProcessGroupError``
+        Enforces the same stream sync, abort check, and ``TransportError``
         wrapping as :meth:`wait` before invoking ``func``.
-
-        Args:
-            func (Callable): The function to call when the work is completed. Currently doesn't support return values.
-            *args: Positional arguments to pass to the function.
-            **kwargs: Keyword arguments to pass to the function.
-
         """
         assert len(self._works) == 1, "then() does not support multiple works"
         coll_future = self._futures[0]
 
         def _run_after_coll(*f_args, **f_kwargs):
-            from .multi_channel_pg import MCProcessGroupError
+            from ..transport import TransportError
 
             try:
                 coll_future.wait()
                 self.wait()
-            except MCProcessGroupError:
+            except TransportError:
                 raise
             except Exception as error:
-                if self._mc_group is not None:
-                    self._mc_group.abort(reason=f"async collective failed: {error}")
-                raise MCProcessGroupError(
+                if self._transport is not None:
+                    self._transport.abort(reason=f"async collective failed: {error}")
+                raise TransportError(
                     f"Async collective work failed: {error}"
                 ) from error
             return func(*f_args, **f_kwargs)
@@ -552,13 +502,7 @@ class AsyncCollWork(AsyncWork):
         return next_work
 
     def add_done_callback(self, func: Callable[[Future], None]) -> None:
-        """Call ``func`` when this work completes, whether it succeeded or failed.
-
-        Unlike :meth:`then`, the callback also runs after a failure, so it can
-        pass the error on. It is called with the future of its collective;
-        calling ``wait()`` on that future raises the work's exception. It runs
-        in the thread that completes the work.
-        """
+        """Call ``func`` when this work completes, whether it succeeded or failed."""
         assert len(self._works) == 1, (
             "add_done_callback() does not support multiple works"
         )
@@ -576,7 +520,11 @@ class AsyncCollWork(AsyncWork):
         """Combine two AsyncCollWork objects."""
         if other is None:
             return self
-        return AsyncCollWork(self._works + other._works)
+        return AsyncCollWork(
+            self._works + other._works,
+            transport=self._transport or other._transport,
+            sync_device=self._sync_device or other._sync_device,
+        )
 
 
 class AsyncChannelWork(AsyncWork):
@@ -621,10 +569,10 @@ class AsyncChannelWork(AsyncWork):
         self,
         channel_name: str,
         channel_key: str,
-        channel_actor: ray.actor.ActorHandle,
+        channel_actor: "ray.actor.ActorHandle",
         method: str,
         *args,
-        channel_actor_getter: Optional[Callable[[], ray.actor.ActorHandle]] = None,
+        channel_actor_getter: Optional[Callable[[], "ray.actor.ActorHandle"]] = None,
         on_execute: Optional[Callable[["AsyncChannelWork"], None]] = None,
         retry_interval_s: float = 1.0,
         ordered: bool = True,
@@ -701,7 +649,9 @@ class AsyncChannelWork(AsyncWork):
         """Return whether a channel RPC should be retried after refreshing actors."""
         message = str(error)
         return (
-            isinstance(error, ray.exceptions.ActorDiedError)
+            (ray_mod := sys.modules.get("ray")) is not None
+            and hasattr(ray_mod, "exceptions")
+            and isinstance(error, ray_mod.exceptions.ActorDiedError)
             or "ActorDiedError" in message
             or "Can't find actor" in message
             or "Failed to look up actor" in message
@@ -812,7 +762,7 @@ class AsyncChannelWork(AsyncWork):
             self._settle_exception(error)
             return
 
-        Worker.logger.warning(
+        _get_worker_logger().warning(
             f"Channel work {self._method} on {self._channel_key} failed with "
             f"{error}; refreshing channel worker and retrying."
         )
@@ -898,7 +848,7 @@ class AsyncChannelWork(AsyncWork):
 
         """
         if not self._future.done():
-            await _await_torch_future(self._future)
+            await AsyncWork._await_torch_future(self._future)
         return self._future.value()
 
     def wait(self):
@@ -960,7 +910,7 @@ class AsyncChannelCommWork(AsyncWork):
         exc: Exception,
         peer: tuple[str, int],
         query_id: int = 0,
-        channel_actor: Optional[ray.actor.ActorHandle] = None,
+        channel_actor: Optional["ray.actor.ActorHandle"] = None,
     ) -> "AsyncChannelCommWork":
         """Build an already-failed work without issuing a remote call or recv."""
         work = cls.__new__(cls)
@@ -977,7 +927,7 @@ class AsyncChannelCommWork(AsyncWork):
         self,
         async_comm_work: AsyncWork,
         query_id: int,
-        channel_actor: ray.actor.ActorHandle,
+        channel_actor: "ray.actor.ActorHandle",
         peer: tuple[str, int],
         call_future: Optional[ConcurrentFuture] = None,
         request_work: Optional[AsyncWork] = None,
@@ -1105,7 +1055,7 @@ class AsyncChannelCommWork(AsyncWork):
 
         """
         if not self._data_future.done():
-            await _await_torch_future(self._data_future)
+            await AsyncWork._await_torch_future(self._data_future)
         with AsyncChannelCommWork.store_lock:
             AsyncChannelCommWork.channel_data_store.get(self._peer, {}).pop(
                 self._query_id, None
@@ -1134,7 +1084,7 @@ class AsyncChannelCommWork(AsyncWork):
 class AsyncRayWork(AsyncWork):
     """Asynchronous work for ray operations."""
 
-    def __init__(self, ray_object: ray.ObjectRef):
+    def __init__(self, ray_object: "ray.ObjectRef"):
         """Initialize the AsyncRayWork."""
         self._ray_object = ray_object
 
@@ -1144,6 +1094,8 @@ class AsyncRayWork(AsyncWork):
 
     def wait(self):
         """Wait for the work to complete."""
+        import ray
+
         return ray.get(self._ray_object)
 
 

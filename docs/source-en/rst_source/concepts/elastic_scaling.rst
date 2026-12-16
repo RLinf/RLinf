@@ -79,7 +79,7 @@ Replacing an instance behind a slot only works if communication between slots su
 
 RLinf handles instance swaps across both transport layers:
 
-- **Point-to-point collectives**: Collective groups record the unique instance ID of each participating slot and version each rendezvous with a monotonic epoch. When a slot's instance dies, restarts, or is scaled down and later reused, RLinf notifies connected peers, aborts blocked transfers, invalidates the old group metadata, and builds a fresh communicator on the next transfer.
+- **Point-to-point connections**: Connections record the unique instance ID of each participating slot and version each rendezvous with a monotonic epoch. When a slot's instance dies, restarts, or is scaled down and later reused, RLinf notifies connected peers, aborts blocked transfers, invalidates the old connection metadata, and builds a fresh communicator on the next transfer.
 - **Asynchronous channels**: Channel queues route by logical name. If a producer or consumer worker crashes or scales, healthy peers on the same channel keep running. When created with ``auto_recovery=True`` (default ``False`` so channel crashes fail fast), the channel owner also monitors its channel actors, recreates any crashed actor, and reconnects producers and consumers.
 
 Scheduler vs. Runner Responsibilities
@@ -95,6 +95,6 @@ Next Steps
 
 - :doc:`../guides/elastic_scaling`: hands-on examples for scaling worker groups, adding nodes mid-run, and configuring fault tolerance.
 - :doc:`worker`: worker addressing, group calls, and execution handles.
-- :doc:`collective`: point-to-point collective communication semantics.
+- :doc:`collective`: point-to-point connection and broadcast communication semantics.
 - :doc:`channel`: queue-based communication between worker groups.
 - :doc:`../reference/api/worker`: complete Python API reference for worker groups and scaling methods.
