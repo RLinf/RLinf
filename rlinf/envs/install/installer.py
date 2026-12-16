@@ -433,6 +433,14 @@ class EnvInstaller:
                 resolved_manifest, sandbox=str(entry["sandbox"])
             )
         inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
+        if inst.requires_task_start(resolved_manifest):
+            return VerifyReport(
+                name=name,
+                sandbox=inst.name,
+                passed=True,
+                detail="sandbox available; templated runtime startup deferred until reset()",
+                duration_s=time.monotonic() - start,
+            )
 
         lease = LeaseSpec(
             lease_id=f"verify-{name}-{uuid.uuid4().hex[:8]}",

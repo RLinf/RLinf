@@ -527,6 +527,10 @@ class Sandbox(ABC):
         del manifest
         return False
 
+    def is_recyclable(self) -> bool:
+        """Return whether this running sandbox can be safely recycled across episodes."""
+        return True
+
     @abstractmethod
     async def start(
         self: _SandboxSelfT,

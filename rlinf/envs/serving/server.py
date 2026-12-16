@@ -343,6 +343,8 @@ class EnvServer:
         self._phase: EnvPhase = EnvPhase.ROLLOUT
         self._lease_lock: asyncio.Lock | None = None
         self._reaper_task: asyncio.Task[None] | None = None
+        self._warm_refill_task: asyncio.Task[None] | None = None
+        self._pending_teardowns: set[asyncio.Task[None]] = set()
         self._started = False
         self._closed = False
 
@@ -747,24 +749,45 @@ class EnvServer:
                 break
         return created
 
+    def _schedule_warm_refill(self) -> None:
+        """Replenish standby warm sandboxes in the background when a non-recyclable one closes."""
+        if (
+            self._closed
+            or self._warm_size <= 0
+            or self._is_vector_mode
+            or self._resolve_factory() is not None
+            or self._sandbox_requires_task_start
+        ):
+            return
+        if self._warm_refill_task is not None and not self._warm_refill_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._warm_refill_task = loop.create_task(self._fill_warm_pool(self._warm_size))
+
     @staticmethod
     async def _invoke_slot_hook(
         slot: _SlotState,
         env_obj: Any,
         method_name: str,
-        *,
+        *args: Any,
         out_of_band: bool = False,
-    ) -> None:
-        """Invoke a sync or async lifecycle hook (``hold``/``close``) on ``env_obj``."""
+        **kwargs: Any,
+    ) -> Any:
+        """Invoke a sync or async lifecycle hook on ``env_obj``."""
         fn = _EnvInspector.resolve_method(env_obj, method_name)
         if not callable(fn):
-            return
+            return None
         if inspect.iscoroutinefunction(fn):
-            await fn()
-        elif out_of_band:
-            await asyncio.to_thread(fn)
-        else:
-            await slot.run_sync(fn)
+            return await _await_or_interrupt(fn(*args, **kwargs))
+        if out_of_band:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        result = await slot.run_sync(fn, *args, **kwargs)
+        if inspect.isawaitable(result):
+            return await _await_or_interrupt(result)
+        return result
 
     async def _close_uncommitted_runtime(
         self,
@@ -997,6 +1020,7 @@ class EnvServer:
                 recycled = False
                 if (
                     td.can_recycle
+                    and td.sandbox.is_recyclable()
                     and not self._closed
                     and len(self._warm_sandboxes) < self._warm_size
                     and await td.sandbox.health()
@@ -1025,6 +1049,8 @@ class EnvServer:
                     except BaseException as exc:
                         if collect_errors is not None:
                             collect_errors.append(exc)
+                    if td.can_recycle and not self._closed and self._warm_size > 0:
+                        self._schedule_warm_refill()
         finally:
             if self._lease_lock is not None:
                 async with self._lease_lock:
@@ -1032,11 +1058,26 @@ class EnvServer:
             else:
                 td.slot.releasing = False
 
+    def _spawn_teardown_task(
+        self,
+        td: _SlotTeardown,
+        *,
+        collect_errors: list[BaseException] | None = None,
+    ) -> asyncio.Task[None]:
+        """Run ``_run_slot_teardown`` in a tracked task shielded from caller cancellation."""
+        task: asyncio.Task[None] = asyncio.create_task(
+            self._run_slot_teardown(td, collect_errors=collect_errors)
+        )
+        self._pending_teardowns.add(task)
+        task.add_done_callback(self._pending_teardowns.discard)
+        return task
+
     async def _finalize_detached_slots(self, work: list[_SlotTeardown]) -> None:
         """Complete async teardown for all detached slots concurrently outside ``_lease_lock``."""
         if not work:
             return
-        await asyncio.gather(*(self._run_slot_teardown(td) for td in work))
+        tasks = [self._spawn_teardown_task(td) for td in work]
+        await asyncio.gather(*(asyncio.shield(t) for t in tasks))
 
     async def _reap_expired_leases_loop(self) -> None:
         interval = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
@@ -1356,10 +1397,12 @@ class EnvServer:
                         existing_sb = slot.sandbox
                         existing_sb_task = slot.sandbox_task
 
-                    replace_sb = (
-                        existing_sb is not None
-                        and self._sandbox_requires_task_start
-                        and (existing_sb_task or {}) != req_task
+                    replace_sb = existing_sb is not None and (
+                        (
+                            self._sandbox_requires_task_start
+                            and (existing_sb_task or {}) != req_task
+                        )
+                        or not existing_sb.is_recyclable()
                     )
                     (
                         env_obj,
@@ -1399,6 +1442,12 @@ class EnvServer:
                                 env_obj=displaced_env,
                                 sandbox=displaced_sb,
                             )
+                            if (
+                                displaced_sb is not None
+                                and not self._closed
+                                and self._warm_size > 0
+                            ):
+                                self._schedule_warm_refill()
                         if not still_valid:
                             await self._close_uncommitted_runtime(
                                 slot,
@@ -1753,8 +1802,10 @@ class EnvServer:
         try:
             branches_out: list[dict[str, Any]] = []
             parent_state: Any = None
-            if has_state_api and callable(get_state_fn):
-                parent_state = await parent_slot.run_sync(get_state_fn)
+            if has_state_api and parent_env is not None:
+                parent_state = await self._invoke_slot_hook(
+                    parent_slot, parent_env, "get_state"
+                )
 
             for b_lease_id, b_gen, b_slot in branch_specs:
                 b_sb: Sandbox | None = None
@@ -1776,9 +1827,12 @@ class EnvServer:
                                 task=parent_options,
                                 existing_sandbox=b_sb,
                             )
-                            load_fn = _EnvInspector.resolve_method(b_env, "load_state")
-                            assert callable(load_fn)
-                            await b_slot.run_sync(load_fn, copy.deepcopy(parent_state))
+                            await self._invoke_slot_hook(
+                                b_slot,
+                                b_env,
+                                "load_state",
+                                copy.deepcopy(parent_state),
+                            )
                         else:
                             b_env = await parent_slot.run_sync(
                                 copy.deepcopy, parent_env
@@ -1980,7 +2034,7 @@ class EnvServer:
 
         errors: list[BaseException] = []
         for td in detached:
-            await self._run_slot_teardown(td, collect_errors=errors)
+            await asyncio.shield(self._spawn_teardown_task(td, collect_errors=errors))
 
         if errors:
             raise RPCError(500, f"Slot close failed: {errors[0]}") from errors[0]
@@ -2018,30 +2072,26 @@ class EnvServer:
                 f"{[p.value for p in EnvPhase]}.",
             ) from exc
         slot_id = body.get("slot_id")
-        if slot_id is not None:
-            sid = int(slot_id)
-            if sid < 0 or sid >= len(self._slots):
-                raise RPCError(
-                    400,
-                    f"slot_id {sid} out of range [0, {len(self._slots)}).",
-                )
-            target_slots = [self._slots[sid]]
-        else:
-            target_slots = list(self._slots)
-            self._phase = phase
+        lease_id = str(body.get("lease_id") or "")
+        assert self._lease_lock is not None
+        async with self._lease_lock:
+            if slot_id is not None or lease_id:
+                target_slots = self._select_controlled_slots_locked(lease_id, slot_id)
+            else:
+                target_slots = list(self._slots)
+                self._phase = phase
+            snapshots = [(s, s.env, s.sandbox) for s in target_slots]
         offloading = phase in (EnvPhase.ACTOR_UPDATE, EnvPhase.IDLE)
-        for slot in target_slots:
-            if slot.env is not None:
-                hook = _EnvInspector.resolve_method(
-                    slot.env, "offload" if offloading else "onload"
+        for slot, env_obj, sb in snapshots:
+            if env_obj is not None:
+                await self._invoke_slot_hook(
+                    slot, env_obj, "offload" if offloading else "onload"
                 )
-                if callable(hook):
-                    await slot.run_sync(hook)
-            if slot.sandbox is not None and self._sandbox_caps.supports_pause:
+            if sb is not None and self._sandbox_caps.supports_pause:
                 if offloading:
-                    await slot.sandbox.pause()
+                    await sb.pause()
                 else:
-                    await slot.sandbox.resume()
+                    await sb.resume()
         return {"phase": phase.value}
 
     async def _handle_prefetch(self, payload: Any) -> dict[str, Any]:
@@ -2349,6 +2399,12 @@ class EnvServer:
                 await self._reaper_task
             self._reaper_task = None
 
+        if self._warm_refill_task is not None:
+            # Let any in-flight sandbox creation observe self._closed=True and close cleanly.
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._warm_refill_task
+            self._warm_refill_task = None
+
         if self._http_server is not None:
             srv = self._http_server
             self._http_server = None
@@ -2377,6 +2433,9 @@ class EnvServer:
             )
             if td is not None:
                 await self._run_slot_teardown(td)
+        while self._pending_teardowns:
+            await asyncio.gather(*list(self._pending_teardowns), return_exceptions=True)
+        for slot in self._slots:
             slot.shutdown_executor()
         self._slots.clear()
         self._leases.clear()

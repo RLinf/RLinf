@@ -564,8 +564,20 @@ class _YamlConfigLoader:
                 )
 
     @staticmethod
+    def _has_component_placement(
+        placement_cfg: Any, component_name: str = "env"
+    ) -> bool:
+        """Return whether ``component_name`` appears in any (possibly comma-joined) placement key."""
+        if not isinstance(placement_cfg, Mapping):
+            return False
+        for key in placement_cfg.keys():
+            if component_name in [part.strip() for part in str(key).split(",")]:
+                return True
+        return False
+
+    @classmethod
     def _extract_omegaconf_slices(
-        cfg: Any, yaml_path: Path, split: str
+        cls, cfg: Any, yaml_path: Path, split: str
     ) -> dict[str, Any]:
         from omegaconf import OmegaConf
 
@@ -599,10 +611,12 @@ class _YamlConfigLoader:
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
         ) or OmegaConf.select(cfg, "rollout.model.policy_setup", default=None)
-        has_env_placement = (
-            OmegaConf.select(cfg, "cluster.component_placement.env", default=None)
-            is not None
+        placement_node = OmegaConf.select(
+            cfg, "cluster.component_placement", default=None
         )
+        has_env_placement = OmegaConf.is_dict(
+            placement_node
+        ) and cls._has_component_placement(placement_node, "env")
         return {
             "cfg": cfg,
             "split_dict": split_dict,
@@ -682,6 +696,12 @@ class _YamlConfigLoader:
                 policy_setup = sec["model"].get("policy_setup")
                 if policy_setup:
                     break
+        cluster_cfg = raw_dict.get("cluster")
+        placement_cfg = (
+            cluster_cfg.get("component_placement")
+            if isinstance(cluster_cfg, Mapping)
+            else None
+        )
         return {
             "cfg": raw_dict,
             "split_dict": dict(split_dict),
@@ -690,5 +710,5 @@ class _YamlConfigLoader:
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,
-            "has_env_placement": False,
+            "has_env_placement": cls._has_component_placement(placement_cfg, "env"),
         }

@@ -2983,3 +2983,275 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         _YamlConfigLoader.load_slices(
             plain_yaml, split="train", overrides=["malformed_override"]
         )
+
+
+def test_collocated_placement_container_isolation_teardown_shield_phase_and_async_fork(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.serving.inspector import _YamlConfigLoader
+
+    # 1. Combined comma-separated cluster.component_placement keys detect "env" (F2).
+    colloc_yaml = tmp_path / "collocated_env.yaml"
+    colloc_yaml.write_text(
+        "cluster:\n"
+        "  num_nodes: 1\n"
+        "  component_placement:\n"
+        "    actor,env,rollout: 0-1\n"
+        "env:\n"
+        "  train:\n"
+        "    env_type: dummy\n"
+        "    total_num_envs: 4\n",
+        encoding="utf-8",
+    )
+    slices_oc = _YamlConfigLoader.load_slices(
+        colloc_yaml, split="train", overrides=None
+    )
+    assert slices_oc["has_env_placement"] is True
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "omegaconf", None)
+        slices_plain = _YamlConfigLoader.load_slices(
+            colloc_yaml, split="train", overrides=None
+        )
+        assert slices_plain["has_env_placement"] is True
+
+    no_env_yaml = tmp_path / "no_env_placement.yaml"
+    no_env_yaml.write_text(
+        "cluster:\n"
+        "  component_placement:\n"
+        "    actor,rollout: 0-1\n"
+        "env:\n"
+        "  train:\n"
+        "    env_type: dummy\n"
+        "    total_num_envs: 2\n",
+        encoding="utf-8",
+    )
+    assert (
+        _YamlConfigLoader.load_slices(no_env_yaml, split="train", overrides=None)[
+            "has_env_placement"
+        ]
+        is False
+    )
+
+    # 2. ContainerSandbox marks executed containers non-recyclable while keeping
+    #    health() True mid-episode, closes them on reset/release, and replenishes warm pool (F3).
+    monkeypatch.setattr(
+        ContainerSandbox,
+        "_detect_cli",
+        staticmethod(lambda: ("/usr/bin/docker", None)),
+    )
+    started_cids: list[str] = []
+    removed_cids: list[str] = []
+
+    async def _fake_run_cli(self, argv):
+        if argv[1] == "run":
+            cid = f"cid-{len(started_cids) + 1}"
+            started_cids.append(cid)
+            return 0, f"{cid}\n", ""
+        if argv[1] == "inspect":
+            cid = argv[-1]
+            return (0, "true\n", "") if cid not in removed_cids else (1, "", "gone")
+        if argv[1] == "rm":
+            removed_cids.append(argv[-1])
+            return 0, "", ""
+        return 0, "", ""
+
+    async def _fake_exec(self, argv, *, cwd, env, timeout_s):
+        del argv, cwd, env, timeout_s
+        return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(ContainerSandbox, "_run_cli", _fake_run_cli)
+    monkeypatch.setattr(ContainerSandbox, "run_subprocess_exec", _fake_exec)
+
+    # 3. EnvServer.close() drains in-flight reaper teardowns instead of cancelling them (F4).
+    teardown_state = {"started": False, "completed": False, "cancelled": False}
+
+    # 4. Unpinned EnvClient.pause()/resume() scopes to the caller's active lease (F5).
+    phase_log: list[tuple[int, str]] = []
+    next_eid = {"val": 0}
+
+    class _TrackOffloadEnv(Env):
+        def __init__(self) -> None:
+            next_eid["val"] += 1
+            self.eid = next_eid["val"]
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            return {"eid": self.eid}, {}
+
+        def step(self, action):
+            return {"eid": self.eid, "a": action}, 0.0, False, False, {}
+
+        async def offload(self) -> None:
+            phase_log.append((self.eid, "offload"))
+
+        async def onload(self) -> None:
+            phase_log.append((self.eid, "onload"))
+
+    # 5. Async get_state()/load_state() work seamlessly in _handle_fork() (F7).
+    class _AsyncStateEnv(Env):
+        def __init__(self) -> None:
+            self.pos = 0
+
+        def reset(self, *, seed=None, options=None):
+            del options
+            self.pos = int(seed or 0)
+            return {"pos": self.pos}, {}
+
+        def step(self, action):
+            self.pos += int(action)
+            return {"pos": self.pos}, 0.0, False, False, {}
+
+        async def get_state(self) -> dict[str, int]:
+            await asyncio.sleep(0)
+            return {"pos": self.pos}
+
+        async def load_state(self, state: dict[str, int]) -> None:
+            await asyncio.sleep(0)
+            self.pos = int(state["pos"])
+
+    async def _run_async():
+        # F3: executed ContainerSandbox is healthy mid-episode, not recycled on release/reset
+        c_manifest = EnvManifest(
+            name="container_warm_demo",
+            mode="session",
+            sandbox="container",
+            image="python:3.11-slim",
+        )
+        async with EnvServer.from_manifest(
+            c_manifest,
+            num_envs=2,
+            sandbox=ContainerSandbox(image="python:3.11-slim"),
+            warm_size=1,
+        ) as srv:
+            assert started_cids == ["cid-1"]
+            assert len(srv._warm_sandboxes) == 1
+            async with srv.client() as c:
+                await c.reset()
+                sb1 = srv._slots[0].sandbox
+                assert sb1 is not None and sb1.container_id == "cid-1"
+                assert sb1.is_recyclable() is True
+                await c.exec("echo hi > /tmp/ep1")
+                assert await sb1.health() is True
+                assert sb1.is_recyclable() is False
+                # Second reset on same client replaces executed container instead of reusing it.
+                await c.reset()
+                assert "cid-1" in removed_cids
+                sb2 = srv._slots[0].sandbox
+                assert sb2 is not None and sb2.container_id != "cid-1"
+                await c.exec("echo hi2 > /tmp/ep2")
+            # Release closed executed container cid-2 and replenished warm pool with a fresh cid.
+            assert "cid-2" in removed_cids
+            if srv._warm_refill_task is not None:
+                await srv._warm_refill_task
+            assert len(srv._warm_sandboxes) == 1
+            assert srv._warm_sandboxes[0].container_id not in removed_cids
+
+        # F4: EnvServer.close() shields and awaits in-flight reaper teardown
+        close_started = asyncio.Event()
+
+        class _SlowCloseSandbox(LocalWorkspaceSandbox):
+            name = "slow_close_reap_sb"
+
+            @classmethod
+            def probe(cls):
+                return SandboxCapabilities(
+                    isolation="process",
+                    supports_snapshot=False,
+                    supports_fork=True,
+                    supports_pause=False,
+                    supports_gpu=False,
+                    supports_vectorized=False,
+                    available=True,
+                )
+
+            async def start(self, manifest=None, lease=None):
+                self._require_unstarted()
+                self._init_local_workspace(self._resolve_lease(manifest, lease))
+                return self
+
+            async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+                del command, timeout_s, cwd, env
+                return ExecResult(exit_code=0, stdout="", stderr="")
+
+            async def close(self) -> None:
+                teardown_state["started"] = True
+                close_started.set()
+                try:
+                    await asyncio.sleep(0.15)
+                except asyncio.CancelledError:
+                    teardown_state["cancelled"] = True
+                    raise
+                await super().close()
+                teardown_state["completed"] = True
+
+        reap_manifest = EnvManifest(
+            name="reap_shield_demo", mode="session", sandbox="slow_close_reap_sb"
+        )
+        srv_reap = EnvServer.from_manifest(
+            reap_manifest,
+            num_envs=1,
+            sandbox=_SlowCloseSandbox(),
+            lease_ttl_s=0.1,
+        )
+        await srv_reap.start()
+        c_reap = EnvClient(srv_reap.url, heartbeat_interval_s=0.0)
+        await c_reap.reset()
+        await asyncio.wait_for(close_started.wait(), timeout=5.0)
+        await srv_reap.close()
+        assert teardown_state == {
+            "started": True,
+            "completed": True,
+            "cancelled": False,
+        }
+        await c_reap.close()
+
+        # F5: unpinned pause()/resume() scopes to caller's active lease; unleased admin broadcasts
+        phase_log.clear()
+        async with EnvServer(_TrackOffloadEnv, num_envs=2) as srv_phase:
+            async with (
+                srv_phase.client() as c1,
+                srv_phase.client() as c2,
+                srv_phase.client() as admin,
+            ):
+                o1, _ = await c1.reset()
+                o2, _ = await c2.reset()
+                assert o1["eid"] != o2["eid"]
+                await c1.pause()
+                assert phase_log == [(o1["eid"], "offload")]
+                await c1.resume()
+                assert phase_log == [(o1["eid"], "offload"), (o1["eid"], "onload")]
+                phase_log.clear()
+                await admin.pause()
+                assert sorted(phase_log) == [
+                    (o1["eid"], "offload"),
+                    (o2["eid"], "offload"),
+                ]
+
+        # F6: EnvInstaller.verify() succeeds for templated container images without task keys
+        installer = EnvInstaller(env_dir=tmp_path / "inst_root")
+        tpl_manifest = EnvManifest(
+            name="templated_verify_demo",
+            mode="session",
+            sandbox="container",
+            image="python:{ver}-slim",
+        )
+        report = await installer.verify(
+            "templated_verify_demo",
+            sandbox=ContainerSandbox(image="python:{ver}-slim"),
+            manifest=tpl_manifest,
+        )
+        assert report.passed is True
+        assert "deferred" in report.detail
+
+        # F7: _handle_fork() awaits async get_state()/load_state()
+        async with EnvServer(_AsyncStateEnv, num_envs=3) as srv_fork:
+            async with srv_fork.client() as c:
+                await c.reset(seed=7)
+                await c.step(5)
+                (b0,) = await c.fork(1)
+                obs, *_ = await b0.step(3)
+                assert obs == {"pos": 15}
+                await b0.close()
+
+    asyncio.run(_run_async())

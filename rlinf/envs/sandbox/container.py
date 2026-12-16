@@ -85,6 +85,11 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._owns_workdir: bool = False
         self._paused: bool = False
         self._tainted: bool = False
+        self._executed: bool = False
+
+    def is_recyclable(self) -> bool:
+        """Executed containers may hold residual ``/tmp`` or process state and must not be recycled."""
+        return not self._tainted and not self._executed
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -304,6 +309,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             )
         else:
             cwd_in_container = "/workspace"
+        self._executed = True
         argv = self.build_exec_command(
             cli=self._cli,
             container_id=self.container_id,

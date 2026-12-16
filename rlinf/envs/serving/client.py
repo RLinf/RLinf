@@ -897,13 +897,19 @@ class EnvClient(Generic[EnvT]):
             branches.append(branch)
         return branches
 
-    async def pause(self) -> None:
-        """Signal ``actor_update`` phase to offload GPUs or pause sandboxes."""
+    async def _set_phase(self, phase: EnvPhase) -> None:
         await self.connect()
-        payload: dict[str, Any] = {"phase": EnvPhase.ACTOR_UPDATE.value}
+        payload: dict[str, Any] = {"phase": phase.value}
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
+            payload["lease_id"] = self._lease_id
             await self._require_target_http().post(
+                "/phase", payload, timeout_s=self._timeout_s
+            )
+            return
+        if self._lease_active and self._bound_url is not None:
+            payload["lease_id"] = self._lease_id
+            await self._get_http_client(self._bound_url).post(
                 "/phase", payload, timeout_s=self._timeout_s
             )
             return
@@ -912,20 +918,13 @@ class EnvClient(Generic[EnvT]):
                 "/phase", payload, timeout_s=self._timeout_s
             )
 
+    async def pause(self) -> None:
+        """Signal ``actor_update`` phase to offload GPUs or pause sandboxes."""
+        await self._set_phase(EnvPhase.ACTOR_UPDATE)
+
     async def resume(self) -> None:
         """Signal ``rollout`` phase to onload GPUs or resume sandboxes."""
-        await self.connect()
-        payload: dict[str, Any] = {"phase": EnvPhase.ROLLOUT.value}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
-            await self._require_target_http().post(
-                "/phase", payload, timeout_s=self._timeout_s
-            )
-            return
-        for url in self._unique_shard_urls():
-            await self._get_http_client(url).post(
-                "/phase", payload, timeout_s=self._timeout_s
-            )
+        await self._set_phase(EnvPhase.ROLLOUT)
 
     async def prefetch(
         self,
