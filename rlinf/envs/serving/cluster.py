@@ -50,7 +50,10 @@ class EnvServerShardWorker(Worker):
         from .server import EnvServer
 
         spec = dict(self._shard_spec)
-        slots_per_shard = int(spec["num_slots"])
+        manifest = EnvManifest.from_dict(spec["manifest"])
+        num_slots = int(spec["num_slots"])
+        num_envs = int(spec["num_envs"])
+        slots_per_shard = EnvServer.compute_capacity(manifest.mode, num_slots, num_envs)
         total_shards = self._world_size
         base_seed_offset = int(spec["seed_offset"]) + self._rank * slots_per_shard
         total_procs = total_shards * slots_per_shard
@@ -60,7 +63,6 @@ class EnvServerShardWorker(Worker):
             if isinstance(sandbox_cfg, Mapping)
             else None
         )
-        manifest = EnvManifest.from_dict(spec["manifest"])
         raw_env_cfg = spec.get("env_cfg")
         env_cfg = (
             _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None

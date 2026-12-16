@@ -522,6 +522,11 @@ class Sandbox(ABC):
         del manifest, env_dir
         return ArtifactRef()
 
+    def requires_task_start(self, manifest: EnvManifest | None = None) -> bool:
+        """Return whether starting this sandbox depends on per-task lease parameters."""
+        del manifest
+        return False
+
     @abstractmethod
     async def start(
         self: _SandboxSelfT,

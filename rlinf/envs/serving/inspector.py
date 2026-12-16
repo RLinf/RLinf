@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import inspect
 import json
@@ -558,7 +559,9 @@ class _YamlConfigLoader:
                     cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
                 return cls._extract_omegaconf_slices(cfg, yaml_path, split)
             except ImportError:
-                return cls._extract_plain_slices(probe_raw, yaml_path, split)
+                return cls._extract_plain_slices(
+                    probe_raw, yaml_path, split, overrides=overrides
+                )
 
     @staticmethod
     def _extract_omegaconf_slices(
@@ -612,11 +615,51 @@ class _YamlConfigLoader:
         }
 
     @staticmethod
+    def _apply_plain_overrides(
+        raw_dict: Mapping[str, Any], overrides: Sequence[str]
+    ) -> dict[str, Any]:
+        """Apply ``key.path=value`` dotlist overrides onto a plain YAML mapping."""
+        updated = copy.deepcopy(dict(raw_dict))
+        for raw_override in overrides:
+            if "=" not in raw_override:
+                raise ValueError(
+                    f"Expected 'key=value' override when omegaconf is unavailable, "
+                    f"got {raw_override!r}."
+                )
+            key_path, raw_value = raw_override.split("=", 1)
+            key_path = key_path.lstrip("+")
+            raw_parts = key_path.split(".")
+            if not key_path or any(not part for part in raw_parts):
+                raise ValueError(f"Invalid override key path {raw_override!r}.")
+            value = yaml.safe_load(raw_value)
+            cursor: dict[str, Any] = updated
+            for part in raw_parts[:-1]:
+                nxt = cursor.get(part)
+                if nxt is None:
+                    nxt = {}
+                    cursor[part] = nxt
+                elif not isinstance(nxt, dict):
+                    raise ValueError(
+                        f"Cannot apply override {raw_override!r}: "
+                        f"{part!r} is not a mapping."
+                    )
+                cursor = nxt
+            cursor[raw_parts[-1]] = value
+        return updated
+
+    @classmethod
     def _extract_plain_slices(
-        raw_dict: Any, yaml_path: Path, split: str
+        cls,
+        raw_dict: Any,
+        yaml_path: Path,
+        split: str,
+        *,
+        overrides: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         if not isinstance(raw_dict, Mapping):
             raise ValueError(f"Expected YAML mapping in {yaml_path}.")
+        if overrides:
+            raw_dict = cls._apply_plain_overrides(raw_dict, overrides)
         env_root = raw_dict.get("env")
         if not isinstance(env_root, Mapping) or split not in env_root:
             raise ValueError(

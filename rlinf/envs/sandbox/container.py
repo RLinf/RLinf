@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import os
 import shutil
+import string
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -126,10 +127,26 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             reason=reason,
         )
 
+    def _effective_image(self, manifest: EnvManifest | None = None) -> str:
+        return (
+            self.image
+            or (manifest.image if manifest is not None else None)
+            or self.DEFAULT_IMAGE
+        )
+
+    def requires_task_start(self, manifest: EnvManifest | None = None) -> bool:
+        image = self._effective_image(manifest)
+        try:
+            return any(
+                field_name is not None
+                for _, field_name, _, _ in string.Formatter().parse(image)
+            )
+        except ValueError:
+            return True
+
     def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
         del env_dir
-        image = self.image or manifest.image or self.DEFAULT_IMAGE
-        return ArtifactRef(image=image)
+        return ArtifactRef(image=self._effective_image(manifest))
 
     def build_run_command(
         self,
@@ -216,11 +233,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             raise RuntimeError(f"Container sandbox unavailable: {reason}")
 
         resolved = self._resolve_lease(manifest, lease)
-        image = (
-            self.image
-            or (manifest.image if manifest is not None else None)
-            or self.DEFAULT_IMAGE
-        )
+        image = self._effective_image(manifest)
         if "{" in image:
             try:
                 image = image.format(**resolved.task)

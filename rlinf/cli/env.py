@@ -322,6 +322,8 @@ class EnvCLI:
                 err_stream.write(proc.stderr)
                 err_stream.flush()
             return proc.returncode
+        if os.name == "posix":
+            os.execve(str(target_python), cmd, env)
         proc = subprocess.run(cmd, env=env, check=False)
         return proc.returncode
 
@@ -357,6 +359,13 @@ class EnvCLI:
             err_stream.write(f"error: {exc}\n")
             err_stream.flush()
             return 2
+        except ModuleNotFoundError as exc:
+            err_stream.write(
+                f"error: missing dependency {exc.name!r}; run 'rlinf install ...' "
+                "or pass '--venv <path>'.\n"
+            )
+            err_stream.flush()
+            return 1
         except (RuntimeError, subprocess.CalledProcessError) as exc:
             err_stream.write(f"error: {exc}\n")
             err_stream.flush()

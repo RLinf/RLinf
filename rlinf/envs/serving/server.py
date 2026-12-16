@@ -77,8 +77,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_RELEASING_LEASE_SENTINEL: str = "__releasing__"
-
 
 async def _await_or_interrupt(awaitable: Any) -> Any:
     """Await an env coroutine, mapping cooperative-stop KeyboardInterrupt to HTTP 499."""
@@ -103,9 +101,22 @@ class _SlotState:
     sandbox: Sandbox | None = None
     executor: ThreadPoolExecutor | None = None
     owner_lease_id: str | None = None
+    releasing: bool = False
     step_count: int = 0
     last_options: dict[str, Any] | None = None
+    sandbox_task: dict[str, Any] | None = None
     is_forked: bool = False
+    init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    @property
+    def is_free(self) -> bool:
+        """Return whether this slot can be claimed by a new lease."""
+        return self.owner_lease_id is None and not self.releasing
+
+    @property
+    def is_active(self) -> bool:
+        """Return whether this slot is currently leased by a live client."""
+        return self.owner_lease_id is not None
 
     def ensure_executor(self) -> ThreadPoolExecutor:
         if self.executor is None:
@@ -133,6 +144,17 @@ class _SlotState:
         if self.executor is not None:
             self.executor.shutdown(wait=True)
             self.executor = None
+
+
+@dataclass(frozen=True)
+class _SlotTeardown:
+    """Detached slot resources awaiting async teardown outside ``_lease_lock``."""
+
+    slot: _SlotState
+    env_to_hold: Any | None = None
+    env_to_close: Any | None = None
+    sandbox: Sandbox | None = None
+    can_recycle: bool = False
 
 
 @dataclass
@@ -296,10 +318,8 @@ class EnvServer:
         self._sandbox_caps: SandboxCapabilities = caps
 
         self._is_vector_mode = manifest.mode == "vector"
-        self._capacity = (
-            self._num_slots
-            if self._is_vector_mode
-            else max(self._num_slots, self._num_envs)
+        self._capacity = self.compute_capacity(
+            manifest.mode, self._num_slots, self._num_envs
         )
 
         self._http_server: HTTPServer | None = None
@@ -325,6 +345,11 @@ class EnvServer:
         self._reaper_task: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
+
+    @staticmethod
+    def compute_capacity(mode: str, num_slots: int, num_envs: int) -> int:
+        """Return slot capacity for one server shard in ``vector`` or ``session`` mode."""
+        return num_slots if mode == "vector" else max(num_slots, num_envs)
 
     @classmethod
     def from_manifest(
@@ -683,7 +708,11 @@ class EnvServer:
         return await self._create_sandbox_instance(lease_id=lease_id, task=task)
 
     async def _fill_warm_pool(self, target: int) -> int:
-        if self._is_vector_mode or self._resolve_factory() is not None:
+        if (
+            self._is_vector_mode
+            or self._resolve_factory() is not None
+            or self._sandbox_blueprint.requires_task_start(self._manifest)
+        ):
             return 0
         created = 0
         while not self._closed:
@@ -713,6 +742,25 @@ class EnvServer:
                 break
         return created
 
+    @staticmethod
+    async def _invoke_slot_hook(
+        slot: _SlotState,
+        env_obj: Any,
+        method_name: str,
+        *,
+        out_of_band: bool = False,
+    ) -> None:
+        """Invoke a sync or async lifecycle hook (``hold``/``close``) on ``env_obj``."""
+        fn = _EnvInspector.resolve_method(env_obj, method_name)
+        if not callable(fn):
+            return
+        if inspect.iscoroutinefunction(fn):
+            await fn()
+        elif out_of_band:
+            await asyncio.to_thread(fn)
+        else:
+            await slot.run_sync(fn)
+
     async def _close_uncommitted_runtime(
         self,
         slot: _SlotState,
@@ -722,13 +770,8 @@ class EnvServer:
     ) -> None:
         """Close newly constructed env/sandbox objects that were not committed to a slot."""
         if env_obj is not None:
-            close_fn = _EnvInspector.resolve_method(env_obj, "close")
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    if inspect.iscoroutinefunction(close_fn):
-                        await close_fn()
-                    else:
-                        await slot.run_sync(close_fn)
+            with contextlib.suppress(Exception):
+                await self._invoke_slot_hook(slot, env_obj, "close")
         if sandbox is not None:
             with contextlib.suppress(Exception):
                 await sandbox.close()
@@ -792,6 +835,39 @@ class EnvServer:
         )
         return None, sb, False, True
 
+    def _commit_slot_runtime_locked(
+        self,
+        slot: _SlotState,
+        *,
+        env_obj: Any | None = None,
+        set_env: bool = False,
+        sandbox: Sandbox | None = None,
+        set_sandbox: bool = False,
+        sandbox_task: dict[str, Any] | None = None,
+        update_meta: bool = True,
+    ) -> tuple[Any | None, Sandbox | None]:
+        """Atomically swap ``slot``'s env/sandbox under ``_lease_lock`` and return displaced objects."""
+        displaced_env: Any | None = None
+        displaced_sb: Sandbox | None = None
+        if set_env:
+            if slot.env is not None and slot.env is not env_obj:
+                displaced_env = slot.env
+            slot.env = env_obj
+            if env_obj is not None:
+                self._allowed_methods.update(_EnvInspector.collect_methods(env_obj))
+                if update_meta:
+                    self._meta = _EnvInspector.extract_static_meta(
+                        env_obj, default_num_envs=self._num_envs
+                    )
+        if set_sandbox:
+            if slot.sandbox is not None and slot.sandbox is not sandbox:
+                displaced_sb = slot.sandbox
+            slot.sandbox = sandbox
+            slot.sandbox_task = (
+                dict(sandbox_task) if (sandbox is not None and sandbox_task) else None
+            )
+        return displaced_env, displaced_sb
+
     async def _ensure_slot_env(
         self,
         slot: _SlotState,
@@ -809,137 +885,157 @@ class EnvServer:
         except BaseException:
             slot.shutdown_executor()
             raise
-        if created_env and env_obj is not None:
-            slot.env = env_obj
-            self._allowed_methods.update(_EnvInspector.collect_methods(env_obj))
-            self._meta = _EnvInspector.extract_static_meta(
-                env_obj, default_num_envs=self._num_envs
-            )
-        if created_sb and sb is not None:
-            slot.sandbox = sb
+        self._commit_slot_runtime_locked(
+            slot,
+            env_obj=env_obj,
+            set_env=created_env and env_obj is not None,
+            sandbox=sb,
+            set_sandbox=created_sb and sb is not None,
+            sandbox_task=task,
+        )
 
-    def _detach_lease_locked(
-        self, lease_id: str
-    ) -> tuple[
-        int, list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]]
-    ]:
-        """Detach ``lease_id`` and its slot resources synchronously under ``_lease_lock``.
+    def _detach_slot_locked(
+        self,
+        slot: _SlotState,
+        *,
+        close_env: bool,
+        hold_physical: bool,
+        allow_recycle: bool,
+    ) -> _SlotTeardown | None:
+        """Detach ``slot`` ownership and resources synchronously under ``_lease_lock``.
 
-        Slots requiring async teardown (physical ``hold()``, ``close()``, or sandbox
-        reset/close) are held with ``_RELEASING_LEASE_SENTINEL`` until
-        :meth:`_finalize_detached_slots` completes outside ``_lease_lock``.
+        Marks ``slot.releasing = True`` whenever async teardown work is returned so
+        no new lease can claim the slot until :meth:`_run_slot_teardown` finishes.
         """
+        had_task = bool(slot.sandbox_task)
+        was_forked = slot.is_forked
+        slot.owner_lease_id = None
+        slot.step_count = 0
+        slot.last_options = None
+        slot.sandbox_task = None
+        slot.is_forked = False
+
+        env_to_hold = (
+            slot.env
+            if (
+                hold_physical
+                and slot.env is not None
+                and _EnvInspector.is_physical(slot.env)
+            )
+            else None
+        )
+        env_to_close = slot.env if close_env else None
+        if close_env:
+            slot.env = None
+        sb = slot.sandbox
+        slot.sandbox = None
+        can_recycle = (
+            allow_recycle
+            and not was_forked
+            and not had_task
+            and not self._sandbox_blueprint.requires_task_start(self._manifest)
+        )
+        if env_to_hold is None and env_to_close is None and sb is None:
+            return None
+        slot.releasing = True
+        return _SlotTeardown(
+            slot=slot,
+            env_to_hold=env_to_hold,
+            env_to_close=env_to_close,
+            sandbox=sb,
+            can_recycle=can_recycle,
+        )
+
+    def _detach_lease_locked(self, lease_id: str) -> tuple[int, list[_SlotTeardown]]:
+        """Detach ``lease_id`` and its slot resources synchronously under ``_lease_lock``."""
         record = self._leases.pop(lease_id, None)
         if record is None:
             return 0, []
         released = 0
-        work: list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]] = []
+        work: list[_SlotTeardown] = []
         for sid in record.slot_ids:
             slot = self._slots[sid]
             if slot.owner_lease_id != lease_id:
                 continue
-            slot.step_count = 0
-            slot.last_options = None
-            was_forked = slot.is_forked
-            slot.is_forked = False
             released += 1
-
-            env_to_hold = (
-                slot.env
-                if (slot.env is not None and _EnvInspector.is_physical(slot.env))
-                else None
-            )
             should_close_env = not self._is_vector_mode and (
-                slot.sandbox is not None or was_forked
+                slot.sandbox is not None or slot.is_forked
             )
-            env_to_close = slot.env if should_close_env else None
-            if should_close_env:
-                slot.env = None
-            sb = slot.sandbox
-            slot.sandbox = None
-
-            if env_to_hold is not None or env_to_close is not None or sb is not None:
-                slot.owner_lease_id = _RELEASING_LEASE_SENTINEL
-                work.append((slot, env_to_hold, env_to_close, sb, was_forked))
-            else:
-                slot.owner_lease_id = None
+            td = self._detach_slot_locked(
+                slot,
+                close_env=should_close_env,
+                hold_physical=True,
+                allow_recycle=True,
+            )
+            if td is not None:
+                work.append(td)
         return released, work
 
-    async def _finalize_one_detached_slot(
+    async def _run_slot_teardown(
         self,
-        slot: _SlotState,
-        env_to_hold: Any | None,
-        env_to_close: Any | None,
-        sb: Sandbox | None,
-        was_forked: bool,
+        td: _SlotTeardown,
+        *,
+        collect_errors: list[BaseException] | None = None,
     ) -> None:
-        """Run detached slot teardown outside ``_lease_lock``, then clear the sentinel."""
+        """Run detached slot teardown outside ``_lease_lock``, then clear ``releasing``."""
         try:
-            if env_to_hold is not None:
-                hold_fn = _EnvInspector.resolve_method(env_to_hold, "hold")
-                if callable(hold_fn):
-                    with contextlib.suppress(Exception):
-                        if inspect.iscoroutinefunction(hold_fn):
-                            await hold_fn()
-                        else:
-                            # Run out-of-band so a wedged step()/reset() on slot.executor
-                            # never blocks physical hold() or unrelated slots.
-                            await asyncio.to_thread(hold_fn)
-            if env_to_close is not None:
-                close_fn = _EnvInspector.resolve_method(env_to_close, "close")
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        if inspect.iscoroutinefunction(close_fn):
-                            await close_fn()
-                        else:
-                            await slot.run_sync(close_fn)
-            if sb is not None:
+            if td.env_to_hold is not None:
+                # Run out-of-band so a wedged step()/reset() on slot.executor
+                # never blocks physical hold() or unrelated slots.
+                with contextlib.suppress(Exception):
+                    await self._invoke_slot_hook(
+                        td.slot, td.env_to_hold, "hold", out_of_band=True
+                    )
+            if td.env_to_close is not None:
+                try:
+                    await self._invoke_slot_hook(td.slot, td.env_to_close, "close")
+                except BaseException as exc:
+                    if collect_errors is not None:
+                        collect_errors.append(exc)
+            if td.sandbox is not None:
                 recycled = False
                 if (
-                    not was_forked
+                    td.can_recycle
                     and not self._closed
                     and len(self._warm_sandboxes) < self._warm_size
-                    and await sb.health()
+                    and await td.sandbox.health()
                 ):
                     try:
-                        await sb.reset()
+                        await td.sandbox.reset()
                         if self._lease_lock is not None:
                             async with self._lease_lock:
                                 if (
                                     not self._closed
                                     and len(self._warm_sandboxes) < self._warm_size
                                 ):
-                                    self._warm_sandboxes.append(sb)
+                                    self._warm_sandboxes.append(td.sandbox)
                                     recycled = True
                         elif (
                             not self._closed
                             and len(self._warm_sandboxes) < self._warm_size
                         ):
-                            self._warm_sandboxes.append(sb)
+                            self._warm_sandboxes.append(td.sandbox)
                             recycled = True
                     except Exception:
                         recycled = False
                 if not recycled:
-                    with contextlib.suppress(Exception):
-                        await sb.close()
+                    try:
+                        await td.sandbox.close()
+                    except BaseException as exc:
+                        if collect_errors is not None:
+                            collect_errors.append(exc)
         finally:
             if self._lease_lock is not None:
                 async with self._lease_lock:
-                    if slot.owner_lease_id == _RELEASING_LEASE_SENTINEL:
-                        slot.owner_lease_id = None
-            elif slot.owner_lease_id == _RELEASING_LEASE_SENTINEL:
-                slot.owner_lease_id = None
+                    td.slot.releasing = False
+            else:
+                td.slot.releasing = False
 
-    async def _finalize_detached_slots(
-        self,
-        work: list[tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]],
-    ) -> None:
+    async def _finalize_detached_slots(self, work: list[_SlotTeardown]) -> None:
         """Complete async teardown for all detached slots concurrently outside ``_lease_lock``."""
         if not work:
             return
-        await asyncio.gather(
-            *(self._finalize_one_detached_slot(*item) for item in work)
-        )
+        await asyncio.gather(*(self._run_slot_teardown(td) for td in work))
 
     async def _reap_expired_leases_loop(self) -> None:
         interval = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
@@ -948,9 +1044,7 @@ class EnvServer:
             if self._lease_lock is None:
                 continue
             now = time.monotonic()
-            reap_work: list[
-                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
-            ] = []
+            reap_work: list[_SlotTeardown] = []
             async with self._lease_lock:
                 expired = [
                     lid
@@ -981,7 +1075,7 @@ class EnvServer:
                         404,
                         f"Slot {slot_id} is not initialized; call reset() first.",
                     )
-                if slot.owner_lease_id is None:
+                if slot.is_free:
                     self._lease_gen += 1
                     slot.owner_lease_id = lease_id
                     rec = _LeaseRecord(
@@ -1109,12 +1203,7 @@ class EnvServer:
             "num_envs": self._num_envs,
             "num_slots": self._capacity,
             "capacity": self._capacity,
-            "active_slots": sum(
-                1
-                for s in self._slots
-                if s.owner_lease_id is not None
-                and s.owner_lease_id != _RELEASING_LEASE_SENTINEL
-            ),
+            "active_slots": sum(1 for s in self._slots if s.is_active),
             "warm_count": len(self._warm_sandboxes),
             "slots": self.slot_descriptors(),
             "methods": sorted(self._allowed_methods),
@@ -1124,19 +1213,14 @@ class EnvServer:
 
     async def _handle_state(self) -> dict[str, Any]:
         active = next(
-            (s for s in self._slots if s.owner_lease_id is not None),
+            (s for s in self._slots if s.is_active),
             self._slots[0] if self._slots else None,
         )
         return {
             "episode_id": (active.owner_lease_id or "") if active else "",
             "env_name": self._manifest.name,
             "step_count": active.step_count if active else 0,
-            "active_slots": sum(
-                1
-                for s in self._slots
-                if s.owner_lease_id is not None
-                and s.owner_lease_id != _RELEASING_LEASE_SENTINEL
-            ),
+            "active_slots": sum(1 for s in self._slots if s.is_active),
         }
 
     async def _handle_reset(self, payload: Any) -> dict[str, Any]:
@@ -1177,9 +1261,7 @@ class EnvServer:
         newly_claimed: list[int] = []
         created_lease = False
         while True:
-            resize_work: list[
-                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
-            ] = []
+            resize_work: list[_SlotTeardown] = []
             async with self._lease_lock:
                 existing = self._leases.get(lease_id)
                 if existing is not None:
@@ -1190,9 +1272,7 @@ class EnvServer:
                             f"cannot switch to slot {slot_id}.",
                         )
                     if batch_size is not None and len(existing.slot_ids) != batch_size:
-                        free_ids_now = [
-                            s.slot_id for s in self._slots if s.owner_lease_id is None
-                        ]
+                        free_ids_now = [s.slot_id for s in self._slots if s.is_free]
                         if len(free_ids_now) + len(existing.slot_ids) < batch_size:
                             raise RPCError(
                                 409,
@@ -1207,7 +1287,7 @@ class EnvServer:
                         if slot_id is not None:
                             target_slot = self._slots[slot_id]
                             if (
-                                target_slot.owner_lease_id is not None
+                                not target_slot.is_free
                                 and target_slot.owner_lease_id != lease_id
                             ):
                                 raise RPCError(
@@ -1217,11 +1297,7 @@ class EnvServer:
                             chosen_ids = [slot_id]
                         else:
                             needed = batch_size if batch_size is not None else 1
-                            free_ids = [
-                                s.slot_id
-                                for s in self._slots
-                                if s.owner_lease_id is None
-                            ]
+                            free_ids = [s.slot_id for s in self._slots if s.is_free]
                             if len(free_ids) < needed:
                                 raise RPCError(
                                     409,
@@ -1254,55 +1330,82 @@ class EnvServer:
                     lease_gen = existing.generation
                     target_slots = [self._slots[sid] for sid in existing.slot_ids]
                     is_batch_lease = existing.is_batch
-                    slot_snapshots = [(s, s.env, s.sandbox) for s in target_slots]
                     break
             await self._finalize_detached_slots(resize_work)
 
         try:
-            # Construct any missing env/sandbox into local values outside _lease_lock,
-            # then verify lease generation and commit atomically under _lease_lock so a
-            # concurrent cancel_group() or TTL reap never leaks an attached sandbox.
-            for slot, existing_env, existing_sb in slot_snapshots:
-                (
-                    env_obj,
-                    sb_obj,
-                    created_env,
-                    created_sb,
-                ) = await self._prepare_slot_runtime(
-                    slot,
-                    task=task_dict,
-                    existing_env=existing_env,
-                    existing_sandbox=existing_sb,
-                )
-                if created_env or created_sb:
+            # Serialize runtime preparation per slot outside _lease_lock so concurrent
+            # reset() calls on the same lease never double-instantiate or leak an
+            # env/sandbox, and replace a slot's sandbox when task options change.
+            req_task = task_dict or {}
+            for slot in target_slots:
+                async with slot.init_lock:
                     async with self._lease_lock:
                         cur = self._leases.get(lease_id)
-                        still_valid = (
-                            cur is not None
-                            and cur.generation == lease_gen
-                            and slot.owner_lease_id == lease_id
-                        )
-                        if still_valid:
-                            if created_env and env_obj is not None:
-                                slot.env = env_obj
-                                self._allowed_methods.update(
-                                    _EnvInspector.collect_methods(env_obj)
+                        if (
+                            cur is None
+                            or cur.generation != lease_gen
+                            or slot.owner_lease_id != lease_id
+                        ):
+                            raise RPCError(
+                                409,
+                                f"Lease {lease_id!r} was cancelled or expired during reset.",
+                            )
+                        existing_env = slot.env
+                        existing_sb = slot.sandbox
+                        existing_sb_task = slot.sandbox_task
+
+                    replace_sb = (
+                        existing_sb is not None and (existing_sb_task or {}) != req_task
+                    )
+                    (
+                        env_obj,
+                        sb_obj,
+                        created_env,
+                        created_sb,
+                    ) = await self._prepare_slot_runtime(
+                        slot,
+                        task=task_dict,
+                        existing_env=None if replace_sb else existing_env,
+                        existing_sandbox=None if replace_sb else existing_sb,
+                    )
+                    if created_env or created_sb:
+                        displaced_env: Any | None = None
+                        displaced_sb: Sandbox | None = None
+                        async with self._lease_lock:
+                            cur = self._leases.get(lease_id)
+                            still_valid = (
+                                cur is not None
+                                and cur.generation == lease_gen
+                                and slot.owner_lease_id == lease_id
+                            )
+                            if still_valid:
+                                displaced_env, displaced_sb = (
+                                    self._commit_slot_runtime_locked(
+                                        slot,
+                                        env_obj=env_obj,
+                                        set_env=created_env and env_obj is not None,
+                                        sandbox=sb_obj,
+                                        set_sandbox=created_sb and sb_obj is not None,
+                                        sandbox_task=task_dict,
+                                    )
                                 )
-                                self._meta = _EnvInspector.extract_static_meta(
-                                    env_obj, default_num_envs=self._num_envs
-                                )
-                            if created_sb and sb_obj is not None:
-                                slot.sandbox = sb_obj
-                    if not still_valid:
-                        await self._close_uncommitted_runtime(
-                            slot,
-                            env_obj=env_obj if created_env else None,
-                            sandbox=sb_obj if created_sb else None,
-                        )
-                        raise RPCError(
-                            409,
-                            f"Lease {lease_id!r} was cancelled or expired during reset.",
-                        )
+                        if displaced_env is not None or displaced_sb is not None:
+                            await self._close_uncommitted_runtime(
+                                slot,
+                                env_obj=displaced_env,
+                                sandbox=displaced_sb,
+                            )
+                        if not still_valid:
+                            await self._close_uncommitted_runtime(
+                                slot,
+                                env_obj=env_obj if created_env else None,
+                                sandbox=sb_obj if created_sb else None,
+                            )
+                            raise RPCError(
+                                409,
+                                f"Lease {lease_id!r} was cancelled or expired during reset.",
+                            )
 
             if is_batch_lease or len(target_slots) > 1:
                 results = await asyncio.gather(
@@ -1337,9 +1440,7 @@ class EnvServer:
                 )
         except BaseException:
             if created_lease and newly_claimed:
-                rb_work: list[
-                    tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
-                ] = []
+                rb_work: list[_SlotTeardown] = []
                 async with self._lease_lock:
                     cur = self._leases.get(lease_id)
                     if cur is not None and cur.generation == lease_gen:
@@ -1624,7 +1725,7 @@ class EnvServer:
                     400,
                     f"Sandbox {parent_sb.sandbox_name!r} has no forkable workspace.",
                 )
-            free_ids = [s.slot_id for s in self._slots if s.owner_lease_id is None]
+            free_ids = [s.slot_id for s in self._slots if s.is_free]
             if len(free_ids) < n:
                 raise RPCError(
                     409,
@@ -1687,6 +1788,7 @@ class EnvServer:
 
                 # Atomically verify both branch and parent leases before committing.
                 displaced_env: Any | None = None
+                displaced_sb: Sandbox | None = None
                 async with self._lease_lock:
                     cur_branch = self._leases.get(b_lease_id)
                     cur_parent = self._leases.get(lease_id)
@@ -1698,21 +1800,22 @@ class EnvServer:
                         and cur_parent.generation == parent_gen
                     )
                     if still_valid:
-                        if b_slot.env is not None and b_slot.env is not b_env:
-                            displaced_env = b_slot.env
-                        b_slot.sandbox = b_sb
-                        b_slot.env = b_env
+                        displaced_env, displaced_sb = self._commit_slot_runtime_locked(
+                            b_slot,
+                            env_obj=b_env,
+                            set_env=True,
+                            sandbox=b_sb,
+                            set_sandbox=True,
+                            sandbox_task=parent_options,
+                            update_meta=False,
+                        )
                         b_slot.step_count = parent_step_count
                         b_slot.last_options = (
                             dict(parent_options) if parent_options is not None else None
                         )
-                        if b_env is not None:
-                            self._allowed_methods.update(
-                                _EnvInspector.collect_methods(b_env)
-                            )
-                if displaced_env is not None:
+                if displaced_env is not None or displaced_sb is not None:
                     await self._close_uncommitted_runtime(
-                        b_slot, env_obj=displaced_env, sandbox=None
+                        b_slot, env_obj=displaced_env, sandbox=displaced_sb
                     )
                 if not still_valid:
                     await self._close_uncommitted_runtime(
@@ -1732,9 +1835,7 @@ class EnvServer:
                     }
                 )
         except BaseException:
-            rb_work: list[
-                tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
-            ] = []
+            rb_work: list[_SlotTeardown] = []
             async with self._lease_lock:
                 for b_lid, b_gen, _ in branch_specs:
                     cur = self._leases.get(b_lid)
@@ -1793,7 +1894,11 @@ class EnvServer:
         return {"result": result}
 
     def _select_controlled_slots_locked(
-        self, lease_id: str, slot_id: int | None
+        self,
+        lease_id: str,
+        slot_id: int | None,
+        *,
+        allow_releasing: bool = False,
     ) -> list[_SlotState]:
         """Resolve slots for ``/stop`` or ``/close_slot`` while enforcing lease ownership."""
         if slot_id is not None:
@@ -1804,7 +1909,9 @@ class EnvServer:
                     f"slot_id {sid} out of range [0, {len(self._slots)}).",
                 )
             slot = self._slots[sid]
-            if slot.owner_lease_id is not None and slot.owner_lease_id != lease_id:
+            if (not allow_releasing and slot.releasing) or (
+                slot.owner_lease_id is not None and slot.owner_lease_id != lease_id
+            ):
                 raise RPCError(
                     409,
                     f"Slot {sid} is owned by another active lease.",
@@ -1822,7 +1929,9 @@ class EnvServer:
         slot_id = body.get("slot_id")
         assert self._lease_lock is not None
         async with self._lease_lock:
-            target_slots = self._select_controlled_slots_locked(lease_id, slot_id)
+            target_slots = self._select_controlled_slots_locked(
+                lease_id, slot_id, allow_releasing=True
+            )
 
         stopped = 0
         for slot in target_slots:
@@ -1855,39 +1964,24 @@ class EnvServer:
                     rec.slot_ids = remaining
                 else:
                     self._leases.pop(lease_id, None)
-            detached: list[tuple[_SlotState, Any, Sandbox | None]] = []
+            detached: list[_SlotTeardown] = []
             for slot in target_slots:
-                detached.append((slot, slot.env, slot.sandbox))
-                slot.env = None
-                slot.sandbox = None
-                slot.owner_lease_id = None
-                slot.step_count = 0
-                slot.last_options = None
-                slot.is_forked = False
+                td = self._detach_slot_locked(
+                    slot,
+                    close_env=True,
+                    hold_physical=False,
+                    allow_recycle=False,
+                )
+                if td is not None:
+                    detached.append(td)
 
-        first_error: BaseException | None = None
-        for slot, env_obj, sb in detached:
-            if env_obj is not None:
-                close_fn = _EnvInspector.resolve_method(env_obj, "close")
-                if callable(close_fn):
-                    try:
-                        if inspect.iscoroutinefunction(close_fn):
-                            await close_fn()
-                        else:
-                            await slot.run_sync(close_fn)
-                    except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
-            if sb is not None:
-                try:
-                    await sb.close()
-                except BaseException as exc:
-                    if first_error is None:
-                        first_error = exc
+        errors: list[BaseException] = []
+        for td in detached:
+            await self._run_slot_teardown(td, collect_errors=errors)
 
-        if first_error is not None:
-            raise RPCError(500, f"Slot close failed: {first_error}") from first_error
-        return {"closed": len(detached)}
+        if errors:
+            raise RPCError(500, f"Slot close failed: {errors[0]}") from errors[0]
+        return {"closed": len(target_slots)}
 
     async def _handle_release(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -1960,9 +2054,7 @@ class EnvServer:
         group_id = str(body.get("group_id") or "")
         assert self._lease_lock is not None
         cancelled = 0
-        cancel_work: list[
-            tuple[_SlotState, Any | None, Any | None, Sandbox | None, bool]
-        ] = []
+        cancel_work: list[_SlotTeardown] = []
         async with self._lease_lock:
             matching = [
                 lid for lid, rec in self._leases.items() if rec.group_id == group_id
@@ -2297,22 +2389,14 @@ class EnvServer:
                 await asyncio.to_thread(workers.shutdown)
 
         for slot in self._slots:
-            if slot.env is not None:
-                if _EnvInspector.is_physical(slot.env):
-                    hold_fn = _EnvInspector.resolve_method(slot.env, "hold")
-                    if callable(hold_fn):
-                        with contextlib.suppress(Exception):
-                            await slot.run_sync(hold_fn)
-                close_fn = _EnvInspector.resolve_method(slot.env, "close")
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        await slot.run_sync(close_fn)
-                slot.env = None
-            if slot.sandbox is not None:
-                with contextlib.suppress(Exception):
-                    await slot.sandbox.close()
-                slot.sandbox = None
-            slot.owner_lease_id = None
+            td = self._detach_slot_locked(
+                slot,
+                close_env=True,
+                hold_physical=True,
+                allow_recycle=False,
+            )
+            if td is not None:
+                await self._run_slot_teardown(td)
             slot.shutdown_executor()
         self._slots.clear()
         self._leases.clear()
