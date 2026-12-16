@@ -5767,6 +5767,40 @@ def test_robotwin_env_uses_shipped_seeds_when_seeds_path_is_unset(is_eval):
     assert set(env.success_seeds.tolist()) <= expected_seeds
 
 
+@pytest.mark.parametrize("is_eval", [False, True])
+def test_robotwin_env_falls_back_for_unbundled_shipped_seed_task(is_eval):
+    env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
+    env.cfg = OmegaConf.create({"seeds_path": None, "is_eval": is_eval})
+    env.base_seed = 0
+    env.seed_offset = 0
+    env.total_num_processes = 1
+    env.num_group = 8
+    env.seed = 0
+    env.task_name = "open_laptop"
+    env.update_reset_state_ids = lambda: None
+
+    env._init_reset_state_ids()
+
+    assert env.success_seeds is None
+
+
+def test_robotwin_env_keeps_explicit_seed_task_validation(tmp_path):
+    seeds_file = tmp_path / "seeds.json"
+    seeds_file.write_text(json.dumps({"click_bell": {"success_seeds": [1]}}))
+    env = robotwin_env.RoboTwinEnv.__new__(robotwin_env.RoboTwinEnv)
+    env.cfg = OmegaConf.create({"seeds_path": str(seeds_file), "is_eval": False})
+    env.base_seed = 0
+    env.seed_offset = 0
+    env.total_num_processes = 1
+    env.num_group = 1
+    env.seed = 0
+    env.task_name = "open_laptop"
+    env.update_reset_state_ids = lambda: None
+
+    with pytest.raises(KeyError, match="open_laptop"):
+        env._init_reset_state_ids()
+
+
 def _wait_until(predicate: Any, timeout: float = 3.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
