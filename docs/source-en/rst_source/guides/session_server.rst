@@ -3,7 +3,7 @@ Session Server
 
 The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first.
+If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
 When to Use It
 --------------
@@ -17,21 +17,21 @@ When to Use It
    * - **When to enable**
      - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
-     - You use a synchronous/evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes.
+     - For agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
    * - **What starts**
-     - ``session_server.num_servers`` HTTP servers on rollout nodes, ``payload_shards`` payload channels per server, and one shared SGLang router.
+     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
 Enable and Launch
 -----------------
 
-Add ``session_server.enable: true`` to an asynchronous agentic config:
+The setup below applies to **agentic** tasks (embodied SGLang runs enable the session server automatically over ``transport: channel``). Add ``session_server.enable: true`` to an asynchronous agentic config:
 
 .. code-block:: yaml
 
    session_server:
      enable: true
 
-Startup config validation requires:
+Startup config validation for agentic tasks requires:
 
 .. list-table::
    :header-rows: 1
@@ -41,6 +41,10 @@ Startup config validation requires:
      - Requirement
    * - ``runner.async_mode`` & Actor
      - ``True`` with a Megatron or FSDP actor
+   * - ``session_server.transport``
+     - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
+   * - ``rollout.router.enable``
+     - ``True`` (default for agentic tasks)
    * - ``rollout.sglang.backend_type``
      - ``server``
    * - ``rollout.pause_mode``
@@ -160,6 +164,8 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Groups voided by payload write failures (should stay 0).
    * - ``pending_payload_bytes``
      - In-flight payload bytes. If near ``max_pending_payload_bytes``, raise the budget or add ``num_servers`` / ``payload_shards``.
+   * - ``retained_history_bytes``, ``media_store_bytes``
+     - Stateless multimodal turn history and content-addressed ``/media/<sha256>`` image bytes retained for live sessions (both return to 0 once active groups close).
    * - ``payload_queued_groups``, ``payload_queued_bytes``
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
@@ -182,11 +188,17 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Default
         - Description
       * - ``enable``
-        - ``False``
-        - Enable the session server data plane.
+        - ``False`` (agentic) / ``True`` (embodied SGLang)
+        - Enable the session server data plane (auto-enabled when omitted and required to stay ``True`` for embodied SGLang runs).
+      * - ``transport``
+        - ``http`` (agentic) / ``channel`` (embodied)
+        - Caller transport: ``http`` (required for agentic tasks and ``/v1/chat/completions``); ``channel`` (required for embodied tasks).
       * - ``num_servers``
-        - ``1``
-        - Number of session server workers, placed round-robin over rollout nodes.
+        - ``1`` (agentic) / ``null`` (embodied)
+        - Number of session servers placed round-robin over rollout nodes; ``null`` launches one server per rollout node.
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting session server placement.
       * - ``payload_shards``
         - ``1``
         - Payload channel processes per server; raise if payload writes become CPU-bound.
@@ -196,6 +208,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``generate_timeout_s``
         - ``600``
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
+      * - ``max_concurrent_requests``
+        - ``null``
+        - Per-server cap on concurrent encoding and backend HTTP calls for embodied SGLang tasks (``>= 1``; ``null`` auto-derives a limit from the rollout worker count and data-parallel size, at least 2). Unused by agentic tasks, which bound concurrency via ``rollout_buffer.max_inflight_groups``.
+      * - ``http_max_retries`` / ``http_retry_backoff_s``
+        - ``0`` (train) / ``5`` (eval); ``1.0`` s
+        - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
       * - ``per_task.<task>.generate_timeout_s``
         - ``generate_timeout_s``
         - Per-task override for the generate timeout.
@@ -214,9 +232,18 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``verify_assembly``
         - ``False``
         - Field-by-field assembly check against the direct-channel path (token-ID agents only).
+      * - ``topk_log_probs``
+        - ``0``
+        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
+      * - ``use_media_urls``
+        - ``True``
+        - Serve historical multimodal turn images via content-addressed ``GET /media/<sha256>`` URLs (paired with ``rollout.sglang.mm_preprocess_cache_size_mb`` and ``trust_mm_content_hashes: True`` for O(1) cross-turn preprocess cache hits through the shared SGLang router).
+      * - ``max_media_store_bytes``
+        - 8 GiB
+        - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -227,14 +254,23 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Key
         - Default
         - Description
+      * - ``enable``
+        - ``True`` (agentic) / ``False`` (embodied)
+        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs; embodied tasks require a router build with embodied routes when enabled).
+      * - ``type``
+        - ``sglang``
+        - Router backend type (must be ``sglang``).
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting router placement.
       * - ``policy``
-        - ``manual``
-        - ``manual`` or ``cache_aware``.
+        - ``manual`` (agentic) / ``round_robin`` (embodied)
+        - ``manual`` or ``cache_aware`` for agentic; ``round_robin``, ``random``, ``manual``, or ``cache_aware`` for embodied.
       * - ``assignment_mode``
         - ``min_load``
         - How ``manual`` picks an engine for a new group.
       * - ``request_timeout_secs``
-        - ``1800``
+        - ``1800`` (agentic) / ``600`` (embodied)
         - Router request timeout (must be ``>=`` every generate timeout).
       * - ``max_idle_secs``
         - ``600``
@@ -255,13 +291,15 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Area
         - Limitation
       * - Runner & backend
-        - Requires the async runner, Megatron or FSDP actor, and SGLang server backend. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+      * - Multimodal actor
+        - Built-in multimodal session server training supports FSDP actors only; Megatron actors fail fast when a multimodal payload arrives.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters
         - Does not support ``tool_choice: required``, named functions, or ``response_format``; ignores ``seed``.
       * - Assembly check
-        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions requests.
+        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions and multimodal requests.
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance

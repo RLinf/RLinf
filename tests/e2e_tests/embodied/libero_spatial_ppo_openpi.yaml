@@ -31,6 +31,7 @@ cluster:
     output_file: null # defaults to <log_path>/<experiment_name>/trace/trace_events.jsonl
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/libero_spatial_ppo_openpi"

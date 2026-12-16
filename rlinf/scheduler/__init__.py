@@ -38,6 +38,7 @@ from .placement import (
     PlacementStrategy,
 )
 from .worker import (
+    ErrorPolicy,
     Worker,
     WorkerAddress,
     WorkerGroup,
@@ -71,6 +72,7 @@ __all__ = [
     "FlexiblePlacementStrategy",
     "NodePlacementStrategy",
     "PackedPlacementStrategy",
+    "ErrorPolicy",
     "Worker",
     "WorkerGroup",
     "WorkerGroupFuncExecutionError",

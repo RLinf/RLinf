@@ -27,7 +27,7 @@ LIBERO is a robotic manipulation simulation benchmark built on robosuite (MuJoCo
    .. grid-item-card:: Related Training
       :text-align: center
 
-      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
+      :doc:`LIBERO <../../examples/embodied/libero>` · :doc:`FastWAM <../../examples/embodied/sft_fastwam>` · :doc:`DreamZero <../../examples/embodied/sft_dreamzero>` · :doc:`Cosmos3 <../../examples/embodied/sft_cosmos3>` · :doc:`OpenWAM <../../examples/embodied/sft_openwam>`
 
 Setup and Run
 -------------
@@ -351,9 +351,15 @@ With ``--env libero``, ``install.sh`` clones LIBERO into ``.venv/libero`` (or re
       * - ``libero_spatial_dreamzero_eval_sglang.yaml``
         - Spatial
         - DreamZero (SGLang backend)
-      * - ``libero_spatial_cosmos3_eval_sglang.yaml``
+      * - ``libero_spatial_cosmos3_nano_eval_sglang.yaml``
         - Spatial
-        - Cosmos3 (SGLang backend)
+        - Cosmos3-Nano (SGLang backend)
+      * - ``libero_spatial_cosmos3_nano_eval_hf.yaml``
+        - Spatial
+        - Cosmos3-Nano (HF backend)
+      * - ``libero_spatial_cosmos3_edge_eval_sglang.yaml``
+        - Spatial
+        - Cosmos3-Edge (SGLang backend)
       * - ``libero_spatial_fastwam_eval.yaml``
         - Spatial
         - FastWAM

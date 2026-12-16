@@ -1,6 +1,6 @@
 # MetaX GPUs do not support EGL rendering; launch this test with the
 # OSMesa backend:
-#   bash tests/e2e_tests/embodied/run.sh libero_10_ppo_openpi_pi05_metax osmesa
+#   MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_metax.yaml
 defaults:
   - env/libero_10@env.train
   - env/libero_10@env.eval
@@ -22,6 +22,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: "../results/metax_libero_10_ppo_openpi_pi05"

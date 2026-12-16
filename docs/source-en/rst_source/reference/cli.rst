@@ -11,7 +11,7 @@ Install the zero-dependency launcher once:
 
 On Debian/Ubuntu 24.04+ (PEP 668 externally managed Python), prefer ``uv tool install rlinf-cli``. Install ``rlinf-cli`` globally or in a separate tool environment rather than inside ``.venv`` (which ``rlinf install`` recreates); from an unreleased checkout, run ``pip install ./cli``.
 
-Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, active ``VIRTUAL_ENV``, then repository ``.venv``—load its ``bin/activate`` exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
+Commands resolve the target virtual environment in order of precedence—explicit ``--venv``, an active ``VIRTUAL_ENV`` inside the repository, repository ``.venv``, or an external active venv—load its activation exports, and run against the current RLinf checkout. You can also run one-off without installing globally via ``uvx --from rlinf-cli rlinf <subcommand>``.
 
 Subcommands
 -----------
@@ -33,7 +33,7 @@ Subcommands
    * - ``rlinf doctor``
      - Check Python, repository root, accelerators, EGL/Vulkan/OSMesa rendering, Ray, and Hugging Face (add ``--network`` to probe ``HF_ENDPOINT``).
    * - ``rlinf list``
-     - List featured recipes, or filter all discovered recipes with ``--all``, ``--family``, ``--mode``, ``--env``, ``--model``, or ``--search``.
+     - List featured recipes, or filter all discovered recipes with ``--all``, ``--runner``, ``--mode``, ``--env``, ``--model``, or ``--search``.
    * - ``rlinf show <target>``
      - Print a recipe's config path, entry script, node count, placement, required env vars, and launch command (``--raw`` prints the YAML; ``--venv`` selects the Python used to inspect YAML metadata).
    * - ``rlinf train <target>``
@@ -81,7 +81,7 @@ Search shipped recipes, inspect their metadata, and verify Hydra config composit
 
    # Browse curated recipes or filter the full catalog
    rlinf list
-   rlinf list --family embodied --env libero
+   rlinf list --runner embodied --env libero
    rlinf list --search "openpi pi05" -v
 
    # Inspect metadata, required env vars, or raw YAML
@@ -98,7 +98,7 @@ Search shipped recipes, inspect their metadata, and verify Hydra config composit
 Launching Runs
 --------------
 
-Pass a recipe name from ``rlinf list`` (optionally ``<subgroup>/<name>``) or a local YAML path to the launch subcommands. Extra Hydra overrides are forwarded verbatim; put ``--`` before raw flags.
+Pass a recipe name from ``rlinf list`` (optionally ``<scope>/<name>``) or a local YAML path to the launch subcommands. External YAML files select their runner via ``runner.type`` in the YAML or via ``--runner <name>``. Extra Hydra overrides are forwarded verbatim; put ``--`` before raw flags.
 
 .. list-table::
    :header-rows: 1
@@ -113,13 +113,11 @@ Pass a recipe name from ``rlinf list`` (optionally ``<subgroup>/<name>``) or a l
    * - ``--log-dir <dir>``
      - Set ``runner.logger.log_path`` explicitly instead of the timestamped ``logs/`` directory.
    * - ``--async``
-     - Use the async embodied runner (``train`` only; configs with ``async`` in their name select it automatically).
+     - Force the ``embodied/async`` runner (``train`` only; built-in configs with ``async`` in their name or YAMLs with ``runner.type: embodied/async`` select it automatically).
    * - ``--benchmark <name>``
-     - Scope an evaluation recipe to a benchmark subgroup (``eval`` only, equivalent to ``<benchmark>/<name>``).
-   * - ``--family <name>``
-     - Disambiguate a recipe name or set the family for an external YAML (``embodied``, ``sft``, ``offline_rl``, ``diffusion``, ``reasoning``, ``agent``, ``reward``).
-   * - ``--subgroup <name>``
-     - Disambiguate a subgroup (for example ``searchr1``, ``wideseek_r1``, ``rstar2``, ``coding_online_rl``, ``calc_x``, ``libero``).
+     - Scope an evaluation recipe to a benchmark directory (``eval`` only, equivalent to ``<benchmark>/<name>``).
+   * - ``--runner <name>``
+     - Select or override the runner (defaults to ``runner.type`` for external YAML files; e.g. ``embodied``, ``embodied/async``, ``sft/vla``, ``sft/vlm``, ``offline_rl/embodied``, ``offline_rl/cfg_rl``, ``offline_rl/recap``, ``offline_rl/steam``, ``diffusion``, ``reasoning``, ``reward``, ``agent/searchr1``, ``agent/wideseek_r1``, ``agent/rstar2``, ``agent/coding_online_rl``, ``agent/calc_x``).
    * - ``--dry-run``
      - Print the resolved command and key environment variables without starting the run.
    * - ``--check``

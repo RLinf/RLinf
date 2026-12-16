@@ -265,7 +265,7 @@ LLM 与 agent actor 会向 ``policy_loss()`` 传入稠密的 ``[batch, seq_len]`
 Loss 聚合函数
 ~~~~~~~~~~~~~
 
-LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm`` 四种内置聚合方式（具身任务和同步 SearchR1 PPO 仅支持 ``token-mean``）。
+LLM actor、Agent actor 与 Megatron critic 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-mean-token-mean`` 和 ``seq-mean-token-sum-norm`` 四种内置聚合方式（具身任务和同步 SearchR1 PPO 仅支持 ``token-mean``）。
 
 ``seq-mean-token-sum-norm`` 用固定常数归一化每条序列的有效 token 之和（默认取 actor 的 response 长度，独立调用时回退为 ``values.shape[-1]``）。可用 ``algorithm.loss_agg_norm_constant`` 覆盖：
 
@@ -299,6 +299,10 @@ LLM 与 agent actor 支持 ``token-mean``、\ ``seq-mean-token-sum``、\ ``seq-m
            return masked_mean(values, mask) * scale
 
        return _agg
+
+**微批归一化的设计说明**：动态批会把不同条数、不同有效长度的序列打进各个微批，而 Megatron 和 FSDP 外层默认按微批数和 DP 均匀平均梯度。为了不改动所有 ``policy_loss`` 函数的统一签名，worker 在外层自动为 4 种内置聚合函数补齐缩放：``token-mean`` 按整个 minibatch 的全局有效 token 占比缩放，``seq-mean-*`` 与多智能体行级/轮次加权场景则改为逐序列独立规约后再按样本数缩放，从而让静态批与动态批的优化目标完全一致。
+
+由于框架无法自动推断自定义聚合函数的归一化语义，通过 ``@register_loss_agg`` 注册的函数会原样执行、不做自动缩放，``algorithm.use_valid_token_scale: True`` 也仅支持内置 ``token-mean``。如果自定义聚合函数需要配合动态批使用，请避免假设每个微批包含相同的序列数或有效 token 数。
 
 在本地 CPU 上直接验证 Loss 与聚合函数（无需启动 Ray）：
 
