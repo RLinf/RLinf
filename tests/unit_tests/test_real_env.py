@@ -6975,8 +6975,12 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     runner.session_server = None
     runner.session_router = None
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._session_serve_handles = []
-    runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
+    runner.logger = SimpleNamespace(
+        info=lambda msg: events.append(("log", msg)),
+        warning=lambda msg: events.append(("warn", msg)),
+    )
     runner.metric_logger = SimpleNamespace(
         log_path=str(tmp_path),
         log=lambda step, data: events.append(("metric_log", data)),
@@ -6989,13 +6993,20 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             events.append(("close_eval_envs", None))
             or ImmediateHandle(error=RuntimeError("park timeout"))
         ),
+        shutdown=lambda: events.append(("env_shutdown", None)),
     )
 
     with pytest.raises(RuntimeError, match="park timeout"):
         runner.run()
 
     names = [name for name, _ in events]
-    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
+    assert names == [
+        "log",
+        "metric_log",
+        "close_eval_envs",
+        "env_shutdown",
+        "metric_finish",
+    ]
 
 
 def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():
