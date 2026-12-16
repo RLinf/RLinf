@@ -212,86 +212,52 @@ Setup and Run
    .. tab-item:: LIBERO-10 (Cosmos3-Edge)
       :sync: cosmos3-libero
 
-      **Install the environment**
-
-      Run from the RLinf repository root. The installer sets up LIBERO and the
-      Cosmos3 training dependencies, including ``cosmos-framework``.
+      Install Cosmos3 and LIBERO from the RLinf repository.
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model cosmos3 --env libero
-         source .venv/bin/activate
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
-      **Prepare checkpoints and action statistics**
+      Follow :doc:`sft_cosmos3` to prepare the Cosmos3-Edge base checkpoint in
+      PyTorch Distributed Checkpoint (DCP) format, the tokenizer, and the Wan2.2
+      VAE. Choose two LIBERO SFT checkpoints. Set ``ckpt_path`` to the student's
+      initial weights and ``expert_ckpt_path`` to the expert weights used to
+      relabel the student's rollouts.
 
-      Use a Cosmos3-Edge base checkpoint converted to PyTorch Distributed
-      Checkpoint (DCP) format, the Wan2.2 VAE weights, and two compatible
-      Cosmos3-Edge LIBERO SFT weight files. Use the student weights to initialize
-      the trainable policy and the expert weights to label its rollouts. See
-      :doc:`sft_cosmos3` for the DCP conversion and SFT workflow.
+      In ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml``, set the
+      paths below. Use the same DCP directory for the student and expert and a
+      writable directory for online LeRobot episodes.
 
-      In ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml``, set
-      ``actor.model.model_path``, ``rollout.model.model_path``, and
-      ``rollout.expert_model.model_path`` to the Edge DCP directory. Set
-      ``runner.ckpt_path`` and ``runner.expert_ckpt_path`` to the student and expert
-      ``actor/model_state_dict/full_weights.pt`` files, respectively. Set
-      ``algorithm.dagger.online_lerobot.data_path`` to a writable directory
-      for this run's online episode archives.
+      .. code-block:: yaml
 
-      In the same file, set ``actor.model.wan_vae_path`` to ``Wan2.2_VAE.pth``
-      and ``actor.model.action_stats_path`` to
-      ``libero_native_frame_wise_relative_rot6d.json`` under the installed
-      ``cosmos_framework/data/generator/action/normalizer_stats/`` directory.
-      Use the same action statistics for training, student rollout, and expert
-      inference. If you have a local Cosmos3-Edge processor directory, point
-      ``COSMOS_TOKENIZER_PATH`` to it before launching.
+         runner:
+           ckpt_path: /path/to/student/actor/model_state_dict/full_weights.pt
+           expert_ckpt_path: /path/to/expert/actor/model_state_dict/full_weights.pt
+         actor:
+           model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+             tokenizer_path: /path/to/Cosmos3-Edge
+             wan_vae_path: /path/to/Wan2.2_VAE.pth
+             action_stats_path: null
+         rollout:
+           expert_model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+         algorithm:
+           dagger:
+             online_lerobot:
+               data_path: /path/to/dataset
 
-      **Launch and evaluate**
-
-      The example uses a single node. From the repository root, start the
-      asynchronous runner with the LIBERO platform:
-
-      .. code-block:: bash
-
-         bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3
-
-      The launcher writes each run to ``logs/<timestamp>-libero_10_dagger_cosmos3/``.
-      With the default ``runner.val_check_interval: 100``, the runner evaluates
-      the student on LIBERO-10 every 100 training steps. Open TensorBoard and
-      select ``eval/success_once`` to follow the evaluation success rate.
+      Leave ``action_stats_path`` set to ``null`` to use the LIBERO action statistics
+      bundled with ``cosmos-framework``. Start asynchronous training on one node.
 
       .. code-block:: bash
 
-         tensorboard --logdir "$PWD/logs"
+         rlinf train --async libero_10_dagger_cosmos3
 
-      **Reference LIBERO-10 result**
-
-      In the November 20 Cosmos3-Edge DAgger run, the last logged student
-      evaluation reached **80.86%** at step 1,800. The student's highest logged
-      success rate was **82.81%** at step 1,200. The expert checkpoint's success
-      rate was **83.00%**. An expert with a higher success rate could help the
-      student achieve a higher success rate after DAgger training if it provides
-      more reliable action labels on the states the student visits.
-
-      The November run used Cosmos Framework ``0460be81``, which calls joint
-      video and action prediction ``wam``. The version pinned by the installer
-      (``09f23119``) calls this mode ``policy``. The example keeps the original
-      UniPC sampling shift of ``5.0``.
-
-      - **Models and checkpoints** · Cosmos3-Edge DCP base, LIBERO SFT student
-        from step 6,000, and expert from step 12,000. The run used
-        the joint objective, 10-action rollout chunks, 30 inference steps,
-        and the action statistics specified above.
-      - **Training** · One node with eight A800 80 GB GPUs, FSDP2 with BF16
-        model parameters, micro/global batches of 64/512, four update
-        epochs, learning rate ``5e-5``, and seed 42.
-      - **DAgger collection** · Exponential beta schedule with initial beta
-        1.0, decay 0.999, and minimum 0.05. Online LeRobot kept successful episodes
-        with training action horizon 16, rolling window 20,000, and warm-up
-        threshold ``min_frames=1024``.
-      - **LIBERO-10 evaluation** · 16 training and 256 evaluation environments,
-        at most 512 steps per episode, and student evaluation every 100 training
-        steps.
+      RLinf evaluates the student on LIBERO-10 every 100 training steps by
+      default. Track ``eval/success_once`` in TensorBoard to see the success rate.
 
 .. dropdown:: Online LeRobot DAgger
 

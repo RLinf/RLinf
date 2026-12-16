@@ -15,6 +15,7 @@
 import asyncio
 import os
 import threading
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +29,7 @@ from rlinf.data.datasets.dagger import (
 )
 from rlinf.data.schema.embodied_types import Trajectory
 from rlinf.data.storage.replay import TrajectoryReplayBuffer
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.scheduler import Channel, Worker
 from rlinf.utils import drq
 from rlinf.utils.distributed import all_reduce_dict
@@ -76,12 +77,18 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             raise ValueError(
                 "algorithm.dagger.online_lerobot.lerobot_num_workers must be non-negative."
             )
-        build_dataset = getattr(
-            self.model, "build_dagger_dataset", RollingLeRobotDataset
-        )
-        self.dataset = build_dataset(
-            root_dir=self.cfg.algorithm.dagger.online_lerobot.data_path,
-            chunk_size=self.cfg.actor.model.num_action_chunks,
+        video_window = online_lerobot_cfg.get("video_window_size")
+        chunk_size = self.cfg.actor.model.num_action_chunks
+        if video_window is not None:
+            # A video with T frames has T-1 actions, even for action-only supervision.
+            chunk_size = video_window - 1
+            if self.cfg.actor.model.get("sft_objective") == "action_only":
+                video_window = None
+        self.dataset = RollingLeRobotDataset(
+            root_dir=online_lerobot_cfg.data_path,
+            chunk_size=chunk_size,
+            video_window_size=video_window,
+            keep_uint8_images=online_lerobot_cfg.get("keep_uint8_images", False),
             min_frames=online_lerobot_cfg.get("min_frames", 1),
             wait_interval_s=online_lerobot_cfg.get("wait_interval_s", 10.0),
             require_all_intervene=self.cfg.algorithm.dagger.get(
@@ -244,13 +251,14 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self._lerobot_loader = self.data_loader
         self._lerobot_iter = iter(self.data_loader)
 
+    def model_provider_func(self) -> torch.nn.Module:
+        """Capture the policy interface before FSDP or torch.compile wraps the model."""
+        model = super().model_provider_func()
+        self._policy = model if isinstance(model, BasePolicy) else None
+        return model
+
     def init_worker(self):
         super().setup_model_and_optimizer()
-        sync_name = getattr(self.model, "rollout_sync_param_name", None)
-        if sync_name is not None:
-            self.param_names_need_sync = [
-                sync_name(name) for name in self.param_names_need_sync
-            ]
         self.setup_dagger_components()
         if self.cfg.actor.get("enable_offload", False):
             self.offload_param_and_grad()
@@ -462,11 +470,12 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         use_action_chunk_loss = (
             SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.OPENPI
         )
-        return self.model(
+        output = self.model(
             forward_type=ForwardType.SFT,
             data=data,
             use_action_chunk_loss=use_action_chunk_loss,
         )
+        return output["loss"] if isinstance(output, dict) else output
 
     @Worker.timer("update_one_epoch")
     def update_one_epoch(self):
@@ -527,24 +536,15 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         with self.worker_timer("prepare_micro_batches"):
             with self._lerobot_loader_lock:
                 num_batches = len(self._lerobot_loader)
-                train_micro_batch_list = [
-                    next(self._lerobot_iter) for _ in range(num_batches)
-                ]
-            stage = put_tensor_device
-            if not self.enable_drq:
-                stage = getattr(
-                    self.model, "stage_lerobot_sft_batch", put_tensor_device
-                )
-            for idx, batch in enumerate(train_micro_batch_list):
-                batch = stage(batch, device=self.device)
-                if self.enable_drq:
-                    drq.apply_drq(batch["curr_obs"], pad=4)
-                train_micro_batch_list[idx] = batch
+                batches = deque(next(self._lerobot_iter) for _ in range(num_batches))
 
         self.optimizer.zero_grad()
         gbs_actor_loss = []
 
-        for idx, batch in enumerate(train_micro_batch_list):
+        for idx in range(num_batches):
+            batch = put_tensor_device(batches.popleft(), device=self.device)
+            if self.enable_drq:
+                drq.apply_drq(batch["curr_obs"], pad=4)
             # set the gradient accumulation backward_ctx
             backward_ctx = self.before_micro_batch(
                 self.model,
@@ -558,12 +558,13 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             with backward_ctx:
                 self.grad_scaler.scale(actor_loss).backward()
             gbs_actor_loss.append(actor_loss.item() * num_batches)
+            del batch
 
         actor_grad_norm, _ = self.optimizer_step()
         if torch.isfinite(torch.as_tensor(actor_grad_norm)):
             self.lr_scheduler.step()
-            if hasattr(self.model, "on_dagger_optimizer_step"):
-                self.model.on_dagger_optimizer_step(self.lr_scheduler.last_epoch)
+            if self._policy is not None:
+                self._policy.on_optimizer_step(self.lr_scheduler.last_epoch)
         self.optimizer.zero_grad(set_to_none=True)
 
         with self._lerobot_loader_lock:
@@ -729,7 +730,8 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
             )
             self.replay_buffer.load_checkpoint(buffer_load_path)
-        elif hasattr(self.model, "on_dagger_optimizer_step"):
+        else:
             self.update_step = self.lr_scheduler.last_epoch
             self.optimizer_steps = self.update_step
-            self.model.on_dagger_optimizer_step(self.update_step, restored=True)
+            if self._policy is not None:
+                self._policy.on_optimizer_step(self.update_step, restored=True)

@@ -142,7 +142,11 @@ def collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
             )
             persistent_buffer_names.append(full_name)
 
-    return trainable_param_names + persistent_buffer_names
+    # Distributed state dicts omit activation-checkpoint and compile wrappers.
+    return [
+        name.replace("_checkpoint_wrapped_module.", "").replace("_orig_mod.", "")
+        for name in trainable_param_names + persistent_buffer_names
+    ]
 
 
 def tensors_record_stream(

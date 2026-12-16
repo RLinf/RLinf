@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import bisect
 from collections import deque
+from collections.abc import Iterator
 from typing import Any, Callable
 
 import numpy as np
@@ -51,6 +52,11 @@ class InMemoryArrowStore:
         fps: Frames per second used for the ``timestamp`` metadata column.
         image_transforms: Optional callable applied to image tensors after
             ``hf_transform_to_torch`` converts PIL → float32 ``[C,H,W]``.
+        video_window_size: Optional number of frames to return per camera as
+            ``vision_images``, ``vision_wrist_images``, etc. Each clip starts at
+            the current frame and stays within a single episode.
+        keep_uint8_images: Store images as decoded CHW uint8 tensors outside
+            Arrow. Image transforms still receive float32 tensors in [0, 1].
     """
 
     def __init__(
@@ -59,7 +65,12 @@ class InMemoryArrowStore:
         action_sequence_keys: list[str] | None = None,
         fps: int = 10,
         image_transforms: Callable | None = None,
+        video_window_size: int | None = None,
+        keep_uint8_images: bool = False,
     ) -> None:
+        self._video_window_size = video_window_size
+        self._keep_uint8_images = keep_uint8_images
+        self._episode_images: deque[dict[str, torch.Tensor]] = deque()
         self._chunk_size = chunk_size
         self._fps = max(fps, 1)
         self._image_transforms = image_transforms
@@ -81,8 +92,7 @@ class InMemoryArrowStore:
     # Schema inference
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _infer_hf_features(frame: dict) -> tuple[Any, set[str]]:
+    def _infer_hf_features(self, frame: dict) -> tuple[Any, set[str]]:
         """Derive a HuggingFace ``Features`` schema from a raw frame dict.
 
         Returns the schema and the set of keys that hold image arrays
@@ -106,7 +116,8 @@ class InMemoryArrowStore:
             if not isinstance(val, np.ndarray):
                 continue
             if val.dtype == np.uint8 and val.ndim == 3:
-                data_features[key] = hf_datasets.Image()
+                if not self._keep_uint8_images:
+                    data_features[key] = hf_datasets.Image()
                 image_keys.add(key)
             elif val.shape == (1,):
                 dtype_str = (
@@ -198,10 +209,17 @@ class InMemoryArrowStore:
                         stacked.squeeze(1) if stacked.shape == (n, 1) else stacked
                     )
 
+        images = {}
+        if self._keep_uint8_images:
+            for key in image_keys:
+                pixels = np.stack([frame[key] for frame in ep_frames])
+                images[key] = torch.from_numpy(pixels).permute(0, 3, 1, 2).contiguous()
+
         ep_ds = Dataset.from_dict(ep_dict, features=hf_features)
         ep_ds.set_transform(hf_transform_to_torch)
         return {
             "dataset": ep_ds,
+            "images": images,
             "base": base,
             "num_frames": n,
             "hf_features": hf_features,
@@ -224,6 +242,8 @@ class InMemoryArrowStore:
         self._task_to_idx = prepared_episode["task_to_idx"]
         self._tasks = prepared_episode["tasks"]
         self._episode_datasets.append(prepared_episode["dataset"])
+        if self._keep_uint8_images:
+            self._episode_images.append(prepared_episode["images"])
         self._ep_from.append(base)
         self._ep_to.append(base + n)
         self._total_frames += n
@@ -246,6 +266,10 @@ class InMemoryArrowStore:
     def num_episodes(self) -> int:
         """Number of episodes stored in this shard."""
         return len(self._episode_datasets)
+
+    def iter_episodes(self) -> Iterator[tuple[int, Any]]:
+        """Yield each episode's start offset and Arrow dataset in append order."""
+        return zip(self._ep_from, self._episode_datasets, strict=True)
 
     def __getitem__(self, local_idx: int) -> dict[str, Any]:
         """Fetch one sample with a chunk window identical to LeRobot's output.
@@ -271,7 +295,34 @@ class InMemoryArrowStore:
         item: dict[str, Any] = ep_ds[local_frame]
         item["task"] = self._tasks.get(int(item["task_index"].item()), "")
 
-        if self._image_transforms is not None:
+        if self._image_keys and (self._video_window_size or self._keep_uint8_images):
+            end = local_frame + (self._video_window_size or 1)
+            if self._keep_uint8_images:
+                clips = {
+                    key: pixels[local_frame:end]
+                    for key, pixels in self._episode_images[ep_idx].items()
+                }
+            elif self._video_window_size == 1:
+                clips = {key: item[key].unsqueeze(0) for key in self._image_keys}
+            else:
+                future = ep_ds.select_columns(list(self._image_keys))[
+                    local_frame + 1 : end
+                ]
+                clips = {
+                    key: torch.stack([item[key], *future[key]])
+                    for key in self._image_keys
+                }
+            for key, frames in clips.items():
+                if self._image_transforms is not None:
+                    if self._keep_uint8_images:
+                        frames = frames.float().div_(255)
+                    frames = torch.stack(
+                        [self._image_transforms(frame) for frame in frames]
+                    )
+                item[key] = frames[0]
+                if self._video_window_size:
+                    item[f"vision_{key}s"] = frames
+        elif self._image_transforms is not None:
             for k in self._image_keys:
                 if k in item:
                     item[k] = self._image_transforms(item[k])

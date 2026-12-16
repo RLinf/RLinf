@@ -20,7 +20,7 @@ cluster:
 runner:
   task_type: embodied
   logger:
-    log_path: /path/to/log
+    log_path: "../results"
     project_name: rlinf
     experiment_name: cosmos3_dagger_libero_10
     logger_backends: ["tensorboard"]
@@ -54,6 +54,8 @@ algorithm:
       data_path: /path/to/dataset
       rolling_lerobot_window_size: 20000
       lerobot_num_workers: 0
+      video_window_size: ${actor.model.num_frames}
+      keep_uint8_images: true
       # Start training once this many complete training windows are available.
       min_frames: 1024
 
@@ -98,7 +100,6 @@ rollout:
   pipeline_stage_num: 1
   collect_prev_infos: false
   model:
-    model_path: /path/to/Cosmos3-Edge-DCP
     precision: ${actor.model.precision}
     load_to_device: true
     ema_enabled: false
@@ -113,15 +114,15 @@ actor:
   model:
     task: dagger
     model_path: /path/to/Cosmos3-Edge-DCP
-    tokenizer_path: ${oc.env:COSMOS_TOKENIZER_PATH,null}
+    tokenizer_path: /path/to/Cosmos3-Edge
     wan_vae_path: /path/to/Wan2.2_VAE.pth
-    action_stats_path: /path/to/libero_native_frame_wise_relative_rot6d.json
+    action_stats_path: null
     sft_objective: joint
     num_action_chunks: 10
     resolution: null
     guidance: 1.0
     shift: 5.0
-    inference_seed: 123
+    seed: 123
     ema_enabled: true
     add_value_head: false
   training_backend: fsdp
@@ -144,7 +145,8 @@ actor:
     use_orig_params: true
     gradient_checkpointing: False
     reshard_after_forward: true
-    enable_gradient_accumulation: true
+    # Sync each micro-batch because the EMA network skips the FSDP2 forward pass.
+    enable_gradient_accumulation: false
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: fp32

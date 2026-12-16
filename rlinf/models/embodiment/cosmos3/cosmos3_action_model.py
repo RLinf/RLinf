@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -134,9 +135,23 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             remapped[target_by_stripped.get(stripped, key)] = value
         return super().load_state_dict(remapped, strict=strict, assign=assign)
 
+    def prepare_lerobot_sft_batch(self, batch: Mapping[str, Any]) -> dict[str, Any]:
+        """Build a supervised batch from online LeRobot samples."""
+        from rlinf.models.embodiment.cosmos3.tasks.dagger import (
+            prepare_lerobot_sft_batch,
+        )
+
+        return prepare_lerobot_sft_batch(batch, self._codec(), self.omni)
+
     def set_global_step(self, step: int) -> None:
+        # DAgger can take multiple optimizer steps per rollout version.
+        if self._option("task", None) != "dagger":
+            self.on_optimizer_step(step)
+
+    def on_optimizer_step(self, step: int, *, restored: bool = False) -> None:
+        """Advance the native training clock and update EMA after successful steps."""
         step = int(step)
-        if self._ema_enabled and step == self._global_step + 1:
+        if not restored and self._ema_enabled and step == self._global_step + 1:
             self._update_ema(self._global_step)
         self._global_step = step
 
@@ -330,7 +345,6 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         prompts: torch.Tensor,
         *,
         device: torch.device | None = None,
-        horizon: int | None = None,
     ) -> dict:
         from cosmos_framework.inference.action import build_action_batch
         from cosmos_framework.inference.args import ModelMode
@@ -339,8 +353,7 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         target_device = device if device is not None else self._compute_device()
         model_mode = getattr(ModelMode, "POLICY", None)
         mode_kwargs = {"model_mode": model_mode} if model_mode is not None else {}
-        if horizon is None:
-            horizon = int(self._option("num_action_chunks", 16))
+        horizon = self._codec().action_horizon
         resolution = self._option("resolution", "256")
         batches = []
         for image, prompt in zip(images, decode_prompts(prompts), strict=True):
@@ -363,21 +376,57 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         return _merge_data_batches(batches)
 
     @torch.no_grad()
-    def generate_eval_actions(self, images: torch.Tensor, prompts: torch.Tensor):
-        """Use Cosmos native deterministic sampler for HF evaluation."""
+    def generate_eval_actions(
+        self,
+        images: torch.Tensor,
+        prompts: torch.Tensor,
+        *,
+        seed: int | list[int] | None = None,
+        num_steps: int | None = None,
+        guidance: float | None = None,
+        has_wrist: bool = False,
+    ) -> list[torch.Tensor]:
+        """Sample native policy actions for HF evaluation and DAgger relabeling."""
         compute_device = self._compute_device()
         self._set_device(compute_device)
         self._ensure_vision_device_patch()
         batch = self._build_batch(images, prompts, device=compute_device)
         n = images.shape[0]
-        steps = int(self._option("num_inference_steps", 30))
-        shift = float(self._option("shift", 10.0))
+        codec = self._codec()
+        if codec.is_dagger:
+            captions = []
+            for task, video, size, fps in zip(
+                batch["prompt"],
+                batch[self.omni.input_video_key],
+                batch["image_size"],
+                batch["conditioning_fps"],
+                strict=True,
+            ):
+                captions.append(
+                    codec.action_caption(task, video[0], size, fps, has_wrist=has_wrist)
+                )
+                video[0] = video[0].to(compute_device)
+            batch[self.omni.input_caption_key] = captions
+            batch["prompt"] = captions
+
+        if seed is None:
+            seed = self._option("seed", 1140)
+        if seed is None:
+            seed = torch.randint(0, 2**31, (n,)).tolist()
+        elif isinstance(seed, int):
+            seed = [seed] * n
         output = self.omni.generate_samples_from_batch(
             batch,
-            seed=[int(self._option("seed", 1140))] * n,
-            num_steps=steps,
-            shift=shift,
-            guidance=float(self._option("guidance", 1.5)),
+            seed=seed,
+            num_steps=int(
+                num_steps
+                if num_steps is not None
+                else self._option("num_inference_steps", 30)
+            ),
+            shift=float(self._option("shift", 10.0)),
+            guidance=float(
+                guidance if guidance is not None else self._option("guidance", 1.5)
+            ),
         )
         if len(output.get("action", [])) != n:
             raise RuntimeError("Cosmos3 native eval returned no action batch")

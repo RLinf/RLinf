@@ -263,6 +263,19 @@ def test_collect_param_names_need_sync_keeps_tied_aliases_and_persistent_buffers
     ]
 
 
+def test_collect_param_names_need_sync_removes_compile_and_checkpoint_wrappers():
+    from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+        checkpoint_wrapper,
+    )
+
+    model = torch.nn.Module()
+    layer = torch.nn.Linear(2, 1)
+    layer.bias.requires_grad_(False)
+    layer.register_buffer("scale", torch.ones(1))
+    model.block = checkpoint_wrapper(torch.compile(layer, backend="eager"))
+    assert collect_param_names_need_sync(model) == ["block.weight", "block.scale"]
+
+
 async def _init_patch_syncers(
     sender_syncer: PatchWeightSyncer,
     receiver_syncer: PatchWeightSyncer,

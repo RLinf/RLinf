@@ -204,72 +204,44 @@ DAgger 工作原理
    .. tab-item:: LIBERO-10（Cosmos3-Edge）
       :sync: cosmos3-libero
 
-      **安装环境**
-
-      在 RLinf 仓库根目录运行。安装脚本会配置 LIBERO 与 Cosmos3 训练依赖，包括
-      ``cosmos-framework``。
+      在 RLinf 仓库中安装 Cosmos3 和 LIBERO 环境。
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --model cosmos3 --env libero
-         source .venv/bin/activate
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
 
-      **准备权重和动作归一化统计**
+      按 :doc:`sft_cosmos3` 准备 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge 基座权重、tokenizer 和 Wan2.2 VAE。选取两份 LIBERO SFT 权重，用 ``ckpt_path`` 初始化学生模型，用 ``expert_ckpt_path`` 加载专家模型。专家模型负责重新标注学生采集的轨迹。
 
-      准备已转换为 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge
-      基座权重、Wan2.2 VAE 权重，以及两份兼容的 Cosmos3-Edge LIBERO SFT 权重。
-      学生权重用于初始化待训练策略，专家权重用于为 rollout 动作打标签。
-      DCP 转换和 SFT 流程见 :doc:`sft_cosmos3`。
+      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中填写下列路径。学生和专家共用同一个 DCP 目录。为在线采集的 LeRobot 数据指定一个可写目录。
 
-      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中，将
-      ``actor.model.model_path``、``rollout.model.model_path`` 和
-      ``rollout.expert_model.model_path`` 均指向 Edge DCP 目录。将
-      ``runner.ckpt_path`` 和 ``runner.expert_ckpt_path`` 分别指向学生和专家的
-      ``actor/model_state_dict/full_weights.pt`` 文件。将
-      ``algorithm.dagger.online_lerobot.data_path`` 指向本次运行用于归档在线
-      episode 的可写目录。
+      .. code-block:: yaml
 
-      在同一文件中，将 ``actor.model.wan_vae_path`` 指向 ``Wan2.2_VAE.pth``，
-      并将 ``actor.model.action_stats_path``
-      指向已安装的 ``cosmos_framework/data/generator/action/normalizer_stats/``
-      下的 ``libero_native_frame_wise_relative_rot6d.json``。训练、学生 rollout
-      和专家推理使用同一份动作统计。如果使用本地 Cosmos3-Edge processor，
-      启动前将 ``COSMOS_TOKENIZER_PATH`` 指向其目录。
+         runner:
+           ckpt_path: /path/to/student/actor/model_state_dict/full_weights.pt
+           expert_ckpt_path: /path/to/expert/actor/model_state_dict/full_weights.pt
+         actor:
+           model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+             tokenizer_path: /path/to/Cosmos3-Edge
+             wan_vae_path: /path/to/Wan2.2_VAE.pth
+             action_stats_path: null
+         rollout:
+           expert_model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+         algorithm:
+           dagger:
+             online_lerobot:
+               data_path: /path/to/dataset
 
-      **启动训练和评估**
-
-      该示例使用单节点。在仓库根目录使用 LIBERO 平台启动异步训练：
-
-      .. code-block:: bash
-
-         bash examples/embodiment/run_async.sh libero_10_dagger_cosmos3
-
-      每次运行的日志写入 ``logs/<timestamp>-libero_10_dagger_cosmos3/``。
-      默认 ``runner.val_check_interval: 100``，每 100 个训练 step 在 LIBERO-10
-      上评估一次学生策略。打开 TensorBoard，选择 ``eval/success_once`` 查看评估成功率曲线。
+      保留 ``action_stats_path: null`` 即可使用 ``cosmos-framework`` 自带的 LIBERO 动作归一化统计。运行以下命令启动单节点异步训练。
 
       .. code-block:: bash
 
-         tensorboard --logdir "$PWD/logs"
+         rlinf train --async libero_10_dagger_cosmos3
 
-      **LIBERO-10 参考实验结果**
-
-      11 月 20 日的 Cosmos3-Edge DAgger 实验中，学生最后一次记录的评估成功率在
-      第 1,800 步达到 **80.86%**，最高记录为第 1,200 步的 **82.81%**。
-      专家检查点的成功率为 **83.00%**。如果成功率更高的专家也能在学生访问到的
-      状态上提供更可靠的动作标签，DAgger 训练后的学生策略有望取得更高的成功率。
-
-      11 月的实验使用 Cosmos Framework ``0460be81``，其中视频与动作联合预测模式名为 ``wam``。安装脚本锁定的版本 ``09f23119`` 将该模式称为 ``policy``。示例沿用原实验的 UniPC 采样参数 ``shift=5.0``。
-
-      - **模型与检查点** · 学生和专家均基于 Cosmos3-Edge DCP，分别使用 LIBERO SFT 第 6,000 步和第 12,000 步的权重。训练目标为 ``joint``，每次推理用 30 步生成动作序列，环境每次执行 10 个动作。动作统计文件见上文。
-      - **训练** · 单节点 8 张 A800 80 GB GPU，FSDP2 和 BF16 模型参数，
-        micro/global batch size 为 64/512，每轮更新 4 个 epoch，学习率为
-        ``5e-5``，seed 为 42。
-      - **DAgger 采集** · 指数 beta 调度，初始值 1.0、衰减系数 0.999、下限
-        0.05。在线 LeRobot 仅保留成功 episode，训练动作窗长为 16，滑动窗口
-        为 20,000，开始训练的阈值为 ``min_frames=1024``。
-      - **LIBERO-10 评估** · 16 个训练环境和 256 个评估环境，每个 episode 最多
-        512 步，每 100 个训练 step 评估一次学生策略。
+      默认每 100 个训练步在 LIBERO-10 上评估一次学生模型。在 TensorBoard 中查看 ``eval/success_once`` 成功率曲线。
 
 .. dropdown:: 在线 LeRobot DAgger
 

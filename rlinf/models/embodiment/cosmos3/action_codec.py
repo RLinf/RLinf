@@ -20,10 +20,18 @@ import base64
 import io
 import json
 from collections.abc import Mapping
+from functools import cached_property
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
+
+CONCAT_VIEW_DESCRIPTION = (
+    "The left half shows the third-person view; the right half "
+    "shows the wrist-mounted camera."
+)
 
 
 def shifted_timesteps(
@@ -63,10 +71,29 @@ class Cosmos3ActionCodec:
         self.size = str(cfg.get("size", "832x480"))
         self.target_w, self.target_h = self.parse_size(self.size)
         self.raw_action_dim = int(cfg.get("raw_action_dim", 10))
-        self.action_normalization = str(cfg.get("action_normalization", "quantile"))
+        self.is_dagger = cfg.get("task") == "dagger"
+        self.action_mode = cfg.get("action_mode", "policy")
+        self.action_normalization = str(
+            cfg.get(
+                "action_normalization", "quantile_rot" if self.is_dagger else "quantile"
+            )
+        )
         self.action_stats_path = cfg.get("action_stats_path", None)
+        if self.is_dagger and not self.action_stats_path:
+            from cosmos_framework.data.generator.action import action_processing
+
+            self.action_stats_path = (
+                Path(action_processing.__file__).parent
+                / "normalizer_stats/libero_native_frame_wise_relative_rot6d.json"
+            )
         self.stats = self.load_stats(self.action_stats_path, self.action_normalization)
         self.num_action_chunks = int(cfg.get("num_action_chunks", 16))
+        # A video of T frames predicts T - 1 actions, of which the env executes a prefix.
+        self.action_horizon = (
+            int(cfg.get("num_frames", 17)) - 1
+            if self.is_dagger
+            else self.num_action_chunks
+        )
         self.prompt_bytes = int(cfg.get("prompt_bytes", 512))
 
     @staticmethod
@@ -101,6 +128,31 @@ class Cosmos3ActionCodec:
         return {
             k: np.asarray(v, dtype=np.float32) for k, v in raw.items() if k in stat_keys
         }
+
+    @cached_property
+    def _normalizer(self):
+        from cosmos_framework.data.generator.action.action_processing import (
+            resolve_action_normalization,
+        )
+
+        return resolve_action_normalization(
+            self.action_normalization,
+            {key: torch.from_numpy(value) for key, value in self.stats.items()},
+        )
+
+    def env_to_action(self, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return raw rot6d actions for idle detection and their normalized labels."""
+        from cosmos_framework.data.generator.action.pose_utils import convert_rotation
+
+        raw = torch.cat(
+            [
+                actions[..., :3],
+                convert_rotation(actions[..., 3:6], "axisangle", "rot6d"),
+                actions[..., 6:7],
+            ],
+            dim=-1,
+        )
+        return raw, self._normalizer.normalize_action(raw).float()
 
     def denormalize(self, action: np.ndarray) -> np.ndarray:
         """Invert action normalization for the first ``raw_action_dim`` channels."""
@@ -152,11 +204,36 @@ class Cosmos3ActionCodec:
         p += (
             " This video contains concatenated views from multiple camera perspectives."
         )
-        p += (
-            " The left half shows the third-person view; the right half shows"
-            " the wrist-mounted camera."
+        return f"{p} {CONCAT_VIEW_DESCRIPTION}"
+
+    def action_caption(
+        self,
+        task: str,
+        video: torch.Tensor,
+        image_size: torch.Tensor,
+        fps: torch.Tensor,
+        *,
+        has_wrist: bool,
+        idle_frames: int = 0,
+    ) -> str:
+        """Format the same LIBERO camera layout and action duration for training and sampling."""
+        from cosmos_framework.data.generator.action.json_formatter import (
+            ActionPromptJsonFormatter,
         )
-        return p
+
+        data = {
+            "ai_caption": task,
+            "viewpoint": "concat_view" if has_wrist else "third_person_view",
+            "video": video,
+            "image_size": image_size,
+            "conditioning_fps": fps,
+            "idle_frames": idle_frames,
+            "idle_frames_total": self.action_horizon,
+            "mode": self.action_mode,
+        }
+        if has_wrist:
+            data["additional_view_description"] = CONCAT_VIEW_DESCRIPTION
+        return json.dumps(ActionPromptJsonFormatter()(data)["ai_caption"])
 
     @staticmethod
     def extract_tasks(env_obs: Mapping[str, Any]) -> list[str]:
@@ -199,6 +276,53 @@ class Cosmos3ActionCodec:
         images = cls.prepare_images(env_obs, n, target_w, target_h)
         return cls.encode_prepared_images(images, n)
 
+    @staticmethod
+    def camera_frames(
+        main: Any, wrist: Any = None, *, image_size: int | None = None
+    ) -> torch.Tensor:
+        """Pack RGB frames as uint8 BCHW, resizing each camera before concatenation for LIBERO."""
+
+        def convert(images: Any) -> torch.Tensor:
+            if isinstance(images, (list, tuple)):
+                images = torch.stack([torch.as_tensor(image) for image in images])
+            frames = torch.as_tensor(images).detach()
+            if frames.ndim == 5:
+                frames = frames.flatten(0, 1)
+            if frames.shape[-1] == 3:
+                frames = frames.permute(0, 3, 1, 2)
+            if (
+                frames.is_floating_point()
+                and image_size is not None
+                and frames.amax() <= 1
+            ):
+                frames = frames * 255
+            if frames.dtype != torch.uint8:
+                frames = frames.clamp(0, 255).to(torch.uint8)
+            if image_size is not None and frames.shape[-2:] != (image_size, image_size):
+                frames = F.interpolate(
+                    frames.float(),
+                    size=(image_size, image_size),
+                    mode="bilinear",
+                    align_corners=False,
+                ).to(torch.uint8)
+            return frames
+
+        images = convert(main)
+        if wrist is None:
+            return images
+        wrist_images = convert(wrist)
+        if images.shape != wrist_images.shape:
+            raise ValueError(
+                "Cosmos3 main_images and wrist_images must have matching shapes, "
+                f"got {images.shape} vs {wrist_images.shape}"
+            )
+        return torch.cat([images, wrist_images], dim=-1)
+
+    @staticmethod
+    def _main_images(env_obs: Mapping[str, Any]) -> Any:
+        main = env_obs.get("main_images")
+        return main if main is not None else env_obs.get("images")
+
     @classmethod
     def prepare_images(
         cls,
@@ -208,36 +332,11 @@ class Cosmos3ActionCodec:
         target_h: int,
     ) -> np.ndarray | None:
         """Prepare camera pixels shared by local HF and SGLang inference."""
-        main = env_obs.get("main_images")
-        if main is None:
-            main = env_obs.get("images")
-        wrist = env_obs.get("wrist_images")
+        main = cls._main_images(env_obs)
         if main is None:
             return None
-
-        def _to_uint8_hwc(x: Any) -> np.ndarray:
-            arr = torch.as_tensor(
-                x
-                if not isinstance(x, list)
-                else torch.stack([torch.as_tensor(a) for a in x])
-            )
-            if arr.ndim == 5:  # [N, 1, H, W, 3] -> [N, H, W, 3]
-                arr = arr[:, 0]
-            return arr.clamp(0, 255).to(torch.uint8).cpu().numpy().astype(np.uint8)
-
-        main_arr = _to_uint8_hwc(main)  # [N, H, W, 3]
-        if wrist is not None:
-            wrist_arr = _to_uint8_hwc(wrist)
-            if main_arr.shape != wrist_arr.shape:
-                raise ValueError(
-                    "Cosmos3 main_images and wrist_images must have matching shapes, "
-                    f"got {main_arr.shape} vs {wrist_arr.shape}"
-                )
-            # h-concat: left = agentview (third-person), right = wrist
-            concat = np.concatenate([main_arr, wrist_arr], axis=2)
-        else:
-            concat = main_arr
-
+        views = cls.camera_frames(main, env_obs.get("wrist_images"))
+        concat = views.permute(0, 2, 3, 1).cpu().numpy()
         if concat.shape[0] != n:
             raise ValueError(f"Expected {n} Cosmos3 images, got {concat.shape[0]}")
         return np.stack(
@@ -281,7 +380,15 @@ class Cosmos3ActionCodec:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Prepare image and prompt tensors for local HF rollout."""
         tasks = self.extract_tasks(env_obs)
-        n_cam = 2 if env_obs.get("wrist_images") is not None else 1
+        wrist = env_obs.get("wrist_images")
+        if self.is_dagger:
+            frames = self.camera_frames(
+                self._main_images(env_obs),
+                wrist,
+                image_size=int(self.model_cfg.get("image_size", 256)),
+            )
+            return frames.permute(0, 2, 3, 1), encode_prompts(tasks, self.prompt_bytes)
+        n_cam = 2 if wrist is not None else 1
         prompts = [self.augment_prompt(task, n_cam) for task in tasks]
         images = self.prepare_images(env_obs, len(tasks), self.target_w, self.target_h)
         if images is None:

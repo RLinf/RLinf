@@ -4538,10 +4538,6 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
 
 def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
-    from rlinf.models.embodiment.cosmos3.tasks.dagger import (
-        Cosmos3DAgger,
-        Cosmos3RollingLeRobotDataset,
-    )
     from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
         AsyncEmbodiedDAGGERFSDPPolicy,
     )
@@ -4562,66 +4558,66 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     assert type(worker.dataset) is RollingLeRobotDataset
     assert worker.dataset.chunk_size == 10
 
-    worker.model = Cosmos3DAgger(worker.model, model_cfg=worker.cfg.actor.model)
+    worker.cfg.algorithm.dagger.online_lerobot.video_window_size = (
+        "${actor.model.num_frames}"
+    )
     worker.setup_dagger_components()
     assert worker.dataset.chunk_size == 16
-    assert isinstance(worker.dataset, Cosmos3RollingLeRobotDataset)
+    assert worker.dataset.video_window_size == 17
     assert worker.cfg.actor.model.num_action_chunks == 10
 
     worker.cfg.actor.model.sft_objective = "action_only"
     worker.setup_dagger_components()
     assert type(worker.dataset) is RollingLeRobotDataset
     assert worker.dataset.chunk_size == 16
+    assert worker.dataset.video_window_size is None
 
 
-def test_cosmos3_dagger_windows_stay_within_one_episode(tmp_path):
-    pytest.importorskip("lerobot")
-    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("task", "dager"), ("sft_objective", "jiont"), ("action_mode", "wam")],
+)
+def test_cosmos3_rejects_invalid_modes(key, value):
+    from rlinf.models.embodiment.cosmos3 import get_model as get_cosmos3_model
 
-    model = Cosmos3DAgger(torch.nn.Linear(1, 1), model_cfg={"num_frames": 3})
-    dataset = model.build_dagger_dataset(
-        root_dir=tmp_path, in_memory_mode=True, window_size=2
-    )
-    frames = [
-        {
-            "image": np.full((4, 4, 3), i, dtype=np.uint8),
-            "actions": np.zeros(7, dtype=np.float32),
-        }
-        for i in range(6)
-    ]
-    dataset.append_episode_to_memory(tmp_path / "id_0", frames[:2])
-    assert len(dataset) == 0
-    assert dataset.get_stats()["shard_cache_shards"] == 1
-    dataset.append_episode_to_memory(tmp_path / "id_0", frames[2:])
-    assert len(dataset) == 2
-    assert dataset[0]["vision_images"][:, 0, 0, 0].tolist() == [2, 3, 4]
-    dataset.append_episode_to_memory(tmp_path / "id_2", frames)
-    assert dataset.get_stats()["shard_cache_shards"] == 1
-    assert dataset[1]["vision_images"][:, 0, 0, 0].tolist() == [3, 4, 5]
+    with pytest.raises(ValueError, match=rf"{key}.*{value}"):
+        get_cosmos3_model(OmegaConf.create({"task": "dagger", key: value}))
 
 
-def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
+@pytest.mark.parametrize("dual_view", [False, True])
+def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     """Exercise the installed Cosmos action APIs without loading model weights."""
-    pytest.importorskip("cosmos_framework")
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+
     # The delayed-env tests stub imageio, but Cosmos imports imageio.v3.
     if isinstance(sys.modules.get("imageio"), MagicMock):
         monkeypatch.delitem(sys.modules, "imageio")
+    _guard_flash_attn_namespace()
+    pytest.importorskip("cosmos_framework")
     from cosmos_framework.data.generator.action.action_processing import ActionProcessor
 
-    from rlinf.models.embodiment.cosmos3.tasks.dagger import Cosmos3DAgger
+    class StubOmni(torch.nn.Linear):
+        def _encode_vision_item(self, state):
+            return state
 
     cfg = {
+        "task": "dagger",
+        "resolution": None,
+        "seed": 123,
         "num_frames": 17,
         "num_action_chunks": 10,
         "shift": 7.0,
         "sft_cfg_dropout_rate": 0.0,
     }
-    omni = torch.nn.Linear(1, 1)
+    omni = StubOmni(1, 1)
+    omni.tensor_kwargs = {}
+    omni.tensor_kwargs_fp32 = {}
     omni.config = SimpleNamespace(max_action_dim=64)
     omni.input_video_key = "video"
     omni.input_caption_key = "ai_caption"
     omni.tokenize_text = MagicMock(return_value=torch.tensor([[1, 2, -1]]))
-    model = Cosmos3DAgger(omni, model_cfg=cfg, ema_enabled=False)
+    model = Cosmos3ActionModel(omni, model_cfg=cfg, ema_enabled=False)
     video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
     actions = torch.zeros(1, 16, 7)
     actions[..., 0] = 0.2
@@ -4632,6 +4628,7 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
             "task": ["open the drawer"],
             "image": video[:, 0],
             "vision_images": video,
+            **({"vision_wrist_images": video} if dual_view else {}),
             "actions": actions,
             "actions_is_pad": torch.zeros(1, 16, dtype=torch.bool),
         }
@@ -4647,6 +4644,7 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
         assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
         assert inputs["ai_caption"] == omni.tokenize_text.call_args.args[0]
         assert kwargs["shift"] == cfg["shift"]
+        assert kwargs["seed"] == [cfg["seed"]]
         # Feed the supervised target through the sampler's native output conversion.
         prediction = ActionProcessor.postprocess_action(
             batch["action"][0][0], inputs["action_processing_record"][0]
@@ -4654,9 +4652,10 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch):
         return {"action": [prediction]}
 
     omni.generate_samples_from_batch = sample
-    predicted, info = model.predict_action_batch(
-        {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
-    )
+    obs = {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
+    if dual_view:
+        obs["wrist_images"] = video[:, 0]
+    predicted, info = model.predict_action_batch(obs)
     torch.testing.assert_close(predicted, actions[:, :10])
     assert info["forward_inputs"]["model_action"].shape == (
         1,

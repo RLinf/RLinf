@@ -2839,6 +2839,92 @@ def test_pipeline_flushes_each_epoch_to_the_actor_specific_key():
         assert (2, epoch_id) not in collector._output._accumulators
 
 
+@pytest.mark.parametrize("keep_uint8_images", [False, True])
+def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
+    pytest.importorskip("lerobot")
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+
+    dataset = RollingLeRobotDataset(
+        root_dir=tmp_path,
+        in_memory_mode=True,
+        chunk_size=2,
+        video_window_size=3,
+        window_size=2,
+        keep_uint8_images=keep_uint8_images,
+    )
+    frames = [
+        {
+            "image": np.full((4, 4, 3), i, dtype=np.uint8),
+            "wrist_image": np.full((4, 4, 3), i + 10, dtype=np.uint8),
+            "actions": np.full(7, i, dtype=np.float32),
+        }
+        for i in range(6)
+    ]
+    dataset.append_episode_to_memory(tmp_path / "id_0", frames[:2])
+    assert len(dataset) == 0
+    assert dataset.get_stats()["shard_cache_shards"] == 1
+    dataset.append_episode_to_memory(tmp_path / "id_0", frames[2:])
+    assert len(dataset) == 2
+    sample = dataset[0]
+    assert sample["actions"][:, 0].tolist() == [2, 3]
+    assert not sample["actions_is_pad"].any()
+    for key, offset in (("image", 0), ("wrist_image", 10)):
+        clip = sample[f"vision_{key}s"]
+        assert clip.shape == (3, 3, 4, 4)
+        assert torch.equal(sample[key], clip[0])
+        expected = torch.arange(2, 5, dtype=torch.uint8) + offset
+        if not keep_uint8_images:
+            expected = expected.float() / 255
+        torch.testing.assert_close(clip[:, 0, 0, 0], expected)
+
+    dataset.append_episode_to_memory(tmp_path / "id_2", frames)
+    assert len(dataset) == 2
+    assert dataset.get_stats()["shard_cache_shards"] == 1
+    assert dataset[1]["actions"][:, 0].tolist() == [3, 4]
+
+
+@pytest.mark.parametrize(
+    "video_window_size,starts", [(None, [0, 3]), (1, [0]), (3, [0])]
+)
+def test_online_lerobot_intervene_filter_after_resume(
+    tmp_path, video_window_size, starts
+):
+    pytest.importorskip("lerobot")
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.data.datasets.dagger.in_memory_store import InMemoryArrowStore
+
+    dataset = RollingLeRobotDataset(
+        root_dir=tmp_path,
+        in_memory_mode=True,
+        chunk_size=2,
+        video_window_size=video_window_size,
+        require_all_intervene=True,
+    )
+    frames = [
+        {
+            "image": np.zeros((4, 4, 3), dtype=np.uint8),
+            "actions": np.full(7, i, dtype=np.float32),
+            "intervene_flag": np.array([flag], dtype=np.bool_),
+        }
+        for i, flag in enumerate([True, True, False, True])
+    ]
+    dataset.append_episode_to_memory(tmp_path / "live", frames)
+    assert len(dataset) == len(starts)
+    staged = InMemoryArrowStore(
+        chunk_size=2,
+        action_sequence_keys=["actions"],
+        video_window_size=video_window_size,
+    )
+    staged.add_episode(frames)
+    dataset.publish_staged_resume_shards([(tmp_path / "archive", staged)])
+    assert [dataset[i]["frame_index"].item() for i in range(len(dataset))] == starts * 2
+    if video_window_size is None:
+        assert "vision_images" not in dataset[1]
+        assert dataset[1]["actions_is_pad"].tolist() == [False, True]
+    else:
+        assert len(dataset[0]["vision_images"]) == video_window_size
+
+
 def test_online_lerobot_accepts_external_policy_actions_and_emits_shards():
     cfg = _config(
         algorithm={"dagger": {"online_lerobot": {"enabled": True}}},

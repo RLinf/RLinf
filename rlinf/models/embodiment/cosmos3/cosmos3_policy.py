@@ -48,14 +48,52 @@ class Cosmos3Policy:
         return torch.from_numpy(np.stack(chunks)).float().contiguous()
 
     @torch.no_grad()
-    def predict_action_batch(self, env_obs: dict, mode: str = "eval", **kwargs):
+    def predict_action_batch(
+        self,
+        env_obs: dict,
+        mode: str = "eval",
+        *,
+        seed: int | list[int] | None = None,
+        num_steps: int | None = None,
+        guidance: float | None = None,
+        **kwargs,
+    ):
         """Adapt observations, sample actions, and return environment chunks."""
-        del kwargs
         images, prompts = self._observations(env_obs)
         n = images.shape[0]
-        if mode == "eval":
-            action_list = self.generate_eval_actions(images, prompts)
+        if mode == "eval" or self._codec().is_dagger:
+            action_list = self.generate_eval_actions(
+                images,
+                prompts,
+                seed=seed,
+                num_steps=num_steps,
+                guidance=guidance,
+                has_wrist=env_obs.get("wrist_images") is not None,
+            )
             actions = self._env_actions(action_list)
+            if self._codec().is_dagger:
+                from cosmos_framework.data.generator.action.action_processing import (
+                    pad_action_to_max_dim,
+                )
+
+                # Relabeling needs the full normalized expert target, even when
+                # the environment executes only a prefix of the predicted chunk.
+                normalized = torch.stack(
+                    [a.squeeze(0) if a.ndim == 3 else a for a in action_list]
+                ).to(self.device, dtype=torch.float32)
+                model_actions = pad_action_to_max_dim(
+                    normalized, int(self.omni.config.max_action_dim)
+                )
+                actions = actions.to(self.device)
+                return actions, {
+                    "prev_logprobs": None,
+                    "prev_values": None,
+                    "forward_inputs": {
+                        "action": actions.reshape(n, -1).clone(),
+                        "model_action": model_actions.reshape(n, -1).clone(),
+                    },
+                    "model_actions": model_actions,
+                }
             flat = actions.reshape(n, -1)
             return actions, {
                 "prev_logprobs": torch.zeros_like(flat),
