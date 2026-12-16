@@ -9,7 +9,9 @@ LingbotVLA
    LingbotVLA on RoboTwin.
 
 Pick the LingbotVLA generation you want to train on RoboTwin 2.0. The two
-generations use different backbones and install into separate environments.
+generations use different backbones and install into separate environments. For
+full-parameter supervised fine-tuning from the LingbotVLA 2.0 Foundation Base,
+see :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`.
 
 .. grid:: 1 2 2 2
    :gutter: 3

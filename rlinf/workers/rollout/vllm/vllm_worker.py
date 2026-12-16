@@ -33,10 +33,10 @@ from rlinf.config import torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, Worker
-from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
-from rlinf.scheduler.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.utils.data_process import process_image_data
 from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
+from rlinf.workers.dynamic_scheduler.utils import get_scheduler_channel
 from rlinf.workers.rollout.utils import RunningStatusManager, print_vllm_outputs
 
 from . import VLLM_WORKER_CLS, VLLMExecutor

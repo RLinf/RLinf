@@ -180,6 +180,8 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
       默认部署在 GPU 0–7 上运行 8 个 rollout worker 与 8 个 env worker，每个 worker 占一张 GPU，因此每张 GPU 承载 64 个环境中的 8 个，40 GB 卡即可运行。:doc:`../../examples/embodied/lingbotvlav2` 中的 64 seed 结果使用 4 张卡、每卡 16 个环境，传入 ``cluster.component_placement.rollout=0-3`` 与 ``cluster.component_placement.env=0-3`` 即可复现。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境。
 
+      评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
+
 .. note::
 
    **显存与全种子覆盖：** 多数默认配置使用 ``total_num_envs: 128``\ （LingbotVLA 2.0 为 ``64``\ ），``use_fixed_reset_state_ids: True`` 每轮评测对应数量的任务种子（每个任务 150–320 条）。
@@ -224,7 +226,10 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0（官方权重 / PPO）
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0（SFT）
 
    若 ``evaluations/robotwin/<config>.yaml`` 不存在，``rlinf eval`` 仅对 ``examples/embodiment/config/`` 中已定义 ``rollout.model`` 的评测就绪配置生效。内置 ``eval_seeds.json`` 覆盖 **22 个任务**，若要评测纯训练配置请按 :doc:`../reference/configuration` 改写为评测 YAML。
 
@@ -344,6 +349,6 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
    * - GPU 显存不足
      - 在 YAML 中开启 ``env.eval.enable_offload: True`` 与 ``rollout.enable_offload: True``，或调小 ``env.eval.total_num_envs``。
    * - 种子覆盖不完整
-     - 默认 128 并行 + ``use_fixed_reset_state_ids: True`` 只覆盖部分种子，详见 :ref:`评测配置详解 <robotwin-eval-config>`。
+     - 固定 reset 状态时只覆盖部分种子。切换种子的方法见 :ref:`评测配置详解 <robotwin-eval-config>`。
    * - EGL 渲染报错
      - ``rlinf eval`` 默认使用 EGL 渲染；机器不支持 EGL 时执行 ``export MUJOCO_GL=osmesa`` 与 ``export PYOPENGL_PLATFORM=osmesa``。

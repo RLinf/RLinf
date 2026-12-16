@@ -442,6 +442,7 @@ jobs:
             embodied_lingbot: &embodied_lingbot
               - 'rlinf/models/embodiment/lingbotvla/**'
               - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'rlinf/data/datasets/lingbotvlav2.py'
               - 'requirements/embodied/models/lingbotvla*.txt'
               - 'examples/embodiment/config/model/*lingbot*'
             embodied_evo1: &embodied_evo1
@@ -545,6 +546,7 @@ jobs:
               - 'rlinf/workers/rollout/session_server/payload.py'
               - 'rlinf/workers/rollout/session_server/proxy.py'
               - 'rlinf/workers/rollout/session_server/server_worker.py'
+              - 'rlinf/workers/dynamic_scheduler/**'
               - 'rlinf/workers/inference/**'
               - 'rlinf/workers/rollout_buffer/**'
               - 'requirements/agentic/sglang_*.txt'
@@ -787,6 +789,16 @@ jobs:
             # -------------------- Unit Test Sub-filters --------------------
             unit_all: &unit_all
               - *shared
+              - 'examples/embodiment/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
+              - 'evaluations/robotwin/robotwin_click_bell_lingbotvlav2*eval.yaml'
+              - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'toolkits/lerobot/convert_robotwin_to_lerobot.py'
+              - 'cli/**'
+              - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
+              - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
+              - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
               - 'tests/conftest.py'
@@ -800,6 +812,7 @@ jobs:
               - 'tests/unit_tests/test_scaling.py'
               - 'tests/unit_tests/test_scheduler_spec.py'
               - 'tests/unit_tests/test_supermimic.py'
+              - 'tests/unit_tests/test_transport.py'
               - 'tests/unit_tests/test_utils.py'
               - 'tests/unit_tests/test_weight_syncer.py'
               - 'tests/unit_tests/test_worker.py'
@@ -810,6 +823,7 @@ jobs:
               - 'rlinf/workers/rollout/**'
               - 'rlinf/workers/actor/**'
               - 'rlinf/workers/critic/**'
+              - 'rlinf/workers/dynamic_scheduler/**'
               - 'rlinf/workers/env/**'
               - 'rlinf/workers/inference/**'
               - 'rlinf/workers/megatron_worker.py'
@@ -924,6 +938,7 @@ jobs:
               - 'requirements/agentic/vllm_*.txt'
               - 'rlinf/runners/reasoning_runner.py'
               - 'rlinf/workers/actor/megatron_actor_worker.py'
+              - 'rlinf/workers/dynamic_scheduler/**'
               - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/inference/**'
               - 'rlinf/hybrid_engines/megatron/**'
