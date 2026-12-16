@@ -43,7 +43,7 @@ Fine-tune Dexbotic π₀ or DM0 on LIBERO with PPO.
 
       1 node · 8 GPUs
 
-| **You'll do:** install deps → download a Dexbotic checkpoint → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install deps → download a Dexbotic checkpoint → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a LIBERO-compatible Dexbotic checkpoint (steps below).
 
 Tasks
@@ -104,7 +104,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -133,11 +134,11 @@ Setup and Run
 
       .. include:: _model_path.rst
 
-      Launch PPO training with ``run_embodiment.sh``:
+      Launch PPO training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_dexbotic_pi0 actor.model.model_path=$PWD/libero-db-pi0
+         rlinf train libero_spatial_ppo_dexbotic_pi0 actor.model.model_path=$PWD/libero-db-pi0
 
       .. dropdown:: Advanced configuration (optional)
 
@@ -164,7 +165,8 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model dexbotic --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -178,11 +180,11 @@ Setup and Run
 
       .. include:: _model_path.rst
 
-      Launch PPO training with ``run_embodiment.sh``:
+      Launch PPO training with ``rlinf train``:
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_dexbotic_dm0 actor.model.model_path=$PWD/DM0-libero
+         rlinf train libero_spatial_ppo_dexbotic_dm0 actor.model.model_path=$PWD/DM0-libero
 
       .. dropdown:: Advanced configuration (optional)
 

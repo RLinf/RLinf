@@ -1,5 +1,5 @@
-π₀ / π₀.₅ 强化学习
-====================
+OpenPI 强化学习
+===============
 
 .. |huggingface| image:: /_static/svg/hf-logo.svg
    :width: 16px
@@ -10,16 +10,11 @@
    :align: center
    :width: 35%
 
-   π₀ / π₀.₅ 基于流匹配的 VLA 模型。
+   OpenPI π₀ / π₀.₅ 基于流匹配的 VLA 模型。
 
 使用 RLinf 在多种仿真器上对 **π₀** 与 **π₀.₅** 这两类基于流匹配的 VLA 模型做强化学习微调（PPO / GRPO）。方法细节见论文 `πRL: Online RL Fine-Tuning for Flow-Based Vision-Language-Action Models <https://arxiv.org/abs/2510.25889>`__。
 
-需要在 SFT 和评测中使用相机历史时，参阅 :doc:`视觉短期记忆 <pi0/short_memory>`。
-
-.. toctree::
-   :hidden:
-
-   视觉短期记忆 <pi0/short_memory>
+需要微调预训练基座权重得到 SFT checkpoint 时，参阅 :doc:`OpenPI 监督微调 <sft_openpi>`。
 
 概览
 ----------------------------------------
@@ -49,7 +44,7 @@
 
       NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>`\ （π₀ / π₀.₅，LIBERO · ManiSkill）
 
-| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 SFT checkpoint → 选择配置 → 启动 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 π₀ / π₀.₅ SFT checkpoint（见下文）。
 
 任务
@@ -121,7 +116,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -192,7 +188,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+         rlinf train libero_spatial_ppo_openpi
 
       显存较小时改传 ``libero_spatial_ppo_openpi_quickstart``。独立评测见 :doc:`评测 <../../evaluations/index>`。
 
@@ -204,7 +200,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -269,7 +266,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       独立评测见 :doc:`评测 <../../evaluations/index>`\ （π₀.₅ 还支持通过 :doc:`RTC <../../guides/rtc>` 重叠推理与动作执行以隐藏延迟）。
 
@@ -286,7 +283,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -306,7 +304,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在 AMD ROCm 上运行 ManiSkill**
 
@@ -314,7 +312,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -324,7 +323,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: 华为昇腾 CANN
       :sync: ascend
@@ -339,7 +338,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -361,7 +361,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在华为昇腾 CANN 上运行 ManiSkill**
 
@@ -369,7 +369,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       配置 CPU simulation：
 
@@ -379,7 +380,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: 摩尔线程 MUSA
       :sync: musa
@@ -394,7 +395,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
 
       若 Transformers 模型路径指定 ``attn_implementation: flash_attention_2``，但 Transformers 无法检测厂商包，请改用 ``sdpa``。
 
@@ -416,7 +418,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **在摩尔线程 MUSA 上运行 ManiSkill**
 
@@ -436,7 +438,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
 .. dropdown:: 进阶配置（可选）
 
@@ -456,7 +458,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    **LoRA 与 FSDP 分片**
 
-   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。OpenPI 暂不支持梯度检查点，保持 ``gradient_checkpointing: False``。
+   - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。
    - OpenPI 支持 FSDP1 的 ``no_shard``、``shard_grad_op`` 和 ``full_shard``。设置 ``actor.fsdp_config.sharding_strategy: full_shard`` 与 ``actor.fsdp_config.use_orig_params: true`` 可在 actor 各 rank 间分片训练状态，同时保留配方原有的混合精度配置。
 
    **最小测试配置与 OOM 排查**

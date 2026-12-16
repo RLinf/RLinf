@@ -53,8 +53,28 @@ from .io_struct import (
     TaskMethodInput,
     TaskMethodOutput,
 )
+from .weight_target import receive_hf_weights
 
 logger.setLevel(logging.WARNING)
+
+
+def _resolve_static_state_helpers():
+    """Resolve SGLang's static-state export/import helpers across versions.
+
+    SGLang >= 0.5.19 moved them from ``scheduler_update_weights_mixin`` into
+    ``scheduler_components.weight_updater``.
+    """
+    try:
+        from sglang.srt.managers.scheduler_components.weight_updater import (
+            _export_static_state,
+            _import_static_state,
+        )
+    except ImportError:
+        from sglang.srt.managers.scheduler_update_weights_mixin import (
+            _export_static_state,
+            _import_static_state,
+        )
+    return _export_static_state, _import_static_state
 
 
 def patch_glm4_moe_lite_shared_expert_tp1():
@@ -144,15 +164,14 @@ def patch_sglang_presharded_weights(model: torch.nn.Module) -> None:
 
 
 class Scheduler(_Scheduler):
-    """
-    Overridden class of SGLang's TP worker class _Scheduler.
-    A Scheduler is a Task that manages the TP worker, and performs necessary weight synchronization with actor and weight offloading.
-    """
+    """Extend the SRT scheduler with RLinf weight synchronization and offload."""
 
     def __init__(self, *args, **kwargs):
         # Must run before super().__init__, which builds the model.
         patch_glm4_moe_lite_shared_expert_tp1()
         super().__init__(*args, **kwargs)
+        if not hasattr(self, "tp_size") or not hasattr(self, "tp_rank"):
+            self.tp_size, self.tp_rank = self._tp_world()
         # `TpModelWorkerClient` is used when ServerArgs.enable_overlap=True, and it has 'worker' attribute.
         # But in early SGLang version, `TpModelWorker` doesn't have 'worker' attribute.
         if not hasattr(self.tp_worker, "worker"):
@@ -169,6 +188,14 @@ class Scheduler(_Scheduler):
                 self._request_dispatcher._mapping[_ty] = _fn
         else:
             self._request_dispatcher._mapping.extend(_extra_req_mapping)
+        # 0.5.19 routes release/resume to SchedulerWeightUpdaterManager, so the
+        # overrides below are skipped unless the dispatcher is pointed back here.
+        self._bind_request_handler(
+            ReleaseMemoryOccupationReqInput, self.release_memory_occupation
+        )
+        self._bind_request_handler(
+            ResumeMemoryOccupationReqInput, self.resume_memory_occupation
+        )
 
         self.is_weight_offloaded = False
         # Per-tag offload state: tag -> True when currently offloaded. A single
@@ -186,6 +213,48 @@ class Scheduler(_Scheduler):
             raise ValueError(f"sglang version not supported: {e}")
         self.patch_return_output_ids = sglang_version < parse("0.5.0")
 
+    def _bind_request_handler(self, req_type, handler) -> None:
+        mapping = self._request_dispatcher._mapping
+        if isinstance(mapping, dict):
+            if req_type in mapping:
+                mapping[req_type] = handler
+            return
+        for index, (registered, _) in enumerate(mapping):
+            if registered is req_type:
+                mapping[index] = (req_type, handler)
+                return
+
+    def _invoke_memory_occupation(self, op: str, recv_req):
+        """Call the 0.5.19 weight updater, or Scheduler's own method before that move."""
+        updater = getattr(self, "weight_updater", None)
+        method = getattr(updater, op, None) if updater is not None else None
+        if method is not None:
+            return method(recv_req)
+        return getattr(super(), op)(recv_req)
+
+    def _tp_world(self) -> tuple[int, int]:
+        """Return (tp_size, tp_rank).
+
+        SGLang 0.5.22+ exposes parallel state via
+        ``sglang.srt.runtime_context.get_parallel()``; 0.5.19 kept it on
+        ``scheduler.ps``; older releases stored ``tp_size`` / ``tp_rank``
+        directly on the scheduler.
+        """
+        ps = getattr(self, "ps", None)
+        if ps is not None and hasattr(ps, "tp_size") and hasattr(ps, "tp_rank"):
+            return ps.tp_size, ps.tp_rank
+        if hasattr(self, "tp_size") and hasattr(self, "tp_rank"):
+            return self.tp_size, self.tp_rank
+        from sglang.srt.runtime_context import get_parallel
+
+        parallel = get_parallel()
+        tp_size = (
+            getattr(parallel, "tp_size", None)
+            or getattr(self, "tp_size", None)
+            or int(self.server_args.tp_size)
+        )
+        return tp_size, parallel.tp_rank
+
     def cuda_info(self, text: str = ""):
         free_gpu_memory, total_gpu_memory = Worker.torch_platform.mem_get_info()
         free_gpu_memory /= 2**30
@@ -194,9 +263,10 @@ class Scheduler(_Scheduler):
         memory_allocated = Worker.torch_platform.memory_allocated() / 2**30
         memory_reserved = Worker.torch_platform.memory_reserved() / 2**30
 
+        _, tp_rank = self._tp_world()
         self._rlinf_worker.log_info(
             f"[dp {self._rlinf_worker.get_parent_rank()}-"
-            f"mi {self.model_instance_id}-tp {self.tp_rank}] {text} "
+            f"mi {self.model_instance_id}-tp {tp_rank}] {text} "
             f"{memory_allocated=:.2f} GiB, {memory_reserved=:.2f} GiB, "
             f"{free_gpu_memory=:.2f} GiB, {total_gpu_memory=:.2f} GiB"
         )
@@ -221,15 +291,12 @@ class Scheduler(_Scheduler):
             f"offload_state={self.offloaded_tags}"
         )
         if self._sync_draft_model is not None and "weights" in requested_tags:
-            from sglang.srt.managers.scheduler_update_weights_mixin import (
-                _export_static_state,
-            )
-
-            self._draft_static_state = _export_static_state(self._sync_draft_model)
+            export_static_state, _ = _resolve_static_state_helpers()
+            self._draft_static_state = export_static_state(self._sync_draft_model)
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
-        result = super().release_memory_occupation(recv_req)
+        result = self._invoke_memory_occupation("release_memory_occupation", recv_req)
         return result
 
     def resume_memory_occupation(self, recv_req: ResumeMemoryOccupationReqInput):
@@ -245,13 +312,10 @@ class Scheduler(_Scheduler):
         for tag in requested_tags:
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
-        result = super().resume_memory_occupation(recv_req)
+        result = self._invoke_memory_occupation("resume_memory_occupation", recv_req)
         if self._sync_draft_model is not None and "weights" in requested_tags:
-            from sglang.srt.managers.scheduler_update_weights_mixin import (
-                _import_static_state,
-            )
-
-            _import_static_state(self._sync_draft_model, self._draft_static_state)
+            _, import_static_state = _resolve_static_state_helpers()
+            import_static_state(self._sync_draft_model, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
@@ -295,10 +359,22 @@ class Scheduler(_Scheduler):
 
         return rename
 
+    def _resume_weights_if_offloaded(self) -> None:
+        if self.is_weight_offloaded:
+            # Resume model weights only. KV cache and cuda graph are deferred
+            # to onload_kv_cudagraph() in the runner, which runs after the
+            # actor offloads its model, so the two models are never both
+            # resident. Large MoE models OOM otherwise.
+            self.resume_memory_occupation(
+                ResumeMemoryOccupationReqInput(tags=["weights"])
+            )
+
     def batch_load_hf_weight(self, state_dict: dict[str, Any]) -> Any:
         assert self.weight_reload == "sync", (
             "only sglang with 'sync' can run 'batch_load_hf_weight'"
         )
+        self._resume_weights_if_offloaded()
+
         model = self.tp_worker.worker.model_runner.model
         rename = self._hf_to_sglang_name(model)
         rollout_sync_mode_collocated = (
@@ -351,60 +427,19 @@ class Scheduler(_Scheduler):
         use_cudagraph = not self.cfg.rollout.enforce_eager
         assert use_cudagraph, "use_cudagraph must be True now."
 
-        # Under overlap scheduling an already-launched batch may still be on
-        # the GPU when a pause leaves it unprocessed; wait before load_weights.
+        # Overlap scheduling may leave an issued batch on the GPU when paused;
+        # wait for it before overwriting the weights.
         Worker.torch_platform.synchronize()
 
-        state_dict = self._rlinf_worker.recv(
-            src_group_name=self._actor_group_name,
-            src_rank=self.actor_weight_rank,
+        receive_hf_weights(
+            self._rlinf_worker,
+            self._actor_group_name,
+            self.actor_weight_rank,
+            self.batch_load_hf_weight,
+            on_first_bucket=self._resume_weights_if_offloaded,
         )
-
-        bucket_length = state_dict.get("bucket_length", None)
-        if bucket_length is None:
-            # recv from the Sglang backend
-            # fsdp just send a bucket and don't have the key bucket_length
-            bucket_length = 1
-        else:
-            # recv from the Megatron backend
-            # Megatron use weight bucket to sync weight, the bucket length in dict of bucket 0, bucket_length
-            state_dict.pop("bucket_length")
-            if isinstance(bucket_length, torch.Tensor):
-                bucket_length = bucket_length.item()
-            assert bucket_length > 0, f"bucket_length {bucket_length} is invalid"
-
-        if self.is_weight_offloaded:
-            # Resume model weights only. KV cache and cuda graph are deferred
-            # to onload_kv_cudagraph() in the runner, which runs after the
-            # actor offloads its model, so the two models are never both
-            # resident. Large MoE models OOM otherwise.
-            self.resume_memory_occupation(
-                ResumeMemoryOccupationReqInput(tags=["weights"])
-            )
-
-        self.batch_load_hf_weight(state_dict)
-        if bucket_length > 1:
-            recv_handle = self._rlinf_worker.recv(
-                src_group_name=self._actor_group_name,
-                src_rank=self.actor_weight_rank,
-                async_op=True,
-            )
-            for _ in range(bucket_length - 2):
-                next_recv_handle = self._rlinf_worker.recv(
-                    src_group_name=self._actor_group_name,
-                    src_rank=self.actor_weight_rank,
-                    async_op=True,
-                )
-                state_dict = recv_handle.wait()
-                self.batch_load_hf_weight(state_dict)
-                recv_handle = next_recv_handle
-
-            state_dict = recv_handle.wait()
-            self.batch_load_hf_weight(state_dict)
-        state_dict = None
         if self._sync_draft_model is not None:
             self._sync_draft_embed_and_head()
-
         if self.weight_norm_dict is not None:
             # validate the weight norm dict between load model and first sync.
             model = self.tp_worker.worker.model_runner.model
@@ -433,8 +468,16 @@ class Scheduler(_Scheduler):
         if self.model_config.is_multimodal:
             from sglang.srt.managers import mm_utils
 
-            if mm_utils.embedding_cache is not None:
-                mm_utils.embedding_cache.clear()
+            embedding_cache = getattr(mm_utils, "embedding_cache", None)
+            if embedding_cache is None:
+                try:
+                    from sglang.srt.managers import mm_schedule
+                except ImportError:
+                    mm_schedule = None
+                if mm_schedule is not None:
+                    embedding_cache = getattr(mm_schedule, "embedding_cache", None)
+            if embedding_cache is not None:
+                embedding_cache.clear()
         self._handle_cache_after_sync(recv_req.pause_mode)
         return SyncHFWeightOutput()
 
@@ -499,31 +542,31 @@ class Scheduler(_Scheduler):
             )
 
     def run_task_method(self, obj: TaskMethodInput):
-        """
-        Run a CommTask method with the given name and arguments.
-        NOTE: will call wait() if async_op is True.
-        """
-        result = getattr(self, obj.method_name)(*obj.args, **obj.kwargs)
-        if "async_op" in obj.kwargs and obj.kwargs["async_op"]:
+        """Invoke a scheduler method and wait for an async RLinf handle if requested."""
+        args, kwargs = obj.unpacked_args()
+        result = getattr(self, obj.method_name)(*args, **kwargs)
+        if kwargs.get("async_op"):
             result = result.wait()
         return TaskMethodOutput(method_name=obj.method_name, result=result)
 
     def abort_generation(self, recv_req: AbortGenerationInput):
-        # clear waiting reqs
-        waiting_reqs = []
-        # waiting_reqs.append(self.waiting_queue)
-        for req in self.waiting_queue:
-            req.to_abort = True
+        # 0.5.19 dropped Req.to_abort. abort_request is what actually
+        # pops the waiting queue and marks running requests finished.
+        waiting_reqs = list(self.waiting_queue)
+        running_reqs = list(self.running_batch.reqs)
+        if hasattr(self, "abort_request"):
+            from sglang.srt.managers.io_struct import AbortReq
 
-        # abort every running req with no kvcache
-        running_reqs = []
-        running_reqs.append(self.running_batch.reqs)
-        for req in self.running_batch.reqs:
-            req.to_abort = True
-        res = AbortGenerationOutput(
-            waiting_reqs=waiting_reqs, running_reqs=running_reqs
+            self.abort_request(AbortReq(abort_all=True))
+        else:
+            from sglang.srt.managers.schedule_batch import FINISH_ABORT
+
+            for req in waiting_reqs + running_reqs:
+                req.to_finish = FINISH_ABORT("Aborted by RLinf")
+        return AbortGenerationOutput(
+            waiting_reqs=[req.rid for req in waiting_reqs],
+            running_reqs=[req.rid for req in running_reqs],
         )
-        return res
 
     def init_rlinf_worker(
         self,
@@ -533,9 +576,10 @@ class Scheduler(_Scheduler):
         config: DictConfig = None,
         model_instance_id: int | None = None,
     ):
-        # WARNNING(wyq): Is world_size == self.tp_size when we enable EP in MoE?
+        # WARNNING(wyq): Is world_size == tp_size when we enable EP in MoE?
+        tp_size, tp_rank = self._tp_world()
         self._rlinf_worker = Worker(
-            parent_address=parent_address, world_size=self.tp_size, rank=self.tp_rank
+            parent_address=parent_address, world_size=tp_size, rank=tp_rank
         )
         # Explicit rather than get_parent_rank(): the parent is the entry
         # process, whose rank differs from the instance id once an instance
@@ -602,7 +646,7 @@ class Scheduler(_Scheduler):
 
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "
-                f"model instance id {self.model_instance_id}, tp rank {self.tp_rank}, "
+                f"model instance id {self.model_instance_id}, tp rank {tp_rank}, "
                 f"corresponding actor weight rank = {self.actor_weight_rank}"
             )
         elif weight_reload == "cpu":
@@ -616,14 +660,14 @@ class Scheduler(_Scheduler):
 
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "
-                f"model instance id {self.model_instance_id}, tp rank {self.tp_rank}, "
+                f"model instance id {self.model_instance_id}, tp rank {tp_rank}, "
                 f"load weight from cpu"
             )
         elif weight_reload is None:
             # save state dict to cpu
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "
-                f"model instance id {self.model_instance_id}, tp rank {self.tp_rank}, "
+                f"model instance id {self.model_instance_id}, tp rank {tp_rank}, "
                 f"no sync weight"
             )
 
@@ -649,9 +693,14 @@ class Scheduler(_Scheduler):
         # Extra arguments differ by sglang version (0.5.12 adds is_idle_batch),
         # so forward whatever arrives instead of naming them.
         if not self.patch_return_output_ids:
-            return super().stream_output_generation(
-                reqs, return_logprob, skip_req, **kwargs
-            )
+            # 0.5.19 moved this onto SchedulerOutputStreamer and no longer
+            # has Scheduler.stream_output_generation. Use super() rather than
+            # the module-level _Scheduler binding, which RLinf's Patcher
+            # rewrites to Scheduler itself.
+            parent = getattr(super(), "stream_output_generation", None)
+            if parent is None:
+                return None
+            return parent(reqs, return_logprob, skip_req, **kwargs)
 
         from sglang.srt.managers.scheduler_output_processor_mixin import (
             DEFAULT_FORCE_STREAM_INTERVAL,
@@ -838,7 +887,7 @@ class Scheduler(_Scheduler):
 
             if (
                 req.finished()
-                and self.tp_rank == 0
+                and self._tp_world()[1] == 0
                 and self.server_args.enable_request_time_stats_logging
             ):
                 req.log_time_stats()

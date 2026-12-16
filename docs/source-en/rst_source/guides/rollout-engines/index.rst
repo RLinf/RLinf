@@ -24,17 +24,11 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
 
       Send asynchronous rollout requests to external or remote inference servers.
 
-   .. grid-item-card:: Session Server
-      :link: ../session_server
-      :link-type: doc
-
-      Collect agent trajectories on rollout nodes with SGLang routing and an OpenAI chat completions endpoint.
-
    .. grid-item-card:: PhyAI Rollout Backend
       :link: phyai
       :link-type: doc
 
-      Accelerate OpenPI π₀.₅ PPO rollouts on LIBERO with CUDA graphs and FlashInfer.
+      Accelerate π₀.₅ policy inference on LIBERO with PhyAI for PPO training or standalone HTTP evaluation.
 
    .. grid-item-card:: ApxInf Rollout Backend
       :link: ../apxinf
@@ -48,6 +42,5 @@ Pick these guides when selecting or tuning a rollout engine: switching SGLang an
    SGLang & vLLM Versions <../version>
    SGLang Server & Routing <../sglang_server>
    Inference HTTP Client <../inference_http_client>
-   Session Server <../session_server>
    PhyAI Rollout Backend <phyai>
    ApxInf Rollout Backend <../apxinf>

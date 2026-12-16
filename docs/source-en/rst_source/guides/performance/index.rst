@@ -30,12 +30,6 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
 
       Compress high-resolution image observations with LZ4 or Zstd between env and rollout workers.
 
-   .. grid-item-card:: Async Agentic RL
-      :link: ../async_agentic
-      :link-type: doc
-
-      Eliminate long-tail stragglers in multi-turn agent rollouts with asynchronous training.
-
    .. grid-item-card:: Real-Time Control (RTC)
       :link: ../rtc
       :link-type: doc
@@ -55,6 +49,5 @@ Start with profiling to see whether time goes to simulator stepping, policy roll
    Training Pipeline Mode <../training_pipeline>
    Decoupled Env Execution <../env_decoupled_mode>
    Observation Compression <../obs_compression>
-   Async Agentic RL <../async_agentic>
    Real-Time Control (RTC) <../rtc>
    FUSCO Communication <../../examples/system/fusco>

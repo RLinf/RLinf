@@ -21,3 +21,9 @@ WorkerGroup
 .. autoclass:: rlinf.scheduler.worker.WorkerGroup
    :members:
    :member-order: bysource
+
+.. autoclass:: rlinf.scheduler.ErrorPolicy
+   :members:
+
+.. autoexception:: rlinf.scheduler.WorkerGroupFuncExecutionError
+   :members:

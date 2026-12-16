@@ -56,15 +56,17 @@ Setup and Run
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
          export LIBFRANKA_VERSION=0.19.0
-         bash requirements/install.sh embodied --env franka && source .venv/bin/activate
+         rlinf install embodied --env franka && source .venv/bin/activate
 
       **Training node** (remote GPU server): install OpenPI PyTorch dependencies.
 
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env franka && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env franka && source .venv/bin/activate
 
       **Hardware checks on** ``node 0`` (before starting Ray): configure foot-pedal permissions (replace ``event12`` with your resolved event device), verify USB-3 camera links (``5000M`` in ``lsusb -t``), and check both GELLO leaders.
 
@@ -108,8 +110,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/collect_data.sh \
-             realworld_collect_data_gello_joint_dual_franka 2>&1 | tee logs/collect.log
+         rlinf collect realworld_collect_data_gello_joint_dual_franka \
+           2>&1 | tee logs/collect.log
 
       Monitor progress in another terminal with ``python -m toolkits.realworld_check.collect_monitor logs/collect.log``. Foot-pedal controls: ``a`` starts recording (press again to abort and drop the buffer), ``b`` increments ``segment_id``, and ``c`` marks success and writes the LeRobot shard. Set ``data_collection.resume: true`` with the same ``data_collection.save_dir`` to append new ``id_*`` shards.
 
@@ -149,7 +151,7 @@ Setup and Run
              --config-name pi05_dualfranka_tcp_rot6d \
              --repo-id "$SFT_REPO_ID"
 
-         bash examples/sft/run_vla_sft.sh realworld_sft_openpi_dual_franka_tcp_rot6d
+         rlinf train realworld_sft_openpi_dual_franka_tcp_rot6d
 
       Checkpoints are saved under ``<log_path>/checkpoints/global_step_<N>/actor/model_state_dict/full_weights.pt``.
 
@@ -192,10 +194,10 @@ Setup and Run
       .. code-block:: bash
 
          # Two-node deployment
-         bash evaluations/run_eval.sh realworld_eval_dual_franka
+         rlinf eval realworld_eval_dual_franka
 
          # Single-workstation RTC deployment
-         bash evaluations/run_eval.sh realworld_dual_franka_pi05_RTC
+         rlinf eval realworld_dual_franka_pi05_RTC
 
       After homing, press ``a`` on the keyboard or foot pedal to start policy execution (``b`` marks failure and resets; ``c`` marks success and resets).
 

@@ -14,17 +14,16 @@
 
 import time
 from functools import partial
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from omegaconf import DictConfig
 from torch.distributed.tensor import DTensor
-from torch.multiprocessing.reductions import reduce_tensor
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
-    apply_importance_sampling_correction,
+    build_policy_loss_kwargs,
     kl_penalty,
 )
 from rlinf.config import torch_dtype_from_precision
@@ -56,13 +55,18 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     append_to_dict,
+    attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
+    finalize_token_weighted_metrics,
     pop_critic_explained_variance_stats,
+    pop_token_weighted_metrics,
 )
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
 )
 from rlinf.utils.utils import (
+    MicrobatchLossContext,
+    build_worker_microbatch_loss_context,
     clear_memory,
     compute_entropy_from_logits,
     compute_logprobs_from_logits,
@@ -90,7 +94,10 @@ def compute_rollout_train_kl(
     Returns:
         Masked mean of abs(recomputed_logprobs - rollout_logprobs), or None if keys are missing.
     """
-    if "rollout_logprobs" not in m_batch or "recomputed_logprobs" not in m_batch:
+    if (
+        m_batch.get("rollout_logprobs") is None
+        or m_batch.get("recomputed_logprobs") is None
+    ):
         return None
     rollout_logprobs = m_batch["rollout_logprobs"]
     recomputed_logprobs = m_batch["recomputed_logprobs"]
@@ -148,9 +155,13 @@ class FSDPActor(FSDPModelManager, Worker):
 
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = placement
-        self.is_pipeline = self._component_placement.is_disaggregated
+        self.is_disaggregated = self._component_placement.is_disaggregated
+        self.is_pipeline = self._use_streaming_pipeline()
         self.ref_policy_state_dict = None
-        if self.is_pipeline:
+        if (
+            self.is_disaggregated
+            and self._component_placement.has_dedicated_actor_inference
+        ):
             self._inference_group_name = cfg.inference.group_name
             self._inference_world_size = self._component_placement.get_world_size(
                 "inference"
@@ -160,8 +171,12 @@ class FSDPActor(FSDPModelManager, Worker):
             self._inference_group_name = None
             self._inference_world_size = 0
             self._inference_dst_map = None
-        self.loss_agg_func = get_loss_agg_func(cfg.algorithm.loss_agg_func)
-        self.enable_offload = not self.is_pipeline and cfg.actor.get(
+        self.loss_agg_func = get_loss_agg_func(
+            cfg.algorithm.loss_agg_func,
+            algorithm_cfg=cfg.algorithm,
+            default_norm_constant=self.response_len,
+        )
+        self.enable_offload = not self.is_disaggregated and cfg.actor.get(
             "enable_offload", False
         )
         self.micro_batch_size = cfg.actor.micro_batch_size
@@ -185,6 +200,10 @@ class FSDPActor(FSDPModelManager, Worker):
             "variable_seq_lengths", False
         )
 
+    def _use_streaming_pipeline(self) -> bool:
+        """Whether this actor streams rollout chunks through the base pipeline path."""
+        return self.is_disaggregated
+
     def init_worker(self) -> None:
         """
         Initialize the actor worker. build the model and use corresponding training backend
@@ -202,7 +221,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 is_fsdp=True,
             )
 
-        if self.enable_offload and not self.is_pipeline:
+        if self.enable_offload and not self.is_disaggregated:
             self.offload_param_and_grad()
             self.offload_optimizer()
         self._setup_rollout_weight_dst_ranks()
@@ -290,51 +309,19 @@ class FSDPActor(FSDPModelManager, Worker):
         rollout_state_dict = self.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        has_visual = any("visual." in k for k in rollout_state_dict.keys())
-        model_bucket_list = self.divide_model_to_bucket(rollout_state_dict, has_visual)
-        del rollout_state_dict
-        send_handles = []
-        buffer = {}
-        for bucket_idx, model_bucket in enumerate(model_bucket_list):
-            for k, v in model_bucket.items():
-                if isinstance(v, DTensor):
-                    v = v.full_tensor()
-                if rollout_dtype is not None:
-                    v = v.to(rollout_dtype)
-                if not self.is_pipeline:
-                    v = reduce_tensor(v)
-                buffer[k] = v
-            if bucket_idx == 0:
-                buffer["bucket_length"] = torch.tensor(
-                    [len(model_bucket_list)],
-                    device=torch.cuda.current_device(),
-                )
-
-            for send_handle in send_handles:
-                send_handle.wait()
-            send_handles = []
-
-            if not self.is_pipeline:
-                send_handle = self.send(
-                    buffer,
-                    self._rollout_group_name,
-                    self._weight_dst_rank_in_rollout,
-                    async_op=True,
-                )
-                send_handles.append(send_handle)
-            else:
-                for rank in self._weight_dst_rank_in_rollout:
-                    send_handle = self.send(
-                        buffer,
-                        self._rollout_group_name,
-                        rank,
-                        async_op=True,
-                    )
-                    send_handles.append(send_handle)
-            buffer = {}
-
-        for send_handle in send_handles:
-            send_handle.wait()
+        targets = (
+            self._weight_dst_rank_in_rollout
+            if self.is_disaggregated
+            else [self._weight_dst_rank_in_rollout]
+        )
+        self.send_hf_weights(
+            rollout_state_dict,
+            self._rollout_group_name,
+            targets,
+            use_cuda_ipc=not self.is_disaggregated,
+            dtype=rollout_dtype,
+            rename_vlm_keys=True,
+        )
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (
@@ -528,7 +515,7 @@ class FSDPActor(FSDPModelManager, Worker):
             if self.enable_dynamic_batch_size or self.variable_seq_lengths:
                 entropy = unpack_sequences(
                     entropy, idx_starts, idx_ends, max_seq_len_unpack, pad_val=0
-                )[:, -self.response_len :]
+                )[:, -self.response_len - 1 : -1]
 
             return logprobs, entropy
 
@@ -683,11 +670,68 @@ class FSDPActor(FSDPModelManager, Worker):
         """Return the response-token mask used by FSDP losses and metrics."""
         return m_batch["response_mask"][:, -self.response_len :]
 
+    def _preserve_row_mean(self) -> bool:
+        """Whether ``token-mean`` batches normalize per sequence."""
+        return False
+
+    def _build_microbatch_loss_context(
+        self,
+        batch: Optional[DynamicActorBatch | dict[str, torch.Tensor]],
+        num_microbatches: int,
+    ) -> MicrobatchLossContext:
+        """Build the stateless loss normalization context for one FSDP minibatch."""
+        return build_worker_microbatch_loss_context(
+            algorithm_cfg=self.cfg.algorithm,
+            loss_agg_func=self.loss_agg_func,
+            batch=batch,
+            num_microbatches=num_microbatches,
+            enable_dynamic_batch_size=self.enable_dynamic_batch_size,
+            dp_size=torch.distributed.get_world_size(),
+            pipeline_tokens_per_mbs=(
+                self.response_len * self.micro_batch_size if batch is None else None
+            ),
+            get_response_mask=self.get_response_loss_mask,
+            preserve_row_mean=self._preserve_row_mean(),
+            torch_platform=self.torch_platform,
+        )
+
+    def _scale_and_backward_microbatch(
+        self,
+        loss: torch.Tensor,
+        mbs_metrics_data: dict[str, torch.Tensor],
+        loss_mask: torch.Tensor,
+        loss_ctx: Optional[MicrobatchLossContext],
+        backward_ctx: Any,
+        *,
+        m_batch: Optional[dict[str, Any]] = None,
+    ) -> dict[str, torch.Tensor]:
+        """Scale microbatch loss/metrics, attach token weights, and run backward."""
+        if m_batch is not None:
+            with torch.no_grad():
+                rollout_train_kl = compute_rollout_train_kl(m_batch, loss_mask)
+            if rollout_train_kl is not None:
+                mbs_metrics_data["actor/rollout_train_kl"] = rollout_train_kl.detach()
+        if loss_ctx is not None:
+            loss = loss_ctx.scale_loss_and_metrics(loss, mbs_metrics_data, loss_mask)
+            if loss_ctx.weight_token_metrics:
+                attach_token_weighted_metrics(mbs_metrics_data, loss_mask)
+
+        # scale loss for gradient accumulation and backprop
+        final_loss_metric = loss.detach()
+        loss = loss / self.gradient_accumulation
+        with backward_ctx:
+            self.grad_scaler.scale(loss).backward()
+
+        mbs_metrics_data["actor/final_loss"] = final_loss_metric
+        return mbs_metrics_data
+
     def forward_backward_batch(
         self,
         idx: int,
         m_batch: dict[str, torch.Tensor],
         micro_batch_cnt: int,
+        *,
+        loss_ctx: Optional[MicrobatchLossContext] = None,
     ) -> dict[str, torch.Tensor]:
         """Run forward, loss computation, and backward for one micro-batch."""
         backward_ctx = self.before_micro_batch(
@@ -714,77 +758,65 @@ class FSDPActor(FSDPModelManager, Worker):
 
         loss_mask = self.get_response_loss_mask(m_batch)
 
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
-
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             if (
-                "rollout_logprobs" not in m_batch
-                or "recomputed_logprobs" not in m_batch
+                m_batch.get("rollout_logprobs") is None
+                or m_batch.get("recomputed_logprobs") is None
             ):
                 raise ValueError(
                     "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
                 )
-            advantages, _, _ = apply_importance_sampling_correction(
-                advantages,
-                m_batch["recomputed_logprobs"],
-                m_batch["rollout_logprobs"],
-                self.cfg.algorithm.importance_sampling_clip,
-            )
 
-        loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
+        loss_agg_func = (
+            loss_ctx.agg_func if loss_ctx is not None else self.loss_agg_func
         )
 
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        loss, mbs_metrics_data = policy_loss(
+            **build_policy_loss_kwargs(
+                task_type=self.task_type,
+                algorithm_cfg=self.cfg.algorithm,
+                loss_agg_func=loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                loss_mask=loss_mask,
+                ref_logprobs=ref_logprobs,
+                rollout_logprobs=m_batch.get("rollout_logprobs"),
+            )
+        )
+
+        entropy_loss = torch.tensor(0.0, device=loss.device)
         if self.calculate_entropy:
-            entropy_loss = self.loss_agg_func(entropy, mask=loss_mask)
+            entropy_loss = loss_agg_func(entropy, loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
-        kl_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        kl_loss = torch.tensor(0.0, device=loss.device)
         if self.kl_beta > 0 and ref_logprobs is not None:
             kld = kl_penalty(logprobs, ref_logprobs, self.kl_penalty_type)
-            kl_loss = self.loss_agg_func(kld, loss_mask)
+            kl_loss = loss_agg_func(kld, loss_mask)
             loss = loss + kl_loss * self.kl_beta
-
-        # add to log
-        # scale loss for gradient accumulation and backprop
-        final_loss_metric = loss.detach()
-        loss = loss / self.gradient_accumulation
-        with backward_ctx:
-            self.grad_scaler.scale(loss).backward()
 
         mbs_metrics_data.update(
             {
-                "actor/final_loss": final_loss_metric,
                 "actor/entropy_loss": entropy_loss.detach(),
                 "actor/kl_loss": kl_loss.detach(),
             }
         )
-
-        return mbs_metrics_data
+        return self._scale_and_backward_microbatch(
+            loss=loss,
+            mbs_metrics_data=mbs_metrics_data,
+            loss_mask=loss_mask,
+            loss_ctx=loss_ctx,
+            backward_ctx=backward_ctx,
+            m_batch=m_batch,
+        )
 
     @Worker.timer("training_step")
     def training_step(
         self, batch: DynamicActorBatch | dict[str, torch.Tensor] | BatchResizingIterator
     ) -> tuple[dict[str, torch.Tensor], float, list[float]]:
+        loss_ctx: Optional[MicrobatchLossContext] = None
         if isinstance(batch, dict):
             global_batch_size = len(batch["input_ids"])
             assert global_batch_size % self.micro_batch_size == 0, (
@@ -797,6 +829,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 split_num=global_batch_size // self.micro_batch_size,
             )
             self.gradient_accumulation = micro_batch_cnt
+            loss_ctx = self._build_microbatch_loss_context(batch, micro_batch_cnt)
         else:
             global_batch_size = self.total_batch_size_per_dp // self.n_mini_batches
             micro_batch_cnt = global_batch_size // self.micro_batch_size
@@ -807,6 +840,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     yield next(batch)
 
             micro_batches_iter = iterator_wrapper()
+            loss_ctx = self._build_microbatch_loss_context(None, micro_batch_cnt)
         self.optimizer.zero_grad()
         mbs_metrics_list = {}
         for idx, m_batch in enumerate(micro_batches_iter):
@@ -814,6 +848,7 @@ class FSDPActor(FSDPModelManager, Worker):
                 idx,
                 m_batch,
                 micro_batch_cnt,
+                loss_ctx=loss_ctx,
             )
             append_to_dict(mbs_metrics_list, mbs_metrics_data)
 
@@ -822,22 +857,22 @@ class FSDPActor(FSDPModelManager, Worker):
         if self.lr_sched_sync_with_optim:
             self.lr_scheduler.step()
 
-        # display the degree of mismatch between training and rollout
-        loss_mask = self.get_response_loss_mask(m_batch)
-        rollout_train_kl = compute_rollout_train_kl(m_batch, loss_mask)
-
         # aggregate metrics across micro-batches
         explained_variance_stats = pop_critic_explained_variance_stats(mbs_metrics_list)
+        token_weighted_metrics = pop_token_weighted_metrics(mbs_metrics_list)
         mean_metric_dict = {
             key: torch.mean(torch.stack(value))
             for key, value in mbs_metrics_list.items()
         }
-        if rollout_train_kl is not None:
-            mean_metric_dict["actor/rollout_train_kl"] = rollout_train_kl
 
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        if token_weighted_metrics:
+            reduced_weighted = all_reduce_dict(
+                token_weighted_metrics, op=torch.distributed.ReduceOp.SUM
+            )
+            mean_metric_dict.update(finalize_token_weighted_metrics(reduced_weighted))
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1008,6 +1043,7 @@ class FSDPActor(FSDPModelManager, Worker):
                     use_reinpp_baseline=self.cfg.algorithm.get(
                         "use_reinpp_baseline", False
                     ),
+                    algorithm_cfg=self.cfg.algorithm,
                 )
                 batch["advantages"] = advantages
         return batch
