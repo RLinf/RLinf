@@ -34,7 +34,7 @@ Merge the block for your training backend into the actor config. If a separate M
            fsdp_config:
              async_save: true
 
-      On periodic saves, rank 0 exports the full weights by default, including EMA weights if enabled. Both synchronous and asynchronous saves wait for the export to finish before saving shards.
+      On periodic saves, rank 0 exports full weights by default. Without exponential moving average (EMA), the export finishes before any rank writes its shards. With EMA enabled, FSDP saves the training state first and the EMA weights second, both synchronously even with ``async_save: true``.
 
       With asynchronous saving, each rank takes a CPU snapshot and writes it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
 
@@ -119,7 +119,7 @@ Identify Training State and Exported Weights
 
 Keep the whole step directory for training, including the model, optimizer, learning rate scheduler, random number generator state, and task-specific files. For inference weights, see :doc:`convertor`.
 
-* FSDP stores training shards under ``actor/dcp_checkpoint/`` by default. With exponential moving average (EMA) enabled, it also saves ``actor/ema_checkpoint/``, writes EMA weights to ``actor/model_state_dict/full_weights.pt``, and writes live weights to ``actor/model_state_dict/raw_full_weights.pt`` alongside it; without EMA, ``full_weights.pt`` holds the live weights.
+* FSDP stores training shards under ``actor/dcp_checkpoint/`` by default. With EMA enabled, it also saves ``actor/ema_checkpoint/``, writes EMA weights to ``actor/model_state_dict/full_weights.pt``, and writes live weights to ``actor/model_state_dict/raw_full_weights.pt`` alongside it; without EMA, ``full_weights.pt`` holds the live weights.
 * SAC, DAgger, and IQL store rank-local shards (``local_shard_checkpoint/checkpoint_rank_<rank>.pt``) under each model directory in ``actor/`` (for IQL: policy, critic, and value subdirectories). Keep all rank files and resume with the same model, FSDP version, world size, sharding config, and rank mapping.
 * Megatron writes training state under ``actor/`` in the layout of your checkpoint format. Keep the iteration directories and the file tracking the saved iteration. The Megatron-Bridge export under ``actor/hf_checkpoint/`` holds model files for inference.
 

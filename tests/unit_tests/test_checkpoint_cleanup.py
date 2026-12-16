@@ -1689,18 +1689,19 @@ def _sharded_checkpoint_manager(device, mesh, strategy_name):
     return mgr
 
 
-def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name):
+def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, with_ema):
     from rlinf.hybrid_engines.fsdp import to_local_if_dtensor
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
     mgr = _sharded_checkpoint_manager(device, mesh, strategy_name)
     model, opt = mgr.model, mgr.optimizer
-    mgr.ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
-    mgr.ema.update(model)
+    if with_ema:
+        mgr.ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
+        mgr.ema.update(model)
+        expected_ema = {k: v.detach().clone() for k, v in mgr.ema.params.items()}
     expected_params = [
         to_local_if_dtensor(p).detach().clone() for p in model.parameters()
     ]
-    expected_ema = {k: v.detach().clone() for k, v in mgr.ema.params.items()}
     expected_moments = {
         p: to_local_if_dtensor(state["exp_avg"]).clone()
         for p, state in opt.state.items()
@@ -1709,34 +1710,40 @@ def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name):
     assert expected_moments
     expected_epoch = mgr.lr_scheduler.last_epoch
     try:
-        assert mgr.save_checkpoint(str(tmp_path), step=5)
+        assert mgr.save_checkpoint(str(tmp_path), step=5) is (not with_ema)
         with torch.no_grad():
             for p in model.parameters():
                 p.add_(123.0)
             for p in expected_moments:
                 opt.state[p]["exp_avg"].add_(456.0)
         mgr.lr_scheduler.step()
-        mgr.ema.update(model)
+        if with_ema:
+            mgr.ema.update(model)
     finally:
         mgr.close_checkpoint()
 
     if dist.get_rank() == 0:
-        for filename in ("full_weights.pt", "raw_full_weights.pt"):
-            assert (tmp_path / "model_state_dict" / filename).is_file()
+        model_dir = tmp_path / "model_state_dict"
+        assert (model_dir / "full_weights.pt").is_file()
+        assert (model_dir / "raw_full_weights.pt").is_file() is with_ema
     dist.barrier()
     mgr.load_checkpoint(str(tmp_path))
     for p, exp in zip(model.parameters(), expected_params, strict=True):
         torch.testing.assert_close(to_local_if_dtensor(p), exp)
-    for k, exp in expected_ema.items():
-        torch.testing.assert_close(mgr.ema.params[k], exp)
+    if with_ema:
+        for k, exp in expected_ema.items():
+            torch.testing.assert_close(mgr.ema.params[k], exp)
     for p, exp in expected_moments.items():
         torch.testing.assert_close(to_local_if_dtensor(opt.state[p]["exp_avg"]), exp)
     assert mgr.lr_scheduler.last_epoch == expected_epoch
 
 
 @pytest.mark.parametrize("strategy_name", ["fsdp", "fsdp2"])
-def test_fsdp_snapshot_isolation_and_ema_roundtrip(tmp_path: Path, strategy_name: str):
-    _run_two_ranks(tmp_path, _check_fsdp_snapshot, strategy_name)
+@pytest.mark.parametrize("with_ema", [False, True])
+def test_fsdp_snapshot_isolation_and_ema_roundtrip(
+    tmp_path: Path, strategy_name: str, with_ema: bool
+):
+    _run_two_ranks(tmp_path, _check_fsdp_snapshot, strategy_name, with_ema)
 
 
 def _check_offloaded_fsdp2(tmp_path, device, mesh):
@@ -1793,7 +1800,6 @@ def test_fsdp2_offloaded_async_save_roundtrip(tmp_path: Path):
 def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkeypatch):
     from torch.distributed import checkpoint as dcp
 
-    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 
     recorded = []
@@ -1812,13 +1818,12 @@ def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkey
 
     monkeypatch.setattr(dcp, "FileSystemWriter", recording_writer)
     mgr = _cpu_checkpoint_manager()
-    mgr.ema = FSDPEMA(mgr.model, decay=0.9, device_mode="cpu")
     mgr._checkpoint_task = FSDPCheckpointTask(pin_memory=False, thread_count=2)
     with pytest.raises(RuntimeError, match="Start"):
         mgr._checkpoint_task.submit(lambda: None)
     assert mgr.save_checkpoint(str(tmp_path), is_temporary=True)
     mgr.close_checkpoint()
-    assert recorded == [("dcp_checkpoint", 2, 0), ("ema_checkpoint", 2, 0)]
+    assert recorded == [("dcp_checkpoint", 2, 0)]
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
@@ -1876,23 +1881,32 @@ def test_fsdp_staging_failure_prevents_partial_collective(tmp_path):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("with_ema", [False, True])
-def test_fsdp_export_failure_prevents_shard_save(tmp_path, asynchronous, with_ema):
-    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-
+def test_fsdp_export_failure_prevents_shard_save(tmp_path, asynchronous):
     manager = _cpu_checkpoint_manager(asynchronous=asynchronous)
-    if with_ema:
-        manager.ema = FSDPEMA(manager.model, decay=0.9, device_mode="cpu")
-        manager.ema.params["weight"].fill_(42.0)
-    live = manager.model.weight.detach().clone()
-    # Block the final export, after the raw weights have been saved with EMA.
     (tmp_path / "model_state_dict" / "full_weights.pt").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="Is a directory|cannot be opened"):
         manager.save_checkpoint(str(tmp_path))
-    torch.testing.assert_close(manager.model.weight, live)
     assert not manager._checkpoint_task.pending
     assert not (tmp_path / "dcp_checkpoint").exists()
-    assert not (tmp_path / "ema_checkpoint").exists()
+
+
+def test_fsdp_ema_export_failure_restores_live_weights(tmp_path):
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    manager = _cpu_checkpoint_manager()
+    manager.ema = FSDPEMA(manager.model, decay=0.9, device_mode="cpu")
+    manager.ema.params["weight"].fill_(42.0)
+    live = manager.model.weight.detach().clone()
+    model_dir = tmp_path / "model_state_dict"
+    (model_dir / "full_weights.pt").mkdir(parents=True)
+    with pytest.raises(RuntimeError, match="Is a directory|cannot be opened"):
+        manager.save_checkpoint(str(tmp_path))
+    torch.testing.assert_close(manager.model.weight, live)
+    raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
+    torch.testing.assert_close(raw["weight"], live)
+    assert (tmp_path / "dcp_checkpoint/.metadata").is_file()
+    assert (tmp_path / "ema_checkpoint/.metadata").is_file()
+    assert not manager._checkpoint_task.pending
 
 
 def test_fsdp_full_weights_precede_local_shard(tmp_path):
@@ -1913,16 +1927,15 @@ def test_fsdp_full_weights_precede_local_shard(tmp_path):
 
 
 def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path, monkeypatch):
-    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-
     manager = _cpu_checkpoint_manager()
-    manager.ema = FSDPEMA(manager.model, decay=0.9, device_mode="cpu")
+    save = manager._strategy.save_checkpoint
 
-    def fail_ema(*args, **kwargs):
-        raise RuntimeError("boom")
+    def fail_after_submit(*args, **kwargs):
+        save(*args, **kwargs)
+        raise RuntimeError("failure after submission")
 
-    monkeypatch.setattr(manager.ema, "save_checkpoint", fail_ema)
-    with pytest.raises(RuntimeError, match="boom"):
+    monkeypatch.setattr(manager._strategy, "save_checkpoint", fail_after_submit)
+    with pytest.raises(RuntimeError, match="failure after submission"):
         manager.save_checkpoint(str(tmp_path), is_temporary=True)
     assert not manager._checkpoint_task.pending
     assert (tmp_path / "dcp_checkpoint/.metadata").is_file()
@@ -2096,12 +2109,8 @@ def test_fsdp_async_save_exports_weights_before_staging(
 
     from torch.distributed import checkpoint as dcp
 
-    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
-
     mgr = _cpu_checkpoint_manager()
     mgr.model.register_buffer("running", torch.tensor([5.0]))
-    mgr.ema = FSDPEMA(mgr.model, decay=0.9, device_mode="cpu")
-    mgr.ema.params["weight"].fill_(42.0)
     raw = mgr.model.weight.detach().clone()
     gate = Event()
     original_save = dcp.save
@@ -2117,23 +2126,53 @@ def test_fsdp_async_save_exports_weights_before_staging(
             assert mgr.save_checkpoint(str(tmp_path), step=9)
             assert not mgr.poll_checkpoint()
             saved = torch.load(model_dir / "full_weights.pt", weights_only=True)
-            saved_raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
-            assert saved["running"].item() == saved_raw["running"].item() == 5
-            torch.testing.assert_close(saved_raw["weight"], raw)
-            assert torch.all(saved["weight"] == 42)
+            assert saved["running"].item() == 5
+            torch.testing.assert_close(saved["weight"], raw)
             with torch.no_grad():
                 mgr.model.running.fill_(8.0)
                 mgr.model.weight.zero_()
-                mgr.ema.params["weight"].zero_()
         finally:
             gate.set()
         mgr.close_checkpoint()
         mgr.load_checkpoint(str(tmp_path))
         assert mgr.model.running.item() == 5
         torch.testing.assert_close(mgr.model.weight, raw)
-        assert torch.all(mgr.ema.params["weight"] == 42)
     finally:
         mgr.close_checkpoint()
+
+
+@pytest.mark.parametrize(
+    "temporary,export", [(False, True), (False, False), (True, True)]
+)
+def test_fsdp_ema_disables_async_save(tmp_path, checkpoint_group, temporary, export):
+    from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
+
+    mgr = _cpu_checkpoint_manager(asynchronous=True)
+    mgr._cfg.fsdp_config.save_full_model_weights = export
+    mgr.ema = FSDPEMA(mgr.model, decay=0.9, device_mode="cpu")
+    mgr.ema.params["weight"].fill_(42.0)
+    live = mgr.model.weight.detach().clone()
+
+    assert mgr.save_checkpoint(str(tmp_path), is_temporary=temporary) is False
+    assert mgr._checkpoint_task.group is None
+    torch.testing.assert_close(mgr.model.weight, live)
+    for name in ("dcp_checkpoint", "ema_checkpoint"):
+        assert (tmp_path / name / ".metadata").is_file()
+    model_dir = tmp_path / "model_state_dict"
+    if export and not temporary:
+        raw = torch.load(model_dir / "raw_full_weights.pt", weights_only=True)
+        saved = torch.load(model_dir / "full_weights.pt", weights_only=True)
+        torch.testing.assert_close(raw["weight"], live)
+        assert torch.all(saved["weight"] == 42)
+    else:
+        assert not model_dir.exists()
+
+    with torch.no_grad():
+        mgr.model.weight.zero_()
+        mgr.ema.params["weight"].zero_()
+    mgr.load_checkpoint(str(tmp_path))
+    torch.testing.assert_close(mgr.model.weight, live)
+    assert torch.all(mgr.ema.params["weight"] == 42)
 
 
 @pytest.mark.parametrize(

@@ -28,7 +28,6 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.stateful import Stateful
 
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 from rlinf.hybrid_engines.fsdp.utils import to_local_if_dtensor
 
 
@@ -219,27 +218,23 @@ class FSDPEMA:
         strategy: FSDPStrategyBase,
         save_path: str,
         save_full_model_weights: bool = True,
-        *,
-        async_task: FSDPCheckpointTask | None = None,
     ) -> None:
-        """Capture the EMA snapshot before restoring the live parameters."""
+        """Save EMA shards and optional full weights before restoring live weights."""
         if not self.params:
             return
         with self.swap_weights(model):
+            opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+            FSDPStrategyBase.save_dcp(
+                _EmaModelState(model, opts),
+                os.path.join(save_path, "ema_checkpoint"),
+                "ema_checkpoint",
+                async_task=None,
+            )
             if save_full_model_weights:
                 strategy.save_full_weights(
                     model,
                     os.path.join(save_path, "model_state_dict", "full_weights.pt"),
                 )
-            opts = StateDictOptions(
-                full_state_dict=False, cpu_offload=async_task is None
-            )
-            FSDPStrategyBase.save_dcp(
-                _EmaModelState(model, opts),
-                os.path.join(save_path, "ema_checkpoint"),
-                "ema_checkpoint",
-                async_task,
-            )
 
     def load_checkpoint(self, model: nn.Module, load_path: str) -> None:
         """Load EMA weights via DCP without mutating live model parameters."""

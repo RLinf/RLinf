@@ -34,7 +34,7 @@
            fsdp_config:
              async_save: true
 
-      定期保存时，rank 0 默认导出完整权重，启用 EMA 后还会导出 EMA 权重。同步和异步保存都要等导出完成后才开始保存分片。
+      定期保存时，rank 0 默认导出完整权重。未启用指数移动平均（EMA）时，各 rank 会等导出完成后再写入分片。启用 EMA 后，FSDP 先保存训练状态，再保存 EMA 权重，即使设置了 ``async_save: true``\ ，两次保存也都同步执行。
 
       开启异步保存后，各 rank 会创建 CPU 快照并在后台写入分片。即使开启了 CPU offload，也要为权重和优化器状态的副本预留内存。
 
@@ -119,7 +119,7 @@
 
 续训时需保留步目录下的全部文件，包括模型、优化器、学习率调度器、随机数状态及任务专用文件。仅需推理权重时，参见 :doc:`convertor`\ 。
 
-* FSDP 默认将训练分片保存在 ``actor/dcp_checkpoint/``\ 。启用指数移动平均（EMA）后，还会保存 ``actor/ema_checkpoint/``\ ，并将 EMA 权重写入 ``actor/model_state_dict/full_weights.pt``\ 、实时训练权重写入同级的 ``actor/model_state_dict/raw_full_weights.pt``\ ；未启用 EMA 时，``full_weights.pt`` 直接保存实时权重。
+* FSDP 默认将训练分片保存在 ``actor/dcp_checkpoint/``\ 。启用 EMA 后，还会保存 ``actor/ema_checkpoint/``\ ，并将 EMA 权重写入 ``actor/model_state_dict/full_weights.pt``\ 、实时训练权重写入同级的 ``actor/model_state_dict/raw_full_weights.pt``\ ；未启用 EMA 时，``full_weights.pt`` 直接保存实时权重。
 * SAC、DAgger 和 IQL 在 ``actor/`` 下为各模型保存 rank 本地分片（``local_shard_checkpoint/checkpoint_rank_<rank>.pt``\ ；IQL 会按 policy、critic 和 value 分目录存放）。续训时需保留全部 rank 文件，并保持模型、FSDP 版本、world size、分片策略和 rank 映射不变。
 * Megatron 将训练状态保存在 ``actor/`` 下，目录布局取决于 checkpoint 格式，需保留迭代目录和记录最新迭代步数的文件。Megatron-Bridge 导出的推理权重位于 ``actor/hf_checkpoint/``\ 。
 

@@ -622,7 +622,7 @@ actor
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
    * - ``actor.fsdp_config.async_save``
-     - 布尔值，默认 ``false``\ 。仅推理和 Agent 训练支持后台写盘，详见 :doc:`resume`\ 。
+     - 布尔值，默认 ``false``\ 。仅推理和 Agent 训练支持异步保存分片。启用 EMA 后改为同步保存，详见 :doc:`resume`\ 。
    * - ``actor.fsdp_config.async_save_pinned_memory``
      - 布尔值，默认 ``true``\ 。异步保存的快照缓冲区使用锁页内存。
    * - ``actor.fsdp_config.async_save_thread_count``

@@ -437,7 +437,7 @@ Call Flow
 2. Each rank writes its own cursor file and returns the parent’s status so the manager can track pending writes.
 3. On resume, restore the model before reading the cursor for this rank.
 
-FSDP supports asynchronous saves for reasoning and agent training with ``FSDPActor`` and ``MAFSDPActor``. Embodied, offline, and SFT workers save synchronously.
+FSDP supports asynchronous saves for reasoning and agent training with ``FSDPActor`` and ``MAFSDPActor``. With EMA enabled, both actors save synchronously. Embodied, offline RL, and SFT workers always save synchronously.
 
 How Backends Protect Snapshots
 ------------------------------

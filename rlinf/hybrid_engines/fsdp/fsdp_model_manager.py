@@ -338,6 +338,10 @@ class FSDPModelManager:
         self.ema = FSDPEMA.from_config(
             self.model, self._cfg.get("optim"), logger=self._logger
         )
+        if self.ema is not None and self._cfg.fsdp_config.get("async_save", False):
+            self._logger.warning(
+                "FSDP will save checkpoints synchronously because EMA is enabled."
+            )
         self.optimizer = self.build_optimizer(
             model=self.model, enable_critic_warmup=self.critic_warmup_steps > 0
         )
@@ -521,7 +525,11 @@ class FSDPModelManager:
         """Save training state and return whether any writes are pending."""
         self.wait_checkpoint()
         config = self._cfg.fsdp_config
-        async_task = self._checkpoint_task if config.get("async_save", False) else None
+        async_task = (
+            self._checkpoint_task
+            if config.get("async_save", False) and self.ema is None
+            else None
+        )
         export = config.get("save_full_model_weights", True) and not is_temporary
         with_ema = self.ema is not None and bool(self.ema.params)
         try:
@@ -537,18 +545,6 @@ class FSDPModelManager:
                     self.load_optimizer(self.device)
                     stack.callback(self.offload_optimizer)
 
-                # Export both sets of weights before saving shards, with one EMA swap.
-                if with_ema and export:
-                    self._strategy.save_full_weights(
-                        self.model,
-                        os.path.join(
-                            save_path, "model_state_dict", "raw_full_weights.pt"
-                        ),
-                    )
-                    self.ema.save_checkpoint(
-                        self.model, self._strategy, save_path, async_task=async_task
-                    )
-
                 self._strategy.save_checkpoint(
                     self.model,
                     self.optimizer,
@@ -557,13 +553,20 @@ class FSDPModelManager:
                     save_full_model_weights=export and not with_ema,
                     async_task=async_task,
                 )
-                if with_ema and not export:
+                if with_ema:
+                    # Finish the live checkpoint before swapping in the EMA weights.
+                    if export:
+                        self._strategy.save_full_weights(
+                            self.model,
+                            os.path.join(
+                                save_path, "model_state_dict", "raw_full_weights.pt"
+                            ),
+                        )
                     self.ema.save_checkpoint(
                         self.model,
                         self._strategy,
                         save_path,
-                        save_full_model_weights=False,
-                        async_task=async_task,
+                        save_full_model_weights=export,
                     )
         except BaseException:
             try:
