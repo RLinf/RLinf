@@ -7690,6 +7690,45 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_cap_and_detok())
 
+    def test_visual_placeholder_ids_from_hub_cache(self, tmp_path, monkeypatch):
+        from huggingface_hub import constants
+
+        from rlinf.utils.multimodal_image import visual_placeholder_ids
+
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        repo = tmp_path / "models--rlinf--tiny-qwen"
+        revision = "a" * 40
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(revision)
+        config = repo / "snapshots" / revision / "config.json"
+        config.parent.mkdir(parents=True)
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen3_5", "model_path": "rlinf/tiny-qwen"},
+                "sglang": {"align_multimodal_inputs": False},
+            }
+        )
+        assert not visual_placeholder_ids(rollout)
+        config.write_text(json.dumps({"image_token_id": 77, "video_token_id": 78}))
+        assert visual_placeholder_ids(rollout) == {77, 78}
+        config.write_text("{")
+        with pytest.raises(OSError, match="JSON"):
+            visual_placeholder_ids(rollout)
+
+    def test_visual_placeholder_ids_with_null_sglang(self, tmp_path):
+        from rlinf.utils.multimodal_image import visual_placeholder_ids
+
+        rollout = OmegaConf.create(
+            {
+                "model": {
+                    "model_type": "qwen3_5",
+                    "model_path": str(tmp_path / "missing"),
+                },
+                "sglang": None,
+            }
+        )
+        assert not visual_placeholder_ids(rollout)
+
     @pytest.mark.parametrize("bad_turn", [0, 1])
     def test_generated_image_pad_discards_only_its_group(self, tmp_path, bad_turn):
         from rlinf.data.schema.reasoning_results import DiscardedGroup

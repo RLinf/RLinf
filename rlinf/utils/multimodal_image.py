@@ -44,10 +44,16 @@ def visual_placeholder_ids(rollout: DictConfig) -> frozenset[int]:
     if not model or model.get("model_type") not in _ALIGNED_ARCHITECTURES:
         return frozenset()
     path = model.model_path
-    if not (Path(path) / "config.json").is_file() and not rollout.get("sglang", {}).get(
-        "align_multimodal_inputs", False
-    ):
-        return frozenset()
+    aligned = (rollout.get("sglang") or {}).get("align_multimodal_inputs", False)
+    if not aligned and not (Path(path) / "config.json").is_file():
+        from huggingface_hub import hf_hub_download
+        from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
+
+        try:
+            cached = hf_hub_download(path, "config.json", local_files_only=True)
+        except (HFValidationError, LocalEntryNotFoundError):
+            return frozenset()
+        path = Path(cached).parent
 
     from transformers import PretrainedConfig
 
