@@ -1995,6 +1995,47 @@ class EnvServer:
         http.post("/prefetch", self._handle_prefetch)
         http.post("/cancel_group", self._handle_cancel_group)
 
+    def _is_in_process_local(self) -> bool:
+        """Return True when this server hosts slots directly on the caller's event loop."""
+        http = self._http_server
+        if (
+            http is None
+            or self._closed
+            or self._cluster is not None
+            or self._isolated_proc is not None
+        ):
+            return False
+        try:
+            return http._loop is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    async def _dispatch_local(self, method: str, path: str, payload: Any = None) -> Any:
+        """Invoke a registered HTTPServer route directly in-process without serialization."""
+        from aiohttp import web
+
+        http = self._http_server
+        if http is None or self._closed:
+            raise RPCError(503, "EnvServer is not running.")
+        clean_path, params = http._split_path_and_query(path)
+        handler, route_params = http._resolve_route(method.upper(), clean_path, params)
+        if handler is None:
+            raise RPCError(404, f"Unknown route {method.upper()} {clean_path!r}.")
+        try:
+            result = await handler(payload, route_params)
+        except RPCError:
+            raise
+        except web.HTTPException as exc:
+            raise RPCError(int(exc.status), str(exc.text or exc.reason)) from exc
+        except Exception as exc:
+            raise RPCError(500, str(exc)) from exc
+        envelope = http._response_to_rpc_envelope(result)
+        if "__err__" in envelope:
+            raise RPCError(
+                int(envelope.get("__status__", 500)), str(envelope["__err__"])
+            )
+        return envelope["__ok__"]
+
     def write_launch_spec(
         self,
         spec_path: Path,

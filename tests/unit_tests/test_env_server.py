@@ -2496,3 +2496,108 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
         assert "rank" not in spec["wrapper_cfg"]
     finally:
         w.stop_shard()
+
+
+def test_env_client_launch_in_process_zero_copy_preserves_server_contracts():
+    """EnvClient.launch() dispatches zero-copy in-process while preserving all EnvServer contracts."""
+    import numpy as np
+
+    from rlinf.scheduler.connection.http import RPCError
+
+    stop_evt = threading.Event()
+    entered_evt = threading.Event()
+
+    class _ZeroCopyEnv(Env):
+        supports_cooperative_stop = True
+
+        def __init__(self) -> None:
+            self.buf = np.arange(16, dtype=np.float32)
+            self._secret = "hidden"
+
+        def reset(self, *, seed=None, options=None):
+            del seed
+            if options and options.get("wait_stop"):
+                entered_evt.set()
+                stop_evt.wait(timeout=5.0)
+                if stop_evt.is_set():
+                    raise KeyboardInterrupt("cooperative stop")
+            if options and options.get("sleep_s"):
+                time.sleep(float(options["sleep_s"]))
+            return {"buf": self.buf}, {}
+
+        def step(self, action):
+            return {"buf": self.buf, "action": action}, 1.0, False, False, {}
+
+        def _private_op(self):
+            return self._secret
+
+        def request_stop(self) -> None:
+            stop_evt.set()
+
+    async def _run():
+        # 1. Default transport="auto" on managed in-process EnvServer uses zero-copy dispatch.
+        async with EnvClient.launch(_ZeroCopyEnv, num_envs=2) as root:
+            srv = root._managed_server
+            assert srv is not None
+            hc = root._get_http_client(srv.url)
+            assert hc.transport == "in-process"
+
+            s0 = root.slot(0)
+            s1 = root.slot(1)
+            obs0, _ = await s0.reset()
+            obs1, _ = await s1.reset()
+            assert obs0["buf"] is srv._slots[0].env.buf
+            assert obs1["buf"] is srv._slots[1].env.buf
+            step_obs, rew, *_ = await s0.step(7)
+            assert step_obs["buf"] is srv._slots[0].env.buf
+            assert rew == 1.0
+
+            # Whitelist enforcement (403) still applies identically.
+            with pytest.raises(RPCError) as exc_info:
+                await s0._invoke_rpc("_private_op", (), {})
+            assert exc_info.value.status == 403
+
+            # Timeout enforcement still raises TimeoutError.
+            s0._timeout_s = 0.05
+            with pytest.raises(TimeoutError):
+                await s0.reset(options={"sleep_s": 0.4})
+            s0._timeout_s = 30.0
+
+            # External EnvClient(url) connecting to the same server still uses real HTTP/Connection wire transport.
+            async with EnvClient(srv.url) as ext:
+                await ext.connect()
+                ext_hc = ext._get_http_client(srv.url)
+                assert ext_hc.transport != "in-process"
+
+        # 2. Explicit non-auto transport still uses real wire HTTPClient.
+        async with EnvClient.launch(
+            _ZeroCopyEnv, num_envs=1, transport="http-json"
+        ) as json_client:
+            srv = json_client._managed_server
+            assert srv is not None
+            assert json_client._get_http_client(srv.url).transport == "http-json"
+            obs, _ = await json_client.reset()
+            assert obs["buf"] is not srv._slots[0].env.buf
+
+    asyncio.run(_run())
+
+    # 3. SyncEnvClient + cooperative /stop -> KeyboardInterrupt preserves _LoopRunner liveness.
+    stop_evt.clear()
+    entered_evt.clear()
+    with EnvClient.launch(_ZeroCopyEnv, num_envs=1).sync() as sync_client:
+        sync_client.connect()
+        assert (
+            sync_client.async_client._get_http_client(sync_client.url).transport
+            == "in-process"
+        )
+        t = threading.Thread(
+            target=lambda: (entered_evt.wait(timeout=5.0), sync_client.stop()),
+            daemon=True,
+        )
+        t.start()
+        with pytest.raises(KeyboardInterrupt):
+            sync_client.reset(options={"wait_stop": True})
+        t.join(timeout=5.0)
+        # Subsequent call succeeds cleanly on the same SyncEnvClient.
+        obs, _ = sync_client.reset()
+        assert obs["buf"] is sync_client.async_client._managed_server._slots[0].env.buf

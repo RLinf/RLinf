@@ -55,6 +55,38 @@ logger = logging.getLogger(__name__)
 EnvT = TypeVar("EnvT")
 
 
+class _InProcessHTTPClient:
+    """Zero-copy transport facade for an :class:`EnvClient` talking to its own in-process :class:`EnvServer`."""
+
+    def __init__(self, server: EnvServer) -> None:
+        self._server = server
+
+    @property
+    def transport(self) -> str:
+        return "in-process"
+
+    async def get(self, path: str, *, timeout_s: float | None = None) -> Any:
+        coro = self._server._dispatch_local("GET", path, None)
+        if timeout_s is not None:
+            return await asyncio.wait_for(coro, timeout=timeout_s)
+        return await coro
+
+    async def post(
+        self,
+        path: str,
+        payload: Any = None,
+        *,
+        timeout_s: float | None = None,
+    ) -> Any:
+        coro = self._server._dispatch_local("POST", path, payload)
+        if timeout_s is not None:
+            return await asyncio.wait_for(coro, timeout=timeout_s)
+        return await coro
+
+    async def close(self) -> None:
+        return None
+
+
 class EnvClient(Generic[EnvT]):
     """Asynchronous client for one or more :class:`EnvServer` shards."""
 
@@ -139,7 +171,7 @@ class EnvClient(Generic[EnvT]):
         self._heartbeat_interval_s = float(heartbeat_interval_s)
 
         self._managed_server: EnvServer | None = managed_server
-        self._shared_clients: dict[str, HTTPClient] = (
+        self._shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] = (
             shared_clients if shared_clients is not None else {}
         )
         self._root_owner: bool = root_owner
@@ -383,17 +415,26 @@ class EnvClient(Generic[EnvT]):
     def is_start(self, value: bool) -> None:
         self._pending_is_start = bool(value)
 
-    def _get_http_client(self, url: str) -> HTTPClient:
+    def _get_http_client(self, url: str) -> HTTPClient | _InProcessHTTPClient:
         normalized = url.rstrip("/")
         client = self._shared_clients.get(normalized)
         if client is None:
-            client = HTTPClient(
-                normalized,
-                transport=self._transport,
-                compression=self._compression,
-                device=self._device,
-                timeout_s=self._timeout_s,
-            )
+            managed = self._root_client._managed_server
+            if (
+                self._transport == "auto"
+                and managed is not None
+                and managed._is_in_process_local()
+                and normalized == managed.url.rstrip("/")
+            ):
+                client = _InProcessHTTPClient(managed)
+            else:
+                client = HTTPClient(
+                    normalized,
+                    transport=self._transport,
+                    compression=self._compression,
+                    device=self._device,
+                    timeout_s=self._timeout_s,
+                )
             self._shared_clients[normalized] = client
         return client
 
@@ -607,7 +648,7 @@ class EnvClient(Generic[EnvT]):
         self._rr_counter += 1
         return urls[start:] + urls[:start]
 
-    def _require_target_http(self) -> HTTPClient:
+    def _require_target_http(self) -> HTTPClient | _InProcessHTTPClient:
         if self._bound_url is None:
             urls = self._unique_shard_urls()
             if not urls:
