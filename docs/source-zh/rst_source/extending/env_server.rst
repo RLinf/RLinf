@@ -191,7 +191,7 @@
 连接 OpenEnv 服务
 -----------------
 
-``OpenEnvAdapter`` 可将 ``openenv.yaml`` 解析为 ``rlinf env install`` 所需的清单，并以标准 JSON 调用任意实现 OpenEnv ``/reset``、``/step``、``/state`` 路由的服务端（包括 ``EnvServer`` 本身），同时也支持访问开启了 MCP 的 OpenEnv 服务上的 ``/mcp`` 路由：
+``OpenEnvAdapter`` 可将 ``openenv.yaml`` 解析为 ``rlinf env install`` 所需的清单。运行时以标准 JSON 对接任意实现 OpenEnv 重置、步进与状态接口的服务端（包括 ``EnvServer`` 本身），并支持开启了 MCP 的 OpenEnv 服务：
 
 .. code-block:: python
 

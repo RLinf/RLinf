@@ -46,7 +46,12 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 
 from .env import EnvPhase, EvalResult, ShardConfig
 from .sandbox import ExecResult, Sandbox
-from .server import RESERVED_CLIENT_NAMES, EnvServer, _EnvInspector
+from .server import (
+    RESERVED_CLIENT_NAMES,
+    STOPPED_HTTP_STATUS,
+    EnvServer,
+    _EnvInspector,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -508,7 +513,9 @@ class EnvClient(Generic[EnvT]):
                     raw_slots = info.get("slots")
                     if isinstance(raw_slots, list) and raw_slots:
                         for item in raw_slots:
-                            all_slots.append(dict(item))
+                            entry = dict(item)
+                            entry["url"] = str(entry.get("url") or seed_url).rstrip("/")
+                            all_slots.append(entry)
                     else:
                         cap = int(info.get("capacity", info.get("num_slots", 1)))
                         for idx in range(cap):
@@ -658,6 +665,8 @@ class EnvClient(Generic[EnvT]):
                 chosen_url = target_url
                 break
             except RPCError as exc:
+                if exc.status == STOPPED_HTTP_STATUS:
+                    raise KeyboardInterrupt(str(exc)) from None
                 if exc.status == 409 and idx + 1 < len(candidates):
                     last_409 = exc
                     continue
@@ -693,9 +702,14 @@ class EnvClient(Generic[EnvT]):
         }
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
-        reply = await self._require_target_http().post(
-            "/step", payload, timeout_s=self._timeout_s
-        )
+        try:
+            reply = await self._require_target_http().post(
+                "/step", payload, timeout_s=self._timeout_s
+            )
+        except RPCError as exc:
+            if exc.status == STOPPED_HTTP_STATUS:
+                raise KeyboardInterrupt(str(exc)) from None
+            raise
         self._lease_active = True
         self._ensure_heartbeat_running()
         return reply["result"]
@@ -709,9 +723,14 @@ class EnvClient(Generic[EnvT]):
         }
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
-        reply = await self._require_target_http().post(
-            "/chunk_step", payload, timeout_s=self._timeout_s
-        )
+        try:
+            reply = await self._require_target_http().post(
+                "/chunk_step", payload, timeout_s=self._timeout_s
+            )
+        except RPCError as exc:
+            if exc.status == STOPPED_HTTP_STATUS:
+                raise KeyboardInterrupt(str(exc)) from None
+            raise
         self._lease_active = True
         self._ensure_heartbeat_running()
         return reply["result"]
@@ -780,9 +799,14 @@ class EnvClient(Generic[EnvT]):
             payload["slot_id"] = self._local_slot_id
         if sample is not None:
             payload["sample"] = sample
-        reply = await self._require_target_http().post(
-            "/evaluate", payload, timeout_s=self._timeout_s
-        )
+        try:
+            reply = await self._require_target_http().post(
+                "/evaluate", payload, timeout_s=self._timeout_s
+            )
+        except RPCError as exc:
+            if exc.status == STOPPED_HTTP_STATUS:
+                raise KeyboardInterrupt(str(exc)) from None
+            raise
         return EvalResult.from_dict(reply)
 
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
@@ -797,10 +821,11 @@ class EnvClient(Generic[EnvT]):
         reply = await self._require_target_http().post(
             "/fork", payload, timeout_s=self._timeout_s
         )
+        fallback_url = (self._bound_url or self.url).rstrip("/")
         branches: list[EnvClient[EnvT]] = []
         for item in reply["branches"]:
             branch: EnvClient[EnvT] = EnvClient._from_bound_slot(
-                shard_url=str(item["url"]).rstrip("/"),
+                shard_url=str(item.get("url") or fallback_url).rstrip("/"),
                 local_slot_id=int(item["slot_id"]),
                 lease_id=str(item["lease_id"]),
                 parent=self,
@@ -889,9 +914,14 @@ class EnvClient(Generic[EnvT]):
         }
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
-        reply = await self._require_target_http().post(
-            "/rpc", payload, timeout_s=self._timeout_s
-        )
+        try:
+            reply = await self._require_target_http().post(
+                "/rpc", payload, timeout_s=self._timeout_s
+            )
+        except RPCError as exc:
+            if exc.status == STOPPED_HTTP_STATUS:
+                raise KeyboardInterrupt(str(exc)) from None
+            raise
         self._lease_active = True
         self._ensure_heartbeat_running()
         return reply["result"]
@@ -1036,6 +1066,20 @@ class EnvClient(Generic[EnvT]):
         await self.close()
 
 
+class _InterruptEnvelope(Exception):
+    """Carries a remote ``KeyboardInterrupt`` across ``run_coroutine_threadsafe``.
+
+    CPython's ``asyncio.Task._step`` re-raises ``KeyboardInterrupt`` directly
+    into ``loop.run_forever()``, terminating the background event loop. Boxing
+    it as a normal ``Exception`` keeps ``_LoopRunner`` alive so subsequent
+    ``close_slot()`` / ``close()`` calls still run cleanly.
+    """
+
+    def __init__(self, exc: KeyboardInterrupt) -> None:
+        super().__init__(str(exc))
+        self.interrupt = exc
+
+
 class _LoopRunner:
     """Shared background asyncio event-loop thread backing :class:`SyncEnvClient`."""
 
@@ -1046,6 +1090,13 @@ class _LoopRunner:
         self._closed = False
 
     def run(self, coro: Awaitable[Any]) -> Any:
+        async def _shielded() -> Any:
+            try:
+                return await coro
+            except KeyboardInterrupt as exc:
+                raise _InterruptEnvelope(exc) from None
+
+        wrapped: Awaitable[Any] = _shielded()
         try:
             with self._lock:
                 if self._closed:
@@ -1060,6 +1111,13 @@ class _LoopRunner:
                         try:
                             loop.run_forever()
                         finally:
+                            # Mark closed under _lock BEFORE tearing down the loop
+                            # so concurrent run() callers never enqueue onto a dying loop.
+                            with self._lock:
+                                if self._loop is loop:
+                                    self._loop = None
+                                    self._thread = None
+                                    self._closed = True
                             pending = [
                                 t for t in asyncio.all_tasks(loop) if not t.done()
                             ]
@@ -1077,6 +1135,8 @@ class _LoopRunner:
                                     )
                             with contextlib.suppress(Exception):
                                 loop.run_until_complete(loop.shutdown_asyncgens())
+                            with contextlib.suppress(Exception):
+                                loop.close()
 
                     thread = threading.Thread(
                         target=_main, name="rlinf-env-client-loop", daemon=True
@@ -1085,12 +1145,17 @@ class _LoopRunner:
                     ready.wait()
                     self._loop = loop
                     self._thread = thread
-                fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+                fut = asyncio.run_coroutine_threadsafe(wrapped, self._loop)
         except BaseException:
+            if inspect.iscoroutine(wrapped):
+                wrapped.close()
             if inspect.iscoroutine(coro):
                 coro.close()
             raise
-        return fut.result()
+        try:
+            return fut.result()
+        except _InterruptEnvelope as env_exc:
+            raise env_exc.interrupt from None
 
     def close(self) -> None:
         with self._lock:

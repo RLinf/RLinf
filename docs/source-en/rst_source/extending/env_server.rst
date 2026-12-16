@@ -191,7 +191,7 @@ Call Flow
 Connecting OpenEnv Servers
 --------------------------
 
-``OpenEnvAdapter`` parses ``openenv.yaml`` manifests for ``rlinf env install`` and speaks plain JSON to any server implementing the OpenEnv ``/reset``, ``/step``, and ``/state`` routes (including ``EnvServer`` itself), as well as ``/mcp`` on MCP-enabled OpenEnv servers:
+``OpenEnvAdapter`` parses ``openenv.yaml`` manifests for ``rlinf env install``. At runtime it speaks plain JSON to any server implementing the OpenEnv reset, step, and state routes (including ``EnvServer`` itself) as well as MCP endpoints on MCP-enabled servers:
 
 .. code-block:: python
 

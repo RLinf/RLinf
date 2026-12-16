@@ -1916,3 +1916,322 @@ def test_from_yaml_embodied_recipes_and_spec_file_serve_entrypoint(
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5.0)
+
+
+def test_wildcard_host_preserves_client_url_and_batch_size_one_contract():
+    async def _run():
+        # 1. Binding 0.0.0.0 must not overwrite remote client URL with 127.0.0.1 on /health or /fork (F1).
+        async with EnvServer(CounterEnv, num_envs=3, host="0.0.0.0", port=0) as srv:
+            port = int(srv.url.rsplit(":", 1)[1])
+            remote_url = f"http://127.0.0.2:{port}"
+            async with EnvClient(remote_url) as c:
+                assert c.url == remote_url
+                assert all(slot["url"] == remote_url for slot in c.slots)
+                obs, _ = await c.reset(seed=5)
+                assert obs == {"pos": 5}
+                assert c.url == remote_url
+                (branch,) = await c.fork(1)
+                assert branch.url == remote_url
+                b_obs, *_ = await branch.step(2)
+                assert b_obs == {"pos": 7}
+                await branch.close()
+
+        # 2. Explicit reset(batch_size=1) preserves batched return/input contract, and
+        #    batched step() rejects str/bytes instead of splitting characters across slots (F6).
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as c:
+                obs_b1, info_b1 = await c.reset(batch_size=1, seed=10)
+                assert obs_b1 == [{"pos": 10}]
+                assert isinstance(info_b1, list) and len(info_b1) == 1
+                step_obs, rewards, *_ = await c.step([3])
+                assert step_obs == [{"pos": 13}]
+                assert rewards == [13.0]
+
+                await c.reset(batch_size=2, seed=10)
+                with pytest.raises(RPCError) as str_err:
+                    await c.step("ab")
+                assert str_err.value.status == 400
+
+    asyncio.run(_run())
+
+
+def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discovery(
+    tmp_path: Path,
+):
+    from rlinf.scheduler import Cluster
+
+    # 1. Cooperative-stop KeyboardInterrupt (like DualARX5BaseEnv) maps cleanly back to
+    #    KeyboardInterrupt without killing EnvServer's loop or deadlocking SyncEnvClient.close() (F3).
+    stop_evt = threading.Event()
+    entered_evt = threading.Event()
+    closed_flag: list[bool] = []
+
+    class InterruptibleRobotEnv(Env):
+        supports_cooperative_stop = True
+
+        def reset(self, *, seed=None, options=None):
+            del seed, options
+            entered_evt.set()
+            stop_evt.wait(timeout=5.0)
+            if stop_evt.is_set():
+                raise KeyboardInterrupt("ARX5 controlled stop requested")
+            return {"ok": True}, {}
+
+        def step(self, action):
+            return {"a": action}, 0.0, False, False, {}
+
+        def request_stop(self) -> None:
+            stop_evt.set()
+
+        def close(self) -> None:
+            closed_flag.append(True)
+
+    caught_exc: list[BaseException] = []
+    with EnvClient.launch(
+        InterruptibleRobotEnv, num_envs=1, num_slots=1
+    ).sync() as root:
+        slot0 = root.slot(0)
+
+        def _run_reset() -> None:
+            try:
+                slot0.reset()
+            except BaseException as exc:
+                caught_exc.append(exc)
+
+        t = threading.Thread(target=_run_reset)
+        t.start()
+        assert entered_evt.wait(timeout=5.0)
+        slot0.request_stop()
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+        assert len(caught_exc) == 1 and isinstance(caught_exc[0], KeyboardInterrupt)
+        assert "ARX5 controlled stop requested" in str(caught_exc[0])
+        # Slot close and context exit must complete without hanging or deadlocking.
+        slot0.close_slot()
+    assert closed_flag == [True]
+
+    # 2. Cluster EnvServer with an isolated --dir venv advertises child slots and methods (F2).
+    env_dir = tmp_path / "iso_cluster_dir"
+    venv_dir = env_dir / "envs" / "iso_cluster_counter"
+    (venv_dir / "bin").mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    py_wrapper = venv_dir / "bin" / "python"
+    py_wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    py_wrapper.chmod(0o755)
+
+    manifest = EnvManifest(
+        name="iso_cluster_counter",
+        mode="session",
+        sandbox="venv",
+        loader="test_env_server:CounterEnv",
+    )
+
+    async def _run_cluster():
+        cluster = Cluster(num_nodes=1)
+        async with EnvServer.from_manifest(
+            manifest,
+            num_envs=2,
+            num_slots=2,
+            dir=env_dir,
+            cluster=cluster,
+        ) as srv:
+            async with srv.client() as c:
+                health = await c.health()
+                assert health["capacity"] == 2
+                assert len(health["slots"]) == 2
+                assert "set_tag" in health["methods"]
+                obs, _ = await c.reset(seed=9)
+                assert obs == {"pos": 9}
+                assert await c.set_tag("cluster-ok") == "cluster-ok"
+
+    asyncio.run(_run_cluster())
+
+
+def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
+    gate_started: asyncio.Event | None = None
+    gate_release: asyncio.Event | None = None
+    slow_mode = False
+    created: list[SlowTaskSandbox] = []
+
+    class SlowTaskSandbox(LocalWorkspaceSandbox):
+        name = "slow_task_sb"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(
+                isolation="none",
+                supports_fork=True,
+                supports_pause=False,
+                available=True,
+            )
+
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(**kwargs)
+            self.captured_task: dict[str, Any] = {}
+
+        async def start(self, manifest=None, lease=None):
+            nonlocal gate_started, gate_release
+            resolved = self._resolve_lease(manifest, lease)
+            self.captured_task = dict(resolved.task)
+            self._init_local_workspace(resolved)
+            created.append(self)
+            if slow_mode and gate_started is not None and gate_release is not None:
+                gate_started.set()
+                await gate_release.wait()
+            return self
+
+        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None):
+            del command, timeout_s, cwd, env
+            return ExecResult(exit_code=0, stdout="ok", stderr="")
+
+    async def _run():
+        nonlocal gate_started, gate_release, slow_mode
+        manifest = EnvManifest(
+            name="slow_task_env", mode="session", sandbox="slow_task_sb"
+        )
+        # 1. cancel_group() during slow sandbox start in _handle_reset cleans up without leak (F4).
+        async with EnvServer.from_manifest(
+            manifest, num_envs=3, sandbox=SlowTaskSandbox()
+        ) as srv:
+            async with srv.client() as c1, srv.client() as admin:
+                gate_started = asyncio.Event()
+                gate_release = asyncio.Event()
+                slow_mode = True
+                created.clear()
+                reset_task = asyncio.create_task(
+                    c1.reset(group_id="g-reset", options={"instance_id": "a1"})
+                )
+                await asyncio.wait_for(gate_started.wait(), timeout=5.0)
+                assert await admin.cancel_group("g-reset") == 1
+                gate_release.set()
+                with pytest.raises(RPCError) as err:
+                    await reset_task
+                assert err.value.status == 409
+                assert srv._slots[0].owner_lease_id is None
+                assert srv._slots[0].sandbox is None
+                assert len(created) == 1
+                assert not await created[0].health()
+                assert (
+                    created[0].workdir is not None and not created[0].workdir.exists()
+                )
+
+                # 2. cancel_group() during slow sandbox start in _handle_fork cleans up without leak (F4).
+                slow_mode = False
+                created.clear()
+                await c1.reset(group_id="g-fork", options={"instance_id": "a2"})
+                assert len(created) == 1
+                gate_started = asyncio.Event()
+                gate_release = asyncio.Event()
+                slow_mode = True
+                fork_task = asyncio.create_task(c1.fork(1))
+                await asyncio.wait_for(gate_started.wait(), timeout=5.0)
+                assert await admin.cancel_group("g-fork") >= 1
+                gate_release.set()
+                with pytest.raises(RPCError) as fork_err:
+                    await fork_task
+                assert fork_err.value.status == 409
+                assert all(
+                    s.owner_lease_id is None and s.sandbox is None for s in srv._slots
+                )
+                for sb in created:
+                    assert not await sb.health()
+                    assert sb.workdir is not None and not sb.workdir.exists()
+
+                # 3. fork() preserves task/last_options and step_count on pure sandboxes and recursive forks (F5).
+                slow_mode = False
+                created.clear()
+                await c1.reset(options={"instance_id": "django__42"})
+                await c1.step("echo step1")
+                (b0,) = await c1.fork(1)
+                assert created[-1].captured_task == {"instance_id": "django__42"}
+                assert srv._slots[b0.slot_id].step_count == 1
+                assert srv._slots[b0.slot_id].last_options == {
+                    "instance_id": "django__42"
+                }
+                (b1,) = await b0.fork(1)
+                assert created[-1].captured_task == {"instance_id": "django__42"}
+                assert srv._slots[b1.slot_id].step_count == 1
+                await b1.close()
+                await b0.close()
+
+    asyncio.run(_run())
+
+
+def test_build_subprocess_env_activates_venv_and_cli_serve_delegation(
+    tmp_path: Path, monkeypatch
+):
+    from rlinf.cli.env import EnvCLI
+
+    # 1. build_subprocess_env() activates the target venv via VenvResolver.load_activate_env (F7).
+    target_venv = tmp_path / "sim_venv"
+    (target_venv / "bin").mkdir(parents=True)
+    (target_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    target_py = target_venv / "bin" / "python"
+    target_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    target_py.chmod(0o755)
+    (target_venv / "bin" / "activate").write_text(
+        textwrap.dedent(
+            f"""
+            export VIRTUAL_ENV="{target_venv}"
+            export PATH="{target_venv / "bin"}:$PATH"
+            export CUSTOM_SIM_VAR="from_activate"
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VIRTUAL_ENV", "/opt/venv/parent_fake")
+    monkeypatch.setenv(
+        "PATH", f"/opt/venv/parent_fake/bin:{os.environ.get('PATH', '')}"
+    )
+    srv = EnvServer(CounterEnv, num_envs=1)
+    child_env = srv.build_subprocess_env(target_py)
+    assert child_env["VIRTUAL_ENV"] == str(target_venv.resolve())
+    assert child_env["PATH"].split(os.pathsep)[0] == str(
+        (target_venv / "bin").resolve()
+    )
+    assert child_env["CUSTOM_SIM_VAR"] == "from_activate"
+
+    # 2. EnvCLI._maybe_delegate_to_venv delegates `serve --cluster` to repo `.venv` (F8).
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "rlinf").mkdir(parents=True)
+    (fake_repo / "examples").mkdir(parents=True)
+    repo_venv = fake_repo / ".venv"
+    (repo_venv / "bin").mkdir(parents=True)
+    (repo_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    repo_py = repo_venv / "bin" / "python"
+    repo_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    repo_py.chmod(0o755)
+
+    captured_cmd: list[str] = []
+
+    def _fake_run(cmd, **_kw):
+        captured_cmd.extend(cmd)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.delenv("_RLINF_ENV_CLI_DELEGATED", raising=False)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    args = type(
+        "Args",
+        (),
+        {
+            "env_command": "serve",
+            "venv": None,
+            "env_dir": None,
+            "cluster": True,
+        },
+    )()
+    rc = EnvCLI._maybe_delegate_to_venv(
+        args,
+        raw_env_args=["serve", "--config", "cfg.yaml", "--cluster"],
+        repo_root=fake_repo,
+        stream=sys.stdout,
+        err_stream=sys.stderr,
+    )
+    assert rc == 0
+    assert captured_cmd[:5] == [
+        str(repo_py.resolve()),
+        "-m",
+        "rlinf.cli",
+        "env",
+        "serve",
+    ]

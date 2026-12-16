@@ -239,33 +239,53 @@ class EnvCLI:
         explicit_venv: Path | None = args.venv
         resolved_root = RecipeCatalog.find_repo_root(repo_root)
 
+        def _resolve_default_venv() -> tuple[Path, Path | None]:
+            candidate_venv: Path | None = None
+            raw_dir = args.env_dir
+            if raw_dir:
+                dir_venv = Path(raw_dir).expanduser() / "venv"
+                if VenvResolver.venv_python_path(dir_venv).is_file():
+                    candidate_venv = dir_venv
+            target_py_str, res_venv = VenvResolver.resolve_python(
+                resolved_root, venv=candidate_venv
+            )
+            return Path(target_py_str), res_venv
+
         if explicit_venv is not None:
             target_python_str, resolved_venv = VenvResolver.resolve_python(
                 resolved_root, venv=explicit_venv
             )
             target_python = Path(target_python_str)
+        elif args.env_command == "serve":
+            target_python, resolved_venv = _resolve_default_venv()
+            if cls._current_python_is(target_python):
+                try:
+                    import aiohttp  # noqa: F401
+                    import hydra  # noqa: F401
+                    import msgpack  # noqa: F401
+                    import omegaconf  # noqa: F401
+                    import yaml  # noqa: F401
+
+                    if args.cluster:
+                        import ray  # noqa: F401
+                except ImportError:
+                    for fallback_venv in (
+                        resolved_root / ".venv",
+                        resolved_root / ".rlinf" / "venv",
+                    ):
+                        if VenvResolver.venv_python_path(fallback_venv).is_file():
+                            target_python = VenvResolver.venv_python_path(fallback_venv)
+                            resolved_venv = fallback_venv.resolve()
+                            break
         else:
             try:
                 import aiohttp  # noqa: F401
                 import msgpack  # noqa: F401
                 import yaml  # noqa: F401
 
-                if args.env_command == "serve":
-                    import hydra  # noqa: F401
-                    import omegaconf  # noqa: F401
-
                 return None
             except ImportError:
-                candidate_venv: Path | None = None
-                raw_dir = getattr(args, "env_dir", None)
-                if raw_dir:
-                    dir_venv = Path(raw_dir).expanduser() / "venv"
-                    if VenvResolver.venv_python_path(dir_venv).is_file():
-                        candidate_venv = dir_venv
-                target_python_str, resolved_venv = VenvResolver.resolve_python(
-                    resolved_root, venv=candidate_venv
-                )
-                target_python = Path(target_python_str)
+                target_python, resolved_venv = _resolve_default_venv()
 
         if cls._current_python_is(target_python):
             return None
@@ -458,7 +478,7 @@ class EnvCLI:
                             announce_banner=True,
                             unlink_spec=True,
                         )
-                        env = server.build_subprocess_env()
+                        env = server.build_subprocess_env(target_py)
                         env["RLINF_ENV_EXECV_DONE"] = "1"
                         os.execve(
                             target_py,
