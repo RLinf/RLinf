@@ -14,24 +14,37 @@
 
 """Binary frame codec for nested Python objects, PyTorch tensors, and NumPy arrays.
 
-Wire format::
+Two wire representations share a single tree encoder/decoder and ``ExtType``
+registry, differing only in their blob sink/source:
 
-    [4B magic b"RLF1"][4B uint32 LE header_len][MessagePack header][raw payload bytes...]
+* ``RLF1`` (single-stream HTTP/WS/metadata frame)::
 
-Tensor and array buffers are extracted from nested containers into contiguous
-byte segments referenced by offset, shape, and dtype in the header, allowing
-direct buffer-backed reconstruction on decode.
+      [4B magic b"RLF1"][4B uint32 LE header_len][MessagePack header][raw payload bytes...]
+
+* ``RLS1`` (dual-plane ``Connection`` split skeleton)::
+
+      [4B magic b"RLS1"][4B uint32 LE header_len][MessagePack skeleton][raw bulk buffer bytes...]
+      + cpu_tensors + accel_tensors
+
+All Buffer Protocol bulk objects (``torch.Tensor``, ``numpy.ndarray``, and large
+``bytes`` / ``bytearray`` / ``memoryview`` / ``array.array``) avoid MessagePack
+inlining, while ``msgpack.unpackb(..., ext_hook=...)`` reconstructs non-native
+types in a single Cython pass with zero Python traversal over native lists,
+dicts, and scalars.
 """
 
 from __future__ import annotations
 
+import array
 import ctypes
 import dataclasses
 import math
 import struct
 import threading
+import warnings
 from collections import OrderedDict
 from collections.abc import Callable
+from enum import IntEnum
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 import msgpack
@@ -112,21 +125,729 @@ class EncodedFrame:
         self.release()
 
 
-class BinaryFrameCodec:
-    """Encode and decode nested Python payloads with zero-copy tensor slabs.
+class _BlobSlabWriter:
+    """Shared trailing raw-byte slab writer used by both ``RLF1`` and ``RLS1`` sinks."""
 
-    Nested ``torch.Tensor`` and ``numpy.ndarray`` leaves are replaced with
-    lightweight descriptors in a MessagePack header, and their raw bytes are
-    appended directly after the header. Custom Python leaves fall back
-    automatically to leaf-level pickle without serializing sibling tensors.
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        base_owners: list[Any],
+        bulk_threshold: int,
+    ) -> None:
+        self._codec = codec
+        self._base_owners = base_owners
+        self._bulk_threshold = bulk_threshold
+        self.data_chunks: list[bytes | memoryview] = []
+        self.owners: list[Any] = list(base_owners)
+        self.cursor = 0
+
+    def reset(self) -> None:
+        """Reset accumulated raw chunks before a bigint-overflow retry."""
+        self.data_chunks.clear()
+        self.owners[:] = self._base_owners
+        self.cursor = 0
+
+    def append(self, mv: memoryview, owner: Any) -> tuple[int, int, int, str]:
+        """Append ``mv`` (optionally compressed) and return its slab slice descriptor."""
+        raw_len = len(mv)
+        if raw_len == 0:
+            return self.cursor, 0, 0, "none"
+        if (
+            self._codec.compression != "none"
+            and raw_len >= self._codec.min_compress_bytes
+        ):
+            comp_chunk, comp_owner = self._codec._compress(mv, owner)
+            if len(comp_chunk) < raw_len:
+                offset = self.cursor
+                self.data_chunks.append(comp_chunk)
+                if comp_owner is not None:
+                    self.owners.append(comp_owner)
+                self.cursor += len(comp_chunk)
+                return offset, len(comp_chunk), raw_len, self._codec.compression
+        offset = self.cursor
+        self.data_chunks.append(mv)
+        self.owners.append(owner)
+        self.cursor += raw_len
+        return offset, raw_len, raw_len, "none"
+
+    def encode_bytes(self, obj: bytes) -> msgpack.ExtType:
+        mv = memoryview(obj).cast("B")
+        offset, stored_nbytes, raw_nbytes, codec_name = self.append(mv, obj)
+        return msgpack.ExtType(
+            self._codec._ExtCode.BYTES,
+            msgpack.packb(
+                (offset, stored_nbytes, raw_nbytes, codec_name), use_bin_type=True
+            ),
+        )
+
+    def encode_bytearray(self, obj: bytearray) -> msgpack.ExtType:
+        if self._bulk_threshold > 0 and len(obj) >= self._bulk_threshold:
+            mv = memoryview(obj).cast("B")
+            offset, stored_nbytes, raw_nbytes, codec_name = self.append(mv, obj)
+            return msgpack.ExtType(
+                self._codec._ExtCode.BYTEARRAY,
+                msgpack.packb(
+                    (1, offset, stored_nbytes, raw_nbytes, codec_name),
+                    use_bin_type=True,
+                ),
+            )
+        return msgpack.ExtType(
+            self._codec._ExtCode.BYTEARRAY,
+            msgpack.packb((0, bytes(obj)), use_bin_type=True),
+        )
+
+    def encode_memoryview(self, obj: memoryview) -> msgpack.ExtType:
+        mv, owned = self._codec._as_byte_view(obj)
+        if self._bulk_threshold > 0 and len(mv) >= self._bulk_threshold:
+            offset, stored_nbytes, raw_nbytes, codec_name = self.append(
+                mv, (obj, mv) if owned else obj
+            )
+            return msgpack.ExtType(
+                self._codec._ExtCode.MEMORYVIEW,
+                msgpack.packb(
+                    (1, offset, stored_nbytes, raw_nbytes, codec_name),
+                    use_bin_type=True,
+                ),
+            )
+        try:
+            raw = bytes(mv)
+        finally:
+            if owned:
+                mv.release()
+        return msgpack.ExtType(
+            self._codec._ExtCode.MEMORYVIEW,
+            msgpack.packb((0, raw), use_bin_type=True),
+        )
+
+    def encode_array(self, obj: array.array) -> msgpack.ExtType:
+        mv, owned = self._codec._as_byte_view(obj)
+        if self._bulk_threshold > 0 and len(mv) >= self._bulk_threshold:
+            offset, stored_nbytes, raw_nbytes, codec_name = self.append(
+                mv, (obj, mv) if owned else obj
+            )
+            return msgpack.ExtType(
+                self._codec._ExtCode.ARRAY,
+                msgpack.packb(
+                    (obj.typecode, 1, offset, stored_nbytes, raw_nbytes, codec_name),
+                    use_bin_type=True,
+                ),
+            )
+        if owned:
+            mv.release()
+        return msgpack.ExtType(
+            self._codec._ExtCode.ARRAY,
+            msgpack.packb((obj.typecode, 0, obj.tobytes()), use_bin_type=True),
+        )
+
+
+class _BlobSlabReader:
+    """Shared trailing raw-byte slab reader used by both ``RLF1`` and ``RLS1`` sources."""
+
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        raw_mv: memoryview,
+        data_base: int,
+        payload_len: int,
+    ) -> None:
+        self._codec = codec
+        self.raw_mv = raw_mv
+        self.data_base = data_base
+        self.payload_len = payload_len
+
+    def validate_slice(
+        self, offset: Any, stored_nbytes: Any, raw_nbytes: Any, codec_name: Any
+    ) -> tuple[int, int, int, str]:
+        if (
+            not isinstance(offset, int)
+            or isinstance(offset, bool)
+            or not isinstance(stored_nbytes, int)
+            or isinstance(stored_nbytes, bool)
+            or not isinstance(raw_nbytes, int)
+            or isinstance(raw_nbytes, bool)
+            or not isinstance(codec_name, str)
+            or offset < 0
+            or stored_nbytes < 0
+            or raw_nbytes < 0
+            or raw_nbytes > self._codec.max_decompressed_bytes
+            or offset + stored_nbytes > self.payload_len
+        ):
+            raise ValueError(
+                f"Binary frame slice (offset={offset!r}, stored_nbytes={stored_nbytes!r}, "
+                f"raw_nbytes={raw_nbytes!r}) out of bounds for payload size {self.payload_len}."
+            )
+        if codec_name == "none" and raw_nbytes != stored_nbytes:
+            raise ValueError(
+                f"Uncompressed frame mismatch: raw_nbytes={raw_nbytes} "
+                f"!= stored nbytes={stored_nbytes}."
+            )
+        return offset, stored_nbytes, raw_nbytes, codec_name
+
+    def _decompress_view(
+        self, view: memoryview, codec_name: str, raw_nbytes: int
+    ) -> bytes | bytearray:
+        if _torch is not None and self._codec._get_native_codec(codec_name) is not None:
+            dst_u8 = self._codec._decompress_to_u8_tensor(
+                view, None, codec_name, raw_nbytes
+            )
+            if _np is not None:
+                return dst_u8.numpy().tobytes()
+            _, mv = self._codec.tensor_to_byte_view(dst_u8)
+            try:
+                return bytes(mv)
+            finally:
+                mv.release()
+        return self._codec._decompress_to_bytes(view, codec_name, raw_nbytes)
+
+    def _read_owned_bytes(
+        self, offset: Any, stored_nbytes: Any, raw_nbytes: Any, codec_name: Any
+    ) -> bytes:
+        offset, stored_nbytes, raw_nbytes, codec_name = self.validate_slice(
+            offset, stored_nbytes, raw_nbytes, codec_name
+        )
+        if raw_nbytes == 0:
+            return b""
+        abs_offset = self.data_base + offset
+        view = self.raw_mv[abs_offset : abs_offset + stored_nbytes]
+        try:
+            if codec_name == "none":
+                return bytes(view)
+            raw = self._decompress_view(view, codec_name, raw_nbytes)
+            return raw if isinstance(raw, bytes) else bytes(raw)
+        finally:
+            view.release()
+
+    def _read_owned_bytearray(
+        self, offset: Any, stored_nbytes: Any, raw_nbytes: Any, codec_name: Any
+    ) -> bytearray:
+        offset, stored_nbytes, raw_nbytes, codec_name = self.validate_slice(
+            offset, stored_nbytes, raw_nbytes, codec_name
+        )
+        if raw_nbytes == 0:
+            return bytearray()
+        abs_offset = self.data_base + offset
+        view = self.raw_mv[abs_offset : abs_offset + stored_nbytes]
+        try:
+            if codec_name == "none":
+                return bytearray(view)
+            raw = self._decompress_view(view, codec_name, raw_nbytes)
+            return raw if isinstance(raw, bytearray) else bytearray(raw)
+        finally:
+            view.release()
+
+    def decode_bytes(self, data: bytes) -> bytes:
+        offset, stored_nbytes, raw_nbytes, codec_name = msgpack.unpackb(data, raw=False)
+        return self._read_owned_bytes(offset, stored_nbytes, raw_nbytes, codec_name)
+
+    def decode_bytearray(self, data: bytes) -> bytearray:
+        spec = msgpack.unpackb(data, raw=False)
+        if spec[0] == 0:
+            return bytearray(spec[1])
+        return self._read_owned_bytearray(spec[1], spec[2], spec[3], spec[4])
+
+    def decode_memoryview(self, data: bytes) -> bytes:
+        spec = msgpack.unpackb(data, raw=False)
+        if spec[0] == 0:
+            return bytes(spec[1])
+        return self._read_owned_bytes(spec[1], spec[2], spec[3], spec[4])
+
+    def decode_array(self, data: bytes) -> array.array:
+        spec = msgpack.unpackb(data, raw=False)
+        typecode = str(spec[0])
+        out = array.array(typecode)
+        if spec[1] == 0:
+            out.frombytes(spec[2])
+            return out
+        offset, stored_nbytes, raw_nbytes, codec_name = self.validate_slice(
+            spec[2], spec[3], spec[4], spec[5]
+        )
+        if raw_nbytes == 0:
+            return out
+        abs_offset = self.data_base + offset
+        view = self.raw_mv[abs_offset : abs_offset + stored_nbytes]
+        try:
+            if codec_name == "none":
+                out.frombytes(view)
+            else:
+                out.frombytes(self._decompress_view(view, codec_name, raw_nbytes))
+        finally:
+            view.release()
+        return out
+
+
+class _FrameBlobSink:
+    """RLF1 blob sink appending tensors and bulk buffers into one trailing slab."""
+
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        strict: bool,
+        staged_d2h: dict[int, tuple[Any, memoryview]],
+        d2h_owners: list[Any],
+        bulk_threshold: int,
+    ) -> None:
+        self._codec = codec
+        self._strict = strict
+        self._staged_d2h = staged_d2h
+        self.slab = _BlobSlabWriter(
+            codec, base_owners=d2h_owners, bulk_threshold=bulk_threshold
+        )
+
+    def reset(self) -> None:
+        """Reset accumulated frame blobs before a bigint-overflow retry."""
+        self.slab.reset()
+
+    def encode_tensor(self, obj: torch.Tensor) -> msgpack.ExtType:
+        if self._strict and (obj.device.type != "cpu" or obj.requires_grad):
+            raise TypeError(
+                "BinaryFrameCodec(strict_types=True) rejects non-CPU or "
+                "requires_grad tensors to preserve device and autograd metadata."
+            )
+        dtype_name = self._codec.dtype_to_wire_name(obj.dtype)
+        staged_hit = self._staged_d2h.get(id(obj))
+        if staged_hit is not None:
+            owner, mv = staged_hit
+        else:
+            owner, mv = self._codec.tensor_to_byte_view(obj)
+        offset, stored_nbytes, raw_nbytes, codec_name = self.slab.append(mv, owner)
+        return msgpack.ExtType(
+            self._codec._ExtCode.TENSOR,
+            msgpack.packb(
+                (
+                    dtype_name,
+                    list(obj.shape),
+                    offset,
+                    stored_nbytes,
+                    raw_nbytes,
+                    codec_name,
+                ),
+                use_bin_type=True,
+            ),
+        )
+
+    def encode_ndarray(self, obj: np.ndarray) -> msgpack.ExtType:
+        if obj.dtype.hasobject:
+            if self._strict:
+                raise TypeError(
+                    "BinaryFrameCodec(strict_types=True) rejects object-dtype NumPy arrays."
+                )
+            return msgpack.ExtType(
+                self._codec._ExtCode.PKL, self._codec._pickle_leaf(obj)
+            )
+        orig_shape = list(obj.shape)
+        arr = _np.ascontiguousarray(obj)
+        mv = (
+            memoryview(b"")
+            if arr.nbytes == 0
+            else memoryview(arr.reshape(-1)).cast("B")
+        )
+        offset, stored_nbytes, raw_nbytes, codec_name = self.slab.append(mv, arr)
+        return msgpack.ExtType(
+            self._codec._ExtCode.NDARRAY,
+            msgpack.packb(
+                (
+                    self._codec._encode_numpy_dtype(obj.dtype),
+                    orig_shape,
+                    offset,
+                    stored_nbytes,
+                    raw_nbytes,
+                    codec_name,
+                ),
+                use_bin_type=True,
+            ),
+        )
+
+    def encode_bytes(self, obj: bytes) -> msgpack.ExtType:
+        return self.slab.encode_bytes(obj)
+
+    def encode_bytearray(self, obj: bytearray) -> msgpack.ExtType:
+        return self.slab.encode_bytearray(obj)
+
+    def encode_memoryview(self, obj: memoryview) -> msgpack.ExtType:
+        return self.slab.encode_memoryview(obj)
+
+    def encode_array(self, obj: array.array) -> msgpack.ExtType:
+        return self.slab.encode_array(obj)
+
+
+class _FrameBlobSource:
+    """RLF1 blob source reading tensors and bulk buffers from a frame view."""
+
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        raw_mv: memoryview,
+        raw_tensor: Any,
+        writable_buf: Any,
+        data_base: int,
+        payload_len: int,
+    ) -> None:
+        self._codec = codec
+        self._raw_tensor = raw_tensor
+        self._writable_buf = writable_buf
+        self._writable_base_offset = data_base if writable_buf is not None else 0
+        self.slab = _BlobSlabReader(
+            codec, raw_mv=raw_mv, data_base=data_base, payload_len=payload_len
+        )
+
+    def _ensure_writable_payload(self) -> tuple[Any, int]:
+        """Materialize a writable payload buffer lazily only for uncompressed tensor views."""
+        if self._writable_buf is None:
+            payload_mv = self.slab.raw_mv[self.slab.data_base :]
+            try:
+                self._writable_buf = bytearray(payload_mv)
+            finally:
+                payload_mv.release()
+            self._writable_base_offset = 0
+        return self._writable_buf, self._writable_base_offset
+
+    def decode_tensor(self, data: bytes) -> torch.Tensor:
+        torch_mod = self._codec._require_torch("decode torch.Tensor payload")
+        dtype_name, shape, offset, stored_nbytes, raw_nbytes, codec_name = (
+            msgpack.unpackb(data, raw=False)
+        )
+        dtype = self._codec.wire_name_to_dtype(dtype_name)
+        offset, stored_nbytes, raw_nbytes, codec_name = self.slab.validate_slice(
+            offset, stored_nbytes, raw_nbytes, codec_name
+        )
+        valid_shape = self._codec._validate_shape_and_nbytes(
+            shape, dtype.itemsize, raw_nbytes
+        )
+        if raw_nbytes == 0:
+            return torch_mod.empty(valid_shape, dtype=dtype)
+        abs_offset = self.slab.data_base + offset
+        if codec_name == "none":
+            if self._raw_tensor is not None:
+                raw_slice = self._raw_tensor[abs_offset : abs_offset + raw_nbytes]
+                if abs_offset % dtype.itemsize != 0:
+                    raw_slice = raw_slice.clone()
+                return raw_slice.view(dtype).reshape(valid_shape)
+            writable_buf, base = self._ensure_writable_payload()
+            return self._codec.tensor_from_buffer(
+                writable_buf,
+                dtype=dtype,
+                shape=valid_shape,
+                offset=base + offset,
+                nbytes=raw_nbytes,
+            )
+        src_u8 = (
+            self._raw_tensor[abs_offset : abs_offset + stored_nbytes]
+            if self._raw_tensor is not None
+            else None
+        )
+        comp_mv = self.slab.raw_mv[abs_offset : abs_offset + stored_nbytes]
+        try:
+            dst_u8 = self._codec._decompress_to_u8_tensor(
+                comp_mv,
+                src_u8,
+                codec_name,
+                raw_nbytes,
+            )
+        finally:
+            comp_mv.release()
+        return dst_u8.view(dtype).reshape(valid_shape)
+
+    def decode_ndarray(self, data: bytes) -> np.ndarray:
+        np_mod = self._codec._require_numpy("decode numpy.ndarray payload")
+        dtype_spec, shape, offset, stored_nbytes, raw_nbytes, codec_name = (
+            msgpack.unpackb(data, raw=False)
+        )
+        dtype = self._codec._decode_numpy_dtype(dtype_spec)
+        if dtype.hasobject or dtype.itemsize <= 0:
+            raise ValueError(f"Refusing unsupported ndarray dtype {dtype_spec!r}.")
+        offset, stored_nbytes, raw_nbytes, codec_name = self.slab.validate_slice(
+            offset, stored_nbytes, raw_nbytes, codec_name
+        )
+        valid_shape = self._codec._validate_shape_and_nbytes(
+            shape, dtype.itemsize, raw_nbytes
+        )
+        if raw_nbytes == 0:
+            return np_mod.empty(valid_shape, dtype=dtype)
+        abs_offset = self.slab.data_base + offset
+        count = raw_nbytes // dtype.itemsize
+        if codec_name == "none":
+            if self._raw_tensor is not None:
+                return np_mod.frombuffer(
+                    self._raw_tensor[abs_offset : abs_offset + raw_nbytes].numpy(),
+                    dtype=dtype,
+                    count=count,
+                    offset=0,
+                ).reshape(valid_shape)
+            writable_buf, base = self._ensure_writable_payload()
+            return np_mod.frombuffer(
+                writable_buf,
+                dtype=dtype,
+                count=count,
+                offset=base + offset,
+            ).reshape(valid_shape)
+        comp_mv = self.slab.raw_mv[abs_offset : abs_offset + stored_nbytes]
+        try:
+            if _torch is not None:
+                src_u8 = (
+                    self._raw_tensor[abs_offset : abs_offset + stored_nbytes]
+                    if self._raw_tensor is not None
+                    else None
+                )
+                dst_u8 = self._codec._decompress_to_u8_tensor(
+                    comp_mv,
+                    src_u8,
+                    codec_name,
+                    raw_nbytes,
+                )
+                return np_mod.frombuffer(
+                    memoryview(dst_u8.numpy()).cast("B"),
+                    dtype=dtype,
+                    count=count,
+                    offset=0,
+                ).reshape(valid_shape)
+            raw_bytes = self._codec._decompress_to_bytes(
+                comp_mv,
+                codec_name,
+                raw_nbytes,
+            )
+            return np_mod.frombuffer(
+                raw_bytes,
+                dtype=dtype,
+                count=count,
+                offset=0,
+            ).reshape(valid_shape)
+        finally:
+            comp_mv.release()
+
+    def decode_bytes(self, data: bytes) -> bytes:
+        return self.slab.decode_bytes(data)
+
+    def decode_bytearray(self, data: bytes) -> bytearray:
+        return self.slab.decode_bytearray(data)
+
+    def decode_memoryview(self, data: bytes) -> bytes:
+        return self.slab.decode_memoryview(data)
+
+    def decode_array(self, data: bytes) -> array.array:
+        return self.slab.decode_array(data)
+
+
+class _SplitBlobSink:
+    """RLS1 blob sink routing tensors to dual planes and bulk bytes to the trailing slab."""
+
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        torch_mod: Any,
+        small_accel_inline_bytes: int,
+        require_contiguous: bool,
+        bulk_threshold: int,
+    ) -> None:
+        self._codec = codec
+        self._torch = torch_mod
+        self._small_accel_inline_bytes = small_accel_inline_bytes
+        self._require_contiguous = require_contiguous
+        self.cpu_tensors: list[torch.Tensor] = []
+        self.accel_tensors: list[torch.Tensor] = []
+        self.slab = _BlobSlabWriter(
+            codec, base_owners=[], bulk_threshold=bulk_threshold
+        )
+
+    def reset(self) -> None:
+        """Reset split tensor lists and raw slab chunks before a bigint-overflow retry."""
+        self.cpu_tensors.clear()
+        self.accel_tensors.clear()
+        self.slab.reset()
+
+    def encode_tensor(self, obj: torch.Tensor) -> msgpack.ExtType:
+        if self._require_contiguous and not obj.is_contiguous():
+            raise ValueError(
+                "All tensors must be contiguous when using P2P communication. "
+                "Call .contiguous() before sending."
+            )
+        base = obj.detach().resolve_conj().resolve_neg()
+        contig = base if self._require_contiguous else base.contiguous()
+        dtype_name = self._codec.dtype_to_wire_name(contig.dtype)
+        shape = list(contig.shape)
+        if contig.device.type == "cpu":
+            idx = len(self.cpu_tensors)
+            self.cpu_tensors.append(contig)
+            return msgpack.ExtType(
+                self._codec._ExtCode.TENSOR,
+                msgpack.packb((0, idx, dtype_name, shape, None), use_bin_type=True),
+            )
+        nbytes = contig.numel() * contig.element_size()
+        if (
+            self._small_accel_inline_bytes > 0
+            and nbytes < self._small_accel_inline_bytes
+        ):
+            idx = len(self.cpu_tensors)
+            self.cpu_tensors.append(contig.cpu().contiguous())
+            return msgpack.ExtType(
+                self._codec._ExtCode.TENSOR,
+                msgpack.packb(
+                    (0, idx, dtype_name, shape, str(contig.device)), use_bin_type=True
+                ),
+            )
+        idx = len(self.accel_tensors)
+        self.accel_tensors.append(contig)
+        return msgpack.ExtType(
+            self._codec._ExtCode.TENSOR,
+            msgpack.packb(
+                (1, idx, dtype_name, shape, str(contig.device)), use_bin_type=True
+            ),
+        )
+
+    def encode_ndarray(self, obj: np.ndarray) -> msgpack.ExtType:
+        if obj.dtype.hasobject:
+            return msgpack.ExtType(
+                self._codec._ExtCode.PKL, self._codec._pickle_leaf(obj)
+            )
+        orig_shape = list(obj.shape)
+        arr = _np.ascontiguousarray(obj)
+        if arr.nbytes == 0:
+            byte_tensor = self._torch.empty((0,), dtype=self._torch.uint8)
+        else:
+            writable = arr if arr.flags.writeable else arr.copy()
+            byte_arr = _np.frombuffer(writable.data, dtype=_np.uint8)
+            byte_tensor = self._torch.from_numpy(byte_arr)
+        idx = len(self.cpu_tensors)
+        self.cpu_tensors.append(byte_tensor)
+        return msgpack.ExtType(
+            self._codec._ExtCode.NDARRAY,
+            msgpack.packb(
+                (idx, self._codec._encode_numpy_dtype(obj.dtype), orig_shape),
+                use_bin_type=True,
+            ),
+        )
+
+    def encode_bytes(self, obj: bytes) -> msgpack.ExtType:
+        return self.slab.encode_bytes(obj)
+
+    def encode_bytearray(self, obj: bytearray) -> msgpack.ExtType:
+        return self.slab.encode_bytearray(obj)
+
+    def encode_memoryview(self, obj: memoryview) -> msgpack.ExtType:
+        return self.slab.encode_memoryview(obj)
+
+    def encode_array(self, obj: array.array) -> msgpack.ExtType:
+        return self.slab.encode_array(obj)
+
+
+class _SplitBlobSource:
+    """RLS1 blob source restoring tensors by slot and bulk buffers from the trailing slab."""
+
+    def __init__(
+        self,
+        codec: BinaryFrameCodec,
+        *,
+        raw_mv: memoryview,
+        data_base: int,
+        payload_len: int,
+        cpu_tensors: list[torch.Tensor],
+        accel_tensors: list[torch.Tensor],
+        target_accel_device: torch.device | str | Callable[[], torch.device] | None,
+    ) -> None:
+        self._codec = codec
+        self._cpu_tensors = cpu_tensors
+        self._accel_tensors = accel_tensors
+        self._target_accel_device = target_accel_device
+        self._resolved_accel_device: torch.device | str | None = None
+        self._accel_device_resolved = False
+        self.moved_accel_device: torch.device | None = None
+        self.slab = _BlobSlabReader(
+            codec, raw_mv=raw_mv, data_base=data_base, payload_len=payload_len
+        )
+
+    def _get_target_accel_device(self) -> torch.device | str | None:
+        if not self._accel_device_resolved:
+            self._resolved_accel_device = (
+                self._target_accel_device()
+                if callable(self._target_accel_device)
+                else self._target_accel_device
+            )
+            self._accel_device_resolved = True
+        return self._resolved_accel_device
+
+    def decode_tensor(self, data: bytes) -> torch.Tensor:
+        is_accel, idx, _dtype_name, _shape, dev_str = msgpack.unpackb(data, raw=False)
+        if is_accel:
+            return self._accel_tensors[int(idx)]
+        t = self._cpu_tensors[int(idx)]
+        if dev_str is not None and self._target_accel_device is not None:
+            target_dev = self._get_target_accel_device()
+            if target_dev is not None:
+                t = t.to(target_dev, non_blocking=True)
+                if t.device.type != "cpu":
+                    self.moved_accel_device = t.device
+        return t
+
+    def decode_ndarray(self, data: bytes) -> np.ndarray:
+        np_mod = self._codec._require_numpy("reassemble numpy.ndarray payload")
+        idx, dtype_spec, shape_list = msgpack.unpackb(data, raw=False)
+        t = self._cpu_tensors[int(idx)]
+        target_dtype = self._codec._decode_numpy_dtype(dtype_spec)
+        shape = tuple(int(d) for d in shape_list)
+        if t.numel() == 0:
+            return np_mod.empty(shape, dtype=target_dtype)
+        arr = t.numpy()
+        if arr.dtype != target_dtype:
+            arr = arr.view(target_dtype)
+        return arr.reshape(shape)
+
+    def decode_bytes(self, data: bytes) -> bytes:
+        return self.slab.decode_bytes(data)
+
+    def decode_bytearray(self, data: bytes) -> bytearray:
+        return self.slab.decode_bytearray(data)
+
+    def decode_memoryview(self, data: bytes) -> bytes:
+        return self.slab.decode_memoryview(data)
+
+    def decode_array(self, data: bytes) -> array.array:
+        return self.slab.decode_array(data)
+
+
+class BinaryFrameCodec:
+    """Encode and decode nested Python payloads with zero-copy bulk buffer slabs.
+
+    Both single-stream ``RLF1`` frames (HTTP/WS/metadata) and dual-plane
+    ``RLS1`` split skeletons (``Connection``/``Channel``/``broadcast``) share
+    the same single-pass ``ExtType`` encoder/decoder and unified bulk buffer
+    abstraction (``torch.Tensor``, ``numpy.ndarray``, and large ``bytes`` /
+    ``bytearray`` / ``memoryview`` / ``array.array``).
     """
+
+    class _ExtCode(IntEnum):
+        """MessagePack ``ExtType`` wire codes shared by ``RLF1`` and ``RLS1``."""
+
+        TENSOR = 1
+        NDARRAY = 2
+        BYTES = 3
+        BYTEARRAY = 4
+        MEMORYVIEW = 5
+        ARRAY = 6
+        TUPLE = 7
+        SET = 8
+        ODICT = 9
+        KV_DICT = 10
+        DTYPE = 11
+        SIZE = 12
+        BIGINT = 13
+        DATACLASS = 14
+        PKL = 15
 
     CONTENT_TYPE: ClassVar[str] = "application/x-rlinf-frame"
     _FRAME_MAGIC: ClassVar[bytes] = b"RLF1"
+    _SPLIT_MAGIC: ClassVar[bytes] = b"RLS1"
     _PREFIX_STRUCT: ClassVar[struct.Struct] = struct.Struct("<4sI")
-    _MARKER_KEY: ClassVar[str] = "__rlf__"
-    _MARKER_BYTES: ClassVar[bytes] = b"__rlf__"
-    _FAST_SCALARS: ClassVar[frozenset[type]] = frozenset(
+    _DEFAULT_BULK_BYTES_THRESHOLD: ClassVar[int] = 64 * 1024
+    # Scalar fast-path sets: exclude ``bytes`` from value fast paths so large
+    # bytes blobs (>= bulk_bytes_threshold) route through the Bulk Buffer sink.
+    _FAST_SCALARS_NO_BYTES: ClassVar[frozenset[type]] = frozenset(
+        (int, float, str, bool, type(None))
+    )
+    _FAST_SCALARS_WITH_BYTES: ClassVar[frozenset[type]] = frozenset(
         (int, float, str, bytes, bool, type(None))
     )
     _FAST_SCALAR_KEYS: ClassVar[frozenset[type]] = frozenset(
@@ -405,6 +1126,29 @@ class BinaryFrameCodec:
             elif callable(getattr(mod, "synchronize", None)):
                 mod.synchronize(device)
 
+    @staticmethod
+    def _as_byte_view(buf: Any) -> tuple[memoryview, bool]:
+        """Return a contiguous 1D byte ``memoryview`` and whether this call created it."""
+        if isinstance(buf, memoryview):
+            if buf.nbytes == 0:
+                return memoryview(b""), True
+            if buf.ndim == 1 and buf.format == "B" and buf.c_contiguous:
+                return buf, False
+            if buf.c_contiguous:
+                return buf.cast("B"), True
+            return memoryview(buf.tobytes()), True
+        mv = memoryview(buf)
+        if mv.nbytes == 0:
+            mv.release()
+            return memoryview(b""), True
+        if mv.ndim == 1 and mv.format == "B" and mv.c_contiguous:
+            return mv, True
+        try:
+            casted = mv.cast("B") if mv.c_contiguous else memoryview(mv.tobytes())
+        finally:
+            mv.release()
+        return casted, True
+
     def __init__(
         self,
         compression: CompressionCodec = "none",
@@ -420,15 +1164,14 @@ class BinaryFrameCodec:
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             min_compress_bytes: Minimum raw byte size before applying
-                compression to a tensor or array buffer.
-            max_decompressed_bytes: Maximum allowed raw tensor/array payload
+                compression to a tensor or bulk buffer.
+            max_decompressed_bytes: Maximum allowed raw tensor/bulk payload
                 size in bytes during decoding.
             d2h_ring_bytes: Capacity of the lazily allocated pinned host
                 staging ring used to batch accelerator-to-host tensor copies.
             strict_types: When ``True``, only encode exact built-in container
-                and scalar types plus CPU tensors without autograd state so
-                callers that fall back to pickle preserve subclasses, device
-                placement, and ``requires_grad``.
+                and scalar types plus CPU tensors without autograd state, and
+                refuse dataclass/pickle extension frames on decode.
 
         Raises:
             ValueError: If ``compression`` is invalid or size bounds are
@@ -452,6 +1195,7 @@ class BinaryFrameCodec:
         self.min_compress_bytes = min_compress_bytes
         self.max_decompressed_bytes = max_decompressed_bytes
         self.strict_types = strict_types
+        self._bulk_bytes_threshold = self._DEFAULT_BULK_BYTES_THRESHOLD
         self._d2h_ring_bytes = d2h_ring_bytes
         self._d2h_ring: StagingRingBuffer | None = None
         self._native_codecs: dict[str, Any | None] = {}
@@ -475,7 +1219,7 @@ class BinaryFrameCodec:
         if _torch is None:
             return {}, []
         torch_mod = _torch
-        fast_scalars = self._FAST_SCALARS
+        fast_scalars = self._FAST_SCALARS_WITH_BYTES
         _type = type
         if _type(payload) in fast_scalars:
             return {}, []
@@ -588,68 +1332,35 @@ class BinaryFrameCodec:
 
         return staged, extra_owners
 
-    def encode_chunks(
+    # ------------------------------------------------------------------
+    # Unified single-engine tree encoder and ExtType decoder
+    # ------------------------------------------------------------------
+
+    def _pack_tree(
         self,
         payload: Any,
-    ) -> tuple[list[bytes | memoryview], int, list[Any]]:
-        """Encode ``payload`` into gather-write chunks without concatenating tensors.
-
-        Tensors and NumPy arrays are placed directly into raw payload chunks,
-        primitives and dataclasses/structs encode in MessagePack, and unknown
-        custom Python leaves fall back to leaf-level pickle (unless
-        ``strict_types=True``).
-
-        Args:
-            payload: Nested Python object containing primitives, containers,
-                dataclasses, ``torch.Tensor``, ``numpy.ndarray``, or picklable
-                leaves.
-
-        Returns:
-            Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
-            remain alive until all ``memoryview`` chunks have been transmitted.
-        """
-        # Stage 1: Batch-copy any accelerator tensors into pinned host memory
-        # up front so encode pays at most one stream sync per device.
-        data_chunks: list[bytes | memoryview] = []
-        if self.strict_types:
-            staged_d2h: dict[int, tuple[Any, memoryview]] = {}
-            d2h_owners: list[Any] = []
-        else:
-            staged_d2h, d2h_owners = self._stage_device_tensors(payload)
-        owners: list[Any] = list(d2h_owners)
-        cursor = 0
-
-        # Stage 2: Append raw (or LZ4/Zstd-compressed) tensor/array byte views
-        # into gather-write chunks without copying or concatenating buffers.
-        def _append_blob(
-            mv: memoryview,
-            owner: Any,
-        ) -> tuple[int, int, str]:
-            nonlocal cursor
-            raw_len = len(mv)
-            if raw_len == 0:
-                return cursor, 0, "none"
-            if self.compression != "none" and raw_len >= self.min_compress_bytes:
-                comp_chunk, comp_owner = self._compress(mv, owner)
-                if len(comp_chunk) < raw_len:
-                    offset = cursor
-                    data_chunks.append(comp_chunk)
-                    if comp_owner is not None:
-                        owners.append(comp_owner)
-                    cursor += len(comp_chunk)
-                    return offset, len(comp_chunk), self.compression
-            offset = cursor
-            data_chunks.append(mv)
-            owners.append(owner)
-            cursor += raw_len
-            return offset, raw_len, "none"
-
-        strict = self.strict_types
+        *,
+        sink: _FrameBlobSink | _SplitBlobSink,
+        strict: bool,
+    ) -> bytes:
+        """Encode ``payload`` into MessagePack bytes using ``sink`` for bulk buffers."""
+        fast_scalars = (
+            self._FAST_SCALARS_WITH_BYTES
+            if self._bulk_bytes_threshold == 0
+            else self._FAST_SCALARS_NO_BYTES
+        )
+        fast_scalar_keys = self._FAST_SCALAR_KEYS
+        bulk_threshold = self._bulk_bytes_threshold
+        _type = type
+        _pack = msgpack.packb
+        _ext = msgpack.ExtType
+        _code = self._ExtCode
+        check_bigint = False
 
         def _is_scalar_key(key: Any) -> bool:
             if key is None:
                 return True
-            ktype = type(key)
+            ktype = _type(key)
             if strict:
                 if ktype in (str, bytes, bool):
                     return True
@@ -667,59 +1378,45 @@ class BinaryFrameCodec:
                 return obj
             if (
                 not check_bigint
-                and type(obj) is dict
+                and _type(obj) is dict
                 and set(map(_type, obj.keys())) <= fast_scalar_keys
             ):
-                if marker_key not in obj:
-                    if set(map(_type, obj.values())) <= fast_scalars:
-                        return obj
-                    return {k: _transform(v) for k, v in obj.items()}
-                return {
-                    marker_key: "dict",
-                    "v": {k: _transform(v) for k, v in obj.items()},
-                }
+                if set(map(_type, obj.values())) <= fast_scalars:
+                    return obj
+                return {k: _walk(v) for k, v in obj.items()}
             if all(_is_scalar_key(k) for k in obj.keys()):
-                out: dict[Any, Any] = {}
-                escaped = False
-                for k, v in obj.items():
-                    if k == marker_key:
-                        escaped = True
-                    out[k] = _transform(v)
-                if escaped:
-                    return {marker_key: "dict", "v": out}
-                return out
+                return {k: _walk(v) for k, v in obj.items()}
             if strict:
                 raise TypeError(
                     "BinaryFrameCodec(strict_types=True) rejects non-scalar dict keys."
                 )
-            return {
-                marker_key: "kv_dict",
-                "items": [[_transform(k), _transform(v)] for k, v in obj.items()],
-            }
+            return _ext(
+                _code.KV_DICT,
+                _pack(
+                    [[_walk(k), _walk(v)] for k, v in obj.items()], use_bin_type=True
+                ),
+            )
 
-        marker_key = self._MARKER_KEY
-        fast_scalars = self._FAST_SCALARS
-        fast_scalar_keys = self._FAST_SCALAR_KEYS
-        _type = type
-        check_bigint = False
-
-        # Stage 3: Walk the payload tree, replacing tensors/ndarrays with
-        # offset descriptors into data_chunks and encoding special types with
-        # reserved "__rlf__" markers. Pure-scalar containers bypass recursion.
-        def _transform(obj: Any) -> Any:
+        def _walk(obj: Any) -> Any:
             obj_type = _type(obj)
             if not check_bigint and obj_type in fast_scalars:
                 return obj
             if obj is None:
                 return None
-            if obj_type in (bool, float, str, bytes) or (
-                not strict and isinstance(obj, (bool, float, str, bytes))
+            if obj_type is bytes or (not strict and isinstance(obj, bytes)):
+                if bulk_threshold > 0 and len(obj) >= bulk_threshold:
+                    return sink.encode_bytes(
+                        bytes(obj) if obj_type is not bytes else obj
+                    )
+                return bytes(obj) if obj_type is not bytes else obj
+            if obj_type in (bool, float, str) or (
+                not strict and isinstance(obj, (bool, float, str))
             ):
                 return obj
             if obj_type is int or (not strict and isinstance(obj, int)):
                 if -(1 << 63) <= obj < (1 << 64):
                     return obj
-                return {marker_key: "bigint", "v": str(obj)}
+                return _ext(_code.BIGINT, str(obj).encode("ascii"))
             if obj_type is list:
                 n = len(obj)
                 if n == 0:
@@ -733,145 +1430,227 @@ class BinaryFrameCodec:
                         return obj
                     if n > 4 and set(map(_type, obj)) <= fast_scalars:
                         return obj
-                return [_transform(v) for v in obj]
+                return [_walk(v) for v in obj]
             if obj_type is dict:
                 return _encode_dict(obj)
             if _np is not None and not strict and isinstance(obj, _np.generic):
                 return obj.item()
-            # Tensors: reuse pre-staged D2H view or zero-copy CPU byte view.
             if _torch is not None and (
                 obj_type is _torch.Tensor
                 or (not strict and isinstance(obj, _torch.Tensor))
             ):
-                if strict and (obj.device.type != "cpu" or obj.requires_grad):
-                    raise TypeError(
-                        "BinaryFrameCodec(strict_types=True) rejects non-CPU or "
-                        "requires_grad tensors to preserve device and autograd metadata."
-                    )
-                dtype_name = self.dtype_to_wire_name(obj.dtype)
-                staged_hit = staged_d2h.get(id(obj))
-                if staged_hit is not None:
-                    owner, mv = staged_hit
-                else:
-                    owner, mv = self.tensor_to_byte_view(obj)
-                raw_nbytes = len(mv)
-                offset, stored_nbytes, codec_name = _append_blob(mv, owner)
-                return {
-                    marker_key: "tensor",
-                    "dtype": dtype_name,
-                    "shape": list(obj.shape),
-                    "offset": offset,
-                    "nbytes": stored_nbytes,
-                    "raw_nbytes": raw_nbytes,
-                    "codec": codec_name,
-                }
-            # NumPy arrays: numeric/structured dtypes go into the raw slab;
-            # object-dtype arrays fall back to leaf pickle.
+                return sink.encode_tensor(obj)
             if _np is not None and (
                 obj_type is _np.ndarray or (not strict and isinstance(obj, _np.ndarray))
             ):
-                if obj.dtype.hasobject:
-                    if strict:
-                        raise TypeError(
-                            "BinaryFrameCodec(strict_types=True) rejects object-dtype NumPy arrays."
-                        )
-                    return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
-                orig_shape = list(obj.shape)
-                arr = _np.ascontiguousarray(obj)
-                mv = (
-                    memoryview(b"")
-                    if arr.nbytes == 0
-                    else memoryview(arr.reshape(-1)).cast("B")
-                )
-                raw_nbytes = len(mv)
-                offset, stored_nbytes, codec_name = _append_blob(mv, arr)
-                return {
-                    marker_key: "ndarray",
-                    "dtype": self._encode_numpy_dtype(obj.dtype),
-                    "shape": orig_shape,
-                    "offset": offset,
-                    "nbytes": stored_nbytes,
-                    "raw_nbytes": raw_nbytes,
-                    "codec": codec_name,
-                }
+                return sink.encode_ndarray(obj)
             if not strict and obj_type is bytearray:
-                return {marker_key: "bytearray", "v": bytes(obj)}
-            if not strict and isinstance(obj, (bytearray, memoryview)):
-                return bytes(obj)
+                return sink.encode_bytearray(obj)
+            if not strict and isinstance(obj, bytearray):
+                return sink.encode_bytearray(bytearray(obj))
+            if not strict and isinstance(obj, memoryview):
+                return sink.encode_memoryview(obj)
+            if not strict and isinstance(obj, array.array):
+                return sink.encode_array(obj)
             if obj_type is OrderedDict:
-                node: dict[str, Any] = {
-                    marker_key: "odict",
-                    "items": [[_transform(k), _transform(v)] for k, v in obj.items()],
-                }
-                if obj.__dict__:
-                    node["attrs"] = _transform(obj.__dict__)
-                return node
+                if (
+                    not check_bigint
+                    and not obj.__dict__
+                    and set(map(_type, obj.keys())) <= fast_scalar_keys
+                    and set(map(_type, obj.values())) <= fast_scalars
+                ):
+                    items = [[k, v] for k, v in obj.items()]
+                else:
+                    items = [[_walk(k), _walk(v)] for k, v in obj.items()]
+                attrs = _walk(obj.__dict__) if obj.__dict__ else None
+                return _ext(_code.ODICT, _pack((items, attrs), use_bin_type=True))
             if not strict and isinstance(obj, dict):
                 return _encode_dict(obj)
             if not strict and isinstance(obj, list):
-                return [_transform(v) for v in obj]
+                return [_walk(v) for v in obj]
             if _torch is not None and (
                 obj_type is _torch.dtype
                 or (not strict and isinstance(obj, _torch.dtype))
             ):
-                return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
+                return _ext(_code.DTYPE, self.dtype_to_wire_name(obj).encode("utf-8"))
             if _torch is not None and (
                 obj_type is _torch.Size or (not strict and isinstance(obj, _torch.Size))
             ):
-                return {marker_key: "size", "v": list(obj)}
+                return _ext(_code.SIZE, _pack(list(obj), use_bin_type=True))
             if obj_type is tuple or (not strict and isinstance(obj, tuple)):
-                return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
-            if not strict and obj_type is set:
-                return {marker_key: "set", "v": [_transform(v) for v in obj]}
-            # Dataclasses and msgspec.Struct: recurse over fields so nested
-            # tensors stay in the zero-pickle slab; cache class wire refs.
+                if (
+                    not check_bigint
+                    and len(obj) > 4
+                    and set(map(_type, obj)) <= fast_scalars
+                ):
+                    elems = list(obj)
+                else:
+                    elems = [_walk(v) for v in obj]
+                return _ext(_code.TUPLE, _pack(elems, use_bin_type=True))
+            if not strict and (obj_type is set or isinstance(obj, set)):
+                if (
+                    not check_bigint
+                    and len(obj) > 4
+                    and set(map(_type, obj)) <= fast_scalars
+                ):
+                    elems = list(obj)
+                else:
+                    elems = [_walk(v) for v in obj]
+                return _ext(_code.SET, _pack(elems, use_bin_type=True))
             if not strict and not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
                     state: dict[str, Any] = {}
                     for field_name in field_names:
                         if hasattr(obj, field_name):
-                            state[field_name] = _transform(getattr(obj, field_name))
+                            state[field_name] = _walk(getattr(obj, field_name))
                     if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
                         for k, v in obj.__dict__.items():
                             if k not in state:
-                                state[k] = _transform(v)
-                    return {
-                        marker_key: "dataclass",
-                        "cls": self._encode_type_ref(obj_type),
-                        "fields": state,
-                    }
-            # Arbitrary custom Python objects: leaf-level pickle fallback
-            # (disabled only when strict_types=True for meta-codec fallback).
+                                state[k] = _walk(v)
+                    return _ext(
+                        _code.DATACLASS,
+                        _pack(
+                            (self._encode_type_ref(obj_type), state), use_bin_type=True
+                        ),
+                    )
             if not strict:
-                return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
+                return _ext(_code.PKL, self._pickle_leaf(obj))
             raise TypeError(
                 f"BinaryFrameCodec(strict_types=True) cannot encode object of type {type(obj).__name__}."
             )
 
-        # Stage 4: Pack MessagePack header (retrying once with explicit bigint
-        # tagging if a >64-bit integer overflows MessagePack), then prepend
-        # the 8-byte RLF1 prefix ahead of the raw payload chunks.
         try:
-            header_obj = _transform(payload)
-            try:
-                header_bytes = msgpack.packb(header_obj, use_bin_type=True)
-            except OverflowError:
-                data_chunks.clear()
-                owners[:] = d2h_owners
-                cursor = 0
-                check_bigint = True
-                header_obj = _transform(payload)
-                header_bytes = msgpack.packb(header_obj, use_bin_type=True)
+            tree = _walk(payload)
+            return _pack(tree, use_bin_type=True)
+        except OverflowError:
+            sink.reset()
+            check_bigint = True
+            tree = _walk(payload)
+            return _pack(tree, use_bin_type=True)
+
+    def _unpack_tree(
+        self,
+        buf: bytes | bytearray | memoryview,
+        *,
+        source: _FrameBlobSource | _SplitBlobSource,
+        strict: bool,
+    ) -> Any:
+        """Decode MessagePack bytes in a single Cython pass via ``ext_hook``."""
+        _unpack = msgpack.unpackb
+        _code = self._ExtCode
+
+        def _ext_hook(code: int, data: bytes) -> Any:
+            if code == _code.TENSOR:
+                return source.decode_tensor(data)
+            if code == _code.NDARRAY:
+                return source.decode_ndarray(data)
+            if code == _code.BYTES:
+                return source.decode_bytes(data)
+            if code == _code.BYTEARRAY:
+                return source.decode_bytearray(data)
+            if code == _code.MEMORYVIEW:
+                return source.decode_memoryview(data)
+            if code == _code.ARRAY:
+                return source.decode_array(data)
+            if code == _code.TUPLE:
+                return tuple(
+                    _unpack(data, raw=False, strict_map_key=False, ext_hook=_ext_hook)
+                )
+            if code == _code.SET:
+                return set(
+                    _unpack(data, raw=False, strict_map_key=False, ext_hook=_ext_hook)
+                )
+            if code == _code.ODICT:
+                items, attrs = _unpack(
+                    data, raw=False, strict_map_key=False, ext_hook=_ext_hook
+                )
+                od = OrderedDict(items)
+                if attrs is not None:
+                    od.__dict__.update(attrs)
+                return od
+            if code == _code.KV_DICT:
+                items = _unpack(
+                    data, raw=False, strict_map_key=False, ext_hook=_ext_hook
+                )
+                return dict(items)
+            if code == _code.DTYPE:
+                return self.wire_name_to_dtype(data.decode("utf-8"))
+            if code == _code.SIZE:
+                torch_mod = self._require_torch("decode torch.Size")
+                return torch_mod.Size(int(d) for d in _unpack(data, raw=False))
+            if code == _code.BIGINT:
+                return int(data.decode("ascii"))
+            if code == _code.DATACLASS:
+                if strict:
+                    raise ValueError(
+                        "BinaryFrameCodec(strict_types=True) refuses dataclass markers."
+                    )
+                cls_ref, fields_map = _unpack(
+                    data, raw=False, strict_map_key=False, ext_hook=_ext_hook
+                )
+                dc_cls = self._decode_type_ref(cls_ref)
+                if dataclasses.is_dataclass(dc_cls):
+                    inst = object.__new__(dc_cls)
+                    for k, v in fields_map.items():
+                        object.__setattr__(inst, k, v)
+                    return inst
+                return dc_cls(**fields_map)
+            if code == _code.PKL:
+                if strict:
+                    raise ValueError(
+                        "BinaryFrameCodec(strict_types=True) refuses pickled payloads."
+                    )
+                import pickle
+
+                return pickle.loads(data)
+            raise ValueError(f"Unknown binary frame extension code {code!r}.")
+
+        return _unpack(buf, raw=False, strict_map_key=False, ext_hook=_ext_hook)
+
+    # ------------------------------------------------------------------
+    # RLF1 single-stream frame API (HTTP / WebSocket / control headers)
+    # ------------------------------------------------------------------
+
+    def encode_chunks(
+        self,
+        payload: Any,
+    ) -> tuple[list[bytes | memoryview], int, list[Any]]:
+        """Encode ``payload`` into gather-write chunks without concatenating bulk buffers.
+
+        Tensors, NumPy arrays, and large Buffer Protocol objects are placed
+        directly into raw payload chunks, primitives and containers encode in
+        MessagePack with ``ExtType`` descriptors, and unknown custom Python
+        leaves fall back to leaf-level pickle (unless ``strict_types=True``).
+        """
+        if self.strict_types:
+            staged_d2h: dict[int, tuple[Any, memoryview]] = {}
+            d2h_owners: list[Any] = []
+        else:
+            staged_d2h, d2h_owners = self._stage_device_tensors(payload)
+
+        sink = _FrameBlobSink(
+            self,
+            strict=self.strict_types,
+            staged_d2h=staged_d2h,
+            d2h_owners=d2h_owners,
+            bulk_threshold=self._bulk_bytes_threshold,
+        )
+        try:
+            header_bytes = self._pack_tree(payload, sink=sink, strict=self.strict_types)
+            prefix = self._PREFIX_STRUCT.pack(self._FRAME_MAGIC, len(header_bytes))
         except BaseException:
             for item in d2h_owners:
                 if isinstance(item, RingBufferLease):
                     item.release()
             raise
-        prefix = self._PREFIX_STRUCT.pack(self._FRAME_MAGIC, len(header_bytes))
-        chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
-        total_bytes = len(prefix) + len(header_bytes) + cursor
-        return chunks, total_bytes, owners
+        chunks: list[bytes | memoryview] = [
+            prefix,
+            header_bytes,
+            *sink.slab.data_chunks,
+        ]
+        total_bytes = len(prefix) + len(header_bytes) + sink.slab.cursor
+        return chunks, total_bytes, sink.slab.owners
 
     def encode_frame(
         self,
@@ -880,24 +1659,7 @@ class BinaryFrameCodec:
         ring: StagingRingBuffer | None = None,
         coalesce_threshold: int = 256 * 1024,
     ) -> EncodedFrame:
-        """Encode ``payload`` into a ring-coalesced small frame or gather chunks.
-
-        Frames up to ``coalesce_threshold`` bytes are packed into one contiguous
-        slice (borrowed from ``ring`` when space is available, avoiding heap
-        allocations and multi-chunk socket write overhead). Larger frames stay
-        in zero-copy gather-write form so large tensors are never copied twice.
-
-        Args:
-            payload: Nested Python object to encode.
-            ring: Optional reusable :class:`StagingRingBuffer` for small frames.
-            coalesce_threshold: Maximum frame byte size to coalesce into one
-                contiguous view.
-
-        Returns:
-            :class:`EncodedFrame` context manager owning any borrowed ring leases.
-        """
-        # Small frames coalesce into one contiguous buffer (from ring when
-        # available) to avoid gather-write overhead; large frames stay zero-copy.
+        """Encode ``payload`` into a ring-coalesced small frame or gather chunks."""
         chunks, total_bytes, owners = self.encode_chunks(payload)
         owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
         if total_bytes <= coalesce_threshold:
@@ -948,14 +1710,7 @@ class BinaryFrameCodec:
         )
 
     def encode(self, payload: Any) -> bytearray:
-        """Encode ``payload`` into a single contiguous ``bytearray``.
-
-        Args:
-            payload: Nested Python object to encode.
-
-        Returns:
-            Encoded binary frame buffer.
-        """
+        """Encode ``payload`` into a single contiguous ``bytearray``."""
         chunks, total_bytes, owners = self.encode_chunks(payload)
         try:
             out = bytearray(total_bytes)
@@ -975,53 +1730,15 @@ class BinaryFrameCodec:
         self,
         buffer: bytearray | memoryview | bytes | torch.Tensor | np.ndarray,
     ) -> Any:
-        """Decode a binary frame back into Python objects, tensors, and arrays.
+        """Decode an ``RLF1`` binary frame back into Python objects and tensors.
 
-        Args:
-            buffer: Complete encoded binary frame. Passing a writable
-                ``bytearray``, ``memoryview``, ``np.ndarray``, or CPU ``uint8``
-                ``torch.Tensor`` enables zero-copy tensor reconstruction.
-
-        Returns:
-            Decoded Python object with reconstructed ``torch.Tensor`` and
-            ``numpy.ndarray`` leaves.
-
-        Raises:
-            ValueError: If the frame magic, header length, or payload slice
-                bounds are invalid.
+        Immutable ``bytes`` inputs are decoded without copying unless an
+        uncompressed ``torch.Tensor`` or ``numpy.ndarray`` requires a writable
+        backing view.
         """
-        # Fast path: validate header and skip full tree walk when the packed
-        # header contains no "__rlf__" marker bytes (pure MessagePack scalars).
         raw_tensor: Any = None
-        owned_buf: Any = None
-        prefix_size = self._PREFIX_STRUCT.size
-        if isinstance(buffer, (bytes, bytearray)):
-            total_len = len(buffer)
-            if total_len < prefix_size:
-                raise ValueError(
-                    f"Binary frame too short: expected at least {prefix_size} "
-                    f"bytes, got {total_len}."
-                )
-            magic, header_len = self._PREFIX_STRUCT.unpack_from(buffer, 0)
-            if magic != self._FRAME_MAGIC:
-                raise ValueError(
-                    f"Invalid binary frame magic: expected {self._FRAME_MAGIC!r}, got {magic!r}."
-                )
-            data_base = prefix_size + header_len
-            if data_base > total_len:
-                raise ValueError(
-                    f"Corrupt binary frame header length {header_len} exceeds "
-                    f"buffer size {total_len}."
-                )
-            if buffer.find(self._MARKER_BYTES, prefix_size, data_base) == -1:
-                return msgpack.unpackb(
-                    memoryview(buffer)[prefix_size:data_base],
-                    raw=False,
-                    strict_map_key=False,
-                )
-
-        # Acquire a writable backing view (copying only immutable bytes inputs)
-        # so uncompressed tensors and ndarrays can slice zero-copy views from it.
+        writable_buf: Any = None
+        owns_raw_mv = True
         if _torch is not None and isinstance(buffer, _torch.Tensor):
             if (
                 buffer.device.type != "cpu"
@@ -1039,243 +1756,72 @@ class BinaryFrameCodec:
                     raw_tensor, raw_tensor.numel()
                 )
             )
-            owned_buf = raw_mv
         elif (
             _np is not None
             and isinstance(buffer, _np.ndarray)
             and buffer.flags.writeable
             and buffer.flags.c_contiguous
         ):
-            owned_buf = buffer
-            raw_mv = memoryview(buffer).cast("B")
+            writable_buf = buffer
+            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
         elif isinstance(buffer, bytearray):
-            owned_buf = buffer
-            raw_mv = memoryview(buffer).cast("B")
-        elif isinstance(buffer, memoryview) and not buffer.readonly:
-            owned_buf = buffer
-            raw_mv = buffer.cast("B")
+            writable_buf = buffer
+            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+        elif isinstance(buffer, memoryview):
+            if buffer.c_contiguous:
+                raw_mv, owns_raw_mv = self._as_byte_view(buffer)
+                if not buffer.readonly and buffer.nbytes > 0:
+                    writable_buf = raw_mv
+            else:
+                writable_buf = bytearray(buffer.tobytes())
+                raw_mv, owns_raw_mv = self._as_byte_view(writable_buf)
+        elif isinstance(buffer, bytes):
+            raw_mv, owns_raw_mv = self._as_byte_view(buffer)
         else:
-            owned_buf = bytearray(buffer)
-            raw_mv = memoryview(owned_buf).cast("B")
-
-        total_len = len(raw_mv)
-        if total_len < self._PREFIX_STRUCT.size:
-            raise ValueError(
-                f"Binary frame too short: expected at least {self._PREFIX_STRUCT.size} "
-                f"bytes, got {total_len}."
-            )
-        magic, header_len = self._PREFIX_STRUCT.unpack_from(raw_mv, 0)
-        if magic != self._FRAME_MAGIC:
-            raise ValueError(
-                f"Invalid binary frame magic: expected {self._FRAME_MAGIC!r}, got {magic!r}."
-            )
-        data_base = self._PREFIX_STRUCT.size + header_len
-        if data_base > total_len:
-            raise ValueError(
-                f"Corrupt binary frame header length {header_len} exceeds "
-                f"buffer size {total_len}."
-            )
-        header_slice = raw_mv[self._PREFIX_STRUCT.size : data_base]
-        header_obj = msgpack.unpackb(
-            header_slice,
-            raw=False,
-            strict_map_key=False,
-        )
-        if bytes(header_slice).find(self._MARKER_BYTES) == -1:
-            return header_obj
-        payload_len = total_len - data_base
-
-        def _validate_desc(desc: dict[str, Any]) -> tuple[int, int, int, str]:
-            offset = desc["offset"]
-            stored_nbytes = desc["nbytes"]
-            raw_nbytes = desc["raw_nbytes"]
-            codec_name = desc["codec"]
-            if (
-                not isinstance(offset, int)
-                or not isinstance(stored_nbytes, int)
-                or not isinstance(raw_nbytes, int)
-                or offset < 0
-                or stored_nbytes < 0
-                or raw_nbytes < 0
-                or raw_nbytes > self.max_decompressed_bytes
-                or offset + stored_nbytes > payload_len
-            ):
-                raise ValueError(
-                    f"Binary frame slice [{offset}:{offset + stored_nbytes}] "
-                    f"(raw_nbytes={raw_nbytes}) out of bounds for payload size {payload_len}."
-                )
-            if codec_name == "none" and raw_nbytes != stored_nbytes:
-                raise ValueError(
-                    f"Uncompressed frame mismatch: raw_nbytes={raw_nbytes} "
-                    f"!= stored nbytes={stored_nbytes}."
-                )
-            return offset, stored_nbytes, raw_nbytes, codec_name
-
-        def _reconstruct_tensor(desc: dict[str, Any]) -> torch.Tensor:
-            torch_mod = self._require_torch("decode torch.Tensor payload")
-            dtype = self.wire_name_to_dtype(desc["dtype"])
-            offset, stored_nbytes, raw_nbytes, codec_name = _validate_desc(desc)
-            valid_shape = self._validate_shape_and_nbytes(
-                desc["shape"], dtype.itemsize, raw_nbytes
-            )
-            if raw_nbytes == 0:
-                return torch_mod.empty(valid_shape, dtype=dtype)
-            abs_offset = data_base + offset
-            if codec_name == "none":
-                if raw_tensor is not None:
-                    raw_slice = raw_tensor[abs_offset : abs_offset + raw_nbytes]
-                    if abs_offset % dtype.itemsize != 0:
-                        raw_slice = raw_slice.clone()
-                    return raw_slice.view(dtype).reshape(valid_shape)
-                return self.tensor_from_buffer(
-                    owned_buf,
-                    dtype=dtype,
-                    shape=valid_shape,
-                    offset=abs_offset,
-                    nbytes=raw_nbytes,
-                )
-            src_u8 = (
-                raw_tensor[abs_offset : abs_offset + stored_nbytes]
-                if raw_tensor is not None
-                else None
-            )
-            dst_u8 = self._decompress_to_u8_tensor(
-                raw_mv[abs_offset : abs_offset + stored_nbytes],
-                src_u8,
-                codec_name,
-                raw_nbytes,
-            )
-            return dst_u8.view(dtype).reshape(valid_shape)
-
-        def _reconstruct_ndarray(desc: dict[str, Any]) -> np.ndarray:
-            np_mod = self._require_numpy("decode numpy.ndarray payload")
-            dtype = self._decode_numpy_dtype(desc["dtype"])
-            if dtype.hasobject or dtype.itemsize <= 0:
-                raise ValueError(
-                    f"Refusing unsupported ndarray dtype {desc['dtype']!r}."
-                )
-            offset, stored_nbytes, raw_nbytes, codec_name = _validate_desc(desc)
-            valid_shape = self._validate_shape_and_nbytes(
-                desc["shape"], dtype.itemsize, raw_nbytes
-            )
-            if raw_nbytes == 0:
-                return np_mod.empty(valid_shape, dtype=dtype)
-            abs_offset = data_base + offset
-            count = raw_nbytes // dtype.itemsize
-            if codec_name == "none":
-                if raw_tensor is not None:
-                    return np_mod.frombuffer(
-                        raw_tensor[abs_offset : abs_offset + raw_nbytes].numpy(),
-                        dtype=dtype,
-                        count=count,
-                        offset=0,
-                    ).reshape(valid_shape)
-                return np_mod.frombuffer(
-                    owned_buf,
-                    dtype=dtype,
-                    count=count,
-                    offset=abs_offset,
-                ).reshape(valid_shape)
-            if _torch is not None:
-                src_u8 = (
-                    raw_tensor[abs_offset : abs_offset + stored_nbytes]
-                    if raw_tensor is not None
-                    else None
-                )
-                dst_u8 = self._decompress_to_u8_tensor(
-                    raw_mv[abs_offset : abs_offset + stored_nbytes],
-                    src_u8,
-                    codec_name,
-                    raw_nbytes,
-                )
-                return np_mod.frombuffer(
-                    memoryview(dst_u8.numpy()).cast("B"),
-                    dtype=dtype,
-                    count=count,
-                    offset=0,
-                ).reshape(valid_shape)
-            raw_bytes = self._decompress_to_bytes(
-                raw_mv[abs_offset : abs_offset + stored_nbytes],
-                codec_name,
-                raw_nbytes,
-            )
-            return np_mod.frombuffer(
-                raw_bytes,
-                dtype=dtype,
-                count=count,
-                offset=0,
-            ).reshape(valid_shape)
-
-        marker_key = self._MARKER_KEY
-
-        # Reconstruct each "__rlf__" marker (raw tensor/ndarray slices,
-        # dataclasses, typed containers, and leaf-pickled custom objects).
-        def _reconstruct(obj: Any) -> Any:
-            if isinstance(obj, dict):
-                kind = obj.get(marker_key)
-                if kind == "tensor":
-                    return _reconstruct_tensor(obj)
-                if kind == "ndarray":
-                    return _reconstruct_ndarray(obj)
-                if kind == "tuple":
-                    return tuple(_reconstruct(v) for v in obj["v"])
-                if kind == "set":
-                    return {_reconstruct(v) for v in obj["v"]}
-                if kind == "bytearray":
-                    return bytearray(obj["v"])
-                if kind == "dict":
-                    return {k: _reconstruct(v) for k, v in obj["v"].items()}
-                if kind == "kv_dict":
-                    return {_reconstruct(k): _reconstruct(v) for k, v in obj["items"]}
-                if kind == "size":
-                    torch_mod = self._require_torch("decode torch.Size")
-                    return torch_mod.Size(int(d) for d in obj["v"])
-                if kind == "dtype":
-                    return self.wire_name_to_dtype(str(obj["v"]))
-                if kind == "bigint":
-                    return int(obj["v"])
-                if kind == "odict":
-                    od = OrderedDict(
-                        (_reconstruct(k), _reconstruct(v)) for k, v in obj["items"]
-                    )
-                    if "attrs" in obj:
-                        od.__dict__.update(_reconstruct(obj["attrs"]))
-                    return od
-                if kind == "dataclass":
-                    if self.strict_types:
-                        raise ValueError(
-                            "BinaryFrameCodec(strict_types=True) refuses dataclass markers."
-                        )
-                    dc_cls = self._decode_type_ref(obj["cls"])
-                    fields_map = obj["fields"]
-                    if dataclasses.is_dataclass(dc_cls):
-                        inst = object.__new__(dc_cls)
-                        for k, v in fields_map.items():
-                            object.__setattr__(inst, k, _reconstruct(v))
-                        return inst
-                    return dc_cls(**{k: _reconstruct(v) for k, v in fields_map.items()})
-                if kind == "pkl":
-                    if self.strict_types:
-                        raise ValueError(
-                            "BinaryFrameCodec(strict_types=True) refuses pickled payloads."
-                        )
-                    import pickle
-
-                    return pickle.loads(obj["v"])
-                if kind is not None:
-                    raise ValueError(f"Unknown binary frame marker type {kind!r}.")
-                return {k: _reconstruct(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [_reconstruct(v) for v in obj]
-            return obj
+            writable_buf = bytearray(buffer)
+            raw_mv, owns_raw_mv = self._as_byte_view(writable_buf)
 
         try:
-            return _reconstruct(header_obj)
+            total_len = len(raw_mv)
+            prefix_size = self._PREFIX_STRUCT.size
+            if total_len < prefix_size:
+                raise ValueError(
+                    f"Binary frame too short: expected at least {prefix_size} "
+                    f"bytes, got {total_len}."
+                )
+            magic, header_len = self._PREFIX_STRUCT.unpack_from(raw_mv, 0)
+            if magic != self._FRAME_MAGIC:
+                raise ValueError(
+                    f"Invalid binary frame magic: expected {self._FRAME_MAGIC!r}, got {magic!r}."
+                )
+            data_base = prefix_size + header_len
+            if data_base > total_len:
+                raise ValueError(
+                    f"Corrupt binary frame header length {header_len} exceeds "
+                    f"buffer size {total_len}."
+                )
+            header_slice = raw_mv[prefix_size:data_base]
+            try:
+                source = _FrameBlobSource(
+                    self,
+                    raw_mv=raw_mv,
+                    raw_tensor=raw_tensor,
+                    writable_buf=writable_buf,
+                    data_base=data_base,
+                    payload_len=total_len - data_base,
+                )
+                return self._unpack_tree(
+                    header_slice, source=source, strict=self.strict_types
+                )
+            finally:
+                header_slice.release()
         finally:
-            raw_tensor = None
-            owned_buf = None
-            raw_mv = None
-            header_obj = None
+            if owns_raw_mv:
+                raw_mv.release()
+
+    # ------------------------------------------------------------------
+    # Compression helpers (shared by RLF1 bulk buffers)
+    # ------------------------------------------------------------------
 
     def _compress(
         self, view: memoryview, owner: Any
@@ -1290,10 +1836,9 @@ class BinaryFrameCodec:
             ):
                 src_u8 = owner
             else:
-                src_u8 = torch_mod.frombuffer(
-                    view if not view.readonly else bytearray(view),
-                    dtype=torch_mod.uint8,
-                )
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    src_u8 = torch_mod.frombuffer(view, dtype=torch_mod.uint8)
             bound = native.compress_bound(len(view))
             if bound is not None and bound > 0:
                 dst = torch_mod.empty(bound, dtype=torch_mod.uint8)
@@ -1357,14 +1902,12 @@ class BinaryFrameCodec:
         torch_mod = self._require_torch("decompress into torch.Tensor")
         native = self._get_native_codec(codec_name)
         if native is not None:
-            src_tensor = (
-                src_u8
-                if src_u8 is not None
-                else torch_mod.frombuffer(
-                    view if not view.readonly else bytearray(view),
-                    dtype=torch_mod.uint8,
-                )
-            )
+            if src_u8 is not None:
+                src_tensor = src_u8
+            else:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    src_tensor = torch_mod.frombuffer(view, dtype=torch_mod.uint8)
             dst = torch_mod.empty(raw_nbytes, dtype=torch_mod.uint8)
             if codec_name == "zstd":
                 with self._zstd_lock:
@@ -1375,7 +1918,51 @@ class BinaryFrameCodec:
         raw = self._decompress_to_bytes(view, codec_name, raw_nbytes)
         return torch_mod.frombuffer(raw, dtype=torch_mod.uint8)
 
-    _SPLIT_MAGIC: ClassVar[bytes] = b"RLS1"
+    # ------------------------------------------------------------------
+    # RLS1 dual-plane split API (Connection / Channel / Broadcast)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _coalesce_chunks_bytes(chunks: list[bytes | memoryview]) -> bytes:
+        """Concatenate gather chunks into a single ``bytes`` buffer."""
+        return b"".join(chunks)
+
+    def split_payload_chunks(
+        self,
+        payload: Any,
+        *,
+        small_accel_inline_bytes: int = 0,
+        require_contiguous: bool = False,
+    ) -> tuple[
+        list[bytes | memoryview],
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[Any],
+    ]:
+        """Recursively split a nested payload into ``RLS1`` gather chunks and tensor lists.
+
+        Extracts CPU tensors and NumPy arrays into ``cpu_tensors`` and
+        accelerator tensors into ``accel_tensors``, while routing large
+        non-tensor Buffer Protocol objects (``bytes``, ``bytearray``,
+        ``memoryview``, ``array.array``) into zero-copy trailing chunks of the
+        ``RLS1`` skeleton frame so they transfer in a single batched write.
+        """
+        torch_mod = self._require_torch("split dual-plane tensor payloads")
+        sink = _SplitBlobSink(
+            self,
+            torch_mod=torch_mod,
+            small_accel_inline_bytes=small_accel_inline_bytes,
+            require_contiguous=require_contiguous,
+            bulk_threshold=self._bulk_bytes_threshold,
+        )
+        header_bytes = self._pack_tree(payload, sink=sink, strict=False)
+        prefix = self._PREFIX_STRUCT.pack(self._SPLIT_MAGIC, len(header_bytes))
+        chunks: list[bytes | memoryview] = [
+            prefix,
+            header_bytes,
+            *sink.slab.data_chunks,
+        ]
+        return chunks, sink.cpu_tensors, sink.accel_tensors, sink.slab.owners
 
     def split_payload(
         self,
@@ -1386,199 +1973,18 @@ class BinaryFrameCodec:
     ) -> tuple[bytes, list[torch.Tensor], list[torch.Tensor]]:
         """Recursively split an arbitrary nested payload for dual-plane transport.
 
-        Extracts CPU tensors/NumPy arrays into ``cpu_tensors`` and accelerator
-        tensors into ``accel_tensors``, leaving a compact MessagePack skeleton
-        (``RLS1``) with slot descriptors. Unknown custom Python objects fall
-        back automatically to leaf-only pickle so sibling tensors still
-        transfer zero-copy.
+        Returns a single contiguous ``RLS1`` skeleton ``bytes`` buffer alongside
+        ``cpu_tensors`` and ``accel_tensors``.
         """
-        torch_mod = self._require_torch("split dual-plane tensor payloads")
-        cpu_tensors: list[torch.Tensor] = []
-        accel_tensors: list[torch.Tensor] = []
-        marker_key = self._MARKER_KEY
-
-        def _is_scalar_key(key: Any) -> bool:
-            if key is None:
-                return True
-            if type(key) in (str, bytes, bool):
-                return True
-            if type(key) is int:
-                return -(1 << 63) <= key < (1 << 64)
-            return False
-
-        fast_scalars = self._FAST_SCALARS
-        fast_scalar_keys = self._FAST_SCALAR_KEYS
-        _type = type
-        check_bigint = False
-
-        # Single-pass recursive split: extract CPU/NumPy leaves into
-        # cpu_tensors and accelerator tensors into accel_tensors, replacing
-        # each with an indexed slot descriptor in the MessagePack skeleton.
-        def _split(obj: Any) -> Any:
-            obj_type = _type(obj)
-            if not check_bigint and obj_type in fast_scalars:
-                return obj
-            if obj is None:
-                return None
-            if obj_type in (bool, float, str, bytes):
-                return obj
-            if obj_type is int:
-                if -(1 << 63) <= obj < (1 << 64):
-                    return obj
-                return {marker_key: "bigint", "v": str(obj)}
-            if obj_type is list:
-                n = len(obj)
-                if n == 0:
-                    return obj
-                if not check_bigint:
-                    if (
-                        n == 2
-                        and _type(obj[0]) in fast_scalars
-                        and _type(obj[1]) in fast_scalars
-                    ):
-                        return obj
-                    if n > 4 and set(map(_type, obj)) <= fast_scalars:
-                        return obj
-                return [_split(item) for item in obj]
-            if obj_type is dict:
-                if not obj:
-                    return obj
-                if not check_bigint and set(map(_type, obj.keys())) <= fast_scalar_keys:
-                    if marker_key not in obj:
-                        if set(map(_type, obj.values())) <= fast_scalars:
-                            return obj
-                        return {k: _split(v) for k, v in obj.items()}
-                    return {
-                        marker_key: "dict",
-                        "v": {k: _split(v) for k, v in obj.items()},
-                    }
-                if all(_is_scalar_key(k) for k in obj.keys()):
-                    out: dict[Any, Any] = {}
-                    escaped = False
-                    for k, v in obj.items():
-                        if k == marker_key:
-                            escaped = True
-                        out[k] = _split(v)
-                    if escaped:
-                        return {marker_key: "dict", "v": out}
-                    return out
-                return {
-                    marker_key: "kv_dict",
-                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
-                }
-            if _np is not None and isinstance(obj, _np.generic):
-                return obj.item()
-            if obj_type is bytearray:
-                return {marker_key: "bytearray", "v": bytes(obj)}
-            if isinstance(obj, torch_mod.Tensor):
-                if require_contiguous and not obj.is_contiguous():
-                    raise ValueError(
-                        "All tensors must be contiguous when using P2P communication. "
-                        "Call .contiguous() before sending."
-                    )
-                base = obj.detach().resolve_conj().resolve_neg()
-                contig = base if require_contiguous else base.contiguous()
-                dtype_name = self.dtype_to_wire_name(contig.dtype)
-                shape = list(contig.shape)
-                if contig.device.type == "cpu":
-                    idx = len(cpu_tensors)
-                    cpu_tensors.append(contig)
-                    return {
-                        marker_key: "slot_cpu",
-                        "i": idx,
-                        "d": dtype_name,
-                        "s": shape,
-                    }
-                # Accelerator tensors below small_accel_inline_bytes copy to CPU
-                # and piggyback on the CPU plane to avoid device IPC/CCL setup.
-                nbytes = contig.numel() * contig.element_size()
-                if small_accel_inline_bytes > 0 and nbytes < small_accel_inline_bytes:
-                    idx = len(cpu_tensors)
-                    cpu_tensors.append(contig.cpu().contiguous())
-                    return {
-                        marker_key: "slot_cpu",
-                        "i": idx,
-                        "d": dtype_name,
-                        "s": shape,
-                        "dev": str(contig.device),
-                    }
-                idx = len(accel_tensors)
-                accel_tensors.append(contig)
-                return {
-                    marker_key: "slot_accel",
-                    "i": idx,
-                    "d": dtype_name,
-                    "s": shape,
-                    "dev": str(contig.device),
-                }
-            if _np is not None and isinstance(obj, _np.ndarray):
-                if obj.dtype.hasobject:
-                    return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
-                orig_shape = list(obj.shape)
-                arr = _np.ascontiguousarray(obj)
-                if arr.nbytes == 0:
-                    byte_tensor = torch_mod.empty((0,), dtype=torch_mod.uint8)
-                else:
-                    writable = arr if arr.flags.writeable else arr.copy()
-                    byte_arr = _np.frombuffer(writable.data, dtype=_np.uint8)
-                    byte_tensor = torch_mod.from_numpy(byte_arr)
-                idx = len(cpu_tensors)
-                cpu_tensors.append(byte_tensor)
-                return {
-                    marker_key: "slot_np",
-                    "i": idx,
-                    "d": self._encode_numpy_dtype(obj.dtype),
-                    "s": orig_shape,
-                    "u8": True,
-                }
-            if obj_type is OrderedDict:
-                od_node: dict[str, Any] = {
-                    marker_key: "odict",
-                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
-                }
-                if obj.__dict__:
-                    od_node["attrs"] = _split(obj.__dict__)
-                return od_node
-            if obj_type is torch_mod.dtype or isinstance(obj, torch_mod.dtype):
-                return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
-            if obj_type is torch_mod.Size or isinstance(obj, torch_mod.Size):
-                return {marker_key: "size", "v": list(obj)}
-            if obj_type is tuple:
-                return {marker_key: "tuple", "v": [_split(item) for item in obj]}
-            if obj_type is set:
-                return {marker_key: "set", "v": [_split(item) for item in obj]}
-            # Dataclasses and msgspec.Struct recurse through their fields so
-            # nested tensors still travel on the CPU/accelerator data planes.
-            if not isinstance(obj, type):
-                field_names = self._wire_struct_fields(obj)
-                if field_names is not None:
-                    state: dict[str, Any] = {}
-                    for field_name in field_names:
-                        if hasattr(obj, field_name):
-                            state[field_name] = _split(getattr(obj, field_name))
-                    if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
-                        for k, v in obj.__dict__.items():
-                            if k not in state:
-                                state[k] = _split(v)
-                    return {
-                        marker_key: "dc",
-                        "cls": self._encode_type_ref(obj_type),
-                        "f": state,
-                    }
-            return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
-
-        # Pack the RLS1 skeleton (retrying once with bigint tagging if a >64-bit
-        # integer overflows MessagePack).
-        tree = _split(payload)
+        chunks, cpu_tensors, accel_tensors, owners = self.split_payload_chunks(
+            payload,
+            small_accel_inline_bytes=small_accel_inline_bytes,
+            require_contiguous=require_contiguous,
+        )
         try:
-            packed = msgpack.packb(tree, use_bin_type=True)
-        except OverflowError:
-            cpu_tensors.clear()
-            accel_tensors.clear()
-            check_bigint = True
-            tree = _split(payload)
-            packed = msgpack.packb(tree, use_bin_type=True)
-        skeleton = self._SPLIT_MAGIC + packed
+            skeleton = self._coalesce_chunks_bytes(chunks)
+        finally:
+            owners.clear()
         return skeleton, cpu_tensors, accel_tensors
 
     def reassemble_payload(
@@ -1592,110 +1998,45 @@ class BinaryFrameCodec:
         | Callable[[], torch.device]
         | None = None,
     ) -> Any:
-        """Reconstruct a payload split by :meth:`split_payload`."""
-        import pickle
-
-        torch_mod = self._require_torch("reassemble dual-plane tensor payloads")
-        # Validate RLS1 magic and fast-return when the skeleton has no markers.
-        mv = memoryview(skeleton_bytes)
-        if len(mv) < 4 or bytes(mv[:4]) != self._SPLIT_MAGIC:
-            raise ValueError(
-                f"Invalid split skeleton header: expected {self._SPLIT_MAGIC!r}."
-            )
-        body_mv = mv[4:]
-        tree = msgpack.unpackb(body_mv, raw=False, strict_map_key=False)
-        if isinstance(skeleton_bytes, (bytes, bytearray)):
-            if skeleton_bytes.find(self._MARKER_BYTES, 4) == -1:
-                return tree
-        elif bytes(body_mv).find(self._MARKER_BYTES) == -1:
-            return tree
-        marker_key = self._MARKER_KEY
-        resolved_accel_device: torch.device | str | None = None
-        accel_device_resolved = False
-        moved_accel_device: torch.device | None = None
-
-        def _get_target_accel_device() -> torch.device | str | None:
-            nonlocal resolved_accel_device, accel_device_resolved
-            if not accel_device_resolved:
-                resolved_accel_device = (
-                    target_accel_device()
-                    if callable(target_accel_device)
-                    else target_accel_device
+        """Reconstruct a payload split by :meth:`split_payload` in one Cython pass."""
+        self._require_torch("reassemble dual-plane tensor payloads")
+        raw_mv, owns_raw_mv = self._as_byte_view(skeleton_bytes)
+        try:
+            prefix_size = self._PREFIX_STRUCT.size
+            total_len = len(raw_mv)
+            if total_len < prefix_size:
+                raise ValueError(
+                    f"Split skeleton too short: expected at least {prefix_size} "
+                    f"bytes, got {total_len}."
                 )
-                accel_device_resolved = True
-            return resolved_accel_device
-
-        # Walk the skeleton and plug received cpu_tensors / accel_tensors back
-        # into their original slots; small accelerator tensors inlined over CPU
-        # copy back to target_accel_device asynchronously and sync once below.
-        def _restore(obj: Any) -> Any:
-            nonlocal moved_accel_device
-            if isinstance(obj, dict):
-                tag = obj.get(marker_key)
-                if tag is None:
-                    return {k: _restore(v) for k, v in obj.items()}
-                if tag == "slot_cpu":
-                    t = cpu_tensors[int(obj["i"])]
-                    dev_str = obj.get("dev")
-                    if dev_str is not None and target_accel_device is not None:
-                        target_dev = _get_target_accel_device()
-                        if target_dev is not None:
-                            t = t.to(target_dev, non_blocking=True)
-                            if t.device.type != "cpu":
-                                moved_accel_device = t.device
-                    return t
-                if tag == "slot_accel":
-                    return accel_tensors[int(obj["i"])]
-                if tag == "slot_np":
-                    np_mod = self._require_numpy("reassemble numpy.ndarray payload")
-                    t = cpu_tensors[int(obj["i"])]
-                    target_dtype = self._decode_numpy_dtype(obj["d"])
-                    shape = tuple(int(d) for d in obj["s"])
-                    if t.numel() == 0:
-                        return np_mod.empty(shape, dtype=target_dtype)
-                    arr = t.numpy()
-                    if obj.get("u8") or arr.dtype != target_dtype:
-                        arr = arr.view(target_dtype)
-                    return arr.reshape(shape)
-                if tag == "dtype":
-                    return self.wire_name_to_dtype(str(obj["v"]))
-                if tag == "size":
-                    return torch_mod.Size(int(d) for d in obj["v"])
-                if tag == "tuple":
-                    return tuple(_restore(x) for x in obj["v"])
-                if tag == "set":
-                    return {_restore(x) for x in obj["v"]}
-                if tag == "bytearray":
-                    return bytearray(obj["v"])
-                if tag == "bigint":
-                    return int(obj["v"])
-                if tag == "dict":
-                    return {k: _restore(v) for k, v in obj["v"].items()}
-                if tag == "kv_dict":
-                    return {_restore(k): _restore(v) for k, v in obj["items"]}
-                if tag == "odict":
-                    od = OrderedDict(
-                        (_restore(k), _restore(v)) for k, v in obj["items"]
-                    )
-                    if "attrs" in obj:
-                        od.__dict__.update(_restore(obj["attrs"]))
-                    return od
-                if tag == "dc":
-                    dc_cls = self._decode_type_ref(obj["cls"])
-                    if dataclasses.is_dataclass(dc_cls):
-                        instance = object.__new__(dc_cls)
-                        for k, v in obj["f"].items():
-                            object.__setattr__(instance, k, _restore(v))
-                        return instance
-                    return dc_cls(**{k: _restore(v) for k, v in obj["f"].items()})
-                if tag == "pkl":
-                    return pickle.loads(obj["v"])
-                raise ValueError(f"Unknown split payload tag {tag!r}.")
-            if isinstance(obj, list):
-                return [_restore(x) for x in obj]
-            return obj
-
-        restored = _restore(tree)
-        if moved_accel_device is not None:
-            self._sync_device_stream(moved_accel_device)
-        return restored
+            magic, header_len = self._PREFIX_STRUCT.unpack_from(raw_mv, 0)
+            if magic != self._SPLIT_MAGIC:
+                raise ValueError(
+                    f"Invalid split skeleton header: expected {self._SPLIT_MAGIC!r}, got {magic!r}."
+                )
+            data_base = prefix_size + header_len
+            if data_base > total_len:
+                raise ValueError(
+                    f"Corrupt split skeleton header length {header_len} exceeds "
+                    f"buffer size {total_len}."
+                )
+            header_slice = raw_mv[prefix_size:data_base]
+            try:
+                source = _SplitBlobSource(
+                    self,
+                    raw_mv=raw_mv,
+                    data_base=data_base,
+                    payload_len=total_len - data_base,
+                    cpu_tensors=cpu_tensors,
+                    accel_tensors=accel_tensors,
+                    target_accel_device=target_accel_device,
+                )
+                restored = self._unpack_tree(header_slice, source=source, strict=False)
+            finally:
+                header_slice.release()
+            if source.moved_accel_device is not None:
+                self._sync_device_stream(source.moved_accel_device)
+            return restored
+        finally:
+            if owns_raw_mv:
+                raw_mv.release()

@@ -95,13 +95,13 @@ class WebSocketStream:
 
     async def send(self, data: Any) -> None:
         """Encode ``data`` as an ``RLF1`` binary frame and send it."""
-        await self._ws.send_bytes(bytes(self._codec.encode(data)))
+        await self._ws.send_bytes(self._codec.encode(data))
 
     async def recv(self) -> Any:
         """Receive and decode the next ``RLF1`` binary frame."""
         msg = await self._ws.receive()
         if msg.type == aiohttp.WSMsgType.BINARY:
-            return self._codec.decode(bytearray(msg.data))
+            return self._codec.decode(msg.data)
         if msg.type in (
             aiohttp.WSMsgType.CLOSE,
             aiohttp.WSMsgType.CLOSING,
@@ -1402,7 +1402,7 @@ class HTTPServer:
                 if verb == "POST":
                     if is_frame_req:
                         raw = await request.read()
-                        payload = self._codec.decode(bytearray(raw))
+                        payload = self._codec.decode(raw)
                     elif request.can_read_body:
                         raw = await request.read()
                         if raw:
@@ -2945,7 +2945,7 @@ class HTTPClient:
             ct = (resp.content_type or "").lower()
             if ct == BinaryFrameCodec.CONTENT_TYPE:
                 raw = await resp.read()
-                return self._codec.decode(bytearray(raw))
+                return self._codec.decode(raw)
             if resp.status == 204:
                 return None
             if ct == "application/json" or ct.endswith("+json"):
