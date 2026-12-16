@@ -119,8 +119,8 @@ def _visual_placeholder_ids(model_path: Optional[str]) -> frozenset[int]:
 class AgenticHttpResponse:
     """Pure-Python HTTP response returned by :class:`AgenticEntry`.
 
-    ``http_server.py`` converts this into a FastAPI ``JSONResponse`` or
-    ``Response``, keeping :class:`AgenticEntry` free of FastAPI imports.
+    ``http_server.py`` converts this into an ``aiohttp.web`` response or
+    structured payload for :class:`HTTPServer`.
     """
 
     status_code: int

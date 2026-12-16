@@ -32,9 +32,13 @@ import numpy as np
 import torch
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler import (
+    Channel,
+    Collector,
+    PeerCommunicationError,
+    register_collector,
+)
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
-from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
