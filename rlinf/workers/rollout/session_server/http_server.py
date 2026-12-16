@@ -86,6 +86,10 @@ def build_http_server(
         body = await raw_request.json()
         return _to_fastapi_response(await entry.abort(group_id, body))
 
+    @app.get("/media/{digest}")
+    async def handle_get_media(digest: str):
+        return _to_fastapi_response(entry.get_media(digest))
+
     @app.get("/health")
     async def handle_health():
         return {"status": "healthy", "server_index": server_index}
