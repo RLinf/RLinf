@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import os
 import subprocess
@@ -1835,7 +1836,8 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
     asyncio.run(_run_fork_and_phase())
 
     # 7. Integer device without accelerator raises clear ValueError instead of hardcoding cuda (F14).
-    monkeypatch.setattr(Worker.torch_platform, "is_available", lambda: False)
+    if Worker.torch_platform is not None:
+        monkeypatch.setattr(Worker.torch_platform, "is_available", lambda: False)
     with pytest.raises(ValueError, match="without an active accelerator"):
         _EnvInspector.normalize_device(0)
 
@@ -2249,17 +2251,51 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_
     from rlinf.envs import get_env_cls
     from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.envs.serving.process import _atomic_write_json
-    from rlinf.envs.sim.maniskill.maniskill_offload_env import ManiskillOffloadEnv
     from rlinf.robotics.discovery.registry import RobotInfo
     from rlinf.scheduler.hardware import AcceleratorType, HardwareInfo
     from rlinf.scheduler.manager.worker_manager import WorkerInfo
 
-    # 1. ManiskillOffloadEnv declares explicit forwarding methods discoverable by _EnvInspector (F1).
-    for name in ("reset", "step", "chunk_step", "update_reset_state_ids"):
-        assert name in ManiskillOffloadEnv.__dict__
-    exported = _EnvInspector.collect_class_methods(ManiskillOffloadEnv)
-    assert "update_reset_state_ids" in exported
-    assert "capture_image" in exported
+    # 1. Explicit forwarding methods on delegating wrappers are discoverable by _EnvInspector (F1).
+    class _DelegatingOffloadWrapper:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def reset(self, *args, **kwargs):
+            return self._inner.reset(*args, **kwargs)
+
+        def step(self, *args, **kwargs):
+            return self._inner.step(*args, **kwargs)
+
+        def chunk_step(self, *args, **kwargs):
+            return self._inner.chunk_step(*args, **kwargs)
+
+        def update_reset_state_ids(self):
+            return self._inner.update_reset_state_ids()
+
+        def capture_image(self):
+            return self._inner.capture_image()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    wrapper_exported = _EnvInspector.collect_class_methods(_DelegatingOffloadWrapper)
+    assert "update_reset_state_ids" in wrapper_exported
+    assert "capture_image" in wrapper_exported
+
+    if (
+        importlib.util.find_spec("gymnasium") is not None
+        and importlib.util.find_spec("sapien") is not None
+        and importlib.util.find_spec("mani_skill") is not None
+    ):
+        from rlinf.envs.sim.maniskill.maniskill_offload_env import (
+            ManiskillOffloadEnv,
+        )
+
+        for name in ("reset", "step", "chunk_step", "update_reset_state_ids"):
+            assert name in ManiskillOffloadEnv.__dict__
+        exported = _EnvInspector.collect_class_methods(ManiskillOffloadEnv)
+        assert "update_reset_state_ids" in exported
+        assert "capture_image" in exported
 
     # 2. serialize_worker_info preserves GPU HardwareInfo and rejects RobotInfo subclasses (F2).
     gpu_wi = WorkerInfo(

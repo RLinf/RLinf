@@ -3793,12 +3793,14 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         runner = runner_cls.__new__(runner_cls)
         runner._session_stopped = False
+        runner._env_stopped = False
         runner._session_serve_handles = []
         runner.logger = SimpleNamespace(warning=lambda msg: None)
         runner.env = SimpleNamespace(
             close_session_proxy=lambda: (
                 events.append("env.close_session_proxy") or _Done()
-            )
+            ),
+            shutdown=lambda: events.append("env.shutdown"),
         )
         runner.session_server = SimpleNamespace(
             stop=lambda: events.append("session_server.stop") or _Fail()
@@ -3825,6 +3827,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         assert "session_router.stop" in events
         assert "rollout.stop" in events
+        assert "env.shutdown" in events
         assert "metric_logger.finish" in events
 
 
@@ -4810,6 +4813,9 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             events.append(("env.close_session_proxy",))
             return _Done()
 
+        def shutdown(self):
+            events.append(("env.shutdown",))
+
     logged: list[dict] = []
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
     runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
@@ -4824,6 +4830,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner._rollout_data_worker = runner.session_server
     runner._session_rollout_offload = True
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._log_stopped = False
     runner._session_serve_handles = []
     runner.env = _Env()
@@ -4928,6 +4935,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
         ("session_server.stop",),
         ("session_router.stop",),
         ("rollout.stop",),
+        ("env.shutdown",),
         ("log.finish",),
         ("log_queue.put", None),
         ("log.finish",),

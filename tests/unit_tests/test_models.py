@@ -3269,9 +3269,9 @@ _fake_gym = MagicMock()
 _fake_gym.Env = _FakeGymEnv
 _fake_gym.Wrapper = _FakeGymWrapper
 
-if "gymnasium" not in sys.modules:
+if "gymnasium" not in sys.modules and importlib.util.find_spec("gymnasium") is None:
     sys.modules["gymnasium"] = _fake_gym
-if "imageio" not in sys.modules:
+if "imageio" not in sys.modules and importlib.util.find_spec("imageio") is None:
     sys.modules["imageio"] = MagicMock()
 
 
