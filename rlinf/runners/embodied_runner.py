@@ -29,15 +29,12 @@ from rlinf.data.schema.embodied_trajectory import (
 )
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import (
-    CheckpointManager,
-    check_progress,
-    checkpoint_resume_step,
-)
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 from rlinf.utils.timers import Timer
 
 logger = logging.getLogger(__name__)
@@ -152,9 +149,6 @@ class EmbodiedRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
-        self._checkpoint_manager = CheckpointManager(
-            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-        )
 
         # compute `max_steps`
         self.set_max_steps()
@@ -260,8 +254,11 @@ class EmbodiedRunner:
             self.logger.info(
                 f"Resuming training from checkpoint directory {resume_dir}."
             )
-            self.global_step = checkpoint_resume_step(resume_dir)
+            self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
             actor_checkpoint_path = os.path.join(resume_dir, "actor")
+            assert os.path.exists(actor_checkpoint_path), (
+                f"resume_dir {actor_checkpoint_path} does not exist."
+            )
             self.actor.load_checkpoint(actor_checkpoint_path).wait()
         except BaseException:
             self._finish_run(close_env_proxy=env_proxy_bound)
@@ -452,7 +449,8 @@ class EmbodiedRunner:
                 eval_metrics = {f"eval/{k}": v for k, v in eval_metrics.items()}
                 self.metric_logger.log(data=eval_metrics, step=step)
 
-        self._maybe_save_checkpoint(save_model)
+        if save_model:
+            self._save_checkpoint()
 
         return eval_metrics
 
@@ -600,15 +598,6 @@ class EmbodiedRunner:
 
     def _finish_run(self, *, close_env_proxy: bool = True) -> None:
         errors: list[BaseException] = []
-        if sys.exc_info()[0] is not None:
-            self._checkpoint_manager.abort()
-        else:
-            try:
-                self._checkpoint_manager.close()
-            except BaseException as exc:
-                self.logger.warning(f"Checkpoint shutdown failed: {exc!r}")
-                errors.append(exc)
-
         if self.session_server is not None and not self._session_stopped:
             from rlinf.workers.rollout.sglang.launcher import (
                 stop_embodied_session_server,
@@ -869,25 +858,21 @@ class EmbodiedRunner:
                 eval_metrics=eval_metrics,
             )
 
-    def _maybe_save_checkpoint(self, save_model: bool) -> None:
-        self._checkpoint_manager.poll()
-        if save_model:
-            self._save_checkpoint()
-        elif self.cfg.runner.get("enable_per_step_save", False):
-            self._save_checkpoint(is_temporary=True)
-
-    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+    def _save_checkpoint(self):
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
-        checkpoint_dir = os.path.join(
+        base_output_dir = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
-            "checkpoints",
-            f"global_step_{self.global_step}",
+            f"checkpoints/global_step_{self.global_step}",
         )
-        with self._checkpoint_manager.begin_save(
-            checkpoint_dir, self.global_step, is_temporary=is_temporary
-        ) as checkpoint:
-            checkpoint.save_worker(self.actor, "actor")
+        actor_save_path = os.path.join(base_output_dir, "actor")
+        os.makedirs(actor_save_path, exist_ok=True)
+        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_step},
+        )
 
     def set_max_steps(self):
         self.num_steps_per_epoch = 1

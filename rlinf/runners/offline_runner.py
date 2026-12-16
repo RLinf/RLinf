@@ -23,15 +23,12 @@ from omegaconf.dictconfig import DictConfig
 
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.logging import get_logger
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.metric_utils import compute_evaluate_metrics, print_metrics_table
-from rlinf.utils.runner_utils import (
-    CheckpointManager,
-    check_progress,
-    checkpoint_resume_step,
-)
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 
 
 class OfflineRunner:
@@ -54,9 +51,6 @@ class OfflineRunner:
         self.rollout_channel = Channel.create("Rollout")
 
         self.global_step = 0
-        self._checkpoint_manager = CheckpointManager(
-            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-        )
 
         self.set_max_steps()
 
@@ -129,8 +123,11 @@ class OfflineRunner:
             return
 
         self.logger.info(f"Resuming training from checkpoint directory {resume_dir}.")
-        self.global_step = checkpoint_resume_step(resume_dir)
+        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
+        assert os.path.exists(actor_checkpoint_path), (
+            f"resume_dir {actor_checkpoint_path} does not exist."
+        )
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
     def update_rollout_weights(self):
@@ -253,7 +250,7 @@ class OfflineRunner:
                 ranked_metrics_list[rank] = compute_evaluate_metrics(metrics_list)
         return aggregated_metrics, ranked_metrics_list
 
-    def run(self) -> None:
+    def run(self):
         start_step = self.global_step
         start_time = time.time()
         log_interval = int(self.cfg.runner.log_interval)
@@ -261,134 +258,120 @@ class OfflineRunner:
             raise ValueError(f"runner.log_interval must be >= 1, got {log_interval}.")
         worker_step_synced = False
 
-        try:
-            while self.global_step < self.max_steps:
-                _step = self.global_step
-                next_step = _step + 1
-                if not worker_step_synced:
-                    self.actor.set_global_step(_step)
+        while self.global_step < self.max_steps:
+            _step = self.global_step
+            next_step = _step + 1
+            if not worker_step_synced:
+                self.actor.set_global_step(_step)
 
-                with self.timer("step"):
-                    actor_training_handle: Handle = self.actor.run_training()
-                    actor_metrics_per_rank = actor_training_handle.wait()
-                    if not isinstance(actor_metrics_per_rank, list):
-                        actor_metrics_per_rank = [actor_metrics_per_rank]
-                    (
-                        _actor_time_metrics_agg,
-                        actor_time_metrics_per_rank,
-                    ) = actor_training_handle.consume_durations(return_per_rank=True)
+            with self.timer("step"):
+                actor_training_handle: Handle = self.actor.run_training()
+                actor_metrics_per_rank = actor_training_handle.wait()
+                if not isinstance(actor_metrics_per_rank, list):
+                    actor_metrics_per_rank = [actor_metrics_per_rank]
+                (
+                    _actor_time_metrics_agg,
+                    actor_time_metrics_per_rank,
+                ) = actor_training_handle.consume_durations(return_per_rank=True)
 
-                ranked_actor_training_results = [
-                    {"rank": rank, "train": rank_metrics}
-                    for rank, rank_metrics in enumerate(actor_metrics_per_rank)
-                    if rank_metrics is not None
-                ]
-                metrics, actor_training_metrics_per_rank = (
-                    self._process_ranked_numeric_results(
-                        ranked_actor_training_results, metric_field="train"
-                    )
+            ranked_actor_training_results = [
+                {"rank": rank, "train": rank_metrics}
+                for rank, rank_metrics in enumerate(actor_metrics_per_rank)
+                if rank_metrics is not None
+            ]
+            metrics, actor_training_metrics_per_rank = (
+                self._process_ranked_numeric_results(
+                    ranked_actor_training_results, metric_field="train"
                 )
-                metrics.pop("__global_step", None)
-                global_steps = []
-                for rank_metrics in actor_training_metrics_per_rank:
-                    if "__global_step" in rank_metrics:
-                        global_steps.append(int(rank_metrics.pop("__global_step")))
+            )
+            metrics.pop("__global_step", None)
+            global_steps = []
+            for rank_metrics in actor_training_metrics_per_rank:
+                if "__global_step" in rank_metrics:
+                    global_steps.append(int(rank_metrics.pop("__global_step")))
 
-                if global_steps:
-                    self.global_step = max(global_steps)
-                    worker_step_synced = True
-                else:
-                    self.global_step = next_step
-                    worker_step_synced = False
-                _step = self.global_step
+            if global_steps:
+                self.global_step = max(global_steps)
+                worker_step_synced = True
+            else:
+                self.global_step = next_step
+                worker_step_synced = False
+            _step = self.global_step
 
-                run_val, save_model, is_train_end = check_progress(
-                    self.global_step,
-                    self.max_steps,
-                    self.cfg.runner.val_check_interval,
-                    self.cfg.runner.save_interval,
-                    1.0,
-                    run_time_exceeded=False,
+            run_val, save_model, is_train_end = check_progress(
+                self.global_step,
+                self.max_steps,
+                self.cfg.runner.val_check_interval,
+                self.cfg.runner.save_interval,
+                1.0,
+                run_time_exceeded=False,
+            )
+            eval_episodes = int(self.cfg.runner.get("eval_episodes", 0))
+            eval_metrics: dict[str, Any] = {}
+            if run_val and eval_episodes > 0:
+                with self.timer("eval"):
+                    self.update_rollout_weights()
+                    eval_metrics = {f"eval/{k}": v for k, v in self.evaluate().items()}
+                    self.metric_logger.log(data=eval_metrics, step=_step)
+            if save_model:
+                self._save_checkpoint()
+
+            time_metrics = self.timer.consume_durations()
+            time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+            actor_time_metrics_agg = self._aggregate_numeric_metrics(
+                actor_time_metrics_per_rank
+            )
+            time_metrics.update(
+                {f"time/actor/{k}": v for k, v in actor_time_metrics_agg.items()}
+            )
+            training_metrics = {f"train/{k}": v for k, v in metrics.items()}
+
+            if _step == start_step + 1 or _step % log_interval == 0:
+                self.metric_logger.log(time_metrics, _step)
+                self.metric_logger.log(training_metrics, _step)
+                self._log_ranked_metrics(
+                    metrics_list=actor_training_metrics_per_rank,
+                    step=_step,
+                    prefix="train",
+                    worker_group_name=self.actor.worker_group_name,
                 )
-                eval_episodes = int(self.cfg.runner.get("eval_episodes", 0))
-                eval_metrics: dict[str, Any] = {}
-                if run_val and eval_episodes > 0:
-                    with self.timer("eval"):
-                        self.update_rollout_weights()
-                        eval_metrics = {
-                            f"eval/{k}": v for k, v in self.evaluate().items()
-                        }
-                        self.metric_logger.log(data=eval_metrics, step=_step)
-                self._maybe_save_checkpoint(save_model)
-
-                time_metrics = self.timer.consume_durations()
-                time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-                actor_time_metrics_agg = self._aggregate_numeric_metrics(
-                    actor_time_metrics_per_rank
+                self._log_ranked_metrics(
+                    metrics_list=actor_time_metrics_per_rank,
+                    step=_step,
+                    prefix="time/actor",
+                    worker_group_name=self.actor.worker_group_name,
                 )
-                time_metrics.update(
-                    {f"time/actor/{k}": v for k, v in actor_time_metrics_agg.items()}
+                logging_metrics = dict(time_metrics)
+                logging_metrics.update(training_metrics)
+                logging_metrics.update(eval_metrics)
+                self.print_metrics_table_async(
+                    _step - 1, self.max_steps, start_time, logging_metrics, start_step
                 )
-                training_metrics = {f"train/{k}": v for k, v in metrics.items()}
-
-                if _step == start_step + 1 or _step % log_interval == 0:
-                    self.metric_logger.log(time_metrics, _step)
-                    self.metric_logger.log(training_metrics, _step)
-                    self._log_ranked_metrics(
-                        metrics_list=actor_training_metrics_per_rank,
-                        step=_step,
-                        prefix="train",
-                        worker_group_name=self.actor.worker_group_name,
-                    )
-                    self._log_ranked_metrics(
-                        metrics_list=actor_time_metrics_per_rank,
-                        step=_step,
-                        prefix="time/actor",
-                        worker_group_name=self.actor.worker_group_name,
-                    )
-                    logging_metrics = dict(time_metrics)
-                    logging_metrics.update(training_metrics)
-                    logging_metrics.update(eval_metrics)
-                    self.print_metrics_table_async(
-                        _step - 1,
-                        self.max_steps,
-                        start_time,
-                        logging_metrics,
-                        start_step,
-                    )
-        except BaseException:
-            self._checkpoint_manager.abort()
-            raise
 
         self._finish_run()
 
     def _finish_run(self) -> None:
-        self._checkpoint_manager.close()
         self.metric_logger.finish()
 
         self.log_queue.put(None)
         self.log_queue.join()
         self.log_thread.join(timeout=1.0)
 
-    def _maybe_save_checkpoint(self, save_model: bool) -> None:
-        self._checkpoint_manager.poll()
-        if save_model:
-            self._save_checkpoint()
-        elif self.cfg.runner.get("enable_per_step_save", False):
-            self._save_checkpoint(is_temporary=True)
-
-    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+    def _save_checkpoint(self):
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
-        checkpoint_dir = os.path.join(
+        base_output_dir = os.path.join(
             self.cfg.runner.logger.log_path,
             self.cfg.runner.logger.experiment_name,
-            "checkpoints",
-            f"global_step_{self.global_step}",
+            f"checkpoints/global_step_{self.global_step}",
         )
-        with self._checkpoint_manager.begin_save(
-            checkpoint_dir, self.global_step, is_temporary=is_temporary
-        ) as checkpoint:
-            checkpoint.save_worker(self.actor, "actor")
+        actor_save_path = os.path.join(base_output_dir, "actor")
+        os.makedirs(actor_save_path, exist_ok=True)
+        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_step},
+        )
 
     def set_max_steps(self):
         self.num_steps_per_epoch = 1

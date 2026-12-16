@@ -335,4 +335,4 @@ class AgentRunner(ReasoningRunner):
             for tool_worker in self.tool_workers:
                 tool_worker.stop_server()
             global_pbar.close()
-            self.metric_logger.finxish()
+            self.metric_logger.finish()

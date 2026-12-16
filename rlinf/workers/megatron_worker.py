@@ -815,6 +815,7 @@ class MegatronWorker(MegatronModelManager, Worker):
         self,
         input_channel: Channel,
         output_channel: Channel | None = None,
+        do_offload: bool = True,
         compute_rollout_metrics: bool = True,
     ):
         """Run the training loop."""
@@ -916,6 +917,10 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         if output_channel is not None:
             self.put_result(rollout_result, output_channel)
+
+        if do_offload:
+            # this is training, so we offload both weights and optimizer states
+            self._offload_weight_and_optimizer()
 
         return rollout_metrics, training_metrics_list
 

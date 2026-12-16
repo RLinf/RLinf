@@ -51,7 +51,7 @@ from rlinf.utils.metric_utils import (
     compute_rollout_metrics,
     compute_staleness_metrics,
 )
-from rlinf.utils.runner_utils import CheckpointManager, checkpoint_resume_step
+from rlinf.utils.runner_utils import CheckpointManager
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
@@ -906,12 +906,13 @@ def test_parse_global_step_rejects_invalid_checkpoint_directories(checkpoint_pat
         checkpoint_utils.parse_global_step_from_checkpoint_path(checkpoint_path)
 
 
-class _StubRunner(ReasoningRunner):
+class _StubRunner:
     """Expose only the checkpoint helpers and state used by these tests."""
 
     def __init__(self, critic=None):
         self.critic = critic
-        self._checkpoint_manager = CheckpointManager()
+
+    _is_complete_checkpoint = ReasoningRunner._is_complete_checkpoint
 
 
 class _ImmediateHandle:
@@ -920,7 +921,7 @@ class _ImmediateHandle:
 
 
 class _Actor:
-    def save_checkpoint(self, path: str, _step: int, is_temporary: bool = False):
+    def save_checkpoint(self, path: str, _step: int, *, is_temporary: bool):
         os.makedirs(path, exist_ok=True)
         return _ImmediateHandle()
 
@@ -959,6 +960,7 @@ def _resolve_auto_resume(log_path: Path, *, critic=None) -> str | None:
 
 def _saving_runner(tmp_path: Path) -> _StubRunner:
     runner = _StubRunner()
+    runner._checkpoint_manager = CheckpointManager()
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -1006,36 +1008,43 @@ def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     assert not _StubRunner(critic=object())._is_complete_checkpoint(str(checkpoint))
 
 
-def test_checkpoint_saves_dataloader_state(tmp_path):
+def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     runner = _saving_runner(tmp_path)
-    runner._save_checkpoint()
+    written_paths = []
+
+    def save(_state, path):
+        written_paths.append(path)
+        Path(path).write_bytes(b"complete")
+
+    monkeypatch.setattr("rlinf.runners.reasoning_runner.torch.save", save)
+
+    ReasoningRunner._save_checkpoint(runner)
 
     checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
-    state = torch.load(checkpoint / "data" / "data.pt", weights_only=True)
-    assert state == runner.train_dataloader.state_dict()
+    final_path = checkpoint / "data" / "data.pt"
+    assert written_paths == [f"{final_path}.tmp"]
+    assert final_path.read_bytes() == b"complete"
+    assert not Path(f"{final_path}.tmp").exists()
     assert runner._is_complete_checkpoint(str(checkpoint))
 
 
-def test_interrupted_dataloader_save_blocks_resume(tmp_path, monkeypatch):
+def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monkeypatch):
     runner = _saving_runner(tmp_path)
-    log_path = tmp_path / "experiment"
-    previous = _write_checkpoint(log_path / "checkpoints", 7, complete=True)
 
     def interrupted_save(_state, path):
         Path(path).write_bytes(b"partial")
         raise RuntimeError("interrupted")
 
-    monkeypatch.setattr("torch.save", interrupted_save)
+    monkeypatch.setattr("rlinf.runners.reasoning_runner.torch.save", interrupted_save)
 
     with pytest.raises(RuntimeError, match="interrupted"):
-        runner._save_checkpoint()
+        ReasoningRunner._save_checkpoint(runner)
 
-    checkpoint = log_path / "checkpoints" / "global_step_8"
-    assert (checkpoint / "data" / "data.pt").read_bytes() == b"partial"
-    assert (checkpoint / ".in_progress").is_file()
-    assert _resolve_auto_resume(log_path) == str(previous)
-    with pytest.raises(RuntimeError, match="incomplete"):
-        checkpoint_resume_step(str(checkpoint))
+    checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
+    final_path = checkpoint / "data" / "data.pt"
+    assert not final_path.exists()
+    assert not Path(f"{final_path}.tmp").exists()
+    assert not runner._is_complete_checkpoint(str(checkpoint))
 
 
 _REDIRECTED_ENTRYPOINT = textwrap.dedent(

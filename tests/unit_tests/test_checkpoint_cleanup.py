@@ -119,7 +119,6 @@ def test_sft_runner_save_checkpoint_preserves_best_model_and_prunes(tmp_path: Pa
 
     runner = SFTRunner.__new__(SFTRunner)
     runner.early_stop = None
-    runner._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=2)
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -132,11 +131,11 @@ def test_sft_runner_save_checkpoint_preserves_best_model_and_prunes(tmp_path: Pa
         }
     )
 
-    def _fake_actor_save(path: str, step: int, is_temporary: bool = False):
+    def _fake_actor_save(path: str, step: int):
         os.makedirs(path, exist_ok=True)
         Path(path, f"step_{step}.pt").write_bytes(b"ok")
         handle = MagicMock()
-        handle.wait.return_value = [False]
+        handle.wait.return_value = None
         return handle
 
     runner.actor = MagicMock()
@@ -805,7 +804,7 @@ def test_async_cleanup_isolates_reused_step_and_drains(
         assert started.wait(timeout=5)
         assert not old.exists()
         assert not (current / ".in_progress").exists()
-        with manager.begin_save(str(old), step=1, prune=False) as save:
+        with manager.begin_save(str(old), step=1, is_temporary=True) as save:
             save.save_worker(worker, "actor")
             (old / "actor" / "weights.bin").write_bytes(b"new")
         assert not removed.is_set()
@@ -1401,18 +1400,22 @@ def test_validate_fsdp_cfg_async_save_options():
         validate_fsdp_cfg(bad_threads)
 
 
-@pytest.mark.parametrize("task_type", ["embodied", "offline", "sft"])
-def test_async_fsdp_rejects_unsupported_workers(task_type):
+@pytest.mark.parametrize(
+    "task_type", ["embodied", "offline", "sft", "coding_online_rl"]
+)
+@pytest.mark.parametrize("option", ["fsdp_config", "megatron", "enable_per_step_save"])
+def test_checkpoint_options_require_reasoning_or_agent_training(task_type, option):
     from rlinf.config import validate_cfg
 
-    cfg = OmegaConf.create(
-        {
-            "cluster": {},
-            "runner": {"task_type": task_type},
-            "actor": {"training_backend": "fsdp", "fsdp_config": {"async_save": True}},
+    cfg = OmegaConf.create({"cluster": {}, "runner": {"task_type": task_type}})
+    if option == "enable_per_step_save":
+        cfg.runner.enable_per_step_save = True
+    else:
+        cfg.actor = {
+            "training_backend": "fsdp" if option == "fsdp_config" else "megatron",
+            option: {"async_save": True},
         }
-    )
-    with pytest.raises(ValueError, match="actor.fsdp_config.async_save"):
+    with pytest.raises(ValueError, match="runner.task_type='reasoning'"):
         validate_cfg(cfg)
 
 
@@ -1652,26 +1655,10 @@ def _shard_model(model, strategy_name, device, mesh):
     return FSDP(model, device_mesh=mesh, use_orig_params=True, device_id=device)
 
 
-def _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format):
+def _sharded_checkpoint_manager(device, mesh, strategy_name):
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
     from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
-
-    class LocalShardManager(FSDPModelManager):
-        def save_checkpoint(self, save_path, step=0, is_temporary=False):
-            self._save_model_checkpoint(
-                save_path,
-                self.optimizer,
-                self.lr_scheduler,
-                "local_shard",
-                is_temporary=is_temporary,
-            )
-            return False
-
-        def load_checkpoint(self, load_path):
-            self._load_model_checkpoint(
-                load_path, self.optimizer, self.lr_scheduler, "local_shard"
-            )
 
     torch.manual_seed(42)
     model = _shard_model(
@@ -1680,10 +1667,9 @@ def _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format):
         device,
         mesh,
     )
-    manager_type = FSDPModelManager if checkpoint_format == "dcp" else LocalShardManager
-    mgr = object.__new__(manager_type)
+    mgr = object.__new__(FSDPModelManager)
     mgr._cfg = _make_fsdp_cfg()
-    mgr._cfg.fsdp_config.async_save = checkpoint_format == "dcp"
+    mgr._cfg.fsdp_config.async_save = True
     mgr._cfg.fsdp_config.strategy = strategy_name
     mgr._strategy = FSDPStrategyBase.create(
         mgr._cfg, dist.get_world_size(), mesh.get_group("fsdp")
@@ -1703,11 +1689,11 @@ def _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format):
     return mgr
 
 
-def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, checkpoint_format):
+def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name):
     from rlinf.hybrid_engines.fsdp import to_local_if_dtensor
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
-    mgr = _sharded_checkpoint_manager(device, mesh, strategy_name, checkpoint_format)
+    mgr = _sharded_checkpoint_manager(device, mesh, strategy_name)
     model, opt = mgr.model, mgr.optimizer
     mgr.ema = FSDPEMA(model, decay=0.9, device_mode="cpu")
     mgr.ema.update(model)
@@ -1723,9 +1709,7 @@ def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, checkpoint_forma
     assert expected_moments
     expected_epoch = mgr.lr_scheduler.last_epoch
     try:
-        assert mgr.save_checkpoint(str(tmp_path), step=5) is (
-            checkpoint_format == "dcp"
-        )
+        assert mgr.save_checkpoint(str(tmp_path), step=5)
         with torch.no_grad():
             for p in model.parameters():
                 p.add_(123.0)
@@ -1751,17 +1735,14 @@ def _check_fsdp_snapshot(tmp_path, device, mesh, strategy_name, checkpoint_forma
 
 
 @pytest.mark.parametrize("strategy_name", ["fsdp", "fsdp2"])
-@pytest.mark.parametrize("checkpoint_format", ["dcp", "local_shard"])
-def test_fsdp_snapshot_isolation_and_ema_roundtrip(
-    tmp_path: Path, strategy_name: str, checkpoint_format: str
-):
-    _run_two_ranks(tmp_path, _check_fsdp_snapshot, strategy_name, checkpoint_format)
+def test_fsdp_snapshot_isolation_and_ema_roundtrip(tmp_path: Path, strategy_name: str):
+    _run_two_ranks(tmp_path, _check_fsdp_snapshot, strategy_name)
 
 
 def _check_offloaded_fsdp2(tmp_path, device, mesh):
     from torch.distributed import checkpoint as dcp
 
-    mgr = _sharded_checkpoint_manager(device, mesh, "fsdp2", "dcp")
+    mgr = _sharded_checkpoint_manager(device, mesh, "fsdp2")
     expected = [p.to_local().detach().cpu().clone() for p in mgr.model.parameters()]
     mgr.offload_param_and_grad()
     mgr.offload_optimizer()
@@ -1807,115 +1788,6 @@ def _check_offloaded_fsdp2(tmp_path, device, mesh):
 
 def test_fsdp2_offloaded_async_save_roundtrip(tmp_path: Path):
     _run_two_ranks(tmp_path, _check_offloaded_fsdp2, cuda_only=True)
-
-
-def test_embodied_offline_supermimic_runners_use_checkpoint_manager(tmp_path: Path):
-    from rlinf.runners.embodied_runner import EmbodiedRunner
-    from rlinf.runners.offline_runner import OfflineRunner
-    from rlinf.runners.supermimic_runner import _RUNNER_STATE, SuperMimicRunner
-
-    class _DoneHandle:
-        def __init__(self, result):
-            self._result = result
-
-        def wait(self):
-            return self._result
-
-    # 1. EmbodiedRunner: registers async save and closes on _finish_run.
-    embodied = EmbodiedRunner.__new__(EmbodiedRunner)
-    embodied.cfg = OmegaConf.create(
-        {
-            "runner": {
-                "logger": {"log_path": str(tmp_path / "emb"), "experiment_name": "exp"},
-                "max_ckpt_to_keep": 1,
-                "enable_per_step_save": True,
-            }
-        }
-    )
-    embodied.session_server = None
-    embodied._log_stopped = False
-    embodied.global_step = 3
-    embodied.logger = MagicMock()
-    embodied.metric_logger = MagicMock()
-    embodied.log_queue = MagicMock()
-    embodied.log_thread = MagicMock()
-    embodied._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
-    embodied.actor = MagicMock()
-    embodied.actor.save_checkpoint.return_value = _DoneHandle([True])
-    embodied.actor.poll_checkpoint.return_value = _DoneHandle([False])
-    embodied.actor.close_checkpoint.return_value = _DoneHandle([None])
-
-    embodied._maybe_save_checkpoint(save_model=False)
-    step3_dir = tmp_path / "emb" / "exp" / "checkpoints" / "global_step_3"
-    assert is_temporary_checkpoint(str(step3_dir))
-    assert embodied._checkpoint_manager.has_pending is True
-
-    embodied._finish_run()
-    assert embodied._checkpoint_manager.has_pending is False
-    embodied.actor.close_checkpoint.assert_called_with()
-    embodied.metric_logger.finish.assert_called_once()
-
-    # 2. OfflineRunner: registers async save and closes on _finish_run.
-    offline = OfflineRunner.__new__(OfflineRunner)
-    offline.cfg = OmegaConf.create(
-        {
-            "runner": {
-                "logger": {"log_path": str(tmp_path / "off"), "experiment_name": "exp"},
-                "max_ckpt_to_keep": 1,
-                "enable_per_step_save": False,
-            }
-        }
-    )
-    offline.global_step = 2
-    offline.logger = MagicMock()
-    offline.metric_logger = MagicMock()
-    offline.log_queue = MagicMock()
-    offline.log_thread = MagicMock()
-    offline._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
-    offline.actor = MagicMock()
-    offline.actor.save_checkpoint.return_value = _DoneHandle([True])
-    offline.actor.close_checkpoint.return_value = _DoneHandle([None])
-
-    offline._maybe_save_checkpoint(save_model=True)
-    assert offline._checkpoint_manager.has_pending is True
-    offline._finish_run()
-    assert offline._checkpoint_manager.has_pending is False
-    offline.metric_logger.finish.assert_called_once()
-
-    # 3. SuperMimic saves the runner state while the actor writes.
-    sm = SuperMimicRunner.__new__(SuperMimicRunner)
-    sm.cfg = OmegaConf.create(
-        {
-            "runner": {
-                "logger": {"log_path": str(tmp_path / "sm"), "experiment_name": "exp"},
-                "max_ckpt_to_keep": 1,
-            }
-        }
-    )
-    sm.session_server = None
-    sm._log_stopped = False
-    sm.global_step = 4
-    sm.anchor = 1.0
-    sm.env_steps = 10
-    sm.logger = MagicMock()
-    sm.metric_logger = MagicMock()
-    sm.log_queue = MagicMock()
-    sm.log_thread = MagicMock()
-    sm._checkpoint_manager = CheckpointManager(max_ckpt_to_keep=1)
-    sm.actor = MagicMock()
-    sm.env = MagicMock()
-    sm.actor.save_checkpoint.return_value = _DoneHandle([True])
-    sm.env.save_checkpoint.return_value = _DoneHandle([None])
-    sm.actor.poll_checkpoint.return_value = _DoneHandle([False])
-    sm.actor.close_checkpoint.return_value = _DoneHandle([None])
-
-    sm._save_checkpoint(is_temporary=False)
-    sm_step_dir = Path(sm._checkpoint_root()) / "global_step_4"
-    assert (sm_step_dir / _RUNNER_STATE).is_file()
-    assert sm._latest_checkpoint() is None
-
-    sm._finish_run()
-    assert sm._latest_checkpoint() == str(sm_step_dir)
 
 
 def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkeypatch):
@@ -2054,171 +1926,6 @@ def checkpoint_group(tmp_path):
         dist.destroy_process_group()
 
 
-def test_iql_checkpoint_restores_networks_and_rank_zero_state(
-    tmp_path, checkpoint_group
-):
-    from rlinf.workers.actor.fsdp_iql_policy_worker import EmbodiedIQLFSDPPolicy
-
-    worker = _cpu_checkpoint_manager(
-        manager_type=EmbodiedIQLFSDPPolicy, asynchronous=False
-    )
-    worker._use_fsdp_wrap = False
-    worker.critic_model = torch.nn.Linear(4, 4)
-    worker.value_model = torch.nn.Linear(4, 1)
-    worker.target_model = torch.nn.Linear(4, 4)
-    worker.qf_optimizer = worker.vf_optimizer = None
-    worker.qf_lr_scheduler = worker.vf_lr_scheduler = None
-    worker.offline_data_loader = None
-    worker._global_step, worker._data_epoch, worker._data_iter_offset = 5, 1, 2
-    models = [
-        worker.model,
-        worker.critic_model,
-        worker.value_model,
-        worker.target_model,
-    ]
-    expected = [model.weight.detach().clone() for model in models]
-    try:
-        for rank in (1, 0):
-            worker._rank = rank
-            path = tmp_path / f"iql_rank_{rank}"
-            assert worker.save_checkpoint(str(path), 5, is_temporary=True) is False
-            if rank == 1:
-                worker.wait_checkpoint()
-                assert not (path / "iql_components").exists()
-        with torch.no_grad():
-            for model in models:
-                model.weight.zero_()
-        worker._global_step = worker._data_epoch = worker._data_iter_offset = 0
-        worker.load_checkpoint(str(path))
-        for model, weight in zip(models, expected):
-            torch.testing.assert_close(model.weight, weight)
-        assert (worker._global_step, worker._data_epoch, worker._data_iter_offset) == (
-            5,
-            1,
-            2,
-        )
-        for directory in ("actor_policy", "critic", "value"):
-            assert (
-                path / directory / "local_shard_checkpoint/checkpoint_rank_0.pt"
-            ).is_file()
-            assert not (path / directory / "model_state_dict").exists()
-    finally:
-        worker.close_checkpoint()
-
-
-def _make_sac_worker(*, device):
-    from rlinf.data.storage.replay import TrajectoryReplayBuffer
-    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
-
-    worker = _cpu_checkpoint_manager(
-        manager_type=EmbodiedSACFSDPPolicy, asynchronous=False
-    )
-    worker._rank = dist.get_rank()
-    worker.device = device
-    worker.model.to(device)
-    worker.cfg = OmegaConf.create({"actor": {"fsdp_config": {"use_orig_params": True}}})
-    worker.optimizer = torch.optim.SGD([worker.model.weight], lr=0.1)
-    worker.lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 2)
-    worker.qf_optimizer = torch.optim.SGD([worker.model.bias], lr=0.2)
-    worker.qf_lr_scheduler = torch.optim.lr_scheduler.StepLR(worker.qf_optimizer, 2)
-    worker.alpha_optimizer = None
-    worker.replay_buffer = TrajectoryReplayBuffer(seed=12)
-    return worker
-
-
-def _check_sac_target(tmp_path, device, mesh):
-    from rlinf.hybrid_engines.fsdp import to_local_if_dtensor
-    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
-
-    for strategy_name in ("fsdp", "fsdp2"):
-        torch.manual_seed(42)
-        worker = _make_sac_worker(device=device)
-        worker._cfg.fsdp_config.strategy = strategy_name
-        worker._strategy = FSDPStrategyBase.create(
-            worker._cfg, dist.get_world_size(), mesh.get_group("fsdp")
-        )
-        target = nn.Sequential(nn.Linear(8, 8), nn.ReLU(), nn.Linear(8, 4))
-        expected = {k: v.clone() for k, v in target.state_dict().items()}
-        worker.target_model = _shard_model(target, strategy_name, device, mesh)
-        path = tmp_path / strategy_name
-        try:
-            assert worker.save_checkpoint(str(path), step=1, is_temporary=True) is False
-            worker.wait_checkpoint()
-            saved = (
-                path
-                / "sac_components/target_model"
-                / f"checkpoint_rank_{worker._rank}.pt"
-            )
-            torch.testing.assert_close(
-                torch.load(saved, map_location="cpu", weights_only=True), expected
-            )
-            with torch.no_grad():
-                for p in worker.target_model.parameters():
-                    to_local_if_dtensor(p).zero_()
-            worker.load_checkpoint(str(path))
-            restored = worker._strategy.get_model_state_dict(
-                worker.target_model, cpu_offload=False, full_state_dict=True
-            )
-            torch.testing.assert_close(
-                {k: v.cpu() for k, v in restored.items()}, expected
-            )
-        finally:
-            worker.close_checkpoint()
-            worker.replay_buffer.close()
-
-
-def test_sac_checkpoint_restores_full_target_on_each_rank(tmp_path):
-    _run_two_ranks(tmp_path, _check_sac_target)
-
-
-def test_sac_checkpoint_restores_temperature_target_and_replay(
-    tmp_path, checkpoint_group
-):
-    worker = _make_sac_worker(device=torch.device("cpu"))
-    worker.entropy_temp = torch.nn.Linear(1, 1)
-    worker.alpha_optimizer = torch.optim.SGD(worker.entropy_temp.parameters(), lr=0.3)
-    worker.alpha_lr_scheduler = torch.optim.lr_scheduler.StepLR(
-        worker.alpha_optimizer, 2
-    )
-    worker.target_model = torch.nn.Linear(4, 4)
-    models = [worker.model, worker.entropy_temp, worker.target_model]
-    expected = [model.weight.detach().clone() for model in models]
-    try:
-        assert not worker.save_checkpoint(str(tmp_path), 1)
-        worker.replay_buffer.seed = 99
-        with torch.no_grad():
-            for model in models:
-                model.weight.zero_()
-        worker.load_checkpoint(str(tmp_path))
-        for model, weight in zip(models, expected):
-            torch.testing.assert_close(model.weight, weight)
-        assert worker.replay_buffer.seed == 12
-        assert (tmp_path / "sac_components/alpha/dcp_checkpoint").is_dir()
-        assert not (tmp_path / "sac_components/alpha/model_state_dict").exists()
-    finally:
-        worker.close_checkpoint()
-        worker.replay_buffer.close()
-
-
-def test_vlm_sft_checkpoint_restores_data_position(tmp_path, checkpoint_group):
-    from rlinf.workers.sft.fsdp_vlm_sft_worker import FSDPVlmSftWorker
-
-    worker = _cpu_checkpoint_manager(manager_type=FSDPVlmSftWorker, asynchronous=False)
-    worker._rank = 0
-    worker.data_loader = range(5)
-    worker._data_epoch, worker._data_iter_offset = 3, 2
-    try:
-        assert not worker.save_checkpoint(str(tmp_path), 8, is_temporary=True)
-        assert (tmp_path / "data_state.json").is_file()
-        worker._data_epoch = worker._data_iter_offset = 0
-        worker.load_checkpoint(str(tmp_path))
-        assert worker._data_epoch == 3
-        assert next(worker.data_iter) == 2
-        assert not (tmp_path / "model_state_dict").exists()
-    finally:
-        worker.close_checkpoint()
-
-
 def _check_cuda_staging(save_dir, device, mesh):
     from torch.distributed import checkpoint as dcp
     from torch.distributed._shard.sharded_tensor import ShardedTensor
@@ -2325,9 +2032,7 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
 ):
     pytest.importorskip("pandas")
     from rlinf.runners.reasoning_runner import ReasoningRunner
-    from rlinf.runners.supermimic_runner import _RUNNER_STATE, SuperMimicRunner
 
-    # 1. ReasoningRunner: half-written step 110 (both legacy and .in_progress) must not evict step 100.
     runner = ReasoningRunner.__new__(ReasoningRunner)
     runner.critic = None
     runner._checkpoint_manager = CheckpointManager(
@@ -2384,47 +2089,6 @@ def test_incomplete_checkpoint_never_evicts_complete_and_same_step_invalidates(
         runner._save_checkpoint()
     assert (ckpt_root / "global_step_100" / "data" / "data.pt").is_file()
     assert not runner._is_complete_checkpoint(str(ckpt_root / "global_step_100"))
-
-    # 2. SuperMimicRunner: half-written step 110 does not evict step 100 and is skipped by _latest_checkpoint.
-    sm = SuperMimicRunner.__new__(SuperMimicRunner)
-    sm.cfg = OmegaConf.create(
-        {
-            "runner": {
-                "logger": {"log_path": str(tmp_path / "sm"), "experiment_name": "exp"},
-                "max_ckpt_to_keep": 2,
-            }
-        }
-    )
-    sm.anchor = 1.0
-    sm.env_steps = 10
-    sm.logger = MagicMock()
-    sm._checkpoint_manager = CheckpointManager(
-        max_ckpt_to_keep=2, is_complete_fn=sm._is_complete_checkpoint
-    )
-    sm.actor = MagicMock()
-    sm.env = MagicMock()
-    sm.actor.save_checkpoint.return_value = MagicMock(wait=lambda: [False])
-    sm.env.save_checkpoint.return_value = MagicMock(wait=lambda: None)
-
-    sm_root = Path(sm._checkpoint_root())
-    sm.global_step = 100
-    sm._save_checkpoint()
-    (sm_root / "global_step_110" / "actor").mkdir(parents=True)
-    assert sm._latest_checkpoint() == str(sm_root / "global_step_100")
-
-    sm.global_step = 105
-    sm._save_checkpoint()
-    assert (sm_root / "global_step_100").is_dir()
-    assert (sm_root / "global_step_105").is_dir()
-    assert sm._latest_checkpoint() == str(sm_root / "global_step_105")
-
-    # Auto resume skips the failed retry even with the old runner state present.
-    sm.actor.save_checkpoint.side_effect = RuntimeError("mid-save crash")
-    sm.global_step = 105
-    with pytest.raises(RuntimeError, match="mid-save crash"):
-        sm._save_checkpoint()
-    assert (sm_root / "global_step_105" / _RUNNER_STATE).is_file()
-    assert sm._latest_checkpoint() == str(sm_root / "global_step_100")
 
 
 def test_async_save_isolates_full_and_ema_state(
@@ -2545,43 +2209,6 @@ def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
     assert actor.run_training.call_count == 1 - resume_step
     rollout.http_server_stop.assert_called_once_with()
     actor.abort_checkpoint.assert_not_called()
-
-
-def test_sft_eval_failure_leaves_pending_save_incomplete(tmp_path: Path):
-    from rlinf.runners.sft_runner import SFTRunner
-    from rlinf.utils.runner_utils import checkpoint_resume_step
-
-    cfg = OmegaConf.create(
-        {
-            "runner": {
-                "logger": {
-                    "log_path": str(tmp_path),
-                    "experiment_name": "sft",
-                    "logger_backends": [],
-                },
-                "val_check_interval": 1,
-                "save_interval": 1,
-            }
-        }
-    )
-    actor = MagicMock()
-    actor.get_max_steps_per_epoch.return_value.wait.return_value = [1]
-    actor.run_training.return_value.wait.return_value = [{}]
-    actor.save_checkpoint.return_value.wait.return_value = [True]
-    actor.run_eval.return_value.wait.side_effect = RuntimeError("evaluation failed")
-    runner = SFTRunner(cfg, actor)
-
-    with pytest.raises(RuntimeError, match="evaluation failed"):
-        runner.run()
-    actor.close_checkpoint.assert_not_called()
-    path = tmp_path / "sft" / "checkpoints" / "global_step_1"
-    with pytest.raises(RuntimeError, match="incomplete"):
-        checkpoint_resume_step(str(path))
-
-    actor.abort_checkpoint.assert_called_once_with()
-    runner._checkpoint_manager.abort()
-    actor.abort_checkpoint.assert_called_once_with()
-    assert (path / ".in_progress").is_file()
 
 
 @pytest.mark.parametrize("failure", ["poll", "wait", "close"])

@@ -201,11 +201,9 @@ class FSDPSteamSftWorker(FSDPModelManager, Worker):
                 self.cfg.actor.model.ensemble_head_seed_base = int(self.cfg.actor.seed)
         return get_model(self.cfg.actor.model)
 
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save the training state and worker assets together."""
-        pending = super().save_checkpoint(save_path, step, is_temporary)
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        """Save weights plus lightweight checkpoint-side model assets."""
+        super().save_checkpoint(save_path, step)
 
         if self._rank == 0:
             from rlinf.models.embodiment.value_model.steam import (
@@ -220,7 +218,6 @@ class FSDPSteamSftWorker(FSDPModelManager, Worker):
 
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.barrier()
-        return pending
 
     # ------------------------------------------------------------------
     # Dataloader

@@ -196,7 +196,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 实现示例
 ~~~~~~~~
 
-示例使用已初始化的 SFT actor 组，每次训练调用完成一次更新。构造 runner 时还要传入实验的 ``checkpoints`` 目录、训练配置和最大步数。示例关闭了验证。
+示例中，推理训练的 actor 组已完成初始化，输入通道里已有训练数据。构造 runner 时传入 actor 组、输入通道、实验的 ``checkpoints`` 目录、训练配置和最大步数。
 
 .. code-block:: python
 
@@ -210,7 +210,8 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 
 
    class ExampleRunner:
-       def __init__(self, actor, root, cfg, max_steps):
+       def __init__(self, actor, input_channel, root, cfg, max_steps):
+           self.input_channel = input_channel
            self.actor = actor
            self.root = Path(root)
            self.cfg = cfg
@@ -241,7 +242,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
        def run(self):
            try:
                while self.global_step < self.max_steps:
-                   self.actor.run_training().wait()
+                   self.actor.run_training(input_channel=self.input_channel).wait()
                    self.global_step += 1
                    _, save_model, _ = check_progress(
                        self.global_step, self.max_steps, val_check_interval=-1,
@@ -289,7 +290,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 
 同卡部署时，先等 actor 生成快照，再按配置卸载状态，给 critic 腾出显存。
 
-同步保存的组件也要在事务内等到写完。例如，SuperMimic 先等环境保存完毕，再写入 ``runner_state.json``\ 。
+异步 Agent 训练由 rollout buffer 保存数据游标。等它写完后再退出事务。
 
 管理保存与恢复
 --------------
@@ -317,7 +318,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 
 提前停止训练时，用 ``break`` 跳出循环，先调用 ``close()``\ ，再停止 worker。训练出错时，调用 ``abort()`` 后重新抛出原异常。
 
-带有 ``.temporary`` 标记的 checkpoint 写完后同样可用于续训，直到下一次提交删掉步数更小的临时目录。定期提交还会按 ``max_ckpt_to_keep`` 清理多余的完整定期 checkpoint。如果保存时需要保留临时目录并跳过数量清理（如保存最优模型），向 ``begin_save()`` 传入 ``prune=False``\ 。
+带有 ``.temporary`` 标记的 checkpoint 写完后同样可用于续训，直到下一次提交删掉步数更小的临时目录。定期提交还会按 ``max_ckpt_to_keep`` 清理多余的完整定期 checkpoint。
 
 恢复时将整个 ``global_step_<N>`` 目录传给 ``checkpoint_resume_step()``\ ，它会解析步数并拒绝带有 ``.in_progress`` 或缺少 ``actor/`` 目录的路径，任务专用的其余文件由 runner 自行检查。
 

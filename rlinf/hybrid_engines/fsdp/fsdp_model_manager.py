@@ -15,7 +15,6 @@
 import math
 import os
 import warnings
-from collections.abc import Iterable
 from contextlib import ExitStack
 from typing import ContextManager, Optional, Union
 
@@ -473,28 +472,30 @@ class FSDPModelManager:
         )
 
     def load_checkpoint(self, load_path: str) -> None:
-        """Restore the model, optimizer, scheduler and optional EMA weights."""
-        self._load_model_checkpoint(load_path, self.optimizer, self.lr_scheduler)
+        """
+        Load checkpoint from local path.
 
-    def _load_model_checkpoint(
-        self,
-        load_path: str,
-        optimizers: Optimizer | Iterable[Optimizer],
-        lr_schedulers: LRScheduler | Iterable[LRScheduler],
-        checkpoint_format: str = "dcp",
-    ) -> None:
+        Args:
+            load_path: the directory to load checkpoint.
+        """
         self.wait_checkpoint()
         if self.is_weight_offloaded:
             self.load_param_and_grad(self.device)
+            self.is_weight_offloaded = False
         if self.is_optimizer_offloaded:
             self.load_optimizer(self.device)
+            self.is_optimizer_offloaded = False
+
         self._strategy.load_checkpoint(
-            self.model,
-            optimizers,
-            lr_schedulers,
-            load_path,
-            checkpoint_format=checkpoint_format,
+            self.model, self.optimizer, self.lr_scheduler, load_path
         )
+        if isinstance(self.optimizer, StreamedAdamW):
+            self.optimizer.restore_host_state()
+            if (
+                Worker.torch_platform is not None
+                and Worker.torch_platform.is_available()
+            ):
+                Worker.torch_platform.empty_cache()
         if self.ema is not None:
             self.ema.load_checkpoint(self.model, load_path)
 
@@ -514,16 +515,10 @@ class FSDPModelManager:
         """Release the write queue after a failed checkpoint."""
         self._checkpoint_task.abort()
 
-    def _save_model_checkpoint(
-        self,
-        save_path: str,
-        optimizers: Optimizer | Iterable[Optimizer],
-        lr_schedulers: LRScheduler | Iterable[LRScheduler],
-        checkpoint_format: str = "dcp",
-        *,
-        is_temporary: bool,
-    ) -> None:
-        """Save the managed model and restore its previous device placement."""
+    def save_checkpoint(
+        self, save_path: str, step: int = 0, is_temporary: bool = False
+    ) -> bool:
+        """Save training state and return whether any writes are pending."""
         self.wait_checkpoint()
         config = self._cfg.fsdp_config
         async_task = self._checkpoint_task if config.get("async_save", False) else None
@@ -544,11 +539,10 @@ class FSDPModelManager:
 
                 self._strategy.save_checkpoint(
                     self.model,
-                    optimizers,
-                    lr_schedulers,
+                    self.optimizer,
+                    self.lr_scheduler,
                     save_path,
                     save_full_model_weights=export,
-                    checkpoint_format=checkpoint_format,
                     async_task=async_task,
                     full_weights_filename="raw_full_weights.pt"
                     if with_ema
@@ -568,14 +562,6 @@ class FSDPModelManager:
             except BaseException:
                 get_logger().exception("Failed to abort the FSDP checkpoint.")
             raise
-
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save training state and return whether any writes are pending."""
-        self._save_model_checkpoint(
-            save_path, self.optimizer, self.lr_scheduler, is_temporary=is_temporary
-        )
         return self._checkpoint_task.pending
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:

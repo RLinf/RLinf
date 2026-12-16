@@ -112,21 +112,32 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 use_fp32=self.cfg.algorithm.get("nft_ema_fp32", False),
             )
 
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save the model and replicated rollout EMA."""
-        pending = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
-        if self._rank == 0 and self.rollout_model_state_dict:
-            state = {
-                key: value.detach().cpu() if torch.is_tensor(value) else value
-                for key, value in self.rollout_model_state_dict.items()
-            }
-            torch.save(state, os.path.join(save_path, "nft_rollout_state.pt"))
-        return pending
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        """Save actor training state and the replicated NFT EMA weights."""
+        super().save_checkpoint(save_path, step)
+        if not self.rollout_model_state_dict:
+            return
+
+        path = os.path.join(save_path, "nft_rollout_state.pt")
+        status = [None]
+        save_error = None
+        if self._rank == 0:
+            try:
+                state = {
+                    key: value.detach().cpu() if torch.is_tensor(value) else value
+                    for key, value in self.rollout_model_state_dict.items()
+                }
+                torch.save(state, path + ".tmp")
+                os.replace(path + ".tmp", path)
+            except Exception as error:
+                save_error = error
+                status[0] = f"Failed to save NFT EMA weights to '{path}': {error}"
+        torch.distributed.broadcast_object_list(status, src=0)
+        if status[0] is not None:
+            raise RuntimeError(status[0]) from save_error
 
     def load_checkpoint(self, load_path: str) -> None:
-        """Restore the replicated rollout EMA, when present."""
+        """Restore actor training state and NFT EMA weights, if present."""
         super().load_checkpoint(load_path)
         if not self.rollout_model_state_dict:
             return

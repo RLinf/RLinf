@@ -564,7 +564,7 @@ actor
    * - ``actor.megatron.use_dist_ckpt``
      - 开启分布式（分片）checkpoint。
    * - ``actor.megatron.async_save``
-     - 布尔值，默认 ``false``\ 。开启后在后台写入分布式 checkpoint，需设置 ``use_dist_ckpt: true``\ 。
+     - 布尔值，默认 ``false``\ 。仅推理和 Agent 训练支持后台写盘，需设置 ``use_dist_ckpt: true``\ 。
    * - ``actor.megatron.async_strategy``
      - 异步队列只支持 ``mcore``\ ，可省略此项。Megatron-Core 0.13 固定使用内置队列，忽略此配置。
    * - ``actor.megatron.ckpt_fully_parallel_save``

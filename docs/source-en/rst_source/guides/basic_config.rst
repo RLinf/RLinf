@@ -127,7 +127,7 @@ runner
    * - ``runner.save_interval``
      - Checkpoint frequency in trainer steps.
    * - ``runner.enable_per_step_save``
-     - Boolean, default ``false``. Save a temporary checkpoint on steps between periodic saves.
+     - Boolean, default ``false``. In reasoning and agent training, save a temporary checkpoint on each step between periodic saves.
    * - ``runner.max_ckpt_to_keep``
      - Integer or ``null``. Maximum number of complete periodic checkpoints to keep. The default ``null`` and nonpositive values keep all checkpoints.
    * - ``runner.resume_dir``

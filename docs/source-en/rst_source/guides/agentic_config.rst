@@ -573,7 +573,7 @@ actor
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
    * - ``actor.megatron.async_save``
-     - Boolean, default ``false``. Write checkpoints in the background. Requires ``use_dist_ckpt: true``.
+     - Boolean, default ``false``. Write checkpoints in the background for reasoning and agent training only. Requires ``use_dist_ckpt: true``.
    * - ``actor.megatron.async_strategy``
      - RLinf uses the ``mcore`` queue. You can omit this setting. Megatron-Core 0.13 uses its built-in queue and ignores this option.
    * - ``actor.megatron.ckpt_fully_parallel_save``

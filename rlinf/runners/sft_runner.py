@@ -20,13 +20,13 @@ from omegaconf.dictconfig import DictConfig
 from tqdm import tqdm
 
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.runner_utils import (
-    CheckpointManager,
     EarlyStopController,
     check_progress,
-    checkpoint_resume_step,
+    cleanup_old_checkpoints,
 )
 
 if TYPE_CHECKING:
@@ -52,9 +52,6 @@ class SFTRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
-        self._checkpoint_manager = CheckpointManager(
-            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-        )
         early_stop_cfg = cfg.runner.get("early_stop", None)
         self.early_stop = (
             EarlyStopController(early_stop_cfg) if early_stop_cfg is not None else None
@@ -75,8 +72,11 @@ class SFTRunner:
         if resume_dir is None:
             return
 
-        self.global_step = checkpoint_resume_step(resume_dir)
+        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
         actor_checkpoint_path = os.path.join(resume_dir, "actor")
+        assert os.path.exists(actor_checkpoint_path), (
+            f"resume_dir {actor_checkpoint_path} does not exist."
+        )
         self.actor.load_checkpoint(actor_checkpoint_path).wait()
 
     def run(self) -> None:
@@ -87,78 +87,71 @@ class SFTRunner:
             desc="Global Step",
             ncols=800,
         )
+        for _step in range(start_step, self.max_steps):
+            if hasattr(self.actor, "set_global_step"):
+                # set global step
+                self.actor.set_global_step(self.global_step)
 
-        try:
-            for _step in range(start_step, self.max_steps):
-                if hasattr(self.actor, "set_global_step"):
-                    # set global step
-                    self.actor.set_global_step(self.global_step)
+            with self.timer("step"):
+                actor_handle: Handle = self.actor.run_training()
+                actor_metrics = actor_handle.wait()
 
-                with self.timer("step"):
-                    actor_handle: Handle = self.actor.run_training()
-                    actor_metrics = actor_handle.wait()
+                self.global_step += 1
 
-                    self.global_step += 1
+                eval_model, save_model, _ = check_progress(
+                    self.global_step,
+                    self.max_steps,
+                    self.cfg.runner.val_check_interval,
+                    self.cfg.runner.save_interval,
+                    1.0,
+                    run_time_exceeded=False,
+                )
 
-                    eval_model, save_model, _ = check_progress(
-                        self.global_step,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=False,
-                    )
+                if save_model:
+                    self._save_checkpoint()
 
-                    self._maybe_save_checkpoint(save_model)
-
-                    should_stop = False
-                    if eval_model:
-                        eval_handle: Handle = self.actor.run_eval()
-                        eval_metrics = eval_handle.wait()
-
-                        if self.early_stop is not None:
-                            should_stop, best_val_acc_improved = self.early_stop.update(
-                                eval_metrics[0]
-                            )
-                            if best_val_acc_improved:
-                                self._save_checkpoint(is_best=True)
-
-                time_metrics = self.timer.consume_durations()
-                time_metrics["training"] = actor_handle.consume_duration()
+                should_stop = False
                 if eval_model:
-                    time_metrics["evaluate"] = eval_handle.consume_duration()
-                time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-                merged_actor_metrics = {}
-                # get the merged actor metrics from all ranks
-                for metrics in actor_metrics:
-                    for k, v in metrics.items():
-                        if k not in merged_actor_metrics:
-                            merged_actor_metrics[k] = v
-                training_metrics = {
-                    f"train/{k}": v for k, v in merged_actor_metrics.items()
-                }
-                self.metric_logger.log(time_metrics, _step)
-                self.metric_logger.log(training_metrics, _step)
+                    eval_handle: Handle = self.actor.run_eval()
+                    eval_metrics = eval_handle.wait()
 
-                logging_metrics = time_metrics
-                logging_metrics.update(training_metrics)
+                    if self.early_stop is not None:
+                        should_stop, best_val_acc_improved = self.early_stop.update(
+                            eval_metrics[0]
+                        )
+                        if best_val_acc_improved:
+                            self._save_checkpoint(is_best=True)
 
-                if eval_model:
-                    evaluate_metrics = {
-                        f"eval/{k}": v for k, v in eval_metrics[0].items()
-                    }
-                    logging_metrics.update(evaluate_metrics)
-                    self.metric_logger.log(evaluate_metrics, _step)
+            time_metrics = self.timer.consume_durations()
+            time_metrics["training"] = actor_handle.consume_duration()
+            if eval_model:
+                time_metrics["evaluate"] = eval_handle.consume_duration()
+            time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+            merged_actor_metrics = {}
+            # get the merged actor metrics from all ranks
+            for metrics in actor_metrics:
+                for k, v in metrics.items():
+                    if k not in merged_actor_metrics:
+                        merged_actor_metrics[k] = v
+            training_metrics = {
+                f"train/{k}": v for k, v in merged_actor_metrics.items()
+            }
+            self.metric_logger.log(time_metrics, _step)
+            self.metric_logger.log(training_metrics, _step)
 
-                global_pbar.set_postfix(logging_metrics, refresh=False)
-                global_pbar.update(1)
-                if should_stop:
-                    break
-        except BaseException:
-            self._checkpoint_manager.abort()
-            raise
+            logging_metrics = time_metrics
+            logging_metrics.update(training_metrics)
 
-        self._checkpoint_manager.close()
+            if eval_model:
+                evaluate_metrics = {f"eval/{k}": v for k, v in eval_metrics[0].items()}
+                logging_metrics.update(evaluate_metrics)
+                self.metric_logger.log(evaluate_metrics, _step)
+
+            global_pbar.set_postfix(logging_metrics, refresh=False)
+            global_pbar.update(1)
+            if should_stop:
+                break
+
         if self.early_stop is not None and self.early_stop.best_val_acc > 0:
             logger.info(
                 f"Early stopping triggered! Best val_acc: {self.early_stop.best_val_acc:.4f}"
@@ -188,35 +181,30 @@ class SFTRunner:
         logger.info(f"Eval metrics: {evaluate_metrics}")
         self.metric_logger.finish()
 
-    def _maybe_save_checkpoint(self, save_model: bool) -> None:
-        self._checkpoint_manager.poll()
-        if save_model:
-            self._save_checkpoint()
-        elif self.cfg.runner.get("enable_per_step_save", False):
-            self._save_checkpoint(is_temporary=True)
-
-    def _save_checkpoint(
-        self, is_temporary: bool = False, *, is_best: bool = False
-    ) -> None:
-        log = self.cfg.runner.logger
-        checkpoint_root = os.path.join(log.log_path, log.experiment_name, "checkpoints")
+    def _save_checkpoint(self, is_best: bool = False) -> None:
+        checkpoint_root = os.path.join(
+            self.cfg.runner.logger.log_path,
+            self.cfg.runner.logger.experiment_name,
+        )
         if is_best:
-            checkpoint_dir = os.path.join(checkpoint_root, "best_model")
-            is_temporary = False
+            base_output_dir = os.path.join(checkpoint_root, "checkpoints/best_model")
         else:
-            checkpoint_dir = os.path.join(
-                checkpoint_root, f"global_step_{self.global_step}"
+            base_output_dir = os.path.join(
+                checkpoint_root,
+                f"checkpoints/global_step_{self.global_step}",
             )
-        with self._checkpoint_manager.begin_save(
-            checkpoint_dir,
-            self.global_step,
-            is_temporary=is_temporary,
-            prune=not is_best,
-        ) as checkpoint:
-            checkpoint.save_worker(self.actor, "actor")
+        actor_save_path = os.path.join(base_output_dir, "actor")
+        os.makedirs(actor_save_path, exist_ok=True)
+        self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
         if is_best and self.early_stop is not None:
             logger.info(
-                f"Saving best model (val_acc={self.early_stop.best_val_acc:.4f}) to {checkpoint_dir}"
+                f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
+            )
+        if not is_best:
+            cleanup_old_checkpoints(
+                os.path.dirname(base_output_dir),
+                self.cfg.runner.get("max_ckpt_to_keep", None),
+                keep_steps={self.global_step},
             )
 
     def set_max_steps(self) -> None:

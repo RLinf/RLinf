@@ -70,6 +70,7 @@ AUTODOC_MOCK_IMPORTS = [
     "mcp",
     "megatron",
     "nvidia",
+    "nvidia_resiliency_ext",
     "peft",
     "pydantic",
     "pylatexenc",

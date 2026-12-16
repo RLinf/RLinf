@@ -4510,15 +4510,25 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
-    if (
-        OmegaConf.select(cfg, "actor.training_backend") == "fsdp"
-        and OmegaConf.select(cfg, "actor.fsdp_config.async_save") is True
-        and cfg.runner.task_type != "reasoning"
-    ):
-        raise ValueError(
-            "actor.fsdp_config.async_save requires a reasoning or agent actor "
-            f"(runner.task_type='reasoning'), got {cfg.runner.task_type!r}."
-        )
+    if cfg.runner.task_type != "reasoning":
+        if cfg.runner.enable_per_step_save:
+            raise ValueError(
+                "runner.enable_per_step_save requires runner.task_type='reasoning', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        for role in ("actor", "critic"):
+            if role == "critic" and not OmegaConf.select(
+                cfg, "critic.use_critic_model"
+            ):
+                continue
+            backend = OmegaConf.select(cfg, f"{role}.training_backend")
+            section = "fsdp_config" if backend == "fsdp" else "megatron"
+            async_key = f"{role}.{section}.async_save"
+            if OmegaConf.select(cfg, async_key):
+                raise ValueError(
+                    f"{async_key} requires runner.task_type='reasoning', "
+                    f"got {cfg.runner.task_type!r}."
+                )
     if (
         OmegaConf.select(cfg, "critic.use_critic_model")
         and OmegaConf.select(cfg, "critic.training_backend") == "fsdp"

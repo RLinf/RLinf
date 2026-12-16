@@ -5986,51 +5986,58 @@ def test_streamed_adamw_step_mixed_cpu_and_accel_param_group():
         )
 
 
-@pytest.mark.parametrize("checkpoint_format", ["dcp", "local_shard"])
-def test_fsdp_checkpoint_preserves_streamed_adamw(tmp_path, checkpoint_format):
-    from rlinf.hybrid_engines.fsdp.optim import StreamedAdamW
-    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch):
+    from unittest.mock import MagicMock
 
-    device = Worker.torch_device_type if _has_test_accelerator() else "cpu"
-    model = nn.Linear(8, 1, bias=False, dtype=torch.bfloat16, device=device)
-    opt = StreamedAdamW(model.parameters())
-    expected = {
-        "step": 8.0,
-        "exp_avg": 1.0 + 1e-6,
-        "exp_avg_sq": 2e-6,
-        "fp32_master_param": 3.0 + 1e-6,
+    pytest.importorskip("transformers")
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.optim import build_adamw
+    from rlinf.scheduler import Worker
+
+    accel_avail = _has_test_accelerator()
+    device = torch.device(Worker.torch_device_type if accel_avail else "cpu")
+    p = torch.nn.Parameter(torch.randn(8, dtype=torch.bfloat16, device=device))
+    opt = build_adamw([p], eps=1e-8, weight_decay=0.01, streamed_adamw=True)
+
+    mgr = FSDPModelManager.__new__(FSDPModelManager)
+    mgr.is_weight_offloaded = False
+    mgr.is_optimizer_offloaded = False
+    mgr.model = torch.nn.Module()
+    mgr.optimizer = opt
+    mgr._checkpoint_task = FSDPCheckpointTask()
+    mgr.lr_scheduler = MagicMock()
+    mgr.ema = None
+
+    fake_platform = MagicMock()
+    fake_platform.is_available.return_value = True
+    monkeypatch.setattr(Worker, "torch_platform", fake_platform)
+    if not accel_avail:
+        monkeypatch.setattr(type(opt), "_has_accelerator", staticmethod(lambda: False))
+
+    expected_m = torch.full((8,), 1.0 + 1e-6, dtype=torch.float32)
+    sd = {
+        "state": {
+            0: {
+                "step": torch.tensor(8.0, dtype=torch.float32),
+                "exp_avg": expected_m.clone(),
+                "exp_avg_sq": torch.full((8,), 2e-6, dtype=torch.float32),
+                "fp32_master_param": torch.full((8,), 3.0 + 1e-6, dtype=torch.float32),
+            }
+        },
+        "param_groups": opt.state_dict()["param_groups"],
     }
-    for key, value in expected.items():
-        opt.state[model.weight][key].fill_(value)
 
-    cfg = OmegaConf.create({"fsdp_config": {"strategy": "fsdp2"}})
-    strategy = FSDP2Strategy(cfg, world_size=1)
-    path = str(tmp_path / "checkpoint")
-    dist.init_process_group(
-        "gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
+    mgr._strategy = MagicMock()
+    mgr._strategy.load_checkpoint.side_effect = lambda m, o, s, path: o.load_state_dict(
+        sd
     )
-    try:
-        strategy.save_checkpoint(
-            model,
-            opt,
-            [],
-            path,
-            save_full_model_weights=False,
-            checkpoint_format=checkpoint_format,
-        )
-        for key in expected:
-            opt.state[model.weight][key].zero_()
-        strategy.load_checkpoint(
-            model, opt, [], path, checkpoint_format=checkpoint_format
-        )
-    finally:
-        dist.destroy_process_group()
 
-    for key, value in expected.items():
-        restored = opt.state[model.weight][key]
-        assert restored.device.type == "cpu"
-        assert restored.dtype == torch.float32
-        assert torch.equal(restored, torch.full_like(restored, value))
+    mgr.load_checkpoint("/tmp/fake_ckpt")
+
+    assert opt.state[p]["exp_avg"].device.type == "cpu"
+    assert opt.state[p]["exp_avg"].dtype == torch.float32
+    assert torch.equal(opt.state[p]["exp_avg"], expected_m)
+    fake_platform.empty_cache.assert_called_once()
 
 
 def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():

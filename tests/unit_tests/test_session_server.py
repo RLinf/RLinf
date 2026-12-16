@@ -3801,9 +3801,6 @@ def test_session_server_and_runners_isolate_teardown_errors():
             finish=lambda: events.append("metric_logger.finish")
         )
         if runner_cls is EmbodiedRunner:
-            from rlinf.utils.runner_utils import CheckpointManager
-
-            runner._checkpoint_manager = CheckpointManager()
             runner._log_stopped = False
             runner.log_queue = SimpleNamespace(
                 put=lambda item: events.append("log_queue.put"),
@@ -4718,9 +4715,8 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
     asyncio.run(run())
 
 
-def test_embodied_runner_coordinates_session_offload_metrics_and_liveness(tmp_path):
+def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     from rlinf.runners.embodied_runner import EmbodiedRunner
-    from rlinf.utils.runner_utils import CheckpointManager
 
     events: list[tuple] = []
 
@@ -4894,12 +4890,6 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness(tmp_pa
             raise RuntimeError("teardown serve error")
 
     runner._session_serve_handles = [_ReapServe()]
-    runner._checkpoint_manager = CheckpointManager()
-    path = tmp_path / "global_step_1"
-    runner.actor.save_checkpoint = lambda *args, **kwargs: _Done([True])
-    runner.actor.abort_checkpoint = lambda: _Done()
-    with runner._checkpoint_manager.begin_save(str(path), step=1) as save:
-        save.save_worker(runner.actor, "actor")
     try:
         try:
             raise ValueError("primary training failure")
@@ -4914,8 +4904,6 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness(tmp_pa
     runner._finish_run()
     assert runner._session_serve_handles == []
     assert reaped == ["waited"]
-    assert not runner._checkpoint_manager.has_pending
-    assert (path / ".in_progress").is_file()
 
     assert events == [
         ("rollout.sync_model_from_actor",),

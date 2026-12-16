@@ -122,7 +122,7 @@ runner
    * - ``runner.save_interval``
      - 保存 checkpoint 的步数间隔。
    * - ``runner.enable_per_step_save``
-     - 布尔值，默认 ``false``\ 。开启后，两次定期保存之间的每一步都写临时 checkpoint。
+     - 布尔值，默认 ``false``\ 。仅适用于推理和 Agent 训练。开启后，两次定期保存之间的每一步都写临时 checkpoint。
    * - ``runner.max_ckpt_to_keep``
      - 整数或 ``null``\ 。完整定期 checkpoint 的最大保留数量。默认值 ``null`` 和非正数表示全部保留。
    * - ``runner.resume_dir``

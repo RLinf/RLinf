@@ -22,14 +22,11 @@ from tqdm import tqdm
 
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
+from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
 from rlinf.utils.distributed import ScopedTimer
 from rlinf.utils.metric_logger import MetricLogger
 from rlinf.utils.placement import ModelParallelComponentPlacement
-from rlinf.utils.runner_utils import (
-    CheckpointManager,
-    check_progress,
-    checkpoint_resume_step,
-)
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 from rlinf.utils.timers import Timer
 from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 from rlinf.workers.inference.megatron_inference_worker import MegatronInference
@@ -81,9 +78,6 @@ class CodingOnlineRLRunner:
         assert self.recompute_logprobs, "online rl must recompute logprobs"
         self.consumed_samples = 0
         self.global_steps = 0
-        self._checkpoint_manager = CheckpointManager(
-            max_ckpt_to_keep=self.cfg.runner.get("max_ckpt_to_keep", None),
-        )
 
         # Build dataloader and compute `max_steps`
         self.max_steps = self.cfg.runner.get("max_steps", -self.global_steps)
@@ -130,7 +124,9 @@ class CodingOnlineRLRunner:
         # Checkpoint loading
         logging.info(f"Load from checkpoint folder: {self.cfg.runner.resume_dir}")
         # set global step
-        self.global_steps = checkpoint_resume_step(self.cfg.runner.resume_dir)
+        self.global_steps = parse_global_step_from_checkpoint_path(
+            self.cfg.runner.resume_dir
+        )
         logging.info(f"Setting global step to {self.global_steps}")
         print(f"Setting global step to {self.global_steps}")
 
@@ -174,24 +170,21 @@ class CodingOnlineRLRunner:
 
         return flops_metrics
 
-    def _maybe_save_checkpoint(self, save_model: bool) -> None:
-        self._checkpoint_manager.poll()
-        if save_model:
-            self._save_checkpoint()
-        elif self.cfg.runner.get("enable_per_step_save", False):
-            self._save_checkpoint(is_temporary=True)
-
-    def _save_checkpoint(self, is_temporary: bool = False) -> None:
-        checkpoint_dir = os.path.join(
+    def _save_checkpoint(self):
+        base_output_dir = os.path.join(
             self.cfg.runner.output_dir,
             self.cfg.runner.experiment_name,
-            "checkpoints",
-            f"global_step_{self.global_steps}",
+            f"checkpoints/global_step_{self.global_steps}",
         )
-        with self._checkpoint_manager.begin_save(
-            checkpoint_dir, self.global_steps, is_temporary=is_temporary
-        ) as checkpoint:
-            checkpoint.save_worker(self.actor, "actor")
+        actor_save_path = os.path.join(base_output_dir, "actor")
+
+        # actor
+        self.actor.save_checkpoint(actor_save_path, self.global_steps).wait()
+        cleanup_old_checkpoints(
+            os.path.dirname(base_output_dir),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_steps},
+        )
 
     def _sync_weights(self):
         self.online_router.sync_model_start()
@@ -204,7 +197,7 @@ class CodingOnlineRLRunner:
             self.inference.sync_model_from_actor().wait()
         self.online_router.sync_model_end()
 
-    def run(self) -> None:
+    def run(self):
         global_pbar = tqdm(
             initial=0,
             total=self.cfg.runner.max_epochs,
@@ -215,111 +208,107 @@ class CodingOnlineRLRunner:
         self.online_router.server_start()
         self.server_rollout.server_start()
         self.run_timer.start_time()
+        for _ in range(self.cfg.runner.max_epochs):
+            with self.timer("step"):
+                with self.timer("sync_weights"):
+                    self._sync_weights()
 
-        try:
-            for _ in range(self.cfg.runner.max_epochs):
-                with self.timer("step"):
-                    with self.timer("sync_weights"):
-                        self._sync_weights()
+                rollout_handle: Handle = self.server_rollout.rollout(
+                    output_channel=self.dataloader_channel,
+                )
 
-                    rollout_handle: Handle = self.server_rollout.rollout(
-                        output_channel=self.dataloader_channel,
+                if self.recompute_logprobs:
+                    # Inference prev/ref logprobs
+                    infer_handle: Handle = self.inference.run_inference(
+                        input_channel=self.dataloader_channel,
+                        output_channel=self.inference_channel,
+                        compute_ref_logprobs=self.compute_ref_logprobs,
                     )
+                    inference_channel = self.inference_channel
+                else:
+                    infer_handle = None
+                    inference_channel = self.dataloader_channel
 
-                    if self.recompute_logprobs:
-                        # Inference prev/ref logprobs
-                        infer_handle: Handle = self.inference.run_inference(
-                            input_channel=self.dataloader_channel,
-                            output_channel=self.inference_channel,
-                            compute_ref_logprobs=self.compute_ref_logprobs,
-                        )
-                        inference_channel = self.inference_channel
-                    else:
-                        infer_handle = None
-                        inference_channel = self.dataloader_channel
+                # Actor training
+                actor_handle: Handle = self.actor.run_training(
+                    input_channel=inference_channel,
+                )
 
-                    # Actor training
-                    actor_handle: Handle = self.actor.run_training(
-                        input_channel=inference_channel,
+                metrics = actor_handle.wait()
+                actor_rollout_metrics = metrics[0][0]
+                actor_training_metrics = metrics[0][1]
+                self.global_steps += 1
+
+                run_time_exceeded = self.run_timer.is_finished()
+                _, save_model, is_train_end = check_progress(
+                    self.global_steps,
+                    self.max_steps,
+                    self.cfg.runner.val_check_interval,
+                    self.cfg.runner.save_interval,
+                    1.0,
+                    run_time_exceeded=run_time_exceeded,
+                )
+
+                if save_model:
+                    self._save_checkpoint()
+
+                if is_train_end:
+                    logging.info(
+                        f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
                     )
+                    return
 
-                    metrics = actor_handle.wait()
-                    actor_rollout_metrics = metrics[0][0]
-                    actor_training_metrics = metrics[0][1]
-                    self.global_steps += 1
-
-                    run_time_exceeded = self.run_timer.is_finished()
-                    _, save_model, is_train_end = check_progress(
-                        self.global_steps,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=run_time_exceeded,
+                if run_time_exceeded:
+                    logging.info(
+                        f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
                     )
+                    return
 
-                    self._maybe_save_checkpoint(save_model)
+                # To ensure the router server is paused (old requests are finished and new requests are paused).
+                # So it's safe to do weight sync on sglang.
+                rollout_handle.wait()
 
-                    if is_train_end or run_time_exceeded:
-                        reason = (
-                            f"Step limit given by max_steps={self.max_steps}"
-                            if is_train_end
-                            else f"Time limit given by run_timer={self.run_timer}"
-                        )
-                        logging.info(f"{reason} reached. Stopping run")
-                        break
+            time_metrics = self.timer.consume_durations()
+            time_metrics["training"] = actor_handle.consume_duration()
+            if infer_handle is not None:
+                # Inference time should be the min time across ranks, because different DP receive the rollout results differently
+                # But at the begin of the pp schedule, there is a timer barrier
+                # This makes all DP end at the same time, while they start at differnt times, and thus only the min time is correct
+                time_metrics["inference"] = infer_handle.consume_duration(
+                    reduction_type="min"
+                )
 
-                    # To ensure the router server is paused (old requests are finished and new requests are paused).
-                    # So it's safe to do weight sync on sglang.
-                    rollout_handle.wait()
+            logging_steps = (self.global_steps - 1) * self.cfg.algorithm.n_minibatches
+            # add prefix to the metrics
+            log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+            rollout_metrics = {
+                f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
+            }
 
-                time_metrics = self.timer.consume_durations()
-                time_metrics["training"] = actor_handle.consume_duration()
-                if infer_handle is not None:
-                    # Inference time should be the min time across ranks, because different DP receive the rollout results differently
-                    # But at the begin of the pp schedule, there is a timer barrier
-                    # This makes all DP end at the same time, while they start at differnt times, and thus only the min time is correct
-                    time_metrics["inference"] = infer_handle.consume_duration(
-                        reduction_type="min"
-                    )
-
-                logging_steps = (
-                    self.global_steps - 1
-                ) * self.cfg.algorithm.n_minibatches
-                # add prefix to the metrics
-                log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-                rollout_metrics = {
-                    f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
+            self.metric_logger.log(log_time_metrics, logging_steps)
+            self.metric_logger.log(rollout_metrics, logging_steps)
+            for i in range(self.cfg.algorithm.n_minibatches):
+                training_metrics = {
+                    f"train/{k}": v for k, v in actor_training_metrics[i].items()
                 }
+                self.metric_logger.log(training_metrics, logging_steps + i)
 
-                self.metric_logger.log(log_time_metrics, logging_steps)
-                self.metric_logger.log(rollout_metrics, logging_steps)
-                for i in range(self.cfg.algorithm.n_minibatches):
-                    training_metrics = {
-                        f"train/{k}": v for k, v in actor_training_metrics[i].items()
-                    }
-                    self.metric_logger.log(training_metrics, logging_steps + i)
+            logging_metrics = time_metrics
 
-                logging_metrics = time_metrics
+            if self.cfg.actor.get("calculate_flops", False):
+                flops_metrics = self._compute_flops_metrics(
+                    time_metrics, actor_rollout_metrics
+                )
+                flops_metrics = {f"flops/{k}": v for k, v in flops_metrics.items()}
+                self.metric_logger.log(flops_metrics, logging_steps)
+                logging_metrics.update(flops_metrics)
 
-                if self.cfg.actor.get("calculate_flops", False):
-                    flops_metrics = self._compute_flops_metrics(
-                        time_metrics, actor_rollout_metrics
-                    )
-                    flops_metrics = {f"flops/{k}": v for k, v in flops_metrics.items()}
-                    self.metric_logger.log(flops_metrics, logging_steps)
-                    logging_metrics.update(flops_metrics)
+            logging_metrics.update(actor_rollout_metrics)
+            logging_metrics.update(actor_training_metrics[-1])
 
-                logging_metrics.update(actor_rollout_metrics)
-                logging_metrics.update(actor_training_metrics[-1])
+            global_pbar.set_postfix(logging_metrics, refresh=False)
+            global_pbar.update(1)
 
-                global_pbar.set_postfix(logging_metrics, refresh=False)
-                global_pbar.update(1)
-        except BaseException:
-            self._checkpoint_manager.abort()
-            raise
-
-        self._checkpoint_manager.close()
         self.server_rollout.stop()
         self.online_router.server_stop()
         self.server_rollout.server_stop()

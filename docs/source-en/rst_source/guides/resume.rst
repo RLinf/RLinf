@@ -6,6 +6,8 @@ Configure periodic and per-step checkpoints, enable asynchronous background writ
 Set the Save Interval
 ---------------------
 
+Per-step temporary checkpoints and asynchronous writes require ``runner.task_type: reasoning``. For other tasks, use ``runner.save_interval`` and ``runner.max_ckpt_to_keep`` alone.
+
 Merge these settings into your runner config to save periodic checkpoints every 50 steps, keep the latest 3 complete periodic checkpoints, and write a temporary checkpoint at each intervening step. If you enable validation, set ``runner.save_interval`` to a multiple of ``runner.val_check_interval``.
 
 .. code-block:: yaml
@@ -16,8 +18,6 @@ Merge these settings into your runner config to save periodic checkpoints every 
      enable_per_step_save: true
 
 RLinf also saves a periodic checkpoint on the final step or when the run hits ``max_run_time``. Setting ``runner.max_ckpt_to_keep`` to ``null`` or a nonpositive value keeps all periodic checkpoints; temporary checkpoints do not count toward this limit, and RLinf removes an older temporary checkpoint once a later step finishes writing. Temporary checkpoints support full resume but skip FSDP full-weight and Megatron-Bridge Hugging Face exports.
-
-SAC and DAgger wait for replay data to finish saving even for temporary checkpoints. If a large replay buffer slows training, disable per-step saves and use periodic checkpoints.
 
 Enable Asynchronous Saving
 --------------------------
@@ -34,7 +34,7 @@ Merge the block for your training backend into the actor config. If a separate M
            fsdp_config:
              async_save: true
 
-      Enable this option only for reasoning and agent training (``runner.task_type: reasoning``). Each rank takes a CPU snapshot before writing it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
+      Each rank takes a CPU snapshot before writing it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
 
       With StreamedAdamW, the writer reads the FP32 moments and master weights directly, so these tensors need no extra copy. The next optimizer update waits for the write to finish.
 
@@ -72,7 +72,7 @@ Look for ``checkpoints/global_step_<N>`` in the original run's output directory,
    * - Reasoning, Agent, and Coding Online RL training
      - ``${runner.output_dir}/${runner.experiment_name}/checkpoints``
 
-Suppose training stops while step 52 is writing. Run ``ls -la`` inside each step directory to inspect hidden markers and pick the latest complete snapshot.
+Suppose a reasoning run stops while step 52 is writing. Run ``ls -la`` inside each step directory to inspect hidden markers and pick the latest complete snapshot.
 
 .. list-table::
    :header-rows: 1
@@ -98,18 +98,18 @@ Suppose training stops while step 52 is writing. Run ``ls -la`` inside each step
 Restart the Job
 ---------------
 
-Point ``runner.resume_dir`` at the entire step directory, either in your YAML config or as a ``runner.resume_dir=...`` CLI override. For the embodied run above, set the following option.
+Point ``runner.resume_dir`` at the entire step directory, either in your YAML config or as a ``runner.resume_dir=...`` CLI override. For the reasoning run above, set the following option.
 
 .. code-block:: yaml
 
    runner:
-     resume_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints/global_step_51
+     resume_dir: ${runner.output_dir}/${runner.experiment_name}/checkpoints/global_step_51
 
 For multi-node training, make sure Ray is running on all nodes first. Rerun the original ``rlinf train`` command and confirm the resume path and step in the log. After step 51, the next update is step 52.
 
-Reasoning, Agent (including async agent), and SuperMimic also support ``runner.resume_dir: auto``, which picks the latest complete step (skipping directories with ``.in_progress``) or starts from scratch if none exists.
+Reasoning, Agent, and SuperMimic support ``runner.resume_dir: auto``. RLinf resumes from the latest complete checkpoint or starts from scratch if none exists.
 
-* Reasoning and Agent: point ``runner.logger.log_path`` at the original experiment directory so RLinf searches its ``checkpoints`` folder for ``actor/``, ``critic/`` when configured, and ``data/data.pt``.
+* For Reasoning and Agent runs, point ``runner.logger.log_path`` at the original experiment directory. RLinf checks each step under ``checkpoints`` for ``actor/`` and ``data/data.pt``. If the run uses a critic, it also requires ``critic/``.
 * SuperMimic: RLinf searches the experiment's ``checkpoints`` folder for ``runner_state.json``.
 
 Identify Training State and Exported Weights

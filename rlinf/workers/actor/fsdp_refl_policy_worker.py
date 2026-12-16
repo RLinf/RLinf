@@ -135,16 +135,13 @@ class EmbodiedReFLFSDPPolicy(EmbodiedFSDPActor):
         )
         self.prompt_data_iter = _ReFLDataIterator(loader)
 
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save the model and this rank's data positions."""
-        pending = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        """Save each rank's prompt and supervised data positions."""
+        super().save_checkpoint(save_path, step)
         state = {"prompt": self.prompt_data_iter.state_dict()}
         if self.refl_pre_loss_weight > 0:
             state["pre"] = self.pre_data_iter.state_dict()
-        torch.save(state, str(Path(save_path) / f"refl_data_rank_{self._rank}.pt"))
-        return pending
+        torch.save(state, Path(save_path) / f"refl_data_rank_{self._rank}.pt")
 
     def load_checkpoint(self, load_path: str) -> None:
         """Restore data iterators without advancing the checkpoint RNG state."""

@@ -35,11 +35,8 @@ from omegaconf import DictConfig
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Tracer
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
-from rlinf.utils.runner_utils import (
-    check_progress,
-    checkpoint_resume_step,
-    is_incomplete_checkpoint,
-)
+from rlinf.utils.checkpoint import parse_global_step_from_checkpoint_path
+from rlinf.utils.runner_utils import check_progress, cleanup_old_checkpoints
 
 if TYPE_CHECKING:
     from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
@@ -151,7 +148,6 @@ class SuperMimicRunner(EmbodiedRunner):
         if reward is not None:
             raise ValueError("SuperMimic computes its rewards in the env worker.")
         super().__init__(cfg, actor=actor, rollout=rollout, env=env)
-        self._checkpoint_manager.is_complete_fn = self._is_complete_checkpoint
         self.ratio = update_ratio(cfg)
         self.k = int(cfg.algorithm.k)
         self.replay_length = int(cfg.algorithm.replay_length)
@@ -187,15 +183,8 @@ class SuperMimicRunner(EmbodiedRunner):
             "checkpoints",
         )
 
-    @staticmethod
-    def _is_complete_checkpoint(checkpoint_dir: str) -> bool:
-        """Return whether ``checkpoint_dir`` has finished writing."""
-        return not is_incomplete_checkpoint(checkpoint_dir) and os.path.isfile(
-            os.path.join(checkpoint_dir, _RUNNER_STATE)
-        )
-
     def _latest_checkpoint(self) -> str | None:
-        """Newest completed step with runner state."""
+        """Newest ``global_step_<N>`` whose runner state was written last."""
         root = self._checkpoint_root()
         if not os.path.isdir(root):
             return None
@@ -203,7 +192,7 @@ class SuperMimicRunner(EmbodiedRunner):
             int(match.group(1))
             for name in os.listdir(root)
             if (match := re.fullmatch(r"global_step_(\d+)", name))
-            and self._is_complete_checkpoint(os.path.join(root, name))
+            and os.path.isfile(os.path.join(root, name, _RUNNER_STATE))
         ]
         return os.path.join(root, f"global_step_{max(steps)}") if steps else None
 
@@ -229,7 +218,7 @@ class SuperMimicRunner(EmbodiedRunner):
             "and RNG are restored; the replay and simulator state are not saved, "
             "so the run refills the replay before its next update."
         )
-        self.global_step = checkpoint_resume_step(resume_dir)
+        self.global_step = parse_global_step_from_checkpoint_path(resume_dir)
         self.actor.load_checkpoint(os.path.join(resume_dir, "actor")).wait()
         self.env.load_checkpoint(os.path.join(resume_dir, "env")).wait()
         with open(os.path.join(resume_dir, _RUNNER_STATE)) as file:
@@ -237,17 +226,26 @@ class SuperMimicRunner(EmbodiedRunner):
         self.anchor = state["anchor"]
         self.env_steps = int(state["env_steps"])
 
-    def _save_checkpoint(self, is_temporary: bool = False) -> None:
+    def _save_checkpoint(self) -> None:
         self.logger.info(f"Saving checkpoint at step {self.global_step}.")
         base = os.path.join(self._checkpoint_root(), f"global_step_{self.global_step}")
-        with self._checkpoint_manager.begin_save(
-            base, self.global_step, is_temporary=is_temporary
-        ) as checkpoint:
-            checkpoint.save_worker(self.actor, "actor")
-            self.env.save_checkpoint(os.path.join(base, "env")).wait()
-            state = {"anchor": self.anchor, "env_steps": self.env_steps}
-            with open(os.path.join(base, _RUNNER_STATE), "w") as file:
-                json.dump(state, file, indent=2)
+        actor_path = os.path.join(base, "actor")
+        os.makedirs(actor_path, exist_ok=True)
+        actor_handle = self.actor.save_checkpoint(actor_path, self.global_step)
+        env_handle = self.env.save_checkpoint(os.path.join(base, "env"))
+        actor_handle.wait()
+        env_handle.wait()
+        state = {"anchor": self.anchor, "env_steps": self.env_steps}
+        state_path = os.path.join(base, _RUNNER_STATE)
+        tmp_path = f"{state_path}.tmp"
+        with open(tmp_path, "w") as file:
+            json.dump(state, file, indent=2)
+        os.replace(tmp_path, state_path)
+        cleanup_old_checkpoints(
+            self._checkpoint_root(),
+            self.cfg.runner.get("max_ckpt_to_keep", None),
+            keep_steps={self.global_step},
+        )
 
     # -------------------------------------------------------------- training
 
@@ -313,48 +311,46 @@ class SuperMimicRunner(EmbodiedRunner):
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
-        try:
-            self._logged_step = start_step
-            self._set_global_step()
-            self.update_rollout_weights()
+        self._logged_step = start_step
+        self._set_global_step()
+        self.update_rollout_weights()
 
-            while self.global_step < self.max_steps:
-                step = self.global_step
-                profiled_step = step if self._should_profile_step(step) else None
-                if profiled_step is not None:
-                    self._open_profiling_window(profiled_step)
-                with self.timer("step"):
-                    with self.timer("generate_rollouts"):
-                        env_handle, rollout_handle, due = self._collect_until_update()
-                    # check_progress matches exact multiples, so a batch that would
-                    # pass a save or evaluation step stops on that step first.
-                    spans = boundary_update_spans(
-                        step,
-                        due,
-                        self.max_steps,
-                        int(self.cfg.runner.save_interval),
-                        int(self.cfg.runner.val_check_interval),
-                    )
-                    (
-                        actor_handle,
-                        training_metrics,
-                        eval_metrics,
-                        last_step,
-                        span_durations,
-                    ) = self._execute_update_spans(spans)
-                if profiled_step is not None:
-                    self._close_profiling_window(profiled_step)
-                self._log_iteration(
-                    last_step,
-                    start_time,
-                    start_step,
-                    (env_handle, rollout_handle, actor_handle),
+        while self.global_step < self.max_steps:
+            step = self.global_step
+            profiled_step = step if self._should_profile_step(step) else None
+            if profiled_step is not None:
+                self._open_profiling_window(profiled_step)
+            with self.timer("step"):
+                with self.timer("generate_rollouts"):
+                    env_handle, rollout_handle, due = self._collect_until_update()
+                # check_progress matches exact multiples, so a batch that would
+                # pass a save or evaluation step stops on that step first.
+                spans = boundary_update_spans(
+                    step,
+                    due,
+                    self.max_steps,
+                    int(self.cfg.runner.save_interval),
+                    int(self.cfg.runner.val_check_interval),
+                )
+                (
+                    actor_handle,
                     training_metrics,
                     eval_metrics,
+                    last_step,
                     span_durations,
-                )
-        finally:
-            self._finish_run()
+                ) = self._execute_update_spans(spans)
+            if profiled_step is not None:
+                self._close_profiling_window(profiled_step)
+            self._log_iteration(
+                last_step,
+                start_time,
+                start_step,
+                (env_handle, rollout_handle, actor_handle),
+                training_metrics,
+                eval_metrics,
+                span_durations,
+            )
+        self._finish_run()
 
     def _execute_update_spans(
         self, spans: list[int]
@@ -419,7 +415,8 @@ class SuperMimicRunner(EmbodiedRunner):
             evaluated = self._measure("eval", durations, self.evaluate)
             eval_metrics = {f"eval/{key}": value for key, value in evaluated.items()}
             self.metric_logger.log(data=eval_metrics, step=step)
-        self._maybe_save_checkpoint(save_model)
+        if save_model:
+            self._save_checkpoint()
         return eval_metrics
 
     def _log_iteration(

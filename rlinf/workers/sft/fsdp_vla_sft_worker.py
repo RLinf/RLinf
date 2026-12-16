@@ -125,13 +125,9 @@ class FSDPVlaSftWorker(FSDPSftWorker):
                     step_metrics[key] = value
         return loss, step_metrics
 
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save the training state and worker assets together."""
-        pending = super().save_checkpoint(save_path, step, is_temporary)
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        super().save_checkpoint(save_path, step)
         self._save_data_checkpoint(save_path)
-        return pending
 
     def _save_data_checkpoint(self, save_path: str) -> None:
         """Save per-rank data order and RNG state alongside the model checkpoint."""
@@ -156,7 +152,6 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             torch.distributed.barrier()
 
     def load_checkpoint(self, load_path: str) -> None:
-        """Restore the training state and data position."""
         super().load_checkpoint(load_path)
         self._load_data_checkpoint(load_path)
 

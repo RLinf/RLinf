@@ -196,7 +196,7 @@ The runner decides when to save and which components to include. The manager tra
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
 
-This example uses an initialized SFT actor group that performs one update per training call. Supply the experiment's ``checkpoints`` directory, training config, and step limit. The example disables validation.
+This example assumes an initialized reasoning actor group and an input channel with batches ready for training. Supply the experiment’s ``checkpoints`` directory, training config, and step limit.
 
 .. code-block:: python
 
@@ -210,7 +210,8 @@ This example uses an initialized SFT actor group that performs one update per tr
 
 
    class ExampleRunner:
-       def __init__(self, actor, root, cfg, max_steps):
+       def __init__(self, actor, input_channel, root, cfg, max_steps):
+           self.input_channel = input_channel
            self.actor = actor
            self.root = Path(root)
            self.cfg = cfg
@@ -241,7 +242,7 @@ This example uses an initialized SFT actor group that performs one update per tr
        def run(self):
            try:
                while self.global_step < self.max_steps:
-                   self.actor.run_training().wait()
+                   self.actor.run_training(input_channel=self.input_channel).wait()
                    self.global_step += 1
                    _, save_model, _ = check_progress(
                        self.global_step, self.max_steps, val_check_interval=-1,
@@ -289,7 +290,7 @@ The runner writes the dataloader position to ``data/data.pt`` synchronously befo
 
 If the groups share GPUs, wait for the actor to capture its snapshot, then offload its state as configured to free GPU memory for the critic.
 
-Wait for synchronous components inside the transaction. For example, SuperMimic waits for the env to finish saving, then writes ``runner_state.json``.
+For asynchronous agent training, wait for the rollout buffer to save its dataloader position before leaving the transaction.
 
 Manage Completion and Recovery
 ------------------------------
@@ -317,7 +318,7 @@ If the transaction body, ``poll()``, or ``wait()`` raises an exception, the mana
 
 To stop early, use ``break`` so the loop reaches ``close()`` before workers stop. If training fails, call ``abort()`` and re-raise the exception.
 
-Completed checkpoints marked ``.temporary`` remain resumable until the next commit deletes temporary directories with lower step numbers. Permanent commits also prune older complete permanent checkpoints beyond ``max_ckpt_to_keep``. Pass ``prune=False`` to ``begin_save()`` when you want to skip both cleanup steps (for example, when saving a best model).
+Completed checkpoints marked ``.temporary`` remain resumable until the next commit deletes temporary directories with lower step numbers. Permanent commits also prune older complete permanent checkpoints beyond ``max_ckpt_to_keep``.
 
 Pass the entire ``global_step_<N>`` directory to ``checkpoint_resume_step()``. It parses the step number and rejects paths that still contain ``.in_progress`` or lack an ``actor/`` directory, leaving task-specific file checks to the runner.
 

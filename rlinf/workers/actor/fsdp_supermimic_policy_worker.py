@@ -37,6 +37,7 @@ import math
 import os
 
 import torch
+import torch.distributed as dist
 from omegaconf import DictConfig
 
 from rlinf.algorithms.supermimic.objectives import (
@@ -694,34 +695,42 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
             dst_rank=self._rank,
         )
 
-    def save_checkpoint(
-        self, save_path: str, step: int = 0, is_temporary: bool = False
-    ) -> bool:
-        """Save all phases and counters. Replay is refilled after resume."""
+    def save_checkpoint(self, save_base_path: str, step: int = 0) -> None:
+        """Networks, optimizers, schedulers and RNG of every rank, plus counters.
+
+        The replay is not saved; a resumed run refills it before training.
+        """
         self._reshard()
         self.model.requires_grad_(True)
-        self._save_model_checkpoint(
-            save_path,
-            self.all_optimizers,
-            self.all_schedulers,
-            is_temporary=is_temporary,
+        self._strategy.save_checkpoint(
+            model=self.model,
+            optimizers=self.all_optimizers,
+            lr_schedulers=self.all_schedulers,
+            save_path=save_base_path,
+            save_full_model_weights=self.cfg.actor.fsdp_config.get(
+                "save_full_model_weights", True
+            ),
         )
         if self._rank == 0:
-            path = os.path.join(save_path, _COUNTERS_FILE)
+            counters = {"optimizer_steps": self.phase_optimizer_steps}
+            path = os.path.join(save_base_path, _COUNTERS_FILE)
             tmp_path = f"{path}.tmp"
             with open(tmp_path, "w") as file:
-                json.dump(
-                    {"optimizer_steps": self.phase_optimizer_steps}, file, indent=2
-                )
+                json.dump(counters, file, indent=2)
             os.replace(tmp_path, path)
-        return False
+        dist.barrier()
 
-    def load_checkpoint(self, load_path: str) -> None:
-        """Drop graphs that reference optimizer tensors replaced by loading."""
+    def load_checkpoint(self, load_base_path: str) -> None:
+        # Loading replaces optimizer state tensors a recorded update reads.
         self._drop_update_graph()
         self.model.requires_grad_(True)
-        self._load_model_checkpoint(load_path, self.all_optimizers, self.all_schedulers)
-        with open(os.path.join(load_path, _COUNTERS_FILE)) as file:
+        self._strategy.load_checkpoint(
+            model=self.model,
+            optimizers=self.all_optimizers,
+            lr_schedulers=self.all_schedulers,
+            load_path=load_base_path,
+        )
+        with open(os.path.join(load_base_path, _COUNTERS_FILE)) as file:
             counters = json.load(file)
         self.phase_optimizer_steps = {
             phase: int(counters["optimizer_steps"][phase]) for phase in _PHASES

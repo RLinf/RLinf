@@ -294,13 +294,11 @@ class CheckpointTransaction:
         checkpoint_dir: str,
         step: int,
         is_temporary: bool,
-        prune: bool,
     ) -> None:
         self._closed = False
         self.checkpoint_dir = checkpoint_dir
         self.step = step
         self.is_temporary = is_temporary
-        self._prune = prune
         self._workers: dict[int, Any] = {}
         self._submitted = False
 
@@ -357,7 +355,6 @@ class CheckpointManager:
         step: int,
         *,
         is_temporary: bool = False,
-        prune: bool = True,
     ) -> Iterator[CheckpointTransaction]:
         """Finish the previous save and track this step's worker writes.
 
@@ -365,7 +362,6 @@ class CheckpointManager:
             checkpoint_dir: Directory for this checkpoint.
             step: Completed training step passed to every worker.
             is_temporary: Skip optional exports for a temporary recovery point.
-            prune: Whether this save participates in step retention.
 
         Yields:
             A transaction that publishes on successful exit or after pending writes.
@@ -376,7 +372,7 @@ class CheckpointManager:
             )
         self.wait()
         checkpoint = CheckpointTransaction(
-            os.path.normpath(checkpoint_dir), step, is_temporary, prune
+            os.path.normpath(checkpoint_dir), step, is_temporary
         )
         mark_checkpoint_incomplete(checkpoint.checkpoint_dir)
         mark_temporary_checkpoint(checkpoint.checkpoint_dir, is_temporary)
@@ -401,8 +397,6 @@ class CheckpointManager:
 
     def _commit(self, checkpoint: CheckpointTransaction) -> None:
         mark_checkpoint_complete(checkpoint.checkpoint_dir)
-        if not checkpoint._prune:
-            return
         root = os.path.dirname(checkpoint.checkpoint_dir)
         expired = _expired_temporary_checkpoints(root, checkpoint.step)
         if not checkpoint.is_temporary:
