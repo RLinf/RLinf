@@ -355,12 +355,7 @@ class AscendNPUManager(AcceleratorManager):
 
     @staticmethod
     def setup_worker_torch() -> None:
-        """Register packed attention, SDPA, and lazy rotary embeddings."""
-        from rlinf.hybrid_engines.fsdp.ascend_attention import (
-            register_ascend_fusion_attention,
-        )
-
-        register_ascend_fusion_attention()
+        """Install the fused-kernel SDPA and lazy rotary-embedding routes."""
         install_npu_sdpa_mask_cast()
         install_npu_fused_rotary_lazy()
 

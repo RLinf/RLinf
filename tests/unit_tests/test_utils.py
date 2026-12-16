@@ -1154,16 +1154,16 @@ def test_attn_implementation_survives_a_probe_that_raises(monkeypatch):
     assert resolve_attn_implementation("flash_attention_2") == "sdpa"
 
 
-def test_ascend_worker_registers_attention_and_mask():
+def test_ascend_fusion_registers_attention_and_mask():
     from transformers import AttentionInterface, AttentionMaskInterface
     from transformers.masking_utils import flash_attention_mask
 
     from rlinf.hybrid_engines.fsdp.ascend_attention import (
         ascend_fusion_attention_forward,
+        register_ascend_fusion_attention,
     )
-    from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
 
-    AscendNPUManager.setup_worker_torch()
+    register_ascend_fusion_attention()
     assert AttentionInterface()["ascend_fusion"] is ascend_fusion_attention_forward
     assert AttentionMaskInterface()["ascend_fusion"] is flash_attention_mask
 
@@ -1177,11 +1177,14 @@ def test_ascend_registration_preserves_legacy_transformers(monkeypatch):
     register_ascend_fusion_attention()
 
 
-def test_ascend_worker_setup_tolerates_missing_transformers(monkeypatch):
+def test_ascend_worker_setup_defers_transformers_import(monkeypatch, tmp_path):
     from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendNPUManager
 
-    monkeypatch.setitem(sys.modules, "transformers", None)
+    (tmp_path / "transformers.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "transformers", raising=False)
     AscendNPUManager.setup_worker_torch()
+    assert "transformers" not in sys.modules
 
 
 def test_get_current_device_handles_cpu_and_accelerator_platforms(monkeypatch):

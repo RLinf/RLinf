@@ -132,7 +132,7 @@ Coding Online RL
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
            data.val_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]'
 
-      使用 FSDP2 训练时，在启动脚本后先传入配置名 ``qwen2.5-1.5b-grpo-llm_judge-fsdp``，再传入模型和数据路径参数。
+      使用 FSDP2 训练时，将上方命令中的配置名替换为 ``coding_online_rl/qwen2.5-1.5b-grpo-llm_judge-fsdp``。
 
    .. tab-item:: 华为昇腾 CANN（实验性）
       :sync: ascend

@@ -204,6 +204,12 @@ class FSDPModelManager:
         attn_implementation = resolve_attn_implementation(
             cfg.model.get("attn_implementation", "flash_attention_2")
         )
+        if attn_implementation == "ascend_fusion":
+            from rlinf.hybrid_engines.fsdp.ascend_attention import (
+                register_ascend_fusion_attention,
+            )
+
+            register_ascend_fusion_attention()
 
         model_config = AutoConfig.from_pretrained(
             cfg.model.model_path,

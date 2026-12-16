@@ -271,6 +271,7 @@ jobs:
           rm -rf code-judge/
 
   searchr1-qwen-fsdp-ascend-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
     runs-on: ascend
     steps:
       - name: Checkout code
@@ -292,8 +293,8 @@ jobs:
         run: |
           cd "$ASCEND_WORK_DIR"
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-fsdp-ascend.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
 
       - name: Clean up
         if: always()

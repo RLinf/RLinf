@@ -132,7 +132,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
            data.val_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]'
 
-      For FSDP2 training, pass ``qwen2.5-1.5b-grpo-llm_judge-fsdp`` as the first launcher argument, before the model and data overrides.
+      For FSDP2 training, replace the recipe in the command above with ``coding_online_rl/qwen2.5-1.5b-grpo-llm_judge-fsdp``.
 
    .. tab-item:: Huawei Ascend CANN (Experimental)
       :sync: ascend
