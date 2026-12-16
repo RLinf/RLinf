@@ -40,6 +40,7 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
 )
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 from rlinf.hybrid_engines.fsdp.utils import (
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
@@ -2797,7 +2798,7 @@ def _make_ema_model_manager(
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
-    mgr._checkpoint_task = None
+    mgr._checkpoint_task = FSDPCheckpointTask()
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
@@ -6075,6 +6076,7 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     mgr.store_requires_grad_param_name = []
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 1
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.ema = MagicMock()
     mgr._strategy = MagicMock()
     mgr._strategy.clip_grad_norm_.return_value = 0.5

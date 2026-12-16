@@ -872,45 +872,44 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
         """Save all three networks and the shared target critic and data position."""
-        with self._checkpoint_writer(
-            save_path, is_temporary, manage_offload=False
-        ) as writer:
-            for name, model, optimizers, schedulers in self._checkpoint_networks():
-                self._strategy.save_checkpoint(
-                    model,
-                    optimizers,
-                    schedulers,
-                    os.path.join(save_path, name),
-                    checkpoint_format="local_shard",
-                    save_full_model_weights=writer.save_full_model_weights,
-                    writer=writer,
-                )
-            if self._use_fsdp_wrap:
-                target_state = self._strategy.get_model_state_dict(
-                    self.target_model,
-                    cpu_offload=False,
-                    full_state_dict=True,
-                )
-            else:
-                target_state = {
-                    k: v.cpu() if isinstance(v, torch.Tensor) else v
-                    for k, v in self.target_model.state_dict().items()
-                }
-            if self._rank == 0:
-                components = os.path.join(save_path, "iql_components")
-                writer.write_extra(
-                    target_state, os.path.join(components, "target_critic.pt")
-                )
-                writer.write_extra(
-                    {
-                        "step": int(step),
-                        "global_step": int(self._global_step),
-                        "data_epoch": int(self._data_epoch),
-                        "data_iter_offset": int(self._data_iter_offset),
-                    },
-                    os.path.join(components, "state.pt"),
-                )
-        return writer.pending
+        export = (
+            self._cfg.fsdp_config.get("save_full_model_weights", True)
+            and not is_temporary
+        )
+        for name, model, optimizers, schedulers in self._checkpoint_networks():
+            self._strategy.save_checkpoint(
+                model,
+                optimizers,
+                schedulers,
+                os.path.join(save_path, name),
+                checkpoint_format="local_shard",
+                save_full_model_weights=export,
+            )
+        if self._use_fsdp_wrap:
+            target_state = self._strategy.get_model_state_dict(
+                self.target_model,
+                cpu_offload=False,
+                full_state_dict=True,
+            )
+        else:
+            target_state = {
+                k: v.cpu() if isinstance(v, torch.Tensor) else v
+                for k, v in self.target_model.state_dict().items()
+            }
+        if self._rank == 0:
+            components = os.path.join(save_path, "iql_components")
+            os.makedirs(components, exist_ok=True)
+            torch.save(target_state, os.path.join(components, "target_critic.pt"))
+            torch.save(
+                {
+                    "step": int(step),
+                    "global_step": int(self._global_step),
+                    "data_epoch": int(self._data_epoch),
+                    "data_iter_offset": int(self._data_iter_offset),
+                },
+                os.path.join(components, "state.pt"),
+            )
+        return False
 
     def load_checkpoint(self, load_path: str) -> None:
         """Restore the networks, target critic and offline data position."""

@@ -631,7 +631,7 @@ Used when ``actor.training_backend`` is ``fsdp``.
    * - ``actor.fsdp_config.strategy``
      - FSDP strategy: ``fsdp`` or ``fsdp2`` (case-insensitive).
    * - ``actor.fsdp_config.async_save``
-     - Boolean, default ``false``. Write snapshots in the background. See :doc:`resume`.
+     - Boolean, default ``false``. Write snapshots in the background for reasoning and agent training only. See :doc:`resume`.
    * - ``actor.fsdp_config.async_save_pinned_memory``
      - Boolean, default ``true``. Use pinned CPU memory for async checkpoint staging buffers.
    * - ``actor.fsdp_config.async_save_thread_count``

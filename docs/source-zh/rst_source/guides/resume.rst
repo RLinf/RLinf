@@ -22,7 +22,7 @@ SAC 和 DAgger 保存临时 checkpoint 时也要等回放数据写完。回放�
 开启异步保存
 ------------
 
-按训练后端选择对应配置合并到 actor 配置中。如果 critic 由独立 worker 训练，需在 critic 配置下单独启用。
+按训练后端选择对应配置，合并到 actor 配置中。若使用独立的 Megatron critic，请在 critic 配置下单独启用。
 
 .. tab-set::
 
@@ -34,7 +34,9 @@ SAC 和 DAgger 保存临时 checkpoint 时也要等回放数据写完。回放�
            fsdp_config:
              async_save: true
 
-      每个 rank 会把训练状态复制到 CPU 内存，再由后台线程写盘，主训练流程无需等待。使用分布式 checkpoint 时，可调大 ``actor.fsdp_config.async_save_thread_count`` 增加每个 rank 的写文件线程数。
+      推理和 Agent 训练（\ ``runner.task_type: reasoning``\ ）可开启异步保存。每个 rank 先在 CPU 上创建快照，再由后台线程写盘。即使开启了 CPU offload，也要为权重和优化器状态的副本预留内存。
+
+      使用 StreamedAdamW 时，后台线程直接读取 FP32 一阶矩、二阶矩和主权重，无需额外复制这些张量。下一次优化器更新会等写盘完成。
 
       若只需续训或想节省 rank 0 CPU 内存，可将 ``actor.fsdp_config.save_full_model_weights`` 设为 ``false``\ ，后续仍可用 :doc:`convertor` 从分片提取权重。
 

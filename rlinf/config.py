@@ -4510,6 +4510,21 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
         f"task_type must be one of {SUPPORTED_TASK_TYPE}"
     )
+    if (
+        OmegaConf.select(cfg, "actor.training_backend") == "fsdp"
+        and OmegaConf.select(cfg, "actor.fsdp_config.async_save") is True
+        and cfg.runner.task_type != "reasoning"
+    ):
+        raise ValueError(
+            "actor.fsdp_config.async_save requires a reasoning or agent actor "
+            f"(runner.task_type='reasoning'), got {cfg.runner.task_type!r}."
+        )
+    if (
+        OmegaConf.select(cfg, "critic.use_critic_model")
+        and OmegaConf.select(cfg, "critic.training_backend") == "fsdp"
+        and OmegaConf.select(cfg, "critic.fsdp_config.async_save") is True
+    ):
+        raise ValueError("FSDP async_save is supported only for the actor, got critic.")
     cfg = validate_score_centering_cfg(cfg)
 
     # Init cluster

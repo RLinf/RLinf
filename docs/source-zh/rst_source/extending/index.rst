@@ -56,7 +56,7 @@
      - ``WeightSyncer`` 传输层
      - :doc:`自定义权重同步 <weight_syncer>`
    * - 自定义 checkpoint 状态或接入异步保存
-     - ``CheckpointManager`` / ``CheckpointWriter``
+     - ``CheckpointManager`` / ``CheckpointTask``
      - :doc:`Checkpoint 设计与接入 <checkpoint>`
    * - 新增基于规则的文本 Reward
      - ``register_reward``

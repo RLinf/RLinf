@@ -28,7 +28,9 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.stateful import Stateful
 
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
-    CheckpointWriter,
+    FSDPCheckpointTask,
+    save_dcp,
+    save_full_weights,
 )
 from rlinf.hybrid_engines.fsdp.utils import to_local_if_dtensor
 
@@ -221,23 +223,27 @@ class FSDPEMA:
         save_path: str,
         save_full_model_weights: bool = True,
         *,
-        writer: CheckpointWriter | None = None,
+        async_task: FSDPCheckpointTask | None = None,
     ) -> None:
         """Capture the EMA snapshot before restoring the live parameters."""
         if not self.params:
             return
-        writer = writer or CheckpointWriter(save_path)
         with self.swap_weights(model):
-            writer.write_state(
-                _EmaModelState(model, writer.sharded_options),
-                save_path,
-                key="ema_checkpoint",
+            opts = StateDictOptions(
+                full_state_dict=False, cpu_offload=async_task is None
+            )
+            save_dcp(
+                _EmaModelState(model, opts),
+                os.path.join(save_path, "ema_checkpoint"),
+                "ema_checkpoint",
+                async_task,
             )
             if save_full_model_weights:
-                writer.write_full(
+                save_full_weights(
                     model,
                     os.path.join(save_path, "model_state_dict", "full_weights.pt"),
                     strategy.save_npu_weight,
+                    async_task,
                 )
 
     def load_checkpoint(self, model: nn.Module, load_path: str) -> None:

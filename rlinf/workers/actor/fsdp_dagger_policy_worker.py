@@ -681,19 +681,22 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
         """Save training state and this rank's replay data."""
-        with self._checkpoint_writer(save_path, is_temporary) as writer:
-            self._save_model_checkpoint(
-                writer, [self.optimizer], [self.lr_scheduler], self._checkpoint_format
-            )
-            if self.enable_online_lerobot:
-                self._archive_pending_lerobot_episodes()
-            else:
-                self.replay_buffer.save_checkpoint(
-                    os.path.join(
-                        save_path, f"dagger_components/replay_buffer/rank_{self._rank}"
-                    )
+        self._save_model_checkpoint(
+            save_path,
+            [self.optimizer],
+            [self.lr_scheduler],
+            self._checkpoint_format,
+            is_temporary=is_temporary,
+        )
+        if self.enable_online_lerobot:
+            self._archive_pending_lerobot_episodes()
+        else:
+            self.replay_buffer.save_checkpoint(
+                os.path.join(
+                    save_path, f"dagger_components/replay_buffer/rank_{self._rank}"
                 )
-        return writer.pending
+            )
+        return False
 
     def load_checkpoint(self, load_path: str) -> None:
         """Restore training state and this rank's replay data."""

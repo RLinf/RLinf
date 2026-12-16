@@ -700,19 +700,21 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
         """Save all phases and counters. Replay is refilled after resume."""
         self._reshard()
         self.model.requires_grad_(True)
-        with self._checkpoint_writer(save_path, is_temporary) as writer:
-            self._save_model_checkpoint(
-                writer, self.all_optimizers, self.all_schedulers
-            )
-            if self._rank == 0:
-                path = os.path.join(save_path, _COUNTERS_FILE)
-                tmp_path = f"{path}.tmp"
-                with open(tmp_path, "w") as file:
-                    json.dump(
-                        {"optimizer_steps": self.phase_optimizer_steps}, file, indent=2
-                    )
-                os.replace(tmp_path, path)
-        return writer.pending
+        self._save_model_checkpoint(
+            save_path,
+            self.all_optimizers,
+            self.all_schedulers,
+            is_temporary=is_temporary,
+        )
+        if self._rank == 0:
+            path = os.path.join(save_path, _COUNTERS_FILE)
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w") as file:
+                json.dump(
+                    {"optimizer_steps": self.phase_optimizer_steps}, file, indent=2
+                )
+            os.replace(tmp_path, path)
+        return False
 
     def load_checkpoint(self, load_path: str) -> None:
         """Drop graphs that reference optimizer tensors replaced by loading."""

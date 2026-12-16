@@ -398,14 +398,14 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - 方法
      - 需要补充的逻辑
    * - ``save_checkpoint()``
-     - 调用父类方法后，可以同步写入小文件。要让张量快照和模型一起异步写入，可以共用一个 writer。
+     - 调用父类方法后同步写入小文件，返回父类的保存状态。
    * - ``load_checkpoint()``
      - 先恢复训练状态，再读取 worker 自己保存的文件。
 
 实现示例
 ~~~~~~~~
 
-在每个 rank 上初始化 CPU 张量 ``self.cursor``\ ，记录下一条样本的位置。将下面的 mixin 放在 worker 基类列表中的 ``EmbodiedFSDPActor`` 前面。
+在每个 rank 上初始化 CPU 张量 ``self.cursor``\ ，记录下一条样本的位置。将下面的 mixin 放在 worker 基类列表中的 ``FSDPActor`` 前面。
 
 .. code-block:: python
 
@@ -418,11 +418,10 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
        def save_checkpoint(
            self, save_path: str, step: int = 0, is_temporary: bool = False
        ) -> bool:
-           with self._checkpoint_writer(save_path, is_temporary) as writer:
-               self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
-               path = Path(save_path) / f"cursor_{self._rank}.pt"
-               writer.write_extra({"cursor": self.cursor}, str(path))
-           return writer.pending
+           pending = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
+           path = Path(save_path) / f"cursor_{self._rank}.pt"
+           torch.save({"cursor": self.cursor}, path)
+           return pending
 
        def load_checkpoint(self, load_path: str) -> None:
            super().load_checkpoint(load_path)
@@ -433,11 +432,11 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 调用顺序
 ~~~~~~~~
 
-1. 每次保存只创建一个 writer。保存主模型时沿用 worker 的 offload 和 EMA 设置。
-2. 各 rank 调用 ``write_extra()`` 保存游标，文件名中带上 rank 编号。开启 ``async_save`` 后，writer 在 CPU 上为张量创建快照，再将写入任务放进模型使用的队列。
-3. 提交所有写入后，返回 ``writer.pending``\ 。恢复训练时，各 rank 读取自己的游标文件。
+1. 父类保存模型、优化器、学习率调度器和可选的 EMA 权重。
+2. 各 rank 分别写入自己的游标文件，再返回父类的保存状态，供管理器跟踪后台写入进度。
+3. 恢复训练时先加载模型，再读取本 rank 的游标。
 
-同一个模型用到多个优化器时，将它们一起传入，写法见 ``rlinf/workers/actor/fsdp_sac_policy_worker.py``\ 。多个模型共用一个 writer，每个模型单独用一个子目录。各 rank 按相同顺序保存和加载模型，写法见 ``rlinf/workers/actor/fsdp_iql_policy_worker.py``\ 。
+FSDP 异步保存仅适用于推理和 Agent 训练中的 ``FSDPActor`` 和 ``MAFSDPActor``\ 。具身、离线 RL 和 SFT 训练使用同步保存。
 
 后端如何保护快照
 ----------------
@@ -446,9 +445,9 @@ FSDP 和 Megatron 的 worker 将队列操作交给 ``CheckpointTask``\ （``rlin
 
 接入新后端时，提交写入后设置 ``pending = True``\ 。用 ``_drain(blocking)`` 返回队列是否已清空，阻塞等待成功后必须返回 ``True``\ 。正常退出时用 ``_release()`` 释放资源。异常退出时，所有 rank 都要能安全调用 ``abort()``\ ，包括尚未提交写入的 rank。
 
-后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。保存 FSDP 模型时，传入该模型用到的全部优化器。Megatron 通过 ``optimizer_step()`` 更新参数。
+FSDP 会把模型权重和普通优化器状态复制到独立的 CPU 快照。使用 ``StreamedAdamW`` 时，后台线程直接读取 CPU 上的 FP32 一阶矩、二阶矩和主权重。通过 ``optimizer_step()`` 更新参数，框架会在改写这些张量前等写盘结束。前向和反向传播仍可与写盘并行。
 
-开启权重 offload 后，Megatron 可以直接从 CPU 缓冲区异步保存连续的 DDP 权重分片。后台写盘时通过视图读取分片，原参数及其反向传播钩子保持不变。下一次 offload 会等写盘完成后再覆盖缓冲区。
+Megatron 也通过 ``optimizer_step()`` 更新参数。开启权重 offload 后，Megatron 可以直接从 CPU 缓冲区异步保存连续的 DDP 权重分片。后台写盘时通过视图读取分片，原参数及其反向传播钩子保持不变。下一次 offload 会等写盘完成后再覆盖缓冲区。
 
 .. warning::
 
@@ -466,13 +465,11 @@ FSDP 和 Megatron 的 worker 将队列操作交给 ``CheckpointTask``\ （``rlin
    from tempfile import TemporaryDirectory
 
    import torch
-   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import CheckpointWriter
 
    cursor = torch.tensor(17)
    with TemporaryDirectory() as root:
        path = Path(root) / "cursor_0.pt"
-       writer = CheckpointWriter(root)
-       writer.write_extra({"cursor": cursor}, str(path))
+       torch.save({"cursor": cursor}, path)
        cursor.zero_()
        state = torch.load(path, map_location="cpu", weights_only=True)
        cursor.copy_(state["cursor"])

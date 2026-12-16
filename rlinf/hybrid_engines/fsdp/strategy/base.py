@@ -33,7 +33,9 @@ from torch.optim.lr_scheduler import LRScheduler
 from rlinf.hybrid_engines.fsdp import FSDP, DTensor, FSDPModule
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
     Checkpoint,
-    CheckpointWriter,
+    FSDPCheckpointTask,
+    save_dcp,
+    save_full_weights,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
@@ -191,7 +193,7 @@ class FSDPStrategyBase(ABC):
         save_full_model_weights: bool = True,
         checkpoint_format: str = "dcp",
         *,
-        writer: CheckpointWriter | None = None,
+        async_task: FSDPCheckpointTask | None = None,
         full_weights_filename: str = "full_weights.pt",
     ) -> None:
         """
@@ -213,41 +215,54 @@ class FSDPStrategyBase(ABC):
                 weights and export them on rank zero.
             checkpoint_format (str): Use "dcp" for a distributed checkpoint or
                 "local_shard" for one file per rank.
-            writer (CheckpointWriter | None): The writer shared across checkpoint
-                components. By default, writes finish before this method returns.
-                With an asynchronous writer, the caller must wait for pending
-                writes before reusing the staging buffers.
+            async_task: Optional queue for background DCP and full-weight writes.
             full_weights_filename (str): The filename for the optional export
                 under ``save_path/model_state_dict/``. Defaults to "full_weights.pt".
         """
-        writer = writer or CheckpointWriter(save_path)
-        if writer.task is None:
+        if async_task is not None and checkpoint_format != "dcp":
+            raise ValueError(
+                f"Async FSDP saves require dcp, got {checkpoint_format!r}."
+            )
+        if async_task is None:
             if (
                 Worker.torch_platform is not None
                 and Worker.torch_platform.is_available()
             ):
                 clear_memory()
-            if writer.distributed:
+            if torch.distributed.is_initialized():
                 torch.distributed.barrier()
         training_state = Checkpoint(
             model,
             optimizers,
             lr_schedulers,
-            writer.sharded_options,
+            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
             fsdp_version=cls.get_fsdp_version(),
             checkpoint_format=checkpoint_format,
         )
-        writer.write_state(
-            training_state,
-            save_path,
-            key="fsdp_checkpoint",
-            local_shard=checkpoint_format == "local_shard",
-        )
+        if checkpoint_format == "local_shard":
+            directory = os.path.join(save_path, "local_shard_checkpoint")
+            os.makedirs(directory, exist_ok=True)
+            distributed = torch.distributed.is_initialized()
+            rank = torch.distributed.get_rank() if distributed else 0
+            torch.save(
+                training_state.state_dict(),
+                os.path.join(directory, f"checkpoint_rank_{rank}.pt"),
+            )
+            if distributed:
+                torch.distributed.barrier()
+        else:
+            save_dcp(
+                training_state,
+                os.path.join(save_path, "dcp_checkpoint"),
+                "fsdp_checkpoint",
+                async_task,
+            )
         if save_full_model_weights:
-            writer.write_full(
+            save_full_weights(
                 model,
                 os.path.join(save_path, "model_state_dict", full_weights_filename),
                 cls.save_npu_weight,
+                async_task,
             )
 
     @classmethod

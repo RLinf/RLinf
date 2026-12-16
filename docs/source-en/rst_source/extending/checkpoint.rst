@@ -398,14 +398,14 @@ The default methods save and restore the model, optimizer, learning rate schedul
    * - Method
      - What to add
    * - ``save_checkpoint()``
-     - Write small files synchronously after the parent save. To queue tensor snapshots with the model, share one writer.
+     - Save small files synchronously and return the status from the parent method.
    * - ``load_checkpoint()``
      - Restore the training state first, then read the files your worker saved.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Initialize ``self.cursor`` on each rank as a CPU tensor holding the next sample's index. Put this mixin before ``EmbodiedFSDPActor`` in your worker's base classes.
+Initialize ``self.cursor`` on each rank as a CPU tensor holding the next sample's index. Put this mixin before ``FSDPActor`` in your worker's base classes.
 
 .. code-block:: python
 
@@ -418,11 +418,10 @@ Initialize ``self.cursor`` on each rank as a CPU tensor holding the next sample'
        def save_checkpoint(
            self, save_path: str, step: int = 0, is_temporary: bool = False
        ) -> bool:
-           with self._checkpoint_writer(save_path, is_temporary) as writer:
-               self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
-               path = Path(save_path) / f"cursor_{self._rank}.pt"
-               writer.write_extra({"cursor": self.cursor}, str(path))
-           return writer.pending
+           pending = super().save_checkpoint(save_path, step, is_temporary=is_temporary)
+           path = Path(save_path) / f"cursor_{self._rank}.pt"
+           torch.save({"cursor": self.cursor}, path)
+           return pending
 
        def load_checkpoint(self, load_path: str) -> None:
            super().load_checkpoint(load_path)
@@ -433,11 +432,11 @@ Initialize ``self.cursor`` on each rank as a CPU tensor holding the next sample'
 Call Flow
 ~~~~~~~~~
 
-1. Open one writer per save. The primary model uses the worker's offload and EMA settings.
-2. Pass the cursor to ``write_extra()`` under a unique filename for each rank. With ``async_save`` enabled, the writer snapshots the tensor on CPU and queues the file with the model.
-3. Return ``writer.pending`` after submitting all writes. On resume, each rank reads its own cursor.
+1. The parent saves the model, optimizer, scheduler, and optional EMA weights.
+2. Each rank writes its own cursor file and returns the parent’s status so the manager can track pending writes.
+3. On resume, restore the model before reading the cursor for this rank.
 
-For multiple optimizers on one model, pass them together as in ``rlinf/workers/actor/fsdp_sac_policy_worker.py``. For separate models, use the same writer and a different subdirectory per model. Save and load them in the same order on every rank, as in ``rlinf/workers/actor/fsdp_iql_policy_worker.py``.
+FSDP supports asynchronous saves for reasoning and agent training with ``FSDPActor`` and ``MAFSDPActor``. Embodied, offline, and SFT workers save synchronously.
 
 How Backends Protect Snapshots
 ------------------------------
@@ -446,9 +445,9 @@ FSDP and Megatron workers delegate queue operations to ``CheckpointTask`` (``rli
 
 For a new backend, set ``pending = True`` on submission. Implement ``_drain(blocking)`` to report whether the queue is empty. A successful blocking wait must return ``True``. Implement ``_release()`` for normal shutdown and ``abort()`` for failures, including ranks that never submitted a write.
 
-Forward and backward passes overlap disk writes, and the backend automatically waits before ``optimizer.step()`` if the background writer still reads CPU optimizer tensors. To keep that protection active, pass each FSDP optimizer to the save call for its model and run Megatron updates through ``optimizer_step()``.
+FSDP copies model weights and ordinary optimizer state into independent CPU snapshots. For ``StreamedAdamW``, the writer reads the FP32 moments and master weights directly from host memory. Run updates through ``optimizer_step()`` so the next update waits for the write. Forward and backward passes can overlap the write.
 
-With weight offload enabled, Megatron can save contiguous DDP weight shards directly from the CPU offload buffer. The async writer reads views of the buffer, leaving the original parameters and their backward hooks intact. The next offload waits for the write to finish before overwriting the buffer.
+Use ``optimizer_step()`` for Megatron updates as well. With weight offload enabled, Megatron can save contiguous DDP weight shards directly from the CPU offload buffer. The async writer reads views of the buffer, leaving the original parameters and their backward hooks intact. The next offload waits for the write to finish before overwriting the buffer.
 
 .. warning::
 
@@ -466,13 +465,11 @@ With RLinf installed, run this command to save the cursor synchronously, reset i
    from tempfile import TemporaryDirectory
 
    import torch
-   from rlinf.hybrid_engines.fsdp.strategy.checkpoint import CheckpointWriter
 
    cursor = torch.tensor(17)
    with TemporaryDirectory() as root:
        path = Path(root) / "cursor_0.pt"
-       writer = CheckpointWriter(root)
-       writer.write_extra({"cursor": cursor}, str(path))
+       torch.save({"cursor": cursor}, path)
        cursor.zero_()
        state = torch.load(path, map_location="cpu", weights_only=True)
        cursor.copy_(state["cursor"])

@@ -15,8 +15,8 @@
 import math
 import os
 import warnings
-from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Iterable
+from contextlib import ExitStack
 from typing import ContextManager, Optional, Union
 
 import torch
@@ -58,7 +58,6 @@ from rlinf.hybrid_engines.fsdp.optim import (
 )
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.strategy.checkpoint import (
-    CheckpointWriter,
     FSDPCheckpointTask,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
@@ -158,13 +157,9 @@ class FSDPModelManager:
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
 
-        self._checkpoint_task = (
-            FSDPCheckpointTask(
-                pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
-                thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
-            )
-            if cfg.fsdp_config.get("async_save", False)
-            else None
+        self._checkpoint_task = FSDPCheckpointTask(
+            pin_memory=cfg.fsdp_config.get("async_save_pinned_memory", True),
+            thread_count=cfg.fsdp_config.get("async_save_thread_count", 1),
         )
 
     def _create_amp_context(self) -> ContextManager:
@@ -505,114 +500,83 @@ class FSDPModelManager:
 
     def poll_checkpoint(self) -> bool:
         """Return whether writes have finished, propagating any write error."""
-        return self._checkpoint_task is None or self._checkpoint_task.poll()
+        return self._checkpoint_task.poll()
 
     def wait_checkpoint(self) -> None:
         """Wait for outstanding writes before reusing checkpoint storage."""
-        if self._checkpoint_task is not None:
-            self._checkpoint_task.wait()
+        self._checkpoint_task.wait()
 
     def close_checkpoint(self) -> None:
         """Wait for outstanding writes and release the checkpoint queue."""
-        if self._checkpoint_task is not None:
-            self._checkpoint_task.close()
+        self._checkpoint_task.close()
 
     def abort_checkpoint(self) -> None:
         """Release the write queue after a failed checkpoint."""
-        if self._checkpoint_task is not None:
-            self._checkpoint_task.abort()
+        self._checkpoint_task.abort()
 
-    @contextmanager
-    def _checkpoint_writer(
-        self, save_path: str, is_temporary: bool, *, manage_offload: bool = True
-    ) -> Iterator[CheckpointWriter]:
-        """Share one write queue across the worker's files and drain it on failure."""
+    def _save_model_checkpoint(
+        self,
+        save_path: str,
+        optimizers: Optimizer | Iterable[Optimizer],
+        lr_schedulers: LRScheduler | Iterable[LRScheduler],
+        checkpoint_format: str = "dcp",
+        *,
+        is_temporary: bool,
+    ) -> None:
+        """Save the managed model and restore its previous device placement."""
         self.wait_checkpoint()
-        os.makedirs(save_path, exist_ok=True)
-        task = self._checkpoint_task
-        export = (
-            self._cfg.fsdp_config.get("save_full_model_weights", True)
-            and not is_temporary
-        )
+        config = self._cfg.fsdp_config
+        async_task = self._checkpoint_task if config.get("async_save", False) else None
+        export = config.get("save_full_model_weights", True) and not is_temporary
+        with_ema = self.ema is not None and bool(self.ema.params)
         try:
-            if task is not None:
-                task.start()
             with ExitStack() as stack:
-                reuse_cpu_state = task is not None and self.device != torch.device(
-                    "cpu"
-                )
-                zero_weights = False
-                if manage_offload:
-                    if self.is_weight_offloaded and (
-                        task is None
-                        or export
-                        or self._strategy.get_fsdp_version() != FSDPVersion.FSDP2
-                    ):
-                        self.load_param_and_grad(self.device)
-                        stack.callback(self.offload_param_and_grad)
-                    if self.is_optimizer_offloaded and task is None:
-                        self.load_optimizer(self.device)
-                        stack.callback(self.offload_optimizer)
-                    # Onload must replace the CPU storage before the next update.
-                    zero_weights = (
-                        reuse_cpu_state
-                        and self.is_weight_offloaded
-                        and self.ema is None
-                        and not self._cfg.fsdp_config.get("cpu_offload", False)
-                    )
-                yield CheckpointWriter(
+                if self.is_weight_offloaded and (
+                    async_task is None
+                    or export
+                    or self._strategy.get_fsdp_version() != FSDPVersion.FSDP2
+                ):
+                    self.load_param_and_grad(self.device)
+                    stack.callback(self.offload_param_and_grad)
+                if self.is_optimizer_offloaded and async_task is None:
+                    self.load_optimizer(self.device)
+                    stack.callback(self.offload_optimizer)
+
+                self._strategy.save_checkpoint(
+                    self.model,
+                    optimizers,
+                    lr_schedulers,
                     save_path,
-                    task,
                     save_full_model_weights=export,
-                    zero_copy_weights=zero_weights,
-                    zero_copy_optimizer=reuse_cpu_state,
+                    checkpoint_format=checkpoint_format,
+                    async_task=async_task,
+                    full_weights_filename="raw_full_weights.pt"
+                    if with_ema
+                    else "full_weights.pt",
                 )
+                if with_ema:
+                    self.ema.save_checkpoint(
+                        self.model,
+                        self._strategy,
+                        save_path,
+                        save_full_model_weights=export,
+                        async_task=async_task,
+                    )
         except BaseException:
             try:
                 self.abort_checkpoint()
             except BaseException:
-                get_logger().exception(
-                    "Failed to close the checkpoint writer after a save error."
-                )
+                get_logger().exception("Failed to abort the FSDP checkpoint.")
             raise
-
-    def _save_model_checkpoint(
-        self,
-        writer: CheckpointWriter,
-        optimizers: Optimizer | Iterable[Optimizer],
-        lr_schedulers: LRScheduler | Iterable[LRScheduler],
-        checkpoint_format: str = "dcp",
-    ) -> None:
-        """Save the primary model and keep its raw and EMA exports separate."""
-        with_ema = self.ema is not None and bool(self.ema.params)
-        self._strategy.save_checkpoint(
-            self.model,
-            optimizers,
-            lr_schedulers,
-            writer.root,
-            save_full_model_weights=writer.save_full_model_weights,
-            checkpoint_format=checkpoint_format,
-            writer=writer,
-            full_weights_filename="raw_full_weights.pt"
-            if with_ema
-            else "full_weights.pt",
-        )
-        if with_ema:
-            self.ema.save_checkpoint(
-                self.model,
-                self._strategy,
-                writer.root,
-                save_full_model_weights=writer.save_full_model_weights,
-                writer=writer,
-            )
 
     def save_checkpoint(
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
         """Save training state and return whether any writes are pending."""
-        with self._checkpoint_writer(save_path, is_temporary) as writer:
-            self._save_model_checkpoint(writer, self.optimizer, self.lr_scheduler)
-        return writer.pending
+        self._save_model_checkpoint(
+            save_path, self.optimizer, self.lr_scheduler, is_temporary=is_temporary
+        )
+        return self._checkpoint_task.pending
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """
@@ -680,6 +644,9 @@ class FSDPModelManager:
                 f"[FSDP] Non-finite grad norm {grad_norm} detected. Skipping optimizer step."
             )
         else:
+            # StreamedAdamW updates the host tensors borrowed by the DCP write.
+            if isinstance(self.optimizer, StreamedAdamW):
+                self.wait_checkpoint()
             self.grad_scaler.step(optimizer=self.optimizer)
             if self.ema is not None:
                 self.ema.update(self.model)

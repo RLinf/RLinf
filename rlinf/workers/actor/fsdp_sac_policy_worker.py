@@ -805,38 +805,34 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
         self, save_path: str, step: int = 0, is_temporary: bool = False
     ) -> bool:
         """Save training state and this rank's replay data."""
-        with self._checkpoint_writer(save_path, is_temporary) as writer:
-            self._save_model_checkpoint(
-                writer,
-                [self.optimizer, self.qf_optimizer],
-                [self.lr_scheduler, self.qf_lr_scheduler],
-                self._checkpoint_format,
+        self._save_model_checkpoint(
+            save_path,
+            [self.optimizer, self.qf_optimizer],
+            [self.lr_scheduler, self.qf_lr_scheduler],
+            self._checkpoint_format,
+            is_temporary=is_temporary,
+        )
+        if self.alpha_optimizer is not None:
+            self._strategy.save_checkpoint(
+                self.entropy_temp,
+                self.alpha_optimizer,
+                self.alpha_lr_scheduler,
+                os.path.join(save_path, "sac_components/alpha"),
+                save_full_model_weights=False,
             )
-            if self.alpha_optimizer is not None:
-                self._strategy.save_checkpoint(
-                    self.entropy_temp,
-                    self.alpha_optimizer,
-                    self.alpha_lr_scheduler,
-                    os.path.join(save_path, "sac_components/alpha"),
-                    save_full_model_weights=False,
-                    writer=writer,
-                )
-            target = self._strategy.get_model_state_dict(
-                self.target_model, cpu_offload=False, full_state_dict=True
-            )
-            writer.write_extra(
-                target,
-                os.path.join(
-                    save_path,
-                    f"sac_components/target_model/checkpoint_rank_{self._rank}.pt",
-                ),
-            )
-            self.replay_buffer.save_checkpoint(
-                os.path.join(
-                    save_path, f"sac_components/replay_buffer/rank_{self._rank}"
-                )
-            )
-        return writer.pending
+        target = self._strategy.get_model_state_dict(
+            self.target_model, cpu_offload=False, full_state_dict=True
+        )
+        target_dir = os.path.join(save_path, "sac_components/target_model")
+        os.makedirs(target_dir, exist_ok=True)
+        torch.save(
+            target,
+            os.path.join(target_dir, f"checkpoint_rank_{self._rank}.pt"),
+        )
+        self.replay_buffer.save_checkpoint(
+            os.path.join(save_path, f"sac_components/replay_buffer/rank_{self._rank}")
+        )
+        return False
 
     def load_checkpoint(self, load_path: str) -> None:
         """Restore training state and this rank's replay data."""

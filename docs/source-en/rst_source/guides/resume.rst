@@ -22,7 +22,7 @@ SAC and DAgger wait for replay data to finish saving even for temporary checkpoi
 Enable Asynchronous Saving
 --------------------------
 
-Merge the block for your training backend into the actor config. If a separate worker trains the critic, configure its backend separately under the critic.
+Merge the block for your training backend into the actor config. If a separate Megatron worker trains the critic, enable asynchronous saving under the critic too.
 
 .. tab-set::
 
@@ -34,7 +34,9 @@ Merge the block for your training backend into the actor config. If a separate w
            fsdp_config:
              async_save: true
 
-      Each rank copies training state to CPU memory and writes to disk in the background while training continues. For distributed checkpoints, raise ``actor.fsdp_config.async_save_thread_count`` to use more writer threads per rank.
+      Enable this option only for reasoning and agent training (``runner.task_type: reasoning``). Each rank takes a CPU snapshot before writing it in the background. Allow enough host memory for a copy of the weights and optimizer state, even with CPU offload.
+
+      With StreamedAdamW, the writer reads the FP32 moments and master weights directly, so these tensors need no extra copy. The next optimizer update waits for the write to finish.
 
       If you only need resumable checkpoints or want lower rank-0 CPU memory, set ``actor.fsdp_config.save_full_model_weights`` to ``false``. You can extract full weights from shards later with :doc:`convertor`.
 

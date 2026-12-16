@@ -56,7 +56,7 @@ Which Guide Should I Read?
      - ``WeightSyncer`` transport layer
      - :doc:`Weight Synchronization <weight_syncer>`
    * - Custom checkpoint state and async saving
-     - ``CheckpointManager`` / ``CheckpointWriter``
+     - ``CheckpointManager`` / ``CheckpointTask``
      - :doc:`Checkpoint Design and Integration <checkpoint>`
    * - New rule-based text reward
      - ``register_reward``
