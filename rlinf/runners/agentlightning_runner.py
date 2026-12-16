@@ -169,135 +169,148 @@ class AgentLightningRLinfRunner(ReasoningRunner):
     def _put_batch(self, batch: dict):
         self.dataloader_channel.put(batch, async_op=True)
 
-    def _run_training_loop(self) -> None:
+    def run(self) -> None:
+        """Run training and abort pending checkpoints if training fails."""
+        if self.global_steps >= self.max_steps:
+            self._checkpoint_manager.close()
+            self._stop_rollouts()
+            self.metric_logger.finish()
+            return
+
         global_pbar = tqdm(
             initial=self.global_steps,
             total=self.max_steps,
             desc="Global Step",
             ncols=620,
         )
-
         self.run_timer.start_time()
+        try:
+            for _ in range(self.epoch, self.cfg.runner.max_epochs):
+                for batch in self.train_dataloader:
+                    with self.timer("step"):
+                        with self.timer("sync_weights"):
+                            self._sync_weights()
 
-        epoch_iter = range(self.epoch, self.cfg.runner.max_epochs)
-        if len(epoch_iter) <= 0:
-            return
+                        with self.timer("prepare_data"):
+                            self._put_batch(batch)
 
-        for _ in epoch_iter:
-            for batch in self.train_dataloader:
-                with self.timer("step"):
-                    with self.timer("sync_weights"):
-                        self._sync_weights()
-
-                    with self.timer("prepare_data"):
-                        self._put_batch(batch)
-
-                    rollout_handle: Handle = (
-                        self.agentlightning_rollout_worker.process_rollout_batch(
-                            input_channel=self.dataloader_channel,
-                            output_channel=self.rollout_channel,
+                        rollout_handle: Handle = (
+                            self.agentlightning_rollout_worker.process_rollout_batch(
+                                input_channel=self.dataloader_channel,
+                                output_channel=self.rollout_channel,
+                            )
                         )
-                    )
 
-                    if self.component_placement.is_collocated:
-                        agent_metrics = rollout_handle.wait()[0]
-                        offload_handles = []
-                        if self.use_pre_process_policy:
-                            offload_handles.append(self.rollout.offload_engine())
-                        for handle in offload_handles:
-                            handle.wait()
+                        if self.component_placement.is_collocated:
+                            agent_metrics = rollout_handle.wait()[0]
+                            offload_handles = []
+                            if self.use_pre_process_policy:
+                                offload_handles.append(self.rollout.offload_engine())
+                            for handle in offload_handles:
+                                handle.wait()
 
-                    if self.recompute_logprobs:
-                        infer_handle: Handle = self.inference.run_inference(
-                            input_channel=self.rollout_channel,
-                            output_channel=self.inference_channel,
-                            compute_ref_logprobs=self.compute_ref_logprobs,
+                        if self.recompute_logprobs:
+                            infer_handle: Handle = self.inference.run_inference(
+                                input_channel=self.rollout_channel,
+                                output_channel=self.inference_channel,
+                                compute_ref_logprobs=self.compute_ref_logprobs,
+                            )
+                            inference_channel = self.inference_channel
+                        else:
+                            infer_handle = None
+                            inference_channel = self.rollout_channel
+
+                        if not self.component_placement.is_collocated:
+                            agent_metrics = rollout_handle.wait()[0]
+                        actor_handle: Handle = self.actor.run_training(
+                            input_channel=inference_channel,
                         )
-                        inference_channel = self.inference_channel
-                    else:
-                        infer_handle = None
-                        inference_channel = self.rollout_channel
 
-                    if not self.component_placement.is_collocated:
-                        agent_metrics = rollout_handle.wait()[0]
-                    actor_handle: Handle = self.actor.run_training(
-                        input_channel=inference_channel,
-                    )
+                        metrics = actor_handle.wait()
 
-                    metrics = actor_handle.wait()
+                        actor_rollout_metrics = metrics[0][0]
+                        actor_training_metrics = metrics[0][1]
 
-                    actor_rollout_metrics = metrics[0][0]
-                    actor_training_metrics = metrics[0][1]
+                        self.global_steps += 1
 
-                    self.global_steps += 1
-
-                    run_time_exceeded = self.run_timer.is_finished()
-                    _, save_model, is_train_end = check_progress(
-                        self.global_steps,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=run_time_exceeded,
-                    )
-
-                    self._maybe_save_checkpoint(save_model)
-
-                    if is_train_end:
-                        logging.info(
-                            f"Step limit given by max_steps={self.max_steps} reached. Stopping run"
+                        run_time_exceeded = self.run_timer.is_finished()
+                        _, save_model, is_train_end = check_progress(
+                            self.global_steps,
+                            self.max_steps,
+                            self.cfg.runner.val_check_interval,
+                            self.cfg.runner.save_interval,
+                            1.0,
+                            run_time_exceeded=run_time_exceeded,
                         )
-                        return
 
-                    if run_time_exceeded:
-                        logging.info(
-                            f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
+                        self._maybe_save_checkpoint(save_model)
+
+                    time_metrics = self.timer.consume_durations()
+                    time_metrics["training"] = actor_handle.consume_duration()
+                    time_metrics["rollout"] = rollout_handle.consume_duration()
+                    if infer_handle is not None:
+                        time_metrics["inference"] = infer_handle.consume_duration(
+                            reduction_type="min"
                         )
-                        return
 
-                time_metrics = self.timer.consume_durations()
-                time_metrics["training"] = actor_handle.consume_duration()
-                time_metrics["rollout"] = rollout_handle.consume_duration()
-                if infer_handle is not None:
-                    time_metrics["inference"] = infer_handle.consume_duration(
-                        reduction_type="min"
-                    )
-
-                base_logging_steps = (
-                    self.global_steps - 1
-                ) * self.cfg.algorithm.n_minibatches
-                agent_logging_steps = self.global_steps
-                log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-                rollout_metrics = {
-                    f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
-                }
-
-                self.metric_logger.log(agent_metrics, agent_logging_steps)
-                self.metric_logger.log(log_time_metrics, base_logging_steps)
-                self.metric_logger.log(rollout_metrics, base_logging_steps)
-                for i in range(self.cfg.algorithm.n_minibatches):
-                    training_metrics = {
-                        f"train/{k}": v for k, v in actor_training_metrics[i].items()
+                    base_logging_steps = (
+                        self.global_steps - 1
+                    ) * self.cfg.algorithm.n_minibatches
+                    agent_logging_steps = self.global_steps
+                    log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+                    rollout_metrics = {
+                        f"rollout/{k}": v for k, v in actor_rollout_metrics.items()
                     }
-                    self.metric_logger.log(training_metrics, base_logging_steps + i)
 
-                logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
+                    self.metric_logger.log(agent_metrics, agent_logging_steps)
+                    self.metric_logger.log(log_time_metrics, base_logging_steps)
+                    self.metric_logger.log(rollout_metrics, base_logging_steps)
+                    for i in range(self.cfg.algorithm.n_minibatches):
+                        training_metrics = {
+                            f"train/{k}": v
+                            for k, v in actor_training_metrics[i].items()
+                        }
+                        self.metric_logger.log(training_metrics, base_logging_steps + i)
 
-                if self.cfg.actor.get("calculate_flops", False):
-                    flops_metrics = self._compute_flops_metrics(
-                        time_metrics, actor_rollout_metrics
-                    )
-                    flops_metrics = {f"flops/{k}": v for k, v in flops_metrics.items()}
-                    self.metric_logger.log(flops_metrics, base_logging_steps)
-                    logging_metrics.update(flops_metrics)
+                    logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
 
-                logging_metrics.update(agent_metrics)
-                logging_metrics.update(rollout_metrics)
-                logging_metrics.update(actor_rollout_metrics)
-                logging_metrics.update(actor_training_metrics[-1])
+                    if self.cfg.actor.get("calculate_flops", False):
+                        flops_metrics = self._compute_flops_metrics(
+                            time_metrics, actor_rollout_metrics
+                        )
+                        flops_metrics = {
+                            f"flops/{k}": v for k, v in flops_metrics.items()
+                        }
+                        self.metric_logger.log(flops_metrics, base_logging_steps)
+                        logging_metrics.update(flops_metrics)
 
-                global_pbar.set_postfix(logging_metrics, refresh=False)
-                global_pbar.update(1)
+                    logging_metrics.update(agent_metrics)
+                    logging_metrics.update(rollout_metrics)
+                    logging_metrics.update(actor_rollout_metrics)
+                    logging_metrics.update(actor_training_metrics[-1])
+
+                    global_pbar.set_postfix(logging_metrics, refresh=False)
+                    global_pbar.update(1)
+
+                    if is_train_end or run_time_exceeded:
+                        reason = (
+                            f"Step limit given by max_steps={self.max_steps}"
+                            if is_train_end
+                            else f"Time limit given by run_timer={self.run_timer}"
+                        )
+                        logging.info(f"{reason} reached. Stopping run")
+                        self._checkpoint_manager.close()
+                        self._stop_rollouts()
+                        return
+
+            self._checkpoint_manager.close()
+            self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
+        finally:
+            global_pbar.close()
+            self.metric_logger.finish()
 
     def _stop_rollouts(self) -> None:
         if hasattr(self.rollout, "http_server_stop"):

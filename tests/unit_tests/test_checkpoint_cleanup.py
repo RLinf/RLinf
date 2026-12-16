@@ -2188,19 +2188,13 @@ def test_fsdp_ema_disables_async_save(tmp_path, checkpoint_group, temporary, exp
     assert torch.all(mgr.ema.params["weight"] == 42)
 
 
-@pytest.mark.parametrize(
-    ("max_steps", "duration", "resume_step"),
-    [(1, None, 0), (6, "0:0:0:0", 0), (1, None, 1)],
-    ids=["step-limit", "time-limit", "already-complete"],
-)
-def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
-    tmp_path, monkeypatch, max_steps, duration, resume_step
-):
+@pytest.fixture(params=["reasoning", "agentlightning"])
+def checkpoint_runner(request, tmp_path, monkeypatch):
     pytest.importorskip("pandas")
+    from rlinf.data.datasets.common.item import DatasetItem
     from rlinf.runners.agentlightning_runner import AgentLightningRLinfRunner
+    from rlinf.runners.reasoning_runner import ReasoningRunner
     from rlinf.scheduler import Channel
-    from rlinf.utils.runner_utils import checkpoint_resume_step
-    from rlinf.utils.timers import Timer
 
     cfg = OmegaConf.create(
         {
@@ -2209,12 +2203,22 @@ def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
                 "experiment_name": "exp",
                 "logger": {"logger_backends": []},
                 "max_epochs": 3,
-                "max_steps": max_steps,
                 "save_interval": 1,
                 "val_check_interval": -1,
             },
-            "data": {"shuffle": False, "num_workers": 0, "rollout_batch_size": 1},
-            "algorithm": {"kl_beta": 0, "recompute_logprobs": False},
+            "data": {
+                "shuffle": False,
+                "num_workers": 0,
+                "rollout_batch_size": 1,
+                "val_rollout_batch_size": None,
+            },
+            "algorithm": {
+                "kl_beta": 0,
+                "recompute_logprobs": False,
+                "group_size": 1,
+                "n_minibatches": 1,
+            },
+            "actor": {},
         }
     )
     monkeypatch.setattr(Channel, "create", MagicMock())
@@ -2222,12 +2226,31 @@ def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
     actor.run_training.return_value.wait.return_value = [({}, [{}])]
     actor.save_checkpoint.return_value.wait.return_value = [True]
     rollout = MagicMock()
+    placement = SimpleNamespace(
+        is_pipeline=False,
+        is_collocated=False,
+        is_auto=False,
+        rollout_num_model_instances=1,
+    )
+    if request.param == "reasoning":
+        runner = ReasoningRunner(
+            cfg=cfg,
+            placement=placement,
+            train_dataset=[
+                DatasetItem(prompt=torch.tensor([1]), length=1, answer="a", idx=0)
+            ],
+            val_dataset=None,
+            rollout=rollout,
+            actor_inference=None,
+            actor=actor,
+            reward=MagicMock(),
+        )
+        return runner, rollout.stop
+
     runner = AgentLightningRLinfRunner(
         cfg=cfg,
-        placement=SimpleNamespace(
-            is_pipeline=False, is_collocated=False, is_auto=False
-        ),
-        train_dataset=[{"prompt": "a"}, {"prompt": "b"}],
+        placement=placement,
+        train_dataset=[{"prompt": "a"}],
         val_dataset=None,
         rollout=rollout,
         inference=None,
@@ -2236,8 +2259,27 @@ def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
         adapter=None,
         agentlightning_rollout_worker=MagicMock(),
     )
+    return runner, rollout.http_server_stop
+
+
+@pytest.mark.parametrize(
+    ("max_steps", "duration", "resume_step"),
+    [(1, None, 0), (3, "0:0:0:0", 0), (1, None, 1)],
+    ids=["step-limit", "time-limit", "already-complete"],
+)
+def test_early_stop_closes_checkpoint_before_rollout(
+    tmp_path, checkpoint_runner, max_steps, duration, resume_step
+):
+    from rlinf.runners.agentlightning_runner import AgentLightningRLinfRunner
+    from rlinf.utils.runner_utils import checkpoint_resume_step
+    from rlinf.utils.timers import Timer
+
+    runner, stop = checkpoint_runner
+    runner.max_steps = max_steps
     runner.global_steps = resume_step
     runner.run_timer = Timer(duration)
+    metrics = MagicMock()
+    runner.metric_logger.logger["wandb"] = metrics
     path = tmp_path / "exp" / "checkpoints" / "global_step_1"
 
     def stop_server():
@@ -2246,12 +2288,37 @@ def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
             assert (path / "data" / "data.pt").is_file()
         return MagicMock()
 
-    rollout.http_server_stop.side_effect = stop_server
+    stop.side_effect = stop_server
     runner.run()
     assert runner.global_steps == 1
-    assert actor.run_training.call_count == 1 - resume_step
-    rollout.http_server_stop.assert_called_once_with()
-    actor.abort_checkpoint.assert_not_called()
+    assert runner.actor.run_training.call_count == 1 - resume_step
+    stop.assert_called_once_with()
+    runner.actor.abort_checkpoint.assert_not_called()
+    # ReasoningRunner returns before logging the step that hits the limit.
+    assert metrics.log.called == (
+        isinstance(runner, AgentLightningRLinfRunner) and resume_step == 0
+    )
+    metrics.finish.assert_called_once_with()
+
+
+def test_training_failure_aborts_pending_checkpoint(tmp_path, checkpoint_runner):
+    runner, stop = checkpoint_runner
+    metrics = MagicMock()
+    runner.metric_logger.logger["wandb"] = metrics
+    runner.actor.run_training.return_value.wait.side_effect = [
+        [({}, [{}])],
+        RuntimeError("actor training failed"),
+    ]
+
+    with pytest.raises(RuntimeError, match="actor training failed"):
+        runner.run()
+
+    path = tmp_path / "exp" / "checkpoints" / "global_step_1"
+    assert (path / ".in_progress").is_file()
+    runner.actor.abort_checkpoint.assert_called_once_with()
+    runner.actor.close_checkpoint.assert_not_called()
+    stop.assert_not_called()
+    metrics.finish.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failure", ["poll", "wait", "close"])
