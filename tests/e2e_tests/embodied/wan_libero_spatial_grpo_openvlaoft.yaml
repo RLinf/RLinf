@@ -19,6 +19,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/wan_libero_spatial_grpo_openvlaoft

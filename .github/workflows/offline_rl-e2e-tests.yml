@@ -17,15 +17,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install embodied --model openpi --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env maniskill_libero
 
       - name: STEAM value model SFT test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/offline_rl/run_steam_value_model_sft.sh steam_value_model_sft_libero
+          rlinf train tests/e2e_tests/offline_rl/steam_value_model_sft_libero.yaml
 
       - name: STEAM compute ensemble advantages test
         timeout-minutes: 30
@@ -39,33 +38,25 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/offline_rl/run_cfg_rl.sh steam_cfg_openpi_libero
+          rlinf train tests/e2e_tests/offline_rl/steam_cfg_openpi_libero.yaml
 
       - name: RECAP value model SFT test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh recap_value_model_sft_libero
+          rlinf train tests/e2e_tests/offline_rl/recap_value_model_sft_libero.yaml
 
       - name: RECAP value model SFT test without eval data
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/offline_rl/run_recap_value_model_sft.sh recap_value_model_sft_libero_no_eval
+          rlinf train tests/e2e_tests/offline_rl/recap_value_model_sft_libero_no_eval.yaml
 
       - name: RECAP CFG OpenPI 0.5 test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/offline_rl/run_cfg_rl.sh recap_cfg_openpi_libero
+          rlinf train tests/e2e_tests/offline_rl/recap_cfg_openpi_libero.yaml
 
       - name: Clean up
         if: always()

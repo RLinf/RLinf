@@ -1,9 +1,9 @@
 Session Server
 ==============
 
-Session Server 直接在 rollout 节点上收集多轮 Agent 轨迹并装配为训练数据。开启后，轨迹 payload 留在 rollout 侧，不再经由 node 0 上的 Buffer Worker 中转；请求通过 SGLang Router 转发，并同时提供 OpenAI 兼容的 ``/v1/chat/completions`` 接口。
+Session Server 在 rollout 节点保存多轮 Agent 轨迹。节点 0 上的 Buffer Worker 只接收组元数据，Actor 取回各轮输入、回复和 logprob 后组装训练序列。Session Server 通过 SGLang Router 转发生成请求，也提供兼容 OpenAI 的 ``/v1/chat/completions`` 接口。
 
-如尚未了解整体数据面与异步训练流程，请先阅读 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
+多轮图文任务可直接查看 :ref:`在自定义 Agent 中逐轮传图 <session-server-images>`。了解数据流和训练流程，参见 :doc:`Session Server 架构 <../concepts/session_server_architecture>` 与 :doc:`异步 Agent RL <async_agentic>`。具身 SGLang 评测与 RL 训练（使用 ``session_server.transport: channel``）见 :doc:`具身 Rollout 模型（SGLang） <../extending/sglang_embodied_model>`。
 
 何时启用
 --------
@@ -102,15 +102,60 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 
 2. **生成记录：** session server 经 Router 转发每轮请求，记录 token、logprob 与权重版本，先回复 Agent，再在后台写入 payload channel。
 
-3. **收尾关闭：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
+3. **结束会话：** Agent Loop 关闭轨迹、上报 reward，并记录每轮保留的 token 长度（例如 Search-R1 在 ``</search>`` 处截断）。
 
-4. **交付装配：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并装配训练序列。
+4. **组装训练样本：** 整组完成后元数据发往 Buffer Worker；交付时 Actor 按引用拉取 payload 并组装训练序列。
 
 权重同步等控制调用仍由各 Rollout Worker 直接发给对应引擎，不经过 Router。
 
 .. note::
 
    **故障语义：** 仅连不上 Router 时才会重试（请求尚未到达引擎）。单次 payload 写入失败或超时只会作废并丢弃当前组；generate 超时、引擎中止或 payload channel 崩溃会直接终止训练。
+
+.. _session-server-images:
+
+在自定义 Agent 中逐轮传图
+-------------------------
+
+使用 FSDP Actor 和 HTTP Session Server 时，从首轮起调用 ``generate_multimodal``，即使首轮只有文字。每轮只发送新增的 ``text`` 和新图 ``image_data``。Session Server 会保留历史图片和回复。保持 ``session_server.verify_assembly=false``。
+
+多轮训练建议使用 SGLang 0.5.22，每轮同时传入新增文本的 ``input_ids``。这样 Session Server 可以直接复用模型生成的 token ID。每张图只放一个图片占位符，无需自行展开。
+
+如果 Agent 没有分词器，可设置 ``rollout.detokenize=true``，每轮都省略 ``input_ids``。此时推理端会对历史文本重新分词，得到的 token ID 可能与模型生成时不同。同一会话中不能切换这两种方式。
+
+下例在 ``run_session_trajectory`` 中发送一张 Base64 编码的图片 ``image_b64``，再追问图片中物体的颜色。首轮文本 ``first_text`` 已套用对话模板，包含问题和图片标记 ``<|vision_start|><|image_pad|><|vision_end|>``。追问时根据首轮回复是否已有结束符选择分隔方式，避免重复添加结束符。
+
+.. code-block:: python
+
+   from rlinf.data.multimodal_episode import render_incremental_user_delta
+
+   async def ask(text, images=None):
+       return await self.session_proxy.generate_multimodal(
+           binding.group_id,
+           binding.session_id,
+           text=text,
+           input_ids=self.tokenizer.encode(text, add_special_tokens=False),
+           image_data=images,
+       )
+
+   first = await ask(first_text, [image_b64])
+   followup, after_eos = render_incremental_user_delta(
+       self.tokenizer, {"role": "user", "content": "What color is it?"}, {}
+   )
+   ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+   reply = await ask(after_eos if ended else followup)
+   text = self.tokenizer.decode(reply["output_ids"], skip_special_tokens=True)
+   reward = float(text.strip() == answer.strip())
+   return None, {}, reward
+
+Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练样本。若需返回 ``extra_fields_train``，用 ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}`` 替换上例的空字典，每个字段只填一个值。
+
+.. dropdown:: 排查图片或 token ID 不一致
+
+   - 每张新图在 ``text`` 中对应一个完整标记。按标记出现的顺序传图。即使总长度相同，两张图各自占用的 token 数也可能对调。
+   - 确认推理端和训练端使用相同的图片缩放与归一化参数。
+   - 使用 SGLang 0.5.12.post1 时，推理端即使收到了 ``input_ids``，也可能对历史回复重新分词。请逐个核对 token ID，只比较总长度可能漏掉差异。
+   - 如果回复中出现模型配置里保留的图片或视频占位符 ID，Session Server 会丢弃该组，避免 Actor 将回复中的 token 当作视觉特征处理。
 
 选择路由策略
 ------------
@@ -164,15 +209,19 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
      - 因 payload 写入失败作废的组数（应始终为 0）。
    * - ``pending_payload_bytes``
      - 在途写入字节数。长期接近 ``max_pending_payload_bytes`` 时，调大该上限或增加 ``num_servers`` / ``payload_shards``。
+   * - ``retained_history_bytes``、``media_store_bytes``
+     - 活跃多模态会话暂存的历史上下文与内容寻址 ``/media/<sha256>`` 图像缓存字节数（会话关闭或作废后应归零）。
    * - ``payload_queued_groups``、``payload_queued_bytes``
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
 
-装配正确性校验
-~~~~~~~~~~~~~~
+配置与限制
+~~~~~~~~~~
 
-首次接入新的 token-ID Agent 时，建议先开启 ``session_server.verify_assembly=true`` 短跑几步：Actor 会在训练前将 session server 装配结果与直连 channel 路径逐字段比对（token、长度、logprob、reward、额外字段与采样参数），不一致即报错并指出字段名。该开关影响吞吐，正式训练请关闭。
+.. dropdown:: 校验纯文本轨迹
+
+   仅使用 ``generate`` 传入纯文本 token ID 的 Agent 可以开启 ``session_server.verify_assembly=true``。Actor 会在训练前将组装结果与直连 channel 的结果逐字段比对，发现差异时报告字段名。校验会降低吞吐，建议仅在首次接入时运行几步。
 
 .. dropdown:: 完整配置参考（session_server 与 rollout.router）
 
@@ -229,13 +278,19 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 推理服务空闲连接保活秒数（须大于 Router 的 50 秒连接池超时）。
       * - ``verify_assembly``
         - ``False``
-        - 与直连 channel 装配结果逐项比对（仅限 token-ID Agent）。
+        - 逐项比对纯文本轨迹与直连 channel 的组装结果。
       * - ``topk_log_probs``
         - ``0``
         - 为 Agentic score centering 采集的每 token top-K 候选对数概率数量（``0`` 表示不采集）。
       * - ``chat_template_kwargs``
         - ``{}``
         - 固定传给 ``/v1/chat/completions`` 模板的参数（如 ``clear_thinking``）。
+      * - ``use_media_urls``
+        - ``True``
+        - 通过内容寻址的 ``GET /media/<sha256>`` URL 提供历史多模态帧（配合 ``rollout.sglang.mm_preprocess_cache_size_mb`` 与 ``trust_mm_content_hashes: True`` 可在共享 SGLang Router 路径下实现 O(1) 跨轮预处理缓存命中）。
+      * - ``max_media_store_bytes``
+        - 8 GiB
+        - 内容寻址 ``/media/<sha256>`` 图像缓存的内存上限（正整数，单位字节；设为 ``null`` 不限制）。新增图像超出上限时返回 HTTP 503。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -284,12 +339,14 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
         - 限制说明
       * - Runner 与后端
         - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
+      * - 多模态 Actor
+        - 内置多模态 session server 训练仅支持 FSDP Actor；Megatron Actor 收到多模态 payload 时会直接报错退出。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数
         - 不支持 ``tool_choice: required``、指定函数与 ``response_format``，且忽略 ``seed``。
-      * - 装配校验
-        - ``session_server.verify_assembly`` 仅支持 token-ID Agent，开启后拒绝 chat completions 请求。
+      * - 组装校验
+        - ``session_server.verify_assembly`` 仅支持通过 ``generate`` 发送纯文本 token ID 的 Agent，开启后拒绝 chat completions 与多模态请求。
       * - 额外字段与日志
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错

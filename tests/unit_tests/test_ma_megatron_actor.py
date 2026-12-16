@@ -4460,3 +4460,89 @@ def test_megatron_pp2_process_fwd_bwd_outputs_broadcasts_token_weighted_metrics(
         nprocs=2,
         join=True,
     )
+
+
+def test_ma_megatron_actor_rejects_multimodal_payloads_fast():
+    """MAMegatronActor fails fast with NotImplementedError when a multimodal
+    GroupDelivery, inline DynamicRolloutResult, or forward batch arrives."""
+    pytest.importorskip("megatron.core")
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+    actor = MAMegatronActor.__new__(MAMegatronActor)
+    actor.cfg = OmegaConf.create({"algorithm": {"recompute_logprobs": False}})
+
+    # 1. Multimodal GroupDelivery fails fast at receive time.
+    mm_payload = GroupPayload(
+        group_id=9,
+        parts=[
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[3],
+                logprobs=[-0.1],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="hello",
+                image_data=None,
+                output_text="ok",
+                prompt_tokens=1,
+            ),
+            PayloadPart(
+                group_id=9,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 1},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ],
+    )
+    payload_ch = _StubPayloadChannel("Payload", {9: mm_payload})
+    actor._payload_channels = [payload_ch]
+    delivery = GroupDelivery(
+        group_id=9,
+        task_name="mm",
+        payload_ref=PayloadRef(locator="channel://Payload", key=9),
+    )
+    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
+        actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
+
+    # 2. Inline DynamicRolloutResult with multi_modal_inputs fails fast too.
+    inline_mm = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2, 3]],
+        prompt_lengths=[2],
+        response_lengths=[1],
+        is_end=[True],
+        rewards=[1.0],
+        multi_modal_inputs=[{"pixel_values": torch.ones(1, 3)}],
+    )
+    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
+        actor._receive_rollout_result(_LocalDeliveryChannel(inline_mm))
+
+    # 3. Direct forward step rejects batches carrying multi_modal_inputs.
+    fwd_fn = actor.get_forward_step_func()
+    with pytest.raises(NotImplementedError, match="MAFSDPActor"):
+        fwd_fn(
+            iter([{"multi_modal_inputs": [{"pixel_values": torch.ones(1, 3)}]}]),
+            None,
+        )
