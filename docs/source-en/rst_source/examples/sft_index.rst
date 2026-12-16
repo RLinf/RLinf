@@ -1,7 +1,7 @@
 SFT & Imitation
 ===============
 
-Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fine-tuning or online imitation learning. For π₀ and π₀.₅ SFT, see :doc:`OpenPI SFT <embodied/sft_openpi>`. After SFT, continue to :doc:`vla_wam_index` or :doc:`simulators_index` for RL fine-tuning.
+Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fine-tuning or online imitation learning. For π₀ and π₀.₅ SFT, see :doc:`OpenPI SFT <embodied/sft_openpi>`. To add custom SFT dataloaders or losses, or run multi-dataset co-training, see :doc:`Embodied SFT Model (FSDP) <../extending/new_model_sft>`. After SFT, continue to :doc:`vla_wam_index` or :doc:`simulators_index` for RL fine-tuning.
 
 .. grid:: 1 2 3 3
    :gutter: 3

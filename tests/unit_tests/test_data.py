@@ -8935,3 +8935,233 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+def test_weighted_mixture_dataset_sampling_eval_and_resume():
+    from torch.utils.data import Dataset
+
+    from rlinf.data.datasets.common import WeightedMixtureDataset
+
+    class _TaggedDataset(Dataset):
+        def __init__(self, prefix: str, count: int):
+            self.prefix = prefix
+            self.items = [{"id": f"{prefix}_{i}", "val": i} for i in range(count)]
+
+        def __len__(self):
+            return len(self.items)
+
+        def __getitem__(self, index):
+            return self.items[index]
+
+    ds_a = _TaggedDataset("a", 10)
+    ds_b = _TaggedDataset("b", 5)
+
+    train_mix = WeightedMixtureDataset(
+        {"robot": (ds_a, 1.0), "vqa": (ds_b, 0.5)},
+        mode="train",
+        balance_dataset_weights=True,
+        seed=17,
+        tag_source=True,
+    )
+    assert train_mix.source_names == ("robot", "vqa")
+    # Epoch-seeded determinism and non-mutation of underlying sample dicts.
+    train_mix.set_epoch(2)
+    sample_first = [train_mix[i] for i in range(6)]
+    assert all("_source" in item for item in sample_first)
+    assert "_source" not in ds_a[0] and "_source" not in ds_b[0]
+
+    restored = WeightedMixtureDataset(
+        {"robot": (ds_a, 1.0), "vqa": (ds_b, 0.5)},
+        mode="train",
+        balance_dataset_weights=True,
+        seed=99,
+        tag_source=True,
+    )
+    restored.load_state_dict(train_mix.state_dict())
+    assert [restored[i] for i in range(6)] == sample_first
+
+    # Eval mode concatenates all datasets deterministically without resampling.
+    eval_mix = WeightedMixtureDataset(
+        {"robot": (ds_a, 1.0), "vqa": (ds_b, 0.5)},
+        mode="eval",
+        tag_source=True,
+    )
+    assert len(eval_mix) == 15
+    eval_ids = [eval_mix[i]["id"] for i in range(len(eval_mix))]
+    assert eval_ids == [f"a_{i}" for i in range(10)] + [f"b_{i}" for i in range(5)]
+    assert eval_mix[0]["_source"] == "robot"
+    assert eval_mix[10]["_source"] == "vqa"
+
+    # ReCapMixtureDataset unifies onto WeightedMixtureDataset with eval_concat=False.
+    from rlinf.data.datasets.recap.common import ReCapMixtureDataset
+
+    recap_mix = ReCapMixtureDataset([(ds_a, 1.0), (ds_b, 0.5)], mode="eval", seed=7)
+    assert isinstance(recap_mix, WeightedMixtureDataset)
+    assert recap_mix.eval_concat is False
+    assert recap_mix[0] == recap_mix[0]
+
+    # Non-finite or boolean weights are rejected loudly.
+    for bad_w in (float("nan"), float("inf"), True, 0.0, -1.0):
+        with pytest.raises(ValueError, match="Expected finite positive weight"):
+            WeightedMixtureDataset([(ds_a, bad_w)])
+
+
+def test_sft_data_scheduler_quota_weighted_and_resume():
+    from torch.utils.data import DataLoader, Dataset, IterableDataset
+
+    from rlinf.data.sft import SftDataScheduler, SftDatasetConfig
+
+    class _CountingDataset(Dataset):
+        def __init__(self, tag: int, count: int):
+            self.tag = tag
+            self.count = count
+            self.epochs: list[int] = []
+
+        def set_epoch(self, epoch: int) -> None:
+            self.epochs.append(epoch)
+
+        def __len__(self):
+            return self.count
+
+        def __getitem__(self, idx: int):
+            return {"tag": self.tag, "idx": idx}
+
+    class _TrackingLoader:
+        """Verifies lazy iterator initialization (no __iter__ during __init__)."""
+
+        def __init__(self, inner):
+            self._inner = inner
+            self.iter_calls = 0
+
+        def __len__(self):
+            return len(self._inner)
+
+        def __iter__(self):
+            self.iter_calls += 1
+            return iter(self._inner)
+
+        def set_epoch(self, epoch: int):
+            self._inner.dataset.set_epoch(epoch)
+
+    def _build_quota_scheduler():
+        ds_action = _CountingDataset(1, 6)
+        ds_vqa = _CountingDataset(2, 4)
+        loader_action = _TrackingLoader(
+            DataLoader(ds_action, batch_size=2, shuffle=False)
+        )
+        loader_vqa = _TrackingLoader(DataLoader(ds_vqa, batch_size=2, shuffle=False))
+        cfg_action = SftDatasetConfig(
+            name="action",
+            dataloader="dummy",
+            micro_batches_per_step=3,
+            loss_weight=1.0,
+        )
+        cfg_vqa = SftDatasetConfig(
+            name="vqa",
+            dataloader="dummy",
+            micro_batches_per_step=1,
+            loss_weight=0.2,
+        )
+        sched = SftDataScheduler(
+            [(cfg_action, loader_action, {}), (cfg_vqa, loader_vqa, {})],
+            gradient_accumulation=4,
+            schedule="quota",
+            seed=7,
+        )
+        return sched, ds_action, ds_vqa, loader_action, loader_vqa
+
+    sched, ds_action, _, loader_action, loader_vqa = _build_quota_scheduler()
+    assert not sched.is_single_dataset
+    # Lazy iterator creation: __iter__ must NOT run before first iter_step().
+    assert loader_action.iter_calls == 0 and loader_vqa.iter_calls == 0
+
+    step0 = list(sched.iter_step(0))
+    assert [m.dataset_name for m in step0] == ["action", "action", "action", "vqa"]
+    assert step0[0].loss_scale == pytest.approx(1.0 / 3.0)
+    assert step0[3].loss_scale == pytest.approx(0.2)
+
+    ckpt = sched.state_dict()
+    assert ckpt["format_version"] == SftDataScheduler.FORMAT_VERSION
+    assert "datasets" in ckpt
+
+    # Step 1 forces action dataset to wrap to epoch 1 (6 samples / bs 2 = 3 batches).
+    step1_ref = list(sched.iter_step(1))
+    assert ds_action.epochs == [1]
+
+    resumed, resumed_action, _, _, _ = _build_quota_scheduler()
+    resumed.load_state_dict(ckpt)
+    step1_got = list(resumed.iter_step(1))
+    assert resumed_action.epochs == [0, 1]
+    assert resumed.get_dataset_epoch("action") == 1
+    assert [m.dataset_name for m in step1_got] == [m.dataset_name for m in step1_ref]
+    for ref_m, got_m in zip(step1_ref, step1_got):
+        assert torch.equal(ref_m.batch["idx"], got_m.batch["idx"])
+
+    # Unsized IterableDataset must not crash steps_per_epoch().
+    class _UnsizedIterable(IterableDataset):
+        def __iter__(self):
+            for i in range(4):
+                yield {"idx": i}
+
+    unsized_sched = SftDataScheduler(
+        [
+            (
+                SftDatasetConfig(
+                    name="iterable", dataloader="dummy", micro_batches_per_step=2
+                ),
+                DataLoader(_UnsizedIterable(), batch_size=2),
+                {},
+            )
+        ],
+        gradient_accumulation=2,
+        schedule="quota",
+    )
+    assert unsized_sched.steps_per_epoch() == 0
+    assert len(list(unsized_sched.iter_step(0))) == 2
+
+    # Empty loader raises clear ValueError instead of PEP 479 RuntimeError.
+    empty_sched = SftDataScheduler(
+        [
+            (
+                SftDatasetConfig(
+                    name="empty", dataloader="dummy", micro_batches_per_step=1
+                ),
+                [],
+                {},
+            )
+        ],
+        gradient_accumulation=1,
+        schedule="quota",
+    )
+    with pytest.raises(ValueError, match="length 0"):
+        empty_sched.steps_per_epoch()
+    with pytest.raises(ValueError, match="yielded 0 batches"):
+        list(empty_sched.iter_step(0))
+
+    # Weighted schedule must stay identical across independent schedulers (DP ranks).
+    w_action = SftDatasetConfig(
+        name="action", dataloader="dummy", weight=0.75, loss_weight=1.0
+    )
+    w_vqa = SftDatasetConfig(
+        name="vqa", dataloader="dummy", weight=0.25, loss_weight=0.5
+    )
+    sched_r0 = SftDataScheduler(
+        [
+            (w_action, DataLoader(_CountingDataset(1, 8), batch_size=2), {}),
+            (w_vqa, DataLoader(_CountingDataset(2, 8), batch_size=2), {}),
+        ],
+        gradient_accumulation=4,
+        schedule="weighted",
+        seed=123,
+    )
+    sched_r1 = SftDataScheduler(
+        [
+            (w_action, DataLoader(_CountingDataset(1, 8), batch_size=2), {}),
+            (w_vqa, DataLoader(_CountingDataset(2, 8), batch_size=2), {}),
+        ],
+        gradient_accumulation=4,
+        schedule="weighted",
+        seed=123,
+    )
+    for step in range(5):
+        assert sched_r0.plan_step(step) == sched_r1.plan_step(step)

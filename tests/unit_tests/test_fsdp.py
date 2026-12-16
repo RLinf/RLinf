@@ -9378,3 +9378,884 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+class _TinyCoTrainPolicy(torch.nn.Module):
+    """Minimal multi-mode policy exercising native action SFT and custom VQA forward."""
+
+    def __init__(self, dim: int = 4):
+        super().__init__()
+        self.action_head = torch.nn.Linear(dim, dim)
+        self.vqa_head = torch.nn.Linear(dim, 3)
+
+    def forward(self, forward_type="sft", data=None):
+        from rlinf.models.embodiment.base_policy import ForwardType
+
+        if forward_type in (ForwardType.SFT, "sft"):
+            pred = self.action_head(data["x"])
+            loss = torch.nn.functional.mse_loss(pred, data["y"])
+            return {"loss": loss, "mse": loss.detach()}
+        if forward_type == "vqa_sft":
+            return {"logits": self.vqa_head(data["x"])}
+        raise ValueError(f"Unexpected forward_mode: {forward_type!r}")
+
+
+def test_sft_registry_schema_validation_and_contract_harness(monkeypatch):
+    from dataclasses import dataclass
+
+    from torch.utils.data import DataLoader, Dataset
+
+    from rlinf.algorithms.sft import (
+        SFT_LOSS_REGISTRY,
+        SftLossOutput,
+        register_sft_loss,
+    )
+    from rlinf.config import validate_sft_cfg
+    from rlinf.data.sft import SFT_DATALOADER_REGISTRY, register_sft_dataloader
+    from rlinf.workers.sft import verify_sft_extension
+
+    @dataclass
+    class _ActionDataLoaderCfg:
+        scale: float = 1.0
+
+        def validate(self) -> None:
+            if self.scale <= 0:
+                raise ValueError(f"Expected scale > 0, got {self.scale}.")
+
+    @dataclass
+    class _ActionLossCfg:
+        l2_weight: float = 1.0
+
+        def validate(self) -> None:
+            if self.l2_weight <= 0:
+                raise ValueError(f"Expected l2_weight > 0, got {self.l2_weight}.")
+
+    @dataclass
+    class _VqaLossCfg:
+        label_smoothing: float = 0.0
+
+        def validate(self) -> None:
+            if not (0.0 <= self.label_smoothing < 1.0):
+                raise ValueError(
+                    f"Expected 0 <= label_smoothing < 1, got {self.label_smoothing}."
+                )
+
+    class _ActionDataset(Dataset):
+        def __init__(self, scale: float):
+            self.scale = scale
+
+        def __len__(self):
+            return 8
+
+        def __getitem__(self, idx):
+            g = torch.Generator().manual_seed(100 + idx)
+            return {
+                "x": torch.randn(4, generator=g) * self.scale,
+                "y": torch.randn(4, generator=g),
+            }
+
+    class _VqaDataset(Dataset):
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, idx):
+            g = torch.Generator().manual_seed(200 + idx)
+            return {"x": torch.randn(4, generator=g), "label": idx % 3}
+
+    monkeypatch.setattr(
+        "rlinf.data.sft.registry.SFT_DATALOADER_REGISTRY",
+        dict(SFT_DATALOADER_REGISTRY),
+    )
+    monkeypatch.setattr(
+        "rlinf.algorithms.sft.registry.SFT_LOSS_REGISTRY",
+        dict(SFT_LOSS_REGISTRY),
+    )
+
+    @register_sft_dataloader("_test_action_loader", config_cls=_ActionDataLoaderCfg)
+    def _build_action(cfg, world_size, rank, data_paths, eval_dataset, dataloader_cfg):
+        del world_size, rank, data_paths, eval_dataset
+        scale = float(dataloader_cfg.get("scale", 1.0)) if dataloader_cfg else 1.0
+        return (
+            DataLoader(
+                _ActionDataset(scale),
+                batch_size=int(cfg.actor.micro_batch_size),
+                shuffle=False,
+            ),
+            {"dataset": "action"},
+        )
+
+    @register_sft_dataloader("_test_vqa_loader")
+    def _build_vqa(cfg, world_size, rank, data_paths, eval_dataset, dataloader_cfg):
+        del world_size, rank, data_paths, eval_dataset, dataloader_cfg
+        return (
+            DataLoader(
+                _VqaDataset(),
+                batch_size=int(cfg.actor.micro_batch_size),
+                shuffle=False,
+            ),
+            {"dataset": "vqa"},
+        )
+
+    @register_sft_loss("_test_action_l2", config_cls=_ActionLossCfg)
+    def _action_l2_loss(model, batch, ctx, cfg):
+        del cfg
+        w = float(ctx.loss_config.get("l2_weight", 1.0))
+        with ctx.amp_context:
+            out = model(forward_type=ctx.forward_mode, data=batch)
+            loss = out["loss"] * w
+        return SftLossOutput(
+            loss=loss,
+            metrics={"loss": float(loss.detach().item())},
+        )
+
+    @register_sft_loss("_test_vqa_ce", config_cls=_VqaLossCfg)
+    def _vqa_ce_loss(model, batch, ctx, cfg):
+        del cfg
+        smoothing = float(ctx.loss_config.get("label_smoothing", 0.0))
+        with ctx.amp_context:
+            out = model(forward_type=ctx.forward_mode, data=batch)
+            loss = torch.nn.functional.cross_entropy(
+                out["logits"], batch["label"], label_smoothing=smoothing
+            )
+        return SftLossOutput(
+            loss=loss,
+            metrics={
+                "loss": float(loss.detach().item()),
+                "tokens": float(len(batch["label"])),
+            },
+            reduce_ops={"tokens": "sum"},
+        )
+
+    valid_cfg = OmegaConf.create(
+        {
+            "runner": {"max_epochs": None, "max_steps": 10},
+            "actor": {
+                "global_batch_size": 8,
+                "micro_batch_size": 2,
+                "seed": 42,
+                "sft_loss": None,
+                "model": {"model_type": "openpi", "openpi": {}},
+            },
+            "data": {
+                "sft_dataloader": None,
+                "batch_schedule": "quota",
+                "train_datasets": {
+                    "action": {
+                        "dataloader": "_test_action_loader",
+                        "micro_batches_per_step": 3,
+                        "loss": "_test_action_l2",
+                        "loss_weight": 1.0,
+                        "loss_config": {"l2_weight": 0.5},
+                        "forward_mode": "sft",
+                        "dataloader_config": {"scale": 2.0},
+                    },
+                    "vqa": {
+                        "dataloader": "_test_vqa_loader",
+                        "micro_batches_per_step": 1,
+                        "loss": "_test_vqa_ce",
+                        "loss_weight": 0.25,
+                        "loss_config": {"label_smoothing": 0.1},
+                        "forward_mode": "vqa_sft",
+                    },
+                },
+                "eval_datasets": {
+                    "vqa_eval": {
+                        "dataloader": "_test_vqa_loader",
+                        "loss": "_test_vqa_ce",
+                        "loss_config": {"label_smoothing": 0.05},
+                        "forward_mode": "vqa_sft",
+                    }
+                },
+            },
+        }
+    )
+
+    validate_sft_cfg(valid_cfg)
+    base_model = _TinyCoTrainPolicy()
+    before_weights = [p.detach().clone() for p in base_model.parameters()]
+    report = verify_sft_extension(
+        cfg=valid_cfg,
+        model=base_model,
+        steps=2,
+        world_size=1,
+        rank=0,
+    )
+    assert report["resume_verified"] is True
+    assert len(report["steps"]) == 2
+    assert "action/loss" in report["steps"][0] and "vqa/loss" in report["steps"][0]
+    # Contract harness must not mutate caller's model in place.
+    for w_before, p_after in zip(before_weights, base_model.parameters()):
+        assert torch.equal(w_before, p_after)
+
+    # Typo in per-dataset loss_config triggers difflib suggestion.
+    bad_loss_cfg_typo = OmegaConf.create(
+        OmegaConf.to_container(valid_cfg, resolve=True)
+    )
+    bad_loss_cfg_typo.data.train_datasets.vqa.loss_config = {"label_smoothin": 0.1}
+    with pytest.raises(ValueError, match="did you mean 'label_smoothing'"):
+        validate_sft_cfg(bad_loss_cfg_typo)
+
+    # Conflicting train_data_paths + train_datasets is rejected loudly.
+    conflict_cfg = OmegaConf.create(OmegaConf.to_container(valid_cfg, resolve=True))
+    conflict_cfg.data.train_data_paths = "/tmp/train.json"
+    with pytest.raises(ValueError, match="not both"):
+        validate_sft_cfg(conflict_cfg)
+
+    # Empty eval_data_paths=[] does not qualify as eval-only data.
+    empty_eval_cfg = OmegaConf.create(
+        {
+            "runner": {"max_epochs": 10, "max_steps": -1},
+            "actor": {
+                "global_batch_size": 4,
+                "micro_batch_size": 2,
+                "model": {"model_type": "qwen2.5_vl"},
+            },
+            "data": {"train_data_paths": None, "eval_data_paths": []},
+        }
+    )
+    with pytest.raises(AssertionError, match="eval_data_paths"):
+        validate_sft_cfg(empty_eval_cfg)
+
+    # Typo in dataloader_config triggers difflib suggestion via co-located schema.
+    bad_typo_cfg = OmegaConf.create(OmegaConf.to_container(valid_cfg, resolve=True))
+    bad_typo_cfg.data.train_datasets.action.dataloader_config = {"scal": 1.0}
+    with pytest.raises(ValueError, match="did you mean 'scale'"):
+        validate_sft_cfg(bad_typo_cfg)
+
+    # Invalid value fails co-located ValidatableConfig.validate().
+    bad_val_cfg = OmegaConf.create(OmegaConf.to_container(valid_cfg, resolve=True))
+    bad_val_cfg.data.train_datasets.action.dataloader_config = {"scale": -1.0}
+    with pytest.raises(ValueError, match="scale > 0"):
+        validate_sft_cfg(bad_val_cfg)
+
+    # Misspelled registered loss fails fast with difflib suggestion.
+    bad_loss_cfg = OmegaConf.create(OmegaConf.to_container(valid_cfg, resolve=True))
+    bad_loss_cfg.data.train_datasets.vqa.loss = "_test_vqa_c"
+    with pytest.raises(KeyError, match="Did you mean '_test_vqa_ce'"):
+        validate_sft_cfg(bad_loss_cfg)
+
+    # Eval-only config using eval_data_paths (instead of val_data_paths) passes.
+    eval_only = OmegaConf.create(
+        {
+            "runner": {"max_epochs": -1, "max_steps": 10},
+            "actor": {
+                "global_batch_size": 4,
+                "micro_batch_size": 2,
+                "model": {"model_type": "qwen2.5_vl"},
+            },
+            "data": {"train_data_paths": None, "eval_data_paths": ["/tmp/eval.json"]},
+        }
+    )
+    validate_sft_cfg(eval_only)
+
+
+def test_fsdp_sft_worker_multidataset_training_eval_offload_and_resume(
+    tmp_path, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from torch.utils.data import DataLoader, Dataset
+
+    from rlinf.algorithms.sft import (
+        SFT_LOSS_REGISTRY,
+        SftEvalOutput,
+        SftLossOutput,
+        register_sft_loss,
+    )
+    from rlinf.data.sft import SFT_DATALOADER_REGISTRY, register_sft_dataloader
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+    class _ActionDS(Dataset):
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, i):
+            return {
+                "x": torch.full((4,), float(i + 1)),
+                "y": torch.zeros(4),
+            }
+
+    class _VqaDS(Dataset):
+        def __len__(self):
+            return 5  # Deliberately odd size to verify drop_last=False eval accuracy.
+
+        def __getitem__(self, i):
+            return {"x": torch.full((4,), float(i + 1)), "label": i % 3}
+
+    monkeypatch.setattr(
+        "rlinf.data.sft.registry.SFT_DATALOADER_REGISTRY",
+        dict(SFT_DATALOADER_REGISTRY),
+    )
+    monkeypatch.setattr(
+        "rlinf.algorithms.sft.registry.SFT_LOSS_REGISTRY",
+        dict(SFT_LOSS_REGISTRY),
+    )
+
+    @register_sft_dataloader("_worker_action")
+    def _bld_act(cfg, ws, rk, paths, is_eval, scfg):
+        del ws, rk, paths, is_eval, scfg
+        return DataLoader(_ActionDS(), batch_size=int(cfg.actor.micro_batch_size)), {}
+
+    @register_sft_dataloader("_worker_vqa")
+    def _bld_vqa(cfg, ws, rk, paths, is_eval, scfg):
+        del ws, rk, paths, is_eval, scfg
+        return DataLoader(_VqaDS(), batch_size=int(cfg.actor.micro_batch_size)), {}
+
+    @register_sft_loss("_worker_vqa_loss")
+    def _vqa_loss(model, batch, ctx, cfg):
+        del cfg
+        out = model(forward_type=ctx.forward_mode, data=batch)
+        loss = torch.nn.functional.cross_entropy(out["logits"], batch["label"])
+        return SftLossOutput(
+            loss=loss,
+            metrics={
+                "loss": float(loss.detach().item()),
+                "seen": float(len(batch["label"])),
+            },
+            reduce_ops={"seen": "sum"},
+        )
+
+    class _MinimalSftWorker(FSDPSftWorker):
+        def __init__(self, cfg):
+            self.cfg = cfg
+            self._rank = 0
+            self._world_size = 1
+            self.device = torch.device("cpu")
+            self.global_batch_size = int(cfg.actor.global_batch_size)
+            self.micro_batch_size = int(cfg.actor.micro_batch_size)
+            self.eval_batch_size = int(cfg.actor.get("eval_batch_size", 2))
+            self.gradient_accumulation = (
+                self.global_batch_size // self.micro_batch_size // self._world_size
+            )
+            self.amp_context = nullcontext()
+            self.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+            self.model = _TinyCoTrainPolicy()
+            self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-2)
+            self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                self.optimizer, lr_lambda=lambda _: 1.0
+            )
+            self.global_step = 0
+            self._data_epoch = 0
+            self._data_iter_offset = 0
+            self.offload_events: list[str] = []
+            self.data_loader = None
+            self.data_config = None
+            self.data_iter = None
+            self._data_scheduler = None
+            self._use_registered_loss_for_single_dataset = False
+            self._init_data_scheduler(cfg.data.train_datasets)
+            self.eval_data_loader = None
+            self.eval_data_loaders = {
+                "ds_a": DataLoader(_VqaDS(), batch_size=2, drop_last=False),
+                "ds_b": DataLoader(_VqaDS(), batch_size=2, drop_last=False),
+            }
+
+        def worker_timer(self):
+            return nullcontext()
+
+        def before_micro_batch(self, model, is_last_micro_batch=False):
+            del model, is_last_micro_batch
+            return nullcontext()
+
+        def optimizer_step(self):
+            self.optimizer.step()
+            return 1.0, [self.optimizer.param_groups[0]["lr"]]
+
+        def load_param_and_grad(self, device_id):
+            del device_id
+            self.offload_events.append("onload_param")
+
+        def load_optimizer(self, device_id):
+            del device_id
+            self.offload_events.append("onload_optim")
+
+        def offload_param_and_grad(self):
+            self.offload_events.append("offload_param")
+
+        def offload_optimizer(self):
+            self.offload_events.append("offload_optim")
+
+        def finalize_train_metrics(self, metrics):
+            metrics["derived_double_seen"] = metrics["vqa/seen"] * 2.0
+            return metrics
+
+        def get_eval_model_output(self, batch):
+            n = len(batch["label"])
+            # Return sample-weighted SftEvalOutput (2/2, 2/2, 1/1 -> exact 1.0 over 5 samples).
+            return SftEvalOutput(
+                metrics={"acc": 1.0, "total_seen": float(n)},
+                sample_count=n,
+                reduce_ops={"total_seen": "sum"},
+            )
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "global_batch_size": 8,
+                "micro_batch_size": 2,
+                "eval_batch_size": 2,
+                "enable_offload": True,
+                "seed": 42,
+                "model": {"model_type": "openpi"},
+            },
+            "data": {
+                "batch_schedule": "quota",
+                "train_datasets": {
+                    "action": {
+                        "dataloader": "_worker_action",
+                        "micro_batches_per_step": 3,
+                        "loss": "model_native",
+                        "loss_weight": 1.0,
+                        "forward_mode": "sft",
+                    },
+                    "vqa": {
+                        "dataloader": "_worker_vqa",
+                        "micro_batches_per_step": 1,
+                        "loss": "_worker_vqa_loss",
+                        "loss_weight": 0.5,
+                        "forward_mode": "vqa_sft",
+                    },
+                },
+            },
+        }
+    )
+
+    worker = _MinimalSftWorker(cfg)
+    metrics = worker.run_training()
+    assert metrics["loss"] == pytest.approx(
+        metrics["action/loss"] * 1.0 + metrics["vqa/loss"] * 0.5, rel=1e-5
+    )
+    assert metrics["vqa/seen"] == pytest.approx(2.0)
+    assert metrics["derived_double_seen"] == pytest.approx(4.0)
+    assert worker.offload_events == [
+        "onload_param",
+        "onload_optim",
+        "offload_param",
+        "offload_optim",
+    ]
+
+    # Multi-dataset eval with uneven final batch (5 samples, bs=2 -> batches of 2, 2, 1).
+    # Sum metrics must SUM across datasets (5 + 5 = 10), while mean metrics average (1.0).
+    worker.offload_events.clear()
+    eval_metrics = worker.run_eval()
+    assert eval_metrics["ds_a/acc"] == pytest.approx(1.0)
+    assert eval_metrics["ds_a/total_seen"] == pytest.approx(5.0)
+    assert eval_metrics["ds_b/total_seen"] == pytest.approx(5.0)
+    assert eval_metrics["total_seen"] == pytest.approx(10.0)
+    assert eval_metrics["acc"] == pytest.approx(1.0)
+    assert worker.offload_events == ["onload_param", "offload_param"]
+
+    # Generator-based eval loader + (inputs, targets) tuple batch (bs=8, NOT tuple arity 2!).
+    class _GeneratorTupleLoader:
+        def __iter__(self):
+            yield (torch.zeros(8, 4), torch.zeros(8, dtype=torch.long))
+            yield (torch.zeros(2, 4), torch.zeros(2, dtype=torch.long))
+
+    worker.eval_data_loaders = {"": _GeneratorTupleLoader()}
+    worker.get_eval_model_output = lambda batch: int(batch[1].shape[0])
+    gen_eval = worker.run_eval()
+    assert gen_eval["eval_accuracy"] == pytest.approx(1.0)
+
+    # Zero-sample SftEvalOutput(sample_count=0) must not fall back to batch size.
+    worker.get_eval_model_output = lambda batch: SftEvalOutput(
+        metrics={"acc": 1.0 if batch[1].shape[0] == 2 else 0.0},
+        sample_count=0 if batch[1].shape[0] == 8 else 2,
+    )
+    masked_eval = worker.run_eval()
+    assert masked_eval["acc"] == pytest.approx(1.0)
+
+    # 1-dataset data.train_datasets config must honor custom loss & forward_mode
+    # AND eval_datasets runs end-to-end with ctx.is_eval=True without subclassing get_eval_model_output.
+    eval_flags_seen: list[bool] = []
+
+    @register_sft_loss("_worker_eval_aware_vqa")
+    def _eval_aware_vqa_loss(model, batch, ctx, cfg):
+        del cfg
+        eval_flags_seen.append(ctx.is_eval)
+        out = model(forward_type=ctx.forward_mode, data=batch)
+        loss = torch.nn.functional.cross_entropy(out["logits"], batch["label"])
+        return SftLossOutput(
+            loss=loss,
+            metrics={
+                "loss": float(loss.detach().item()),
+                "seen": float(len(batch["label"])),
+            },
+            reduce_ops={"seen": "sum"},
+        )
+
+    single_dataset_cfg = OmegaConf.create(
+        {
+            "actor": {
+                "global_batch_size": 4,
+                "micro_batch_size": 2,
+                "eval_batch_size": 2,
+                "enable_offload": False,
+                "seed": 42,
+                "model": {"model_type": "openpi"},
+            },
+            "data": {
+                "batch_schedule": "quota",
+                "train_datasets": {
+                    "vqa": {
+                        "dataloader": "_worker_vqa",
+                        "micro_batches_per_step": 2,
+                        "loss": "_worker_eval_aware_vqa",
+                        "loss_weight": 1.0,
+                        "forward_mode": "vqa_sft",
+                    }
+                },
+                "eval_datasets": {
+                    "vqa_val": {
+                        "dataloader": "_worker_vqa",
+                        "loss": "_worker_eval_aware_vqa",
+                        "forward_mode": "vqa_sft",
+                    }
+                },
+            },
+        }
+    )
+
+    class _ZeroSubclassEvalWorker(_MinimalSftWorker):
+        get_eval_model_output = FSDPSftWorker.get_eval_model_output
+        finalize_train_metrics = FSDPSftWorker.finalize_train_metrics
+
+        def __init__(self, c):
+            super().__init__(c)
+            self.eval_data_loaders = {}
+            self._eval_dataset_configs = {}
+            self._init_eval_dataloaders(None)
+
+    one_dataset_worker = _ZeroSubclassEvalWorker(single_dataset_cfg)
+    one_train = one_dataset_worker.run_training()
+    assert one_train["seen"] == pytest.approx(4.0)
+    assert eval_flags_seen == [False, False]
+    eval_flags_seen.clear()
+    one_eval = one_dataset_worker.run_eval()
+    assert one_eval["vqa_val/seen"] == pytest.approx(5.0)
+    assert one_eval["seen"] == pytest.approx(5.0)
+    assert all(eval_flags_seen) and len(eval_flags_seen) == 3
+
+    # Save & restore multi-dataset data checkpoint cleanly via FSDPSftWorker.
+    ckpt_dir = tmp_path / "ckpt_actor"
+    ckpt_dir.mkdir()
+    worker._save_data_checkpoint(str(ckpt_dir))
+    assert (ckpt_dir / "data.pt").is_file() and (ckpt_dir / "rng.pt").is_file()
+
+    worker.global_step = 1
+    next_ref = [m.batch["x"].clone() for m in worker._data_scheduler.iter_step(1)]
+
+    restored = _MinimalSftWorker(cfg)
+    restored._load_data_checkpoint(str(ckpt_dir))
+    next_got = [m.batch["x"].clone() for m in restored._data_scheduler.iter_step(1)]
+    for ref_x, got_x in zip(next_ref, next_got):
+        assert torch.equal(ref_x, got_x)
+
+
+def test_fsdp_model_manager_yaml_lr_multipliers():
+    from rlinf.config import validate_fsdp_cfg
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    class _TwoBranchModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.ModuleList(
+                [torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)]
+            )
+            self.action = torch.nn.Linear(4, 4)
+            self.lr_multipliers = {"experts": 2.0}
+
+    mgr = object.__new__(FSDPModelManager)
+    mgr._cfg = OmegaConf.create(
+        {
+            "fsdp_config": {"sharding_strategy": "full_shard"},
+            "optim": {
+                "optimizer": "adamw",
+                "lr": 1e-3,
+                "value_lr": 1e-3,
+                "adam_beta1": 0.9,
+                "adam_beta2": 0.999,
+                "adam_eps": 1e-8,
+                "weight_decay": 0.0,
+                # Specific YAML pattern "experts.0" must beat broader model pattern "experts".
+                "lr_multipliers": {"experts.0": 0.25, "action": 3.0},
+            },
+        }
+    )
+    mgr._logger = logging.getLogger(__name__)
+    mgr.store_requires_grad_param_name = []
+    mgr._critic_param_group_idx = None
+
+    opt = mgr.build_optimizer(_TwoBranchModel())
+    lrs = sorted(group["lr"] for group in opt.param_groups)
+    assert lrs == pytest.approx([2.5e-4, 2.0e-3, 3.0e-3])
+
+    # Non-finite lr_multipliers rejected by validate_fsdp_cfg.
+    for bad_mult in (float("nan"), float("inf"), True, -0.5):
+        bad_actor_cfg = OmegaConf.create(
+            {
+                "fsdp_config": {"mixed_precision": {}},
+                "model": {"model_type": "openpi", "is_lora": False},
+                "optim": {
+                    "optimizer": "adamw",
+                    "lr_multipliers": {"experts": bad_mult},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="lr_multipliers"):
+            validate_fsdp_cfg(bad_actor_cfg)
+
+
+def _two_rank_multidataset_sft_worker_process(
+    rank: int, init_file: str, ckpt_dir: str, use_cuda_fsdp: bool
+):
+    from contextlib import nullcontext
+
+    import torch.distributed as dist
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import ShardingStrategy
+    from torch.utils.data import Dataset, DistributedSampler
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.algorithms.sft import SftLossOutput, register_sft_loss
+    from rlinf.data.sft import register_sft_dataloader
+    from rlinf.scheduler import Worker
+    from rlinf.workers.sft.fsdp_sft_worker import FSDPSftWorker
+
+    backend = "nccl" if use_cuda_fsdp else "gloo"
+    if use_cuda_fsdp:
+        torch.cuda.set_device(rank)
+        device = torch.device(f"cuda:{rank}")
+        Worker.torch_platform = torch.cuda
+    else:
+        device = torch.device("cpu")
+        Worker.torch_platform = None
+
+    dist.init_process_group(
+        backend,
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+
+        class _RankActionDS(Dataset):
+            def __len__(self):
+                return 16
+
+            def __getitem__(self, i):
+                g = torch.Generator().manual_seed(1000 + i)
+                return {
+                    "x": torch.randn(4, generator=g),
+                    "y": torch.randn(4, generator=g),
+                }
+
+        class _RankVqaDS(Dataset):
+            def __len__(self):
+                return 12
+
+            def __getitem__(self, i):
+                g = torch.Generator().manual_seed(2000 + i)
+                return {"x": torch.randn(4, generator=g), "label": i % 3}
+
+        @register_sft_dataloader("_dist_action_loader", force=True)
+        def _bld_dist_action(cfg, ws, rk, paths, is_eval, scfg):
+            del paths, is_eval, scfg
+            ds = _RankActionDS()
+            sampler = DistributedSampler(
+                ds, num_replicas=ws, rank=rk, shuffle=True, seed=11, drop_last=True
+            )
+            return (
+                StatefulDataLoader(
+                    ds,
+                    batch_size=int(cfg.actor.micro_batch_size),
+                    sampler=sampler,
+                    drop_last=True,
+                ),
+                {"dataset": "action"},
+            )
+
+        @register_sft_dataloader("_dist_vqa_loader", force=True)
+        def _bld_dist_vqa(cfg, ws, rk, paths, is_eval, scfg):
+            del paths, is_eval, scfg
+            ds = _RankVqaDS()
+            sampler = DistributedSampler(
+                ds, num_replicas=ws, rank=rk, shuffle=True, seed=29, drop_last=True
+            )
+            return (
+                StatefulDataLoader(
+                    ds,
+                    batch_size=int(cfg.actor.micro_batch_size),
+                    sampler=sampler,
+                    drop_last=True,
+                ),
+                {"dataset": "vqa"},
+            )
+
+        @register_sft_loss("_dist_vqa_ce", force=True)
+        def _dist_vqa_loss(model, batch, ctx, cfg):
+            del cfg
+            moved = {
+                "x": batch["x"].to(ctx.device),
+                "label": batch["label"].to(ctx.device),
+            }
+            with ctx.amp_context:
+                out = model(forward_type=ctx.forward_mode, data=moved)
+                loss = torch.nn.functional.cross_entropy(out["logits"], moved["label"])
+            # Emit a rank-specific mean key AND a rank-0-only "sum" key (rank 1 has
+            # empty sum_buckets) to verify aligned cross-rank reduction never deadlocks.
+            metrics = {
+                "loss": float(loss.detach().item()),
+                f"rank_{ctx.rank}_only": float(ctx.rank + 1),
+            }
+            reduce_ops = {}
+            if ctx.rank == 0:
+                metrics["rank0_sum_only"] = 5.0
+                reduce_ops["rank0_sum_only"] = "sum"
+            return SftLossOutput(loss=loss, metrics=metrics, reduce_ops=reduce_ops)
+
+        @register_sft_loss("_dist_action_mse", force=True)
+        def _dist_action_loss(model, batch, ctx, cfg):
+            del cfg
+            moved = {
+                "x": batch["x"].to(ctx.device),
+                "y": batch["y"].to(ctx.device),
+            }
+            with ctx.amp_context:
+                out = model(forward_type=ctx.forward_mode, data=moved)
+            return SftLossOutput(
+                loss=out["loss"],
+                metrics={"loss": float(out["loss"].detach().item())},
+            )
+
+        class _DistSftWorker(FSDPSftWorker):
+            def __init__(self, cfg):
+                self.cfg = cfg
+                self._rank = rank
+                self._world_size = 2
+                self.device = device
+                self.global_batch_size = int(cfg.actor.global_batch_size)
+                self.micro_batch_size = int(cfg.actor.micro_batch_size)
+                self.eval_batch_size = 2
+                self.gradient_accumulation = (
+                    self.global_batch_size // self.micro_batch_size // self._world_size
+                )
+                self.amp_context = nullcontext()
+                self.grad_scaler = torch.amp.GradScaler(
+                    "cuda" if use_cuda_fsdp else "cpu", enabled=False
+                )
+                torch.manual_seed(77)
+                raw_model = _TinyCoTrainPolicy().to(device)
+                self.model = (
+                    FSDP(
+                        raw_model,
+                        sharding_strategy=ShardingStrategy.FULL_SHARD,
+                        use_orig_params=True,
+                        device_id=device,
+                    )
+                    if use_cuda_fsdp
+                    else raw_model
+                )
+                self.optimizer = torch.optim.SGD(self.model.parameters(), lr=1e-2)
+                self.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(
+                    self.optimizer, lr_lambda=lambda _: 1.0
+                )
+                self.global_step = 0
+                self._data_epoch = 0
+                self._data_iter_offset = 0
+                self.data_loader = None
+                self.data_config = None
+                self.data_iter = None
+                self._data_scheduler = None
+                self._use_registered_loss_for_single_dataset = False
+                self._init_data_scheduler(cfg.data.train_datasets)
+                self.eval_data_loader = None
+                self.eval_data_loaders = {}
+
+            def worker_timer(self):
+                return nullcontext()
+
+            def before_micro_batch(self, model, is_last_micro_batch=False):
+                if use_cuda_fsdp and not is_last_micro_batch:
+                    return model.no_sync()
+                return nullcontext()
+
+            def optimizer_step(self):
+                self.optimizer.step()
+                return 1.0, [self.optimizer.param_groups[0]["lr"]]
+
+        cfg = OmegaConf.create(
+            {
+                "actor": {
+                    "global_batch_size": 16,  # 2 ranks * bs 2 * grad_accum 4
+                    "micro_batch_size": 2,
+                    "enable_offload": False,
+                    "seed": 42,
+                    "model": {"model_type": "openpi"},
+                },
+                "data": {
+                    "batch_schedule": "quota",
+                    "train_datasets": {
+                        "action": {
+                            "dataloader": "_dist_action_loader",
+                            "micro_batches_per_step": 3,
+                            "loss": "_dist_action_mse",
+                            "loss_weight": 1.0,
+                            "forward_mode": "sft",
+                        },
+                        "vqa": {
+                            "dataloader": "_dist_vqa_loader",
+                            "micro_batches_per_step": 1,
+                            "loss": "_dist_vqa_ce",
+                            "loss_weight": 0.25,
+                            "forward_mode": "vqa_sft",
+                        },
+                    },
+                },
+            }
+        )
+
+        worker = _DistSftWorker(cfg)
+        metrics = worker.run_training()
+        assert metrics["loss"] == pytest.approx(
+            metrics["action/loss"] * 1.0 + metrics["vqa/loss"] * 0.25, rel=1e-4
+        )
+        # Disjoint per-rank mean keys and rank-0-only sum key must all resolve without deadlock.
+        assert metrics["vqa/rank_0_only"] == pytest.approx(1.0)
+        assert metrics["vqa/rank_1_only"] == pytest.approx(2.0)
+        assert metrics["vqa/rank0_sum_only"] == pytest.approx(5.0)
+
+        # Save & restore 2-rank StatefulDataLoader multi-dataset checkpoint.
+        worker._save_data_checkpoint(ckpt_dir)
+        step1_ref = [
+            (m.dataset_name, m.batch["x"].clone())
+            for m in worker._data_scheduler.iter_step(1)
+        ]
+
+        resumed = _DistSftWorker(cfg)
+        resumed._load_data_checkpoint(ckpt_dir)
+        step1_got = [
+            (m.dataset_name, m.batch["x"].clone())
+            for m in resumed._data_scheduler.iter_step(1)
+        ]
+        assert len(step1_got) == len(step1_ref)
+        for (ref_n, ref_x), (got_n, got_x) in zip(step1_ref, step1_got):
+            assert got_n == ref_n
+            assert torch.equal(got_x, ref_x)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp_sft_worker_two_rank_multidataset_cotrain_and_resume(tmp_path):
+    """2-rank multi-dataset co-training exercises FSDP no_sync (CUDA) or Gloo (CPU),
+    aligned cross-rank metrics, and exact StatefulDataLoader checkpoint resume."""
+    pytest.importorskip("torchdata")
+    use_cuda_fsdp = torch.cuda.is_available() and torch.cuda.device_count() >= 2
+    ckpt_dir = tmp_path / "dist_ckpt"
+    ckpt_dir.mkdir()
+    torch.multiprocessing.spawn(
+        _two_rank_multidataset_sft_worker_process,
+        args=(str(tmp_path / "dist_sft_pg"), str(ckpt_dir), use_cuda_fsdp),
+        nprocs=2,
+        join=True,
+    )

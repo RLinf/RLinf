@@ -721,6 +721,14 @@ class FSDPModelManager:
                         actor_params_names.append(name)
 
         lr_multipliers = getattr(model, "lr_multipliers", None)
+        cfg_lr_multipliers = self._cfg.optim.get("lr_multipliers", None)
+        if cfg_lr_multipliers:
+            # Place YAML overrides first so specific YAML patterns win first-match lookup.
+            merged_lr_multipliers = dict(cfg_lr_multipliers)
+            if lr_multipliers:
+                for pattern, mult in dict(lr_multipliers).items():
+                    merged_lr_multipliers.setdefault(pattern, mult)
+            lr_multipliers = merged_lr_multipliers
         use_fp32_master_params = bool(
             self._cfg.optim.get("use_fp32_master_params", False)
         )

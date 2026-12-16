@@ -649,8 +649,12 @@ jobs:
             # -------------------- SFT Sub-filters --------------------
             sft_all: &sft_all
               - *shared
+              - 'rlinf/algorithms/sft/**'
+              - 'rlinf/data/sft/**'
+              - 'rlinf/utils/config_validation.py'
               - 'rlinf/workers/sft/__init__.py'
               - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'rlinf/workers/sft/testing.py'
               - 'rlinf/workers/sft/utils.py'
               - 'rlinf/runners/sft_runner.py'
               - 'examples/sft/config/hybrid_engines/**'
@@ -759,8 +763,12 @@ jobs:
             # -------------------- Offline RL Filter --------------------
             offline_rl_filter: &offline_rl
               - *shared
+              - 'rlinf/algorithms/sft/**'
+              - 'rlinf/data/sft/**'
+              - 'rlinf/utils/config_validation.py'
               - 'rlinf/workers/sft/__init__.py'
               - 'rlinf/workers/sft/fsdp_sft_worker.py'
+              - 'rlinf/workers/sft/testing.py'
               - 'rlinf/workers/sft/fsdp_cfg_worker.py'
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/workers/sft/fsdp_value_sft_worker.py'

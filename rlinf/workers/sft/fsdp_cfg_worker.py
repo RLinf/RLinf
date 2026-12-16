@@ -87,6 +87,9 @@ class FSDPCfgWorker(FSDPSftWorker):
         self.data_loader, self.data_config = self.build_dataloader()
         self.data_iter = iter(self.data_loader)
         self.eval_data_loader = None
+        self.eval_data_loaders = {}
+        self._eval_dataset_configs = {}
+        self._data_scheduler = None
 
         self.global_step = 0
         self._data_epoch = 0

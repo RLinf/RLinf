@@ -1167,8 +1167,15 @@ class VocabUtility:
 
 
 def all_reduce_dict(
-    dictionary, dtype=torch.float32, group=None, op=torch.distributed.ReduceOp.SUM
+    dictionary,
+    dtype=torch.float32,
+    group=None,
+    op=torch.distributed.ReduceOp.SUM,
+    align_keys: bool = False,
 ):
+    if align_keys:
+        return _all_reduce_dict_aligned(dictionary, dtype=dtype, group=group, op=op)
+
     keys = sorted(dictionary)
     is_gloo = (
         torch.distributed.is_initialized()
@@ -1191,6 +1198,85 @@ def all_reduce_dict(
             else torch.div(tensor, world_size, rounding_mode="trunc")
         )
     return dict(zip(keys, tensor.tolist()))
+
+
+def _all_reduce_dict_aligned(
+    dictionary,
+    *,
+    dtype=torch.float32,
+    group=None,
+    op=torch.distributed.ReduceOp.SUM,
+):
+    """Reduce a metric dict safely when ranks may report different key sets."""
+    supported_ops = (
+        torch.distributed.ReduceOp.SUM,
+        torch.distributed.ReduceOp.AVG,
+        torch.distributed.ReduceOp.MIN,
+        torch.distributed.ReduceOp.MAX,
+    )
+    if op not in supported_ops:
+        raise ValueError(
+            "Unsupported ReduceOp for align_keys=True: "
+            f"expected SUM, AVG, MIN, or MAX, got {op!r}."
+        )
+
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        keys = sorted(dictionary)
+        if not keys:
+            return {}
+        tensor = torch.as_tensor([dictionary[k] for k in keys], dtype=dtype)
+        return dict(zip(keys, tensor.tolist()))
+
+    world_size = torch.distributed.get_world_size(group)
+    gathered_keys: list[list[str] | None] = [None] * world_size
+    torch.distributed.all_gather_object(
+        gathered_keys, list(dictionary.keys()), group=group
+    )
+    union_keys = sorted(
+        {k for rank_keys in gathered_keys if rank_keys for k in rank_keys}
+    )
+    if not union_keys:
+        return {}
+
+    is_gloo = torch.distributed.get_backend(group) == "gloo"
+    device = "cpu" if is_gloo else Worker.torch_platform.current_device()
+    is_float = torch.empty(0, dtype=dtype).is_floating_point()
+
+    if op == torch.distributed.ReduceOp.AVG:
+        # Pack (value, present_flag) into one buffer to avoid zero-dilution and extra collectives.
+        vals = [dictionary[k] if k in dictionary else 0 for k in union_keys]
+        present = [1 if k in dictionary else 0 for k in union_keys]
+        packed = torch.as_tensor([vals, present], dtype=dtype, device=device)
+        torch.distributed.all_reduce(
+            packed, op=torch.distributed.ReduceOp.SUM, group=group
+        )
+        denom = packed[1].clamp(min=1)
+        reduced = (
+            packed[0] / denom
+            if is_float
+            else torch.div(packed[0], denom, rounding_mode="trunc")
+        )
+        return dict(zip(union_keys, reduced.tolist()))
+
+    if op == torch.distributed.ReduceOp.SUM:
+        vals = [dictionary[k] if k in dictionary else 0 for k in union_keys]
+        tensor = torch.as_tensor(vals, dtype=dtype, device=device)
+        torch.distributed.all_reduce(
+            tensor, op=torch.distributed.ReduceOp.SUM, group=group
+        )
+        return dict(zip(union_keys, tensor.tolist()))
+
+    if is_float:
+        fill_value = (
+            float("inf") if op == torch.distributed.ReduceOp.MIN else float("-inf")
+        )
+    else:
+        iinfo = torch.iinfo(dtype)
+        fill_value = iinfo.max if op == torch.distributed.ReduceOp.MIN else iinfo.min
+    vals = [dictionary[k] if k in dictionary else fill_value for k in union_keys]
+    tensor = torch.as_tensor(vals, dtype=dtype, device=device)
+    torch.distributed.all_reduce(tensor, op=op, group=group)
+    return dict(zip(union_keys, tensor.tolist()))
 
 
 class _VocabParallelEntropyAndCrossEntropy(torch.autograd.Function):

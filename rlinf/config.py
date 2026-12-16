@@ -164,6 +164,7 @@ def get_model_obs_contract(model_type: SupportedModel) -> ObsContract:
 
 
 DIFFUSION_MODELS = {SupportedModel.SD3, SupportedModel.WAN22_TI2V_5B}
+SFT_MODELS: set[SupportedModel] = set()
 
 EMBODIED_MODEL = set(
     {
@@ -966,6 +967,29 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                 strategy=cfg.fsdp_config.strategy,
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
             )
+
+        lr_multipliers = optim_cfg.get("lr_multipliers", None)
+        if lr_multipliers is not None:
+            if not isinstance(lr_multipliers, (dict, DictConfig)):
+                raise ValueError(
+                    "optim.lr_multipliers must be a mapping of pattern -> positive "
+                    f"float, got {type(lr_multipliers).__name__}."
+                )
+            for pattern, mult in lr_multipliers.items():
+                if not isinstance(pattern, str) or not pattern:
+                    raise ValueError(
+                        f"optim.lr_multipliers key must be a non-empty string, got {pattern!r}."
+                    )
+                if (
+                    isinstance(mult, bool)
+                    or not isinstance(mult, (int, float))
+                    or not math.isfinite(float(mult))
+                    or float(mult) <= 0
+                ):
+                    raise ValueError(
+                        f"optim.lr_multipliers[{pattern!r}] must be finite and > 0, "
+                        f"got {mult!r}."
+                    )
 
     return cfg
 
@@ -2051,10 +2075,16 @@ def validate_embodied_cfg(cfg):
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
-    assert model_type in EMBODIED_MODEL or model_type in DIFFUSION_MODELS, (
+    supported_for_mode = (
+        model_type in EMBODIED_MODEL
+        or model_type in DIFFUSION_MODELS
+        or (only_eval and model_type in SFT_MODELS)
+    )
+    assert supported_for_mode, (
         f"Model type: '{model_cfg.model_type}' is not supported by the embodied runner. "
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
-        f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
+        f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}; "
+        f"supported SFT eval models: {sorted([x.value for x in SFT_MODELS])}."
     )
     if model_type == SupportedModel.OPENWAM:
         if not only_eval:
@@ -2996,7 +3026,160 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
+def _has_non_empty_sft_paths(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (Sequence, dict, DictConfig)):
+        return len(value) > 0
+    return True
+
+
+def _validate_sft_dataset_group(
+    cfg: DictConfig,
+    datasets_cfg: Any,
+    *,
+    group_key: str,
+    model_type: Any,
+) -> list[Any]:
+    from rlinf.algorithms.sft import get_sft_loss_spec
+    from rlinf.data.sft import SftDatasetConfig, get_sft_dataloader_spec
+    from rlinf.utils.config_validation import validate_dataclass_cfg
+
+    if not isinstance(datasets_cfg, (dict, DictConfig)):
+        raise TypeError(
+            f"Expected mapping for data.{group_key}, got {type(datasets_cfg).__name__}."
+        )
+
+    default_dataloader = cfg.data.get("sft_dataloader", None) or model_type
+    default_loss = cfg.actor.get("sft_loss", None) or "model_native"
+    raw_default_loss_cfg = cfg.actor.get("sft_loss_config", None)
+    default_loss_cfg = (
+        OmegaConf.to_container(raw_default_loss_cfg, resolve=True)
+        if isinstance(raw_default_loss_cfg, DictConfig)
+        else raw_default_loss_cfg
+    )
+    if not isinstance(default_loss_cfg, dict):
+        default_loss_cfg = None
+
+    parsed_datasets: list[SftDatasetConfig] = []
+    for dataset_name, raw_entry in datasets_cfg.items():
+        dataset_cfg = SftDatasetConfig.from_mapping(
+            str(dataset_name),
+            raw_entry,
+            default_dataloader=default_dataloader,
+            default_loss=str(default_loss),
+            default_loss_config=default_loss_cfg,
+        )
+        dl_spec = get_sft_dataloader_spec(dataset_cfg.dataloader)
+        loss_spec = get_sft_loss_spec(dataset_cfg.loss)
+        if dl_spec.config_cls is not None:
+            validate_dataclass_cfg(
+                dl_spec.config_cls,
+                dataset_cfg.dataloader_config,
+                context=f"data.{group_key}.{dataset_cfg.name}.dataloader_config",
+            )
+        if dl_spec.validator is not None:
+            dl_spec.validator(OmegaConf.create(dataset_cfg.dataloader_config))
+
+        if loss_spec.config_cls is not None:
+            validate_dataclass_cfg(
+                loss_spec.config_cls,
+                dataset_cfg.loss_config,
+                context=f"data.{group_key}.{dataset_cfg.name}.loss_config ({loss_spec.name})",
+            )
+        if loss_spec.validator is not None:
+            loss_spec.validator(cfg)
+        parsed_datasets.append(dataset_cfg)
+
+    return parsed_datasets
+
+
+def _validate_sft_datasets_and_losses(cfg: DictConfig) -> None:
+    """Validate optional multi-dataset co-training, eval_datasets, and SFT losses."""
+    from rlinf.algorithms.sft import get_sft_loss_spec
+    from rlinf.data.sft import get_sft_dataloader_spec
+    from rlinf.utils.config_validation import validate_dataclass_cfg
+
+    model_type = cfg.actor.model.get("model_type", None)
+    sft_dataloader = cfg.data.get("sft_dataloader", None)
+    if sft_dataloader is not None:
+        dl_spec = get_sft_dataloader_spec(str(sft_dataloader))
+        if dl_spec.validator is not None:
+            dl_spec.validator(OmegaConf.create({}))
+
+    sft_loss_name = cfg.actor.get("sft_loss", None)
+    if sft_loss_name is not None:
+        loss_spec = get_sft_loss_spec(str(sft_loss_name))
+        if loss_spec.config_cls is not None:
+            validate_dataclass_cfg(
+                loss_spec.config_cls,
+                cfg.actor.get("sft_loss_config", None),
+                context=f"actor.sft_loss_config ({loss_spec.name})",
+            )
+        if loss_spec.validator is not None:
+            loss_spec.validator(cfg)
+
+    eval_datasets_cfg = cfg.data.get("eval_datasets", None)
+    if eval_datasets_cfg is not None:
+        if len(eval_datasets_cfg) == 0:
+            raise ValueError("data.eval_datasets must be non-empty when set.")
+        _validate_sft_dataset_group(
+            cfg,
+            eval_datasets_cfg,
+            group_key="eval_datasets",
+            model_type=model_type,
+        )
+
+    train_datasets_cfg = cfg.data.get("train_datasets", None)
+    if train_datasets_cfg is None:
+        return
+    if (
+        not isinstance(train_datasets_cfg, (dict, DictConfig))
+        or len(train_datasets_cfg) == 0
+    ):
+        raise ValueError(
+            "data.train_datasets must be a non-empty mapping of dataset_name -> config, "
+            f"got {train_datasets_cfg!r}."
+        )
+    if _has_non_empty_sft_paths(cfg.data.get("train_data_paths", None)):
+        raise ValueError(
+            "Configure either data.train_data_paths or data.train_datasets, not both."
+        )
+
+    raw_schedule = cfg.data.get("batch_schedule", None)
+    schedule = "quota" if raw_schedule is None else str(raw_schedule)
+    if schedule not in ("quota", "weighted"):
+        raise ValueError(
+            f"data.batch_schedule must be 'quota' or 'weighted', got {schedule!r}."
+        )
+
+    parsed_datasets = _validate_sft_dataset_group(
+        cfg,
+        train_datasets_cfg,
+        group_key="train_datasets",
+        model_type=model_type,
+    )
+
+    if schedule == "quota":
+        global_bs = int(cfg.actor.global_batch_size)
+        micro_bs = int(cfg.actor.micro_batch_size)
+        if micro_bs <= 0 or global_bs <= 0 or global_bs % micro_bs != 0:
+            raise ValueError(
+                f"actor.global_batch_size ({global_bs}) must be a positive multiple "
+                f"of actor.micro_batch_size ({micro_bs})."
+            )
+        total_mb = sum(ds.micro_batches_per_step for ds in parsed_datasets)
+        max_micro_batches = global_bs // micro_bs
+        if max_micro_batches % total_mb != 0:
+            raise ValueError(
+                "In 'quota' batch_schedule mode, sum(micro_batches_per_step) "
+                f"({total_mb}) must divide global_batch_size // micro_batch_size "
+                f"({max_micro_batches})."
+            )
+
+
 def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
+    load_user_extension_module()
     assert cfg.actor.get("global_batch_size", None) is not None, (
         "the actor.global_batch_size is not set"
     )
@@ -3005,18 +3188,31 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
     )
 
     with open_dict(cfg):
-        if cfg.data.get("train_data_paths", None) is None:
-            # if train_data_paths is None, the code will just eval the model
-            assert cfg.data.get("val_data_paths", None) is not None, (
-                "the data.train_data_paths is None, so data.val_data_paths is required"
+        _validate_sft_datasets_and_losses(cfg)
+        has_train_data = _has_non_empty_sft_paths(
+            cfg.data.get("train_data_paths", None)
+        ) or bool(cfg.data.get("train_datasets", None))
+        has_eval_data = (
+            _has_non_empty_sft_paths(cfg.data.get("val_data_paths", None))
+            or _has_non_empty_sft_paths(cfg.data.get("eval_data_paths", None))
+            or bool(cfg.data.get("eval_datasets", None))
+        )
+        if not has_train_data:
+            # if neither train_data_paths nor data.train_datasets is set, run eval only
+            assert has_eval_data, (
+                "the data.train_data_paths is None, so data.val_data_paths, "
+                "data.eval_data_paths, or data.eval_datasets is required"
             )
-        elif cfg.data.get("val_data_paths", None) is not None:
-            # set the val_check_interval to max_epochs
+        elif has_eval_data:
             if cfg.runner.get("val_check_interval", None) is None:
-                cfg.runner.val_check_interval = cfg.runner.max_epochs
+                raw_max_epochs = cfg.runner.get("max_epochs", -1)
+                max_epochs = -1 if raw_max_epochs is None else int(raw_max_epochs)
+                cfg.runner.val_check_interval = max_epochs if max_epochs > 0 else -1
         else:
-            # set the val_check_interval to -1 if there is no eval data or is not set
-            cfg.runner.val_check_interval = cfg.runner.get("val_check_interval", -1)
+            raw_val_interval = cfg.runner.get("val_check_interval", -1)
+            cfg.runner.val_check_interval = (
+                -1 if raw_val_interval is None else raw_val_interval
+            )
 
         model_type = cfg.actor.model.get("model_type", None)
         if SupportedModel(model_type) == SupportedModel.OPENPI:
@@ -4742,6 +4938,27 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
+        if cfg.runner.task_type == "sft" and cfg.data.get("train_datasets", None):
+            raw_sched = cfg.data.get("batch_schedule", None)
+            if raw_sched is None or str(raw_sched) == "quota":
+                grad_accum = (
+                    int(cfg.actor.global_batch_size)
+                    // int(cfg.actor.micro_batch_size)
+                    // actor_world_size
+                )
+                total_mb = sum(
+                    1
+                    if entry.get("micro_batches_per_step", None) is None
+                    else int(entry.get("micro_batches_per_step"))
+                    for entry in cfg.data.train_datasets.values()
+                )
+                if total_mb != grad_accum:
+                    raise ValueError(
+                        "In 'quota' batch_schedule mode, sum(micro_batches_per_step) "
+                        f"({total_mb}) must equal gradient_accumulation ({grad_accum} = "
+                        f"{cfg.actor.global_batch_size} // {cfg.actor.micro_batch_size} "
+                        f"// {actor_world_size})."
+                    )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
 
     if cfg.get("critic", None) is not None:

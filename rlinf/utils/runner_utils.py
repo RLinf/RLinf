@@ -156,56 +156,83 @@ def cleanup_old_checkpoints(
     return deleted_paths
 
 
+_MINIMIZE_METRIC_SUFFIXES = (
+    "loss",
+    "mae",
+    "mse",
+    "rmse",
+    "perplexity",
+    "error",
+    "err",
+)
+
+
+def _default_monitor_mode(monitor: str) -> str:
+    leaf = monitor.lower().rsplit("/", 1)[-1]
+    if any(
+        leaf == suffix or leaf.endswith(f"_{suffix}")
+        for suffix in _MINIMIZE_METRIC_SUFFIXES
+    ):
+        return "min"
+    return "max"
+
+
 class EarlyStopController:
-    """Track validation metrics and decide whether to stop early."""
+    """Track a configured validation metric and decide whether to stop early."""
 
     def __init__(self, cfg: Any) -> None:
-        self.enabled = cfg.get("enabled", False)
-        self.patience = cfg.get("patience", 5)
-        self.min_delta = cfg.get("min_delta", 0.001)
-        self.monitor = cfg.get("monitor", "val_loss")
+        self.enabled = bool(cfg.get("enabled", False))
+        self.patience = int(cfg.get("patience", 5))
+        self.min_delta = float(cfg.get("min_delta", 0.001))
+        self.monitor = str(cfg.get("monitor", "val_loss"))
+
+        raw_mode = cfg.get("mode", None)
+        if raw_mode is None:
+            self.mode = _default_monitor_mode(self.monitor)
+        else:
+            mode_str = str(raw_mode).lower()
+            if mode_str not in ("min", "max"):
+                raise ValueError(
+                    f"Expected early_stop.mode to be 'min' or 'max', got {raw_mode!r}."
+                )
+            self.mode = mode_str
 
         self.counter = 0
-        self.best_val_loss = float("inf")
-        self.best_val_acc = 0.0
+        self.stopped_early = False
+        self.best_value = float("inf") if self.mode == "min" else float("-inf")
+
+    def _is_better(self, value: float, best: float) -> bool:
+        if self.mode == "min":
+            return value < best - self.min_delta
+        return value > best + self.min_delta
 
     def update(self, metrics: dict[str, float]) -> tuple[bool, bool]:
-        """Return (should_stop, best_val_acc_improved)."""
-        improved_for_monitor = False
-        best_val_acc_improved = False
+        """Update tracker with eval metrics and return ``(should_stop, is_best)``."""
+        if self.monitor not in metrics:
+            return False, False
 
-        if "val_loss" in metrics:
-            val_loss = metrics["val_loss"]
-            if val_loss < self.best_val_loss - self.min_delta:
-                self.best_val_loss = val_loss
-                if self.monitor == "val_loss":
-                    improved_for_monitor = True
-
-        if "val_accuracy" in metrics:
-            val_acc = metrics["val_accuracy"]
-            if val_acc > self.best_val_acc + self.min_delta:
-                self.best_val_acc = val_acc
-                best_val_acc_improved = True
-                if self.monitor == "val_accuracy":
-                    improved_for_monitor = True
+        current = float(metrics[self.monitor])
+        is_best = self._is_better(current, self.best_value)
+        if is_best:
+            self.best_value = current
 
         if not self.enabled:
-            return False, best_val_acc_improved
+            return False, is_best
 
-        has_monitored_metrics = "val_loss" in metrics or "val_accuracy" in metrics
-        if not has_monitored_metrics:
-            return False, best_val_acc_improved
-
-        if improved_for_monitor:
+        if is_best:
             self.counter = 0
         else:
             self.counter += 1
-            logger.info(f"Early stop counter: {self.counter}/{self.patience}")
+            logger.info(
+                f"Early stop counter ({self.monitor}): {self.counter}/{self.patience}"
+            )
 
         if self.counter >= self.patience:
+            self.stopped_early = True
             logger.info(
-                f"Early stopping triggered! No improvement for {self.patience} checks."
+                f"Early stopping triggered on '{self.monitor}'! "
+                f"No improvement for {self.patience} checks."
             )
-            return True, best_val_acc_improved
+            return True, is_best
 
-        return False, best_val_acc_improved
+        return False, is_best

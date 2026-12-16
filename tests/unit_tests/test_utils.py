@@ -5706,3 +5706,124 @@ def test_validate_score_centering_cfg(monkeypatch):
                 ValueError, match="SearchR1 requires rollout.return_logprobs"
             ):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
+
+
+def _all_reduce_dict_aligned_gloo_process(rank: int, init_file: str):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import all_reduce_dict
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=45),
+    )
+    Worker.torch_platform = None
+    try:
+        # Rank 0 and rank 1 have different key counts AND disjoint keys.
+        local = (
+            {"shared": 2.0, "only_r0": 10.0, "extra_r0": 4.0}
+            if rank == 0
+            else {"shared": 6.0, "only_r1": 20.0}
+        )
+        avg_out = all_reduce_dict(local, op=dist.ReduceOp.AVG, align_keys=True)
+        assert avg_out["shared"] == pytest.approx(4.0)
+        # Missing keys on the peer rank must NOT dilute AVG with zeros.
+        assert avg_out["only_r0"] == pytest.approx(10.0)
+        assert avg_out["extra_r0"] == pytest.approx(4.0)
+        assert avg_out["only_r1"] == pytest.approx(20.0)
+
+        sum_out = all_reduce_dict(local, op=dist.ReduceOp.SUM, align_keys=True)
+        assert sum_out["shared"] == pytest.approx(8.0)
+        assert sum_out["only_r0"] == pytest.approx(10.0)
+        assert sum_out["only_r1"] == pytest.approx(20.0)
+
+        min_out = all_reduce_dict(local, op=dist.ReduceOp.MIN, align_keys=True)
+        max_out = all_reduce_dict(local, op=dist.ReduceOp.MAX, align_keys=True)
+        assert min_out["shared"] == pytest.approx(2.0)
+        assert min_out["only_r1"] == pytest.approx(20.0)
+        assert max_out["shared"] == pytest.approx(6.0)
+        assert max_out["only_r0"] == pytest.approx(10.0)
+
+        # Integer dtype MIN/MAX/AVG must preserve integer semantics without INT64_MIN corruption.
+        int_local = (
+            {"shared": 2, "only_r0": 7} if rank == 0 else {"shared": 5, "only_r1": 9}
+        )
+        int_min = all_reduce_dict(
+            int_local, dtype=torch.int64, op=dist.ReduceOp.MIN, align_keys=True
+        )
+        int_max = all_reduce_dict(
+            int_local, dtype=torch.int64, op=dist.ReduceOp.MAX, align_keys=True
+        )
+        int_avg = all_reduce_dict(
+            int_local, dtype=torch.int64, op=dist.ReduceOp.AVG, align_keys=True
+        )
+        assert int_min == {"only_r0": 7, "only_r1": 9, "shared": 2}
+        assert int_max == {"only_r0": 7, "only_r1": 9, "shared": 5}
+        assert int_avg == {"only_r0": 7, "only_r1": 9, "shared": 3}
+        assert all(isinstance(v, int) for v in int_avg.values())
+    finally:
+        dist.destroy_process_group()
+
+
+def test_all_reduce_dict_align_keys_on_gloo(tmp_path):
+    """all_reduce_dict(align_keys=True) handles disjoint and unequal key counts safely."""
+    from rlinf.utils.distributed import all_reduce_dict
+
+    # Invalid ReduceOp must raise upfront even when distributed is uninitialized.
+    with pytest.raises(ValueError, match="Unsupported ReduceOp"):
+        all_reduce_dict({"a": 1.0}, op=dist.ReduceOp.PRODUCT, align_keys=True)
+
+    # Uninitialized fallback preserves integer dtype cleanly.
+    int_fallback = all_reduce_dict(
+        {"n": 4}, dtype=torch.int64, op=dist.ReduceOp.SUM, align_keys=True
+    )
+    assert int_fallback == {"n": 4} and isinstance(int_fallback["n"], int)
+
+    mp.spawn(
+        _all_reduce_dict_aligned_gloo_process,
+        args=(str(tmp_path / "gloo_aligned_pg"),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_early_stop_controller_custom_monitor_and_mode():
+    from rlinf.utils.runner_utils import EarlyStopController
+
+    # Monitor arbitrary metric in max mode; is_best tracks the monitored metric.
+    ctrl_max = EarlyStopController(
+        {
+            "enabled": True,
+            "patience": 2,
+            "min_delta": 0.01,
+            "monitor": "value_spearman",
+            "mode": "max",
+        }
+    )
+    # Unrelated metric must neither save best_model nor advance patience counter.
+    assert ctrl_max.update({"eval_loss": 1.0}) == (False, False)
+    assert ctrl_max.counter == 0
+
+    assert ctrl_max.update({"value_spearman": 0.50}) == (False, True)
+    assert ctrl_max.best_value == pytest.approx(0.50)
+    assert ctrl_max.update({"value_spearman": 0.505}) == (False, False)
+    assert ctrl_max.counter == 1
+    assert ctrl_max.update({"value_spearman": 0.49}) == (True, False)
+    assert ctrl_max.stopped_early is True
+
+    # Auto mode handles standard error metrics (val_loss, val_mae, perplexity -> min).
+    for err_metric in ("val_loss", "ds/eval_mae", "perplexity"):
+        ctrl_min = EarlyStopController({"enabled": True, "monitor": err_metric})
+        assert ctrl_min.mode == "min"
+    assert EarlyStopController({"monitor": "eval_accuracy"}).mode == "max"
+
+    # Monitor val_loss: is_best must respond to val_loss, not val_accuracy.
+    ctrl_loss = EarlyStopController(
+        {"enabled": True, "patience": 2, "min_delta": 0.01, "monitor": "val_loss"}
+    )
+    assert ctrl_loss.update({"val_loss": 1.0, "val_accuracy": 0.5}) == (False, True)
+    assert ctrl_loss.update({"val_loss": 0.8, "val_accuracy": 0.4}) == (False, True)
+    assert ctrl_loss.best_value == pytest.approx(0.8)
+    assert ctrl_loss.stopped_early is False
