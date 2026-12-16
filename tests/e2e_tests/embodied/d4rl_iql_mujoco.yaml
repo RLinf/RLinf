@@ -20,6 +20,7 @@ cluster:
     rollout: 0-0
 
 runner:
+  type: offline_rl/embodied
   task_type: "offline"
   only_eval: false
   logger:

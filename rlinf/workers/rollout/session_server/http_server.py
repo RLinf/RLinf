@@ -12,37 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lazy FastAPI + uvicorn application builder for :class:`SessionServerWorker`.
-
-Keeping ``fastapi`` and ``uvicorn`` inside this module lets
-:class:`SessionServerWorker` run channel-based workflows and CPU unit tests in
-environments that do not install HTTP server extras.
-"""
+"""HTTP server builder for :class:`SessionServerWorker` over :class:`HTTPServer`."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from aiohttp import web
 
+from rlinf.scheduler import HTTPServer
 from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpResponse
 
 if TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
-
-
-def _to_fastapi_response(response: AgenticHttpResponse) -> Response:
-    """Convert a pure-Python :class:`AgenticHttpResponse` into a FastAPI Response."""
-    if response.is_raw:
-        return Response(
-            content=response.content,
-            status_code=response.status_code,
-            media_type=response.media_type,
-            headers=response.headers,
-        )
-    return JSONResponse(status_code=response.status_code, content=response.content)
 
 
 def build_http_server(
@@ -52,52 +34,65 @@ def build_http_server(
     host: str,
     port: int,
     keep_alive_s: int,
-) -> uvicorn.Server:
-    """Build the FastAPI app and uvicorn server bound to ``entry``."""
-    app = FastAPI(title="RLinf-SessionServer", version="1.0.0")
+) -> HTTPServer:
+    """Build an :class:`HTTPServer` exposing :class:`AgenticEntry` routes."""
+    del keep_alive_s
+    server = HTTPServer(host=host, port=port)
 
-    @app.post("/sessions")
-    async def handle_create_session(raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.create_session(body))
+    def _to_http_response(response: AgenticHttpResponse) -> Any:
+        if response.is_raw:
+            return web.Response(
+                body=response.content,
+                status=response.status_code,
+                content_type=response.media_type,
+                headers=response.headers,
+            )
+        if response.status_code == 200 and not response.headers:
+            return response.content
+        return web.json_response(
+            response.content,
+            status=response.status_code,
+            headers=response.headers,
+        )
 
-    @app.post("/sessions/{sid}/generate")
-    async def handle_generate(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.generate(sid, body))
+    @server.post("/sessions")
+    async def handle_create_session(body: Any):
+        return _to_http_response(await entry.create_session(body or {}))
 
-    @app.post("/sessions/{sid}/v1/chat/completions")
-    async def handle_chat_completions(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.chat_completions(sid, body))
+    @server.post("/sessions/{sid}/generate")
+    async def handle_generate(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.generate(params["sid"], body or {}))
 
-    @app.post("/sessions/{sid}/close")
-    async def handle_close(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.close_session(sid, body))
+    @server.post("/sessions/{sid}/v1/chat/completions")
+    async def handle_chat_completions(body: Any, params: dict[str, str]):
+        return _to_http_response(
+            await entry.chat_completions(params["sid"], body or {})
+        )
 
-    @app.post("/sessions/{sid}/reward")
-    async def handle_reward(sid: str, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.reward(sid, body))
+    @server.post("/sessions/{sid}/close")
+    async def handle_close(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.close_session(params["sid"], body or {}))
 
-    @app.post("/groups/{group_id}/abort")
-    async def handle_abort(group_id: int, raw_request: Request):
-        body = await raw_request.json()
-        return _to_fastapi_response(await entry.abort(group_id, body))
+    @server.post("/sessions/{sid}/reward")
+    async def handle_reward(body: Any, params: dict[str, str]):
+        return _to_http_response(await entry.reward(params["sid"], body or {}))
 
-    @app.get("/health")
+    @server.post("/groups/{group_id}/abort")
+    async def handle_abort(body: Any, params: dict[str, str]):
+        try:
+            group_id = int(params["group_id"])
+        except ValueError:
+            return web.json_response(
+                {"error": f"Invalid group_id {params['group_id']!r}"}, status=422
+            )
+        return _to_http_response(await entry.abort(group_id, body or {}))
+
+    @server.get("/media/{digest}")
+    async def handle_get_media(params: dict[str, str]):
+        return _to_http_response(entry.get_media(params["digest"]))
+
+    @server.get("/health")
     async def handle_health():
         return {"status": "healthy", "server_index": server_index}
 
-    return uvicorn.Server(
-        uvicorn.Config(
-            app,
-            host=host,
-            port=port,
-            log_level="warning",
-            access_log=False,
-            timeout_keep_alive=keep_alive_s,
-            timeout_graceful_shutdown=5,
-        )
-    )
+    return server

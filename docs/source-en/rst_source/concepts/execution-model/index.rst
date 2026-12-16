@@ -24,8 +24,10 @@ workers exchange work.
      - Chunk ownership, accumulation, and Actor output for embodied algorithms.
    * - :doc:`Session Server Architecture <../session_server_architecture>`
      - Unified rollout data plane for multi-turn agentic and embodied workflows.
-   * - :doc:`Collective Communication <../collective>`
-     - Collective operations and asynchronous work handles.
+   * - :doc:`Connection and P2P Communication <../collective>`
+     - Symmetric connections, dual-plane P2P/broadcast transfers, and async work handles.
+   * - :doc:`HTTP Transport <../http_transport>`
+     - Standard HTTP endpoints that automatically switch to shared memory, TCP, IPC, or CCL for RLinf clients.
 
 .. toctree::
    :hidden:
@@ -37,4 +39,5 @@ workers exchange work.
    Channel <../channel>
    Trajectory Collector <../trajectory_collector>
    Session Server Architecture <../session_server_architecture>
-   Collective Communication <../collective>
+   Connection and P2P Communication <../collective>
+   HTTP Transport <../http_transport>
