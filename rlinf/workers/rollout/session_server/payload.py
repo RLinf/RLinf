@@ -24,6 +24,7 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
+import math
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -46,6 +47,7 @@ logger = get_logger()
 # used for the pending-bytes backpressure, which needs an estimate, not an
 # exact size.
 _BYTES_PER_LIST_ELEMENT = 8
+_MIN_LOGPROB = torch.finfo(torch.float32).min
 _PART_OVERHEAD_BYTES = 256
 
 __all__ = [
@@ -442,6 +444,33 @@ class PayloadWriter:
         return success
 
 
+def _parse_logprob(entry: Any, *, topk: bool) -> tuple[float, Optional[int]]:
+    """Only unselected top-K alternatives may have zero probability."""
+    token_id = None
+    if isinstance(entry, (list, tuple)) and entry:
+        value = entry[0]
+        if len(entry) > 1:
+            token_id = entry[1]
+    elif isinstance(entry, dict):
+        value = entry.get("logprob")
+        token_id = entry.get("token_id")
+    else:
+        value = entry
+
+    field = "output_top_logprobs" if topk else "output_token_logprobs"
+    if token_id is not None and (type(token_id) is not int or token_id < 0):
+        raise ValueError(f"Invalid {field} token ID: {token_id!r}.")
+    try:
+        lp = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Malformed {field} entry: {entry!r}.") from exc
+    if isinstance(value, bool) or not (
+        _MIN_LOGPROB <= lp <= 0 or (topk and lp == -math.inf)
+    ):
+        raise ValueError(f"Invalid {field} logprob: {value!r}.")
+    return lp, token_id
+
+
 def extract_topk_logprobs(
     meta_info: dict[str, Any],
     output_ids: list[int],
@@ -457,28 +486,34 @@ def extract_topk_logprobs(
     """
     raw_token_lps = meta_info.get("output_token_logprobs")
     token_logprobs: Optional[list[float]] = None
-    if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
+    if raw_token_lps is not None:
+        if not isinstance(raw_token_lps, list):
+            raise ValueError(
+                "output_token_logprobs must be a list, "
+                f"got {type(raw_token_lps).__name__}."
+            )
+        if len(raw_token_lps) != len(output_ids):
+            raise ValueError(
+                "output_token_logprobs length mismatch "
+                f"(got {len(raw_token_lps)}, expected {len(output_ids)})."
+            )
         token_logprobs = []
-        for entry in raw_token_lps:
-            try:
-                if isinstance(entry, (list, tuple)) and entry:
-                    token_logprobs.append(float(entry[0]))
-                elif isinstance(entry, dict) and "logprob" in entry:
-                    token_logprobs.append(float(entry["logprob"]))
-                else:
-                    token_logprobs.append(float(entry))
-            except (TypeError, ValueError) as exc:
+        for pos, entry in enumerate(raw_token_lps):
+            lp, token_id = _parse_logprob(entry, topk=False)
+            token_logprobs.append(lp)
+            if token_id is not None and token_id != output_ids[pos]:
                 raise ValueError(
-                    f"Malformed output_token_logprobs entry: {entry!r}."
-                ) from exc
+                    f"output_token_logprobs[{pos}] belongs to token {token_id}, "
+                    f"expected output_ids[{pos}]={output_ids[pos]}."
+                )
 
     if topk <= 0:
         return token_logprobs, None, None
 
-    if not output_ids:
+    raw_topk = meta_info.get("output_top_logprobs")
+    if not output_ids and raw_topk is None:
         return token_logprobs, [], []
 
-    raw_topk = meta_info.get("output_top_logprobs")
     if not isinstance(raw_topk, list) or len(raw_topk) != len(output_ids):
         got_len = len(raw_topk) if isinstance(raw_topk, list) else None
         raise ValueError(
@@ -493,22 +528,11 @@ def extract_topk_logprobs(
         step_lps: list[float] = []
         if isinstance(step_entries, list):
             for entry in step_entries[:topk]:
-                try:
-                    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                        lp, tid = float(entry[0]), int(entry[1])
-                    elif (
-                        isinstance(entry, dict)
-                        and "logprob" in entry
-                        and "token_id" in entry
-                    ):
-                        lp = float(entry["logprob"])
-                        tid = int(entry["token_id"])
-                    else:
-                        continue
-                except (TypeError, ValueError) as exc:
+                lp, tid = _parse_logprob(entry, topk=True)
+                if tid is None or (lp == -math.inf and tid == output_ids[step_idx]):
                     raise ValueError(
-                        f"Malformed output_top_logprobs entry at token {step_idx}: {entry!r}."
-                    ) from exc
+                        f"Invalid output_top_logprobs entry at token {step_idx}: {entry!r}."
+                    )
                 step_ids.append(tid)
                 step_lps.append(lp)
         if len(step_ids) < topk:
