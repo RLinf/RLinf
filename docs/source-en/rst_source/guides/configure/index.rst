@@ -16,7 +16,7 @@ Start here once your first run works: monitor training curves, resume interrupte
       :link: ../resume
       :link-type: doc
 
-      Save periodic, per-step, and asynchronous checkpoints, and resume interrupted training.
+      Save periodic checkpoints and resume interrupted training cleanly.
 
    .. grid-item-card:: Checkpoint Conversion
       :link: ../convertor

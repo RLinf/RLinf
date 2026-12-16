@@ -560,21 +560,9 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 开启 ``use_dist_ckpt`` 后默认为 ``torch_dist``\ ，关闭时默认为 ``torch``\ 。显式指定的格式必须与该开关一致。
+     - 检查点格式（例如 ``torch``）。
    * - ``actor.megatron.use_dist_ckpt``
-     - 开启分布式（分片）checkpoint。
-   * - ``actor.megatron.async_save``
-     - 布尔值，默认 ``false``\ 。仅推理和 Agent 训练支持后台写盘，需设置 ``use_dist_ckpt: true``\ 。
-   * - ``actor.megatron.async_strategy``
-     - 异步队列只支持 ``mcore``\ ，可省略此项。Megatron-Core 0.13 固定使用内置队列，忽略此配置。
-   * - ``actor.megatron.ckpt_fully_parallel_save``
-     - 布尔值，默认 ``false``\ 。按数据并行 rank 分片并行写入分布式 checkpoint。
-   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
-     - 默认使用数据并行组 ``dp``\ 。要使用专家数据并行组 ``ep_dp``\ ，需安装 Megatron-Core 0.17 或更高版本。
-   * - ``actor.megatron.dist_ckpt_strictness``
-     - 加载分布式 checkpoint 时的严格程度（默认 ``assume_ok_unexpected``\ ）。
-   * - ``actor.megatron.save_hf_ckpt``
-     - 布尔值，默认 ``true``\ 。定期保存时用 Megatron-Bridge 导出 Hugging Face 权重。
+     - 使用分布式（分片）检查点。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -621,14 +609,6 @@ actor
      - 说明
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
-   * - ``actor.fsdp_config.async_save``
-     - 布尔值，默认 ``false``\ 。仅推理和 Agent 训练支持异步保存分片。启用 EMA 后改为同步保存，详见 :doc:`resume`\ 。
-   * - ``actor.fsdp_config.async_save_pinned_memory``
-     - 布尔值，默认 ``true``\ 。异步保存的快照缓冲区使用锁页内存。
-   * - ``actor.fsdp_config.async_save_thread_count``
-     - 正整数，默认 ``1``\ 。异步保存 DCP 时每个 rank 的写文件线程数。
-   * - ``actor.fsdp_config.save_full_model_weights``
-     - 布尔值，默认 ``true``\ 。定期保存时导出完整模型权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``

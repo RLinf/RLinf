@@ -55,9 +55,6 @@ Which Guide Should I Read?
    * - Custom actor-to-rollout weight synchronization
      - ``WeightSyncer`` transport layer
      - :doc:`Weight Synchronization <weight_syncer>`
-   * - Custom checkpoint state and async saving
-     - ``CheckpointManager`` / ``CheckpointTask``
-     - :doc:`Checkpoint Design and Integration <checkpoint>`
    * - New rule-based text reward
      - ``register_reward``
      - :doc:`Rule-Based Reward <rule_reward>`
@@ -100,7 +97,7 @@ Choose an Extension Area
       :link: models/index
       :link-type: doc
 
-      Add an embodied FSDP policy, SFT model, SGLang embodied rollout model, Megatron LLM, custom weight synchronization, or checkpoint integration.
+      Add an embodied FSDP policy, SFT model, SGLang embodied rollout model, Megatron LLM, or custom weight synchronization.
 
    .. grid-item-card:: 5. Add a Reward
       :link: rewards/index

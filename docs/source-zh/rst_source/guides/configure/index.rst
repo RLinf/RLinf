@@ -16,7 +16,7 @@
       :link: ../resume
       :link-type: doc
 
-      配置定期、逐步与异步 checkpoint 保存，并在任务中断后从完整快照恢复训练。
+      定期保存训练状态，并在任务中断后从检查点恢复。
 
    .. grid-item-card:: Checkpoint 转换
       :link: ../convertor

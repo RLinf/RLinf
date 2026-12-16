@@ -1,126 +1,114 @@
 断点续训
 ========
 
-配置定期和逐步保存 checkpoint、开启异步写盘，并在训练中断后从最近写完的步数恢复训练。先准备一份能正常启动的训练配置，多机训练还需保证所有节点都能用同一路径读写 checkpoint。
+意外情况（如网络错误、断电或节点被抢占）可能中断长时间运行的分布式任务。为此，RLinf 每隔 ``runner.save_interval`` 步保存一次完整 checkpoint，可以从最近的快照恢复训练，减少进度损失。
 
-设置保存频率
-------------
+Checkpoint 布局
+---------------
 
-仅推理和 Agent 训练（\ ``runner.task_type: reasoning``\ ）支持逐步保存和异步写盘。其他任务只需设置 ``runner.save_interval`` 和 ``runner.max_ckpt_to_keep``\ 。
-
-把以下配置合并到 ``runner`` 中，即可每 50 步定期保存一次并保留最近 3 份，同时在间隔的每一步写入临时 checkpoint。开启验证后，``runner.save_interval`` 必须是 ``runner.val_check_interval`` 的整数倍。
+假设有如下 YAML 片段：
 
 .. code-block:: yaml
 
    runner:
-     save_interval: 50
-     max_ckpt_to_keep: 3
-     enable_per_step_save: true
+     task_type: reasoning
+     logger:
+       log_path: ${runner.output_dir}/${runner.experiment_name}
+       project_name: rlinf
+       experiment_name: ${runner.experiment_name}
 
-训练到达最后一步或触发 ``max_run_time`` 时也会定期保存。将 ``runner.max_ckpt_to_keep`` 设为 ``null`` 或非正数则保留全部定期 checkpoint；临时 checkpoint 不计入保留上限，后续步骤写完后，框架再删除更早的临时目录。临时 checkpoint 可完整恢复训练，但会跳过 FSDP 完整权重和 Megatron-Bridge 的 Hugging Face 权重导出。
+     save_interval: 50          
+     experiment_name: grpo-1.5b
+     output_dir: ./logs
 
-开启异步保存
-------------
+推理与智能体 runner 会将 checkpoint 保存在 ``<runner.output_dir>/<runner.experiment_name>/checkpoints/`` 下（例如 ``logs/grpo-1.5b/checkpoints/``）。具身 runner 则保存在 ``<runner.logger.log_path>/<runner.logger.experiment_name>/checkpoints/`` 下（具身配置通常将 ``runner.logger.log_path`` 设为 ``"../results"``，不会在 ``log_path`` 中重复拼接 ``experiment_name``）。
 
-按训练后端选择对应配置，合并到 actor 配置中。若使用独立的 Megatron critic，请在 critic 配置下单独启用。
+Megatron Checkpoint
+~~~~~~~~~~~~~~~~~~~
 
-.. tab-set::
+Megatron checkpoint 文件结构如下：
 
-   .. tab-item:: FSDP / FSDP2
+.. code-block:: text
 
-      .. code-block:: yaml
+   logs/grpo-1.5b/checkpoints/
+   ├── global_step_50/
+   │   ├── actor/
+   │   │   ├── iter_0000050/
+   │   │   │   ├── mp_rank_00/
+   │   │   │   │   ├── distrib_optim.pt
+   │   │   │   │   └── model_optim_rng.pt
+   │   │   │   └── mp_rank_01/                 
+   │   │   │       ├── distrib_optim.pt
+   │   │   │       └── model_optim_rng.pt
+   │   │   └── latest_checkpointed_iteration.txt
+   │   └── data/
+   │       └── data.pt                         
+   └── global_step_100/
+       └── …
 
-         actor:
-           fsdp_config:
-             async_save: true
+关键点
+^^^^^^^^^^^^^^^
 
-      定期保存时，rank 0 默认导出完整权重。未启用指数移动平均（EMA）时，各 rank 会等导出完成后再写入分片。启用 EMA 后，FSDP 先保存训练状态，再保存 EMA 权重，即使设置了 ``async_save: true``\ ，两次保存也都同步执行。
+* **分片权重** —— ``mp_rank_*`` 中的文件遵循 Megatron 的张量并行布局；每个 GPU 只会重新加载属于自己的分片。  
+* **优化器 / RNG 状态** —— *同时* 保存了 Adam 参数（``distrib_optim.pt``）和随机数生成器，确保恢复后可以比特级复现。  
+* **数据采样器** —— ``data.pt`` 存储了 dataloader，保证不会遗漏或重复样本。  
 
-      开启异步保存后，各 rank 会创建 CPU 快照并在后台写入分片。即使开启了 CPU offload，也要为权重和优化器状态的副本预留内存。
+FSDP/FSDP2 检查点
+~~~~~~~~~~~~~~~~~~
 
-      使用 StreamedAdamW 时，后台线程直接读取 FP32 一阶矩、二阶矩和主权重，无需额外复制这些张量。下一次优化器更新会等写盘完成。
+FSDP/FSDP2 根据 actor worker 的实现，使用 DCP（``torch.distributed.checkpoint``）或按 rank 保存的 ``local_shard`` 检查点。默认 DCP 格式的目录结构如下：
 
-      若只需续训或想减少 rank 0 的内存占用，可将 ``actor.fsdp_config.save_full_model_weights`` 设为 ``false``\ ，后续仍可用 :doc:`convertor` 从分片提取权重。
+.. code-block:: text
 
-   .. tab-item:: Megatron
+   experiment_name/checkpoints/
+   ├── global_step_50/
+   │   └── actor/
+   │       ├── dcp_checkpoint/
+   │       │   ├── __0_0.distcp
+   │       │   ├── __1_0.distcp
+   │       │   ├── __2_0.distcp
+   │       │   └── __3_0.distcp
+   │       └── model_state_dict/
+   │           └── full_weights.pt
+   └── global_step_100/
+       └── …
 
-      .. code-block:: yaml
 
-         actor:
-           megatron:
-             use_dist_ckpt: true
-             ckpt_format: torch_dist
-             async_save: true
+DCP 将训练状态保存到一组分布式 checkpoint 文件（``.distcp``）中。可选导出的 ``model_state_dict/full_weights.pt`` 只包含模型权重；恢复训练时应使用完整的 checkpoint 目录，同时恢复优化器、scheduler 和 RNG 状态。
 
-      开启分布式 checkpoint 后，保存格式默认为 ``torch_dist``\ 。如果原配置中已有 ``ckpt_format: torch``\ ，请按上例修改。
+部分 worker 为每个 rank 单独保存一个文件。SAC 和 DAgger 在 ``actor.fsdp_config.use_orig_params`` 为 true 时选择 ``local_shard`` 格式，IQL 则使用此格式保存 policy、critic 和 value 模型。例如，两个 rank 的 SAC actor 目录包含：
 
-      使用 Megatron-Bridge 时，定期保存仍会同步导出 Hugging Face 权重（临时保存自动跳过）；只需续训时，可将 ``actor.megatron.save_hf_ckpt`` 设为 ``false``\ 。
+.. code-block:: text
 
-后台写盘可与后续训练步重叠，发起下一次保存时会先等待上一次写盘结束；正常结束或提前停止训练时，RLinf 会提交所有未完成的保存后再关闭 worker。若训练频繁卡在等待写盘上，建议关闭 ``runner.enable_per_step_save``\ ，FSDP 也可调大 ``actor.fsdp_config.async_save_thread_count``\ 。保存频率和后端参数分别见 :doc:`basic_config` 和 :doc:`agentic_config`\ 。
+   global_step_50/actor/
+   └── local_shard_checkpoint/
+       ├── checkpoint_rank_0.pt
+       └── checkpoint_rank_1.pt
 
-选择可恢复的目录
-----------------
+每个文件保存对应 rank 的模型分片、优化器状态、scheduler 状态和 RNG 状态。FSDP2 会将文件中的局部张量恢复到当前模型的分布式参数中，也支持各 rank 分片大小不等的参数。恢复时必须保持模型、FSDP 版本、world size、分片配置以及 rank 与分片的对应关系一致；``local_shard`` 不会为不同拓扑重新分配分片。请保留所有 rank 的文件，使用相同的启动脚本和配置，并按下文设置 ``runner.resume_dir``；worker 会自动选择对应的 checkpoint 格式。
 
-在原任务的输出目录下查找 ``checkpoints/global_step_<N>``\ ，其中 ``N`` 为已完成的训练步数。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 40 60
-
-   * - 任务
-     - checkpoint 根目录
-   * - 具身训练、离线 RL、SFT、SuperMimic、ReFL
-     - ``${runner.logger.log_path}/${runner.logger.experiment_name}/checkpoints``
-   * - 推理训练、Agent 训练、Coding Online RL 训练
-     - ``${runner.output_dir}/${runner.experiment_name}/checkpoints``
-
-假设推理训练在第 52 步写盘期间中断，用 ``ls -la`` 查看各步目录内的隐藏标记，选出最新写完的快照。
-
-.. list-table::
-   :header-rows: 1
-   :widths: 30 30 40
-
-   * - 目录
-     - 标记
-     - 用途
-   * - ``global_step_50``
-     - 无标记，文件齐全
-     - 定期保存，可恢复
-   * - ``global_step_51``
-     - 只有 ``.temporary``\ ，文件齐全
-     - 最近写完的快照，优先用于续训
-   * - ``global_step_52``
-     - 有 ``.in_progress``
-     - 写入未完成，跳过
-
-.. warning::
-
-   请保留 ``.in_progress`` 标记。即使目录下已有部分权重文件，其他 rank 或 worker 也可能尚未写完；手动删除标记会绕过恢复检查。
 
 恢复训练
 --------
 
-把 ``runner.resume_dir`` 指向选定的整步目录，可以直接写入 YAML 配置，也可以在命令行传入 ``runner.resume_dir=...`` 覆盖。以上述推理训练为例，配置如下。
+1. **选择最新的 checkpoint**
 
-.. code-block:: yaml
+   如果 ``global_step_50/`` 是编号最高的目录，它就是最新的快照。
 
-   runner:
-     resume_dir: ${runner.output_dir}/${runner.experiment_name}/checkpoints/global_step_51
+2. **修改 YAML**
 
-多机训练前先确认所有节点都已启动 Ray。重新运行原来的 ``rlinf train`` 命令，在日志中核对恢复路径和步数；第 51 步完成后，下一次更新会从第 52 步开始。
+   .. code-block:: yaml
 
-推理、Agent 和 SuperMimic 训练支持 ``runner.resume_dir: auto``\ 。RLinf 从最新的完整 checkpoint 恢复训练。找不到完整 checkpoint 时，从头训练。
+      runner:
+        resume_dir: ${runner.output_dir}/${runner.experiment_name}/checkpoints/global_step_50
 
-* 推理和 Agent 训练需将 ``runner.logger.log_path`` 指向原实验目录。RLinf 会检查 ``checkpoints`` 下的步目录是否包含 ``actor/`` 和 ``data/data.pt``\ 。如果启用了 critic，还需有 ``critic/`` 目录。
-* SuperMimic：RLinf 会在实验的 ``checkpoints`` 目录下检查 ``runner_state.json``\ 。
+3. **按原方式重新启动**
 
-核对训练状态和导出权重
-----------------------
+   使用与原任务相同的 ``rlinf train`` 命令重启（多机集群需先确保各节点已启动 Ray）。RLinf 会自动检测 ``resume_dir`` 并：
 
-续训时需保留步目录下的全部文件，包括模型、优化器、学习率调度器、随机数状态及任务专用文件。仅需推理权重时，参见 :doc:`convertor`\ 。
+   * 在每个节点/rank 上恢复模型分片、优化器、RNG 和 dataloader 状态。
+   * 从 ``global_step_50`` 继续计数，下一个保存的 checkpoint 将是 ``global_step_100``\ （因为 ``save_interval`` 为 50）。
 
-* FSDP 默认将训练分片保存在 ``actor/dcp_checkpoint/``\ 。启用 EMA 后，还会保存 ``actor/ema_checkpoint/``\ ，并将 EMA 权重写入 ``actor/model_state_dict/full_weights.pt``\ 、实时训练权重写入同级的 ``actor/model_state_dict/raw_full_weights.pt``\ ；未启用 EMA 时，``full_weights.pt`` 直接保存实时权重。
-* SAC、DAgger 和 IQL 在 ``actor/`` 下为各模型保存 rank 本地分片（``local_shard_checkpoint/checkpoint_rank_<rank>.pt``\ ；IQL 会按 policy、critic 和 value 分目录存放）。续训时需保留全部 rank 文件，并保持模型、FSDP 版本、world size、分片策略和 rank 映射不变。
-* Megatron 将训练状态保存在 ``actor/`` 下，目录布局取决于 checkpoint 格式，需保留迭代目录和记录最新迭代步数的文件。Megatron-Bridge 导出的推理权重位于 ``actor/hf_checkpoint/``\ 。
+.. tip::
 
-如需在模型中额外保存网络或数据游标，参见 :doc:`../extending/checkpoint`\ 。
+   查看训练日志即可验证恢复是否生效：恢复后下一次训练应从 step 51 开始（紧接 ``global_step_50``）。
