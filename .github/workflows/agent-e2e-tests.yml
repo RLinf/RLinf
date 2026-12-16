@@ -2,9 +2,16 @@ name: Agent/Reason End-to-End Tests
 
 on:
   workflow_call:
+    inputs:
+      filters:
+        description: "JSON object of active target filter flags"
+        required: false
+        type: string
+        default: '{"all":"true"}'
 
 jobs:
   reason-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).session_unit == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -19,8 +26,9 @@ jobs:
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          python3 -m rlinf.cli install agentic --engine sglang
-          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
+          pip install -U --pre rlinf-cli
+          rlinf install agentic --engine sglang
+          rlinf install agentic --venv .venv-vllm --engine vllm
 
       - name: Session server integration test
         # These files skip their cases that need fastapi or SGLang in the
@@ -42,58 +50,42 @@ jobs:
       - name: Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl.yaml
 
       - name: Megatron vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-vllm.yaml
 
       - name: Megatron SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl.yaml
 
       - name: Megatron vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm.yaml
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-sgl.yaml
 
       - name: FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm.yaml
 
       - name: FSDP SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-fsdp-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-sgl.yaml
 
       - name: FSDP vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-fsdp-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-fsdp-vllm.yaml
 
       - name: Clean up
         if: always()
@@ -104,6 +96,7 @@ jobs:
 
 
   agentlightning-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).agentlightning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -116,7 +109,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
           
       - name: Install dependencies
         run: |
@@ -134,9 +128,8 @@ jobs:
       - name: AgentLightning calc_x multiturn 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agentlightning/run.sh
+          unset https_proxy HTTPS_PROXY http_proxy HTTP_PROXY
+          rlinf train tests/e2e_tests/agentlightning/qwen2.5-1.5b-multiturn.yaml
 
       - name: Clean up
         if: always()
@@ -147,6 +140,7 @@ jobs:
 
 
   reason-qwen-algorithms-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -159,28 +153,23 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: PPO Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-ppo-collocated-mg-sgl.yaml
 
       - name: Importance Sampling Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-is-collocated-mg-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-is-collocated-mg-sgl.yaml
 
       - name: Reinforce++ Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-reinpp-collocated-mg-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-reinpp-collocated-mg-sgl.yaml
 
       - name: Clean up
         if: always()
@@ -190,6 +179,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   rstar2-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).rstar2 == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -202,7 +192,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: Clone code-judge
         uses: actions/checkout@v5
@@ -231,8 +222,6 @@ jobs:
       - name: SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           redis-server --daemonize yes --protected-mode no --bind 0.0.0.0 --port 6380
           tmux new-session -d -s server \
           'source .venv/bin/activate && \
@@ -268,7 +257,7 @@ jobs:
             tmux capture-pane -t worker -p || echo "Could not capture worker pane"
           fi
           tmux ls
-          bash tests/e2e_tests/agent/rstar2/run.sh
+          rlinf train tests/e2e_tests/agent/rstar2/qwen2.5-1.5b-megatron.yaml
 
       - name: Clean up
         if: always()
@@ -282,6 +271,7 @@ jobs:
           rm -rf code-judge/
 
   searchr1-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -294,46 +284,28 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
-
-      - name: Test Megatron actor scoring
-        timeout-minutes: 10
-        env:
-          CUDA_VISIBLE_DEVICES: ""
-        run: |
-          export PYTHONPATH="$(pwd):${PYTHONPATH:-}"
-          source .venv/bin/activate
-          python -c "import megatron.training; import torch.distributed as dist; assert dist.is_gloo_available()"
-          python -m pytest -q tests/unit_tests/test_ma_megatron_actor.py
-          python -m pytest -q tests/unit_tests/test_utils.py -k "valid_token_scaling or critic_packing"
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/searchr1/run-train.sh qwen2.5-1.5b-megatron
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-megatron.yaml
 
       - name: Train PPO with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/searchr1/run-train.sh qwen2.5-1.5b-ppo-megatron
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-ppo-megatron.yaml
 
       - name: Train with SGLang MA-FSDP Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/searchr1/run-train.sh qwen2.5-1.5b-fsdp
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-fsdp.yaml
 
       - name: Evaluate with SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/searchr1/run-eval.sh qwen2.5-1.5b-eval
+          rlinf eval tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-eval.yaml
 
       - name: Clean up
         if: always()
@@ -343,6 +315,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   wideseek-r1-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).wideseek == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -355,21 +328,18 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: Train with SGLang Megatron Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/wideseek/run-train.sh
+          rlinf train tests/e2e_tests/agent/wideseek/qwen3-train.yaml
 
       - name: Evaluate with SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/agent/wideseek/run-eval.sh
+          rlinf eval tests/e2e_tests/agent/wideseek/qwen3-eval.yaml
 
       - name: Coding Online RL PPO SGLang Pipeline mode
         timeout-minutes: 20
@@ -378,10 +348,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          uv pip install httpx fuzzywuzzy
-          bash tests/e2e_tests/agent/coding_online_rl/run.sh
+          uv pip install --python .venv/bin/python httpx fuzzywuzzy
+          rlinf train tests/e2e_tests/agent/coding_online_rl/qwen2.5-1.5b-ppo.yaml
 
       - name: Clean up
         if: always()
@@ -391,6 +359,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen-vl-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).vllm == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -405,50 +374,39 @@ jobs:
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          python3 -m rlinf.cli install agentic --engine sglang
-          python3 -m rlinf.cli install agentic --venv .venv-vllm --engine vllm
+          pip install -U --pre rlinf-cli
+          rlinf install agentic --engine sglang
+          rlinf install agentic --venv .venv-vllm --engine vllm
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-vl-3b-grpo-collocated-fsdp-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-sgl.yaml
 
       - name: FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-vl-3b-grpo-collocated-fsdp-vllm
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-vl-3b-grpo-collocated-fsdp-vllm.yaml
 
       - name: Rollout-logprobs Megatron SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-mg-sgl-rollout-logprobs
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-mg-sgl-rollout-logprobs.yaml
 
       - name: Rollout-logprobs FSDP vLLM Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collocated-fsdp-vllm-rollout-logprobs.yaml
 
       - name: Rollout-logprobs Megatron SGLang Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-sgl-rollout-logprobs.yaml
 
       - name: Rollout-logprobs Megatron vLLM Pipeline mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv-vllm/bin/activate
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs
+          rlinf train --venv .venv-vllm tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-pipeline-mg-vllm-rollout-logprobs.yaml
 
       - name: Clean up
         if: always()
@@ -458,6 +416,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen3-vl-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).vlm == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -470,15 +429,14 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic --no-apex
+          pip install -U --pre rlinf-cli
+          rlinf install agentic --no-apex
 
       - name: FSDP SGLang Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export LD_LIBRARY_PATH=.venv/lib/python3.12/site-packages/nvidia/cuda_runtime/lib/:$LD_LIBRARY_PATH
-          bash tests/e2e_tests/reasoning/run.sh qwen3-vl-2b-grpo-collocated-fsdp-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen3-vl-2b-grpo-collocated-fsdp-sgl.yaml
 
       - name: Clean up
         if: always()
@@ -488,6 +446,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   qwen-moe-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -500,85 +459,74 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: MoE sequential MLP Collocated mode 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-sequentialmlp
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-sequentialmlp.yaml
       
       - name: MoE TeGroupgemm MLP Collocated mode 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tegroupgemm
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tegroupgemm.yaml
 
       - name: MoE model parallel ep test 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-ep-test
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-test.yaml
         
       - name: MoE model parallel tpe test 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tpe-test
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tpe-test.yaml
       
       - name: MoE model parallel tp test 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-tp-test
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-tp-test.yaml
 
       - name: qwen3 dense model parallel tp test 
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-qwen3-4b-CI-test/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-4b-collocated-mg-sgl-test
+          rlinf train tests/e2e_tests/reasoning/qwen3-4b-collocated-mg-sgl-test.yaml
 
       - name: Clean up
         if: always()
@@ -588,6 +536,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   fusco-moe-qwen-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -600,7 +549,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: Clone FUSCO
         uses: actions/checkout@v5
@@ -623,16 +573,14 @@ jobs:
       - name: MoE FUSCO ep test
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
           export FUSCO_SO_PATH=/workspace/dataset/FUSCO/libfusco-torch2.11.so
-          source .venv/bin/activate
           cleanup() {
-            ray stop --force || true
+            PATH="$PWD/.venv/bin:$PATH" ray stop --force || true
             rm -rf /workspace/results/grpo-moe-CI-test-seqmlp-2.5b/converted_ckpts/
           }
           cleanup
           trap cleanup EXIT
-          bash tests/e2e_tests/reasoning/run.sh qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test
+          rlinf train tests/e2e_tests/reasoning/qwen3-moe-2.5b-collocated-mg-sgl-ep-fusco-test.yaml
 
       - name: Clean up
         if: always()
@@ -643,6 +591,7 @@ jobs:
                -prune -exec rm -rf {} + 2>/dev/null || true
 
   megatron-bridge-grpo-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).reasoning == 'true' || fromJSON(inputs.filters).mbridge_unit == 'true' }}
     runs-on: reason
     steps:
       - name: Checkout code
@@ -655,7 +604,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
-          python3 -m rlinf.cli install agentic
+          pip install -U --pre rlinf-cli
+          rlinf install agentic
 
       - name: Test Megatron and SGLang weight sync on CPU
         timeout-minutes: 20
@@ -667,20 +617,37 @@ jobs:
         run: |
           source .venv/bin/activate
           export PYTHONPATH="$(pwd):$(pwd)/tests/unit_tests:${PYTHONPATH:-}"
-          python -c "import megatron.bridge, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
+          python -c "import megatron.bridge, megatron.training, sglang; import torch.distributed as dist; assert dist.is_gloo_available()"
           RLINF_CPU_TEST_XML_DIR="$(mktemp -d)"
           export RLINF_CPU_TEST_XML_DIR
           trap 'rm -rf "$RLINF_CPU_TEST_XML_DIR"' EXIT
-          for suite in test_ma_megatron_actor test_ckpt_convertor; do
-            python -m pytest "tests/unit_tests/${suite}.py" -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/${suite}.xml"
-          done
+          names=(test_ma_megatron_actor test_ckpt_convertor test_model_config test_sglang_sync)
+          pids=()
+          python -m pytest tests/unit_tests/test_ma_megatron_actor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ma_megatron_actor.log" 2>&1 &
+          pids+=($!)
+          python -m pytest tests/unit_tests/test_ckpt_convertor.py -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.xml" >"$RLINF_CPU_TEST_XML_DIR/test_ckpt_convertor.log" 2>&1 &
+          pids+=($!)
           python -m pytest \
             tests/unit_tests/test_utils.py::TestMegatronModelConfig \
             tests/unit_tests/test_utils.py::test_valid_token_scaling_preserves_unsplit_gradient \
             tests/unit_tests/test_utils.py::test_critic_packing_preserves_values_loss_and_optimizer_update \
             tests/unit_tests/test_utils.py::test_critic_targets_are_fixed_real_length_rows \
-            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml"
-          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml"
+            -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_model_config.xml" >"$RLINF_CPU_TEST_XML_DIR/test_model_config.log" 2>&1 &
+          pids+=($!)
+          python -m pytest tests/unit_tests/test_weight_syncer.py::TestMegatronSGLangWeightSync -q -ra --junitxml="$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.xml" >"$RLINF_CPU_TEST_XML_DIR/test_sglang_sync.log" 2>&1 &
+          pids+=($!)
+          failed=0
+          for i in "${!names[@]}"; do
+            name="${names[$i]}"
+            rc=0
+            wait "${pids[$i]}" || rc=$?
+            echo "=== ${name} (exit=${rc}) ==="
+            cat "$RLINF_CPU_TEST_XML_DIR/${name}.log"
+            if [ "$rc" -ne 0 ]; then
+              failed=1
+            fi
+          done
+          [ "$failed" -eq 0 ] || exit 1
           python - <<'PYTHON'
           import os
           from pathlib import Path
@@ -695,28 +662,22 @@ jobs:
       - name: Train Qwen2.5-1.5B with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          bash tests/e2e_tests/reasoning/run.sh qwen2.5-1.5b-grpo-collacated-mbridge-sgl
+          rlinf train tests/e2e_tests/reasoning/qwen2.5-1.5b-grpo-collacated-mbridge-sgl.yaml
           rm -rf /workspace/results/grpo-1.5b-megatron-mbridge/
 
       - name: Train Moonlight-16B with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          bash tests/e2e_tests/reasoning/run.sh moonlight-16b-grpo-mbridge-sgl
+          rlinf train tests/e2e_tests/reasoning/moonlight-16b-grpo-mbridge-sgl.yaml
           rm -rf /workspace/results/moonlight-16b-megatron-mbridge/
 
       - name: Train GLM-4.7-Flash with SGLang Megatron-Bridge Collocated mode
         timeout-minutes: 20
         run: |
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           export CUDA_DEVICE_MAX_CONNECTIONS=1
-          bash tests/e2e_tests/reasoning/run.sh glm47-flash-grpo-mbridge-sgl
+          rlinf train tests/e2e_tests/reasoning/glm47-flash-grpo-mbridge-sgl.yaml
           rm -rf /workspace/results/glm47-flash-megatron-mbridge/
 
       - name: Clean up

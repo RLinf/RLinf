@@ -56,12 +56,14 @@ def path_merge_test_env_var() -> str:
         AcceleratorType.NPU.value,
         AcceleratorType.MUSA_GPU,
         AcceleratorType.MUSA_GPU.value,
+        AcceleratorType.ILUVATAR_GPU,
+        AcceleratorType.ILUVATAR_GPU.value,
     ):
         # torch_npu loads HCCL shared libraries during Worker import, and
-        # torch_musa loads the MUSA runtime the same way. Mutating
-        # LD_LIBRARY_PATH in the actor runtime_env can hide the CANN or MUSA
-        # library path before the test worker starts, so use another
-        # whitelisted path var.
+        # torch_musa loads the MUSA runtime the same way. CoreX torch loads
+        # libcudart from LD_LIBRARY_PATH. Mutating LD_LIBRARY_PATH in the actor
+        # runtime_env can hide that library path before the test worker starts,
+        # so use another whitelisted path var.
         return "LIBRARY_PATH"
     return "LD_LIBRARY_PATH"
 

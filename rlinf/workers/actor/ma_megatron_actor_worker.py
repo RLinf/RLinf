@@ -132,6 +132,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return False
         return bool(self.pack_traj)
 
+    @staticmethod
+    def _reject_multimodal_payload() -> None:
+        raise NotImplementedError(
+            "Multimodal SessionServer payloads and multi_modal_inputs are not "
+            "supported by MAMegatronActor; use MAFSDPActor instead."
+        )
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
@@ -144,7 +151,19 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         the groups across data-parallel ranks and broadcasts them to the
         model-parallel ranks.
         """
-        return receive_rollout_result(channel, self._payload_channels, self.cfg)
+        result = receive_rollout_result(
+            channel,
+            self._payload_channels,
+            self.cfg,
+            processor_factory=self._reject_multimodal_payload,
+        )
+        if (
+            isinstance(result, DynamicRolloutResult)
+            and result.multi_modal_inputs is not None
+            and any(item is not None for item in result.multi_modal_inputs)
+        ):
+            self._reject_multimodal_payload()
+        return result
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict
@@ -162,6 +181,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
         def forward_output_and_loss_func(dataloader_iter, model):
             batch = next(dataloader_iter)
+            if "multi_modal_inputs" in batch and any(
+                item is not None for item in batch["multi_modal_inputs"]
+            ):
+                self._reject_multimodal_payload()
 
             rows = [
                 row.to(self.torch_platform.current_device())
