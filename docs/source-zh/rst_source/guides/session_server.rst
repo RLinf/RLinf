@@ -117,7 +117,7 @@ session server 将调度（**控制面**）与轨迹存储（**数据面**）分
 在自定义 Agent 中逐轮传图
 -------------------------
 
-使用 FSDP Actor 和 HTTP Session Server 时，从首轮起调用 ``generate_multimodal``，即使首轮只有文字。每轮只发送新增的 ``text`` 和新图 ``image_data``。Session Server 会保留历史图片和回复。保持 ``session_server.verify_assembly=false``。
+使用 FSDP 或 Megatron-Bridge 多模态 Actor 与 HTTP Session Server 时，从首轮起调用 ``generate_multimodal``，即使首轮只有文字。每轮只发送新增的 ``text`` 和新图 ``image_data``。Session Server 会保留历史图片和回复。保持 ``session_server.verify_assembly=false``。
 
 多轮训练建议使用 SGLang 0.5.22，每轮同时传入新增文本的 ``input_ids``。这样 Session Server 可以直接复用模型生成的 token ID。每张图只放一个图片占位符，无需自行展开。
 
@@ -340,7 +340,7 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - Runner 与后端
         - Agentic 任务仅支持异步 Runner、Megatron 或 FSDP Actor 与 SGLang Server 后端（具身 SGLang 训练与评测通过 ``transport: channel`` 运行在同步 RL 与独立评测 Runner 中）；接入自定义 Runner 见 :ref:`在其他 Runner 中复用数据面 <session-server-custom-runner>`。
       * - 多模态 Actor
-        - 内置多模态 session server 训练仅支持 FSDP Actor；Megatron Actor 收到多模态 payload 时会直接报错退出。
+        - 内置多模态 session server 训练支持 FSDP Actor 与 Megatron-Bridge 多模态 Actor；非 Bridge 的 Megatron 模型在收到多模态 microbatch 时会直接报错退出。
       * - 流式输出
         - 不支持逐 token 流式返回：``stream: true`` 时整轮结果以单个 chunk 返回，随后发送 ``[DONE]``。
       * - Chat 参数

@@ -15,8 +15,34 @@
 """Generic multimodal batch collation and token-type alignment helpers."""
 
 from collections.abc import Sequence
+from typing import Any
 
 import torch
+from omegaconf import DictConfig, OmegaConf
+
+
+def load_multimodal_processor(cfg: DictConfig) -> Any:
+    """Load the HuggingFace multimodal processor configured for the actor."""
+    from transformers import AutoProcessor
+
+    model_path = (
+        OmegaConf.select(cfg, "actor.model.model_path", default=None)
+        or OmegaConf.select(cfg, "actor.tokenizer.tokenizer_model", default=None)
+        or OmegaConf.select(cfg, "rollout.model.model_path", default=None)
+    )
+    if not model_path:
+        raise ValueError(
+            "Cannot load multimodal AutoProcessor: none of "
+            "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
+            "rollout.model.model_path is configured."
+        )
+    trust_remote_code = bool(
+        OmegaConf.select(cfg, "actor.model.trust_remote_code", default=True)
+    )
+    return AutoProcessor.from_pretrained(
+        model_path,
+        trust_remote_code=trust_remote_code,
+    )
 
 
 def _normalize_tensor_list(
@@ -35,7 +61,7 @@ def materialize_multimodal_inputs(
     attention_mask: torch.Tensor | None = None,
     aligned_mode: bool = False,
 ) -> dict[str, torch.Tensor]:
-    """Build one microbatch's pixels and optional ``mm_token_type_ids`` in row order.
+    """Build one microbatch's vision tensors and optional ``mm_token_type_ids`` in row order.
 
     Args:
         payloads: Per-row multimodal payload dicts (``None`` for text-only rows).
@@ -45,15 +71,15 @@ def materialize_multimodal_inputs(
         aligned_mode: Whether rows carry aligned ``mm_token_type_ids``.
 
     Returns:
-        Dict containing concatenated ``pixel_values``, ``image_grid_thw``, and
+        Dict containing concatenated vision tensors (such as ``pixel_values`` /
+        ``image_grid_thw`` or ``pixel_values_videos`` / ``video_grid_thw``) and
         optionally ``mm_token_type_ids`` on ``device``.
     """
     if aligned_mode and (input_ids is None or attention_mask is None):
         raise ValueError(
             "aligned_mode=True requires both input_ids and attention_mask."
         )
-    pixels: list[torch.Tensor] = []
-    grids: list[torch.Tensor] = []
+    tensor_chunks: dict[str, list[torch.Tensor]] = {}
     token_types = (
         torch.zeros(input_ids.shape, dtype=torch.uint8) if aligned_mode else None
     )
@@ -99,19 +125,31 @@ def materialize_multimodal_inputs(
             )
         if not entry:
             continue
-        pixels.extend(_normalize_tensor_list(entry["pixel_values"]))
-        grids.extend(_normalize_tensor_list(entry["image_grid_thw"]))
+        if (entry.get("pixel_values") is not None) != (
+            entry.get("image_grid_thw") is not None
+        ):
+            raise ValueError(
+                f"Row {row} must provide pixel_values and image_grid_thw together."
+            )
+        if (entry.get("pixel_values_videos") is not None) != (
+            entry.get("video_grid_thw") is not None
+        ):
+            raise ValueError(
+                f"Row {row} must provide pixel_values_videos and video_grid_thw together."
+            )
+        for key, value in entry.items():
+            if key == "mm_token_type_ids" or value is None:
+                continue
+            chunks = _normalize_tensor_list(value)
+            if chunks:
+                tensor_chunks.setdefault(key, []).extend(chunks)
 
     result: dict[str, torch.Tensor] = (
         {"mm_token_type_ids": token_types.to(device)} if token_types is not None else {}
     )
-    if not pixels:
-        return result
-    return {
-        **result,
-        "pixel_values": torch.cat(pixels, dim=0).to(device),
-        "image_grid_thw": torch.cat(grids, dim=0).to(device),
-    }
+    for key, chunks in tensor_chunks.items():
+        result[key] = torch.cat(chunks, dim=0).to(device)
+    return result
 
 
 def dense_token_inputs(batch: dict) -> dict:

@@ -19,7 +19,7 @@ import torch.distributed
 from megatron.core import parallel_state
 from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.training.training import unwrap_model
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -59,6 +59,7 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     compute_dp_staleness_metrics,
 )
+from rlinf.utils.multimodal import load_multimodal_processor
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -136,30 +137,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
         if self._mm_processor is None:
-            from transformers import AutoProcessor
-
-            model_path = (
-                OmegaConf.select(self.cfg, "actor.model.model_path", default=None)
-                or OmegaConf.select(
-                    self.cfg, "actor.tokenizer.tokenizer_model", default=None
-                )
-                or OmegaConf.select(self.cfg, "rollout.model.model_path", default=None)
-            )
-            if not model_path:
-                raise ValueError(
-                    "Cannot load multimodal AutoProcessor: none of "
-                    "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
-                    "rollout.model.model_path is configured."
-                )
-            trust_remote_code = bool(
-                OmegaConf.select(
-                    self.cfg, "actor.model.trust_remote_code", default=True
-                )
-            )
-            self._mm_processor = AutoProcessor.from_pretrained(
-                model_path,
-                trust_remote_code=trust_remote_code,
-            )
+            self._mm_processor = load_multimodal_processor(self.cfg)
         return self._mm_processor
 
     def _receive_rollout_result(

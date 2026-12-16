@@ -116,7 +116,6 @@ def balance_rollout_groups(
         else:
             outgoing[target].append((idx, result))
     payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
-    del outgoing
     device = (
         "cpu"
         if torch.distributed.get_backend(dp_group) == "gloo"

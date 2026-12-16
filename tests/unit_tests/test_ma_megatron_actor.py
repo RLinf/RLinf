@@ -4463,70 +4463,169 @@ def test_megatron_pp2_process_fwd_bwd_outputs_broadcasts_token_weighted_metrics(
 
 
 def test_ma_megatron_actor_multimodal_receive_and_ragged_dispatch(monkeypatch):
-    """MAMegatronActor accepts multimodal payloads and dispatches ragged inputs cleanly."""
-    pytest.importorskip("megatron.core")
-    from rlinf.hybrid_engines.megatron import utils as megatron_utils
+    """MAMegatronActor assembles multimodal deliveries and runs real ragged packing."""
+    pytest.importorskip("megatron.bridge")
+    import base64
+    import io
+
+    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+    from megatron.core.packed_seq_params import PackedSeqParams
+    from PIL import Image
+    from transformers import AutoProcessor
+
     from rlinf.hybrid_engines.megatron.multimodal_inputs import (
         build_ragged_model_inputs,
     )
     from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
 
+    class _FakeProcessor:
+        def __call__(
+            self, *, text, images=None, return_tensors="pt", padding=True, **kwargs
+        ):
+            del return_tensors, padding, kwargs
+            toks = [ord(ch) for ch in text[0]]
+            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
+            if images:
+                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
+                out["image_grid_thw"] = torch.tensor(
+                    [[1, 2, 2]] * len(images), dtype=torch.long
+                )
+                out["mm_token_type_ids"] = torch.tensor(
+                    [[1] + [0] * (len(toks) - 1)], dtype=torch.long
+                )
+            return out
+
+    load_calls: list[tuple[str, bool]] = []
+    fake_processor = _FakeProcessor()
+
+    def _fake_from_pretrained(path, *, trust_remote_code=True):
+        load_calls.append((path, trust_remote_code))
+        return fake_processor
+
+    monkeypatch.setattr(AutoProcessor, "from_pretrained", _fake_from_pretrained)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), color=(10, 20, 30)).save(buf, format="PNG")
+    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    mm_payload = GroupPayload(
+        group_id=9,
+        parts=[
+            PayloadPart(
+                group_id=9,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[],
+                output_ids=[201, 202],
+                logprobs=[-0.5, -0.25],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                delta_text="AB",
+                image_data=[img_b64],
+                output_text="ok",
+                prompt_tokens=2,
+            ),
+            PayloadPart(
+                group_id=9,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            ),
+        ],
+    )
+    payload_channel = _StubPayloadChannel("Payload", {9: mm_payload})
+    delivery = GroupDelivery(
+        group_id=9,
+        task_name="osworld",
+        payload_ref=PayloadRef(locator="channel://Payload", key=9),
+    )
+
     actor = MAMegatronActor.__new__(MAMegatronActor)
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},
-            "actor": {"model": {"model_path": "/tmp/fake-vlm"}},
+            "actor": {
+                "model": {
+                    "model_path": "/tmp/fake-vlm",
+                    "precision": "bf16",
+                    "trust_remote_code": False,
+                }
+            },
         }
     )
-    actor._payload_channels = None
+    actor._payload_channels = [payload_channel]
     actor._mm_processor = None
 
-    inline_mm = DynamicRolloutResult(
-        num_sequence=1,
-        group_size=1,
-        idx_to_traj=[0],
-        input_ids=[[1, 2, 3]],
-        prompt_lengths=[2],
-        response_lengths=[1],
-        is_end=[True],
-        rewards=[1.0],
-        multi_modal_inputs=[{"pixel_values": torch.ones(1, 3)}],
-    )
-    received = actor._receive_rollout_result(_LocalDeliveryChannel(inline_mm))
-    assert received is inline_mm
+    assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
+    assert isinstance(assembled, DynamicRolloutResult)
+    assert assembled.input_ids == [[65, 66, 201, 202]]
+    assert assembled.multi_modal_inputs is not None
+    assert assembled.multi_modal_inputs[0]["pixel_values"].shape == (1, 3)
+    assert assembled.multi_modal_inputs[0]["image_grid_thw"].tolist() == [[1, 2, 2]]
+    assert assembled.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [1, 0, 0, 0]
+    assert payload_channel.removed_keys == [(9, True)]
+    assert load_calls == [("/tmp/fake-vlm", False)]
+    # Repeated access reuses the cached processor.
+    assert actor._get_mm_processor() is fake_processor
+    assert len(load_calls) == 1
 
-    # Text-only ragged microbatch routes to prepare_ragged_model_inputs.
+    # Real TP=2, CP=2 packing alignment (alignment = tp * cp * 2 = 8).
+    _parallel_groups(monkeypatch, tp=2, cp=2, rank=0)
+
+    # Text-only ragged microbatch routes through real prepare_ragged_model_inputs.
     text_rows = [torch.tensor([1, 2, 3]), torch.tensor([4, 5])]
-    sentinel_params = object()
-    monkeypatch.setattr(
-        megatron_utils,
-        "prepare_ragged_model_inputs",
-        lambda rows, model: (
-            torch.tensor([[1, 2, 3, 4, 5]]),
-            None,
-            torch.tensor([[0, 1, 2, 0, 1]]),
-            sentinel_params,
-        ),
-    )
+    plain_model = torch.nn.Linear(2, 2)
     text_inputs = build_ragged_model_inputs(
-        {"input_ids": text_rows}, torch.nn.Linear(2, 2), text_rows
+        {"input_ids": text_rows}, plain_model, text_rows
     )
-    assert text_inputs["packed_seq_params"] is sentinel_params
+    assert isinstance(text_inputs["packed_seq_params"], PackedSeqParams)
+    assert text_inputs["position_ids"] is not None
     assert "pixel_values" not in text_inputs
 
-    # Multimodal microbatch with aligned mm_token_type_ids routes through Bridge VLM path.
-    class _FakeBridgeVLM(torch.nn.Module):
+    # Non-Bridge model rejects multimodal microbatches.
+    with pytest.raises(ValueError, match="Megatron-Bridge Qwen3VLModel"):
+        build_ragged_model_inputs(
+            {
+                "input_ids": text_rows,
+                "multi_modal_inputs": [
+                    {"mm_token_type_ids": torch.zeros(3, dtype=torch.uint8)},
+                    None,
+                ],
+            },
+            plain_model,
+            text_rows,
+        )
+
+    class _FakeBridgeVLM(Qwen3VLModel):
         image_token_id = 99
+        video_token_id = 97
         vision_start_token_id = 98
 
-    fake_vlm = _FakeBridgeVLM()
-    monkeypatch.setattr(megatron_utils, "model_packs_inputs", lambda model: True)
-    monkeypatch.setattr(
-        megatron_utils,
-        "prepare_full_model_inputs",
-        lambda raw_ids, raw_mask: (raw_ids, raw_mask, sentinel_params),
-    )
-    mm_rows = [torch.tensor([1, 98, 99, 99, 2]), torch.tensor([3, 4])]
+    fake_vlm = _FakeBridgeVLM.__new__(_FakeBridgeVLM)
+
+    # Mixed image + text-only mm_token_type_ids + None microbatch with TP/CP alignment.
+    mm_rows = [
+        torch.tensor([1, 98, 99, 99, 2]),
+        torch.tensor([3, 4, 5]),
+        torch.tensor([6, 7]),
+    ]
     mm_batch = {
         "input_ids": mm_rows,
         "multi_modal_inputs": [
@@ -4535,31 +4634,79 @@ def test_ma_megatron_actor_multimodal_receive_and_ragged_dispatch(monkeypatch):
                 "image_grid_thw": torch.tensor([[1, 2, 2]]),
                 "mm_token_type_ids": torch.tensor([0, 0, 1, 1, 0], dtype=torch.uint8),
             },
+            {
+                "mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8),
+            },
             None,
         ],
     }
     mm_inputs = build_ragged_model_inputs(mm_batch, fake_vlm, mm_rows)
-    assert mm_inputs["packed_seq_params"] is sentinel_params
+    assert isinstance(mm_inputs["packed_seq_params"], PackedSeqParams)
+    assert mm_inputs["input_ids"].shape == (3, 8)
+    assert mm_inputs["attention_mask"].shape == (3, 8)
     assert mm_inputs["pixel_values"].shape == (2, 4)
     assert mm_inputs["image_grid_thw"].shape == (1, 3)
-    assert mm_inputs["mm_token_type_ids"].shape == (2, 5)
-    assert mm_inputs["mm_token_type_ids"][0].tolist() == [0, 0, 1, 1, 0]
-    assert mm_inputs["mm_token_type_ids"][1].tolist() == [0, 0, 0, 0, 0]
+    assert mm_inputs["mm_token_type_ids"].shape == (3, 8)
+    assert mm_inputs["mm_token_type_ids"][0].tolist() == [0, 0, 1, 1, 0, 0, 0, 0]
+    assert mm_inputs["mm_token_type_ids"][1].tolist() == [0] * 8
+    assert mm_inputs["mm_token_type_ids"][2].tolist() == [0] * 8
+    assert mm_inputs["packed_seq_params"].cu_seqlens_q.tolist() == [0, 8, 16, 24]
 
-    # Literal visual special token outside real image spans is rejected.
-    bad_rows = [torch.tensor([1, 99, 2])]
-    bad_batch = {
-        "input_ids": bad_rows,
-        "multi_modal_inputs": [
-            {
-                "pixel_values": torch.ones(1, 4),
-                "image_grid_thw": torch.tensor([[1, 1, 1]]),
-                "mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8),
-            }
-        ],
-    }
-    with pytest.raises(ValueError, match="literal visual special token"):
-        build_ragged_model_inputs(bad_batch, fake_vlm, bad_rows)
+    # Text-only microbatch carrying mm_token_type_ids (no vision tensors) succeeds.
+    text_mm_rows = [torch.tensor([10, 11, 12])]
+    text_mm_inputs = build_ragged_model_inputs(
+        {
+            "input_ids": text_mm_rows,
+            "multi_modal_inputs": [
+                {"mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8)}
+            ],
+        },
+        fake_vlm,
+        text_mm_rows,
+    )
+    assert "pixel_values" not in text_mm_inputs
+    assert text_mm_inputs["mm_token_type_ids"].shape == (1, 8)
+    assert text_mm_inputs["mm_token_type_ids"][0].tolist() == [0] * 8
+
+    # Image + video microbatch preserves video tensors alongside image tensors.
+    vid_rows = [torch.tensor([1, 98, 97, 97, 2]), torch.tensor([3, 98, 99, 4])]
+    vid_inputs = build_ragged_model_inputs(
+        {
+            "input_ids": vid_rows,
+            "multi_modal_inputs": [
+                {
+                    "pixel_values_videos": torch.full((2, 4), 2.0),
+                    "video_grid_thw": torch.tensor([[2, 2, 2]]),
+                    "mm_token_type_ids": torch.tensor(
+                        [0, 0, 2, 2, 0], dtype=torch.uint8
+                    ),
+                },
+                {
+                    "pixel_values": torch.ones(1, 4),
+                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                    "mm_token_type_ids": torch.tensor([0, 0, 1, 0], dtype=torch.uint8),
+                },
+            ],
+        },
+        fake_vlm,
+        vid_rows,
+    )
+    assert vid_inputs["pixel_values"].shape == (1, 4)
+    assert vid_inputs["image_grid_thw"].tolist() == [[1, 2, 2]]
+    assert vid_inputs["pixel_values_videos"].shape == (2, 4)
+    assert vid_inputs["video_grid_thw"].tolist() == [[2, 2, 2]]
+
+    # Literal image/video/vision_start special tokens outside real spans are rejected.
+    for stray_tokens in ([1, 99, 2], [1, 97, 2], [1, 98, 2]):
+        bad_rows = [torch.tensor(stray_tokens)]
+        bad_batch = {
+            "input_ids": bad_rows,
+            "multi_modal_inputs": [
+                {"mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8)}
+            ],
+        }
+        with pytest.raises(ValueError, match="literal visual special token"):
+            build_ragged_model_inputs(bad_batch, fake_vlm, bad_rows)
 
 
 def test_build_transformer_config_validates_mcore_customization_and_attention_backend(
