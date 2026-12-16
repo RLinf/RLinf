@@ -103,8 +103,9 @@ class EnvClient(Generic[EnvT]):
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
 
-        To launch and manage an out-of-process :class:`EnvServer` automatically,
-        use :meth:`EnvClient.launch`.
+        To launch and manage a local :class:`EnvServer` automatically
+        (in-process on the current interpreter or isolated when ``dir`` provides
+        a separate venv), use :meth:`EnvClient.launch`.
         """
         if isinstance(endpoint, str):
             seed_urls = [endpoint.rstrip("/")] if endpoint.strip() else []
@@ -148,7 +149,7 @@ class EnvClient(Generic[EnvT]):
         timeout_s: float,
         heartbeat_interval_s: float,
         managed_server: EnvServer | None,
-        shared_clients: dict[str, HTTPClient] | None,
+        shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] | None,
         root_owner: bool,
         root_client: EnvClient[Any] | None,
         slot_table: list[dict[str, Any]] | None,

@@ -104,7 +104,7 @@ The table below shows how slots map across two nodes with ``pipeline_stage_num: 
 Drive Environments Directly From Python
 ---------------------------------------
 
-You can launch a managed out-of-process server or connect to a resident URL from standalone Python scripts—including environments without PyTorch or Ray:
+You can launch a local server (in-process on the current interpreter, or in an isolated child process when ``--dir`` provides a separate virtual environment) or connect to a resident URL from standalone Python scripts—including environments without PyTorch or Ray:
 
 .. code-block:: python
 
@@ -121,7 +121,7 @@ You can launch a managed out-of-process server or connect to a resident URL from
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-When the client exits the ``with`` block, it releases its lease and shuts down the server process automatically.
+When the client exits the ``with`` block, it releases its lease and shuts down the managed server automatically.
 
 Caveats
 -------

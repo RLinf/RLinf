@@ -2822,6 +2822,10 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
     class _RecordingTaskSandbox(LocalWorkspaceSandbox):
         name = "recording_task_sb"
 
+        def requires_task_start(self, manifest=None) -> bool:
+            del manifest
+            return True
+
         @classmethod
         def probe(cls):
             return SandboxCapabilities(
@@ -2922,6 +2926,12 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
                 ]
 
         # F8b: warm_size > 0 with templated container image does not crash start()
+        # (stub host CLI detection so the test is independent of Docker/Podman in PATH).
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
         tpl_manifest = EnvManifest(
             name="templated_img_env",
             mode="session",
@@ -2935,6 +2945,23 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
             warm_size=1,
         ) as srv:
             assert len(srv._warm_sandboxes) == 0
+
+        # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
+        # and recycle back into the warm pool on release.
+        warm_manifest = EnvManifest(
+            name="warm_venv_env", mode="session", sandbox="venv"
+        )
+        async with EnvServer.from_manifest(
+            warm_manifest, num_envs=2, sandbox=VenvSandbox(), warm_size=2
+        ) as srv:
+            assert len(srv._warm_sandboxes) == 2
+            async with srv.client() as c:
+                _, info1 = await c.reset(options={"instruction": "solve task 1"})
+                assert len(srv._warm_sandboxes) == 1
+                _, info2 = await c.reset(options={"instruction": "solve task 2"})
+                assert info2["workdir"] == info1["workdir"]
+                assert len(srv._warm_sandboxes) == 1
+            assert len(srv._warm_sandboxes) == 2
 
     asyncio.run(_run_async_checks())
 

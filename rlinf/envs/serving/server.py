@@ -693,25 +693,30 @@ class EnvServer:
         await inst.start(self._manifest, lease_spec)
         return inst
 
+    @property
+    def _sandbox_requires_task_start(self) -> bool:
+        return self._sandbox_blueprint.requires_task_start(self._manifest)
+
     async def _acquire_sandbox(
         self,
         *,
         lease_id: str,
         task: dict[str, Any] | None = None,
     ) -> Sandbox:
-        if self._warm_sandboxes and not task:
-            sb = self._warm_sandboxes.pop()
-            if await sb.health():
-                return sb
-            with contextlib.suppress(Exception):
-                await sb.close()
+        if not self._sandbox_requires_task_start:
+            while self._warm_sandboxes:
+                sb = self._warm_sandboxes.pop()
+                if await sb.health():
+                    return sb
+                with contextlib.suppress(Exception):
+                    await sb.close()
         return await self._create_sandbox_instance(lease_id=lease_id, task=task)
 
     async def _fill_warm_pool(self, target: int) -> int:
         if (
             self._is_vector_mode
             or self._resolve_factory() is not None
-            or self._sandbox_blueprint.requires_task_start(self._manifest)
+            or self._sandbox_requires_task_start
         ):
             return 0
         created = 0
@@ -907,7 +912,6 @@ class EnvServer:
         Marks ``slot.releasing = True`` whenever async teardown work is returned so
         no new lease can claim the slot until :meth:`_run_slot_teardown` finishes.
         """
-        had_task = bool(slot.sandbox_task)
         was_forked = slot.is_forked
         slot.owner_lease_id = None
         slot.step_count = 0
@@ -930,10 +934,7 @@ class EnvServer:
         sb = slot.sandbox
         slot.sandbox = None
         can_recycle = (
-            allow_recycle
-            and not was_forked
-            and not had_task
-            and not self._sandbox_blueprint.requires_task_start(self._manifest)
+            allow_recycle and not was_forked and not self._sandbox_requires_task_start
         )
         if env_to_hold is None and env_to_close is None and sb is None:
             return None
@@ -1356,7 +1357,9 @@ class EnvServer:
                         existing_sb_task = slot.sandbox_task
 
                     replace_sb = (
-                        existing_sb is not None and (existing_sb_task or {}) != req_task
+                        existing_sb is not None
+                        and self._sandbox_requires_task_start
+                        and (existing_sb_task or {}) != req_task
                     )
                     (
                         env_obj,
@@ -2090,43 +2093,20 @@ class EnvServer:
     def _is_in_process_local(self) -> bool:
         """Return True when this server hosts slots directly on the caller's event loop."""
         http = self._http_server
-        if (
-            http is None
-            or self._closed
-            or self._cluster is not None
-            or self._isolated_proc is not None
-        ):
-            return False
-        try:
-            return http._loop is asyncio.get_running_loop()
-        except RuntimeError:
-            return False
+        return (
+            http is not None
+            and not self._closed
+            and self._cluster is None
+            and self._isolated_proc is None
+            and http.is_on_current_loop()
+        )
 
     async def _dispatch_local(self, method: str, path: str, payload: Any = None) -> Any:
         """Invoke a registered HTTPServer route directly in-process without serialization."""
-        from aiohttp import web
-
         http = self._http_server
         if http is None or self._closed:
             raise RPCError(503, "EnvServer is not running.")
-        clean_path, params = http._split_path_and_query(path)
-        handler, route_params = http._resolve_route(method.upper(), clean_path, params)
-        if handler is None:
-            raise RPCError(404, f"Unknown route {method.upper()} {clean_path!r}.")
-        try:
-            result = await handler(payload, route_params)
-        except RPCError:
-            raise
-        except web.HTTPException as exc:
-            raise RPCError(int(exc.status), str(exc.text or exc.reason)) from exc
-        except Exception as exc:
-            raise RPCError(500, str(exc)) from exc
-        envelope = http._response_to_rpc_envelope(result)
-        if "__err__" in envelope:
-            raise RPCError(
-                int(envelope.get("__status__", 500)), str(envelope["__err__"])
-            )
-        return envelope["__ok__"]
+        return await http.dispatch_local(method, path, payload)
 
     def write_launch_spec(
         self,
