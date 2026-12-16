@@ -485,7 +485,7 @@ class EnvCLI:
                             [
                                 target_py,
                                 "-m",
-                                "rlinf.envs.server",
+                                "rlinf.envs.serving.process",
                                 "--spec-file",
                                 str(spec_path),
                             ],

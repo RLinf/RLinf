@@ -1677,7 +1677,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
     from rlinf.cli.launcher import VenvResolver
     from rlinf.envs.env import EnvPhase
     from rlinf.envs.install.installer import EnvInstaller
-    from rlinf.envs.server import _EnvInspector
+    from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.scheduler import Worker
 
     # 1. @register_env with image= and command= always works as a class decorator (F8).
@@ -1894,7 +1894,13 @@ def test_from_yaml_embodied_recipes_and_spec_file_serve_entrypoint(
         unlink_spec=True,
     )
     proc = subprocess.Popen(
-        [sys.executable, "-m", "rlinf.envs.server", "--spec-file", str(spec_path)],
+        [
+            sys.executable,
+            "-m",
+            "rlinf.envs.serving.process",
+            "--spec-file",
+            str(spec_path),
+        ],
         env=srv.build_subprocess_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -2241,7 +2247,8 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_
     tmp_path: Path,
 ):
     from rlinf.envs import get_env_cls
-    from rlinf.envs.server import _atomic_write_json, _EnvInspector
+    from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.envs.serving.process import _atomic_write_json
     from rlinf.envs.sim.maniskill.maniskill_offload_env import ManiskillOffloadEnv
     from rlinf.robotics.discovery.registry import RobotInfo
     from rlinf.scheduler.hardware import AcceleratorType, HardwareInfo
@@ -2336,7 +2343,7 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
 ):
     from types import SimpleNamespace
 
-    from rlinf.envs._cluster import EnvServerShardWorker
+    from rlinf.envs.serving.cluster import EnvServerShardWorker
 
     # 1. TTL expiry on a wedged physical slot runs hold() out-of-band without deadlocking
     #    unrelated slots or /stop (F3).

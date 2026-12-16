@@ -45,14 +45,10 @@ from typing import Any, Generic, TypeVar
 from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from .env import EnvPhase, EvalResult, ShardConfig
-from .sandbox import ExecResult, Sandbox
-from .server import (
-    RESERVED_CLIENT_NAMES,
-    STOPPED_HTTP_STATUS,
-    EnvServer,
-    _EnvInspector,
-)
+from ..env import EnvPhase, EvalResult, ShardConfig
+from ..sandbox import ExecResult, Sandbox
+from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
+from .server import EnvServer
 
 logger = logging.getLogger(__name__)
 

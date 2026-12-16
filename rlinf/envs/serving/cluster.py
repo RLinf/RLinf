@@ -29,8 +29,8 @@ from typing import Any
 from rlinf.scheduler import Worker
 from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
-from .install.manifest import EnvManifest
-from .sandbox import SandboxRegistry
+from ..install.manifest import EnvManifest
+from ..sandbox import SandboxRegistry
 
 
 class EnvServerShardWorker(Worker):
@@ -45,8 +45,9 @@ class EnvServerShardWorker(Worker):
 
     def start_shard(self) -> dict[str, Any]:
         """Start the local :class:`EnvServer` shard and return its slot descriptors."""
-        from .env import ShardConfig
-        from .server import EnvServer, _EnvInspector
+        from ..env import ShardConfig
+        from .inspector import _EnvInspector
+        from .server import EnvServer
 
         spec = dict(self._shard_spec)
         slots_per_shard = int(spec["num_slots"])

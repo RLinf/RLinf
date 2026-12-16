@@ -28,7 +28,6 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 install_robosuite_egl_device_shim()
 
 if TYPE_CHECKING:
-    from .client import EnvClient, SyncEnvClient
     from .env import Env, EnvPhase, EvalResult, ShardConfig, VectorEnv
     from .install import (
         EnvInstaller,
@@ -41,7 +40,6 @@ if TYPE_CHECKING:
         ResourceSpec,
         VerifyReport,
     )
-    from .openenv import OpenEnvAdapter, OpenEnvState, ToolResult, ToolSchema
     from .registry import EnvRegistry, register_env
     from .sandbox import (
         ArtifactRef,
@@ -57,7 +55,15 @@ if TYPE_CHECKING:
         SandboxRegistry,
         VenvSandbox,
     )
-    from .server import EnvServer
+    from .serving import (
+        EnvClient,
+        EnvServer,
+        OpenEnvAdapter,
+        OpenEnvState,
+        SyncEnvClient,
+        ToolResult,
+        ToolSchema,
+    )
 
 
 class SupportedEnvType(Enum):
@@ -272,14 +278,14 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ShardConfig": ".env",
     "VectorEnv": ".env",
     # server & client
-    "EnvClient": ".client",
-    "EnvServer": ".server",
-    "SyncEnvClient": ".client",
+    "EnvClient": ".serving.client",
+    "EnvServer": ".serving.server",
+    "SyncEnvClient": ".serving.client",
     # openenv
-    "OpenEnvAdapter": ".openenv",
-    "OpenEnvState": ".openenv",
-    "ToolResult": ".openenv",
-    "ToolSchema": ".openenv",
+    "OpenEnvAdapter": ".serving.openenv",
+    "OpenEnvState": ".serving.openenv",
+    "ToolResult": ".serving.openenv",
+    "ToolSchema": ".serving.openenv",
     # registry
     "EnvRegistry": ".registry",
     "register_env": ".registry",

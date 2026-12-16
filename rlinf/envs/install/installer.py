@@ -172,7 +172,7 @@ class EnvInstaller:
         candidate = Path(target).expanduser()
         if candidate.is_file():
             if candidate.name == "openenv.yaml":
-                from ..openenv import OpenEnvAdapter
+                from ..serving.openenv import OpenEnvAdapter
 
                 return OpenEnvAdapter.parse_yaml(candidate)
             return EnvManifest.from_yaml(candidate)
@@ -180,7 +180,7 @@ class EnvInstaller:
             if (candidate / "manifest.yaml").is_file():
                 return EnvManifest.from_yaml(candidate / "manifest.yaml")
             if (candidate / "openenv.yaml").is_file():
-                from ..openenv import OpenEnvAdapter
+                from ..serving.openenv import OpenEnvAdapter
 
                 return OpenEnvAdapter.parse_yaml(candidate / "openenv.yaml")
         return EnvRegistry.get(str(target), env_dir=self.env_dir)

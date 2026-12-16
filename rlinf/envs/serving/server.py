@@ -32,45 +32,44 @@ and zero ``ray`` required for single-node use):
 
 from __future__ import annotations
 
-import argparse
 import asyncio
 import contextlib
 import copy
-import dataclasses
 import inspect
 import json
 import logging
-import os
-import re
-import signal
-import subprocess
 import sys
-import tempfile
-import threading
 import time
 import uuid
-from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-import yaml
-
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from .env import Env, EnvPhase, EvalResult, ShardConfig, VectorEnv
-from .install.manifest import EnvManifest
-from .registry import EnvRegistry
-from .sandbox import (
+from ..env import EnvPhase, EvalResult, ShardConfig, VectorEnv
+from ..install.manifest import EnvManifest
+from ..registry import EnvRegistry
+from ..sandbox import (
     LeaseSpec,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
     VenvSandbox,
+)
+from .inspector import (
+    STOPPED_HTTP_STATUS,
+    _EnvInspector,
+    _YamlConfigLoader,
+)
+from .process import (
+    IsolatedVenvProcess,
+    build_isolated_subprocess_env,
+    serialize_manifest_for_remote,
 )
 
 if TYPE_CHECKING:
@@ -78,25 +77,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
-# server event loop stays alive and EnvClient can re-raise KeyboardInterrupt.
-STOPPED_HTTP_STATUS: int = 499
 _RELEASING_LEASE_SENTINEL: str = "__releasing__"
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Publish ``payload`` to ``path`` atomically via a sibling temp file + ``os.replace``."""
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}-", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(json.dumps(payload))
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
 
 
 async def _await_or_interrupt(awaitable: Any) -> Any:
@@ -108,622 +89,6 @@ async def _await_or_interrupt(awaitable: Any) -> Any:
             STOPPED_HTTP_STATUS,
             str(exc) or "Environment operation interrupted by cooperative stop.",
         ) from None
-
-
-# Names belonging to EnvClient's own control/data contract; never forwarded via /rpc.
-RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
-    {
-        "async_client",
-        "cancel_group",
-        "chunk_step",
-        "close",
-        "close_slot",
-        "connect",
-        "device",
-        "endpoints",
-        "evaluate",
-        "exec",
-        "fork",
-        "get_file",
-        "health",
-        "is_start",
-        "launch",
-        "lease_id",
-        "methods",
-        "num_envs",
-        "pause",
-        "prefetch",
-        "put_file",
-        "release",
-        "reset",
-        "resume",
-        "slot",
-        "slot_id",
-        "slots",
-        "spec",
-        "step",
-        "stop",
-        "supports_cooperative_stop",
-        "sync",
-        "url",
-    }
-)
-
-
-# Gymnasium in-process wrapper introspection methods return or mutate live Python
-# objects and must never be exposed over the zero-pickle RPC boundary.
-_GYM_WRAPPER_INTROSPECTION_METHODS: frozenset[str] = frozenset(
-    {"get_wrapper_attr", "has_wrapper_attr", "set_wrapper_attr"}
-)
-
-
-class _EnvInspector:
-    """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
-
-    EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS
-    )
-
-    @staticmethod
-    def sanitize_env_name(raw: str | None) -> str:
-        """Normalize an inferred class or callable name to a valid ``EnvManifest.name``."""
-        if not raw:
-            return "custom_env"
-        cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).lstrip("._-")
-        cleaned = cleaned.replace("..", "_")[:128]
-        return cleaned if cleaned and cleaned[0].isalnum() else "custom_env"
-
-    @staticmethod
-    def _own_attr(obj: Any, name: str) -> tuple[bool, Any]:
-        """Look up ``name`` on ``obj`` without invoking ``gym.Wrapper.__getattr__``."""
-        try:
-            obj_dict = object.__getattribute__(obj, "__dict__")
-        except AttributeError:
-            obj_dict = {}
-        if name in obj_dict:
-            return True, obj_dict[name]
-        for cls in type(obj).__mro__:
-            if cls is object:
-                continue
-            if name in cls.__dict__:
-                attr = cls.__dict__[name]
-                if isinstance(attr, property):
-                    return True, attr.fget(obj) if attr.fget is not None else None
-                return True, attr
-        return False, None
-
-    @classmethod
-    def walk_chain(cls, obj: Any):
-        """Yield ``obj`` followed by each wrapped ``.env`` object without cycles."""
-        seen: set[int] = set()
-        cur = obj
-        while cur is not None and id(cur) not in seen:
-            seen.add(id(cur))
-            yield cur
-            found, inner = cls._own_attr(cur, "env")
-            cur = inner if found else None
-
-    @staticmethod
-    def normalize_device(device: Any) -> Any:
-        """Normalize bare integer accelerator indices to ``<device_type>:<index>``."""
-        if device is None:
-            return None
-        if isinstance(device, int) and not isinstance(device, bool):
-            from rlinf.scheduler.worker.worker import Worker
-
-            if (
-                Worker.torch_platform is not None
-                and Worker.torch_platform.is_available()
-                and Worker.torch_device_type
-            ):
-                return f"{Worker.torch_device_type}:{device}"
-            raise ValueError(
-                f"Cannot resolve integer device index {device} without an active "
-                f"accelerator platform; pass an explicit device string (e.g. 'cpu')."
-            )
-        return device
-
-    @staticmethod
-    def set_thread_device(device: Any) -> None:
-        """Bind the slot affinity thread to ``device`` when PyTorch is already loaded."""
-        if device is None or "torch" not in sys.modules:
-            return
-        torch_mod = sys.modules["torch"]
-        try:
-            dev = torch_mod.device(device)
-        except Exception:
-            return
-        if dev.type == "cpu" or dev.index is None:
-            return
-        platform = getattr(torch_mod, dev.type, None)
-        set_dev = getattr(platform, "set_device", None)
-        if callable(set_dev):
-            with contextlib.suppress(Exception):
-                set_dev(dev.index)
-
-    @classmethod
-    def collect_class_methods(cls, cls_obj: type[Any]) -> set[str]:
-        """Collect public callable method names declared on ``cls_obj`` and its bases."""
-        methods: set[str] = set()
-        for base in cls_obj.__mro__:
-            if base is object:
-                continue
-            for name, attr in vars(base).items():
-                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
-                    continue
-                if isinstance(attr, property):
-                    continue
-                if isinstance(attr, (classmethod, staticmethod)) or callable(attr):
-                    methods.add(name)
-        return methods
-
-    @classmethod
-    def collect_methods(cls, env_obj: Any) -> set[str]:
-        """Collect public callable method names along ``env_obj`` and its wrapper chain."""
-        methods: set[str] = set()
-        for target in cls.walk_chain(env_obj):
-            methods.update(cls.collect_class_methods(type(target)))
-            try:
-                target_dict = object.__getattribute__(target, "__dict__")
-            except AttributeError:
-                target_dict = {}
-            for name, val in target_dict.items():
-                if name.startswith("_") or name in cls.EXCLUDED_RPC_METHODS:
-                    continue
-                if callable(val):
-                    methods.add(name)
-        return methods
-
-    @classmethod
-    def resolve_method(
-        cls, env_obj: Any, method_name: str
-    ) -> Callable[..., Any] | None:
-        """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
-        for target in cls.walk_chain(env_obj):
-            for base in type(target).__mro__:
-                if base is object:
-                    continue
-                if method_name in vars(base):
-                    if isinstance(vars(base)[method_name], property):
-                        break
-                    attr = getattr(target, method_name, None)
-                    if callable(attr):
-                        return attr
-                    break
-            try:
-                target_dict = object.__getattribute__(target, "__dict__")
-            except AttributeError:
-                target_dict = {}
-            if method_name in target_dict:
-                val = target_dict[method_name]
-                if callable(val):
-                    return val
-        return None
-
-    @classmethod
-    def extract_static_meta(
-        cls, env_obj: Any, *, default_num_envs: int
-    ) -> dict[str, Any]:
-        """Extract read-only metadata cached once on ``GET /health``."""
-        meta: dict[str, Any] = {
-            "num_envs": default_num_envs,
-            "device": None,
-            "supports_cooperative_stop": False,
-            "spec": {},
-        }
-        chain = list(cls.walk_chain(env_obj))
-        for target in chain:
-            found, num_envs_val = cls._own_attr(target, "num_envs")
-            if (
-                found
-                and isinstance(num_envs_val, int)
-                and not isinstance(num_envs_val, bool)
-            ):
-                meta["num_envs"] = num_envs_val
-                break
-        for target in chain:
-            found, dev_val = cls._own_attr(target, "device")
-            if found and dev_val is not None:
-                meta["device"] = str(dev_val)
-                break
-        for target in chain:
-            found, coop_val = cls._own_attr(target, "supports_cooperative_stop")
-            if found and isinstance(coop_val, bool):
-                meta["supports_cooperative_stop"] = coop_val
-                break
-        spec_fn = cls.resolve_method(env_obj, "spec")
-        if callable(spec_fn):
-            raw_spec = spec_fn()
-            if isinstance(raw_spec, Mapping):
-                meta["spec"] = dict(raw_spec)
-        return meta
-
-    @staticmethod
-    def filter_reset_kwargs(
-        reset_fn: Callable[..., Any],
-        *,
-        seed: Any,
-        options: Any,
-        env_ids: Any,
-        extra_kwargs: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Filter reset kwargs against ``reset_fn``'s signature (shared by sync/async)."""
-        try:
-            sig = inspect.signature(reset_fn)
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            accepted = set(sig.parameters.keys())
-        except (TypeError, ValueError):
-            has_var_kw = True
-            accepted = set()
-        call_kw: dict[str, Any] = {}
-        if seed is not None and (has_var_kw or "seed" in accepted):
-            call_kw["seed"] = seed
-        if options is not None and (has_var_kw or "options" in accepted):
-            call_kw["options"] = options
-        if env_ids is not None and (has_var_kw or "env_ids" in accepted):
-            call_kw["env_ids"] = env_ids
-        for k, v in extra_kwargs.items():
-            if has_var_kw or k in accepted:
-                call_kw[k] = v
-        return call_kw
-
-    @staticmethod
-    def instantiate(
-        factory: Callable[..., Any],
-        *,
-        is_vector_mode: bool,
-        env_cfg: Any,
-        num_envs: int,
-        seed_offset: int,
-        total_num_processes: int,
-        worker_info: Any,
-        sandbox: Sandbox | None,
-    ) -> Any:
-        """Construct one environment instance according to its explicit mode contract."""
-        try:
-            sig = inspect.signature(factory)
-        except (TypeError, ValueError):
-            return factory()
-
-        params = sig.parameters
-        has_var_kw = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-
-        if not is_vector_mode:
-            if sandbox is not None and (has_var_kw or "sandbox" in params):
-                return factory(sandbox=sandbox)
-            return factory()
-
-        vector_args: dict[str, Any] = {
-            "cfg": env_cfg,
-            "num_envs": num_envs,
-            "seed_offset": seed_offset,
-            "total_num_processes": total_num_processes,
-            "worker_info": worker_info,
-        }
-        kwargs: dict[str, Any] = {}
-        for key, val in vector_args.items():
-            if key in params:
-                param = params[key]
-                if val is not None or param.default is inspect.Parameter.empty:
-                    kwargs[key] = val
-            elif has_var_kw and val is not None:
-                kwargs[key] = val
-        return factory(**kwargs)
-
-    @classmethod
-    def apply_wrappers(
-        cls,
-        env: Any,
-        *,
-        wrapper_cfg: Mapping[str, Any] | None,
-        num_envs: int,
-    ) -> Any:
-        """Apply server-side wrappers (``InsertDelay``, ``RecordVideo``, ``CollectEpisode``)."""
-        if not wrapper_cfg:
-            return env
-
-        delay_sampler = wrapper_cfg.get("delay_sampler")
-        if delay_sampler:
-            from .wrappers import InsertDelay
-
-            env = InsertDelay(env, cls.to_cfg_obj(delay_sampler))
-
-        video_cfg = wrapper_cfg.get("video_cfg")
-        if video_cfg and cls.cfg_get(video_cfg, "save_video", False):
-            from .wrappers import RecordVideo
-
-            env = RecordVideo(
-                env,
-                cls.to_cfg_obj(video_cfg),
-                video_sub_dir=wrapper_cfg.get("video_sub_dir"),
-            )
-
-        data_collection = wrapper_cfg.get("data_collection")
-        if data_collection and cls.cfg_get(data_collection, "enabled", False):
-            from .wrappers import CollectEpisode
-
-            dc = cls.to_cfg_obj(data_collection)
-            env = CollectEpisode(
-                env,
-                save_dir=cls.cfg_get(dc, "save_dir"),
-                rank=int(wrapper_cfg.get("rank", 0)),
-                num_envs=num_envs,
-                export_format=cls.cfg_get(dc, "export_format", "pickle_episode"),
-                robot_type=cls.cfg_get(dc, "robot_type", "panda"),
-                fps=cls.cfg_get(dc, "fps", 10),
-                only_success=cls.cfg_get(dc, "only_success", False),
-                finalize_interval=cls.cfg_get(dc, "finalize_interval", 100),
-                resume=bool(cls.cfg_get(dc, "resume", False)),
-                streaming=cls.cfg_get(dc, "streaming", False),
-            )
-        return env
-
-    @classmethod
-    def is_physical(cls, env_obj: Any) -> bool:
-        return any(
-            isinstance(target, Env) and target.physical
-            for target in cls.walk_chain(env_obj)
-        )
-
-    @staticmethod
-    def cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-        if isinstance(cfg, Mapping):
-            return cfg.get(key, default)
-        return getattr(cfg, key, default)
-
-    @staticmethod
-    def to_cfg_obj(value: Any) -> Any:
-        """Convert plain dicts into OmegaConf DictConfig when OmegaConf is installed."""
-        if not isinstance(value, Mapping):
-            return value
-        try:
-            from omegaconf import OmegaConf
-
-            return OmegaConf.create(dict(value))
-        except ImportError:
-            return dict(value)
-
-    @classmethod
-    def to_plain_data(cls, value: Any) -> Any:
-        """Convert OmegaConf containers and Paths into JSON-serializable structures."""
-        if value is None or isinstance(value, (bool, int, float, str)):
-            return value
-        try:
-            from omegaconf import OmegaConf
-
-            if OmegaConf.is_config(value):
-                return OmegaConf.to_container(value, resolve=True)
-        except ImportError:
-            pass
-        if isinstance(value, Mapping):
-            return {str(k): cls.to_plain_data(v) for k, v in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [cls.to_plain_data(v) for v in value]
-        if isinstance(value, Path):
-            return str(value)
-        return value
-
-    @staticmethod
-    def serialize_worker_info(worker_info: Any) -> dict[str, Any] | None:
-        if worker_info is None:
-            return None
-        if isinstance(worker_info, Mapping):
-            return dict(worker_info)
-        if dataclasses.is_dataclass(worker_info) and not isinstance(worker_info, type):
-            out: dict[str, Any] = {}
-            for f in dataclasses.fields(worker_info):
-                val = getattr(worker_info, f.name)
-                if f.name == "hardware_infos":
-                    if not val:
-                        out[f.name] = []
-                        continue
-                    from rlinf.scheduler.hardware.hardware import HardwareInfo
-
-                    serialized_hw: list[Any] = []
-                    for item in val:
-                        if (
-                            isinstance(item, HardwareInfo)
-                            and type(item) is not HardwareInfo
-                        ):
-                            raise RuntimeError(
-                                f"Isolated subprocess EnvServer cannot serialize "
-                                f"{type(item).__name__} in worker_info.hardware_infos; "
-                                "run real-world hardware envs in the worker's own Python "
-                                "environment or via a resident server."
-                            )
-                        if dataclasses.is_dataclass(item) and not isinstance(
-                            item, type
-                        ):
-                            serialized_hw.append(dataclasses.asdict(item))
-                        elif isinstance(item, Mapping):
-                            serialized_hw.append(dict(item))
-                        else:
-                            raise RuntimeError(
-                                f"Isolated subprocess EnvServer cannot serialize "
-                                f"{type(item).__name__} in worker_info.hardware_infos."
-                            )
-                    out[f.name] = serialized_hw
-                    continue
-                if isinstance(val, (bool, int, float, str, type(None))):
-                    out[f.name] = val
-                elif isinstance(val, (list, tuple, dict)):
-                    try:
-                        json.dumps(val)
-                        out[f.name] = val
-                    except TypeError:
-                        pass
-            return out
-        return None
-
-
-class _YamlConfigLoader:
-    """Scoped Hydra/YAML loader resolving only the slices owned by :class:`EnvServer`."""
-
-    @staticmethod
-    @contextlib.contextmanager
-    def _repo_path_env(yaml_path: Path):
-        """Temporarily populate standard RLinf repo path env vars when unset."""
-        from rlinf.cli.catalog import RecipeCatalog
-
-        repo_root: Path | None = None
-        for parent in (yaml_path.parent, *yaml_path.parents):
-            if (parent / "rlinf").is_dir() and (parent / "examples").is_dir():
-                repo_root = parent
-                break
-        if repo_root is None:
-            with contextlib.suppress(FileNotFoundError):
-                repo_root = RecipeCatalog.find_repo_root(None)
-
-        defaults: dict[str, str] = {}
-        if repo_root is not None:
-            defaults = {
-                "REPO_PATH": str(repo_root),
-                "EMBODIED_PATH": str(repo_root / "examples" / "embodiment"),
-                "EVALUATIONS_PATH": str(repo_root / "evaluations"),
-            }
-        added: list[str] = []
-        for key, value in defaults.items():
-            if key not in os.environ:
-                os.environ[key] = value
-                added.append(key)
-        try:
-            yield
-        finally:
-            for key in added:
-                os.environ.pop(key, None)
-
-    @classmethod
-    def load_slices(
-        cls,
-        yaml_path: Path,
-        *,
-        split: str,
-        overrides: Sequence[str] | None,
-    ) -> dict[str, Any]:
-        """Compose ``yaml_path`` and resolve only the env, sandbox, and rollout slices."""
-        probe_raw = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
-        has_hydra_defaults = isinstance(probe_raw, Mapping) and "defaults" in probe_raw
-
-        with cls._repo_path_env(yaml_path):
-            if has_hydra_defaults:
-                from hydra import compose, initialize_config_dir
-                from hydra.core.global_hydra import GlobalHydra
-
-                if GlobalHydra.instance().is_initialized():
-                    GlobalHydra.instance().clear()
-                with initialize_config_dir(
-                    version_base="1.1",
-                    config_dir=str(yaml_path.parent),
-                ):
-                    cfg = compose(
-                        config_name=yaml_path.stem,
-                        overrides=list(overrides or ()),
-                    )
-                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
-
-            try:
-                from omegaconf import OmegaConf
-
-                cfg = OmegaConf.load(yaml_path)
-                if overrides:
-                    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
-                return cls._extract_omegaconf_slices(cfg, yaml_path, split)
-            except ImportError:
-                return cls._extract_plain_slices(probe_raw, yaml_path, split)
-
-    @staticmethod
-    def _extract_omegaconf_slices(
-        cfg: Any, yaml_path: Path, split: str
-    ) -> dict[str, Any]:
-        from omegaconf import OmegaConf
-
-        env_node = OmegaConf.select(cfg, "env", default=None)
-        if env_node is None or not OmegaConf.is_dict(env_node):
-            raise ValueError(f"Expected 'env.{split}' section in {yaml_path}.")
-        split_node = OmegaConf.select(cfg, f"env.{split}", default=None)
-        if split_node is None or not OmegaConf.is_dict(split_node):
-            raise ValueError(
-                f"Expected 'env.{split}' section in {yaml_path}; found keys "
-                f"{list(env_node.keys())}."
-            )
-        split_dict = OmegaConf.to_container(split_node, resolve=True)
-        if not isinstance(split_dict, dict):
-            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
-
-        sandboxes_node = OmegaConf.select(cfg, "sandboxes", default=None)
-        sandboxes = (
-            OmegaConf.to_container(sandboxes_node, resolve=True)
-            if sandboxes_node is not None
-            else None
-        )
-        delay_node = OmegaConf.select(cfg, "env.delay_sampler", default=None)
-        delay_sampler = (
-            OmegaConf.to_container(delay_node, resolve=True)
-            if delay_node is not None
-            else None
-        )
-        env_dir = OmegaConf.select(cfg, "env.dir", default=None)
-        stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
-        policy_setup = OmegaConf.select(
-            cfg, "actor.model.policy_setup", default=None
-        ) or OmegaConf.select(cfg, "rollout.model.policy_setup", default=None)
-        has_env_placement = (
-            OmegaConf.select(cfg, "cluster.component_placement.env", default=None)
-            is not None
-        )
-        return {
-            "cfg": cfg,
-            "split_dict": split_dict,
-            "sandboxes": sandboxes,
-            "env_dir": env_dir,
-            "delay_sampler": delay_sampler,
-            "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
-            "policy_setup": policy_setup,
-            "has_env_placement": has_env_placement,
-        }
-
-    @staticmethod
-    def _extract_plain_slices(
-        raw_dict: Any, yaml_path: Path, split: str
-    ) -> dict[str, Any]:
-        if not isinstance(raw_dict, Mapping):
-            raise ValueError(f"Expected YAML mapping in {yaml_path}.")
-        env_root = raw_dict.get("env")
-        if not isinstance(env_root, Mapping) or split not in env_root:
-            raise ValueError(
-                f"Expected 'env.{split}' section in {yaml_path}; found keys "
-                f"{list(env_root.keys()) if isinstance(env_root, Mapping) else None}."
-            )
-        split_dict = env_root[split]
-        if not isinstance(split_dict, Mapping):
-            raise ValueError(f"Expected mapping at env.{split} in {yaml_path}.")
-        rollout_cfg = raw_dict.get("rollout") or {}
-        stage_raw = (
-            rollout_cfg.get("pipeline_stage_num", 1)
-            if isinstance(rollout_cfg, Mapping)
-            else 1
-        )
-        policy_setup = None
-        for section in ("actor", "rollout"):
-            sec = raw_dict.get(section)
-            if isinstance(sec, Mapping) and isinstance(sec.get("model"), Mapping):
-                policy_setup = sec["model"].get("policy_setup")
-                if policy_setup:
-                    break
-        return {
-            "cfg": raw_dict,
-            "split_dict": dict(split_dict),
-            "sandboxes": raw_dict.get("sandboxes"),
-            "env_dir": env_root.get("dir"),
-            "delay_sampler": env_root.get("delay_sampler"),
-            "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
-            "policy_setup": policy_setup,
-            "has_env_placement": False,
-        }
 
 
 @dataclass
@@ -938,8 +303,7 @@ class EnvServer:
         )
 
         self._http_server: HTTPServer | None = None
-        self._child_proc: subprocess.Popen[bytes] | None = None
-        self._child_log_tail: deque[str] = deque(maxlen=64)
+        self._isolated_proc: IsolatedVenvProcess | None = None
         self._external_url: str | None = None
         self._external_slots: list[dict[str, Any]] | None = None
         self._cluster_workers: Any = None
@@ -1269,6 +633,10 @@ class EnvServer:
             timeout_s=timeout_s,
         )
 
+    @property
+    def _child_proc(self) -> Any:
+        return self._isolated_proc.proc if self._isolated_proc is not None else None
+
     def _resolve_factory(self) -> Callable[..., Any] | None:
         if self._env_factory is not None:
             return self._env_factory
@@ -1276,7 +644,7 @@ class EnvServer:
             self._env_factory = self._manifest.resolve_loader()
             return self._env_factory
         if self._manifest.mode == "vector":
-            from . import get_env_cls
+            from .. import get_env_cls
 
             self._env_factory = get_env_cls(self._manifest.name, self._env_cfg)
             return self._env_factory
@@ -2627,33 +1995,6 @@ class EnvServer:
         http.post("/prefetch", self._handle_prefetch)
         http.post("/cancel_group", self._handle_cancel_group)
 
-    def _serialize_manifest_for_remote(self, *, context: str) -> dict[str, Any]:
-        """Serialize ``self._manifest`` with any callable loader converted to ``module:qualname``."""
-        loader_ref = self._manifest.loader
-        if callable(loader_ref) and not isinstance(loader_ref, str):
-            mod = getattr(loader_ref, "__module__", None)
-            qual = getattr(loader_ref, "__qualname__", None)
-            if mod and qual and "<locals>" not in qual:
-                return replace(self._manifest, loader=f"{mod}:{qual}").to_dict()
-            raise ValueError(
-                f"{context} requires a top-level importable Env class/factory "
-                "or registered EnvManifest (local closures cannot be imported across processes)."
-            )
-        return self._manifest.to_dict()
-
-    def _drain_child_output(self, stream: Any) -> None:
-        """Continuously drain child stdout/stderr so pipe buffers never deadlock."""
-        try:
-            for raw_line in iter(stream.readline, b""):
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line:
-                    self._child_log_tail.append(line)
-        except Exception:
-            pass
-        finally:
-            with contextlib.suppress(Exception):
-                stream.close()
-
     def write_launch_spec(
         self,
         spec_path: Path,
@@ -2662,10 +2003,10 @@ class EnvServer:
         announce_banner: bool = False,
         unlink_spec: bool = False,
     ) -> None:
-        """Write a JSON launch specification for ``python -m rlinf.envs.server``."""
+        """Write a JSON launch specification for ``python -m rlinf.envs.serving.process``."""
         spec_data = {
-            "manifest": self._serialize_manifest_for_remote(
-                context="Isolated venv EnvServer"
+            "manifest": serialize_manifest_for_remote(
+                self._manifest, context="Isolated venv EnvServer"
             ),
             "num_envs": self._num_envs,
             "num_slots": self._num_slots,
@@ -2693,119 +2034,38 @@ class EnvServer:
     ) -> dict[str, str]:
         """Build the environment dict for launching this server in an isolated interpreter."""
         py_path = target_python if target_python is not None else self.target_python
-        if py_path is not None:
-            venv_root = VenvResolver.python_env_identity(py_path)
-            if (venv_root / "pyvenv.cfg").is_file():
-                child_env = VenvResolver.load_activate_env(venv_root, os.environ)
-            else:
-                child_env = dict(os.environ)
-        else:
-            child_env = dict(os.environ)
-        repo_root = str(Path(__file__).resolve().parents[2])
-        existing_pp = child_env.get("PYTHONPATH", "")
-        child_env["PYTHONPATH"] = (
-            f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        return build_isolated_subprocess_env(
+            py_path,
+            manifest_env_vars=self._manifest.env_vars,
+            sandbox_env_vars=self._sandbox_blueprint.env_vars,
         )
-        if self._manifest.env_vars:
-            child_env.update(self._manifest.env_vars)
-        if self._sandbox_blueprint.env_vars:
-            child_env.update(self._sandbox_blueprint.env_vars)
-        return child_env
 
     async def _start_isolated_venv_subprocess(self, target_python: str) -> str:
-        """Spawn ``<target_python> -m rlinf.envs.server`` and return its bound URL."""
-        spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-envsrv-"))
-        os.chmod(spec_dir, 0o700)
-        spec_path = spec_dir / "spec.json"
-        ready_path = spec_dir / "ready.json"
-        self.write_launch_spec(spec_path, ready_path=ready_path)
-        child_env = self.build_subprocess_env(target_python)
-
-        self._child_log_tail.clear()
-        proc = subprocess.Popen(
-            [target_python, "-m", "rlinf.envs.server", "--spec-file", str(spec_path)],
-            env=child_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+        """Spawn ``<target_python> -m rlinf.envs.serving.process`` and return its bound URL."""
+        proc_owner = IsolatedVenvProcess()
+        self._isolated_proc = proc_owner
+        info = await proc_owner.start(
+            target_python,
+            write_spec=lambda sp, rp: self.write_launch_spec(sp, ready_path=rp),
+            env=self.build_subprocess_env(target_python),
         )
-        self._child_proc = proc
-        drain_thread = threading.Thread(
-            target=self._drain_child_output,
-            args=(proc.stdout,),
-            name=f"rlinf-envsrv-log-{proc.pid}",
-            daemon=True,
-        )
-        drain_thread.start()
-
-        deadline = time.monotonic() + 60.0
-        try:
-            while time.monotonic() < deadline:
-                if ready_path.is_file():
-                    raw = ready_path.read_text(encoding="utf-8").strip()
-                    if raw:
-                        info = json.loads(raw)
-                        if "error" in info:
-                            raise RuntimeError(
-                                f"Isolated EnvServer failed to start: {info['error']}"
-                            )
-                        if isinstance(info.get("slots"), list):
-                            self._external_slots = [dict(s) for s in info["slots"]]
-                        if isinstance(info.get("methods"), list):
-                            self._allowed_methods.update(
-                                str(m) for m in info["methods"]
-                            )
-                        if isinstance(info.get("meta"), Mapping):
-                            self._meta.update(dict(info["meta"]))
-                        return str(info["url"])
-                if proc.poll() is not None:
-                    drain_thread.join(timeout=2.0)
-                    tail = "\n".join(self._child_log_tail).strip()
-                    raise RuntimeError(
-                        f"Isolated EnvServer ({target_python}) exited with code "
-                        f"{proc.returncode}: {tail}"
-                    )
-                await asyncio.sleep(0.05)
-            raise TimeoutError(
-                f"Timed out waiting for isolated EnvServer ({target_python}) to bind."
-            )
-        except BaseException:
-            self._terminate_child_sync()
-            raise
-        finally:
-            with contextlib.suppress(OSError):
-                spec_path.unlink(missing_ok=True)
-                ready_path.unlink(missing_ok=True)
-                spec_dir.rmdir()
-
-    def _terminate_child_sync(self) -> None:
-        proc = self._child_proc
-        self._child_proc = None
-        if proc is None:
-            return
-        if proc.poll() is None:
-            with contextlib.suppress(OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.wait(timeout=2.0)
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(Exception):
-                    pipe.close()
+        if isinstance(info.get("slots"), list):
+            self._external_slots = [dict(s) for s in info["slots"]]
+        if isinstance(info.get("methods"), list):
+            self._allowed_methods.update(str(m) for m in info["methods"])
+        if isinstance(info.get("meta"), Mapping):
+            self._meta.update(dict(info["meta"]))
+        return str(info["url"])
 
     async def _start_cluster_shards(self) -> None:
         """Launch one ``EnvServerShardWorker`` per Ray placement slot with head discovery."""
         from rlinf.scheduler import NodePlacementStrategy
 
-        from ._cluster import EnvServerShardWorker
+        from .cluster import EnvServerShardWorker
 
         shard_spec = {
-            "manifest": self._serialize_manifest_for_remote(
-                context="Cluster EnvServer"
+            "manifest": serialize_manifest_for_remote(
+                self._manifest, context="Cluster EnvServer"
             ),
             "num_envs": self._num_envs,
             "num_slots": self._num_slots,
@@ -2982,8 +2242,10 @@ class EnvServer:
             with contextlib.suppress(Exception):
                 await srv.close()
 
-        if self._child_proc is not None:
-            await asyncio.to_thread(self._terminate_child_sync)
+        if self._isolated_proc is not None:
+            proc_owner = self._isolated_proc
+            self._isolated_proc = None
+            await asyncio.to_thread(proc_owner.terminate_sync)
 
         if self._cluster_workers is not None:
             workers = self._cluster_workers
@@ -3025,109 +2287,3 @@ class EnvServer:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         del exc_type, exc, tb
         await self.close()
-
-
-def _run_subprocess_server(spec_path: Path) -> int:
-    """Entry point invoked inside an isolated ``.venv`` by :meth:`EnvServer.start` or CLI."""
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    if spec.get("unlink_spec"):
-        with contextlib.suppress(OSError):
-            spec_path.unlink(missing_ok=True)
-            spec_path.parent.rmdir()
-    ready_file = spec.get("ready_file")
-    ready_path = Path(ready_file) if ready_file else None
-
-    async def _main() -> int:
-        manifest = EnvManifest.from_dict(spec["manifest"])
-        sandbox_cfg = spec.get("sandbox")
-        sandbox = (
-            SandboxRegistry.from_config(sandbox_cfg)
-            if isinstance(sandbox_cfg, Mapping)
-            else VenvSandbox()
-        )
-        # Inside the isolated child venv, sys.executable IS the target python.
-        if isinstance(sandbox, VenvSandbox):
-            sandbox = VenvSandbox(
-                python=sys.executable,
-                env_vars=sandbox.env_vars,
-                warm_size=sandbox.warm_size,
-            )
-        raw_env_cfg = spec.get("env_cfg")
-        env_cfg = (
-            _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
-        )
-        raw_wi = spec.get("worker_info")
-        worker_info = (
-            argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
-        )
-        server = EnvServer.from_manifest(
-            manifest,
-            num_envs=int(spec["num_envs"]),
-            num_slots=int(spec["num_slots"]),
-            host=str(spec["host"]),
-            port=int(spec["port"]),
-            sandbox=sandbox,
-            dir=spec["dir"],
-            warm_size=int(spec["warm_size"]),
-            env_cfg=env_cfg,
-            compression=spec["compression"],
-            device=spec.get("device"),
-            lease_ttl_s=float(spec["lease_ttl_s"]),
-            shard=ShardConfig(
-                seed_offset=int(spec["seed_offset"]),
-                total_num_processes=int(spec["total_num_processes"]),
-                worker_info=worker_info,
-                wrapper_cfg=spec.get("wrapper_cfg"),
-            ),
-        )
-        stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, stop_event.set)
-        try:
-            await server.start()
-        except BaseException as exc:
-            if ready_path is not None:
-                _atomic_write_json(ready_path, {"error": repr(exc)})
-            raise
-        if ready_path is not None:
-            _atomic_write_json(
-                ready_path,
-                {
-                    "url": server.url,
-                    "pid": os.getpid(),
-                    "slots": server.slot_descriptors(),
-                    "methods": sorted(server.allowed_methods),
-                    "meta": dict(server.meta),
-                },
-            )
-        if spec.get("announce_banner"):
-            sys.stdout.write(
-                f"Serving env={server.name} (num_envs={server.num_envs}, "
-                f"num_slots={server.num_slots}, warm={server.warm_count}) "
-                f"at {server.url}\n"
-            )
-            sys.stdout.flush()
-        try:
-            await stop_event.wait()
-        finally:
-            await server.close()
-        return 0
-
-    return asyncio.run(_main())
-
-
-def _cli_main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RLinf EnvServer process entry point.")
-    parser.add_argument(
-        "--spec-file",
-        required=True,
-        help="Path to the JSON launch specification.",
-    )
-    args = parser.parse_args(argv)
-    return _run_subprocess_server(Path(args.spec_file))
-
-
-if __name__ == "__main__":
-    raise SystemExit(_cli_main())
