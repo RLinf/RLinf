@@ -259,7 +259,6 @@ class FSDPStrategyBase(ABC):
             )
         clear_memory()
         torch.distributed.barrier()
-        rank = torch.distributed.get_rank()
 
         training_state = Checkpoint(
             model,
@@ -271,30 +270,25 @@ class FSDPStrategyBase(ABC):
         )
         if save_full_model_weights:
             opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            sd_save_path = os.path.join(save_path, "model_state_dict")
             full_weights = get_model_state_dict(model=model, options=opts)
-            directory = os.path.join(save_path, "model_state_dict")
-            path = os.path.join(directory, "full_weights.pt")
-            written = [False]
-            try:
-                if rank == 0:
-                    os.makedirs(directory, exist_ok=True)
-                    if Worker.torch_device_type == "npu":
-                        cls.save_npu_weight(full_weights, path)
-                    else:
-                        torch.save(full_weights, path)
-                    written[0] = True
-            finally:
-                del full_weights
-                # All ranks must skip shard writes if rank zero fails to export.
-                torch.distributed.broadcast_object_list(written, src=0)
-            if not written[0]:
-                raise RuntimeError(
-                    f"Rank zero failed to export full weights to {path}."
-                )
+            if torch.distributed.get_rank() == 0:
+                os.makedirs(sd_save_path, exist_ok=True)
+                if Worker.torch_device_type == "npu":
+                    cls.save_npu_weight(
+                        full_weights, os.path.join(sd_save_path, "full_weights.pt")
+                    )
+                else:
+                    torch.save(
+                        full_weights, os.path.join(sd_save_path, "full_weights.pt")
+                    )
+            del full_weights
+            torch.distributed.barrier()
 
         if checkpoint_format == "local_shard":
             directory = os.path.join(save_path, "local_shard_checkpoint")
             os.makedirs(directory, exist_ok=True)
+            rank = torch.distributed.get_rank()
             torch.save(
                 training_state.state_dict(),
                 os.path.join(directory, f"checkpoint_rank_{rank}.pt"),

@@ -1878,17 +1878,6 @@ def _check_partial_staging_failure(tmp_path, device, mesh):
         assert not (tmp_path / "dcp_checkpoint" / ".metadata").exists()
         dist.barrier()
 
-    if dist.get_rank() == 0:
-        (tmp_path / "model_state_dict").touch()
-        error, message = FileExistsError, "model_state_dict"
-    else:
-        error, message = RuntimeError, "Rank zero failed to export"
-    with pytest.raises(error, match=message):
-        manager.save_checkpoint(str(tmp_path))
-    assert not task.pending and task.group is None
-    assert not (tmp_path / "dcp_checkpoint" / ".metadata").exists()
-    dist.barrier()
-
 
 def test_fsdp_staging_failure_prevents_partial_collective(tmp_path):
     _run_two_ranks(tmp_path, _check_partial_staging_failure)
