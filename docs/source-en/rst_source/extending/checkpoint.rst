@@ -448,6 +448,8 @@ For a new backend, set ``pending = True`` on submission. Implement ``_drain(bloc
 
 Forward and backward passes overlap disk writes, and the backend automatically waits before ``optimizer.step()`` if the background writer still reads CPU optimizer tensors. To keep that protection active, pass each FSDP optimizer to the save call for its model and run Megatron updates through ``optimizer_step()``.
 
+With weight offload enabled, Megatron can save contiguous DDP weight shards directly from the CPU offload buffer. The async writer reads views of the buffer, leaving the original parameters and their backward hooks intact. The next offload waits for the write to finish before overwriting the buffer.
+
 .. warning::
 
    Call ``self.wait_checkpoint()`` before modifying shared state in place outside the normal optimizer update.

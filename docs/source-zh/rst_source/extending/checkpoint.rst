@@ -448,6 +448,8 @@ FSDP 和 Megatron 的 worker 将队列操作交给 ``CheckpointTask``\ （``rlin
 
 后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。保存 FSDP 模型时，传入该模型用到的全部优化器。Megatron 通过 ``optimizer_step()`` 更新参数。
 
+开启权重 offload 后，Megatron 可以直接从 CPU 缓冲区异步保存连续的 DDP 权重分片。后台写盘时通过视图读取分片，原参数及其反向传播钩子保持不变。下一次 offload 会等写盘完成后再覆盖缓冲区。
+
 .. warning::
 
    如果要在常规优化器更新入口之外原地修改快照可能引用的状态，请先调用 ``self.wait_checkpoint()``\ 。

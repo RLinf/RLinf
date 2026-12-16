@@ -20,7 +20,9 @@ import itertools
 import os
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 import megatron
@@ -51,6 +53,15 @@ from .utils import (
 
 try:
     from megatron.core import parallel_state
+    from megatron.core.dist_checkpointing.dict_utils import dict_list_map_outplace
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from megatron.core.dist_checkpointing.strategies.fully_parallel import (
+        FullyParallelSaveStrategyWrapper,
+    )
+    from megatron.core.dist_checkpointing.strategies.torch import (
+        TorchDistSaveShardedStrategy,
+    )
     from megatron.core.distributed import DistributedDataParallel as DDP
     from megatron.core.enums import ModelType
     from megatron.core.model_parallel_config import ModelParallelConfig
@@ -286,6 +297,58 @@ def _preprocess_common_state_dict(common_state_dict: dict) -> dict:
             **OmegaConf.to_container(args, resolve=False)
         )
     return preprocess_common_state_dict(common_state_dict)
+
+
+class _OffloadSaveStrategy(TorchDistSaveShardedStrategy):
+    """Borrow CPU weight buffers after Megatron has matched optimizer shards."""
+
+    def __init__(
+        self,
+        strategy: TorchDistSaveShardedStrategy | FullyParallelSaveStrategyWrapper,
+        buffers: dict[tuple[torch.device, int], tuple[int, torch.Tensor]],
+    ) -> None:
+        super().__init__("torch_dist", 1)
+        self._strategy = strategy
+        self._buffers = buffers
+
+    def _map_weight(self, shard):
+        if not isinstance(shard, ShardedTensor):
+            return shard
+        tensor = shard.data
+        if (
+            type(tensor) not in (torch.Tensor, torch.nn.Parameter)
+            or tensor.device.type == "cpu"
+            or not tensor.is_contiguous()
+            or tensor.is_neg()
+            or tensor.is_conj()
+            or not tensor.numel()
+        ):
+            return shard
+        key = (tensor.device, tensor.untyped_storage().data_ptr())
+        if key not in self._buffers:
+            return shard
+        start, cpu = self._buffers[key]
+        offset = tensor.storage_offset() - start
+        if (
+            cpu.dtype != tensor.dtype
+            or offset < 0
+            or offset + tensor.numel() > cpu.numel()
+        ):
+            return shard
+
+        # A tensor slice still exposes the whole flat storage to torch.save.
+        # Bound the storage itself so MCore can use it without cloning it.
+        begin = (cpu.storage_offset() + offset) * tensor.element_size()
+        storage = cpu.untyped_storage()[begin : begin + tensor.nbytes]
+        view = cpu.new_empty(0).set_(storage, 0, tensor.size(), tensor.stride())
+        return replace(shard, data=view)
+
+    def async_save(
+        self, sharded_state_dict: dict, checkpoint_dir: Path, *args, **kwargs
+    ) -> AsyncRequest:
+        """Keep live parameters on device and pass CPU views to the native writer."""
+        payload = dict_list_map_outplace(self._map_weight, sharded_state_dict)
+        return self._strategy.async_save(payload, checkpoint_dir, *args, **kwargs)
 
 
 class MegatronCheckpointTask(CheckpointTask):
@@ -786,6 +849,7 @@ class MegatronModelManager:
         self.wait_checkpoint()
 
         args = get_args()
+        checkpoint_context = self.checkpoint_context
         export_hf = (
             self.mbridge and self._cfg.megatron.save_hf_ckpt and not is_temporary
         )
@@ -819,6 +883,10 @@ class MegatronModelManager:
                         is_weight_offloaded=self.is_weight_offloaded,
                         before_overwrite=self._wait_for_in_flight_async_save,
                     )
+                    if args.async_save:
+                        checkpoint_context = self._cpu_staging.weight_save_context(
+                            self.model, args, self.checkpoint_context
+                        )
                 if use_optim_buf:
                     self._cpu_staging.sync_optimizer(
                         self.optimizer,
@@ -841,7 +909,7 @@ class MegatronModelManager:
                 optimizer=self.optimizer,
                 opt_param_scheduler=self.lr_scheduler,
                 num_floating_point_operations_so_far=num_floating_point_operations_so_far,
-                checkpointing_context=self.checkpoint_context,
+                checkpointing_context=checkpoint_context,
                 preprocess_common_state_dict_fn=_preprocess_common_state_dict,
             )
         is_async = bool(args.use_dist_ckpt and args.async_save)
@@ -1513,6 +1581,41 @@ class _CpuOffloadStaging:
         if copied_from_device:
             Worker.torch_platform.synchronize()
         self.weight_synced = True
+
+    def weight_save_context(
+        self, model: list[torch.nn.Module], args: DictConfig, context: dict
+    ) -> dict:
+        """Bind this save's DDP storage addresses without caching them across onloads."""
+        buffers = {}
+        for chunk in model:
+            if not isinstance(chunk, DDP):
+                continue
+            for buffer in self.iter_ddp_buffers(chunk):
+                flat = buffer.param_data
+                if flat.untyped_storage().nbytes():
+                    key = (flat.device, flat.untyped_storage().data_ptr())
+                    buffers[key] = (flat.storage_offset(), flat.cpu_data)
+        if not buffers:
+            return context
+
+        strategy = context.get("save_strategy")
+        if strategy is None:
+            # With structure caching, MCore validates only the first save and
+            # treats a supplied strategy as evidence that validation already ran.
+            if args.ckpt_assume_constant_structure:
+                return context
+            strategy = TorchDistSaveShardedStrategy("torch_dist", 1)
+            if args.ckpt_fully_parallel_save:
+                group = (
+                    parallel_state.get_expert_data_parallel_group()
+                    if args.ckpt_fully_parallel_save_process_group == "ep_dp"
+                    else parallel_state.get_data_parallel_group(
+                        with_context_parallel=True
+                    )
+                )
+                strategy = FullyParallelSaveStrategyWrapper(strategy, group)
+            context["save_strategy"] = strategy
+        return {**context, "save_strategy": _OffloadSaveStrategy(strategy, buffers)}
 
     def sync_optimizer(
         self,

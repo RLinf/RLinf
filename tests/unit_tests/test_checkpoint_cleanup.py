@@ -576,6 +576,8 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults(monkeypatch):
 
 def test_megatron_preprocess_common_state_dict_converts_dictconfig():
     pytest.importorskip("megatron.training")
+    from megatron.training.training import preprocess_common_state_dict
+
     from rlinf.hybrid_engines.megatron.megatron_model_manager import (
         _preprocess_common_state_dict,
     )
@@ -589,7 +591,11 @@ def test_megatron_preprocess_common_state_dict_converts_dictconfig():
     processed = _preprocess_common_state_dict(common)
     assert processed["args"]["use_distributed_optimizer"] is True
     assert "rank" not in processed["args"]
-    assert "param_state" not in processed["optimizer"]
+    # Megatron versions differ in how they normalize empty optimizer state.
+    native = preprocess_common_state_dict(
+        {**common, "args": SimpleNamespace(**common["args"])}
+    )
+    assert processed == native
 
 
 @pytest.mark.parametrize("bad_value", [1, "false"])
@@ -1161,22 +1167,52 @@ def test_megatron_save_preserves_ddp_backward_hooks(
         pytest.skip("Requires CUDA for Megatron DDP")
     pytest.importorskip("megatron.training")
     from megatron.core import parallel_state
+    from megatron.core.dist_checkpointing.serialization import load_plain_tensors
+    from megatron.core.dist_checkpointing.strategies.filesystem_async import (
+        FileSystemWriterAsync,
+    )
     from megatron.core.distributed import (
         DistributedDataParallel,
         DistributedDataParallelConfig,
     )
+    from megatron.core.transformer.module import MegatronModule
     from megatron.core.transformer.transformer_config import TransformerConfig
+    from megatron.training import global_vars
+    from megatron.training.arguments import parse_args
 
     from rlinf.hybrid_engines.megatron import megatron_model_manager as backend
+
+    class Linear(MegatronModule):
+        def __init__(self):
+            super().__init__(
+                TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1)
+            )
+            self.linear = nn.Linear(4, 2, device="cuda", dtype=torch.bfloat16)
+
+        def forward(self, x):
+            return self.linear(x)
+
+    monkeypatch.setattr("sys.argv", ["rlinf"])
+    args = parse_args(ignore_unknown_args=True)
+    args.use_dist_ckpt = True
+    args.ckpt_format = "torch_dist"
+    args.ckpt_fully_parallel_save_process_group = "dp"
+    args.ckpt_fully_parallel_save = offloaded
+    args.ckpt_assume_constant_structure = async_save and offloaded
+    args.async_save = async_save
+    args.async_strategy = "mcore"
+    args.no_save_rng = True
+    args.use_distributed_optimizer = True
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
 
     dist.init_process_group(
         "nccl", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
     )
     try:
         parallel_state.initialize_model_parallel()
-        module = nn.Linear(4, 2, bias=False, device="cuda", dtype=torch.bfloat16)
+        module = Linear()
         model = DistributedDataParallel(
-            TransformerConfig(num_layers=1, hidden_size=4, num_attention_heads=1),
+            module.config,
             DistributedDataParallelConfig(
                 use_distributed_optimizer=True, overlap_grad_reduce=True
             ),
@@ -1192,28 +1228,55 @@ def test_megatron_save_preserves_ddp_backward_hooks(
         mgr.optimizer = mgr.lr_scheduler = None
         mgr.checkpoint_context = {}
         mgr._should_use_cpu_offload_buffer = lambda: (True, False)
-        args = SimpleNamespace(use_dist_ckpt=True, async_save=async_save)
-        monkeypatch.setattr(backend, "get_args", lambda: args)
-        expected = module.weight.detach().cpu()
+        if args.ckpt_assume_constant_structure:
+            # MCore builds its cached strategy and validates the layout on the first save.
+            mgr.save_checkpoint(str(tmp_path), step=0)
+            mgr.wait_checkpoint()
+        params = dict(module.named_parameters())
+        expected = {name: p.detach().cpu() for name, p in params.items()}
+        accumulators = [
+            p.expand_as(p).grad_fn.next_functions[0][0] for p in params.values()
+        ]
+        flat = model.buffers[0].param_data
+        # Observe the actual writer after planning, before it stages any GPU tensors.
+        prepare = FileSystemWriterAsync.get_save_function_and_args
+        observed = {}
 
-        def check_weights(model, **kwargs):
-            weight = model[0].module.weight
-            assert weight.untyped_storage().nbytes() > 0
-            torch.testing.assert_close(weight.detach().cpu(), expected)
+        def capture(writer):
+            for _, _, (_, tensors) in writer.write_buckets:
+                for item, tensor in tensors:
+                    if item.index.fqn in params:
+                        observed[item.index.fqn] = tensor
+            return prepare(writer)
 
-        monkeypatch.setattr(backend, "save_checkpoint", check_weights)
+        monkeypatch.setattr(
+            FileSystemWriterAsync, "get_save_function_and_args", capture
+        )
         if offloaded:
             mgr.offload_model_weights_and_grad()
         assert mgr.save_checkpoint(str(tmp_path), step=1) is async_save
         assert mgr.is_weight_offloaded is offloaded
         assert mgr.is_grad_offloaded is offloaded
+        if async_save:
+            assert observed.keys() == params.keys()
+            for name, tensor in observed.items():
+                offset = params[name].storage_offset() - flat.storage_offset()
+                assert (
+                    tensor.data_ptr()
+                    == flat.cpu_data.data_ptr() + offset * tensor.element_size()
+                )
+                assert tensor.untyped_storage().nbytes() == tensor.nbytes
         mgr.onload_model_weights_and_grad()
         model.zero_grad_buffer()
-        model(torch.ones_like(module.weight)).sum().backward()
+        model(torch.ones_like(module.linear.weight)).sum().backward()
         model.finish_grad_sync()
-        torch.testing.assert_close(
-            module.weight.main_grad, torch.full_like(module.weight.main_grad, 2)
-        )
+        for p, acc in zip(module.parameters(), accumulators, strict=True):
+            assert p.expand_as(p).grad_fn.next_functions[0][0] is acc
+            torch.testing.assert_close(p.main_grad, torch.full_like(p.main_grad, 2))
+        mgr.close_checkpoint()
+        loaded = load_plain_tensors(str(tmp_path / "iter_0000001"))
+        for name, tensor in expected.items():
+            torch.testing.assert_close(loaded[name].cpu(), tensor)
     finally:
         parallel_state.destroy_model_parallel()
         dist.destroy_process_group()

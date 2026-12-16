@@ -230,6 +230,7 @@ actor:
     distributed_timeout_minutes: 30
     ckpt_format: torch
     use_dist_ckpt: False
+    async_save: False  # Enable with use_dist_ckpt: True and ckpt_format: torch_dist.
     tp_comm_bootstrap_backend: nccl
     tp_comm_overlap_cfg: null # tp_comm_overlap_cfg.yaml
     use_hf_ckpt: True # if true, will transfer hf model to generate megatron checkpoint and use it for training.
