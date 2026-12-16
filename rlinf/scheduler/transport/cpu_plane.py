@@ -631,6 +631,7 @@ class CPUTensorGroup:
                 num_channels=num_channels,
                 group_name=group_name,
                 timeout=timeout,
+                connect_timeout_s=timeout.total_seconds(),
                 local_ip=local_ip,
                 logger=logger,
             )
@@ -645,6 +646,7 @@ class CPUTensorGroup:
             num_channels=num_channels,
             group_name=group_name,
             timeout=timeout,
+            connect_timeout_s=timeout.total_seconds(),
             local_ip=local_ip,
             logger=logger,
         )

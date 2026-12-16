@@ -67,7 +67,7 @@ class SGLangAgentWorkerWithHTTPServer(SGLangWorker):
         self._http_server_port = (
             int(server_cfg.get("port", http_server_port)) + self._rank
         )
-        self._http_server_name = "agent_http"
+        self._http_server_name = f"agent_http_{self._rank}"
         self._http_server = None
         self._http_server_started = False
         self._openai_serving_chat = None

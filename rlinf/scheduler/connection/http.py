@@ -41,7 +41,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -477,7 +477,7 @@ class HTTPServer:
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
         self._connection_timeout_s = float(timeout_s)
         self._max_pending_handshakes = self._DEFAULT_MAX_PENDING_HANDSHAKES
-        self._preparing_handshakes: int = 0
+        self._handshake_sem: asyncio.Semaphore | None = None
         self._handshake_executor: ThreadPoolExecutor | None = None
         self._on_start: Callable[[str], Any] | None = None
         self._on_close: Callable[[], Any] | None = None
@@ -495,7 +495,23 @@ class HTTPServer:
         self._ws_connections: dict[str, web.WebSocketResponse] = {}
         self._open_traced_ws: set[str] = set()
         self._ws_counter = itertools.count(1)
-        self._app = web.Application(client_max_size=self._DEFAULT_CLIENT_MAX_SIZE)
+
+        @web.middleware
+        async def _rpc_error_middleware(
+            request: web.Request,
+            handler: Callable[[web.Request], Awaitable[web.StreamResponse]],
+        ) -> web.StreamResponse:
+            try:
+                return await handler(request)
+            except web.HTTPException as exc:
+                if exc.status >= 400:
+                    exc.headers[self.RPC_ERROR_HEADER] = "1"
+                raise
+
+        self._app = web.Application(
+            client_max_size=self._DEFAULT_CLIENT_MAX_SIZE,
+            middlewares=[_rpc_error_middleware],
+        )
         self._loop: asyncio.AbstractEventLoop | None = None
         self._runner: web.AppRunner | None = None
         self._site: web.TCPSite | None = None
@@ -755,17 +771,31 @@ class HTTPServer:
             return {"__ok__": raw}
         return {"__ok__": result}
 
+    @staticmethod
+    def _split_path_and_query(
+        path: str, params: dict[str, str] | None = None
+    ) -> tuple[str, dict[str, str]]:
+        """Split an optional ``?query`` suffix from ``path`` and merge with ``params``."""
+        if "?" in path:
+            parts = urlsplit(path)
+            merged = dict(parse_qsl(parts.query, keep_blank_values=True))
+            if params:
+                merged.update(params)
+            return parts.path or "/", merged
+        return path, dict(params) if params else {}
+
     def _extract_envelope_request(
         self, envelope: dict[str, Any]
     ) -> tuple[str, str, Any, dict[str, str]]:
         method = str(envelope.get("method", "POST")).upper()
-        path = str(envelope.get("path", ""))
+        raw_path = str(envelope.get("path", ""))
         raw_params = envelope.get("params")
-        params = (
+        explicit_params = (
             {str(k): str(v) for k, v in raw_params.items()}
             if isinstance(raw_params, dict)
-            else {}
+            else None
         )
+        path, params = self._split_path_and_query(raw_path, explicit_params)
         return method, path, envelope.get("payload"), params
 
     def _register_builtin_routes(self) -> None:
@@ -787,122 +817,127 @@ class HTTPServer:
                 return web.json_response(
                     {"error": "HTTPServer is shutting down."}, status=503
                 )
-            pending_count = (
-                self._preparing_handshakes
-                + len(self._connection_tasks)
-                - len(self._connections)
-            )
-            if pending_count >= self._max_pending_handshakes:
-                return web.json_response(
-                    {"error": "Too many concurrent connection handshakes."}, status=503
-                )
-            body = await request.json()
-            if self._closed:
-                return web.json_response(
-                    {"error": "HTTPServer is shutting down."}, status=503
-                )
-            pending_count = (
-                self._preparing_handshakes
-                + len(self._connection_tasks)
-                - len(self._connections)
-            )
-            if pending_count >= self._max_pending_handshakes:
-                return web.json_response(
-                    {"error": "Too many concurrent connection handshakes."}, status=503
-                )
-            raw_client_peer = body.get("client_peer")
-            if not isinstance(raw_client_peer, dict):
-                return web.json_response(
-                    {"error": "Missing 'client_peer' in connection handshake."},
-                    status=400,
-                )
-            (
-                _dist,
-                _AcceleratorType,
-                _AccelPlane,
-                _SocketStreamIO,
-                _Connection,
-                ConnectionSpec,
-                PeerSpec,
-            ) = self._import_connection_runtime()
-            client_peer = PeerSpec.from_wire_dict({**raw_client_peer, "rank": 1})
-            if client_peer.ip in ("127.0.0.1", "::1", "0.0.0.0", "") and (
-                request.remote and request.remote not in ("127.0.0.1", "::1")
-            ):
-                client_peer = dataclasses.replace(client_peer, ip=str(request.remote))
-            advertised_ip = self._resolve_advertised_ip(request)
-            conn_id = uuid.uuid4().hex[:16]
-            store_bind = (
-                "127.0.0.1"
-                if self._host in ("127.0.0.1", "localhost")
-                else "::1"
-                if self._host == "::1"
-                else "0.0.0.0"
-                if ":" not in self._host
-                else "::"
-            )
-            io_timeout = timedelta(seconds=self._connection_timeout_s)
-            handshake_timeout = timedelta(
-                seconds=min(max(self._connection_timeout_s, 5.0), 15.0)
-            )
+            if self._handshake_sem is None:
+                self._handshake_sem = asyncio.Semaphore(self._max_pending_handshakes)
+            await self._handshake_sem.acquire()
+            sem_released = False
 
-            effective_device = self._resolve_local_device()
+            def _release_handshake_slot() -> None:
+                nonlocal sem_released
+                if not sem_released:
+                    sem_released = True
+                    assert self._handshake_sem is not None
+                    self._handshake_sem.release()
 
-            def _prepare_handshake() -> tuple[Any, Any]:
-                srv_peer = self._build_local_peer_spec(
-                    advertised_ip, local_device=effective_device
-                )
-                tcp_store = self._create_tcp_store(
-                    host_name=store_bind,
-                    port=0,
-                    world_size=2,
-                    is_master=True,
-                    timeout=handshake_timeout,
-                    wait_for_workers=False,
-                )
-                return srv_peer, tcp_store
-
-            loop = asyncio.get_running_loop()
-            self._preparing_handshakes += 1
             try:
+                if self._closed:
+                    _release_handshake_slot()
+                    return web.json_response(
+                        {"error": "HTTPServer is shutting down."}, status=503
+                    )
+                body = await request.json()
+                if self._closed:
+                    _release_handshake_slot()
+                    return web.json_response(
+                        {"error": "HTTPServer is shutting down."}, status=503
+                    )
+                raw_client_peer = body.get("client_peer")
+                if not isinstance(raw_client_peer, dict):
+                    _release_handshake_slot()
+                    return web.json_response(
+                        {"error": "Missing 'client_peer' in connection handshake."},
+                        status=400,
+                    )
+                (
+                    _dist,
+                    _AcceleratorType,
+                    _AccelPlane,
+                    _SocketStreamIO,
+                    _Connection,
+                    ConnectionSpec,
+                    PeerSpec,
+                ) = self._import_connection_runtime()
+                client_peer = PeerSpec.from_wire_dict({**raw_client_peer, "rank": 1})
+                if client_peer.ip in ("127.0.0.1", "::1", "0.0.0.0", "") and (
+                    request.remote and request.remote not in ("127.0.0.1", "::1")
+                ):
+                    client_peer = dataclasses.replace(
+                        client_peer, ip=str(request.remote)
+                    )
+                advertised_ip = self._resolve_advertised_ip(request)
+                conn_id = uuid.uuid4().hex[:16]
+                store_bind = (
+                    "127.0.0.1"
+                    if self._host in ("127.0.0.1", "localhost")
+                    else "::1"
+                    if self._host == "::1"
+                    else "0.0.0.0"
+                    if ":" not in self._host
+                    else "::"
+                )
+                io_timeout = timedelta(seconds=self._connection_timeout_s)
+                handshake_timeout = timedelta(
+                    seconds=min(max(self._connection_timeout_s, 5.0), 15.0)
+                )
+
+                effective_device = self._resolve_local_device()
+
+                def _prepare_handshake() -> tuple[Any, Any]:
+                    srv_peer = self._build_local_peer_spec(
+                        advertised_ip, local_device=effective_device
+                    )
+                    tcp_store = self._create_tcp_store(
+                        host_name=store_bind,
+                        port=0,
+                        world_size=2,
+                        is_master=True,
+                        timeout=handshake_timeout,
+                        wait_for_workers=False,
+                    )
+                    return srv_peer, tcp_store
+
+                loop = asyncio.get_running_loop()
                 server_peer, store = await loop.run_in_executor(
                     self._get_handshake_executor(), _prepare_handshake
                 )
-            finally:
-                self._preparing_handshakes = max(0, self._preparing_handshakes - 1)
-            if self._closed:
-                del store
+                if self._closed:
+                    del store
+                    _release_handshake_slot()
+                    return web.json_response(
+                        {"error": "HTTPServer is shutting down."}, status=503
+                    )
+                store_port = int(store.port)
+                spec = ConnectionSpec(
+                    name=f"rlinf_http_{conn_id}",
+                    peers=(server_peer, client_peer),
+                    master_addr=advertised_ip,
+                    master_port=store_port,
+                )
+                cancel_event = threading.Event()
+                self._connection_cancel_events[conn_id] = cancel_event
+                task = asyncio.create_task(
+                    self._serve_connection(
+                        conn_id,
+                        spec,
+                        store,
+                        io_timeout,
+                        handshake_timeout,
+                        cancel_event,
+                        local_device=effective_device,
+                        release_handshake_slot=_release_handshake_slot,
+                    )
+                )
+                self._connection_tasks[conn_id] = task
                 return web.json_response(
-                    {"error": "HTTPServer is shutting down."}, status=503
+                    {
+                        "conn_id": conn_id,
+                        "store_port": store_port,
+                        "spec": spec.to_wire_dict(),
+                    }
                 )
-            store_port = int(store.port)
-            spec = ConnectionSpec(
-                name=f"rlinf_http_{conn_id}",
-                peers=(server_peer, client_peer),
-                master_addr=advertised_ip,
-                master_port=store_port,
-            )
-            cancel_event = threading.Event()
-            self._connection_cancel_events[conn_id] = cancel_event
-            task = asyncio.create_task(
-                self._serve_connection(
-                    conn_id,
-                    spec,
-                    store,
-                    io_timeout,
-                    handshake_timeout,
-                    cancel_event,
-                    local_device=effective_device,
-                )
-            )
-            self._connection_tasks[conn_id] = task
-            return web.json_response(
-                {
-                    "conn_id": conn_id,
-                    "store_port": store_port,
-                    "spec": spec.to_wire_dict(),
-                }
-            )
+            except BaseException:
+                _release_handshake_slot()
+                raise
 
         async def _close_connection(request: web.Request) -> web.Response:
             conn_id = request.match_info["conn_id"]
@@ -952,11 +987,21 @@ class HTTPServer:
                 nonlocal ws_broken
                 if req_id is not None:
                     reply["__id__"] = req_id
+                try:
+                    encoded = bytes(self._codec.encode(reply))
+                except Exception as exc:
+                    err_reply: dict[str, Any] = {
+                        "__err__": f"Failed to encode reply: {exc}",
+                        "__status__": 500,
+                    }
+                    if req_id is not None:
+                        err_reply["__id__"] = req_id
+                    encoded = bytes(self._codec.encode(err_reply))
                 async with ws_send_lock:
                     if ws_broken or ws.closed or self._closed:
                         return
                     try:
-                        await stream.send(reply)
+                        await ws.send_bytes(encoded)
                     except (
                         ConnectionResetError,
                         aiohttp.ClientConnectionResetError,
@@ -995,7 +1040,7 @@ class HTTPServer:
                         "__status__": exc.status,
                     }
                 except Exception as exc:
-                    reply = {"__err__": str(exc)}
+                    reply = {"__err__": str(exc), "__status__": 500}
                 else:
                     reply = self._response_to_rpc_envelope(result)
                 await _send_ws_reply(reply, req_id)
@@ -1061,6 +1106,7 @@ class HTTPServer:
         cancelled: threading.Event,
         *,
         local_device: Any = None,
+        release_handshake_slot: Callable[[], None] | None = None,
     ) -> None:
         (
             _dist,
@@ -1110,6 +1156,8 @@ class HTTPServer:
             conn = await loop.run_in_executor(
                 self._get_handshake_executor(), _create_conn
             )
+            if release_handshake_slot is not None:
+                release_handshake_slot()
             if self._closed or cancelled.is_set():
                 peer_dead = True
                 return
@@ -1195,6 +1243,21 @@ class HTTPServer:
                         peer_dead = True
                         if serve_task is not None and not serve_task.done():
                             serve_task.cancel()
+                    except Exception as exc:
+                        err_reply: dict[str, Any] = {
+                            "__err__": f"Failed to encode reply: {exc}",
+                            "__status__": 500,
+                        }
+                        if req_id is not None:
+                            err_reply["__id__"] = req_id
+                        try:
+                            if not conn.try_send_inline(err_reply):
+                                await asyncio.to_thread(conn.send, err_reply)
+                        except (EOFError, ConnectionError, OSError, TransportError):
+                            send_failed = True
+                            peer_dead = True
+                            if serve_task is not None and not serve_task.done():
+                                serve_task.cancel()
 
             async def _handle_conn_req(req: dict[str, Any]) -> None:
                 req_id = req.get("__id__")
@@ -1222,7 +1285,7 @@ class HTTPServer:
                         "__status__": exc.status,
                     }
                 except Exception as exc:
-                    reply = {"__err__": str(exc)}
+                    reply = {"__err__": str(exc), "__status__": 500}
                 else:
                     reply = self._response_to_rpc_envelope(result)
                 await _send_conn_reply(reply, req_id)
@@ -1279,6 +1342,8 @@ class HTTPServer:
                     exc,
                 )
         finally:
+            if release_handshake_slot is not None:
+                release_handshake_slot()
             cancelled.set()
             detach = self._connection_detach_readers.pop(conn_id, None)
             if detach is not None:
@@ -1345,7 +1410,11 @@ class HTTPServer:
                                 json.loads(raw.decode("utf-8"))
                             )
             except (ValueError, KeyError, TypeError, ImportError) as exc:
-                return web.json_response({"error": str(exc)}, status=400)
+                return web.json_response(
+                    {"error": str(exc)},
+                    status=400,
+                    headers={self.RPC_ERROR_HEADER: "1"},
+                )
 
             try:
                 route_params = {**dict(request.query), **dict(request.match_info)}
@@ -1356,39 +1425,65 @@ class HTTPServer:
                     status=exc.status,
                     headers={self.RPC_ERROR_HEADER: "1"},
                 )
+            except web.HTTPException as exc:
+                if exc.status >= 400:
+                    exc.headers[self.RPC_ERROR_HEADER] = "1"
+                raise
+            except Exception as exc:
+                return web.json_response(
+                    {"error": str(exc)},
+                    status=500,
+                    headers={self.RPC_ERROR_HEADER: "1"},
+                )
 
             if isinstance(result, web.StreamResponse):
+                if result.status >= 400:
+                    result.headers[self.RPC_ERROR_HEADER] = "1"
                 return result
 
             if not wants_frame:
-                return web.json_response(
-                    self._to_json_compatible(
-                        result, tag_bytes=tagged_json, tag_tensors=tagged_json
+                try:
+                    return web.json_response(
+                        self._to_json_compatible(
+                            result, tag_bytes=tagged_json, tag_tensors=tagged_json
+                        )
                     )
-                )
+                except Exception as exc:
+                    return web.json_response(
+                        {"error": f"Failed to encode reply: {exc}"},
+                        status=500,
+                        headers={self.RPC_ERROR_HEADER: "1"},
+                    )
 
-            with self._codec.encode_frame(
-                result,
-                ring=self._send_ring,
-                coalesce_threshold=self._coalesce_threshold_bytes,
-            ) as frame:
-                if frame.is_contiguous:
-                    return web.Response(
-                        body=bytes(frame.chunks[0]),
-                        content_type=BinaryFrameCodec.CONTENT_TYPE,
+            try:
+                with self._codec.encode_frame(
+                    result,
+                    ring=self._send_ring,
+                    coalesce_threshold=self._coalesce_threshold_bytes,
+                ) as frame:
+                    if frame.is_contiguous:
+                        return web.Response(
+                            body=bytes(frame.chunks[0]),
+                            content_type=BinaryFrameCodec.CONTENT_TYPE,
+                        )
+                    resp = web.StreamResponse(
+                        status=200,
+                        headers={
+                            "Content-Type": BinaryFrameCodec.CONTENT_TYPE,
+                            "Content-Length": str(frame.total_bytes),
+                        },
                     )
-                resp = web.StreamResponse(
-                    status=200,
-                    headers={
-                        "Content-Type": BinaryFrameCodec.CONTENT_TYPE,
-                        "Content-Length": str(frame.total_bytes),
-                    },
+                    await resp.prepare(request)
+                    for chunk in frame.chunks:
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    return resp
+            except Exception as exc:
+                return web.json_response(
+                    {"error": f"Failed to encode reply: {exc}"},
+                    status=500,
+                    headers={self.RPC_ERROR_HEADER: "1"},
                 )
-                await resp.prepare(request)
-                for chunk in frame.chunks:
-                    await resp.write(chunk)
-                await resp.write_eof()
-                return resp
 
         self._app.router.add_route(verb, path, _http_handler)
         return handler
@@ -2658,14 +2753,18 @@ class HTTPClient:
         timeout_s: float | None = None,
     ) -> Any:
         verb = method.upper()
-        str_params = (
+        explicit_params = (
             {str(k): str(v) for k, v in params.items()} if params is not None else None
         )
+        clean_path, merged_params = HTTPServer._split_path_and_query(
+            path, explicit_params
+        )
+        str_params = merged_params if merged_params else None
         mode = await self._ensure_transport()
 
         if mode in ("connection", "ws-stream"):
             _, conn_lock, ws_lock = self._ensure_locks()
-            envelope: dict[str, Any] = {"method": verb, "path": path}
+            envelope: dict[str, Any] = {"method": verb, "path": clean_path}
             if verb == "POST":
                 envelope["payload"] = data
             if str_params is not None:
@@ -2767,7 +2866,7 @@ class HTTPClient:
             return self._unwrap_envelope_reply(path, reply)
 
         session = await self._ensure_session()
-        url = f"{self._base_url}{path}"
+        url = f"{self._base_url}{clean_path}"
 
         if mode == "http-json":
             tagged = bool(self._json_tagged)

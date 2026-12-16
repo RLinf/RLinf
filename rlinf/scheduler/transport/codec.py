@@ -1122,12 +1122,11 @@ class BinaryFrameCodec:
                 return torch_mod.empty(valid_shape, dtype=dtype)
             abs_offset = data_base + offset
             if codec_name == "none":
-                if raw_tensor is not None and abs_offset % dtype.itemsize == 0:
-                    return (
-                        raw_tensor[abs_offset : abs_offset + raw_nbytes]
-                        .view(dtype)
-                        .reshape(valid_shape)
-                    )
+                if raw_tensor is not None:
+                    raw_slice = raw_tensor[abs_offset : abs_offset + raw_nbytes]
+                    if abs_offset % dtype.itemsize != 0:
+                        raw_slice = raw_slice.clone()
+                    return raw_slice.view(dtype).reshape(valid_shape)
                 return self.tensor_from_buffer(
                     owned_buf,
                     dtype=dtype,
@@ -1164,6 +1163,13 @@ class BinaryFrameCodec:
             abs_offset = data_base + offset
             count = raw_nbytes // dtype.itemsize
             if codec_name == "none":
+                if raw_tensor is not None:
+                    return np_mod.frombuffer(
+                        raw_tensor[abs_offset : abs_offset + raw_nbytes].numpy(),
+                        dtype=dtype,
+                        count=count,
+                        offset=0,
+                    ).reshape(valid_shape)
                 return np_mod.frombuffer(
                     owned_buf,
                     dtype=dtype,

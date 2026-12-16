@@ -1091,9 +1091,20 @@ class Worker(metaclass=WorkerMeta):
             conn_mgr = self._rendezvous.connection_manager
 
             async def _on_start(url: str) -> None:
-                self._registered_http_servers[name] = url
+                advertised_url = url
+                if bind_host in ("0.0.0.0", "", "::"):
+                    node_ip = self._worker_info.node_ip
+                    display_ip = (
+                        f"[{node_ip}]"
+                        if ":" in node_ip and not node_ip.startswith("[")
+                        else node_ip
+                    )
+                    advertised_url = f"http://{display_ip}:{server.port}"
+                self._registered_http_servers[name] = advertised_url
                 try:
-                    await asyncio.to_thread(conn_mgr.register_http_endpoint, name, url)
+                    await asyncio.to_thread(
+                        conn_mgr.register_http_endpoint, name, advertised_url
+                    )
                 except BaseException:
                     self._registered_http_servers.pop(name, None)
                     raise

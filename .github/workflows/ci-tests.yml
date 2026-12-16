@@ -802,7 +802,6 @@ jobs:
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
               - 'tests/conftest.py'
-              - 'tests/unit_tests/scheduler_spec.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'
               - 'tests/unit_tests/test_comm.py'

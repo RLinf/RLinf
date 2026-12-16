@@ -3587,10 +3587,10 @@ def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
 
 @pytest.mark.parametrize("mode", ["connection", "ws-stream", "http-frame", "http-json"])
 def test_http_path_templates_and_response_status_across_all_transports(mode):
-    """Path templates ({sid}, {group_id}) and custom error statuses work across every transport."""
-    from aiohttp import web
+    """Path templates, query strings, and unified RPCError mapping work across every transport."""
+    import threading
 
-    from rlinf.scheduler import TransportError
+    from aiohttp import web
 
     async def _run():
         srv = HTTPServer()
@@ -3608,7 +3608,19 @@ def test_http_path_templates_and_response_status_across_all_transports(mode):
 
         @srv.get("/groups/{gid}/status")
         def handle_status(params):
-            return {"gid": params["gid"], "flag": params.get("flag")}
+            return {
+                "gid": params["gid"],
+                "flag": params.get("flag"),
+                "extra": params.get("extra"),
+            }
+
+        @srv.get("/boom")
+        def handle_boom():
+            raise RuntimeError("handler exploded")
+
+        @srv.get("/bad_reply")
+        def handle_bad_reply():
+            return {"lock": threading.Lock()}
 
         async with srv:
             async with HTTPClient(srv.url, transport=mode) as cli:
@@ -3625,13 +3637,41 @@ def test_http_path_templates_and_response_status_across_all_transports(mode):
                     "val": 123,
                 }
 
-                status = await cli.get("/groups/7/status", params={"flag": "1"})
-                assert status == {"gid": "7", "flag": "1"}
+                # Inline query strings in path work identically across all 4 modes.
+                status = await cli.get("/groups/7/status?flag=1&extra=ok")
+                assert status == {"gid": "7", "flag": "1", "extra": "ok"}
+                merged = await cli.get(
+                    "/groups/7/status?flag=1&extra=old", params={"extra": "new"}
+                )
+                assert merged == {"gid": "7", "flag": "1", "extra": "new"}
 
-                with pytest.raises((RPCError, TransportError)) as exc_info:
+                # 410 web.Response, 404 unknown route, 500 unhandled exception, and
+                # unencodable replies all raise RPCError without dropping the session.
+                with pytest.raises(RPCError) as exc_410:
                     await cli.post("/sessions/gone/items/1", {"val": 0})
-                assert exc_info.value.status == 410
-                assert "group gone" in str(exc_info.value)
+                assert exc_410.value.status == 410
+                assert "group gone" in str(exc_410.value)
+
+                with pytest.raises(RPCError) as exc_404:
+                    await cli.get("/does_not_exist")
+                assert exc_404.value.status == 404
+
+                with pytest.raises(RPCError) as exc_500:
+                    await cli.get("/boom")
+                assert exc_500.value.status == 500
+                assert "handler exploded" in str(exc_500.value)
+
+                with pytest.raises(RPCError) as exc_enc:
+                    await cli.get("/bad_reply")
+                assert exc_enc.value.status == 500
+                assert "Failed to encode reply" in str(exc_enc.value)
+
+                # Session remains healthy after errors and reply encoding failures.
+                assert await cli.get("/groups/8/status?flag=ok") == {
+                    "gid": "8",
+                    "flag": "ok",
+                    "extra": None,
+                }
 
     asyncio.run(_run())
 
@@ -3915,3 +3955,111 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
         assert "NON_IPC_SHM_OK_1" in out1
     finally:
         _cleanup_procs([p0, p1])
+
+
+def test_codec_decode_unaligned_uint8_tensor_ctypes_fallback_no_uaf(monkeypatch):
+    """Decoding unaligned tensor/ndarray from a uint8 torch.Tensor survives GC under ctypes fallback."""
+    import ctypes
+    import gc
+
+    codec = BinaryFrameCodec()
+    # Choose a key length that makes data_base unaligned mod 8.
+    expected_t = torch.arange(5, dtype=torch.int64)
+    expected_np = np.arange(5, 10, dtype=np.int64)
+    raw_bytes = bytes(codec.encode({"pad": "x", "t": expected_t, "a": expected_np}))
+    prefix_size = codec._PREFIX_STRUCT.size
+    _, header_len = codec._PREFIX_STRUCT.unpack_from(raw_bytes, 0)
+    if (prefix_size + header_len) % 8 == 0:
+        raw_bytes = bytes(
+            codec.encode({"pad": "xx", "t": expected_t, "a": expected_np})
+        )
+        _, header_len = codec._PREFIX_STRUCT.unpack_from(raw_bytes, 0)
+    assert (prefix_size + header_len) % 8 != 0
+
+    def _ctypes_only_mv(tensor: Any, nbytes: int) -> memoryview:
+        buf = (ctypes.c_ubyte * nbytes).from_address(tensor.data_ptr())
+        return memoryview(buf).cast("B")
+
+    monkeypatch.setattr(StagingRingBuffer, "_tensor_memoryview", _ctypes_only_mv)
+
+    def _decode_and_drop() -> dict[str, Any]:
+        u8 = torch.tensor(list(raw_bytes), dtype=torch.uint8)
+        return codec.decode(u8)
+
+    decoded = _decode_and_drop()
+    gc.collect()
+    # Spray freshly allocated memory to expose any dangling pointer.
+    _spray = [torch.full((len(raw_bytes),), 0x7F, dtype=torch.uint8) for _ in range(32)]
+    del _spray
+    gc.collect()
+    assert torch.equal(decoded["t"], expected_t)
+    assert np.array_equal(decoded["a"], expected_np)
+
+
+def test_http_handshake_burst_and_cpu_group_timeout_and_wildcard_register():
+    """Startup burst >16 clients all negotiate connection; from_init_method forwards timeout; 0.0.0.0 registers node_ip."""
+    from datetime import timedelta
+
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
+
+    # 1. CPUTensorGroup.from_init_method forwards connect_timeout_s from timeout.
+    grp = CPUTensorGroup.from_init_method(
+        init_method="tcp://127.0.0.1:29500",
+        rank=0,
+        world_size=1,
+        num_channels=1,
+        group_name="timeout_probe",
+        timeout=timedelta(seconds=300),
+    )
+    try:
+        assert grp._timeout_s == 300.0
+        assert grp._connect_timeout_s == 300.0
+    finally:
+        grp.close()
+
+    # 2. 24 concurrent auto clients (> _DEFAULT_MAX_PENDING_HANDSHAKES=16) all upgrade to connection.
+    async def _burst() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+
+        @srv.get("/ping")
+        def ping():
+            return {"ok": True}
+
+        async with srv:
+            clients = [HTTPClient(srv.url, transport="auto") for _ in range(24)]
+            try:
+                results = await asyncio.gather(*(c.get("/ping") for c in clients))
+                assert all(r == {"ok": True} for r in results)
+                transports = [c.transport for c in clients]
+                assert transports == ["connection"] * 24, (
+                    f"Expected all 24 clients on connection, got {transports}"
+                )
+            finally:
+                await asyncio.gather(*(c.close() for c in clients))
+
+    asyncio.run(_burst())
+
+    # 3. Worker.create_http_server(host="0.0.0.0", register=True) advertises node_ip, not 127.0.0.1.
+    from types import SimpleNamespace
+
+    from rlinf.scheduler.worker.worker import Worker
+
+    async def _wildcard_register() -> None:
+        mgr = ConnectionManager()
+        worker = Worker.__new__(Worker)
+        worker._worker_name = "WildcardWorker:0"
+        worker._http_servers = {}
+        worker._registered_http_servers = {}
+        worker._worker_info = SimpleNamespace(node_ip="10.20.30.40")
+        worker._rendezvous = SimpleNamespace(connection_manager=mgr)
+        worker._setup_managers = lambda: None
+        worker._resolve_http_local_device = lambda: None
+
+        srv = worker.create_http_server(
+            "svc_wild", host="0.0.0.0", port=0, register=True
+        )
+        async with srv:
+            assert mgr.get_http_endpoint("svc_wild") == f"http://10.20.30.40:{srv.port}"
+        assert mgr.get_http_endpoint("svc_wild") is None
+
+    asyncio.run(_wildcard_register())
