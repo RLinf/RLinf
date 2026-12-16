@@ -1227,6 +1227,12 @@ class HTTPServer:
                     reply = self._response_to_rpc_envelope(result)
                 await _send_conn_reply(reply, req_id)
 
+            # Server-side 2-rank Connection receive loop:
+            # - Drain ready small inline frames directly on the event loop
+            #   (yielding every 16 frames to avoid starving other coroutines).
+            # - Otherwise wait for socket readability via loop.add_reader and
+            #   offload blocking/large tensor receives to a worker thread.
+            # - Dispatch each request concurrently by its "__id__" correlation tag.
             try:
                 inline_streak = 0
                 while not send_failed:
@@ -2371,6 +2377,12 @@ class HTTPClient:
                         )
             return self._negotiated_transport
 
+        # Auto-negotiation order (fastest to most portable):
+        # 1) 2-rank Connection (SHM/TCP/IPC/CCL) when PyTorch is available.
+        # 2) Persistent binary WebSocket (ws-stream) on the HTTP port.
+        # 3) Single-request binary HTTP frames (http-frame).
+        # 4) Plain JSON (http-json) only if the server replied over HTTP
+        #    without RLinf metadata; transient network errors stay retryable.
         async with negotiate_lock:
             if self._closed:
                 raise RuntimeError("HTTPClient has been closed.")
@@ -2659,6 +2671,10 @@ class HTTPClient:
             if str_params is not None:
                 envelope["params"] = str_params
 
+            # Full-duplex multiplexed Connection RPC:
+            # register a response future under req_id before writing, try the
+            # non-blocking inline path for small scalar envelopes, and fall back
+            # to a worker-thread conn.send for tensor or large payloads.
             if mode == "connection":
                 loop = asyncio.get_running_loop()
                 req_id = next(self._conn_req_counter)

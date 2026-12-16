@@ -339,9 +339,15 @@ class AccelPlane:
                 "dtype": BinaryFrameCodec.dtype_to_wire_name(t.dtype),
                 "size": list(t.shape),
             }
+        # Resolve reduce_tensor dynamically so backends that patch it on lazy
+        # import (e.g. torch_npu) export their native IPC reducer.
         rebuild_fn, args = _mp_reductions.reduce_tensor(t)
         if rebuild_fn is not rebuild_cuda_tensor:
+            # Non-CUDA/ROCm vendor reducer (e.g. rebuild_npu_tensor): return
+            # the compact (fn, args) handle tuple for metadata exchange.
             return (rebuild_fn, args)
+        # Standard CUDA/ROCm IPC: unpack into plain bytes/ints so the handle
+        # transfers over RLF1 without pickle.
         (
             _tensor_cls,
             tensor_size,
@@ -391,6 +397,8 @@ class AccelPlane:
             dev = torch.device(target_device)
         cls.set_current_device(dev)
 
+        # Path 1: Structured CUDA/ROCm dict handle — rebuild remote tensor view,
+        # copy into receiver-owned storage, sync stream, and drop remote view.
         if isinstance(handle, dict) and (
             "storage_handle" in handle or handle.get("empty") is True
         ):
@@ -440,6 +448,8 @@ class AccelPlane:
             finally:
                 del remote_tensor
 
+        # Path 2: Vendor reducer tuple (rebuild_fn, args) — invoke rebuilder,
+        # clone/copy into target_device, sync stream, and release remote view.
         remote_tensor_func, remote_tensor_args = handle
         remote_tensor = remote_tensor_func(*remote_tensor_args)
         try:

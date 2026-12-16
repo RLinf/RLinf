@@ -2356,9 +2356,9 @@ class Connection:
         piggyback_payload: Optional[Any] = None,
     ) -> Optional[AsyncFuncWork]:
         """Send an arbitrary object (bare tensor or mixed CPU/GPU container) to peer."""
-        # Validate contiguity (and pre-split structured payloads) BEFORE consuming
-        # send_comm_id or enqueuing work so invalid caller input raises ValueError
-        # immediately without poisoning the connection direction.
+        # 1. Validate contiguity (and pre-split structured payloads) BEFORE
+        #    allocating send_comm_id so invalid inputs fail fast without
+        #    desynchronizing send/recv sequence numbers.
         presplit: Optional[tuple[bytes, list[torch.Tensor], list[torch.Tensor]]] = None
         has_accel_payload = False
         if isinstance(object, torch.Tensor):
@@ -2378,6 +2378,8 @@ class Connection:
         send_comm_id = next(self._send_comm_id_iter)
         self._next_send_comm_id = send_comm_id + 1
 
+        # 2. Standalone / HTTP 2-rank path (no background work queues):
+        #    execute synchronously on the caller's thread.
         if not self._start_work_queues:
             if async_op:
                 raise ValueError(
@@ -2394,6 +2396,9 @@ class Connection:
             )
             return None
 
+        # 3. Cluster work-queue path: map comm_id to a striped channel queue,
+        #    record a stream event so the async worker waits for producer
+        #    kernels on any accelerator tensors, then enqueue or run in order.
         queue_index = send_comm_id % Connection.POOL_SIZE
         send_work = AsyncFuncWork(
             partial(self._run_guarded, "send", self._atomic_send),
@@ -2434,7 +2439,11 @@ class Connection:
         return None
 
     def try_send_inline(self, obj: Any, *, max_bytes: int = 32768) -> bool:
-        """Send a small tensor-free payload inline without blocking when the socket is ready."""
+        """Send a small tensor-free payload inline without blocking when the socket is ready.
+
+        Used by HTTP 2-rank connections to avoid thread-pool handoff on small
+        control/scalar envelopes when the underlying socket is immediately writable.
+        """
         if (
             self._start_work_queues
             or self._require_delivery_ack
@@ -2648,7 +2657,8 @@ class Connection:
     ) -> None:
         self._ensure_initialized(options=options)
 
-        # Bare tensor fast path (no container traversal overhead).
+        # Path 1: Bare tensor fast path — skip container traversal, send a
+        # compact metadata header, and transfer the tensor on its native plane.
         if isinstance(object, torch.Tensor):
             if self._require_contiguous:
                 self._check_contiguous([object])
@@ -2689,7 +2699,9 @@ class Connection:
                     lease.release()
             return
 
-        # Unified single-pass recursive split for all nested/mixed structures.
+        # Path 2: Nested/mixed containers — split into (RLS1 skeleton,
+        # cpu_tensors, accel_tensors). Pure-scalar payloads with no tensors
+        # skip the metadata wrapper and send the raw RLS1 bytes directly.
         if presplit is not None:
             skeleton, cpu_tensors, accel_tensors = presplit
         else:
@@ -2711,6 +2723,9 @@ class Connection:
                 sync_ack=self._require_delivery_ack,
             )
             return
+        # Path 3: Dual-plane transfer — send one TAG_STRUCTURED header (skeleton
+        # + shapes/dtypes + optional compression metadata), stream CPU tensors
+        # on the CPU plane, then route accelerator tensors on the accel plane.
         wire_cpu, compression_meta, leases = self._compress_cpu_tensors(cpu_tensors)
         try:
             if self._net_emu_manager is not None:
@@ -2764,9 +2779,11 @@ class Connection:
     ) -> Any:
         self._ensure_initialized(options=options)
         transport = self._get_ready_transport()
+        # Fast path: bare RLS1 skeleton (no tensors, no metadata wrapper).
         raw_meta = transport.recv_bytes(channel_id=comm_id % Connection.POOL_SIZE)
         if len(raw_meta) >= 4 and raw_meta[:4] == self._wire_codec._SPLIT_MAGIC:
             return self._wire_codec.reassemble_payload(raw_meta, [], [])
+        # Otherwise decode the RLF1/PKL1 header and dispatch by wire tag.
         header = self._decode_meta(raw_meta)
         tag = header["t"]
         has_pb = "pb" in header
@@ -2894,6 +2911,12 @@ class Connection:
         transport = self._get_ready_transport()
         if tensors and tensors[0].device.type != "cpu":
             AccelPlane.set_current_device(tensors[0].device)
+        # Route accelerator tensors across four topology cases:
+        # 1) No CCL and no IPC -> raw transport fallback (CPU-staged).
+        # 2) Same physical device across distinct PIDs (rel == 1) -> IPC or CPU SHM.
+        # 3) Multi-device same-host peers (rel == 0) -> exchange per-tensor
+        #    device IDs to partition same-device (IPC) vs cross-device (CCL).
+        # 4) Different devices / nodes / same PID (rel == -1) -> CCL collectives.
         if not transport.has_accel_ccl and not self._can_use_ipc_with_peer():
             last_idx = len(tensors) - 1
             for idx, t in enumerate(tensors):
@@ -2934,6 +2957,7 @@ class Connection:
         target_dev = self._resolve_recv_accel_device()
         if target_dev.type != "cpu":
             AccelPlane.set_current_device(target_dev)
+        # Mirror _send_accel_tensors routing (fallback / IPC / uncertain / CCL).
         if target_dev.type == "cpu" or (
             not transport.has_accel_ccl and not self._can_use_ipc_with_peer()
         ):
@@ -2972,6 +2996,7 @@ class Connection:
         transport = self._get_ready_transport()
         if targets and targets[0].device.type != "cpu":
             AccelPlane.set_current_device(targets[0].device)
+        # Mirror _send_accel_tensors routing into pre-allocated target buffers.
         if not transport.has_accel_ccl and not self._can_use_ipc_with_peer():
             for t in targets:
                 self._recv_raw(t, self._accel_device_type(), comm_id)
@@ -2998,7 +3023,12 @@ class Connection:
     def _send_accel_list_via_cpu_shm(
         self, tensors: list[torch.Tensor], comm_id: int
     ) -> None:
-        """Stage same-device accelerator tensors through CPU SHM for non-IPC runtimes."""
+        """Stage same-device accelerator tensors through CPU SHM for non-IPC runtimes.
+
+        Copies each tensor D2H and streams it over the CPU plane (POSIX SHM for
+        256 KB-32 MB tensors, UDS inline otherwise) without pickle or a single
+        combined frame cap.
+        """
         specs = [
             (list(t.shape), BinaryFrameCodec.dtype_to_wire_name(t.dtype))
             for t in tensors
@@ -3043,15 +3073,19 @@ class Connection:
     def _send_accel_list_via_ipc(
         self, tensors: list[torch.Tensor], comm_id: int
     ) -> None:
+        # Fall back to per-tensor CPU SHM when the runtime lacks native IPC.
         if not self._supports_native_tensor_ipc():
             self._send_accel_list_via_cpu_shm(tensors, comm_id)
             return
+        # 1. Sync producing streams so device memory is ready before sharing.
         for dev in {t.device for t in tensors if t.device.type != "cpu"}:
             AccelPlane.sync_current_stream(dev)
+        # 2. Export IPC handles (zero-pickle dicts on CUDA/ROCm, reducer tuples
+        #    on other vendors) and send them over the CPU metadata channel.
         handles = [AccelPlane.pack_ipc_tensor(t) for t in tensors]
         self._send_meta_bytes(handles, comm_id)
-        # Rendezvous ack ensures receiver finished copying from IPC handles
-        # before sender releases source storage.
+        # 3. Rendezvous barrier: wait until receiver finishes copying from the
+        #    shared handles and drops remote references before releasing memory.
         self._send_meta_bytes(0, comm_id, sync_ack=True)
         for dev in {t.device for t in tensors if t.device.type != "cpu"}:
             AccelPlane.ipc_collect(dev)
@@ -3063,10 +3097,13 @@ class Connection:
         *,
         out_tensors: Optional[list[torch.Tensor]] = None,
     ) -> list[torch.Tensor]:
+        # Mirror sender fallback when the runtime lacks native IPC.
         if not self._supports_native_tensor_ipc():
             return self._recv_accel_list_via_cpu_shm(
                 target_device, comm_id, out_tensors=out_tensors
             )
+        # 1. Receive handles, map remote device storage, copy into receiver-owned
+        #    buffers, sync the stream, and drop remote handle references.
         handles = self._recv_meta_bytes(comm_id)
         try:
             if out_tensors is not None:
@@ -3088,6 +3125,8 @@ class Connection:
             raise TransportError(
                 f"CUDA IPC receive failed on connection {self._name}: {exc}"
             ) from exc
+        # 2. Complete the rendezvous barrier so sender can safely free storage,
+        #    then reclaim local IPC cache entries.
         self._recv_meta_bytes(comm_id)
         ipc_devs = (
             {dst.device for dst in out_tensors if dst.device.type != "cpu"}

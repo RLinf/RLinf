@@ -481,6 +481,8 @@ class BinaryFrameCodec:
             return {}, []
         device_tensors: dict[int, torch.Tensor] = {}
 
+        # 1. Collect all unique non-empty non-CPU tensors in the payload
+        #    (skipping pure-scalar lists/dicts in C-speed fast paths).
         def _collect(obj: Any) -> None:
             t = _type(obj)
             if t in fast_scalars:
@@ -532,6 +534,9 @@ class BinaryFrameCodec:
         if not device_tensors:
             return {}, []
 
+        # 2. Borrow one contiguous pinned staging slice for all device tensors
+        #    so D2H copies share a single allocation (or fall back to pageable
+        #    host memory if the ring is full).
         total_bytes = sum(t.numel() * t.element_size() for t in device_tensors.values())
         if self._d2h_ring is None:
             with self._init_lock:
@@ -552,6 +557,8 @@ class BinaryFrameCodec:
             )
             extra_owners = [staging_tensor]
 
+        # 3. Enqueue non-blocking D2H copies into the staging slice, then sync
+        #    each touched device stream once before exposing memoryviews.
         staged: dict[int, tuple[Any, memoryview]] = {}
         devices_to_sync: dict[str, torch.device] = {}
         pos = 0
@@ -601,6 +608,8 @@ class BinaryFrameCodec:
             Tuple of ``(chunks, total_bytes, owners)`` where ``owners`` must
             remain alive until all ``memoryview`` chunks have been transmitted.
         """
+        # Stage 1: Batch-copy any accelerator tensors into pinned host memory
+        # up front so encode pays at most one stream sync per device.
         data_chunks: list[bytes | memoryview] = []
         if self.strict_types:
             staged_d2h: dict[int, tuple[Any, memoryview]] = {}
@@ -610,6 +619,8 @@ class BinaryFrameCodec:
         owners: list[Any] = list(d2h_owners)
         cursor = 0
 
+        # Stage 2: Append raw (or LZ4/Zstd-compressed) tensor/array byte views
+        # into gather-write chunks without copying or concatenating buffers.
         def _append_blob(
             mv: memoryview,
             owner: Any,
@@ -692,6 +703,9 @@ class BinaryFrameCodec:
         _type = type
         check_bigint = False
 
+        # Stage 3: Walk the payload tree, replacing tensors/ndarrays with
+        # offset descriptors into data_chunks and encoding special types with
+        # reserved "__rlf__" markers. Pure-scalar containers bypass recursion.
         def _transform(obj: Any) -> Any:
             obj_type = _type(obj)
             if not check_bigint and obj_type in fast_scalars:
@@ -724,6 +738,7 @@ class BinaryFrameCodec:
                 return _encode_dict(obj)
             if _np is not None and not strict and isinstance(obj, _np.generic):
                 return obj.item()
+            # Tensors: reuse pre-staged D2H view or zero-copy CPU byte view.
             if _torch is not None and (
                 obj_type is _torch.Tensor
                 or (not strict and isinstance(obj, _torch.Tensor))
@@ -750,6 +765,8 @@ class BinaryFrameCodec:
                     "raw_nbytes": raw_nbytes,
                     "codec": codec_name,
                 }
+            # NumPy arrays: numeric/structured dtypes go into the raw slab;
+            # object-dtype arrays fall back to leaf pickle.
             if _np is not None and (
                 obj_type is _np.ndarray or (not strict and isinstance(obj, _np.ndarray))
             ):
@@ -806,6 +823,8 @@ class BinaryFrameCodec:
                 return {marker_key: "tuple", "v": [_transform(v) for v in obj]}
             if not strict and obj_type is set:
                 return {marker_key: "set", "v": [_transform(v) for v in obj]}
+            # Dataclasses and msgspec.Struct: recurse over fields so nested
+            # tensors stay in the zero-pickle slab; cache class wire refs.
             if not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
@@ -822,12 +841,17 @@ class BinaryFrameCodec:
                         "cls": self._encode_type_ref(obj_type),
                         "fields": state,
                     }
+            # Arbitrary custom Python objects: leaf-level pickle fallback
+            # (disabled only when strict_types=True for meta-codec fallback).
             if not strict:
                 return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
             raise TypeError(
                 f"BinaryFrameCodec(strict_types=True) cannot encode object of type {type(obj).__name__}."
             )
 
+        # Stage 4: Pack MessagePack header (retrying once with explicit bigint
+        # tagging if a >64-bit integer overflows MessagePack), then prepend
+        # the 8-byte RLF1 prefix ahead of the raw payload chunks.
         try:
             header_obj = _transform(payload)
             try:
@@ -872,6 +896,8 @@ class BinaryFrameCodec:
         Returns:
             :class:`EncodedFrame` context manager owning any borrowed ring leases.
         """
+        # Small frames coalesce into one contiguous buffer (from ring when
+        # available) to avoid gather-write overhead; large frames stay zero-copy.
         chunks, total_bytes, owners = self.encode_chunks(payload)
         owner_leases = [o for o in owners if isinstance(o, RingBufferLease)]
         if total_bytes <= coalesce_threshold:
@@ -964,6 +990,8 @@ class BinaryFrameCodec:
             ValueError: If the frame magic, header length, or payload slice
                 bounds are invalid.
         """
+        # Fast path: validate header and skip full tree walk when the packed
+        # header contains no "__rlf__" marker bytes (pure MessagePack scalars).
         raw_tensor: Any = None
         owned_buf: Any = None
         prefix_size = self._PREFIX_STRUCT.size
@@ -992,6 +1020,8 @@ class BinaryFrameCodec:
                     strict_map_key=False,
                 )
 
+        # Acquire a writable backing view (copying only immutable bytes inputs)
+        # so uncompressed tensors and ndarrays can slice zero-copy views from it.
         if _torch is not None and isinstance(buffer, _torch.Tensor):
             if (
                 buffer.device.type != "cpu"
@@ -1172,6 +1202,8 @@ class BinaryFrameCodec:
 
         marker_key = self._MARKER_KEY
 
+        # Reconstruct each "__rlf__" marker (raw tensor/ndarray slices,
+        # dataclasses, typed containers, and leaf-pickled custom objects).
         def _reconstruct(obj: Any) -> Any:
             if isinstance(obj, dict):
                 kind = obj.get(marker_key)
@@ -1365,6 +1397,9 @@ class BinaryFrameCodec:
         _type = type
         check_bigint = False
 
+        # Single-pass recursive split: extract CPU/NumPy leaves into
+        # cpu_tensors and accelerator tensors into accel_tensors, replacing
+        # each with an indexed slot descriptor in the MessagePack skeleton.
         def _split(obj: Any) -> Any:
             obj_type = _type(obj)
             if not check_bigint and obj_type in fast_scalars:
@@ -1440,6 +1475,8 @@ class BinaryFrameCodec:
                         "d": dtype_name,
                         "s": shape,
                     }
+                # Accelerator tensors below small_accel_inline_bytes copy to CPU
+                # and piggyback on the CPU plane to avoid device IPC/CCL setup.
                 nbytes = contig.numel() * contig.element_size()
                 if small_accel_inline_bytes > 0 and nbytes < small_accel_inline_bytes:
                     idx = len(cpu_tensors)
@@ -1496,6 +1533,8 @@ class BinaryFrameCodec:
                 return {marker_key: "tuple", "v": [_split(item) for item in obj]}
             if obj_type is set:
                 return {marker_key: "set", "v": [_split(item) for item in obj]}
+            # Dataclasses and msgspec.Struct recurse through their fields so
+            # nested tensors still travel on the CPU/accelerator data planes.
             if not isinstance(obj, type):
                 field_names = self._wire_struct_fields(obj)
                 if field_names is not None:
@@ -1514,6 +1553,8 @@ class BinaryFrameCodec:
                     }
             return {marker_key: "pkl", "v": self._pickle_leaf(obj)}
 
+        # Pack the RLS1 skeleton (retrying once with bigint tagging if a >64-bit
+        # integer overflows MessagePack).
         tree = _split(payload)
         try:
             packed = msgpack.packb(tree, use_bin_type=True)
@@ -1541,6 +1582,7 @@ class BinaryFrameCodec:
         import pickle
 
         torch_mod = self._require_torch("reassemble dual-plane tensor payloads")
+        # Validate RLS1 magic and fast-return when the skeleton has no markers.
         mv = memoryview(skeleton_bytes)
         if len(mv) < 4 or bytes(mv[:4]) != self._SPLIT_MAGIC:
             raise ValueError(
@@ -1569,6 +1611,9 @@ class BinaryFrameCodec:
                 accel_device_resolved = True
             return resolved_accel_device
 
+        # Walk the skeleton and plug received cpu_tensors / accel_tensors back
+        # into their original slots; small accelerator tensors inlined over CPU
+        # copy back to target_accel_device asynchronously and sync once below.
         def _restore(obj: Any) -> Any:
             nonlocal moved_accel_device
             if isinstance(obj, dict):

@@ -1146,6 +1146,10 @@ class CPUTensorGroup:
         key = (dst_rank, channel_id, role)
         sock = self._get_outgoing_socket(dst_rank, channel_id, role)
         nbytes = len(mv)
+        # Same-host transfers between 256 KB and half the SHM pool offload data
+        # into POSIX shared memory: write bytes to the sender's pool, send a 20B
+        # descriptor + pool name over UDS, wait for a 1B copy-done ACK, then
+        # release the SHM slot for reuse.
         same_host = self._peer_endpoints[dst_rank].get("host_id") == self._host_id
         if (
             same_host
@@ -1176,6 +1180,8 @@ class CPUTensorGroup:
                         shm_pool.release(ref)
                 return
 
+        # Inline socket path (small same-host frames < 256 KB, oversized frames
+        # > pool/2, or cross-host TCP): gather-write [20B header, raw view].
         mode = self._MODE_INLINE_ACK if sync_ack else self._MODE_INLINE
         hdr = self._PACKET_HDR.pack(mode, 0, 0, nbytes, 0)
         try:
@@ -1265,6 +1271,8 @@ class CPUTensorGroup:
                 return bytearray()
 
             out = bytearray(nbytes)
+            # SHM path: attach (and cache) the sender's POSIX pool by name,
+            # copy into out, and send 1B ACK so sender frees the slot.
             if mode == self._MODE_SHM:
                 name_buf = bytearray(pool_name_len)
                 SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
@@ -1389,6 +1397,8 @@ class CPUTensorGroup:
                     SocketStreamIO.send_chunks(sock, [b"\x01"])
                 return
 
+            # Copy directly into the destination tensor's raw byte view when
+            # contiguous; otherwise receive into a temporary uint8 buffer first.
             contig_target = (
                 tensor.is_contiguous() and not tensor.is_conj() and not tensor.is_neg()
             )
@@ -1398,6 +1408,8 @@ class CPUTensorGroup:
                 dst_owner = torch.empty(nbytes, dtype=torch.uint8)
             dst_mv = memoryview(dst_owner.numpy()).cast("B")
 
+            # SHM path: attach (and cache) the sender's POSIX pool by name,
+            # copy straight into dst_mv, and send 1B ACK so sender frees the slot.
             if mode == self._MODE_SHM:
                 name_buf = bytearray(pool_name_len)
                 SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
@@ -1417,6 +1429,7 @@ class CPUTensorGroup:
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
                 return
 
+            # Inline UDS/TCP path: stream raw bytes directly into dst_mv.
             SocketStreamIO.recv_exact_into(sock, dst_mv)
             if not contig_target:
                 with torch.no_grad():
