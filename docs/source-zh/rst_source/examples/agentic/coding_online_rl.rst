@@ -170,7 +170,7 @@ Coding Online RL
          export LLMASJUDGE_API_URL=your_api_url
          export LLMASJUDGE_API_KEY=your_api_key
          export LLMASJUDGE_MODEL=your_model  # 可选；确保 prompt 适配所选模型
-         bash examples/agent/coding_online_rl/run_main_coding_rl_llm_judge.sh qwen2.5-1.5b-grpo-llm_judge-fsdp_ascend \
+         rlinf train --venv .venv-ascend coding_online_rl/qwen2.5-1.5b-grpo-llm_judge-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-Coder-1.5B \
            data.train_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_train_3k.jsonl"]' \
            data.val_data_paths='["./code-fim-v2-python-filtered/code-fim-v2-python-filtered_formatted_test_1k.jsonl"]'

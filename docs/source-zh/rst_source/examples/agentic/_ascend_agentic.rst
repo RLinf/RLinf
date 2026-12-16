@@ -5,7 +5,8 @@
    git clone https://github.com/RLinf/RLinf.git && cd RLinf
    source /usr/local/Ascend/ascend-toolkit/set_env.sh
    source /usr/local/Ascend/nnal/atb/set_env.sh
-   bash requirements/install.sh --platform ascend --no-root agentic --venv .venv-ascend
+   pip install rlinf-cli
+   rlinf install --platform ascend --no-root agentic --venv .venv-ascend
    source .venv-ascend/bin/activate
 
 .. note::

@@ -267,7 +267,11 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
 
       .. code-block:: bash
 
-         bash examples/agent/searchr1/run_train_ascend.sh train_qwen2.5_ascend \
+         export HCCL_INTRA_ROCE_ENABLE=1
+         export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
+         export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
+         export RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES=1
+         rlinf train --venv .venv-ascend searchr1/train_qwen2.5_ascend \
            rollout.model.model_path=./Qwen2.5-3B-Instruct \
            'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
            tools.search.server_addr=<server_ip>:8000

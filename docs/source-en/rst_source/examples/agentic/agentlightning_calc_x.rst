@@ -147,7 +147,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          export HCCL_INTRA_ROCE_ENABLE=1
          export HCCL_HOST_SOCKET_PORT_RANGE=60000-60050
          export HCCL_NPU_SOCKET_PORT_RANGE=61000-61050
-         bash examples/agent/agentlightning/calc_x/run_calc_x.sh qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
+         rlinf train --venv .venv-ascend calc_x/qwen2.5-1.5b-enginehttp-multiturn-fsdp_ascend \
            rollout.model.model_path=./Qwen2.5-1.5B-Instruct \
            data.train_data_paths='["./calc_x/train.parquet"]' \
            data.val_data_paths='["./calc_x/test.parquet"]' \
