@@ -1122,6 +1122,17 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
             "Expected megatron.ckpt_fully_parallel_save_process_group to be "
             f"'dp' or 'ep_dp', got {cfg.megatron.ckpt_fully_parallel_save_process_group!r}."
         )
+        if (
+            cfg.megatron.ckpt_fully_parallel_save
+            and cfg.megatron.ckpt_fully_parallel_save_process_group == "ep_dp"
+        ):
+            from megatron.core import __version__ as mcore_version
+            from packaging.version import Version
+
+            assert Version(mcore_version).release >= (0, 17), (
+                "megatron.ckpt_fully_parallel_save_process_group='ep_dp' requires "
+                f"Megatron-Core 0.17 or later, got {mcore_version}. Use 'dp' instead."
+            )
         cfg.megatron.ckpt_fully_parallel_load_process_group = cfg.megatron.get(
             "ckpt_fully_parallel_load_process_group", "dp"
         )
@@ -1131,13 +1142,13 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         cfg.megatron.dist_ckpt_strictness = cfg.megatron.get(
             "dist_ckpt_strictness", "assume_ok_unexpected"
         )
-        cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", "torch")
+        expected_format = "torch_dist" if cfg.megatron.use_dist_ckpt else "torch"
+        cfg.megatron.ckpt_format = cfg.megatron.get("ckpt_format", expected_format)
         if cfg.megatron.async_save:
             assert cfg.megatron.use_dist_ckpt, (
                 "megatron.async_save requires megatron.use_dist_ckpt=True, "
                 f"got {cfg.megatron.use_dist_ckpt!r}."
             )
-        expected_format = "torch_dist" if cfg.megatron.use_dist_ckpt else "torch"
         assert cfg.megatron.ckpt_format == expected_format, (
             f"megatron.use_dist_ckpt={cfg.megatron.use_dist_ckpt!r} requires "
             f"megatron.ckpt_format={expected_format!r}, got {cfg.megatron.ckpt_format!r}."

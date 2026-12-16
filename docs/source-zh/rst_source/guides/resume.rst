@@ -17,6 +17,8 @@
 
 训练到达最后一步或触发 ``max_run_time`` 时也会定期保存。将 ``runner.max_ckpt_to_keep`` 设为 ``null`` 或非正数则保留全部定期 checkpoint；临时 checkpoint 不计入保留上限，后续步骤写完后，框架再删除更早的临时目录。临时 checkpoint 可完整恢复训练，但会跳过 FSDP 完整权重和 Megatron-Bridge 的 Hugging Face 权重导出。
 
+SAC 和 DAgger 保存临时 checkpoint 时也要等回放数据写完。回放缓冲区较大、影响训练速度时，可以关闭逐步保存，改用定期保存。
+
 开启异步保存
 ------------
 
@@ -46,7 +48,7 @@
              ckpt_format: torch_dist
              async_save: true
 
-      在 Megatron 中启用异步保存时，需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
+      开启分布式 checkpoint 后，保存格式默认为 ``torch_dist``\ 。如果原配置中已有 ``ckpt_format: torch``\ ，请按上例修改。
 
       使用 Megatron-Bridge 时，定期保存仍会同步导出 Hugging Face 权重（临时保存自动跳过）；只需续训时，可将 ``actor.megatron.save_hf_ckpt`` 设为 ``false``\ 。
 

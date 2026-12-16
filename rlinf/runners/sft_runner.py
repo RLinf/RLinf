@@ -87,69 +87,76 @@ class SFTRunner:
             desc="Global Step",
             ncols=800,
         )
-        for _step in range(start_step, self.max_steps):
-            if hasattr(self.actor, "set_global_step"):
-                # set global step
-                self.actor.set_global_step(self.global_step)
 
-            with self.timer("step"):
-                actor_handle: Handle = self.actor.run_training()
-                actor_metrics = actor_handle.wait()
+        try:
+            for _step in range(start_step, self.max_steps):
+                if hasattr(self.actor, "set_global_step"):
+                    # set global step
+                    self.actor.set_global_step(self.global_step)
 
-                self.global_step += 1
+                with self.timer("step"):
+                    actor_handle: Handle = self.actor.run_training()
+                    actor_metrics = actor_handle.wait()
 
-                eval_model, save_model, _ = check_progress(
-                    self.global_step,
-                    self.max_steps,
-                    self.cfg.runner.val_check_interval,
-                    self.cfg.runner.save_interval,
-                    1.0,
-                    run_time_exceeded=False,
-                )
+                    self.global_step += 1
 
-                self._maybe_save_checkpoint(save_model)
+                    eval_model, save_model, _ = check_progress(
+                        self.global_step,
+                        self.max_steps,
+                        self.cfg.runner.val_check_interval,
+                        self.cfg.runner.save_interval,
+                        1.0,
+                        run_time_exceeded=False,
+                    )
 
-                should_stop = False
+                    self._maybe_save_checkpoint(save_model)
+
+                    should_stop = False
+                    if eval_model:
+                        eval_handle: Handle = self.actor.run_eval()
+                        eval_metrics = eval_handle.wait()
+
+                        if self.early_stop is not None:
+                            should_stop, best_val_acc_improved = self.early_stop.update(
+                                eval_metrics[0]
+                            )
+                            if best_val_acc_improved:
+                                self._save_checkpoint(is_best=True)
+
+                time_metrics = self.timer.consume_durations()
+                time_metrics["training"] = actor_handle.consume_duration()
                 if eval_model:
-                    eval_handle: Handle = self.actor.run_eval()
-                    eval_metrics = eval_handle.wait()
+                    time_metrics["evaluate"] = eval_handle.consume_duration()
+                time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
+                merged_actor_metrics = {}
+                # get the merged actor metrics from all ranks
+                for metrics in actor_metrics:
+                    for k, v in metrics.items():
+                        if k not in merged_actor_metrics:
+                            merged_actor_metrics[k] = v
+                training_metrics = {
+                    f"train/{k}": v for k, v in merged_actor_metrics.items()
+                }
+                self.metric_logger.log(time_metrics, _step)
+                self.metric_logger.log(training_metrics, _step)
 
-                    if self.early_stop is not None:
-                        should_stop, best_val_acc_improved = self.early_stop.update(
-                            eval_metrics[0]
-                        )
-                        if best_val_acc_improved:
-                            self._save_checkpoint(is_best=True)
+                logging_metrics = time_metrics
+                logging_metrics.update(training_metrics)
 
-            time_metrics = self.timer.consume_durations()
-            time_metrics["training"] = actor_handle.consume_duration()
-            if eval_model:
-                time_metrics["evaluate"] = eval_handle.consume_duration()
-            time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
-            merged_actor_metrics = {}
-            # get the merged actor metrics from all ranks
-            for metrics in actor_metrics:
-                for k, v in metrics.items():
-                    if k not in merged_actor_metrics:
-                        merged_actor_metrics[k] = v
-            training_metrics = {
-                f"train/{k}": v for k, v in merged_actor_metrics.items()
-            }
-            self.metric_logger.log(time_metrics, _step)
-            self.metric_logger.log(training_metrics, _step)
+                if eval_model:
+                    evaluate_metrics = {
+                        f"eval/{k}": v for k, v in eval_metrics[0].items()
+                    }
+                    logging_metrics.update(evaluate_metrics)
+                    self.metric_logger.log(evaluate_metrics, _step)
 
-            logging_metrics = time_metrics
-            logging_metrics.update(training_metrics)
-
-            if eval_model:
-                evaluate_metrics = {f"eval/{k}": v for k, v in eval_metrics[0].items()}
-                logging_metrics.update(evaluate_metrics)
-                self.metric_logger.log(evaluate_metrics, _step)
-
-            global_pbar.set_postfix(logging_metrics, refresh=False)
-            global_pbar.update(1)
-            if should_stop:
-                break
+                global_pbar.set_postfix(logging_metrics, refresh=False)
+                global_pbar.update(1)
+                if should_stop:
+                    break
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
 
         self._checkpoint_manager.close()
         if self.early_stop is not None and self.early_stop.best_val_acc > 0:

@@ -313,46 +313,48 @@ class SuperMimicRunner(EmbodiedRunner):
     def run(self) -> None:
         start_step = self.global_step
         start_time = time.time()
-        self._logged_step = start_step
-        self._set_global_step()
-        self.update_rollout_weights()
+        try:
+            self._logged_step = start_step
+            self._set_global_step()
+            self.update_rollout_weights()
 
-        while self.global_step < self.max_steps:
-            step = self.global_step
-            profiled_step = step if self._should_profile_step(step) else None
-            if profiled_step is not None:
-                self._open_profiling_window(profiled_step)
-            with self.timer("step"):
-                with self.timer("generate_rollouts"):
-                    env_handle, rollout_handle, due = self._collect_until_update()
-                # check_progress matches exact multiples, so a batch that would
-                # pass a save or evaluation step stops on that step first.
-                spans = boundary_update_spans(
-                    step,
-                    due,
-                    self.max_steps,
-                    int(self.cfg.runner.save_interval),
-                    int(self.cfg.runner.val_check_interval),
-                )
-                (
-                    actor_handle,
+            while self.global_step < self.max_steps:
+                step = self.global_step
+                profiled_step = step if self._should_profile_step(step) else None
+                if profiled_step is not None:
+                    self._open_profiling_window(profiled_step)
+                with self.timer("step"):
+                    with self.timer("generate_rollouts"):
+                        env_handle, rollout_handle, due = self._collect_until_update()
+                    # check_progress matches exact multiples, so a batch that would
+                    # pass a save or evaluation step stops on that step first.
+                    spans = boundary_update_spans(
+                        step,
+                        due,
+                        self.max_steps,
+                        int(self.cfg.runner.save_interval),
+                        int(self.cfg.runner.val_check_interval),
+                    )
+                    (
+                        actor_handle,
+                        training_metrics,
+                        eval_metrics,
+                        last_step,
+                        span_durations,
+                    ) = self._execute_update_spans(spans)
+                if profiled_step is not None:
+                    self._close_profiling_window(profiled_step)
+                self._log_iteration(
+                    last_step,
+                    start_time,
+                    start_step,
+                    (env_handle, rollout_handle, actor_handle),
                     training_metrics,
                     eval_metrics,
-                    last_step,
                     span_durations,
-                ) = self._execute_update_spans(spans)
-            if profiled_step is not None:
-                self._close_profiling_window(profiled_step)
-            self._log_iteration(
-                last_step,
-                start_time,
-                start_step,
-                (env_handle, rollout_handle, actor_handle),
-                training_metrics,
-                eval_metrics,
-                span_durations,
-            )
-        self._finish_run()
+                )
+        finally:
+            self._finish_run()
 
     def _execute_update_spans(
         self, spans: list[int]

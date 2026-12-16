@@ -77,8 +77,14 @@ class CheckpointTask(ABC):
         """Drain pending work and release resources even when a write fails."""
         try:
             self.wait()
-        finally:
-            self._release()
+        except BaseException:
+            self.abort()
+            raise
+        self._release()
+
+    @abstractmethod
+    def abort(self) -> None:
+        """Release local resources without publishing a failed save."""
 
     @abstractmethod
     def _drain(self, blocking: bool) -> bool: ...

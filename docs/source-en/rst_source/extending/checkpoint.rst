@@ -183,7 +183,7 @@ The runner decides when to save and which components to include. The manager tra
    * - Initialization
      - Give the manager the retention limit. Choose a directory all nodes can read and write.
    * - ``run()``
-     - Check the schedule after each update. Call ``close()`` before stopping workers on normal exit, including early stops.
+     - Close the checkpoint manager on success or abort pending saves on failure.
    * - ``_maybe_save_checkpoint(save_model)``
      - Use the schedule and per-step setting to choose when to save.
    * - ``_save_checkpoint(is_temporary)``
@@ -239,14 +239,18 @@ This example uses an initialized SFT actor group that performs one update per tr
            self.actor.load_checkpoint(str(Path(path) / "actor")).wait()
 
        def run(self):
-           while self.global_step < self.max_steps:
-               self.actor.run_training().wait()
-               self.global_step += 1
-               _, save_model, _ = check_progress(
-                   self.global_step, self.max_steps, val_check_interval=-1,
-                   save_interval=self.cfg.runner.save_interval, limit_val_batches=0,
-               )
-               self._maybe_save_checkpoint(save_model)
+           try:
+               while self.global_step < self.max_steps:
+                   self.actor.run_training().wait()
+                   self.global_step += 1
+                   _, save_model, _ = check_progress(
+                       self.global_step, self.max_steps, val_check_interval=-1,
+                       save_interval=self.cfg.runner.save_interval, limit_val_batches=0,
+                   )
+                   self._maybe_save_checkpoint(save_model)
+           except BaseException:
+               self._checkpoint_manager.abort()
+               raise
            self._checkpoint_manager.close()
 
 For a fresh run, call ``run()``. To resume, call ``resume(path)`` with the selected step directory before ``run()``.
@@ -307,11 +311,11 @@ The manager runs in the runner process and tracks at most one pending async chec
    * - ``close() -> None``
      - On normal exit, wait and release all async queues used during the run. Commit only if every worker succeeds.
    * - ``abort() -> None``
-     - On error, drain and release the queues. Leave the step unpublished with its marker in place.
+     - Release worker queues and keep the incomplete marker. Megatron skips distributed finalization.
 
 If the transaction body, ``poll()``, or ``wait()`` raises an exception, the manager calls ``abort()`` and re-raises it.
 
-If training fails outside these operations, any pending checkpoint keeps its ``.in_progress`` marker. If you catch the error and plan to reuse the workers, call ``abort()`` before continuing.
+To stop early, use ``break`` so the loop reaches ``close()`` before workers stop. If training fails, call ``abort()`` and re-raise the exception.
 
 Completed checkpoints marked ``.temporary`` remain resumable until the next commit deletes temporary directories with lower step numbers. Permanent commits also prune older complete permanent checkpoints beyond ``max_ckpt_to_keep``. Pass ``prune=False`` to ``begin_save()`` when you want to skip both cleanup steps (for example, when saving a best model).
 
@@ -341,6 +345,8 @@ Pass the whole training worker group to the transaction. Each rank implements th
      - Wait for local writes and keep the queue.
    * - ``close_checkpoint() -> None``
      - Wait for writes and release resources.
+   * - ``abort_checkpoint() -> None``
+     - Release resources without publishing the failed checkpoint. Repeated calls must be safe.
    * - ``load_checkpoint(load_path)``
      - Restore training state from the group's subdirectory. The runner waits for the whole group to load.
 
@@ -436,9 +442,9 @@ For multiple optimizers on one model, pass them together as in ``rlinf/workers/a
 How Backends Protect Snapshots
 ------------------------------
 
-The FSDP and Megatron async tasks inherit ``CheckpointTask`` (``rlinf/utils/checkpoint.py``). Each worker delegates progress checks, waits, and shutdown to the task's ``poll()``, ``wait()``, and ``close()``, and the base class records write errors and re-raises them on subsequent polls and waits.
+FSDP and Megatron workers delegate queue operations to ``CheckpointTask`` (``rlinf/utils/checkpoint.py``). The task records write errors and re-raises them on subsequent polls and waits.
 
-To add a new backend, set ``pending = True`` when submitting async work and implement ``_drain(blocking)`` to report whether the queue is empty (a successful blocking wait must return ``True``). Release resources in ``_release()``, which runs even if waiting fails.
+For a new backend, set ``pending = True`` on submission. Implement ``_drain(blocking)`` to report whether the queue is empty. A successful blocking wait must return ``True``. Implement ``_release()`` for normal shutdown and ``abort()`` for failures, including ranks that never submitted a write.
 
 Forward and backward passes overlap disk writes, and the backend automatically waits before ``optimizer.step()`` if the background writer still reads CPU optimizer tensors. To keep that protection active, pass each FSDP optimizer to the save call for its model and run Megatron updates through ``optimizer_step()``.
 

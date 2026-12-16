@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import os
 import shutil
 import threading
@@ -473,8 +474,8 @@ def test_checkpoint_manager_close_terminates_worker_after_poll_completed(
     worker.close_checkpoint.assert_called_once()
 
 
-def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
-    pytest.importorskip("megatron.core")
+def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults(monkeypatch):
+    mcore = pytest.importorskip("megatron.core")
     from rlinf.config import validate_megatron_cfg
 
     def _base_cfg(**megatron_overrides):
@@ -507,10 +508,9 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
 
     for async_save in (False, True):
         dist_cfg = validate_megatron_cfg(
-            _base_cfg(
-                use_dist_ckpt=True, ckpt_format="torch_dist", async_save=async_save
-            )
+            _base_cfg(use_dist_ckpt=True, async_save=async_save)
         )
+        assert dist_cfg.megatron.ckpt_format == "torch_dist"
         assert dist_cfg.megatron.save_hf_ckpt is True
         assert dist_cfg.megatron.async_strategy == "mcore"
 
@@ -560,6 +560,18 @@ def test_validate_megatron_cfg_async_save_and_dist_ckpt_defaults():
 
     global_cfg = validate_megatron_cfg(_base_cfg(non_persistent_ckpt_type="global"))
     assert global_cfg.megatron.non_persistent_ckpt_type == "global"
+
+    parallel = {
+        "use_dist_ckpt": True,
+        "ckpt_fully_parallel_save": True,
+        "ckpt_fully_parallel_save_process_group": "ep_dp",
+    }
+    monkeypatch.setattr(mcore, "__version__", "0.13.0")
+    with pytest.raises(AssertionError, match="ep_dp.*0.17"):
+        validate_megatron_cfg(_base_cfg(**parallel))
+    validate_megatron_cfg(_base_cfg(use_dist_ckpt=True, ckpt_fully_parallel_save=True))
+    monkeypatch.setattr(mcore, "__version__", "0.18.3")
+    validate_megatron_cfg(_base_cfg(**parallel))
 
 
 def test_megatron_preprocess_common_state_dict_converts_dictconfig():
@@ -831,6 +843,27 @@ def test_async_cleanup_failure_preserves_published_checkpoint(
     assert not list(tmp_path.glob(".deleting-*"))
 
 
+def test_checkpoint_recovers_only_unlocked_retired_steps(tmp_path):
+    abandoned = tmp_path / (".deleting-global_step_1-" + "a" * 32)
+    busy = tmp_path / (".deleting-global_step_2-" + "b" * 32)
+    other = tmp_path / ".deleting-global_step_3-backup"
+    for path in (abandoned, busy, other):
+        path.mkdir()
+    worker = MagicMock()
+    worker.save_checkpoint.return_value.wait.return_value = [False]
+    fd = os.open(busy, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        manager = CheckpointManager()
+        with manager.begin_save(str(tmp_path / "global_step_4"), 4) as save:
+            save.save_worker(worker, "actor")
+        manager.close()
+        assert not abandoned.exists()
+        assert busy.exists() and other.exists()
+    finally:
+        os.close(fd)
+
+
 def test_megatron_save_checkpoint_skips_hf_export_when_temporary(
     tmp_path: Path, monkeypatch
 ):
@@ -1002,6 +1035,121 @@ def test_megatron_collocated_save_preserves_gpu_residency_and_skips_duplicate_d2
     assert torch.equal(module.weight.cpu_data, torch.full((2, 4), 3.0))
 
 
+@pytest.mark.parametrize("offloaded", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_megatron_checkpoint_stages_fused_adam_scales(
+    tmp_path, monkeypatch, offloaded, fail
+):
+    from rlinf.scheduler import Worker
+
+    if Worker.torch_device_type != "cuda" or not Worker.torch_platform.is_available():
+        pytest.skip("Requires CUDA for Transformer Engine FusedAdam")
+    pytest.importorskip("megatron.training")
+    te = pytest.importorskip("transformer_engine.pytorch.optimizers")
+    from rlinf.hybrid_engines.megatron import megatron_model_manager as backend
+
+    module = nn.Linear(4, 2, bias=False, device="cuda", dtype=torch.bfloat16)
+    param = module.weight
+    adam = te.FusedAdam(
+        [param],
+        master_weights=True,
+        master_weight_dtype=torch.float16,
+        exp_avg_dtype=torch.float16,
+        exp_avg_sq_dtype=torch.float16,
+    )
+    param.grad = torch.ones_like(param)
+    adam.step()
+    original_states = adam.state[param].copy()
+    original_scales = adam._scales[param].copy()
+    expected = {
+        name: adam.get_unscaled_state(param, name).cpu() for name in original_states
+    }
+    mgr = backend.MegatronModelManager.__new__(backend.MegatronModelManager)
+    mgr.is_running = True
+    mgr._checkpoint_task = backend.MegatronCheckpointTask()
+    mgr._cpu_staging = backend._CpuOffloadStaging()
+    mgr.is_weight_offloaded = mgr.is_optimizer_offloaded = mgr.mbridge = False
+    mgr.is_grad_offloaded = True
+    mgr.model = [module]
+    mgr.optimizer = SimpleNamespace(optimizer=adam)
+    mgr.lr_scheduler = None
+    mgr.checkpoint_context = {}
+    mgr._should_use_cpu_offload_buffer = lambda: (False, True)
+    if offloaded:
+        mgr.offload_megatron_optimizer()
+        for name, scale in original_scales.items():
+            assert adam._scales[param][name] is scale
+            torch.testing.assert_close(scale.cpu_data, scale.cpu())
+
+    path = tmp_path / "optimizer.pt"
+
+    def save(**kwargs):
+        assert mgr.is_optimizer_offloaded is offloaded
+        state = adam.state_dict()
+        torch.testing.assert_close(state["state"][0], expected)
+        for name, scale in original_scales.items():
+            assert adam._scales[param][name] is scale.cpu_data
+            assert scale.cpu_data.is_pinned()
+        if fail:
+            raise OSError("disk full")
+        torch.save(state, path)
+
+    args = SimpleNamespace(use_dist_ckpt=True, async_save=False)
+    monkeypatch.setattr(backend, "get_args", lambda: args)
+    monkeypatch.setattr(backend, "save_checkpoint", save)
+    if fail:
+        with pytest.raises(OSError, match="disk full"):
+            mgr.save_checkpoint(str(tmp_path), step=1)
+    else:
+        mgr.save_checkpoint(str(tmp_path), step=1)
+        torch.testing.assert_close(
+            torch.load(path, weights_only=True)["state"][0], expected
+        )
+
+    for name, scale in original_scales.items():
+        assert adam._scales[param][name] is scale
+        assert adam.state[param][name] is original_states[name]
+    assert mgr.is_optimizer_offloaded is offloaded
+    mgr.onload_megatron_optimizer()
+    for name in expected:
+        torch.testing.assert_close(
+            adam.get_unscaled_state(param, name).cpu(), expected[name]
+        )
+    adam.step()
+    assert torch.isfinite(param).all()
+    assert not torch.equal(
+        adam.get_unscaled_state(param, "exp_avg").cpu(), expected["exp_avg"]
+    )
+
+
+def _check_megatron_partial_abort(tmp_path, device, mesh):
+    from megatron.core.dist_checkpointing.strategies.async_utils import AsyncRequest
+    from megatron.training import async_utils
+
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+    )
+
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    task = MegatronCheckpointTask()
+    with pytest.MonkeyPatch.context() as patch:
+        args = SimpleNamespace(async_strategy="mcore", async_save=True)
+        patch.setattr(async_utils, "get_args", lambda: args)
+        if dist.get_rank() == 1:
+            async_utils.schedule_async_save(AsyncRequest(None, (), [tracker.touch]))
+            task.pending = True
+        task.abort()
+        task.abort()
+        assert not task.pending and async_utils.is_empty_async_queue()
+    dist.barrier()
+    assert not tracker.exists()
+
+
+def test_megatron_abort_discards_unpublished_request(tmp_path):
+    pytest.importorskip("megatron.training")
+    _run_two_ranks(tmp_path, _check_megatron_partial_abort)
+
+
 @pytest.mark.parametrize("async_save", [False, True])
 @pytest.mark.parametrize("offloaded", [False, True])
 def test_megatron_save_preserves_ddp_backward_hooks(
@@ -1088,7 +1236,7 @@ def test_megatron_blocking_wait_requires_an_empty_queue(monkeypatch):
         task.wait()
     with pytest.raises(RuntimeError, match="still pending"):
         task.close()
-    assert calls == [(True, False), (True, True)]
+    assert calls == [(True, False)]
 
 
 def test_megatron_dist_ckpt_offloaded_fp32_params_falls_back_to_gpu_residency(
@@ -1867,6 +2015,68 @@ def test_fsdp_checkpoint_files_and_permissions(tmp_path, asynchronous):
         assert (tmp_path / name).stat().st_mode == reference.stat().st_mode
 
 
+def _check_partial_staging_failure(tmp_path, device, mesh):
+    manager = _cpu_checkpoint_manager()
+    task = manager._checkpoint_task
+
+    def fail(*args, **kwargs):
+        raise MemoryError("CPU staging failed")
+
+    for owner, method in [(task.pool, "stage_checkpoint_state"), (task, "submit")]:
+        with pytest.MonkeyPatch.context() as patch:
+            if dist.get_rank() == 0:
+                patch.setattr(owner, method, fail)
+                error, message = MemoryError, "CPU staging failed"
+            else:
+                error, message = RuntimeError, "Another rank failed"
+            with pytest.raises(error, match=message):
+                manager.save_checkpoint(str(tmp_path), step=1, is_temporary=True)
+        assert not task.pending and task.group is None
+        assert not (tmp_path / "dcp_checkpoint" / ".metadata").exists()
+        dist.barrier()
+
+
+def test_fsdp_staging_failure_prevents_partial_collective(tmp_path):
+    _run_two_ranks(tmp_path, _check_partial_staging_failure)
+
+
+def test_full_export_reuses_independent_tensors_and_isolates_views(
+    tmp_path, monkeypatch
+):
+    from rlinf.hybrid_engines.fsdp.strategy import checkpoint as backend
+
+    model = nn.Linear(4, 2)
+    model.register_buffer("running", torch.ones(3))
+    gathered = model.weight.detach().clone()
+
+    def gather(module, state, prefix, metadata):
+        state["weight"] = gathered
+        state["running"] = module.running[1:]
+
+    model.register_state_dict_post_hook(gather)
+    task = backend.FSDPCheckpointTask(pin_memory=False, thread_count=1)
+    task.start()
+    gate = threading.Event()
+    original_save = torch.save
+    path = tmp_path / "full.pt"
+
+    def save(state, path):
+        assert gate.wait(timeout=10)
+        assert state["weight"] is gathered
+        original_save(state, path)
+
+    monkeypatch.setattr(torch, "save", save)
+    try:
+        backend.CheckpointWriter(str(tmp_path), task).write_full(model, str(path), save)
+        model.running.zero_()
+    finally:
+        gate.set()
+        task.close()
+    torch.testing.assert_close(
+        torch.load(path, weights_only=True)["running"], torch.ones(2)
+    )
+
+
 def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path):
     manager = _cpu_checkpoint_manager()
     with pytest.raises(RuntimeError, match="boom"):
@@ -2379,6 +2589,72 @@ def test_duplicate_checkpoint_path_cannot_overwrite_snapshot(tmp_path):
     assert manager.poll_checkpoint()
 
 
+@pytest.mark.parametrize(
+    ("max_steps", "duration", "resume_step"),
+    [(1, None, 0), (6, "0:0:0:0", 0), (1, None, 1)],
+    ids=["step-limit", "time-limit", "already-complete"],
+)
+def test_agentlightning_early_stop_closes_checkpoint_before_rollout(
+    tmp_path, monkeypatch, max_steps, duration, resume_step
+):
+    pytest.importorskip("pandas")
+    from rlinf.runners.agentlightning_runner import AgentLightningRLinfRunner
+    from rlinf.scheduler import Channel
+    from rlinf.utils.runner_utils import checkpoint_resume_step
+    from rlinf.utils.timers import Timer
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "output_dir": str(tmp_path),
+                "experiment_name": "exp",
+                "logger": {"logger_backends": []},
+                "max_epochs": 3,
+                "max_steps": max_steps,
+                "save_interval": 1,
+                "val_check_interval": -1,
+            },
+            "data": {"shuffle": False, "num_workers": 0, "rollout_batch_size": 1},
+            "algorithm": {"kl_beta": 0, "recompute_logprobs": False},
+        }
+    )
+    monkeypatch.setattr(Channel, "create", MagicMock())
+    actor = MagicMock()
+    actor.run_training.return_value.wait.return_value = [({}, [{}])]
+    actor.save_checkpoint.return_value.wait.return_value = [True]
+    rollout = MagicMock()
+    runner = AgentLightningRLinfRunner(
+        cfg=cfg,
+        placement=SimpleNamespace(
+            is_pipeline=False, is_collocated=False, is_auto=False
+        ),
+        train_dataset=[{"prompt": "a"}, {"prompt": "b"}],
+        val_dataset=None,
+        rollout=rollout,
+        inference=None,
+        actor=actor,
+        store=None,
+        adapter=None,
+        agentlightning_rollout_worker=MagicMock(),
+    )
+    runner.global_steps = resume_step
+    runner.run_timer = Timer(duration)
+    path = tmp_path / "exp" / "checkpoints" / "global_step_1"
+
+    def stop_server():
+        if not resume_step:
+            assert checkpoint_resume_step(str(path)) == 1
+            assert (path / "data" / "data.pt").is_file()
+        return MagicMock()
+
+    rollout.http_server_stop.side_effect = stop_server
+    runner.run()
+    assert runner.global_steps == 1
+    assert actor.run_training.call_count == 1 - resume_step
+    rollout.http_server_stop.assert_called_once_with()
+    actor.abort_checkpoint.assert_not_called()
+
+
 def test_sft_eval_failure_leaves_pending_save_incomplete(tmp_path: Path):
     from rlinf.runners.sft_runner import SFTRunner
     from rlinf.utils.runner_utils import checkpoint_resume_step
@@ -2410,8 +2686,9 @@ def test_sft_eval_failure_leaves_pending_save_incomplete(tmp_path: Path):
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))
 
+    actor.abort_checkpoint.assert_called_once_with()
     runner._checkpoint_manager.abort()
-    actor.close_checkpoint.assert_called_once_with()
+    actor.abort_checkpoint.assert_called_once_with()
     assert (path / ".in_progress").is_file()
 
 
@@ -2435,7 +2712,7 @@ def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
     elif failure == "close":
         worker.close_checkpoint.return_value.wait.side_effect = OSError("disk full")
     if failure != "close":
-        worker.close_checkpoint.return_value.wait.side_effect = RuntimeError(
+        worker.abort_checkpoint.return_value.wait.side_effect = RuntimeError(
             "queue shutdown failed"
         )
     with manager.begin_save(str(path), step=2) as checkpoint:
@@ -2448,13 +2725,17 @@ def test_failed_checkpoint_cannot_publish_on_close_or_resume(tmp_path, failure):
         getattr(manager, failure)()
 
     assert not manager.has_pending
-    worker.close_checkpoint.assert_called_once_with()
-    peer.close_checkpoint.assert_called_once_with()
+    for remote in (worker, peer):
+        if failure == "close":
+            remote.close_checkpoint.assert_called_once_with()
+        else:
+            remote.abort_checkpoint.assert_called_once_with()
+            remote.close_checkpoint.assert_not_called()
     manager.close()
     assert (path / ".in_progress").is_file()
     assert (path / "data" / "data.pt").is_file()
     assert old.exists()
-    peer.close_checkpoint.assert_called_once_with()
+    assert peer.abort_checkpoint.call_count + peer.close_checkpoint.call_count == 1
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))
 
@@ -2467,7 +2748,7 @@ def test_failed_critic_save_drains_actor_on_transaction_exit(tmp_path):
     actor.save_checkpoint.return_value.wait.return_value = [True]
     critic.save_checkpoint.return_value.wait.side_effect = OSError("critic failed")
     for worker in (actor, critic):
-        worker.close_checkpoint.return_value.wait.return_value = [None]
+        worker.abort_checkpoint.return_value.wait.return_value = [None]
 
     manager = CheckpointManager()
     with pytest.raises(OSError, match="critic failed"):
@@ -2476,6 +2757,6 @@ def test_failed_critic_save_drains_actor_on_transaction_exit(tmp_path):
             checkpoint.save_worker(critic, "critic")
     manager.close()
     for worker in (actor, critic):
-        worker.close_checkpoint.assert_called_once_with()
+        worker.abort_checkpoint.assert_called_once_with()
     with pytest.raises(RuntimeError, match="incomplete"):
         checkpoint_resume_step(str(path))

@@ -17,6 +17,8 @@ Merge these settings into your runner config to save periodic checkpoints every 
 
 RLinf also saves a periodic checkpoint on the final step or when the run hits ``max_run_time``. Setting ``runner.max_ckpt_to_keep`` to ``null`` or a nonpositive value keeps all periodic checkpoints; temporary checkpoints do not count toward this limit, and RLinf removes an older temporary checkpoint once a later step finishes writing. Temporary checkpoints support full resume but skip FSDP full-weight and Megatron-Bridge Hugging Face exports.
 
+SAC and DAgger wait for replay data to finish saving even for temporary checkpoints. If a large replay buffer slows training, disable per-step saves and use periodic checkpoints.
+
 Enable Asynchronous Saving
 --------------------------
 
@@ -46,7 +48,7 @@ Merge the block for your training backend into the actor config. If a separate w
              ckpt_format: torch_dist
              async_save: true
 
-      Async saving in Megatron requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
+      With distributed checkpoints enabled, RLinf defaults to ``torch_dist``. If your config already sets ``ckpt_format: torch``, change it as shown above.
 
       Megatron-Bridge still exports Hugging Face weights synchronously on periodic saves (skipped on temporary saves), so set ``actor.megatron.save_hf_ckpt`` to ``false`` if you only need to resume training.
 

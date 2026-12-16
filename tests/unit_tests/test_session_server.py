@@ -4897,7 +4897,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness(tmp_pa
     runner._checkpoint_manager = CheckpointManager()
     path = tmp_path / "global_step_1"
     runner.actor.save_checkpoint = lambda *args, **kwargs: _Done([True])
-    runner.actor.close_checkpoint = lambda: _Done()
+    runner.actor.abort_checkpoint = lambda: _Done()
     with runner._checkpoint_manager.begin_save(str(path), step=1) as save:
         save.save_worker(runner.actor, "actor")
     try:

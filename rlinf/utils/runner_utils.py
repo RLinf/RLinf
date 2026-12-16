@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import fcntl
 import os
 import re
 import shutil
@@ -28,6 +29,7 @@ from rlinf.utils.logging import get_logger
 logger = get_logger()
 
 _GLOBAL_STEP_DIR_RE = re.compile(r"^global_step_(\d+)$")
+_RETIRED_STEP_RE = re.compile(r"^\.deleting-global_step_\d+-[0-9a-f]{32}$")
 TEMPORARY_CHECKPOINT_MARKER = ".temporary"
 INCOMPLETE_CHECKPOINT_MARKER = ".in_progress"
 
@@ -116,7 +118,19 @@ def _remove_checkpoints(paths: list[str]) -> list[str]:
     deleted = []
     for path in paths:
         try:
-            shutil.rmtree(path)
+            if _RETIRED_STEP_RE.fullmatch(os.path.basename(path)):
+                # A second runner may be recovering abandoned deletions in this root.
+                fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    shutil.rmtree(path)
+                finally:
+                    os.close(fd)
+            else:
+                shutil.rmtree(path)
             deleted.append(path)
             logger.info(f"Removed checkpoint {path}.")
         except OSError as exc:
@@ -334,6 +348,7 @@ class CheckpointManager:
         self._pending: CheckpointTransaction | None = None
         self._async_workers: dict[int, Any] = {}
         self._cleanup_thread: threading.Thread | None = None
+        self._cleanup_roots: set[str] = set()
 
     @contextmanager
     def begin_save(
@@ -396,18 +411,26 @@ class CheckpointManager:
                     root, self.max_ckpt_to_keep, {checkpoint.step}, self.is_complete_fn
                 )
             )
-        if not expired:
+        retired = []
+        if root not in self._cleanup_roots:
+            retired = [
+                entry.path
+                for entry in os.scandir(root or ".")
+                if _RETIRED_STEP_RE.fullmatch(entry.name)
+                and entry.is_dir(follow_symlinks=False)
+            ]
+            self._cleanup_roots.add(root)
+        if not expired and not retired:
             return
         if not checkpoint._workers:
-            _remove_checkpoints(expired)
+            _remove_checkpoints(expired + retired)
             return
 
-        self._remove_async(expired)
+        self._remove_async(expired, retired)
 
-    def _remove_async(self, expired: list[str]) -> None:
+    def _remove_async(self, expired: list[str], retired: list[str]) -> None:
         # Bound the backlog to one batch, even when deletion lags behind training.
         self._join_cleanup()
-        retired = []
         for path in expired:
             # A resumed run may reuse the original step while deletion is in flight.
             root, name = os.path.split(path)
@@ -480,10 +503,13 @@ class CheckpointManager:
             self._async_workers.update(self._active._workers)
             self._active = None
         self._pending = None
-        try:
-            self.close()
-        except BaseException:
-            logger.exception("Failed to close checkpoint worker queues during abort.")
+        workers, self._async_workers = self._async_workers, {}
+        for worker in workers.values():
+            try:
+                worker.abort_checkpoint().wait()
+            except BaseException:
+                logger.exception("Failed to abort checkpoint worker queue.")
+        self._join_cleanup()
 
     def close(self) -> None:
         """Close worker queues, publish successful saves and drain background removal."""

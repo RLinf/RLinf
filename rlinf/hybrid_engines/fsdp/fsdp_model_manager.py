@@ -517,6 +517,11 @@ class FSDPModelManager:
         if self._checkpoint_task is not None:
             self._checkpoint_task.close()
 
+    def abort_checkpoint(self) -> None:
+        """Release the write queue after a failed checkpoint."""
+        if self._checkpoint_task is not None:
+            self._checkpoint_task.abort()
+
     @contextmanager
     def _checkpoint_writer(
         self, save_path: str, is_temporary: bool, *, manage_offload: bool = True
@@ -564,7 +569,7 @@ class FSDPModelManager:
                 )
         except BaseException:
             try:
-                self.close_checkpoint()
+                self.abort_checkpoint()
             except BaseException:
                 get_logger().exception(
                     "Failed to close the checkpoint writer after a save error."

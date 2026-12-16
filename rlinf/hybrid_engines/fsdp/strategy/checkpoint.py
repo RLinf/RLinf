@@ -13,9 +13,11 @@
 # limitations under the License.
 
 import copy
+import itertools
 import os
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 from typing import Any, Literal, Optional, Union
 from weakref import WeakKeyDictionary
@@ -372,6 +374,12 @@ class FSDPCheckpointTask(CheckpointTask):
             raise first_error
         return True
 
+    def abort(self) -> None:
+        """Drain submitted writes before releasing their buffers and process group."""
+        self._release()
+        self._futures.clear()
+        self.pending = False
+
     def _release(self) -> None:
         self._remove_step_hooks()
         if self._executor is not None:
@@ -422,6 +430,33 @@ class CheckpointWriter:
         self._paths.add(key)
         return key
 
+    @contextmanager
+    def _stage_shards(self) -> Iterator[Future[bool] | None]:
+        """Require every rank to finish staging before any rank starts DCP."""
+        if not self.distributed or torch.distributed.get_world_size() == 1:
+            yield
+            return
+        # The background Gloo group may still be writing a preceding component.
+        device = (
+            "cpu"
+            if torch.distributed.get_backend() == "gloo"
+            else Worker.torch_device_type
+        )
+        ready = torch.zeros(1, dtype=torch.int32, device=device)
+        gate = Future()
+        try:
+            try:
+                yield gate
+                ready.fill_(1)
+            finally:
+                torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
+            if not ready.item():
+                raise RuntimeError("Another rank failed to stage the FSDP checkpoint.")
+        except BaseException:
+            gate.set_result(False)
+            raise
+        gate.set_result(True)
+
     def write_state(
         self,
         state: Stateful,
@@ -443,8 +478,8 @@ class CheckpointWriter:
             path = os.path.join(
                 directory, "dcp_checkpoint" if key == "fsdp_checkpoint" else key
             )
-        namespace = self._reserve(path)
         if task is None:
+            self._reserve(path)
             if local_shard:
                 torch.save(state.state_dict(), path)
             else:
@@ -453,30 +488,35 @@ class CheckpointWriter:
                 torch.distributed.barrier()
             return
 
-        state_dict = state.state_dict()
-        guarded = None
-        if self._zero_copy_optimizer and isinstance(state, Checkpoint):
-            guarded = task.guard_optimizer_state(state.optimizers)
-        snapshot = task.pool.stage_checkpoint_state(
-            state_dict,
-            namespace=namespace,
-            zero_copy_cpu_weights=primary and self._zero_copy_weights,
-            guarded_optimizer_tensor_ids=guarded,
-        )
+        with nullcontext() if local_shard else self._stage_shards() as gate:
+            state_dict = state.state_dict()
+            namespace = self._reserve(path)
+            guarded = None
+            if self._zero_copy_optimizer and isinstance(state, Checkpoint):
+                guarded = task.guard_optimizer_state(state.optimizers)
+            snapshot = task.pool.stage_checkpoint_state(
+                state_dict,
+                namespace=namespace,
+                zero_copy_cpu_weights=primary and self._zero_copy_weights,
+                guarded_optimizer_tensor_ids=guarded,
+            )
 
-        @torch.no_grad()
-        def write() -> None:
-            if local_shard:
-                torch.save(snapshot, path)
-            else:
+            # Even submitting to the executor can fail on just one rank.
+            if not local_shard:
                 writer = dcp.FileSystemWriter(
                     path, thread_count=task.thread_count, per_thread_copy_ahead=0
                 )
-                dcp.save(
-                    {key: snapshot}, storage_writer=writer, process_group=task.group
-                )
 
-        task.submit(write)
+            @torch.no_grad()
+            def write() -> None:
+                if local_shard:
+                    torch.save(snapshot, path)
+                elif gate is None or gate.result():
+                    dcp.save(
+                        {key: snapshot}, storage_writer=writer, process_group=task.group
+                    )
+
+            task.submit(write)
 
     def write_extra(self, state: dict[str, Any], path: str) -> None:
         """Snapshot an auxiliary tensor dictionary under its own relative file name."""
@@ -500,12 +540,22 @@ class CheckpointWriter:
         )
         if self.rank == 0:
             self._reserve(path)
-            # CPU tensors may still alias live buffers or weights about to leave an EMA swap.
-            snapshot = copy.deepcopy(state) if self.task is not None else state
             save = npu_save if Worker.torch_device_type == "npu" else torch.save
             if self.task is None:
-                save(snapshot, path)
+                save(state, path)
             else:
+                # Gathered tensors own their storage unless they alias live CPU state.
+                live = {
+                    to_local_if_dtensor(t).untyped_storage().data_ptr()
+                    for t in itertools.chain(model.parameters(), model.buffers())
+                    if t.device.type == "cpu"
+                }
+                independent = {
+                    id(t): t
+                    for t in state.values()
+                    if torch.is_tensor(t) and t.untyped_storage().data_ptr() not in live
+                }
+                snapshot = copy.deepcopy(state, independent)
                 self.task.submit(lambda: save(snapshot, path))
         if self.task is None and self.distributed:
             torch.distributed.barrier()

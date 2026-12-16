@@ -307,8 +307,9 @@ class AsyncAgentRunner(AgentRunner):
 
     def run(self):
         if self.global_steps >= self.max_steps:
-            # epoch done
+            self._checkpoint_manager.close()
             self._stop_rollouts()
+            self.metric_logger.finish()
             return
 
         global_pbar = tqdm(
@@ -577,6 +578,9 @@ class AsyncAgentRunner(AgentRunner):
             self._checkpoint_manager.close()
             self._stop_resident_workers(agent_handle, buffer_handle)
             self._stop_rollouts()
+        except BaseException:
+            self._checkpoint_manager.abort()
+            raise
         finally:
             # Failure path: stop the resident workers again (a repeated
             # stop is harmless) and tear the servers down. On failures

@@ -183,7 +183,7 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - 初始化
      - 创建管理器并指定保留数量。多机训练要用所有节点都能读写的目录。
    * - ``run()``
-     - 每次更新后检查保存条件。正常结束或提前停止训练时，先调用 ``close()`` 再停止 worker。
+     - 正常结束时等待保存完成，出错时中止尚未完成的保存。
    * - ``_maybe_save_checkpoint(save_model)``
      - 按保存计划和配置选择保存方式。
    * - ``_save_checkpoint(is_temporary)``
@@ -239,14 +239,18 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
            self.actor.load_checkpoint(str(Path(path) / "actor")).wait()
 
        def run(self):
-           while self.global_step < self.max_steps:
-               self.actor.run_training().wait()
-               self.global_step += 1
-               _, save_model, _ = check_progress(
-                   self.global_step, self.max_steps, val_check_interval=-1,
-                   save_interval=self.cfg.runner.save_interval, limit_val_batches=0,
-               )
-               self._maybe_save_checkpoint(save_model)
+           try:
+               while self.global_step < self.max_steps:
+                   self.actor.run_training().wait()
+                   self.global_step += 1
+                   _, save_model, _ = check_progress(
+                       self.global_step, self.max_steps, val_check_interval=-1,
+                       save_interval=self.cfg.runner.save_interval, limit_val_batches=0,
+                   )
+                   self._maybe_save_checkpoint(save_model)
+           except BaseException:
+               self._checkpoint_manager.abort()
+               raise
            self._checkpoint_manager.close()
 
 新训练直接调用 ``run()``\ 。续训时，先将选定的步目录传给 ``resume(path)``\ ，再调用 ``run()``\ 。
@@ -307,11 +311,11 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
    * - ``close() -> None``
      - 正常退出时等待写入，释放用过的异步队列。所有 worker 都成功才提交。
    * - ``abort() -> None``
-     - 出错时等待队列结束并释放资源，放弃本步发布，保留未完成标记。
+     - 释放 worker 队列，保留未完成标记。Megatron 跳过分布式提交。
 
 事务块、``poll()`` 或 ``wait()`` 抛出异常时，管理器会调用 ``abort()`` 清理队列，再把原异常继续向上抛出。
 
-如果训练在其他阶段出错，尚未提交的 checkpoint 会保留 ``.in_progress`` 标记。若捕获异常后还要继续使用这批 worker，先调用 ``abort()`` 再恢复训练。
+提前停止训练时，用 ``break`` 跳出循环，先调用 ``close()``\ ，再停止 worker。训练出错时，调用 ``abort()`` 后重新抛出原异常。
 
 带有 ``.temporary`` 标记的 checkpoint 写完后同样可用于续训，直到下一次提交删掉步数更小的临时目录。定期提交还会按 ``max_ckpt_to_keep`` 清理多余的完整定期 checkpoint。如果保存时需要保留临时目录并跳过数量清理（如保存最优模型），向 ``begin_save()`` 传入 ``prune=False``\ 。
 
@@ -341,6 +345,8 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
      - 等待本地写入完成，保留队列。
    * - ``close_checkpoint() -> None``
      - 等待写入完成并释放资源。
+   * - ``abort_checkpoint() -> None``
+     - 清理资源，保留失败步骤的未完成标记。重复调用应当安全。
    * - ``load_checkpoint(load_path)``
      - 从本组的子目录恢复模型和训练状态。runner 等待整个组加载完成。
 
@@ -436,9 +442,9 @@ runner 决定何时保存、保存哪些内容。管理器跟踪写入进度，�
 后端如何保护快照
 ----------------
 
-FSDP 和 Megatron 的异步任务都继承 ``CheckpointTask``\ （``rlinf/utils/checkpoint.py``\ ）。worker 的轮询、等待和关闭操作直接委托给任务的 ``poll()``\ 、``wait()`` 和 ``close()``\ ，基类会记录后台写盘异常，并在后续轮询和等待时再次抛出。
+FSDP 和 Megatron 的 worker 将队列操作交给 ``CheckpointTask``\ （``rlinf/utils/checkpoint.py``\ ）。任务会记录写盘错误，后续轮询和等待时会再次抛出。
 
-接入新后端时，提交异步写入后将 ``pending`` 设为 ``True``\ ，并实现 ``_drain(blocking)`` 返回队列是否已清空（阻塞等待成功时必须返回 ``True``\ ）。释放资源写在 ``_release()`` 中，即使等待阶段出错也会执行清理。
+接入新后端时，提交写入后设置 ``pending = True``\ 。用 ``_drain(blocking)`` 返回队列是否已清空，阻塞等待成功后必须返回 ``True``\ 。正常退出时用 ``_release()`` 释放资源。异常退出时，所有 rank 都要能安全调用 ``abort()``\ ，包括尚未提交写入的 rank。
 
 后台写盘期间可以继续前向和反向传播；若后台仍在读取 CPU 优化器张量，后端会在 ``optimizer.step()`` 前自动等待写盘完成。保存 FSDP 模型时，传入该模型用到的全部优化器。Megatron 通过 ``optimizer_step()`` 更新参数。
 

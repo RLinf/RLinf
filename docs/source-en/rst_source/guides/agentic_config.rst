@@ -569,17 +569,17 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - Backend communication timeout.
    * - ``actor.megatron.ckpt_format``
-     - Use ``torch_dist`` when ``use_dist_ckpt`` is enabled. Otherwise, use ``torch`` (default).
+     - Defaults to ``torch_dist`` for distributed checkpoints and ``torch`` otherwise. An explicit value must match ``use_dist_ckpt``.
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
    * - ``actor.megatron.async_save``
-     - Boolean, default ``false``. Write checkpoints in the background. This option requires ``use_dist_ckpt: true`` and ``ckpt_format: torch_dist``.
+     - Boolean, default ``false``. Write checkpoints in the background. Requires ``use_dist_ckpt: true``.
    * - ``actor.megatron.async_strategy``
-     - RLinf supports only the ``mcore`` async queue. You can omit this setting.
+     - RLinf uses the ``mcore`` queue. You can omit this setting. Megatron-Core 0.13 uses its built-in queue and ignores this option.
    * - ``actor.megatron.ckpt_fully_parallel_save``
      - Boolean, default ``false``. Shard distributed checkpoint writes across data-parallel ranks.
    * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
-     - Process group used for fully parallel distributed saves: ``dp`` (default) or ``ep_dp``.
+     - Use ``dp`` (default) for data parallelism or ``ep_dp`` for expert data parallelism. The latter requires Megatron-Core 0.17 or later.
    * - ``actor.megatron.dist_ckpt_strictness``
      - Strictness mode when loading distributed checkpoints (default ``assume_ok_unexpected``).
    * - ``actor.megatron.save_hf_ckpt``

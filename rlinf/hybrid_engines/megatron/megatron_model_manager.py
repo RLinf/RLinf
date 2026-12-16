@@ -77,6 +77,7 @@ except ImportError:
     except ImportError as e:
         raise ImportError("Could not import Float16Module from megatron") from e
 from megatron.core.optimizer import get_megatron_optimizer
+from megatron.training import async_utils
 from megatron.training.async_utils import (
     is_empty_async_queue,
     maybe_finalize_async_save,
@@ -296,6 +297,23 @@ class MegatronCheckpointTask(CheckpointTask):
 
     def _release(self) -> None:
         maybe_finalize_async_save(blocking=True, terminate=True)
+
+    def abort(self) -> None:
+        """Stop local writers without running collective finalizers."""
+        self.pending = False
+        # Megatron exposes no public API to discard temporal requests.
+        queue = async_utils._async_calls_queue
+        if queue is None:
+            return
+        while queue.async_calls:
+            request = queue.async_calls.popleft()
+            if not queue.persistent:
+                request.async_caller.close()
+        if hasattr(async_utils, "reset_persistent_async_worker"):
+            async_utils.reset_persistent_async_worker("mcore")
+        else:
+            # In 0.13 close() only runs collectives for queued requests.
+            queue.close()
 
 
 class MegatronModelManager:
@@ -724,6 +742,11 @@ class MegatronModelManager:
         """Wait for outstanding writes and release the checkpoint queue."""
         if self.is_running:
             self._checkpoint_task.close()
+
+    def abort_checkpoint(self) -> None:
+        """Discard a failed save without publishing Megatron's iteration tracker."""
+        if self.is_running:
+            self._checkpoint_task.abort()
 
     @contextmanager
     def _preserve_residency_on_gpu(
@@ -1293,23 +1316,24 @@ class MegatronModelManager:
             elif param.device.type == "cpu":
                 param.data = param.data.to(device_id, non_blocking=True)
 
-    def optimizer_states_to_cycle(self, inner_optimizer):
-        """Per-param state dicts that RLinf cycles between GPU and CPU.
+    @staticmethod
+    def optimizer_states_to_cycle(
+        inner_optimizer: torch.optim.Optimizer, *, include_scales: bool = False
+    ) -> Iterator[dict[str, torch.Tensor]]:
+        """Yield GPU optimizer state and, for checkpoint staging, its scale tensors."""
+        if inner_optimizer.__class__.__name__ == "HybridDeviceOptimizer":
+            # The CPU optimizers stay resident throughout training.
+            inner_optimizer = getattr(inner_optimizer, "gpu_optimizer", None)
+            if inner_optimizer is None:
+                return
 
-        With mcore optimizer_cpu_offload, inner_optimizer is a
-        HybridDeviceOptimizer that splits state by offload_fraction into
-        gpu_optimizer (resident on GPU) and cpu_optimizers (resident on CPU).
-        Only the gpu_optimizer portion needs cycling; the cpu_optimizers
-        portion must stay on CPU.
-        """
-        is_hdo = inner_optimizer.__class__.__name__ == "HybridDeviceOptimizer"
-        if not is_hdo:
-            return list(inner_optimizer.state.values())
-        gpu_opt = getattr(inner_optimizer, "gpu_optimizer", None)
-        if gpu_opt is None:
-            # offload_fraction == 1.0: all state is CPU-resident.
-            return []
-        return list(gpu_opt.state.values())
+        # FusedAdam reads scales on the same device as its FP16 states.
+        # Offload keeps the original scales on device for the next optimizer step.
+        scales = getattr(inner_optimizer, "_scales", {}) if include_scales else {}
+        for param, state in inner_optimizer.state.items():
+            yield state
+            if param in scales:
+                yield scales[param]
 
     def offload_megatron_optimizer(self):
         if self.is_optimizer_offloaded:
@@ -1511,7 +1535,7 @@ class _CpuOffloadStaging:
                 copied_from_device = True
 
         for opt in self.iter_optimizers(optimizer):
-            for state in states_to_cycle_fn(opt.optimizer):
+            for state in states_to_cycle_fn(opt.optimizer, include_scales=True):
                 for key in ("exp_avg", "exp_avg_sq", "master_param"):
                     tensor = state.get(key)
                     if torch.is_tensor(tensor) and tensor.device.type != "cpu":
@@ -1536,7 +1560,7 @@ class _CpuOffloadStaging:
                     saved_shard_fp32_data.append((param, param.data))
                     param.data = param.cpu_data
             for opt in self.iter_optimizers(optimizer):
-                for state in states_to_cycle_fn(opt.optimizer):
+                for state in states_to_cycle_fn(opt.optimizer, include_scales=True):
                     for key in ("exp_avg", "exp_avg_sq", "master_param"):
                         tensor = state.get(key)
                         if torch.is_tensor(tensor) and hasattr(tensor, "cpu_data"):

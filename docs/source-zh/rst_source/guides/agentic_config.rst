@@ -560,17 +560,17 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 默认使用 ``torch``\ 。开启 ``use_dist_ckpt`` 后，必须设为 ``torch_dist``\ 。
+     - 开启 ``use_dist_ckpt`` 后默认为 ``torch_dist``\ ，关闭时默认为 ``torch``\ 。显式指定的格式必须与该开关一致。
    * - ``actor.megatron.use_dist_ckpt``
      - 开启分布式（分片）checkpoint。
    * - ``actor.megatron.async_save``
-     - 布尔值，默认 ``false``\ 。开启后在后台写入 checkpoint。需设置 ``use_dist_ckpt: true`` 和 ``ckpt_format: torch_dist``\ 。
+     - 布尔值，默认 ``false``\ 。开启后在后台写入分布式 checkpoint，需设置 ``use_dist_ckpt: true``\ 。
    * - ``actor.megatron.async_strategy``
-     - 异步队列只支持 ``mcore``\ ，可省略此项。
+     - 异步队列只支持 ``mcore``\ ，可省略此项。Megatron-Core 0.13 固定使用内置队列，忽略此配置。
    * - ``actor.megatron.ckpt_fully_parallel_save``
      - 布尔值，默认 ``false``\ 。按数据并行 rank 分片并行写入分布式 checkpoint。
    * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
-     - 全并行分布式保存使用的通信组，可选 ``dp``\ （默认）或 ``ep_dp``\ 。
+     - 默认使用数据并行组 ``dp``\ 。要使用专家数据并行组 ``ep_dp``\ ，需安装 Megatron-Core 0.17 或更高版本。
    * - ``actor.megatron.dist_ckpt_strictness``
      - 加载分布式 checkpoint 时的严格程度（默认 ``assume_ok_unexpected``\ ）。
    * - ``actor.megatron.save_hf_ckpt``
