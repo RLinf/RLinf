@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence, TextIO
 
-from .catalog import RecipeCatalog, RecipeFamily, RecipeMode, RecipeSpec
+from .catalog import RecipeCatalog, RecipeMode, RecipeSpec
 from .doctor import EnvironmentDoctor
 from .installer import EnvironmentInstaller
 from .launcher import LaunchPlanner, VenvResolver
@@ -38,8 +38,7 @@ class RLinfCLI:
     """Unified CLI controller for environment management, discovery, and launching."""
 
     _KNOWN_LAUNCH_FLAGS: tuple[str, ...] = (
-        "--family",
-        "--subgroup",
+        "--runner",
         "--benchmark",
         "--log-dir",
         "--venv",
@@ -154,7 +153,7 @@ class RLinfCLI:
         )
         install_parser.add_argument(
             "--platform",
-            help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax).",
+            help="Hardware platform (nvidia, amd, ascend, musa, kunlun, biren, metax, iluvatar).",
         )
         install_parser.add_argument(
             "--python",
@@ -279,9 +278,11 @@ class RLinfCLI:
             help="Show every discovered recipe instead of the curated default list.",
         )
         list_parser.add_argument(
-            "--family",
-            choices=[f.value for f in RecipeFamily],
-            help="Filter recipes by task family.",
+            "--runner",
+            help=(
+                "Filter recipes by runner (e.g. embodied, embodied/async, sft, sft/vla, "
+                "offline_rl, reasoning, agent, agent/searchr1, diffusion, reward)."
+            ),
         )
         list_parser.add_argument(
             "--mode",
@@ -290,7 +291,7 @@ class RLinfCLI:
         )
         list_parser.add_argument(
             "--env",
-            help="Filter recipes whose name or subgroup matches an environment token.",
+            help="Filter recipes whose name or scope matches an environment token.",
         )
         list_parser.add_argument(
             "--model", help="Filter recipes whose name matches a model token."
@@ -298,7 +299,7 @@ class RLinfCLI:
         list_parser.add_argument(
             "--search",
             nargs="+",
-            help="Filter recipes by one or more space-separated tokens across family, mode, subgroup, and name.",
+            help="Filter recipes by one or more space-separated tokens across runner, mode, scope, and name.",
         )
         list_parser.add_argument(
             "-v",
@@ -327,13 +328,11 @@ class RLinfCLI:
             help="Disambiguate recipes that exist under multiple modes.",
         )
         show_parser.add_argument(
-            "--family",
-            choices=[f.value for f in RecipeFamily],
-            help="Disambiguate a recipe name or set the family for an external YAML.",
-        )
-        show_parser.add_argument(
-            "--subgroup",
-            help="Optional subgroup (e.g. searchr1, wideseek_r1, libero).",
+            "--runner",
+            help=(
+                "Override or disambiguate the runner (e.g. embodied, embodied/async, "
+                "sft/vla, offline_rl/cfg_rl, reasoning, agent/searchr1)."
+            ),
         )
         show_parser.add_argument(
             "--venv",
@@ -368,13 +367,12 @@ class RLinfCLI:
                 help="Recipe name (from 'rlinf list') or path to a local YAML file.",
             )
             sub.add_argument(
-                "--family",
-                choices=[f.value for f in RecipeFamily],
-                help="Disambiguate a recipe name or set the family for an external YAML.",
-            )
-            sub.add_argument(
-                "--subgroup",
-                help="Optional subgroup (e.g. searchr1, wideseek_r1, rstar2, coding_online_rl, calc_x, libero).",
+                "--runner",
+                help=(
+                    "Override or disambiguate the runner (reads 'runner.type' from the "
+                    "YAML by default; e.g. embodied, embodied/async, sft/vla, "
+                    "offline_rl/cfg_rl, reasoning, agent/searchr1)."
+                ),
             )
             sub.add_argument(
                 "--log-dir",
@@ -425,7 +423,7 @@ class RLinfCLI:
         )
         eval_parser.add_argument(
             "--benchmark",
-            help="Evaluation benchmark subgroup (e.g. libero, robotwin, realworld).",
+            help="Evaluation benchmark directory (e.g. libero, robotwin, realworld).",
         )
         _add_launch_subparser(
             "collect", "Launch an RLinf data collection recipe or custom YAML."
@@ -482,7 +480,7 @@ class RLinfCLI:
         if not recipes:
             return "No matching recipes found. Run 'rlinf list --all' to view all recipes.\n"
 
-        family_w = max(len("FAMILY"), *(len(r.family.value) for r in recipes))
+        runner_w = max(len("RUNNER"), *(len(r.runner) for r in recipes))
         mode_w = max(len("MODE"), *(len(r.mode.value) for r in recipes))
         name_w = max(len("RECIPE"), *(len(r.qualified_name) for r in recipes))
 
@@ -492,30 +490,30 @@ class RLinfCLI:
             script_w = max(len("SCRIPT"), *(len(s) for s in scripts))
             config_w = max(len("CONFIG"), *(len(c) for c in configs))
             lines = [
-                f"{'FAMILY':<{family_w}}  {'MODE':<{mode_w}}  {'RECIPE':<{name_w}}  "
+                f"{'RUNNER':<{runner_w}}  {'MODE':<{mode_w}}  {'RECIPE':<{name_w}}  "
                 f"{'SCRIPT':<{script_w}}  {'CONFIG':<{config_w}}",
-                f"{'-' * family_w}  {'-' * mode_w}  {'-' * name_w}  "
+                f"{'-' * runner_w}  {'-' * mode_w}  {'-' * name_w}  "
                 f"{'-' * script_w}  {'-' * config_w}",
             ]
             for r, s, c in zip(recipes, scripts, configs):
                 lines.append(
-                    f"{r.family.value:<{family_w}}  {r.mode.value:<{mode_w}}  "
+                    f"{r.runner:<{runner_w}}  {r.mode.value:<{mode_w}}  "
                     f"{r.qualified_name:<{name_w}}  {s:<{script_w}}  {c:<{config_w}}"
                 )
         else:
             lines = [
-                f"{'FAMILY':<{family_w}}  {'MODE':<{mode_w}}  {'RECIPE':<{name_w}}",
-                f"{'-' * family_w}  {'-' * mode_w}  {'-' * name_w}",
+                f"{'RUNNER':<{runner_w}}  {'MODE':<{mode_w}}  {'RECIPE':<{name_w}}",
+                f"{'-' * runner_w}  {'-' * mode_w}  {'-' * name_w}",
             ]
             for r in recipes:
                 lines.append(
-                    f"{r.family.value:<{family_w}}  {r.mode.value:<{mode_w}}  {r.qualified_name:<{name_w}}"
+                    f"{r.runner:<{runner_w}}  {r.mode.value:<{mode_w}}  {r.qualified_name:<{name_w}}"
                 )
 
         if featured:
             lines.append(
                 f"\nShowing {len(recipes)} featured recipes out of {total_count} total. "
-                "Pass --all or filter with --family / --env / --model / --search."
+                "Pass --all or filter with --runner / --env / --model / --search."
             )
         else:
             lines.append(f"\n{len(recipes)} recipe(s) matched.")
@@ -524,7 +522,7 @@ class RLinfCLI:
     @staticmethod
     def _format_show_summary(info: dict[str, Any]) -> str:
         lines = [
-            f"Recipe:    {info['qualified_name']} ({info['family']}/{info['mode']})",
+            f"Recipe:    {info['qualified_name']} ({info['runner']} · {info['mode']})",
             f"Config:    {info['config_file']}",
             f"Entry:     {info['entry_script']}",
         ]
@@ -691,13 +689,13 @@ class RLinfCLI:
         all_recipes = catalog.discover()
         search_query = " ".join(args.search) if args.search else None
         has_filters = any(
-            [args.all, args.family, args.mode, args.env, args.model, search_query]
+            [args.all, args.runner, args.mode, args.env, args.model, search_query]
         )
         featured_only = not has_filters
         selected = catalog.filter_recipes(
             all_recipes,
             featured_only=featured_only,
-            family=RecipeFamily(args.family) if args.family else None,
+            runner=args.runner,
             mode=RecipeMode(args.mode) if args.mode else None,
             env=args.env,
             model=args.model,
@@ -706,7 +704,7 @@ class RLinfCLI:
         if args.as_json:
             payload = [
                 {
-                    "family": r.family.value,
+                    "runner": r.runner,
                     "mode": r.mode.value,
                     "name": r.name,
                     "qualified_name": r.qualified_name,
@@ -735,8 +733,7 @@ class RLinfCLI:
         spec = catalog.resolve_any_mode(
             args.target,
             mode=RecipeMode(args.mode) if args.mode else None,
-            family=RecipeFamily(args.family) if args.family else None,
-            subgroup=args.subgroup,
+            runner=args.runner,
         )
         if args.raw:
             self._out.write(spec.config_file.read_text(encoding="utf-8"))
@@ -811,8 +808,7 @@ class RLinfCLI:
         spec = RecipeCatalog(root).resolve(
             args.target,
             mode,
-            family=RecipeFamily(args.family) if args.family else None,
-            subgroup=args.subgroup,
+            runner=args.runner,
             benchmark=args.benchmark,
             use_async=args.use_async,
         )

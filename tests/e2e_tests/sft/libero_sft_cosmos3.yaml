@@ -18,6 +18,7 @@ cluster:
     actor: 0-1
 
 runner:
+  type: sft/vla
   task_type: sft
   logger:
     log_path: "../results"
