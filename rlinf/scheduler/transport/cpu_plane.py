@@ -1179,11 +1179,6 @@ class CPUTensorGroup:
         with contextlib.suppress(OSError):
             sock.close()
 
-    @property
-    def max_shm_chunk_bytes(self) -> int:
-        """Return the largest single frame size eligible for POSIX SHM offload."""
-        return self._shm_pool_bytes // 2
-
     def _send_raw_view_begin(
         self,
         mv: memoryview,
@@ -1212,16 +1207,26 @@ class CPUTensorGroup:
             ref: SHMTensorRef | None = None
             try:
                 shm_pool = self._get_or_create_shm_pool()
+            except (MemoryError, OSError):
+                shm_pool = None
+            if shm_pool is not None:
                 try:
                     ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
                 except MemoryError:
                     if on_shm_full is not None:
+                        # Keep on_shm_full outside the OSError fallback so peer
+                        # socket resets or timeouts propagate immediately.
                         on_shm_full()
-                        ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
+                        try:
+                            ref = shm_pool.put_view(
+                                mv, dtype_name="u8", shape=(nbytes,)
+                            )
+                        except (MemoryError, OSError):
+                            ref = None
                     else:
                         ref = None
-            except (MemoryError, OSError):
-                ref = None
+                except OSError:
+                    ref = None
             if ref is not None and shm_pool is not None:
                 try:
                     pool_name_b = ref.pool_name.encode("utf-8")

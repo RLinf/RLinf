@@ -316,9 +316,19 @@ class AccelPlane:
             yield
             return
         stream = stream_cls(device=device)
-        with stream_ctx(stream):
-            yield
-        stream.synchronize()
+        exc_raised = False
+        try:
+            with stream_ctx(stream):
+                yield
+        except BaseException:
+            exc_raised = True
+            raise
+        finally:
+            if exc_raised:
+                with contextlib.suppress(Exception):
+                    stream.synchronize()
+            else:
+                stream.synchronize()
 
     @classmethod
     def ipc_collect(cls, device: torch.device | str | None = None) -> None:

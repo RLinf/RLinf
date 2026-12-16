@@ -1583,13 +1583,9 @@ def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers()
 
 
 def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
-    from rlinf.hybrid_engines.weight_syncer.bucket_syncer import (
-        _build_fast_copy_targets,
-    )
-
     # 1. Standard models (including tied aliases and persistent buffers) qualify for fast copy.
     tied_model = _TiedParamWeightSyncModel()
-    fast_targets = _build_fast_copy_targets(tied_model)
+    fast_targets = BucketWeightSyncer._build_fast_copy_targets(tied_model)
     assert fast_targets is not None
     assert set(fast_targets.keys()) == {
         "embed",
@@ -1611,18 +1607,18 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
             return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     custom_model = _CustomLoadModel()
-    assert _build_fast_copy_targets(custom_model) is None
+    assert BucketWeightSyncer._build_fast_copy_targets(custom_model) is None
 
     bn_model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.BatchNorm1d(4))
-    assert _build_fast_copy_targets(bn_model) is None
+    assert BucketWeightSyncer._build_fast_copy_targets(bn_model) is None
 
     pre_hook_model = _TinyWeightSyncModel()
     pre_hook_model.register_load_state_dict_pre_hook(lambda *args: None)
-    assert _build_fast_copy_targets(pre_hook_model) is None
+    assert BucketWeightSyncer._build_fast_copy_targets(pre_hook_model) is None
 
     post_hook_model = _TinyWeightSyncModel()
     post_hook_model.register_load_state_dict_post_hook(lambda *args: None)
-    assert _build_fast_copy_targets(post_hook_model) is None
+    assert BucketWeightSyncer._build_fast_copy_targets(post_hook_model) is None
 
     # 3. Standard model apply() copies without invoking model.load_state_dict;
     #    custom model apply() still invokes its custom load_state_dict override.
@@ -1668,7 +1664,26 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
         _clone_state_dict(sender_model), _clone_state_dict(custom_receiver)
     )
 
-    # 4. Pinned CPU bucket -> accelerator target uses non_blocking H2D and syncs cleanly.
+    # 4. Tied-weight deduplication preserves load_state_dict last-write-wins semantics.
+    tied_dst = _TiedParamWeightSyncModel()
+    tied_dst.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+    tied_bucket = {
+        BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(1, dtype=torch.int32),
+        BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(34, dtype=torch.int32),
+        "embed": torch.full_like(tied_dst.embed, 2.0),
+        "lm_head": torch.full_like(tied_dst.lm_head, 5.5),
+    }
+
+    async def _run_tied() -> int:
+        t_tied = _InMemoryTransport()
+        await t_tied.send(tied_bucket)
+        return await syncer.apply(tied_dst, t_tied.recv)
+
+    assert asyncio.run(_run_tied()) == 34
+    assert torch.all(tied_dst.embed == 5.5)
+
+    # 5. Pinned CPU bucket -> accelerator target uses non_blocking H2D, deduplicates
+    #    tied GPU params in _foreach_copy_, and drains streams even when recv() fails mid-sync.
     if (
         Worker.torch_platform is not None
         and hasattr(Worker.torch_platform, "is_available")
@@ -1692,6 +1707,49 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
         _assert_state_dict_equal_on_cpu(
             _clone_state_dict(sender_model), _clone_state_dict(gpu_receiver)
         )
+
+        # Tied GPU weights in one bucket: last key wins without aliased _foreach_copy_.
+        tied_gpu = _TiedParamWeightSyncModel().to(dev)
+        tied_gpu.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+        tied_gpu_bucket = {
+            BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
+                1, dtype=torch.int32, device=dev
+            ),
+            BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(
+                35, dtype=torch.int32, device=dev
+            ),
+            "embed": torch.full_like(tied_gpu.embed, 1.25),
+            "lm_head": torch.full_like(tied_gpu.lm_head, 6.75),
+        }
+
+        async def _run_tied_gpu() -> int:
+            t_tg = _InMemoryTransport()
+            await t_tg.send(tied_gpu_bucket)
+            return await syncer.apply(tied_gpu, t_tg.recv)
+
+        assert asyncio.run(_run_tied_gpu()) == 35
+        assert torch.all(tied_gpu.embed.cpu() == 6.75)
+
+        # Mid-apply recv failure must still synchronize in-flight H2D before unwinding.
+        failing_receiver = _TinyWeightSyncModel().to(dev)
+        failing_receiver.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+        buckets = [
+            {k: (v.pin_memory() if v.device.type == "cpu" else v) for k, v in b.items()}
+            for b in syncer.iter_buckets(sender_model.state_dict(), version=36)
+        ]
+        assert len(buckets) >= 2
+        call_idx = 0
+
+        async def _failing_recv():
+            nonlocal call_idx
+            idx = call_idx
+            call_idx += 1
+            if idx == 0:
+                return buckets[0]
+            raise RuntimeError("simulated peer drop mid-sync")
+
+        with pytest.raises(RuntimeError, match="simulated peer drop mid-sync"):
+            asyncio.run(syncer.apply(failing_receiver, _failing_recv))
 
 
 def test_weight_syncer_factory_builds_patch_and_bucket():

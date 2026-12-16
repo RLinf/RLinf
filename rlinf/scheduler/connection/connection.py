@@ -29,9 +29,8 @@ import math
 import select
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 from queue import Empty, Queue
@@ -46,6 +45,8 @@ from ..transport import (
     AccelPlane,
     BinaryFrameCodec,
     BufferLease,
+    DeviceIpcSlabSession,
+    SlabCodec,
     TensorCompressionWireMetadata,
     Transport,
     TransportError,
@@ -73,205 +74,6 @@ class _ActiveWorkContext(threading.local):
 
 
 _ACTIVE_WORK_CTX = _ActiveWorkContext()
-
-_SLAB_ALIGN: int = 16
-_ACCEL_COALESCE_CHUNK_BYTES: int = 64 * 1024 * 1024
-_SHM_SLAB_CHUNK_BYTES: int = 16 * 1024 * 1024
-_DEVICE_IPC_SLAB_BYTES: int = 32 * 1024 * 1024
-_PIPELINE_DEPTH: int = 2
-
-
-def _as_contiguous_u8(tensor: torch.Tensor) -> torch.Tensor:
-    """Return a flat contiguous ``uint8`` view of ``tensor``'s raw bytes."""
-    base = tensor.detach().resolve_conj().resolve_neg()
-    contig = base if base.is_contiguous() else base.contiguous()
-    return contig.reshape(-1).view(torch.uint8)
-
-
-def _pack_slab_cat(
-    entries: Sequence[tuple[int, int, int]],
-    tensors: Sequence[torch.Tensor],
-    device: torch.device,
-) -> torch.Tensor:
-    """Pack ``entries`` into one 16B-aligned uint8 slab via a single fused ``torch.cat``."""
-    parts: list[torch.Tensor] = []
-    pad_cache: dict[int, torch.Tensor] = {}
-    cur_off = 0
-    for idx, aligned_off, nbytes in entries:
-        gap = aligned_off - cur_off
-        if gap > 0:
-            pad = pad_cache.get(gap)
-            if pad is None:
-                pad = torch.empty((gap,), dtype=torch.uint8, device=device)
-                pad_cache[gap] = pad
-            parts.append(pad)
-        u8 = _as_contiguous_u8(tensors[idx])
-        if u8.device != device:
-            u8 = u8.to(device)
-        parts.append(u8)
-        cur_off = aligned_off + nbytes
-    return torch.cat(parts)
-
-
-def _copy_u8_pairs_batched(dsts: list[torch.Tensor], srcs: list[torch.Tensor]) -> None:
-    """Copy same-device uint8 tensor pairs in one fused ``_foreach_copy_`` launch."""
-    if not dsts:
-        return
-    if len(dsts) == 1:
-        dsts[0].copy_(srcs[0])
-        return
-    try:
-        torch._foreach_copy_(dsts, srcs)
-    except RuntimeError:
-        for dst, src in zip(dsts, srcs):
-            dst.copy_(src)
-
-
-def _unpack_slab_batched(
-    slab: torch.Tensor,
-    entries: Sequence[tuple[int, int, int]],
-    specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
-    target_device: torch.device,
-    results: list[Optional[torch.Tensor]],
-) -> None:
-    """Unpack ``entries`` out of ``slab`` into independent tensors via batched copy."""
-    batch_dsts: list[torch.Tensor] = []
-    batch_srcs: list[torch.Tensor] = []
-    with torch.no_grad():
-        for idx, off, nbytes in entries:
-            shape, dtype = specs[idx]
-            src_u8 = slab[off : off + nbytes]
-            existing = results[idx]
-            if existing is None:
-                dst = torch.empty(shape, dtype=dtype, device=target_device)
-                results[idx] = dst
-                batch_dsts.append(dst.reshape(-1).view(torch.uint8))
-                batch_srcs.append(src_u8)
-            elif (
-                existing.device == slab.device
-                and existing.is_contiguous()
-                and not existing.is_conj()
-                and not existing.is_neg()
-            ):
-                batch_dsts.append(existing.detach().reshape(-1).view(torch.uint8))
-                batch_srcs.append(src_u8)
-            else:
-                existing.copy_(src_u8.view(dtype).reshape(shape))
-        _copy_u8_pairs_batched(batch_dsts, batch_srcs)
-
-
-def _plan_accel_chunks(
-    specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
-    max_chunk_bytes: int,
-) -> list[tuple[str, Any, int]]:
-    """Deterministically pack tensor specs into direct transfers and 16B-aligned slabs.
-
-    Zero-byte tensors are omitted (reconstructed locally on receiver). Any
-    oversized tensor (``nbytes > max_chunk_bytes``) or lone packable tensor
-    emits ``("direct", idx, nbytes)`` to preserve zero-copy single-tensor paths;
-    two or more packable tensors emit ``("slab", [(idx, off, nbytes), ...], total)``.
-    """
-    chunks: list[tuple[str, Any, int]] = []
-    slab_entries: list[tuple[int, int, int]] = []
-    slab_offset = 0
-
-    def _flush_slab() -> None:
-        nonlocal slab_entries, slab_offset
-        if not slab_entries:
-            return
-        if len(slab_entries) == 1:
-            idx, _, nbytes = slab_entries[0]
-            chunks.append(("direct", idx, nbytes))
-        else:
-            chunks.append(("slab", slab_entries, slab_offset))
-        slab_entries = []
-        slab_offset = 0
-
-    for idx, (shape, dtype) in enumerate(specs):
-        nbytes = math.prod(shape) * dtype.itemsize
-        if nbytes == 0:
-            continue
-        if nbytes > max_chunk_bytes:
-            chunks.append(("direct", idx, nbytes))
-            continue
-        aligned_off = (slab_offset + _SLAB_ALIGN - 1) & ~(_SLAB_ALIGN - 1)
-        if slab_entries and aligned_off + nbytes > max_chunk_bytes:
-            _flush_slab()
-            aligned_off = 0
-        slab_entries.append((idx, aligned_off, nbytes))
-        slab_offset = aligned_off + nbytes
-
-    _flush_slab()
-    return chunks
-
-
-def _plan_byte_stream_chunks(
-    specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
-    chunk_bytes: int,
-) -> list[tuple[int, list[tuple[int, int, int, int]]]]:
-    """Deterministically slice and pack tensor specs into fixed-cap byte chunks.
-
-    Each returned item is ``(chunk_nbytes, ops)`` where every op is
-    ``(tensor_idx, tensor_byte_off, chunk_byte_off, copy_nbytes)``. Tensors
-    larger than ``chunk_bytes`` span consecutive chunks; small tensors pack
-    into the same chunk with 16-byte aligned offsets.
-    """
-    chunks: list[tuple[int, list[tuple[int, int, int, int]]]] = []
-    ops: list[tuple[int, int, int, int]] = []
-    chunk_off = 0
-
-    for idx, (shape, dtype) in enumerate(specs):
-        nbytes = math.prod(shape) * dtype.itemsize
-        if nbytes == 0:
-            continue
-        t_off = 0
-        while t_off < nbytes:
-            if chunk_off > 0:
-                aligned_off = (chunk_off + _SLAB_ALIGN - 1) & ~(_SLAB_ALIGN - 1)
-                if aligned_off >= chunk_bytes:
-                    chunks.append((chunk_off, ops))
-                    ops = []
-                    chunk_off = 0
-                else:
-                    chunk_off = aligned_off
-            take = min(nbytes - t_off, chunk_bytes - chunk_off)
-            ops.append((idx, t_off, chunk_off, take))
-            t_off += take
-            chunk_off += take
-            if chunk_off >= chunk_bytes:
-                chunks.append((chunk_off, ops))
-                ops = []
-                chunk_off = 0
-
-    if ops:
-        chunks.append((chunk_off, ops))
-    return chunks
-
-
-@dataclass
-class _DeviceIpcSlabSession:
-    """Persistent double-buffered raw device-IPC slab state owned by a Connection."""
-
-    role: str
-    runtime: DeviceIpcRuntime
-    device: torch.device
-    slab_bytes: int
-    slabs: list[tuple[int, bytes]]
-    closed: bool = False
-
-    def close(self) -> None:
-        """Release imported or exported device IPC slabs idempotently."""
-        if self.closed:
-            return
-        self.closed = True
-        slabs = self.slabs
-        self.slabs = []
-        for dev_ptr, key in slabs:
-            with contextlib.suppress(Exception):
-                if self.role == "rx":
-                    self.runtime.close_imported_slab(key)
-                else:
-                    self.runtime.free_exported_slab(dev_ptr, key)
 
 
 class ConnectionWorkQueue:
@@ -712,10 +514,10 @@ class Connection:
 
         self._ipc_sub_connections: dict[tuple[int, int], Connection] = {}
         self._diff_dev_broadcast_sub_connections: dict[int, tuple[Connection, int]] = {}
-        self._cpu_shm_pinned_buffers: dict[tuple[str, int], list[torch.Tensor]] = {}
-        self._device_ipc_sessions: dict[
-            tuple[str, int, int], _DeviceIpcSlabSession
+        self._cpu_shm_pinned_buffers: dict[
+            tuple[str, int, str], list[torch.Tensor]
         ] = {}
+        self._device_ipc_sessions: dict[tuple[str, int, int], DeviceIpcSlabSession] = {}
         self._device_ipc_slab_disabled: bool = False
 
         self._send_comm_id_iter = itertools.count()
@@ -938,12 +740,18 @@ class Connection:
             return True
 
     @contextmanager
-    def _bind_active_work(self, work: Optional[AsyncFuncWork]):
-        """Bind ``work`` to this thread and pin any transport it initializes."""
+    def _bind_active_work(
+        self,
+        work: Optional[AsyncFuncWork],
+        pinned_transports: Optional[dict[int, Any]] = None,
+    ):
+        """Bind ``work`` (and optional inherited transport pins) to this thread."""
         prev_work = _ACTIVE_WORK_CTX.work
         prev_pinned = _ACTIVE_WORK_CTX.pinned_transports
         _ACTIVE_WORK_CTX.work = work
-        _ACTIVE_WORK_CTX.pinned_transports = {}
+        _ACTIVE_WORK_CTX.pinned_transports = (
+            dict(pinned_transports) if pinned_transports is not None else {}
+        )
         try:
             yield
         finally:
@@ -1890,7 +1698,7 @@ class Connection:
                     failed_works.clear()
 
                     remaining_transport: Optional[Transport] = None
-                    stale_ipc_sessions: list[_DeviceIpcSlabSession] = []
+                    stale_ipc_sessions: list[DeviceIpcSlabSession] = []
                     stale_pinned_buffers: list[list[torch.Tensor]] = []
                     emit_shutdown_now = False
                     with self._lock:
@@ -3258,22 +3066,18 @@ class Connection:
         device_type: str,
     ) -> list[torch.Tensor]:
         """Return ``num_slots`` reusable host uint8 buffers (pinned for accel DMA)."""
-        key = (lane, channel_id)
+        key = (lane, channel_id, device_type)
         with self._lock:
             bufs = list(self._cpu_shm_pinned_buffers.get(key, ()))
-        alloc_size = min(max(needed_bytes, 1), _SHM_SLAB_CHUNK_BYTES)
+        alloc_size = min(max(needed_bytes, 1), SlabCodec.SHM_CHUNK_BYTES)
         changed = False
         while len(bufs) < num_slots:
             bufs.append(self._alloc_bounce_buffer(alloc_size, device_type))
             changed = True
         for i in range(num_slots):
-            if bufs[i].numel() < alloc_size or (
-                device_type != "cpu" and not bufs[i].is_pinned()
-            ):
-                new_buf = self._alloc_bounce_buffer(alloc_size, device_type)
-                if new_buf.numel() >= alloc_size:
-                    bufs[i] = new_buf
-                    changed = True
+            if bufs[i].numel() < alloc_size:
+                bufs[i] = self._alloc_bounce_buffer(alloc_size, device_type)
+                changed = True
         if changed:
             with self._lock:
                 self._cpu_shm_pinned_buffers[key] = list(bufs)
@@ -3309,7 +3113,7 @@ class Connection:
         transport = self._get_ready_transport()
         channel_id = comm_id % Connection.POOL_SIZE
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
-        chunks = _plan_byte_stream_chunks(specs, _SHM_SLAB_CHUNK_BYTES)
+        chunks = SlabCodec.plan_byte_stream(specs, SlabCodec.SHM_CHUNK_BYTES)
         if not chunks:
             if self._require_delivery_ack:
                 empty_u8 = torch.empty(0, dtype=torch.uint8)
@@ -3329,10 +3133,10 @@ class Connection:
 
         # Normalize each non-empty source tensor once to a flat contiguous uint8 view.
         u8_tensors: list[Optional[torch.Tensor]] = [
-            _as_contiguous_u8(t) if t.numel() > 0 else None for t in tensors
+            SlabCodec.as_contiguous_u8(t) if t.numel() > 0 else None for t in tensors
         ]
         max_chunk = max(chunk_len for chunk_len, _ in chunks)
-        num_slots = min(_PIPELINE_DEPTH, len(chunks))
+        num_slots = min(SlabCodec.PIPELINE_DEPTH, len(chunks))
         tx_bufs = self._get_pinned_bounce_buffers(
             lane, channel_id, num_slots, max_chunk, src_dev.type
         )
@@ -3351,50 +3155,45 @@ class Connection:
             if src_dev.type != "cpu"
             else [None] * num_slots
         )
+        recorded_slots: set[int] = set()
 
         def _enqueue_d2h(chunk_idx: int, slot: int) -> None:
             chunk_len, ops = chunks[chunk_idx]
             host_dst = tx_bufs[slot][:chunk_len]
             use_nb = src_dev.type != "cpu" and host_dst.is_pinned()
+            enqueued_on_src_stream = False
             if len(ops) == 1:
                 t_idx, t_off, _, take = ops[0]
                 src_u8 = u8_tensors[t_idx]
                 assert src_u8 is not None
-                host_dst[:take].copy_(src_u8[t_off : t_off + take], non_blocking=use_nb)
+                # Use non_blocking DMA only when the copy runs on src_dev's
+                # stream so tx_events[slot] accurately fences completion.
+                same_stream = use_nb and src_u8.device == src_dev
+                host_dst[:take].copy_(
+                    src_u8[t_off : t_off + take], non_blocking=same_stream
+                )
+                enqueued_on_src_stream = same_stream
             elif dev_stage is not None:
                 stage_view = dev_stage[:chunk_len]
-                parts: list[torch.Tensor] = []
-                pad_cache: dict[int, torch.Tensor] = {}
-                cur_off = 0
-                for t_idx, t_off, c_off, take in ops:
-                    gap = c_off - cur_off
-                    if gap > 0:
-                        pad = pad_cache.get(gap)
-                        if pad is None:
-                            pad = torch.empty((gap,), dtype=torch.uint8, device=src_dev)
-                            pad_cache[gap] = pad
-                        parts.append(pad)
-                    src_u8 = u8_tensors[t_idx]
-                    assert src_u8 is not None
-                    part = src_u8[t_off : t_off + take]
-                    if part.device != src_dev:
-                        part = part.to(src_dev)
-                    parts.append(part)
-                    cur_off = c_off + take
-                torch.cat(parts, out=stage_view)
+                SlabCodec.pack_slices(ops, u8_tensors, src_dev, out=stage_view)
                 host_dst.copy_(stage_view, non_blocking=use_nb)
+                enqueued_on_src_stream = use_nb
             else:
                 for t_idx, t_off, c_off, take in ops:
                     src_u8 = u8_tensors[t_idx]
                     assert src_u8 is not None
+                    same_stream = use_nb and src_u8.device == src_dev
                     host_dst[c_off : c_off + take].copy_(
-                        src_u8[t_off : t_off + take], non_blocking=use_nb
+                        src_u8[t_off : t_off + take], non_blocking=same_stream
                     )
-            ev = tx_events[slot]
-            if ev is not None:
-                ev.record()
-            elif src_dev.type != "cpu":
-                AccelPlane.sync_current_stream(src_dev)
+                    enqueued_on_src_stream = enqueued_on_src_stream or same_stream
+            if enqueued_on_src_stream:
+                ev = tx_events[slot]
+                if ev is not None:
+                    ev.record()
+                    recorded_slots.add(slot)
+                else:
+                    AccelPlane.sync_current_stream(src_dev)
 
         def _iter_tx_chunks() -> Iterator[torch.Tensor]:
             _enqueue_d2h(0, 0)
@@ -3403,29 +3202,41 @@ class Connection:
                 # Overlap DMA of chunk_idx + 1 with CPU->SHM copy of chunk_idx.
                 if chunk_idx + 1 < len(chunks) and num_slots > 1:
                     _enqueue_d2h(chunk_idx + 1, (chunk_idx + 1) % num_slots)
-                ev = tx_events[cur_slot]
-                if ev is not None:
-                    ev.synchronize()
+                if cur_slot in recorded_slots:
+                    ev = tx_events[cur_slot]
+                    if ev is not None:
+                        ev.synchronize()
+                    recorded_slots.discard(cur_slot)
                 chunk_len, _ = chunks[chunk_idx]
                 yield tx_bufs[cur_slot][:chunk_len]
 
-        if collective:
-            transport.broadcast_cpu_pipelined(
-                _iter_tx_chunks(),
-                channel_id,
-                dst_rank=dst_rank,
-                total_count=len(chunks),
-                max_inflight=_PIPELINE_DEPTH,
-                sync_ack_last=self._require_delivery_ack,
-            )
-        else:
-            transport.send_cpu_pipelined(
-                _iter_tx_chunks(),
-                channel_id,
-                total_count=len(chunks),
-                max_inflight=_PIPELINE_DEPTH,
-                sync_ack_last=self._require_delivery_ack,
-            )
+        try:
+            if collective:
+                transport.broadcast_cpu_pipelined(
+                    _iter_tx_chunks(),
+                    channel_id,
+                    dst_rank=dst_rank,
+                    total_count=len(chunks),
+                    max_inflight=SlabCodec.PIPELINE_DEPTH,
+                    sync_ack_last=self._require_delivery_ack,
+                )
+            else:
+                transport.send_cpu_pipelined(
+                    _iter_tx_chunks(),
+                    channel_id,
+                    total_count=len(chunks),
+                    max_inflight=SlabCodec.PIPELINE_DEPTH,
+                    sync_ack_last=self._require_delivery_ack,
+                )
+        finally:
+            # Drain any prefetched async D2H DMA before unwinding so cached
+            # pinned bounce buffers and dev_stage stay valid until DMA ends.
+            for slot in list(recorded_slots):
+                ev = tx_events[slot]
+                if ev is not None:
+                    with contextlib.suppress(Exception):
+                        ev.synchronize()
+            recorded_slots.clear()
 
     def _recv_accel_chunks_via_cpu_shm(
         self,
@@ -3449,7 +3260,7 @@ class Connection:
         if target_device.type != "cpu":
             AccelPlane.set_current_device(target_device)
 
-        chunks = _plan_byte_stream_chunks(specs, _SHM_SLAB_CHUNK_BYTES)
+        chunks = SlabCodec.plan_byte_stream(specs, SlabCodec.SHM_CHUNK_BYTES)
         copy_back: list[tuple[torch.Tensor, torch.Tensor]] = []
         results: list[torch.Tensor] = []
         dst_u8: list[Optional[torch.Tensor]] = []
@@ -3484,7 +3295,7 @@ class Connection:
 
         channel_id = comm_id % Connection.POOL_SIZE
         max_chunk = max(chunk_len for chunk_len, _ in chunks)
-        num_slots = min(_PIPELINE_DEPTH, len(chunks))
+        num_slots = min(SlabCodec.PIPELINE_DEPTH, len(chunks))
         rx_bufs = self._get_pinned_bounce_buffers(
             lane, channel_id, num_slots, max_chunk, target_device.type
         )
@@ -3501,54 +3312,73 @@ class Connection:
             if target_device.type != "cpu"
             else [None] * num_slots
         )
+        recorded_slots: set[int] = set()
 
-        for chunk_idx, (chunk_len, ops) in enumerate(chunks):
-            slot = chunk_idx % num_slots
-            # Wait only for the previous H2D from this bounce slot before refilling it.
-            if chunk_idx >= num_slots and rx_events[slot] is not None:
-                rx_events[slot].synchronize()
-            host_view = rx_bufs[slot][:chunk_len]
-            if collective:
-                self._broadcast_raw(host_view, self.CPU, comm_id, src_rank)
-            else:
-                self._recv_raw(host_view, self.CPU, comm_id)
+        try:
+            for chunk_idx, (chunk_len, ops) in enumerate(chunks):
+                slot = chunk_idx % num_slots
+                # Wait only for the previous H2D from this bounce slot before refilling it.
+                if slot in recorded_slots:
+                    ev = rx_events[slot]
+                    if ev is not None:
+                        ev.synchronize()
+                    recorded_slots.discard(slot)
+                host_view = rx_bufs[slot][:chunk_len]
+                if collective:
+                    self._broadcast_raw(host_view, self.CPU, comm_id, src_rank)
+                else:
+                    self._recv_raw(host_view, self.CPU, comm_id)
 
-            use_nb = target_device.type != "cpu" and host_view.is_pinned()
-            if target_device.type == "cpu":
-                for t_idx, t_off, c_off, take in ops:
+                use_nb = target_device.type != "cpu" and host_view.is_pinned()
+                if target_device.type == "cpu":
+                    for t_idx, t_off, c_off, take in ops:
+                        target_u8 = dst_u8[t_idx]
+                        assert target_u8 is not None
+                        target_u8[t_off : t_off + take].copy_(
+                            host_view[c_off : c_off + take]
+                        )
+                elif len(ops) == 1:
+                    t_idx, t_off, _, take = ops[0]
                     target_u8 = dst_u8[t_idx]
                     assert target_u8 is not None
+                    same_stream = use_nb and target_u8.device == target_device
                     target_u8[t_off : t_off + take].copy_(
-                        host_view[c_off : c_off + take]
+                        host_view[:take], non_blocking=same_stream
                     )
-            elif len(ops) == 1:
-                t_idx, t_off, _, take = ops[0]
-                target_u8 = dst_u8[t_idx]
-                assert target_u8 is not None
-                target_u8[t_off : t_off + take].copy_(
-                    host_view[:take], non_blocking=use_nb
-                )
-                if rx_events[slot] is not None:
-                    rx_events[slot].record()
-                elif use_nb:
-                    AccelPlane.sync_current_stream(target_device)
-            elif dev_stage is not None:
-                stage_view = dev_stage[:chunk_len]
-                stage_view.copy_(host_view, non_blocking=use_nb)
-                # Record right after H2D so host_view can be refilled while on-device
-                # unpack runs in strict FIFO order on the same accelerator stream.
-                if rx_events[slot] is not None:
-                    rx_events[slot].record()
-                elif use_nb:
-                    AccelPlane.sync_current_stream(target_device)
-                batch_dsts: list[torch.Tensor] = []
-                batch_srcs: list[torch.Tensor] = []
-                for t_idx, t_off, c_off, take in ops:
-                    target_u8 = dst_u8[t_idx]
-                    assert target_u8 is not None
-                    batch_dsts.append(target_u8[t_off : t_off + take])
-                    batch_srcs.append(stage_view[c_off : c_off + take])
-                _copy_u8_pairs_batched(batch_dsts, batch_srcs)
+                    if same_stream:
+                        if rx_events[slot] is not None:
+                            rx_events[slot].record()
+                            recorded_slots.add(slot)
+                        else:
+                            AccelPlane.sync_current_stream(target_device)
+                elif dev_stage is not None:
+                    stage_view = dev_stage[:chunk_len]
+                    stage_view.copy_(host_view, non_blocking=use_nb)
+                    # Record right after H2D so host_view can be refilled while on-device
+                    # unpack runs in strict FIFO order on the same accelerator stream.
+                    if use_nb:
+                        if rx_events[slot] is not None:
+                            rx_events[slot].record()
+                            recorded_slots.add(slot)
+                        else:
+                            AccelPlane.sync_current_stream(target_device)
+                    batch_dsts: list[torch.Tensor] = []
+                    batch_srcs: list[torch.Tensor] = []
+                    for t_idx, t_off, c_off, take in ops:
+                        target_u8 = dst_u8[t_idx]
+                        assert target_u8 is not None
+                        batch_dsts.append(target_u8[t_off : t_off + take])
+                        batch_srcs.append(stage_view[c_off : c_off + take])
+                    SlabCodec.copy_u8_pairs_batched(batch_dsts, batch_srcs)
+        finally:
+            # Drain any in-flight H2D reads from cached pinned bounce buffers
+            # before unwinding or resetting the connection.
+            for slot in list(recorded_slots):
+                ev = rx_events[slot]
+                if ev is not None:
+                    with contextlib.suppress(Exception):
+                        ev.synchronize()
+            recorded_slots.clear()
 
         for orig, tmp in copy_back:
             with torch.no_grad():
@@ -3565,7 +3395,7 @@ class Connection:
             return
         accel_dev = self._accel_device_type()
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
-        plan = _plan_accel_chunks(specs, _ACCEL_COALESCE_CHUNK_BYTES)
+        plan = SlabCodec.plan_chunks(specs, SlabCodec.ACCEL_COALESCE_BYTES)
         src_dev = next(
             (t.device for t in tensors if t.device.type != "cpu"), torch.device("cpu")
         )
@@ -3573,7 +3403,7 @@ class Connection:
             if kind == "direct":
                 self._send_raw(tensors[payload], accel_dev, comm_id)
                 continue
-            slab = _pack_slab_cat(payload, tensors, src_dev)
+            slab = SlabCodec.pack_slab(payload, tensors, src_dev)
             self._send_raw(slab, accel_dev, comm_id)
         self._sync_accel_devices(tensors)
 
@@ -3589,7 +3419,7 @@ class Connection:
         if not specs:
             return []
         accel_dev = self._accel_device_type()
-        plan = _plan_accel_chunks(specs, _ACCEL_COALESCE_CHUNK_BYTES)
+        plan = SlabCodec.plan_chunks(specs, SlabCodec.ACCEL_COALESCE_BYTES)
         results: list[Optional[torch.Tensor]] = (
             list(out_tensors) if out_tensors is not None else [None] * len(specs)
         )
@@ -3608,7 +3438,7 @@ class Connection:
                 continue
             slab = torch.empty((total_bytes,), dtype=torch.uint8, device=target_device)
             self._recv_raw(slab, accel_dev, comm_id)
-            _unpack_slab_batched(slab, payload, specs, target_device, results)
+            SlabCodec.unpack_slab_batched(slab, payload, specs, target_device, results)
         final_results: list[torch.Tensor] = results  # type: ignore[assignment]
         self._sync_accel_devices(final_results)
         return final_results
@@ -3623,15 +3453,20 @@ class Connection:
         src_rank: int,
         *,
         sync_after: bool = True,
-    ) -> None:
+    ) -> bool:
         """Broadcast accelerator tensors in-place using flat-slab coalescing.
 
         Uses 64 MB slabs over accelerator CCL, 16 MB pipelined pinned CPU-SHM
         for 2-rank non-CCL connections, and 16 MB slabs over binomial-tree CPU
         broadcast for multi-rank non-CCL connections.
+
+        Returns:
+            ``True`` when ``sync_after=False`` left unsynchronized accelerator
+            stream work that the caller must synchronize via
+            :meth:`_sync_accel_devices`; ``False`` otherwise.
         """
         if not accel_specs:
-            return
+            return False
         transport = self._get_ready_transport()
         spec = self._get_ready_spec()
         if not transport.has_accel_ccl and spec.world_size == 2:
@@ -3654,14 +3489,14 @@ class Connection:
                     src_rank=src_rank,
                     lane=lane,
                 )
-            return
+            return False
 
         chunk_bytes = (
-            _ACCEL_COALESCE_CHUNK_BYTES
+            SlabCodec.ACCEL_COALESCE_BYTES
             if transport.has_accel_ccl
-            else _SHM_SLAB_CHUNK_BYTES
+            else SlabCodec.SHM_CHUNK_BYTES
         )
-        plan = _plan_accel_chunks(accel_specs, chunk_bytes)
+        plan = SlabCodec.plan_chunks(accel_specs, chunk_bytes)
         if not plan:
             if not transport.has_accel_ccl and self._require_delivery_ack:
                 empty_u8 = torch.empty(0, dtype=torch.uint8)
@@ -3672,7 +3507,7 @@ class Connection:
                     src_rank,
                     sync_ack=True,
                 )
-            return
+            return False
 
         slab_dev = (
             next(
@@ -3696,22 +3531,28 @@ class Connection:
                 )
                 continue
             if self._rank == src_rank:
-                slab = _pack_slab_cat(payload, accel_tensors, slab_dev)
+                slab = SlabCodec.pack_slab(payload, accel_tensors, slab_dev)
             else:
                 slab = torch.empty((total_bytes,), dtype=torch.uint8, device=slab_dev)
             self._broadcast_raw(slab, accel_dev, comm_id, src_rank, sync_ack=sync_ack)
             if self._rank != src_rank:
-                _unpack_slab_batched(
+                SlabCodec.unpack_slab_batched(
                     slab,
                     payload,
                     accel_specs,
                     slab_dev,
                     accel_tensors,  # type: ignore[arg-type]
                 )
-        if sync_after and (transport.has_accel_ccl or self._rank != src_rank):
-            non_cpu = [t for t in accel_tensors if t.device.type != "cpu"]
-            if non_cpu:
-                self._sync_accel_devices(non_cpu)
+        non_cpu = [t for t in accel_tensors if t.device.type != "cpu"]
+        has_async_work = bool(non_cpu) and (
+            transport.has_accel_ccl or self._rank != src_rank
+        )
+        if not has_async_work:
+            return False
+        if sync_after:
+            self._sync_accel_devices(non_cpu)
+            return False
+        return True
 
     def _abort_mid_transfer(self, reason: str) -> None:
         """Abort the active transport after a partial frame has hit the wire."""
@@ -3735,7 +3576,7 @@ class Connection:
         per rendezvous to bound sender temporary HBM at 64 MB.
         """
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
-        plan = _plan_accel_chunks(specs, _ACCEL_COALESCE_CHUNK_BYTES)
+        plan = SlabCodec.plan_chunks(specs, SlabCodec.ACCEL_COALESCE_BYTES)
         has_slab = any(kind == "slab" for kind, _, _ in plan)
 
         if not has_slab:
@@ -3783,7 +3624,7 @@ class Connection:
                 AccelPlane.ipc_collect(t.device)
                 continue
 
-            slab = _pack_slab_cat(payload, tensors, src_dev)
+            slab = SlabCodec.pack_slab(payload, tensors, src_dev)
             AccelPlane.sync_current_stream(src_dev)
             try:
                 handle = AccelPlane.pack_ipc_tensor(slab)
@@ -3856,7 +3697,7 @@ class Connection:
         assert resolved_specs is not None, (
             "Coalesced native IPC receive expected specs either on wire or from caller."
         )
-        plan = _plan_accel_chunks(resolved_specs, _ACCEL_COALESCE_CHUNK_BYTES)
+        plan = SlabCodec.plan_chunks(resolved_specs, SlabCodec.ACCEL_COALESCE_BYTES)
         results_opt: list[Optional[torch.Tensor]] = (
             list(out_tensors)
             if out_tensors is not None
@@ -3882,7 +3723,7 @@ class Connection:
                     with AccelPlane.open_ipc_tensor(
                         handle, target_device
                     ) as remote_slab:
-                        _unpack_slab_batched(
+                        SlabCodec.unpack_slab_batched(
                             remote_slab,
                             payload,
                             resolved_specs,
@@ -3902,7 +3743,7 @@ class Connection:
 
     def _send_via_device_ipc_session(
         self,
-        session: _DeviceIpcSlabSession,
+        session: DeviceIpcSlabSession,
         tensors: list[torch.Tensor],
         specs: list[tuple[tuple[int, ...], torch.dtype]],
         *,
@@ -3910,10 +3751,9 @@ class Connection:
         recv_done: Callable[[], int],
     ) -> None:
         """Stream tensors over persistent double-buffered raw device-IPC slabs."""
-        chunks = _plan_byte_stream_chunks(specs, session.slab_bytes)
+        chunks = SlabCodec.plan_byte_stream(specs, session.slab_bytes)
         if not chunks:
             return
-        num_slabs = len(session.slabs)
         dev = session.device
         rt = session.runtime
         # Keep contiguous source views alive across all D2D copies.
@@ -3925,24 +3765,26 @@ class Connection:
         ]
         inflight = 0
         try:
-            for chunk_idx, (_, ops) in enumerate(chunks):
-                slot = chunk_idx % num_slabs
-                if inflight >= num_slabs:
+            with session.use() as slabs:
+                num_slabs = len(slabs)
+                for chunk_idx, (_, ops) in enumerate(chunks):
+                    slot = chunk_idx % num_slabs
+                    if inflight >= num_slabs:
+                        recv_done()
+                        inflight -= 1
+                    slab_ptr, _ = slabs[slot]
+                    for t_idx, t_off, c_off, take in ops:
+                        src_t = src_contigs[t_idx]
+                        assert src_t is not None
+                        rt.copy_d2d_async(
+                            slab_ptr + c_off, src_t.data_ptr() + t_off, take, dev
+                        )
+                    rt.sync_stream(dev)
+                    send_ready(slot)
+                    inflight += 1
+                while inflight > 0:
                     recv_done()
                     inflight -= 1
-                slab_ptr, _ = session.slabs[slot]
-                for t_idx, t_off, c_off, take in ops:
-                    src_t = src_contigs[t_idx]
-                    assert src_t is not None
-                    rt.copy_d2d_async(
-                        slab_ptr + c_off, src_t.data_ptr() + t_off, take, dev
-                    )
-                rt.sync_stream(dev)
-                send_ready(slot)
-                inflight += 1
-            while inflight > 0:
-                recv_done()
-                inflight -= 1
         except Exception as exc:
             self._abort_mid_transfer(f"Device IPC slab send failed: {exc}")
             if isinstance(exc, TransportError):
@@ -3953,7 +3795,7 @@ class Connection:
 
     def _recv_via_device_ipc_session(
         self,
-        session: _DeviceIpcSlabSession,
+        session: DeviceIpcSlabSession,
         specs: list[tuple[tuple[int, ...], torch.dtype]],
         target_device: torch.device,
         *,
@@ -3982,29 +3824,30 @@ class Connection:
                 results.append(buf)
                 work_dsts.append(buf if buf.numel() > 0 else None)
 
-        chunks = _plan_byte_stream_chunks(specs, session.slab_bytes)
+        chunks = SlabCodec.plan_byte_stream(specs, session.slab_bytes)
         if not chunks:
             return results
-        num_slabs = len(session.slabs)
         dev = session.device
         rt = session.runtime
         try:
-            for chunk_idx, (_, ops) in enumerate(chunks):
-                slot = recv_ready()
-                expected_slot = chunk_idx % num_slabs
-                if slot != expected_slot:
-                    raise RuntimeError(
-                        f"Device IPC slab slot mismatch: expected {expected_slot}, got {slot}."
-                    )
-                remote_ptr, _ = session.slabs[slot]
-                for t_idx, t_off, c_off, take in ops:
-                    dst_t = work_dsts[t_idx]
-                    assert dst_t is not None
-                    rt.copy_d2d_async(
-                        dst_t.data_ptr() + t_off, remote_ptr + c_off, take, dev
-                    )
-                rt.sync_stream(dev)
-                send_done(slot)
+            with session.use() as slabs:
+                num_slabs = len(slabs)
+                for chunk_idx, (_, ops) in enumerate(chunks):
+                    slot = recv_ready()
+                    expected_slot = chunk_idx % num_slabs
+                    if slot != expected_slot:
+                        raise RuntimeError(
+                            f"Device IPC slab slot mismatch: expected {expected_slot}, got {slot}."
+                        )
+                    remote_ptr, _ = slabs[slot]
+                    for t_idx, t_off, c_off, take in ops:
+                        dst_t = work_dsts[t_idx]
+                        assert dst_t is not None
+                        rt.copy_d2d_async(
+                            dst_t.data_ptr() + t_off, remote_ptr + c_off, take, dev
+                        )
+                    rt.sync_stream(dev)
+                    send_done(slot)
         except Exception as exc:
             self._abort_mid_transfer(f"Device IPC slab receive failed: {exc}")
             if isinstance(exc, TransportError):
@@ -4071,10 +3914,11 @@ class Connection:
                 return
 
             # One-time handshake to establish persistent 2x32 MB exported slabs.
+            slab_bytes = SlabCodec.DEVICE_IPC_SLAB_BYTES
             init_hdr: dict[str, Any] = {
                 "m": "dev_ipc_init",
                 "sid": sid,
-                "slab_bytes": _DEVICE_IPC_SLAB_BYTES,
+                "slab_bytes": slab_bytes,
             }
             if raw_specs is not None:
                 init_hdr["specs"] = raw_specs
@@ -4085,28 +3929,28 @@ class Connection:
                 exported: list[tuple[int, bytes]] = []
                 export_err: Optional[Exception] = None
                 try:
-                    for _ in range(_PIPELINE_DEPTH):
+                    for _ in range(SlabCodec.PIPELINE_DEPTH):
                         exported.append(
                             runtime.alloc_exported_slab(
-                                _DEVICE_IPC_SLAB_BYTES, dev, peer_pid=peer_pid
+                                slab_bytes, dev, peer_pid=peer_pid
                             )
                         )
                 except Exception as exc:
                     export_err = exc
                     for ptr, key in exported:
                         with contextlib.suppress(Exception):
-                            runtime.free_exported_slab(ptr, key)
+                            runtime.free_exported_slab(ptr, key, dev)
                     exported.clear()
 
                 if export_err is None:
                     send_meta({"ok": True, "keys": [k for _, k in exported]})
                     import_ack = recv_reply()
                     if import_ack.get("ok"):
-                        session = _DeviceIpcSlabSession(
+                        session = DeviceIpcSlabSession(
                             role="tx",
                             runtime=runtime,
                             device=dev,
-                            slab_bytes=_DEVICE_IPC_SLAB_BYTES,
+                            slab_bytes=slab_bytes,
                             slabs=exported,
                         )
                         with self._lock:
@@ -4122,7 +3966,7 @@ class Connection:
                     # Receiver already closed any partially imported key before NACK.
                     for ptr, key in exported:
                         with contextlib.suppress(Exception):
-                            runtime.free_exported_slab(ptr, key)
+                            runtime.free_exported_slab(ptr, key, dev)
                     self._logger.warning(
                         "Device IPC slab import rejected on %s (%s); falling back to CPU-SHM.",
                         self._name,
@@ -4234,11 +4078,11 @@ class Connection:
                     import_err = exc
                     for _, key_b in imported:
                         with contextlib.suppress(Exception):
-                            runtime.close_imported_slab(key_b)
+                            runtime.close_imported_slab(key_b, target_device)
                     imported.clear()
 
                 if import_err is None:
-                    session = _DeviceIpcSlabSession(
+                    session = DeviceIpcSlabSession(
                         role="rx",
                         runtime=runtime,
                         device=target_device,
@@ -4868,13 +4712,25 @@ class Connection:
                         if accel_tensors and accel_tensors[0].device.type != "cpu"
                         else None
                     )
+                    diff_sub, sub_src, sub_cid = diff_sub_info
+                    # Propagate the parent thread's active work and pinned
+                    # transports so a timed-out fanout thread honors reset fences.
+                    parent_work = _ACTIVE_WORK_CTX.work
+                    parent_pinned = dict(_ACTIVE_WORK_CTX.pinned_transports)
                     same_err: list[Optional[BaseException]] = [None]
 
                     def _fanout_worker() -> None:
                         try:
-                            _run_same_device_fanout(src_dev, use_dedicated_stream=True)
+                            with self._bind_active_work(parent_work, parent_pinned):
+                                _run_same_device_fanout(
+                                    src_dev, use_dedicated_stream=True
+                                )
                         except BaseException as exc:
                             same_err[0] = exc
+                            with contextlib.suppress(Exception):
+                                diff_sub.abort_local(
+                                    reason=f"same-device broadcast fanout failed: {exc}"
+                                )
 
                     fanout_thread = threading.Thread(
                         target=_fanout_worker,
@@ -4884,8 +4740,7 @@ class Connection:
                     fanout_thread.start()
                     diff_err: Optional[BaseException] = None
                     try:
-                        diff_sub, sub_src, sub_cid = diff_sub_info
-                        diff_sub._broadcast_accel_coalesced(
+                        if diff_sub._broadcast_accel_coalesced(
                             accel_tensors,
                             accel_specs,
                             recv_accel_dev,
@@ -4893,14 +4748,17 @@ class Connection:
                             sub_cid,
                             sub_src,
                             sync_after=False,
-                        )
-                        if (
-                            accel_tensors
-                            and diff_sub._get_ready_transport().has_accel_ccl
                         ):
                             sub_conn_to_sync = (diff_sub, accel_tensors)
                     except BaseException as exc:
                         diff_err = exc
+                        # Wake same-device fanout peers before joining so a
+                        # cross-device failure never deadlocks fanout_thread.join().
+                        for sub, _ in (*same_jobs, *uncertain_jobs):
+                            with contextlib.suppress(Exception):
+                                sub.abort_local(
+                                    reason=f"cross-device broadcast fanout failed: {exc}"
+                                )
                         raise
                     finally:
                         fanout_thread.join()
@@ -4910,7 +4768,7 @@ class Connection:
                     _run_same_device_fanout(None, use_dedicated_stream=False)
                     if diff_sub_info is not None:
                         diff_sub, sub_src, sub_cid = diff_sub_info
-                        diff_sub._broadcast_accel_coalesced(
+                        if diff_sub._broadcast_accel_coalesced(
                             accel_tensors,
                             accel_specs,
                             recv_accel_dev,
@@ -4918,10 +4776,6 @@ class Connection:
                             sub_cid,
                             sub_src,
                             sync_after=False,
-                        )
-                        if (
-                            accel_tensors
-                            and diff_sub._get_ready_transport().has_accel_ccl
                         ):
                             sub_conn_to_sync = (diff_sub, accel_tensors)
             elif self._rank in definitely_same:
@@ -4945,7 +4799,7 @@ class Connection:
                 sub._ensure_initialized(options=options)
                 sub_cid = next(sub._broadcast_comm_id_iter)
                 same_peers = next(g[1:] for g in diff_dev_groups if g[0] == self._rank)
-                sub._broadcast_accel_coalesced(
+                needs_sync = sub._broadcast_accel_coalesced(
                     accel_tensors,
                     accel_specs,
                     recv_accel_dev,
@@ -4965,7 +4819,7 @@ class Connection:
                             next(ipc_sub._send_comm_id_iter),
                             send_specs=False,
                         )
-                elif accel_tensors and sub._get_ready_transport().has_accel_ccl:
+                elif needs_sync:
                     sub_conn_to_sync = (sub, accel_tensors)
             else:
                 repr_rank = next(g[0] for g in diff_dev_groups if self._rank in g)

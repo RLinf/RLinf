@@ -449,7 +449,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
             runtime = cls(lib)
             dev = torch.device(f"npu:{torch.npu.current_device()}")
             ptr, key = runtime.alloc_exported_slab(4096, dev)
-            runtime.free_exported_slab(ptr, key)
+            runtime.free_exported_slab(ptr, key, dev)
             return runtime
         except Exception as exc:
             logger.debug("Ascend CANN device IPC probe unavailable: %s", exc)
@@ -476,16 +476,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
                 return int(tgid.value)
         return os.getpid()
 
-    def alloc_exported_slab(
-        self,
-        size_bytes: int,
-        device: torch.device,
-        peer_pid: Optional[int] = None,
-    ) -> tuple[int, bytes]:
-        """Allocate ``size_bytes`` via ``aclrtMalloc`` and export its CANN IPC key."""
-        if size_bytes <= 0:
-            raise ValueError(f"Expected positive slab size_bytes, got {size_bytes}.")
-        self._set_device(device)
+    def _malloc(self, size_bytes: int) -> ctypes.c_void_p:
         dev_ptr = ctypes.c_void_p()
         rc = int(
             self._aclrtMalloc(
@@ -498,6 +489,19 @@ class AscendIpcRuntime(DeviceIpcRuntime):
             raise RuntimeError(
                 f"aclrtMalloc({size_bytes} bytes) failed with error code {rc}."
             )
+        return dev_ptr
+
+    def alloc_exported_slab(
+        self,
+        size_bytes: int,
+        device: torch.device,
+        peer_pid: Optional[int] = None,
+    ) -> tuple[int, bytes]:
+        """Allocate ``size_bytes`` via ``aclrtMalloc`` and export its CANN IPC key."""
+        if size_bytes <= 0:
+            raise ValueError(f"Expected positive slab size_bytes, got {size_bytes}.")
+        self._set_device(device)
+        dev_ptr = self._malloc(size_bytes)
 
         # Prefer DEFAULT export (+ SetImportPid when peer TGID is known) because
         # older Ascend drivers reject DISABLE_PID_VALIDATION and taint dev_ptr
@@ -520,18 +524,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
                     return int(dev_ptr.value), bytes(key_buf.value)
                 self._aclrtIpcMemClose(key_buf)
             self._aclrtFree(dev_ptr)
-            dev_ptr = ctypes.c_void_p()
-            rc_realloc = int(
-                self._aclrtMalloc(
-                    ctypes.byref(dev_ptr),
-                    size_bytes,
-                    self.ACL_MEM_MALLOC_HUGE_FIRST,
-                )
-            )
-            if rc_realloc != self.ACL_SUCCESS or not dev_ptr.value:
-                raise RuntimeError(
-                    f"aclrtMalloc({size_bytes} bytes) failed with error code {rc_realloc}."
-                )
+            dev_ptr = self._malloc(size_bytes)
             flag_order = (self.ACL_RT_IPC_MEM_EXPORT_FLAG_DISABLE_PID_VALIDATION,)
         else:
             flag_order = (
@@ -543,18 +536,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
         for attempt, flag in enumerate(flag_order):
             if attempt > 0:
                 self._aclrtFree(dev_ptr)
-                dev_ptr = ctypes.c_void_p()
-                rc_realloc = int(
-                    self._aclrtMalloc(
-                        ctypes.byref(dev_ptr),
-                        size_bytes,
-                        self.ACL_MEM_MALLOC_HUGE_FIRST,
-                    )
-                )
-                if rc_realloc != self.ACL_SUCCESS or not dev_ptr.value:
-                    raise RuntimeError(
-                        f"aclrtMalloc({size_bytes} bytes) failed with error code {rc_realloc}."
-                    )
+                dev_ptr = self._malloc(size_bytes)
             key_buf = ctypes.create_string_buffer(self.ACL_IPC_KEY_LEN)
             rc = int(
                 self._aclrtIpcMemGetExportKey(
@@ -591,24 +573,28 @@ class AscendIpcRuntime(DeviceIpcRuntime):
             raise RuntimeError(f"aclrtIpcMemImportByKey failed with error code {rc}.")
         return int(dev_ptr.value)
 
-    def close_imported_slab(self, key: bytes) -> None:
-        """Close an imported CANN IPC key (must run before exporter frees the slab)."""
+    def close_imported_slab(self, key: bytes, device: torch.device) -> None:
+        """Close an imported CANN IPC key on ``device`` (before exporter frees it)."""
         if not key:
             return
+        self._set_device(device)
         rc = int(self._aclrtIpcMemClose(key))
         if rc != self.ACL_SUCCESS:
-            logger.debug("aclrtIpcMemClose(imported) returned error code %d.", rc)
+            logger.warning("aclrtIpcMemClose(imported) returned error code %d.", rc)
 
-    def free_exported_slab(self, dev_ptr: int, key: bytes) -> None:
+    def free_exported_slab(
+        self, dev_ptr: int, key: bytes, device: torch.device
+    ) -> None:
         """Close an exported CANN IPC key and release its ``aclrtMalloc`` buffer."""
+        self._set_device(device)
         if key:
             rc = int(self._aclrtIpcMemClose(key))
             if rc != self.ACL_SUCCESS:
-                logger.debug("aclrtIpcMemClose(exported) returned error code %d.", rc)
+                logger.warning("aclrtIpcMemClose(exported) returned error code %d.", rc)
         if dev_ptr:
             rc_free = int(self._aclrtFree(ctypes.c_void_p(dev_ptr)))
             if rc_free != self.ACL_SUCCESS:
-                logger.debug("aclrtFree returned error code %d.", rc_free)
+                logger.warning("aclrtFree returned error code %d.", rc_free)
 
     def copy_d2d_async(
         self,
@@ -620,6 +606,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
         """Copy ``nbytes`` asynchronously between device pointers on ``device``'s current stream."""
         if nbytes <= 0:
             return
+        self._set_device(device)
         stream_ptr = self._current_stream_ptr(device)
         rc = int(
             self._aclrtMemcpyAsync(
@@ -638,6 +625,7 @@ class AscendIpcRuntime(DeviceIpcRuntime):
 
     def sync_stream(self, device: torch.device) -> None:
         """Synchronize the current NPU stream on ``device``."""
+        self._set_device(device)
         stream_ptr = self._current_stream_ptr(device)
         rc = int(self._aclrtSynchronizeStream(ctypes.c_void_p(stream_ptr)))
         if rc != self.ACL_SUCCESS:

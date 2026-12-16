@@ -606,14 +606,6 @@ class Transport:
             tensor.copy_(broadcast_tensor, non_blocking=True)
         return work, broadcast_tensor
 
-    @property
-    def max_shm_chunk_bytes(self) -> int:
-        """Return the maximum single-chunk byte size eligible for CPU SHM offload."""
-        cpu_plane = self._cpu_plane
-        if cpu_plane is not None:
-            return cpu_plane.max_shm_chunk_bytes
-        return CPUTensorGroup.DEFAULT_SHM_POOL_BYTES // 2
-
     def send_cpu_pipelined(
         self,
         tensor_iter: Iterable[torch.Tensor],

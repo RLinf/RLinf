@@ -153,12 +153,14 @@ class DeviceIpcRuntime:
         """Map an exported IPC ``key`` onto ``device`` and return its device pointer."""
         raise NotImplementedError
 
-    def close_imported_slab(self, key: bytes) -> None:
-        """Unmap a previously imported IPC ``key``."""
+    def close_imported_slab(self, key: bytes, device: torch.device) -> None:
+        """Unmap a previously imported IPC ``key`` on ``device``."""
         raise NotImplementedError
 
-    def free_exported_slab(self, dev_ptr: int, key: bytes) -> None:
-        """Close the exported IPC ``key`` and free ``dev_ptr``."""
+    def free_exported_slab(
+        self, dev_ptr: int, key: bytes, device: torch.device
+    ) -> None:
+        """Close the exported IPC ``key`` and free ``dev_ptr`` on ``device``."""
         raise NotImplementedError
 
     def copy_d2d_async(
