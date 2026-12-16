@@ -501,8 +501,6 @@ class MAFSDPActor(FSDPActor):
             for param in rope_params.values()
         )
         accepts_mm_types = "mm_token_type_ids" in rope_params
-        if accepts_mm_types and "mm_token_type_ids" not in multi_modal_inputs:
-            return position_ids
         if accepts_mm_types and mm_list is not None:
             for row_mm in mm_list:
                 if (
