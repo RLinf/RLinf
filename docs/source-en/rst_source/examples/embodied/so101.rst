@@ -265,7 +265,7 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh so101_site
+         rlinf train --async so101_site
 
       **2. Take over during a rollout**
 

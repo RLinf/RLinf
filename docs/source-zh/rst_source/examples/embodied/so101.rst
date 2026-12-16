@@ -256,7 +256,7 @@ SO-101 配置、SFT 与 HG-DAgger
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_realworld_async.sh so101_site
+         rlinf train --async so101_site
 
       **2. 用主臂接管**
 
