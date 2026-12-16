@@ -260,14 +260,6 @@ class FSDPStrategyBase(ABC):
         clear_memory()
         torch.distributed.barrier()
 
-        training_state = Checkpoint(
-            model,
-            optimizers,
-            lr_schedulers,
-            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
-            fsdp_version=cls.get_fsdp_version(),
-            checkpoint_format=checkpoint_format,
-        )
         if save_full_model_weights:
             opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
             sd_save_path = os.path.join(save_path, "model_state_dict")
@@ -285,6 +277,14 @@ class FSDPStrategyBase(ABC):
             del full_weights
             torch.distributed.barrier()
 
+        training_state = Checkpoint(
+            model,
+            optimizers,
+            lr_schedulers,
+            StateDictOptions(full_state_dict=False, cpu_offload=async_task is None),
+            fsdp_version=cls.get_fsdp_version(),
+            checkpoint_format=checkpoint_format,
+        )
         if checkpoint_format == "local_shard":
             directory = os.path.join(save_path, "local_shard_checkpoint")
             os.makedirs(directory, exist_ok=True)
