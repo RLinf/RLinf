@@ -2810,11 +2810,15 @@ def _make_ema_model_manager(
     return mgr
 
 
-def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch, single_rank_env):
     from unittest.mock import MagicMock
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
+    dist.init_process_group("gloo")
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
     model[1].bias.requires_grad_(False)

@@ -194,8 +194,7 @@ class FSDPStrategyBase(ABC):
 
         if async_task is None:
             dcp.save({key: state}, checkpoint_id=path)
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
+            torch.distributed.barrier()
             return
 
         async_task.start()
@@ -222,28 +221,6 @@ class FSDPStrategyBase(ABC):
             async_task.submit(write)
 
     @classmethod
-    def save_full_weights(cls, model: nn.Module, path: str) -> None:
-        """Gather full weights and wait for rank zero to finish writing them."""
-        opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
-        state = get_model_state_dict(model=model, options=opts)
-        distributed = torch.distributed.is_initialized()
-        written = [False]
-        try:
-            if not distributed or torch.distributed.get_rank() == 0:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                if Worker.torch_device_type == "npu":
-                    cls.save_npu_weight(state, path)
-                else:
-                    torch.save(state, path)
-                written[0] = True
-        finally:
-            if distributed:
-                # All ranks must skip shard writes if rank zero fails to export.
-                torch.distributed.broadcast_object_list(written, src=0)
-        if not written[0]:
-            raise RuntimeError(f"Rank zero failed to export full weights to {path}.")
-
-    @classmethod
     def save_checkpoint(
         cls,
         model: Union[FSDP, FSDPModule],
@@ -260,8 +237,8 @@ class FSDPStrategyBase(ABC):
 
         Assumes:
             The strategy implements ``get_fsdp_version()`` and the optimizers have
-            initialized their state. For distributed training, all ranks must
-            call this method in the same order after process group initialization.
+            initialized their state. All ranks must call this method in the
+            same order after process group initialization.
 
         Args:
             model (Union[FSDP, FSDPModule]): The FSDP-wrapped model to save.
@@ -280,14 +257,9 @@ class FSDPStrategyBase(ABC):
             raise ValueError(
                 f"Async FSDP saves require dcp, got {checkpoint_format!r}."
             )
-        if async_task is None:
-            if (
-                Worker.torch_platform is not None
-                and Worker.torch_platform.is_available()
-            ):
-                clear_memory()
-            if torch.distributed.is_initialized():
-                torch.distributed.barrier()
+        clear_memory()
+        torch.distributed.barrier()
+        rank = torch.distributed.get_rank()
 
         training_state = Checkpoint(
             model,
@@ -298,21 +270,36 @@ class FSDPStrategyBase(ABC):
             checkpoint_format=checkpoint_format,
         )
         if save_full_model_weights:
-            cls.save_full_weights(
-                model,
-                os.path.join(save_path, "model_state_dict", "full_weights.pt"),
-            )
+            opts = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            full_weights = get_model_state_dict(model=model, options=opts)
+            directory = os.path.join(save_path, "model_state_dict")
+            path = os.path.join(directory, "full_weights.pt")
+            written = [False]
+            try:
+                if rank == 0:
+                    os.makedirs(directory, exist_ok=True)
+                    if Worker.torch_device_type == "npu":
+                        cls.save_npu_weight(full_weights, path)
+                    else:
+                        torch.save(full_weights, path)
+                    written[0] = True
+            finally:
+                del full_weights
+                # All ranks must skip shard writes if rank zero fails to export.
+                torch.distributed.broadcast_object_list(written, src=0)
+            if not written[0]:
+                raise RuntimeError(
+                    f"Rank zero failed to export full weights to {path}."
+                )
+
         if checkpoint_format == "local_shard":
             directory = os.path.join(save_path, "local_shard_checkpoint")
             os.makedirs(directory, exist_ok=True)
-            distributed = torch.distributed.is_initialized()
-            rank = torch.distributed.get_rank() if distributed else 0
             torch.save(
                 training_state.state_dict(),
                 os.path.join(directory, f"checkpoint_rank_{rank}.pt"),
             )
-            if distributed:
-                torch.distributed.barrier()
+            torch.distributed.barrier()
         else:
             cls.save_dcp(
                 training_state,

@@ -1462,7 +1462,9 @@ def _cpu_checkpoint_manager(*, asynchronous=True, manager_type=None):
     return manager
 
 
-def test_fsdp_model_manager_offload_aware_async_save_skips_redundant_onload(tmp_path):
+def test_fsdp_model_manager_offload_aware_async_save_skips_redundant_onload(
+    tmp_path, checkpoint_group
+):
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
 
     events = []
@@ -1640,7 +1642,12 @@ def _checkpoint_rank(rank, tmp_path, use_cuda, check, args):
     )
     try:
         mesh = init_device_mesh(device.type, (2,), mesh_dim_names=("fsdp",))
-        check(tmp_path, device, mesh, *args)
+        with pytest.MonkeyPatch.context() as patch:
+            if not use_cuda:
+                patch.setattr(
+                    "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+                )
+            check(tmp_path, device, mesh, *args)
     finally:
         dist.destroy_process_group()
 
@@ -1800,7 +1807,9 @@ def test_fsdp2_offloaded_async_save_roundtrip(tmp_path: Path):
     _run_two_ranks(tmp_path, _check_offloaded_fsdp2, cuda_only=True)
 
 
-def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkeypatch):
+def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(
+    tmp_path, monkeypatch, checkpoint_group
+):
     from torch.distributed import checkpoint as dcp
 
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
@@ -1830,7 +1839,9 @@ def test_fsdp_async_save_uses_zero_copy_ahead_filesystem_writer(tmp_path, monkey
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_fsdp_checkpoint_files_and_permissions(tmp_path, asynchronous):
+def test_fsdp_checkpoint_files_and_permissions(
+    tmp_path, checkpoint_group, asynchronous
+):
     reference = tmp_path / "reference.pt"
     torch.save({}, reference)
     manager = _cpu_checkpoint_manager(asynchronous=asynchronous)
@@ -1884,7 +1895,9 @@ def test_fsdp_staging_failure_prevents_partial_collective(tmp_path):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_fsdp_export_failure_prevents_shard_save(tmp_path, asynchronous):
+def test_fsdp_export_failure_prevents_shard_save(
+    tmp_path, checkpoint_group, asynchronous
+):
     manager = _cpu_checkpoint_manager(asynchronous=asynchronous)
     (tmp_path / "model_state_dict" / "full_weights.pt").mkdir(parents=True)
     with pytest.raises(RuntimeError, match="Is a directory|cannot be opened"):
@@ -1893,7 +1906,7 @@ def test_fsdp_export_failure_prevents_shard_save(tmp_path, asynchronous):
     assert not (tmp_path / "dcp_checkpoint").exists()
 
 
-def test_fsdp_ema_export_failure_restores_live_weights(tmp_path):
+def test_fsdp_ema_export_failure_restores_live_weights(tmp_path, checkpoint_group):
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
     manager = _cpu_checkpoint_manager()
@@ -1912,7 +1925,7 @@ def test_fsdp_ema_export_failure_restores_live_weights(tmp_path):
     assert not manager._checkpoint_task.pending
 
 
-def test_fsdp_full_weights_precede_local_shard(tmp_path):
+def test_fsdp_full_weights_precede_local_shard(tmp_path, checkpoint_group):
     manager = _cpu_checkpoint_manager(asynchronous=False)
     (tmp_path / "local_shard_checkpoint").touch()
     with pytest.raises(FileExistsError, match="local_shard_checkpoint"):
@@ -1929,7 +1942,9 @@ def test_fsdp_full_weights_precede_local_shard(tmp_path):
     torch.testing.assert_close(weights, manager.model.state_dict())
 
 
-def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path, monkeypatch):
+def test_fsdp_checkpoint_drains_writes_on_rollback(
+    tmp_path, monkeypatch, checkpoint_group
+):
     manager = _cpu_checkpoint_manager()
     save = manager._strategy.save_checkpoint
 
@@ -1945,7 +1960,10 @@ def test_fsdp_checkpoint_drains_writes_on_rollback(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def checkpoint_group(tmp_path):
+def checkpoint_group(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
     dist.init_process_group(
         "gloo", init_method=(tmp_path / "group").as_uri(), rank=0, world_size=1
     )
@@ -1963,8 +1981,8 @@ def _check_cuda_staging(save_dir, device, mesh):
     from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
     from torch.distributed.tensor import DTensor
 
-    from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
     from rlinf.hybrid_engines.fsdp.strategy.checkpoint import stage_checkpoint_state
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
 
     rank = dist.get_rank()
     gloo_pg = dist.new_group(backend="gloo")
@@ -2030,10 +2048,13 @@ def _check_cuda_staging(save_dir, device, mesh):
     )
     model(torch.randn(2, 8, device=device)).sum().backward()
     assert all(p.device.type == "cpu" for p in model.parameters())
-    path = os.path.join(save_dir, "full.pt")
-    FSDPStrategyBase.save_full_weights(model, path)
+    opt = torch.optim.SGD(model.parameters(), lr=0.1)
+    scheduler = torch.optim.lr_scheduler.LambdaLR(opt, lambda _: 1.0)
+    FSDPStrategy.save_checkpoint(model, opt, scheduler, str(save_dir))
     if rank == 0:
-        saved = torch.load(path, weights_only=True)
+        saved = torch.load(
+            save_dir / "model_state_dict/full_weights.pt", weights_only=True
+        )
         torch.testing.assert_close(saved, expected)
 
 
