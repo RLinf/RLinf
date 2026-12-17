@@ -16,7 +16,7 @@
 
 Flow-matching VLA: assembles Gemma / SigLIP / action expert and exposes the
 RLinf SFT ``forward(ForwardType.SFT, data=...)`` entry point. Task
-subclasses (eval / RL / DAgger / DSRL) inherit this module.
+subclasses (eval / RL / DAgger / DSRL / CFG) inherit this module.
 """
 
 from __future__ import annotations

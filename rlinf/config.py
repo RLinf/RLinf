@@ -129,7 +129,6 @@ SupportedModel.LINGBOTVLA = SupportedModel.register("lingbotvla", force=True)
 SupportedModel.LINGBOTVLAV2 = SupportedModel.register("lingbotvlav2", force=True)
 SupportedModel.ABOT_M0 = SupportedModel.register("abot_m0", force=True)
 SupportedModel.RESNET_REWARD = SupportedModel.register("resnet", force=True)
-SupportedModel.CFG_MODEL = SupportedModel.register("cfg_model", force=True)
 SupportedModel.RECAP_VALUE_MODEL = SupportedModel.register(
     "recap_value_model", force=True
 )
@@ -193,7 +192,6 @@ EMBODIED_MODEL = set(
         SupportedModel.RESNET_REWARD,
         SupportedModel.GR00T_N1D6,
         SupportedModel.GR00T_N1D7,
-        SupportedModel.CFG_MODEL,
         SupportedModel.RECAP_VALUE_MODEL,
         SupportedModel.STEAM_VALUE_MODEL,
         SupportedModel.EVO1,
@@ -2274,6 +2272,11 @@ def validate_embodied_cfg(cfg):
             f"got {model_cfg.model_type!r}."
         )
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        assert openpi_task != "cfg", (
+            "rollout_backend='phyai' does not support OpenPI CFG guidance "
+            "(openpi.task='cfg'); use rollout_backend='huggingface'."
+        )
         assert model_cfg.get("pi05", True), (
             "Expected model.pi05=True for rollout_backend='phyai', "
             f"got {model_cfg.get('pi05')!r}."
