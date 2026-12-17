@@ -9462,3 +9462,301 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def _make_tiny_openpi_for_vqa(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules import gemma, siglip, utils
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    monkeypatch.setattr(gemma, "PALIGEMMA_VOCAB_SIZE", 32)
+    monkeypatch.setattr(utils, "_torch_compile_enabled", False)
+    monkeypatch.setattr(
+        siglip,
+        "_decode_variant",
+        lambda variant: {
+            "width": 32,
+            "depth": 1,
+            "num_heads": 4,
+            "mlp_dim": 64,
+            "patch_size": (14, 14),
+        },
+    )
+    cfg = Pi0Config(
+        pi05=True,
+        dtype="float32",
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        action_horizon=2,
+        max_token_len=8,
+    )
+    return Pi0(cfg).train(), cfg
+
+
+def _make_tiny_vqa_obs(batch_size: int = 2, seq_len: int = 8):
+    from rlinf.models.embodiment.openpi.modules.model import (
+        IMAGE_RESOLUTION,
+        Observation,
+    )
+
+    tokens = torch.randint(1, 31, (batch_size, seq_len), dtype=torch.long)
+    prompt_mask = torch.ones((batch_size, seq_len), dtype=torch.bool)
+    prompt_mask[1, -1] = False
+    ar_mask = torch.zeros((batch_size, seq_len), dtype=torch.bool)
+    ar_mask[:, 4:] = True
+    loss_mask = torch.zeros((batch_size, seq_len), dtype=torch.bool)
+    loss_mask[:, 4:] = True
+    loss_mask[1, -1] = False
+    return Observation(
+        images={"base_0_rgb": torch.rand(batch_size, *IMAGE_RESOLUTION, 3) * 2 - 1},
+        image_masks={"base_0_rgb": torch.tensor([True, False][:batch_size])},
+        state=torch.zeros(batch_size, 1),
+        tokenized_prompt=tokens,
+        tokenized_prompt_mask=prompt_mask,
+        token_ar_mask=ar_mask,
+        token_loss_mask=loss_mask,
+    )
+
+
+def test_openpi_vqa_sft_forward_causal_mask_and_joint_grad(monkeypatch):
+    """Pi0 VQA SFT computes exact causal CE and shares gradients with action SFT."""
+    from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.models.embodiment.openpi.pi0 import make_attn_mask
+
+    torch.manual_seed(0)
+    model, cfg = _make_tiny_openpi_for_vqa(monkeypatch)
+    vqa_obs = _make_tiny_vqa_obs(batch_size=2, seq_len=8)
+
+    # Verify causal non-leakage: mutating the final answer token must not change
+    # the hidden state predicting earlier answer tokens.
+    model.eval()
+    with torch.no_grad():
+        toks_a, mask_a, ar_a = model.embed_prefix(vqa_obs)
+        attn_a = make_attn_mask(mask_a, ar_a)
+        pos_a = torch.cumsum(mask_a.int(), dim=1) - 1
+        out_a = model.llm([toks_a, None], positions=pos_a, mask=attn_a)[0][0]
+
+        mutated_tokens = vqa_obs.tokenized_prompt.clone()
+        mutated_tokens[0, 6] = (mutated_tokens[0, 6] % 30) + 1
+        vqa_obs_mut = type(vqa_obs)(
+            images=vqa_obs.images,
+            image_masks=vqa_obs.image_masks,
+            state=vqa_obs.state,
+            tokenized_prompt=mutated_tokens,
+            tokenized_prompt_mask=vqa_obs.tokenized_prompt_mask,
+            token_ar_mask=vqa_obs.token_ar_mask,
+            token_loss_mask=vqa_obs.token_loss_mask,
+        )
+        toks_b, mask_b, ar_b = model.embed_prefix(vqa_obs_mut)
+        attn_b = make_attn_mask(mask_b, ar_b)
+        pos_b = torch.cumsum(mask_b.int(), dim=1) - 1
+        out_b = model.llm([toks_b, None], positions=pos_b, mask=attn_b)[0][0]
+
+        text_a = out_a[:, -8:, :]
+        text_b = out_b[:, -8:, :]
+        # Positions 0..5 (prefix + earlier answer tokens) cannot attend to token 6.
+        torch.testing.assert_close(text_a[0, :6], text_b[0, :6])
+
+    # Verify joint action + VQA forward & backward reaches both experts and embedder.
+    model.train()
+    action_loss = model(
+        forward_type=ForwardType.SFT, data=(cfg.fake_obs(2), cfg.fake_act(2))
+    )
+    vqa_out = model(forward_type=ForwardType.VQA_SFT, data=vqa_obs)
+    assert torch.isfinite(vqa_out["loss"])
+    assert torch.allclose(vqa_out["loss"].detach(), vqa_out["vqa_loss"])
+
+    (action_loss + 0.5 * vqa_out["loss"]).backward()
+    assert model.img.stem.weight.grad is not None
+    assert model.llm.embedder.embedding.weight.grad is not None
+    assert all(p.grad is not None for p in model.llm.layers[-1].mlps[0].parameters())
+    assert model.llm.final_norms[0].scale.grad is not None
+    assert model.action_out_proj.weight.grad is not None
+
+    # Empty supervision mask returns zero loss without NaN.
+    empty_obs = type(vqa_obs)(
+        images=vqa_obs.images,
+        image_masks=vqa_obs.image_masks,
+        state=vqa_obs.state,
+        tokenized_prompt=vqa_obs.tokenized_prompt,
+        tokenized_prompt_mask=vqa_obs.tokenized_prompt_mask,
+        token_ar_mask=vqa_obs.token_ar_mask,
+        token_loss_mask=torch.zeros_like(vqa_obs.token_loss_mask),
+    )
+    empty_out = model(forward_type=ForwardType.VQA_SFT, data=empty_obs)
+    assert empty_out["loss"].item() == 0.0
+
+
+def test_openpi_vqa_sft_routes_decode_through_embedder_forward(
+    single_rank_env, monkeypatch
+):
+    """VQA decode calls Embedder.forward (even when empty) and FSDP2 keeps it whole."""
+    from torch.distributed.fsdp import FSDPModule
+
+    from rlinf.models.embodiment.base_policy import ForwardType
+
+    del single_rank_env
+    model, _ = _make_tiny_openpi_for_vqa(monkeypatch)
+    assert "Embedder" in model._no_split_modules
+    assert model._fsdp_wrap_embeddings is False
+
+    decode_flags: list[bool] = []
+    handle = model.llm.embedder.register_forward_pre_hook(
+        lambda _module, _args, kwargs: decode_flags.append(
+            bool(kwargs.get("decode", False))
+        ),
+        with_kwargs=True,
+    )
+    try:
+        vqa_obs = _make_tiny_vqa_obs(batch_size=2)
+        vqa_out = model(forward_type=ForwardType.VQA_SFT, data=vqa_obs)
+        vqa_out["loss"].backward()
+
+        # Empty mask must still execute Embedder decode so multi-rank FSDP never hangs.
+        empty_obs = type(vqa_obs)(
+            images=vqa_obs.images,
+            image_masks=vqa_obs.image_masks,
+            state=vqa_obs.state,
+            tokenized_prompt=vqa_obs.tokenized_prompt,
+            tokenized_prompt_mask=vqa_obs.tokenized_prompt_mask,
+            token_ar_mask=vqa_obs.token_ar_mask,
+            token_loss_mask=torch.zeros_like(vqa_obs.token_loss_mask),
+        )
+        model(forward_type=ForwardType.VQA_SFT, data=empty_obs)
+    finally:
+        handle.remove()
+
+    assert decode_flags == [False, True, False, True]
+    assert model.llm.embedder.embedding.weight.grad is not None
+    assert torch.isfinite(model.llm.embedder.embedding.weight.grad).all()
+
+    # Verify FSDP2 keeps llm.embedder as the FSDP unit without splitting inner embedding.
+    sharded = apply_fsdp2_to_model(
+        model,
+        {},
+        create_device_mesh(1),
+        MixedPrecisionPolicy(),
+        OffloadPolicy(),
+        reshard_after_forward=True,
+    )
+    assert isinstance(sharded.llm.embedder, FSDPModule)
+    assert not isinstance(sharded.llm.embedder.embedding, FSDPModule)
+
+
+def test_fsdp_vla_sft_worker_vqa_cotrain_step_and_resume(tmp_path, monkeypatch):
+    """FSDPVlaSftWorker schedules trailing VQA micro-batches, scales loss, and resumes."""
+    from contextlib import nullcontext
+
+    pytest.importorskip("torchdata")
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    class _IndexDataset(torch.utils.data.Dataset):
+        def __init__(self, size: int):
+            self.size = size
+            self.epochs: list[int] = []
+
+        def __len__(self):
+            return self.size
+
+        def __getitem__(self, idx):
+            return torch.tensor(float(idx + 1))
+
+        def set_epoch(self, epoch: int):
+            self.epochs.append(int(epoch))
+
+    class _CoTrainDummyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(1.0))
+            self.vqa_calls = 0
+
+        def forward(self, forward_type=ForwardType.SFT, data=None):
+            if forward_type == ForwardType.SFT:
+                return self.weight * data.mean()
+            if forward_type == ForwardType.VQA_SFT:
+                self.vqa_calls += 1
+                vqa_loss = self.weight * (data.mean() * 2.0)
+                return {"loss": vqa_loss, "vqa_loss": vqa_loss.detach()}
+            raise NotImplementedError
+
+    monkeypatch.setattr(torch.distributed, "barrier", lambda: None)
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda out, obj: out.__setitem__(0, obj),
+    )
+
+    vqa_ds = _IndexDataset(4)
+    vqa_loader = StatefulDataLoader(vqa_ds, batch_size=2, shuffle=False, drop_last=True)
+
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker._rank = 0
+    worker._world_size = 1
+    worker.gradient_accumulation = 4
+    worker.vqa_micro_batches_per_step = 1
+    worker._current_micro_batch_idx = 0
+    worker.amp_context = nullcontext()
+    worker.model = _CoTrainDummyModel()
+    worker.data_loader = None
+    worker.vqa_data_loader = vqa_loader
+    worker.vqa_data_iter = iter(vqa_loader)
+    worker._vqa_data_epoch = 0
+    worker.vqa_loss_weight = 0.25
+
+    # Simulate 4-micro-batch step: VQA runs only on trailing micro-batch 3.
+    step_losses: list[float] = []
+    step_action_losses: list[float] = []
+    step_vqa_losses: list[float] = []
+    for idx in range(4):
+        worker._current_micro_batch_idx = idx
+        loss, metrics = worker.get_train_model_output(torch.tensor([2.0, 2.0]))
+        (loss / worker.gradient_accumulation).backward()
+        step_losses.append(metrics["loss"])
+        step_action_losses.append(metrics["action_loss"])
+        if "vqa_loss" in metrics:
+            step_vqa_losses.append(metrics["vqa_loss"])
+
+    assert worker.model.vqa_calls == 1
+    assert step_vqa_losses == [pytest.approx(3.0)]
+    assert sum(step_action_losses) / 4 == pytest.approx(2.0)
+    assert sum(step_losses) / 4 == pytest.approx(2.0 + 0.25 * 3.0)
+    assert worker.model.weight.grad.item() == pytest.approx(2.0 + 0.25 * 3.0)
+
+    # Save VQA loader state after 1 VQA batch, then resume in a fresh worker.
+    ckpt_dir = tmp_path / "actor"
+    ckpt_dir.mkdir()
+    worker._save_data_checkpoint(str(ckpt_dir))
+    assert (ckpt_dir / "vqa_data.pt").exists()
+
+    # Trigger epoch rollover on original worker (2 more VQA batches wrap epoch 0 -> 1).
+    worker._current_micro_batch_idx = 3
+    worker.get_train_model_output(torch.tensor([1.0, 1.0]))
+    worker.get_train_model_output(torch.tensor([1.0, 1.0]))
+    assert worker._vqa_data_epoch == 1
+    assert vqa_ds.epochs == [1]
+
+    resumed_ds = _IndexDataset(4)
+    resumed_loader = StatefulDataLoader(
+        resumed_ds, batch_size=2, shuffle=False, drop_last=True
+    )
+    resumed = object.__new__(FSDPVlaSftWorker)
+    resumed._rank = 0
+    resumed._world_size = 1
+    resumed.gradient_accumulation = 1
+    resumed.vqa_micro_batches_per_step = 1
+    resumed._current_micro_batch_idx = 0
+    resumed.amp_context = nullcontext()
+    resumed.model = _CoTrainDummyModel()
+    resumed.data_loader = None
+    resumed.vqa_data_loader = resumed_loader
+    resumed.vqa_data_iter = None
+    resumed._vqa_data_epoch = 0
+    resumed.vqa_loss_weight = 0.25
+    resumed._load_data_checkpoint(str(ckpt_dir))
+
+    # Resumed worker starts directly at batch 2 ([3.0, 4.0] -> mean 3.5 -> vqa_loss 7.0).
+    _, resumed_metrics = resumed.get_train_model_output(torch.tensor([1.0, 1.0]))
+    assert resumed_metrics["vqa_loss"] == pytest.approx(7.0)

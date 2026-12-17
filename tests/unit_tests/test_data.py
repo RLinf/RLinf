@@ -9394,3 +9394,280 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+def test_vqa_record_dataset_reads_jsonl_json_parquet_and_messages(tmp_path):
+    """VqaRecordDataset loads flat QA, chat messages, and Parquet mixed rows."""
+    import io
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from PIL import Image
+
+    from rlinf.data.datasets.common.vqa import VqaRecordDataset
+
+    img_path = tmp_path / "scene.png"
+    Image.new("RGB", (16, 16), color=(12, 34, 56)).save(img_path)
+
+    buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color=(90, 80, 70)).save(buf, format="PNG")
+    raw_bytes = buf.getvalue()
+
+    jsonl_path = tmp_path / "qa.jsonl"
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "image": "scene.png",
+                "question": "<image> Which object is on the left?",
+                "choices": ["mug", "bowl"],
+                "correct_answer": "A",
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "question": "How many arms does a Franka Panda have?",
+                "answer": "One",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    json_path = tmp_path / "chat.json"
+    json_path.write_text(
+        json.dumps(
+            [
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image", "image": "scene.png"},
+                                {"type": "text", "text": "What color is the cup?"},
+                            ],
+                        },
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "Blue"}],
+                        },
+                    ]
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    parquet_path = tmp_path / "mixed.parquet"
+    table = pa.Table.from_pylist(
+        [
+            {
+                "image": {"bytes": raw_bytes},
+                "question": "What is in the image?",
+                "answer": "Square",
+                "messages": None,
+            },
+            {
+                "image": None,
+                "question": None,
+                "answer": None,
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": None, "image_url": "scene.png"},
+                            {"type": "text", "text": "Is the table clear?"},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Yes"}],
+                    },
+                ],
+            },
+            {
+                "image": None,
+                "question": "Pure text parquet question?",
+                "answer": "TextOnly",
+                "messages": None,
+            },
+        ]
+    )
+    pq.write_table(table, parquet_path)
+
+    dataset = VqaRecordDataset(str(tmp_path))
+    assert len(dataset) == 6
+
+    by_answer = {dataset[i].answer: dataset[i] for i in range(len(dataset))}
+    assert set(by_answer) == {"A", "One", "Blue", "Square", "Yes", "TextOnly"}
+    assert "A. mug" in by_answer["A"].question
+    assert "<image>" not in by_answer["A"].question
+    assert by_answer["A"].images[0].size == (16, 16)
+    assert by_answer["One"].images == []
+    assert by_answer["Square"].images[0].size == (8, 8)
+    assert by_answer["Yes"].images[0].size == (16, 16)
+    assert by_answer["TextOnly"].images == []
+
+
+def test_openpi_vqa_collator_masks_bucketing_and_truncation():
+    """OpenPIVqaCollator builds prefix-LM masks, buckets shapes, and skips empty images."""
+    from PIL import Image
+
+    from rlinf.data.datasets.common.vqa import VqaSample
+    from rlinf.data.datasets.openpi.vqa import OpenPIVqaCollator
+
+    class _DummyTokenizer:
+        bos_token_id = 1
+        eos_token_id = 2
+        pad_token_id = 0
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [3 if ch == "\n" else 10 + (ord(ch) % 20) for ch in text]
+
+    collator = OpenPIVqaCollator(
+        tokenizer=_DummyTokenizer(),
+        max_token_len=12,
+        max_images=1,
+        image_resolution=(16, 16),
+    )
+    samples = [
+        VqaSample(
+            images=[Image.new("RGB", (20, 10), color=(255, 0, 0))],
+            question="hi",
+            answer="ok",
+        ),
+        VqaSample(
+            images=[],
+            question="very long question that must be truncated",
+            answer="yes",
+        ),
+    ]
+    obs = collator(samples)
+
+    assert set(obs.images) == {"base_0_rgb"}
+    assert obs.images["base_0_rgb"].shape == (2, 16, 16, 3)
+    assert obs.image_masks["base_0_rgb"].tolist() == [True, False]
+    assert obs.tokenized_prompt.shape == (2, 12)
+
+    # Sample 0: BOS + "hi\n" (4 prefix tokens) + "ok" + EOS (3 answer tokens) = 7 valid.
+    assert obs.tokenized_prompt_mask[0].sum().item() == 7
+    assert obs.token_ar_mask[0, :4].tolist() == [False, False, False, False]
+    assert obs.token_ar_mask[0, 4:7].tolist() == [True, True, True]
+    assert obs.token_loss_mask[0, :4].tolist() == [False, False, False, False]
+    assert obs.token_loss_mask[0, 4:7].tolist() == [True, True, True]
+    assert obs.token_loss_mask[0, 7:].tolist() == [False] * 5
+
+    # Sample 1: truncated to 12, answer ("yes" + EOS = 4 tokens) and trailing '\n' (id=3) kept.
+    assert obs.tokenized_prompt_mask[1].all()
+    assert obs.tokenized_prompt[1, 7].item() == 3
+    assert obs.token_loss_mask[1].sum().item() == 4
+    assert obs.token_ar_mask[1, :8].tolist() == [False] * 8
+    assert obs.token_ar_mask[1, 8:].tolist() == [True] * 4
+
+    # 64-token bucketing keeps fixed image slots across ranks (masked False when absent),
+    # while max_images=0 disables image slots cleanly for pure text-only VQA runs.
+    bucketed = OpenPIVqaCollator(
+        tokenizer=_DummyTokenizer(), max_token_len=256, max_images=2
+    )
+    mixed_text_obs = bucketed([VqaSample(images=[], question="q", answer="a")])
+    assert mixed_text_obs.tokenized_prompt.shape == (1, 64)
+    assert set(mixed_text_obs.images) == {"base_0_rgb", "left_wrist_0_rgb"}
+    assert not mixed_text_obs.image_masks["base_0_rgb"].any()
+    assert not mixed_text_obs.image_masks["left_wrist_0_rgb"].any()
+
+    text_only_collator = OpenPIVqaCollator(
+        tokenizer=_DummyTokenizer(), max_token_len=256, max_images=0
+    )
+    text_only_obs = text_only_collator([VqaSample(images=[], question="q", answer="a")])
+    assert text_only_obs.tokenized_prompt.shape == (1, 64)
+    assert text_only_obs.images == {}
+
+
+def test_openpi_vqa_dataloader_null_overrides_and_single_rank_seed(tmp_path):
+    """build_openpi_vqa_sft_dataloader handles null overrides and deterministic seeding."""
+    import json
+
+    from omegaconf import OmegaConf
+
+    from rlinf.data.datasets.openpi.vqa import build_openpi_vqa_sft_dataloader
+
+    data_file = tmp_path / "qa.jsonl"
+    data_file.write_text(
+        "\n".join(
+            json.dumps({"question": f"q{i}", "answer": f"a{i}"}) for i in range(8)
+        ),
+        encoding="utf-8",
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {"micro_batch_size": 2, "seed": 7},
+            "data": {"num_workers": 0},
+        }
+    )
+    vqa_cfg = OmegaConf.create(
+        {
+            "train_data_paths": str(data_file),
+            "micro_batch_size": None,
+            "max_token_len": None,
+            "max_images": None,
+            "seed": None,
+            "num_workers": None,
+        }
+    )
+    loader_a, meta = build_openpi_vqa_sft_dataloader(cfg, 1, 0, vqa_cfg)
+    loader_b, _ = build_openpi_vqa_sft_dataloader(cfg, 1, 0, vqa_cfg)
+
+    assert meta["micro_batch_size"] == 2
+    assert meta["max_token_len"] == 256
+    assert meta["max_images"] == 1
+    assert list(loader_a.sampler) == list(loader_b.sampler)
+
+
+def test_validate_sft_cfg_vqa_cotrain_rules(monkeypatch):
+    """validate_sft_cfg accepts valid OpenPI VQA co-train config and rejects bad combos."""
+    from pathlib import Path
+
+    import hydra
+    from omegaconf import OmegaConf
+
+    from rlinf.config import SupportedModel, validate_sft_cfg
+    from rlinf.models import supports_vqa_sft_cotrain
+
+    assert supports_vqa_sft_cotrain(SupportedModel.OPENPI)
+    assert supports_vqa_sft_cotrain("openpi")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(repo_root / "examples/embodiment"))
+    config_dir = repo_root / "examples/sft/config"
+    with hydra.initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = hydra.compose(config_name="libero_vqa_cotrain_sft_openpi_pi05")
+
+    validate_sft_cfg(cfg)
+
+    bad_weight = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_weight.data.vqa.loss_weight = float("inf")
+    with pytest.raises(AssertionError, match="loss_weight"):
+        validate_sft_cfg(bad_weight)
+
+    bad_frozen = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_frozen.actor.model.openpi.train_expert_only = True
+    with pytest.raises(AssertionError, match="train_expert_only"):
+        validate_sft_cfg(bad_frozen)
+
+    bad_images = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_images.data.vqa.max_images = 4
+    with pytest.raises(AssertionError, match="max_images"):
+        validate_sft_cfg(bad_images)
+
+    bad_fsdp2 = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_fsdp2.actor.fsdp_config.strategy = "fsdp2"
+    bad_fsdp2.actor.fsdp_config.gradient_checkpointing = True
+    with pytest.raises(AssertionError, match="reshard_after_forward"):
+        validate_sft_cfg(bad_fsdp2)
+
+    bad_model = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
+    bad_model.actor.model.model_type = "cnn_policy"
+    with pytest.raises(AssertionError, match="not supported"):
+        validate_sft_cfg(bad_model)

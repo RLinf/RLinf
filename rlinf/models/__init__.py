@@ -31,8 +31,12 @@ from rlinf.utils.logging import get_logger
 
 ModelBuilder = Callable[[DictConfig, Optional[object]], object]
 ModelEnvCfgValidator = Callable[[DictConfig, str, DictConfig], None]
+VqaDataLoaderBuilder = Callable[
+    [DictConfig, int, int, DictConfig], tuple[object, object]
+]
 _MODEL_REGISTRY: dict[str, ModelBuilder] = {}
 _MODEL_ENV_CFG_VALIDATORS: dict[str, ModelEnvCfgValidator] = {}
+_MODEL_VQA_DATALOADER_BUILDERS: dict[str, VqaDataLoaderBuilder] = {}
 
 _LOCAL_FILE_SUFFIXES = (
     ".pt",
@@ -113,8 +117,9 @@ def register_model(
     force: bool = False,
     obs_contract: ObsContract = ObsContract.STATE,
     validate_env_cfg: Optional[ModelEnvCfgValidator] = None,
+    vqa_dataloader_builder: Optional[VqaDataLoaderBuilder] = None,
 ):
-    """Register a model builder (and optional per-env config validator) for cfg.model_type.
+    """Register a model builder and optional capability hooks for ``cfg.model_type``.
 
     ``obs_contract`` declares the observation shape the policy consumes at its
     training entry point, so config validation can match a policy to an
@@ -126,6 +131,8 @@ def register_model(
         raise TypeError("model_builder must be callable.")
     if validate_env_cfg is not None and not callable(validate_env_cfg):
         raise TypeError("validate_env_cfg must be callable.")
+    if vqa_dataloader_builder is not None and not callable(vqa_dataloader_builder):
+        raise TypeError("vqa_dataloader_builder must be callable.")
     if not force and model_type in _MODEL_REGISTRY:
         raise ValueError(
             f"Model type `{model_type}` is already registered. "
@@ -136,6 +143,10 @@ def register_model(
         _MODEL_ENV_CFG_VALIDATORS[model_type] = validate_env_cfg
     elif force:
         _MODEL_ENV_CFG_VALIDATORS.pop(model_type, None)
+    if vqa_dataloader_builder is not None:
+        _MODEL_VQA_DATALOADER_BUILDERS[model_type] = vqa_dataloader_builder
+    elif force:
+        _MODEL_VQA_DATALOADER_BUILDERS.pop(model_type, None)
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
     if category == "embodied":
@@ -143,6 +154,35 @@ def register_model(
     elif category == "diffusion":
         DIFFUSION_MODELS.add(model_kind)
     MODEL_OBS_CONTRACT[model_kind] = obs_contract
+
+
+def _normalize_model_type(model_type: str | SupportedModel) -> str:
+    return (
+        model_type.value if isinstance(model_type, SupportedModel) else str(model_type)
+    )
+
+
+def supports_vqa_sft_cotrain(model_type: str | SupportedModel) -> bool:
+    """Return whether ``model_type`` registers a VQA co-training dataloader builder."""
+    return _normalize_model_type(model_type) in _MODEL_VQA_DATALOADER_BUILDERS
+
+
+def build_model_vqa_dataloader(
+    cfg: DictConfig,
+    world_size: int,
+    rank: int,
+    vqa_cfg: DictConfig,
+) -> tuple[object, object]:
+    """Build the VQA co-training dataloader through the model's registered hook."""
+    model_type = _normalize_model_type(cfg.actor.model.model_type)
+    builder = _MODEL_VQA_DATALOADER_BUILDERS.get(model_type)
+    if builder is None:
+        supported = sorted(_MODEL_VQA_DATALOADER_BUILDERS)
+        raise ValueError(
+            f"VQA SFT co-training (data.vqa) is not supported by "
+            f"model_type={model_type!r}; supported models: {supported}."
+        )
+    return builder(cfg, world_size, rank, vqa_cfg)
 
 
 def validate_model_env_cfg(
@@ -187,6 +227,13 @@ def _register_builtin_models():
         from rlinf.models.embodiment.openpi import validate_env_cfg
 
         validate_env_cfg(model_cfg, env_name, env_model_cfg)
+
+    def _build_openpi_vqa_dataloader(
+        cfg: DictConfig, world_size: int, rank: int, vqa_cfg: DictConfig
+    ) -> tuple[object, object]:
+        from rlinf.data.datasets.openpi.vqa import build_openpi_vqa_sft_dataloader
+
+        return build_openpi_vqa_sft_dataloader(cfg, world_size, rank, vqa_cfg)
 
     def _build_psi0(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.psi0 import get_model
@@ -352,6 +399,7 @@ def _register_builtin_models():
         category="embodied",
         force=True,
         validate_env_cfg=_validate_openpi_env_cfg,
+        vqa_dataloader_builder=_build_openpi_vqa_dataloader,
     )
     register_model(
         SupportedModel.PSI0.value,

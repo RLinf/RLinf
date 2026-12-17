@@ -25,7 +25,7 @@ Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compu
    .. grid-item-card:: Method
       :text-align: center
 
-      Full-Parameter SFT · EMA
+      Full-Parameter SFT · VQA Co-Training · EMA
 
    .. grid-item-card:: Data
       :text-align: center
@@ -59,6 +59,10 @@ Reference SFT configs under ``examples/sft/config/``:
      - ``config_name``
    * - LIBERO π₀.₅ (recommended)
      - ``libero_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_libero``
+   * - LIBERO π₀.₅ + VQA Co-Train
+     - ``libero_vqa_cotrain_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
      - ``pi05_libero``
    * - LIBERO π₀
@@ -314,6 +318,54 @@ Reference SFT configs under ``examples/sft/config/``:
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
 
       For custom π₀.₅ training, copy ``examples/sft/config/libero_sft_openpi_pi05.yaml`` and update ``config_name``, ``action_dim``, ``num_action_chunks``, and ``discrete_state_input``.
+
+Action and VQA Co-Training
+--------------------------
+
+Add a ``data.vqa`` block to train the policy on robot actions and VQA data together. Each training step computes the action loss and VQA cross-entropy loss, then combines them with ``data.vqa.loss_weight`` in one backward pass.
+
+Prepare JSON, JSONL, or Parquet files (or a directory) with flat QA records (question, optional choices, and answer) or chat-style ``messages`` records. Images can be file paths, raw bytes, or omitted for text-only samples.
+
+.. dropdown:: Example VQA JSONL records
+
+   .. code-block:: json
+
+      {"image": "images/frame_001.png", "question": "Which object is to the left of the mug?", "choices": ["bowl", "plate"], "correct_answer": "A"}
+      {"messages": [{"role": "user", "content": [{"type": "image", "image": "images/frame_002.png"}, {"type": "text", "text": "Is the gripper open?"}]}, {"role": "assistant", "content": [{"type": "text", "text": "Yes"}]}]}
+
+Configure the VQA stream under ``data.vqa``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - Key
+     - Purpose
+   * - ``data.vqa.train_data_paths``
+     - Path, list of paths, or directory of VQA files.
+   * - ``data.vqa.loss_weight``
+     - Weight on the VQA cross-entropy loss (default ``0.2``; must be positive).
+   * - ``data.vqa.micro_batch_size``
+     - Per-GPU VQA batch size (defaults to ``actor.micro_batch_size``).
+   * - ``data.vqa.global_batch_size``
+     - Total VQA samples per optimizer step across all GPUs (defaults to ``micro_batch_size × world_size``, running VQA once per step on the final synced micro-batch to keep FSDP overhead low and GEMM utilization high).
+   * - ``data.vqa.max_token_len``
+     - Maximum combined question and answer token length (default ``256``). Long questions are trimmed first so answer tokens stay supervised, and batches pad to 64-token buckets for Tensor Core alignment.
+   * - ``data.vqa.max_images``
+     - Number of image slots per VQA sample, from 0 to 3 (default ``1``; set ``0`` for pure text-only VQA).
+   * - ``data.vqa.tokenizer_path``
+     - Optional local SentencePiece ``.model`` file or Hugging Face tokenizer directory (defaults to the standard PaliGemma tokenizer).
+
+After completing the LIBERO setup above, run π₀.₅ action and VQA co-training with the bundled config:
+
+.. code-block:: bash
+
+   rlinf train libero_vqa_cotrain_sft_openpi_pi05 \
+     data.train_data_paths="${LIBERO_DATA_DIR}" \
+     data.vqa.train_data_paths=./vqa-data \
+     actor.model.model_path=./pi05_base_openpi
+
+Keep ``actor.model.openpi.train_expert_only: False`` when co-training so gradients reach the VLM backbone. During training, TensorBoard logs ``train/loss``, ``train/action_loss``, and ``train/vqa_loss``.
 
 JAX Alignment & Convergence Checklist
 -------------------------------------

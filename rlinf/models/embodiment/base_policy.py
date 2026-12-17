@@ -35,6 +35,7 @@ class ForwardType(Enum):
     SUPERMIMIC_ACTOR = "supermimic_actor"
     SUPERMIMIC_CRITIC = "supermimic_critic"
     REFL = "refl"
+    VQA_SFT = "vqa_sft"
 
 
 class BasePolicy(ABC):
@@ -48,6 +49,7 @@ class BasePolicy(ABC):
 
     Optional overrides:
         - sft_forward
+        - vqa_sft_forward
         - refl_forward
         - sac_forward
         - sac_q_forward
@@ -72,8 +74,30 @@ class BasePolicy(ABC):
             return self.default_forward(**kwargs)
         elif forward_type == ForwardType.REFL:
             return self.refl_forward(**kwargs)
+        elif forward_type == ForwardType.VQA_SFT:
+            return self.vqa_sft_forward(**kwargs)
         else:
             raise NotImplementedError
+
+    def vqa_sft_forward(
+        self,
+        data: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Compute supervised VQA language-modeling loss for action + VQA co-training.
+
+        Args:
+            data: Model-specific VQA batch produced by the model's registered
+                VQA dataloader builder.
+            **kwargs: Additional model-specific forward arguments.
+
+        Returns:
+            A scalar loss tensor or a dict containing ``loss`` and optional
+            scalar logging metrics.
+        """
+        raise NotImplementedError(
+            f"{self.__class__.__name__} does not support VQA SFT co-training."
+        )
 
     def refl_forward(
         self,

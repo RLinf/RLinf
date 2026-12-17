@@ -92,6 +92,9 @@ def posemb_sincos(
 class Pi0(model.BaseModel):
     """Pi0 flow-matching model: network assembly plus RLinf SFT forward."""
 
+    # Keep Embedder as the sharding unit under FSDP2 so tied decode() hits FSDP hooks.
+    _fsdp_wrap_embeddings = False
+
     def __init__(
         self,
         config: Pi0Config,
@@ -209,7 +212,7 @@ class Pi0(model.BaseModel):
         Returns:
             tokens: (B, S, emb_dim) embedded tokens
             input_mask: (B, S) mask of valid tokens
-            ar_mask: (S,) autoregressive mask (all False for prefix)
+            ar_mask: (S,) all-False mask, or (B, S) when ``obs.token_ar_mask`` is set
         """
         tokens = []
         input_mask = []
@@ -238,7 +241,7 @@ class Pi0(model.BaseModel):
                 current_only_by_camera = dict(zip(history_names, current_only))
         for name in image_names:
             image_mask = obs.image_masks[name]
-            if self._config.short_memory:
+            if self._config.short_memory and obs.images[name].ndim == 5:
                 image_tokens, _ = self.img(
                     obs.images[name],
                     frame_mask=image_mask,
@@ -257,11 +260,17 @@ class Pi0(model.BaseModel):
             ar_mask += [False] * image_tokens.shape[1]
 
         # Add language tokens
+        token_ar_mask = None
         if obs.tokenized_prompt is not None:
             tokenized_inputs = self.llm.embed(obs.tokenized_prompt)
             tokens.append(tokenized_inputs)
             input_mask.append(obs.tokenized_prompt_mask)
-            ar_mask += [False] * tokenized_inputs.shape[1]
+            if obs.token_ar_mask is not None:
+                token_ar_mask = obs.token_ar_mask.to(
+                    device=tokens[0].device, dtype=torch.bool
+                )
+            else:
+                ar_mask += [False] * tokenized_inputs.shape[1]
 
         # Add point cloud tokens
         if self.pcd and obs.pcd_xyz is not None:
@@ -280,11 +289,33 @@ class Pi0(model.BaseModel):
                     pcd_tokens.shape[:2], dtype=torch.bool, device=pcd_tokens.device
                 )
             )
-            ar_mask += [False] * pcd_tokens.shape[1]
+            if token_ar_mask is None:
+                ar_mask += [False] * pcd_tokens.shape[1]
 
         tokens = torch.cat(tokens, dim=1)
         input_mask = torch.cat(input_mask, dim=1)
-        ar_mask = torch.tensor(ar_mask, device=tokens.device)
+        if token_ar_mask is not None:
+            batch_size = tokens.shape[0]
+            prefix_non_text = torch.zeros(
+                batch_size,
+                len(ar_mask),
+                dtype=torch.bool,
+                device=tokens.device,
+            )
+            parts = [prefix_non_text, token_ar_mask]
+            trailing_len = tokens.shape[1] - len(ar_mask) - token_ar_mask.shape[1]
+            if trailing_len > 0:
+                parts.append(
+                    torch.zeros(
+                        batch_size,
+                        trailing_len,
+                        dtype=torch.bool,
+                        device=tokens.device,
+                    )
+                )
+            ar_mask = torch.cat(parts, dim=1)
+        else:
+            ar_mask = torch.tensor(ar_mask, dtype=torch.bool, device=tokens.device)
         return tokens, input_mask, ar_mask
 
     def embed_suffix(
@@ -771,7 +802,7 @@ class Pi0(model.BaseModel):
         device = self.device
 
         def _move(x):
-            return x.to(device) if isinstance(x, torch.Tensor) else x
+            return x.to(device, non_blocking=True) if isinstance(x, torch.Tensor) else x
 
         return model.Observation(
             images={k: _move(v) for k, v in observation.images.items()},
@@ -957,13 +988,86 @@ class Pi0(model.BaseModel):
                         frozen += 1
         return frozen
 
-    def forward(self, forward_type: ForwardType = ForwardType.SFT, **kwargs):
-        if forward_type != ForwardType.SFT:
-            raise NotImplementedError(
-                f"{type(self).__name__} only supports ForwardType.SFT; "
-                f"got forward_type={forward_type!r}."
+    @staticmethod
+    def _needs_vqa_image_preprocess(observation: model.Observation) -> bool:
+        for image in observation.images.values():
+            if (
+                image.ndim != 4
+                or image.dtype != torch.float32
+                or tuple(image.shape[1:3]) != model.IMAGE_RESOLUTION
+                or image.shape[-1] != 3
+            ):
+                return True
+        return False
+
+    def vqa_sft_forward(self, data: Any, **kwargs) -> dict[str, torch.Tensor]:
+        """Compute autoregressive VQA cross-entropy loss on PaliGemma expert-0."""
+        del kwargs
+        observation = self._observation_to_device(data)
+        if (
+            observation.tokenized_prompt is None
+            or observation.tokenized_prompt_mask is None
+            or observation.token_loss_mask is None
+        ):
+            raise ValueError(
+                "VQA SFT batch requires tokenized_prompt, tokenized_prompt_mask, "
+                "and token_loss_mask."
             )
-        return self.sft_forward(**kwargs)
+
+        if observation.images and self._needs_vqa_image_preprocess(observation):
+            observation = model.preprocess_observation(
+                observation, train=False, image_keys=tuple(observation.images)
+            )
+        observation = model._observation_to_dtype(observation, self.embed_dtype)
+
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
+        attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
+        positions = torch.cumsum(prefix_mask.int(), dim=1) - 1
+
+        prefix_out = self.llm(
+            [prefix_tokens, None],
+            positions=positions,
+            mask=attn_mask,
+            return_prefix=True,
+            prefix_requires_grad=True,
+        )[0][0]
+
+        text_len = observation.tokenized_prompt.shape[1]
+        pcd_len = (
+            observation.pcd_xyz.shape[1]
+            if (self.pcd and observation.pcd_xyz is not None)
+            else 0
+        )
+        text_end = prefix_out.shape[1] - pcd_len
+        text_hidden = prefix_out[:, text_end - text_len : text_end, :]
+
+        shift_hidden = text_hidden[:, :-1, :]
+        shift_targets = observation.tokenized_prompt[:, 1:].long()
+        shift_mask = (
+            observation.token_loss_mask[:, 1:].bool()
+            & observation.tokenized_prompt_mask[:, 1:].bool()
+        )
+
+        # Always invoke Embedder decode once (even on [0, D]) so every FSDP rank
+        # executes the same collective count while only projecting answer tokens.
+        valid_hidden = shift_hidden[shift_mask]
+        logits = self.llm.decode(valid_hidden).float()
+        if valid_hidden.shape[0] == 0:
+            loss = text_hidden.sum() * 0.0 + logits.sum() * 0.0
+            return {"loss": loss, "vqa_loss": loss.detach()}
+
+        loss = F.cross_entropy(logits, shift_targets[shift_mask])
+        return {"loss": loss, "vqa_loss": loss.detach()}
+
+    def forward(self, forward_type: ForwardType = ForwardType.SFT, **kwargs):
+        if forward_type == ForwardType.SFT:
+            return self.sft_forward(**kwargs)
+        if forward_type == ForwardType.VQA_SFT:
+            return self.vqa_sft_forward(**kwargs)
+        raise NotImplementedError(
+            f"{type(self).__name__} supports ForwardType.SFT and "
+            f"ForwardType.VQA_SFT; got forward_type={forward_type!r}."
+        )
 
     def gradient_checkpointing_enable(
         self, gradient_checkpointing_kwargs: dict | None = None, **kwargs

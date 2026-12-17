@@ -25,7 +25,7 @@ OpenPI 监督微调
    .. grid-item-card:: 方法
       :text-align: center
 
-      全量 SFT · EMA
+      全量 SFT · VQA co-training · EMA
 
    .. grid-item-card:: 数据集
       :text-align: center
@@ -59,6 +59,10 @@ OpenPI 监督微调
      - ``config_name``
    * - LIBERO π₀.₅（推荐）
      - ``libero_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_libero``
+   * - LIBERO π₀.₅ + VQA Co-Train
+     - ``libero_vqa_cotrain_sft_openpi_pi05.yaml``
      - ``model/pi0_5``
      - ``pi05_libero``
    * - LIBERO π₀
@@ -314,6 +318,54 @@ OpenPI 监督微调
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
 
       训练 π₀.₅ 时可复制 ``examples/sft/config/libero_sft_openpi_pi05.yaml`` 作为起点，替换 ``config_name``、``action_dim``、``num_action_chunks`` 与 ``discrete_state_input``。
+
+Action 与 VQA co-training
+-------------------------
+
+在 config 中添加 ``data.vqa``，即可同时用机器人 action 数据和 VQA 数据微调 policy。训练步会分别计算 action loss 和 VQA cross-entropy loss，按 ``data.vqa.loss_weight`` 加权合并并在一次反向传播中一起反传。
+
+VQA 数据支持 JSON、JSONL 和 Parquet 格式。每条样本既可用扁平问答字段（问题、可选选项与答案），也可用对话式的 ``messages`` 结构；图片字段支持文件路径或原始字节，留空则为纯文本样本。
+
+.. dropdown:: VQA JSONL 样本示例
+
+   .. code-block:: json
+
+      {"image": "images/frame_001.png", "question": "Which object is to the left of the mug?", "choices": ["bowl", "plate"], "correct_answer": "A"}
+      {"messages": [{"role": "user", "content": [{"type": "image", "image": "images/frame_002.png"}, {"type": "text", "text": "Is the gripper open?"}]}, {"role": "assistant", "content": [{"type": "text", "text": "Yes"}]}]}
+
+``data.vqa`` 下的主要配置项如下：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 70
+
+   * - 配置项
+     - 说明
+   * - ``data.vqa.train_data_paths``
+     - VQA 数据文件路径、路径列表或目录。
+   * - ``data.vqa.loss_weight``
+     - VQA cross-entropy loss 的权重（默认 ``0.2``，需大于 0）。
+   * - ``data.vqa.micro_batch_size``
+     - 单卡 VQA batch 大小（默认与 ``actor.micro_batch_size`` 一致）。
+   * - ``data.vqa.global_batch_size``
+     - 每个优化步所有 GPU 的 VQA 总样本数（默认 ``micro_batch_size × world_size``，仅在最后一个同步 micro-batch 上执行一次大 batch VQA 前向，减少 FSDP 通信开销并提升 MFU）。
+   * - ``data.vqa.max_token_len``
+     - 问答拼接后的最大 token 长度（默认 ``256``）。超长时优先截断问题，保留答案部分计算 loss，并按 64 token 分桶对齐以兼顾 Tensor Core 效率与 ``torch.compile`` 复用。
+   * - ``data.vqa.max_images``
+     - 单条 VQA 样本固定编码的图片槽位数，取值 0 到 3（默认 ``1``；纯文本 VQA 可设为 ``0``）。
+   * - ``data.vqa.tokenizer_path``
+     - 可选的本地 SentencePiece ``.model`` 文件或 Hugging Face tokenizer 目录（默认使用 PaliGemma tokenizer）。
+
+完成上方 LIBERO 环境安装、数据准备与基座权重转换后，使用内置 config 启动 LIBERO π₀.₅ 的 action 与 VQA co-training：
+
+.. code-block:: bash
+
+   rlinf train libero_vqa_cotrain_sft_openpi_pi05 \
+     data.train_data_paths="${LIBERO_DATA_DIR}" \
+     data.vqa.train_data_paths=./vqa-data \
+     actor.model.model_path=./pi05_base_openpi
+
+co-training 时保持 ``actor.model.openpi.train_expert_only: False``，确保 VQA 梯度能更新 VLM backbone。训练过程中 TensorBoard 会记录 ``train/loss``、\ ``train/action_loss`` 和 ``train/vqa_loss``。
 
 JAX 对齐与收敛关键配置
 ----------------------

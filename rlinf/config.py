@@ -3284,9 +3284,107 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
 
             validate_lingbotvlav2_sft_cfg(cfg)
 
+        _validate_vqa_cotrain_cfg(cfg)
         _validate_steam_ensemble_cfg(cfg.actor)
 
     return cfg
+
+
+def _validate_vqa_cotrain_cfg(cfg: DictConfig) -> None:
+    """Validate optional ``data.vqa`` settings for VLA action + VQA SFT co-training."""
+    vqa_cfg = cfg.data.get("vqa", None)
+    if vqa_cfg is None:
+        return
+
+    import math
+
+    assert cfg.data.get("train_data_paths", None) is not None, (
+        "data.vqa requires data.train_data_paths for action + VQA co-training; "
+        "got data.train_data_paths=None."
+    )
+    assert vqa_cfg.get("train_data_paths", None) is not None, (
+        "data.vqa requires data.vqa.train_data_paths; got None."
+    )
+
+    raw_weight = vqa_cfg.get("loss_weight", None)
+    loss_weight = 0.2 if raw_weight is None else float(raw_weight)
+    assert math.isfinite(loss_weight) and loss_weight > 0.0, (
+        f"data.vqa.loss_weight must be a finite float > 0; got {loss_weight}."
+    )
+
+    vqa_mbs = vqa_cfg.get("micro_batch_size", None)
+    if vqa_mbs is not None:
+        assert int(vqa_mbs) > 0, (
+            f"data.vqa.micro_batch_size must be a positive integer; got {vqa_mbs}."
+        )
+    effective_vqa_mbs = (
+        int(cfg.actor.micro_batch_size) if vqa_mbs is None else int(vqa_mbs)
+    )
+
+    vqa_gbs = vqa_cfg.get("global_batch_size", None)
+    if vqa_gbs is not None:
+        vqa_gbs_int = int(vqa_gbs)
+        assert vqa_gbs_int > 0, (
+            f"data.vqa.global_batch_size must be a positive integer; got {vqa_gbs}."
+        )
+        assert vqa_gbs_int % effective_vqa_mbs == 0, (
+            f"data.vqa.global_batch_size ({vqa_gbs_int}) must be divisible by "
+            f"data.vqa.micro_batch_size ({effective_vqa_mbs})."
+        )
+        action_micro_batches = int(cfg.actor.global_batch_size) // int(
+            cfg.actor.micro_batch_size
+        )
+        vqa_micro_batches = vqa_gbs_int // effective_vqa_mbs
+        assert vqa_micro_batches <= action_micro_batches, (
+            f"data.vqa micro-batches per step ({vqa_micro_batches}) cannot exceed "
+            f"action micro-batches per step ({action_micro_batches})."
+        )
+
+    max_token_len = vqa_cfg.get("max_token_len", None)
+    if max_token_len is not None:
+        assert int(max_token_len) >= 2, (
+            f"data.vqa.max_token_len must be >= 2 for next-token prediction; "
+            f"got {max_token_len}."
+        )
+
+    max_images = vqa_cfg.get("max_images", None)
+    if max_images is not None:
+        assert int(max_images) >= 0, (
+            f"data.vqa.max_images must be >= 0; got {max_images}."
+        )
+
+    model_type = cfg.actor.model.get("model_type", None)
+    from rlinf.models import supports_vqa_sft_cotrain
+
+    assert supports_vqa_sft_cotrain(model_type), (
+        f"data.vqa co-training is not supported by model_type={model_type!r}."
+    )
+
+    if SupportedModel(model_type) == SupportedModel.OPENPI:
+        assert not cfg.actor.model.openpi.get("train_expert_only", False), (
+            "OpenPI VQA co-training updates PaliGemma expert-0 and requires "
+            "actor.model.openpi.train_expert_only=False; got True."
+        )
+        if max_images is not None:
+            from rlinf.models.embodiment.openpi.modules.model import IMAGE_KEYS
+
+            assert int(max_images) <= len(IMAGE_KEYS), (
+                f"OpenPI data.vqa.max_images must be <= {len(IMAGE_KEYS)}; "
+                f"got {max_images}."
+            )
+
+    fsdp_cfg = cfg.actor.get("fsdp_config", None)
+    if (
+        fsdp_cfg is not None
+        and fsdp_cfg.get("strategy", None) == "fsdp2"
+        and fsdp_cfg.get("gradient_checkpointing", False)
+        and fsdp_cfg.get("reshard_after_forward", True)
+    ):
+        raise AssertionError(
+            "VQA co-training with FSDP2 and gradient_checkpointing=True requires "
+            "actor.fsdp_config.reshard_after_forward=False (or strategy='fsdp') "
+            "so shared layers are not resharded between joint backward branches."
+        )
 
 
 def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
