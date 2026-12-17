@@ -816,3 +816,74 @@ def test_stage3_robodojo_protocol_dataset_and_env_cfg_resolution():
     ds = EmbodiedTaskDataset(envs_cfg=envs_cfg, min_size=8)
     assert len(ds) >= 8
     assert ds.robodojo_task_layouts == {"put_bottles_into_dustbin": [0, 1]}
+
+
+def test_open_episode_timeout_cancels_group_and_cancelled_409_does_not_retry():
+    from rlinf.scheduler.connection.http import RPCError
+
+    async def _run():
+        events: list[str] = []
+
+        class _TimeoutClient:
+            async def health(self):
+                return {
+                    "status": "ok",
+                    "slots": [{"url": "http://shard0:8000", "slot_id": 0}],
+                    "meta": {"spec": {"group_pinned": True, "embodiment": "robodojo"}},
+                }
+
+            async def reset(self, *, options=None, group_id=None):
+                del options, group_id
+                events.append("timeout_reset")
+                raise TimeoutError("reset timed out")
+
+            async def cancel_group(self, group_id: str):
+                events.append(f"cancel_group:{group_id}")
+                return 8
+
+            async def close(self):
+                events.append("close")
+
+        router = EmbodiedEnvRouter(
+            {"robodojo": "http://head:8000"},
+            client_factory=lambda url, timeout: _TimeoutClient(),
+        )
+        with pytest.raises(TimeoutError):
+            await router.open_episode("robodojo", {}, group_id=7, group_size=8)
+        assert events == ["close", "timeout_reset", "cancel_group:7", "close"]
+
+        # Cancelled/expired 409 must fail fast without retrying or calling cancel_group.
+        retry_events: list[str] = []
+
+        class _CancelledLeaseClient:
+            async def health(self):
+                return {
+                    "status": "ok",
+                    "slots": [{"url": "http://shard0:8000", "slot_id": 0}],
+                    "meta": {"spec": {"group_pinned": True, "embodiment": "robodojo"}},
+                }
+
+            async def reset(self, *, options=None, group_id=None):
+                del options, group_id
+                retry_events.append("reset")
+                raise RPCError(
+                    409, "Lease 'abc' was cancelled or expired during reset."
+                )
+
+            async def cancel_group(self, group_id: str):
+                retry_events.append(f"cancel_group:{group_id}")
+                return 0
+
+            async def close(self):
+                retry_events.append("close")
+
+        router2 = EmbodiedEnvRouter(
+            {"robodojo": "http://head:8000"},
+            slot_wait_timeout_s=5.0,
+            client_factory=lambda url, timeout: _CancelledLeaseClient(),
+        )
+        with pytest.raises(RPCError):
+            await router2.open_episode("robodojo", {}, group_id=9, group_size=8)
+        assert retry_events == ["close", "reset", "close"]
+
+    asyncio.run(_run())

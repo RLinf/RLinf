@@ -202,9 +202,11 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         for name, entry in resolved_envs.items():
             if name not in endpoints and entry.get("endpoint"):
                 endpoints[name] = str(entry["endpoint"])
+        env_request_timeout_s = float(agentloop_cfg.get("env_request_timeout_s", 600.0))
         self._env_router = EmbodiedEnvRouter(
             endpoints,
-            timeout_s=float(agentloop_cfg.get("env_request_timeout_s", 600.0)),
+            timeout_s=env_request_timeout_s,
+            slot_wait_timeout_s=env_request_timeout_s,
         )
 
         self._max_query_turns_per_action = int(
@@ -390,7 +392,14 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                raise GroupDiscarded(f"env_session_start_failed: {exc}") from exc
+                exc_desc = (
+                    f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                )
+                self.log_warning(
+                    f"Discarding {env_name} group {binding.group_id} "
+                    f"(traj {binding.traj_index}) during env_session_start: {exc!r}"
+                )
+                raise GroupDiscarded(f"env_session_start_failed: {exc_desc}") from exc
 
             obs = ep.initial_obs
             episode_embodiment = ep.embodiment or episode_embodiment
@@ -548,7 +557,19 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
-                            raise GroupDiscarded(f"env_query_failed: {exc}") from exc
+                            exc_desc = (
+                                f"{type(exc).__name__}: {exc}"
+                                if str(exc)
+                                else type(exc).__name__
+                            )
+                            self.log_warning(
+                                f"Discarding {env_name} group {binding.group_id} "
+                                f"(traj {binding.traj_index}, turn {turn_index}) "
+                                f"after env_query_failed: {exc!r}"
+                            )
+                            raise GroupDiscarded(
+                                f"env_query_failed: {exc_desc}"
+                            ) from exc
                         if "error" in q_res:
                             tool_reply_payload = {
                                 "error": f"{cmd['tool']}_failed",
@@ -572,9 +593,24 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    raise GroupDiscarded(f"env_step_failed: {exc}") from exc
+                    exc_desc = (
+                        f"{type(exc).__name__}: {exc}"
+                        if str(exc)
+                        else type(exc).__name__
+                    )
+                    self.log_warning(
+                        f"Discarding {env_name} group {binding.group_id} "
+                        f"(traj {binding.traj_index}, turn {turn_index}) "
+                        f"after env_step_failed: {exc!r}"
+                    )
+                    raise GroupDiscarded(f"env_step_failed: {exc_desc}") from exc
 
                 if step_result.get("env_end_reason") == "unstable":
+                    self.log_warning(
+                        f"Discarding {env_name} group {binding.group_id} "
+                        f"(traj {binding.traj_index}, turn {turn_index}) "
+                        "after env_unstable."
+                    )
                     raise GroupDiscarded("env_unstable")
 
                 done = bool(step_result["done"])

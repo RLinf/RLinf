@@ -353,26 +353,54 @@ class EmbodiedEnvRouter:
                     group_pinned=info.group_pinned,
                 )
             except RPCError as exc:
-                with contextlib.suppress(Exception):
-                    await client.close()
-                if exc.status == 409 and time.monotonic() < deadline:
+                msg_lower = str(exc).lower()
+                is_cancelled_or_expired = (
+                    "cancelled" in msg_lower or "expired" in msg_lower
+                )
+                if (
+                    exc.status == 409
+                    and not is_cancelled_or_expired
+                    and time.monotonic() < deadline
+                ):
+                    with contextlib.suppress(Exception):
+                        await client.close()
                     await asyncio.sleep(backoff * (0.75 + 0.5 * random.random()))
                     backoff = min(backoff * 1.5, 0.5)
                     continue
+                try:
+                    if info.group_pinned and not is_cancelled_or_expired:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                client.cancel_group(str(group_id)),
+                                timeout=15.0,
+                            )
+                finally:
+                    with contextlib.suppress(Exception):
+                        await client.close()
                 raise
             except asyncio.CancelledError:
-                if info.group_pinned:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(
-                            asyncio.shield(client.cancel_group(str(group_id))),
-                            timeout=5.0,
-                        )
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(client.close()), timeout=5.0)
+                try:
+                    if info.group_pinned:
+                        with contextlib.suppress(Exception, asyncio.CancelledError):
+                            await asyncio.wait_for(
+                                client.cancel_group(str(group_id)),
+                                timeout=15.0,
+                            )
+                finally:
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await asyncio.wait_for(client.close(), timeout=5.0)
                 raise
             except BaseException:
-                with contextlib.suppress(Exception):
-                    await client.close()
+                try:
+                    if info.group_pinned:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(
+                                client.cancel_group(str(group_id)),
+                                timeout=15.0,
+                            )
+                finally:
+                    with contextlib.suppress(Exception):
+                        await client.close()
                 raise
 
 

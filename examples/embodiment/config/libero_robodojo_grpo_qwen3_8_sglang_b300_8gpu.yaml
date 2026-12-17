@@ -6,8 +6,8 @@
 # Placement (1 node, 8xB300):
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
 #   - rollout (1x SGLang 0.5.22 TP2 + 3-step frozen NEXTN MTP): GPUs 4-5
-#   - envs.libero: EnvServer(robot_use_libero, num_slots=160) on rollout node
-#   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 8 x Cohort-8 = 64
+#   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node
+#   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 16 x Cohort-8 = 128
 #     Isaac Sim envs across GPUs 6-7 via zero-Ray cross-venv SubprocessCohortClient
 #
 # Isolated venv / resident server options:
@@ -44,12 +44,21 @@ runner:
   logger:
     experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
 
+data:
+  # 32 valid groups x 8 trajectories = 256 trajectories per step (8 groups/actor DP rank).
+  rollout_batch_size: 32
+
+rollout_buffer:
+  max_inflight_groups: 40
+  max_buffered_groups: 64
+
 session_server:
   num_servers: 1
   payload_shards: 2
+  max_pending_payload_bytes: 42949672960
 
 agentloop:
-  env_request_timeout_s: 900.0
+  env_request_timeout_s: 1800.0
 
 envs:
   libero:
@@ -57,7 +66,8 @@ envs:
     embodiment: libero
     endpoint: null
     node_ranks: null
-    num_slots: 160
+    num_slots: 256
+    lease_ttl_s: 600.0
     mix_weight: 0.5
     task_suite_name: libero_all
     camera_height: 512
@@ -78,10 +88,10 @@ envs:
     node_ranks: null
     # Lightweight async trajectory handles; GPU concurrency is gated at the
     # GRPO cohort level inside RoboDojoGroupCohortPool.
-    num_slots: 256
-    lease_ttl_s: 900.0
+    num_slots: 512
+    lease_ttl_s: 2400.0
     startup_timeout_s: 900.0
-    request_timeout_s: 900.0
+    request_timeout_s: 1800.0
     mix_weight: 0.5
     tasks:
       - general_pickup
@@ -95,7 +105,7 @@ envs:
     seeds_path: null
     num_layouts_per_task: 50
     gpu_ids: [6, 7]
-    cohorts_per_gpu: 4
+    cohorts_per_gpu: 8
     cohort_size: 8
     # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
     assets_path: null
@@ -119,6 +129,12 @@ envs:
 
 rollout:
   tensor_parallel_size: 2
+  gpu_memory_utilization: 0.75
+  max_running_requests: 128
+  cuda_graph_max_bs: 128
+  sglang:
+    max_mamba_cache_size: 768
+    torch_compile_max_bs: 128
   model:
     embodiment: "mixed"
 
@@ -128,3 +144,7 @@ actor:
   optim:
     lr: 5.0e-7
     clip_grad: 0.5
+  fsdp_config:
+    # 3-camera RoboDojo trajectories can reach ~68K tokens (170+ images); keep
+    # extra GPU headroom below 275 GiB (baseline peaked at 251 GiB at 150 GiB).
+    activation_cpu_offload_gpu_limit_gb: 120.0
