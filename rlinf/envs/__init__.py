@@ -12,14 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Public API for RLinf environments, sandboxes, registry, installer, and serving."""
+
+from __future__ import annotations
+
+import importlib
 import warnings
 from enum import Enum
+from typing import TYPE_CHECKING, Any
 
 from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 
 # Must run before any simulator is imported, in worker processes and in the
 # simulator subprocesses they spawn alike. See ``rlinf.utils.robosuite_compat``.
 install_robosuite_egl_device_shim()
+
+if TYPE_CHECKING:
+    from .env import Env, EnvPhase, EvalResult, ShardConfig, VectorEnv
+    from .install import (
+        EnvInstaller,
+        EnvInstallPlan,
+        EnvManifest,
+        EnvMode,
+        EnvRegistryStore,
+        HostFacts,
+        InstalledEnvRecord,
+        ResourceSpec,
+        VerifyReport,
+    )
+    from .registry import EnvRegistry, register_env
+    from .sandbox import (
+        ArtifactRef,
+        BwrapSandbox,
+        ContainerSandbox,
+        ExecResult,
+        IsolationLevel,
+        LeaseSpec,
+        LocalWorkspaceSandbox,
+        NonoSandbox,
+        Sandbox,
+        SandboxCapabilities,
+        SandboxRegistry,
+        VenvSandbox,
+    )
+    from .serving import (
+        EnvClient,
+        EnvServer,
+        OpenEnvAdapter,
+        OpenEnvState,
+        SyncEnvClient,
+        ToolResult,
+        ToolSchema,
+    )
 
 
 class SupportedEnvType(Enum):
@@ -52,7 +96,7 @@ class SupportedEnvType(Enum):
     G1_MIMIC = "g1_mimic"
 
     @classmethod
-    def _missing_(cls, value: object) -> "SupportedEnvType | None":
+    def _missing_(cls, value: object) -> SupportedEnvType | None:
         """Accept the spellings this enum used to have.
 
         The real-world package was ``envs/realworld`` and is now ``envs/real``;
@@ -81,21 +125,19 @@ class SupportedEnvType(Enum):
 
 
 def get_env_cls(env_type: str, env_cfg=None):
-    """
-    Get environment class based on environment type.
+    """Get environment class based on environment type.
 
     Args:
-        env_type: Type of environment (e.g., "maniskill", "libero", "isaaclab", etc.)
-        env_cfg: Optional environment configuration. Required for "isaaclab" environment type.
+        env_type: Type of environment (e.g., ``"maniskill"``, ``"libero"``).
+        env_cfg: Optional environment configuration.
 
     Returns:
-        Environment class corresponding to the environment type.
+        Environment class corresponding to ``env_type``.
     """
-
     env_type = SupportedEnvType(env_type)
 
     if env_type == SupportedEnvType.MANISKILL:
-        if env_cfg.get("enable_offload", False):
+        if env_cfg is not None and env_cfg.get("enable_offload", False):
             from rlinf.envs.sim.maniskill.maniskill_offload_env import (
                 ManiskillOffloadEnv,
             )
@@ -226,3 +268,99 @@ def get_env_cls(env_type: str, env_cfg=None):
         return G1MimicEnv
     else:
         raise NotImplementedError(f"Environment type {env_type} not implemented")
+
+
+_LAZY_EXPORTS: dict[str, str] = {
+    # env contracts
+    "Env": ".env",
+    "EnvPhase": ".env",
+    "EvalResult": ".env",
+    "ShardConfig": ".env",
+    "VectorEnv": ".env",
+    # server & client
+    "EnvClient": ".serving.client",
+    "EnvServer": ".serving.server",
+    "SyncEnvClient": ".serving.client",
+    # openenv
+    "OpenEnvAdapter": ".serving.openenv",
+    "OpenEnvState": ".serving.openenv",
+    "ToolResult": ".serving.openenv",
+    "ToolSchema": ".serving.openenv",
+    # registry
+    "EnvRegistry": ".registry",
+    "register_env": ".registry",
+    # install
+    "EnvInstallPlan": ".install",
+    "EnvInstaller": ".install",
+    "EnvManifest": ".install",
+    "EnvMode": ".install",
+    "EnvRegistryStore": ".install",
+    "HostFacts": ".install",
+    "InstalledEnvRecord": ".install",
+    "ResourceSpec": ".install",
+    "VerifyReport": ".install",
+    # sandboxes
+    "ArtifactRef": ".sandbox",
+    "BwrapSandbox": ".sandbox",
+    "ContainerSandbox": ".sandbox",
+    "ExecResult": ".sandbox",
+    "IsolationLevel": ".sandbox",
+    "LeaseSpec": ".sandbox",
+    "LocalWorkspaceSandbox": ".sandbox",
+    "NonoSandbox": ".sandbox",
+    "Sandbox": ".sandbox",
+    "SandboxCapabilities": ".sandbox",
+    "SandboxRegistry": ".sandbox",
+    "VenvSandbox": ".sandbox",
+}
+
+__all__ = [
+    "ArtifactRef",
+    "BwrapSandbox",
+    "ContainerSandbox",
+    "Env",
+    "EnvClient",
+    "EnvInstallPlan",
+    "EnvInstaller",
+    "EnvManifest",
+    "EnvMode",
+    "EnvPhase",
+    "EnvRegistry",
+    "EnvRegistryStore",
+    "EnvServer",
+    "EvalResult",
+    "ExecResult",
+    "HostFacts",
+    "InstalledEnvRecord",
+    "IsolationLevel",
+    "LeaseSpec",
+    "LocalWorkspaceSandbox",
+    "NonoSandbox",
+    "OpenEnvAdapter",
+    "OpenEnvState",
+    "ResourceSpec",
+    "Sandbox",
+    "SandboxCapabilities",
+    "SandboxRegistry",
+    "ShardConfig",
+    "SupportedEnvType",
+    "SyncEnvClient",
+    "ToolResult",
+    "ToolSchema",
+    "VectorEnv",
+    "VenvSandbox",
+    "VerifyReport",
+    "get_env_cls",
+    "register_env",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve environment runtime and sandbox exports lazily (zero torch/ray)."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

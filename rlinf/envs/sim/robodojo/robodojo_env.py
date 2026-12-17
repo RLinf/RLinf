@@ -293,6 +293,8 @@ class RoboDojoEnv(gym.Env):
         record_metrics: Whether to include episode summaries in infos.
     """
 
+    rewards_at_chunk_end = True
+
     def __init__(
         self,
         cfg: DictConfig,
