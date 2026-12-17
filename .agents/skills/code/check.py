@@ -26,6 +26,7 @@ the check again after it does.
 
 from __future__ import annotations
 
+import ast
 import datetime
 import re
 import shutil
@@ -156,9 +157,65 @@ def check_ci_filters(changes: list[route.Change]) -> list[route.Finding]:
     ]
 
 
+def check_defensive_attr_probes(selection: route.Selection) -> list[route.Finding]:
+    """Flag added hasattr/3-arg getattr calls in product code under rlinf/."""
+    findings: list[route.Finding] = []
+    for change in selection.changes:
+        if (
+            change.status == "D"
+            or not change.path.startswith("rlinf/")
+            or not change.path.endswith(".py")
+        ):
+            continue
+        source = (route.REPO_ROOT / change.path).read_text(encoding="utf-8")
+        try:
+            tree = ast.parse(source, filename=change.path)
+        except SyntaxError:
+            continue
+        lines = selection.lines(change)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            is_hasattr = node.func.id == "hasattr" and len(node.args) >= 2
+            is_getattr_default = node.func.id == "getattr" and len(node.args) >= 3
+            if not (is_hasattr or is_getattr_default):
+                continue
+            if lines is not None and node.lineno not in lines:
+                continue
+            target = node.args[0]
+            snippet = ast.get_source_segment(source, node) or node.func.id
+            snippet = " ".join(snippet.split())
+            if isinstance(target, ast.Name) and target.id == "self":
+                findings.append(
+                    route.Finding(
+                        "major",
+                        change.path,
+                        node.lineno,
+                        "code/defensive-attr-probe",
+                        f"defensive `{snippet}` probes `self`; initialize the attribute in "
+                        "`__init__` and access it directly instead of working around "
+                        "mock/partial-init tests",
+                    )
+                )
+            else:
+                findings.append(
+                    route.Finding(
+                        "minor",
+                        change.path,
+                        node.lineno,
+                        "code/defensive-attr-probe",
+                        f"added `{snippet}`; access RLinf objects directly instead of "
+                        "guarding for mocks/stubs (keep only for optional external or "
+                        "runtime-version APIs)",
+                    )
+                )
+    return findings
+
+
 def main() -> int:
     args = route.check_parser(__doc__.splitlines()[0]).parse_args()
-    changes = route.select("code", args).changes
+    selection = route.select("code", args)
+    changes = list(selection.changes)
     present = [c for c in changes if c.status != "D"]
     findings = check_pre_commit([c.path for c in present]) if present else []
     if any(c.path.startswith("rlinf/") for c in changes):
@@ -179,6 +236,7 @@ def main() -> int:
                     "these cases to the component's file unless this is a new component",
                 )
             )
+    findings += check_defensive_attr_probes(selection)
     findings += check_ci_filters(changes)
     return route.report("code", findings)
 
