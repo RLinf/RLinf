@@ -29,6 +29,7 @@ import re
 import time
 import uuid
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
@@ -39,6 +40,16 @@ from rlinf.workers.rollout.session_server.media_store import (
 )
 
 logger = get_logger()
+
+
+class ChatPrefixStatus(str, Enum):
+    """How the chat entry built the prompt for one turn."""
+
+    INITIAL = "initial"
+    REUSED = "reused"
+    HISTORY_CHANGED = "history_changed"
+    TOOLS_CHANGED = "tools_changed"
+    TEMPLATE_RESET = "template_reset"
 
 
 class ChatCheckpoint(NamedTuple):
@@ -54,6 +65,7 @@ class ChatCheckpoint(NamedTuple):
     last_output: Optional[list[int]]
     tools: Optional[list]
     last_image_hashes: Optional[list[str]] = None
+    client_echoed_reasoning: bool = False
 
 
 @dataclass
@@ -72,6 +84,7 @@ class ChatConversation:
     tools: Optional[list]
     checkpoint: Optional[ChatCheckpoint]
     image_hashes: Optional[list[str]] = None
+    client_echoed_reasoning: bool = False
 
 
 @dataclass
@@ -80,9 +93,8 @@ class RenderedInput:
 
     ``messages`` is the conversation as it stands after this request's
     messages, without the answer: the stored history, plus what this request
-    added to it. The server keeps its own copy of the earlier turns, so a
-    client that drops a field it sent before (reasoning_content, say) does
-    not erase it from the history.
+    added to it on continuation, or the request's rewritten history on full
+    re-render.
     """
 
     input_ids: list[int]
@@ -92,6 +104,8 @@ class RenderedInput:
     image_bytes: Optional[list[bytes]] = None
     image_hashes: Optional[list[str]] = None
     image_media_types: Optional[list[str]] = None
+    prefix_status: ChatPrefixStatus = ChatPrefixStatus.INITIAL
+    client_echoed_reasoning: bool = False
 
 
 @dataclass
@@ -116,6 +130,8 @@ class ChatCompletions:
         self,
         agentic_tokenizer: AgenticTokenizer,
         model_name: str,
+        *,
+        strict_chat_prefix: bool = False,
     ):
         """
         Args:
@@ -123,9 +139,13 @@ class ChatCompletions:
                 configured with the chat template arguments.
             model_name: Reported as the response's model when the request
                 names none.
+            strict_chat_prefix: Require exact message history (including
+                ``reasoning_content`` presence, tool definition order, and
+                user/tool-only suffixes) before reusing sampled tokens.
         """
         self._tokenizer = agentic_tokenizer
         self._model_name = model_name
+        self._strict_chat_prefix = bool(strict_chat_prefix)
         (
             self._template_image_block,
             self._image_placeholder_span,
@@ -200,6 +220,9 @@ class ChatCompletions:
                 f"chat_template_kwargs must match the configured "
                 f"{dict(self._tokenizer.chat_template_kwargs)!r}"
             )
+        preserve_finish = body.get("preserve_finish_reason")
+        if preserve_finish is not None and type(preserve_finish) is not bool:
+            return f"preserve_finish_reason must be a bool, got {preserve_finish!r}"
         return None
 
     @staticmethod
@@ -351,17 +374,37 @@ class ChatCompletions:
             if conversation is not None and conversation.image_hashes
             else []
         )
+        prior_echoed_reasoning = bool(
+            conversation.client_echoed_reasoning if conversation is not None else False
+        )
+        request_echoed_reasoning = _messages_carry_reasoning(canonical_messages)
         rollback = False
+        prefix_status = (
+            ChatPrefixStatus.INITIAL
+            if conversation is None
+            else ChatPrefixStatus.HISTORY_CHANGED
+        )
+        strict = self._strict_chat_prefix
+        require_reasoning = strict or prior_echoed_reasoning or request_echoed_reasoning
         # The stored tokens were rendered under the stored tool list, and a
         # checkpoint's tokens under its own, so a request whose tools differ
         # from the tokens it would continue renders the whole conversation.
-        if (
-            _tools_equal(tools, stored_tools)
-            and conversation is not None
+        if conversation is not None and not _tools_equal(
+            tools, stored_tools, ordered=strict
+        ):
+            prefix_status = ChatPrefixStatus.TOOLS_CHANGED
+        elif (
+            conversation is not None
             and conversation.checkpoint is not None
             and stored
             and len(canonical_messages) == len(stored) - 1
-            and _match_prefix(canonical_messages, stored[:-1]) is not None
+            and _match_prefix(
+                canonical_messages,
+                stored[:-1],
+                strict=strict,
+                require_reasoning=require_reasoning,
+            )
+            is not None
         ):
             # The request repeats itself, so the client never used the last
             # turn's answer. Render from before that turn, under the tool
@@ -381,11 +424,26 @@ class ChatCompletions:
                 if checkpoint.last_image_hashes
                 else []
             )
+            prior_echoed_reasoning = bool(checkpoint.client_echoed_reasoning)
+            require_reasoning = (
+                strict or prior_echoed_reasoning or request_echoed_reasoning
+            )
+            if not stored:
+                prefix_status = ChatPrefixStatus.INITIAL
+            elif not _tools_equal(tools, stored_tools, ordered=strict):
+                prefix_status = ChatPrefixStatus.TOOLS_CHANGED
         if (
-            _tools_equal(tools, stored_tools)
+            prefix_status is not ChatPrefixStatus.TOOLS_CHANGED
+            and _tools_equal(tools, stored_tools, ordered=strict)
             and stored
             and len(canonical_messages) > len(stored)
-            and _match_prefix(canonical_messages, stored) is not None
+            and _match_prefix(
+                canonical_messages,
+                stored,
+                strict=strict,
+                require_reasoning=require_reasoning,
+            )
+            is not None
         ):
             suffix_canonical = canonical_messages[len(stored) :]
             suffix_template = template_messages[len(stored) :]
@@ -394,10 +452,15 @@ class ChatCompletions:
                 for msg_hashes in per_message_image_hashes[len(stored) :]
                 for image_hash in msg_hashes
             ]
+            suffix_roles_ok = not strict or all(
+                msg.get("role") in {"user", "tool"} for msg in suffix_canonical
+            )
             clear_thinking = self._tokenizer.chat_template_kwargs.get(
                 "clear_thinking", False
             )
-            if not (clear_thinking and _has_user_message(suffix_canonical)):
+            if suffix_roles_ok and not (
+                clear_thinking and _has_user_message(suffix_canonical)
+            ):
                 try:
                     input_ids = self._tokenizer.build_native_tool_response(
                         list(last_tokens), suffix_template
@@ -415,6 +478,7 @@ class ChatCompletions:
                         "render (%s); prefix continuity is broken for this turn.",
                         exc,
                     )
+                    prefix_status = ChatPrefixStatus.TEMPLATE_RESET
                 else:
                     combined_bytes = (
                         [blobs_by_hash[image_hash] for image_hash in combined_hashes]
@@ -436,7 +500,13 @@ class ChatCompletions:
                         image_bytes=combined_bytes,
                         image_hashes=combined_hashes or None,
                         image_media_types=combined_media_types,
+                        prefix_status=ChatPrefixStatus.REUSED,
+                        client_echoed_reasoning=(
+                            prior_echoed_reasoning or request_echoed_reasoning
+                        ),
                     )
+            elif suffix_roles_ok:
+                prefix_status = ChatPrefixStatus.TEMPLATE_RESET
 
         raw_ids = list(
             self._tokenizer.apply_chat_template(
@@ -460,11 +530,19 @@ class ChatCompletions:
                 image_bytes=image_bytes,
                 image_hashes=list(all_image_hashes),
                 image_media_types=image_media_types,
+                prefix_status=prefix_status,
+                client_echoed_reasoning=(
+                    prior_echoed_reasoning or request_echoed_reasoning
+                ),
             )
         return RenderedInput(
             input_ids=raw_ids,
             messages=list(canonical_messages),
             rollback=rollback,
+            prefix_status=prefix_status,
+            client_echoed_reasoning=(
+                prior_echoed_reasoning or request_echoed_reasoning
+            ),
         )
 
     def decode_output(self, output_ids: list[int], matched_stop: Any = None) -> str:
@@ -508,6 +586,8 @@ class ChatCompletions:
         input_ids: list[int],
         tools: Optional[list],
         tool_choice: Any,
+        *,
+        turn_index: Optional[int] = None,
     ) -> ParsedMessage:
         """The assistant message the engine's text parses into.
 
@@ -517,6 +597,8 @@ class ChatCompletions:
                 output starts inside a reasoning block.
             tools: The request's tools, or None.
             tool_choice: The request's tool_choice.
+            turn_index: Optional logical turn index used to emit compact,
+                deterministic tool-call IDs (``call_{turn_index}_{idx}``).
         """
         content = text or ""
         reasoning_content = None
@@ -549,7 +631,7 @@ class ChatCompletions:
         tool_call_parse_failed = False
         if tools and tool_choice != "none" and self._tokenizer.tool_call_parser:
             tool_calls, content, tool_call_parse_failed = self._parse_tool_calls(
-                content, tools
+                content, tools, turn_index=turn_index
             )
         message: dict = {"role": "assistant", "content": content}
         if reasoning_content:
@@ -564,7 +646,11 @@ class ChatCompletions:
         )
 
     def _parse_tool_calls(
-        self, content: str, tools: list
+        self,
+        content: str,
+        tools: list,
+        *,
+        turn_index: Optional[int] = None,
     ) -> tuple[Optional[list], str, bool]:
         """Parse tool calls out of the content, degrading to plain text.
 
@@ -607,11 +693,15 @@ class ChatCompletions:
                 # be unique within the turn: tool_index is the position of
                 # the tool in the tools list, the same for two calls of one
                 # tool.
-                "id": f"call_{uuid.uuid4().hex[:24]}",
+                "id": (
+                    f"call_{turn_index}_{idx}"
+                    if turn_index is not None
+                    else f"call_{uuid.uuid4().hex[:24]}"
+                ),
                 "type": "function",
                 "function": {"name": call.name, "arguments": call.parameters},
             }
-            for call in calls
+            for idx, call in enumerate(calls)
         ]
         return parsed, normal, False
 
@@ -626,9 +716,15 @@ class ChatCompletions:
             result: The generate core's result for this turn.
             input_ids: The rendered request, for the prompt-token count.
         """
-        if parsed.has_tool_calls:
+        # A parseable tool call may finish right at the token limit. Callers
+        # that opt into preserve_finish_reason must see "length" so they stop
+        # instead of dispatching tools from a truncated turn.
+        truncated = (result.get("finish_reason") or {}).get("type") == "length"
+        if parsed.has_tool_calls and not (
+            truncated and body.get("preserve_finish_reason") is True
+        ):
             finish_reason = "tool_calls"
-        elif (result.get("finish_reason") or {}).get("type") == "length":
+        elif truncated:
             finish_reason = "length"
         else:
             finish_reason = "stop"
@@ -1056,33 +1152,83 @@ def _normalize_content_tokens(content: Any) -> list[tuple[str, str]]:
     return tokens
 
 
+def _strip_assistant_text_tokens(
+    tokens: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Trim boundary whitespace from pure-text assistant content tokens.
+
+    Reasoning/tool-call parsers (e.g. SGLang ``ReasoningParser`` +
+    ``FunctionCallParser``) leave separator newlines around ``</think>`` and
+    ``<tool_call>`` (such as ``"\\n\\n"`` or trailing ``"\\n"``), whereas OpenAI
+    / Pydantic AI clients commonly ``.strip()`` assistant text when echoing
+    history. Trimming outer whitespace keeps TITO prefix reuse intact while
+    still detecting any real assistant text edit or compaction.
+    """
+    if len(tokens) == 1 and tokens[0][0] == "text":
+        stripped = tokens[0][1].strip()
+        return [("text", stripped)] if stripped else []
+    return tokens
+
+
 def _extract_assistant_content_and_reasoning(
     message: dict,
-) -> tuple[list[tuple[str, str]], Optional[str], bool]:
+) -> tuple[list[tuple[str, str]], Optional[str]]:
     """Extract normalized content tokens and reasoning from an assistant message.
 
     Recognizes both explicit ``reasoning_content`` fields and leading
     ``<think>...</think>`` wrappers that OpenAI clients (such as OSWorld's
     official ``QwenAgent``) prepend when echoing assistant history.
-
-    Returns:
-        ``(content_tokens, reasoning_text_or_none, had_think_wrapper)``.
     """
     tokens = _normalize_content_tokens(message.get("content"))
     reasoning = message.get("reasoning_content")
     if isinstance(reasoning, str) and reasoning:
-        return tokens, reasoning, False
+        return _strip_assistant_text_tokens(tokens), reasoning
     if len(tokens) == 1 and tokens[0][0] == "text":
         match = re.match(r"^\s*<think>(.*?)</think>\s*", tokens[0][1], re.DOTALL)
         if match is not None:
             inner_reasoning = match.group(1).strip()
-            remainder = tokens[0][1][match.end() :]
+            remainder = tokens[0][1][match.end() :].strip()
             rem_tokens = [("text", remainder)] if remainder else []
-            return rem_tokens, (inner_reasoning or None), True
-    return tokens, (reasoning if reasoning else None), False
+            return rem_tokens, (inner_reasoning or None)
+    return _strip_assistant_text_tokens(tokens), (reasoning if reasoning else None)
 
 
-def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[int]:
+def _messages_carry_reasoning(messages: list[dict]) -> bool:
+    """Whether any assistant message in ``messages`` carries reasoning text."""
+    for message in messages:
+        if message.get("role") == "assistant":
+            _, reasoning = _extract_assistant_content_and_reasoning(message)
+            if reasoning:
+                return True
+    return False
+
+
+def _json_values_equal(left: Any, right: Any, *, ordered: bool = False) -> bool:
+    """Compare JSON values with exact scalar types (distinguishing 1, 1.0, True)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        if ordered and list(left.keys()) != list(right.keys()):
+            return False
+        return all(
+            _json_values_equal(left[key], right[key], ordered=ordered) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _json_values_equal(a, b, ordered=ordered) for a, b in zip(left, right)
+        )
+    return left == right
+
+
+def _match_prefix(
+    request_messages: list[dict],
+    stored: list[dict],
+    *,
+    strict: bool = False,
+    require_reasoning: bool = False,
+) -> Optional[int]:
     """Where the request stops matching the stored conversation.
 
     Returns the length of the matching prefix when ``request_messages``
@@ -1090,42 +1236,53 @@ def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[
     matching when both sides carry none (None, missing, and "" all mean no
     content), and single/multi-part pure-text lists match equivalent strings.
     Multimodal images compare by their SHA-256 placeholder hash. Tool-call
-    arguments compare by their parsed JSON; an assistant's reasoning_content
-    counts as matching when the request omits it, sends an empty
-    ``<think></think>`` shell, or embeds the matching reasoning inside a
-    leading ``<think>...</think>`` block.
+    arguments compare by their parsed JSON with exact scalar types (so ``1``,
+    ``1.0``, and ``true`` do not alias), and tool messages match on
+    ``tool_call_id`` and ``name``.
+
+    For assistant ``reasoning_content``:
+    - When ``strict`` or ``require_reasoning`` is True (either explicitly
+      configured or because the client carries reasoning on turns in this
+      session), stripping a previously stored ``reasoning_content`` breaks the
+      prefix so compacted histories re-render cleanly.
+    - Otherwise, ordinary OpenAI clients that never echo ``reasoning_content``
+      continue to reuse sampled TITO tokens.
     """
     if len(request_messages) < len(stored):
         return None
+    check_reasoning = (
+        strict
+        or require_reasoning
+        or _messages_carry_reasoning(request_messages[: len(stored)])
+    )
     for request, saved in zip(request_messages, stored):
         if request.get("role") != saved.get("role"):
             return None
-        if not _tool_calls_equal(request.get("tool_calls"), saved.get("tool_calls")):
+        if not _tool_calls_equal(
+            request.get("tool_calls"), saved.get("tool_calls"), ordered=strict
+        ):
             return None
         if request.get("role") == "assistant":
-            req_tokens, req_reasoning, req_wrapped = (
-                _extract_assistant_content_and_reasoning(request)
+            req_tokens, req_reasoning = _extract_assistant_content_and_reasoning(
+                request
             )
-            saved_tokens, saved_reasoning, _ = _extract_assistant_content_and_reasoning(
+            saved_tokens, saved_reasoning = _extract_assistant_content_and_reasoning(
                 saved
             )
             if req_tokens != saved_tokens:
-                # Clients that wrap content with "<think>\n\n</think>\n\n" may
-                # strip leading newlines from content before concatenating.
-                if not (
-                    req_wrapped
-                    and len(req_tokens) == 1
-                    and len(saved_tokens) == 1
-                    and req_tokens[0][0] == "text"
-                    and saved_tokens[0][0] == "text"
-                    and req_tokens[0][1].lstrip("\n") == saved_tokens[0][1].lstrip("\n")
-                ):
+                return None
+            req_r = req_reasoning.strip() if req_reasoning else None
+            saved_r = saved_reasoning.strip() if saved_reasoning else None
+            if check_reasoning:
+                if req_r != saved_r:
                     return None
-            if req_reasoning and (
-                not saved_reasoning or req_reasoning.strip() != saved_reasoning.strip()
-            ):
+            elif req_r and req_r != saved_r:
                 return None
         else:
+            if request.get("tool_call_id") != saved.get("tool_call_id"):
+                return None
+            if request.get("name") != saved.get("name"):
+                return None
             if _normalize_content_tokens(
                 request.get("content")
             ) != _normalize_content_tokens(saved.get("content")):
@@ -1133,18 +1290,23 @@ def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[
     return len(stored)
 
 
-def _tools_equal(request_tools: Any, stored_tools: Any) -> bool:
+def _tools_equal(
+    request_tools: Any, stored_tools: Any, *, ordered: bool = False
+) -> bool:
     """Whether a request's tool list matches the one the tokens were rendered
     under. No tools (None, missing, or an empty list) equals no tools."""
     request_none = request_tools is None or request_tools == []
     stored_none = stored_tools is None or stored_tools == []
     if request_none or stored_none:
         return request_none and stored_none
-    return request_tools == stored_tools
+    return _json_values_equal(request_tools, stored_tools, ordered=ordered)
 
 
 def _tool_calls_equal(
-    request_calls: Optional[list], stored_calls: Optional[list]
+    request_calls: Optional[list],
+    stored_calls: Optional[list],
+    *,
+    ordered: bool = False,
 ) -> bool:
     """Tool calls match on id, name, order, and parsed arguments. No tool
     calls (None, missing, or an empty list) equals no tool calls."""
@@ -1163,12 +1325,20 @@ def _tool_calls_equal(
         saved_fn = saved.get("function") or {}
         if request_fn.get("name") != saved_fn.get("name"):
             return False
+        raw_req = request_fn.get("arguments")
+        raw_saved = saved_fn.get("arguments")
         try:
-            if json.loads(request_fn.get("arguments") or "{}") != json.loads(
-                saved_fn.get("arguments") or "{}"
-            ):
+            parsed_req = (
+                json.loads(raw_req or "{}") if isinstance(raw_req, str) else raw_req
+            )
+            parsed_saved = (
+                json.loads(raw_saved or "{}")
+                if isinstance(raw_saved, str)
+                else raw_saved
+            )
+            if not _json_values_equal(parsed_req, parsed_saved, ordered=ordered):
                 return False
         except (TypeError, ValueError):
-            if request_fn.get("arguments") != saved_fn.get("arguments"):
+            if raw_req != raw_saved:
                 return False
     return True

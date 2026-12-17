@@ -51,6 +51,7 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
+    ChatPrefixStatus,
     probe_visual_template,
 )
 from rlinf.workers.rollout.session_server.media_store import (
@@ -329,6 +330,12 @@ class AgenticEntry:
             else DEFAULT_MAX_MEDIA_STORE_BYTES
         )
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
+        self._strict_chat_prefix = bool(
+            session_server_cfg.get("strict_chat_prefix", False)
+        )
+        self._minimum_output_tokens = int(
+            session_server_cfg.get("minimum_output_tokens", 0) or 0
+        )
         self._suppress_visual_special_tokens = bool(
             session_server_cfg.get("suppress_visual_special_tokens", False)
         )
@@ -367,6 +374,7 @@ class AgenticEntry:
         self._reported_sessions: dict[str, int] = {}
 
         for key in (
+            *(f"session_server/chat_prefix_{s.value}" for s in ChatPrefixStatus),
             "session_server/chat_tool_call_parse_failed",
             "session_server/chat_tool_call_responses",
             "session_server/chat_reasoning_responses",
@@ -495,6 +503,7 @@ class AgenticEntry:
                 chat_template_kwargs=dict(self._chat_template_kwargs),
             ),
             os.path.basename(str(model_path)),
+            strict_chat_prefix=self._strict_chat_prefix,
         )
         logger.info(
             "Session server %d chat entry ready (family %s)",
@@ -1478,11 +1487,24 @@ class AgenticEntry:
             # leaves, and a prompt that does not fit is refused before
             # anything is recorded.
             max_len = self._session_max_len(session)
-            if prompt_len >= max_len:
+            min_output = self._minimum_output_tokens
+            if prompt_len >= max_len or (
+                min_output > 0 and prompt_len + min_output > max_len
+            ):
+                if min_output > 0 and prompt_len < max_len:
+                    detail = (
+                        f"the prompt has {prompt_len} tokens, "
+                        f"leaving fewer than minimum_output_tokens={min_output} "
+                        f"within training sequence length {max_len}"
+                    )
+                else:
+                    detail = (
+                        f"the prompt has {prompt_len} tokens and "
+                        f"the training sequence length is {max_len}"
+                    )
                 return self._openai_error(
                     400,
-                    f"the prompt has {prompt_len} tokens and the "
-                    f"training sequence length is {max_len}",
+                    detail,
                     "context_length_exceeded",
                 )
             overrides = self._chat_entry.sampling_overrides(body)
@@ -1497,6 +1519,7 @@ class AgenticEntry:
                     overrides["stop_token_ids"] = list(default_stop_ids)
             if rendered.rollback:
                 self._roll_back_last_turn(session)
+            logical_turn_index = len(session.turns) - len(session.not_training_turns)
             # Captured before the forward: this is where a later retry of
             # this request rolls back to.
             checkpoint = ChatCheckpoint(
@@ -1510,6 +1533,11 @@ class AgenticEntry:
                     list(session.last_image_hashes)
                     if session.last_image_hashes
                     else None
+                ),
+                client_echoed_reasoning=(
+                    session.chat.client_echoed_reasoning
+                    if session.chat is not None
+                    else False
                 ),
             )
             result, error = await self._generate_core(
@@ -1537,7 +1565,11 @@ class AgenticEntry:
                 rendered.input_ids,
                 tools,
                 body.get("tool_choice") or "auto",
+                turn_index=logical_turn_index,
             )
+            self._metrics[
+                f"session_server/chat_prefix_{rendered.prefix_status.value}"
+            ] += 1
             if parsed.has_reasoning:
                 self._metrics["session_server/chat_reasoning_responses"] += 1
             if parsed.has_tool_calls:
@@ -1551,6 +1583,7 @@ class AgenticEntry:
                 image_hashes=(
                     list(rendered.image_hashes) if rendered.image_hashes else None
                 ),
+                client_echoed_reasoning=rendered.client_echoed_reasoning,
             )
             response = self._chat_entry.response_body(
                 body, parsed, result, rendered.input_ids
@@ -1640,6 +1673,7 @@ class AgenticEntry:
                 if checkpoint.last_image_hashes
                 else None
             ),
+            client_echoed_reasoning=checkpoint.client_echoed_reasoning,
         )
         session.last_input = (
             None if checkpoint.last_input is None else list(checkpoint.last_input)

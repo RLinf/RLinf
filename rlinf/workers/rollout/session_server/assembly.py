@@ -105,14 +105,35 @@ def _check_full_turn_continuity(
 def _split_continuous_segments(
     trained_turns: list[tuple[PayloadPart, int]],
     continues_prev: list[bool],
+    *,
+    max_scored_tokens: Optional[int] = None,
 ) -> list[list[tuple[PayloadPart, int]]]:
-    """Partition a trajectory's trained turns into maximal continuous segments."""
+    """Partition a trajectory's trained turns into maximal continuous segments.
+
+    When ``max_scored_tokens`` is set, a turn whose kept output would push the
+    current segment's cumulative scored tokens past that cap starts a new
+    segment so packed sequences stay within actor memory budgets.
+    """
+    if max_scored_tokens is not None and max_scored_tokens <= 0:
+        raise ValueError(
+            f"max_scored_tokens must be positive, got {max_scored_tokens!r}"
+        )
     segments: list[list[tuple[PayloadPart, int]]] = []
+    segment_scored = 0
     for part, kept in trained_turns:
-        if not segments or not continues_prev[part.turn_index]:
+        if (
+            not segments
+            or not continues_prev[part.turn_index]
+            or (
+                max_scored_tokens is not None
+                and segment_scored + kept > max_scored_tokens
+            )
+        ):
             segments.append([(part, kept)])
+            segment_scored = kept
         else:
             segments[-1].append((part, kept))
+            segment_scored += kept
     return segments
 
 
@@ -143,6 +164,7 @@ def assemble_group_payload(
     *,
     expect_topk: bool = False,
     merge_continuous_turns: str | bool = "auto",
+    max_scored_tokens: Optional[int] = None,
     processor: Any = None,
     processor_factory: Optional[Callable[[], Any]] = None,
     pixel_dtype: Any = None,
@@ -431,7 +453,9 @@ def assemble_group_payload(
             continue
 
         # Unified O(L) continuous-segment assembly (shared by text and multimodal).
-        segments = _split_continuous_segments(trained_turns, continues_prev)
+        segments = _split_continuous_segments(
+            trained_turns, continues_prev, max_scored_tokens=max_scored_tokens
+        )
         for name, values in traj_fields.items():
             assert len(values) in (len(segments), len(trained_parts)), (
                 f"extra_fields_train {name!r} of trajectory {traj_index} in "
@@ -808,11 +832,15 @@ def receive_rollout_result(
     image_cache_max_bytes = OmegaConf.select(
         cfg, "session_server.max_image_cache_bytes", default=None
     )
+    max_scored_tokens = OmegaConf.select(
+        cfg, "session_server.max_scored_tokens", default=None
+    )
     assembled = assemble_group_payload(
         payload,
         return_logprobs,
         expect_topk=expect_topk,
         merge_continuous_turns=merge_setting,
+        max_scored_tokens=max_scored_tokens,
         processor=processor,
         processor_factory=processor_factory,
         pixel_dtype=pixel_dtype,

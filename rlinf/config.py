@@ -4199,6 +4199,32 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"found {merge_turns!r}."
             )
         session_cfg.merge_continuous_turns = merge_turns
+        raw_max_scored = session_cfg.get("max_scored_tokens", None)
+        if raw_max_scored is not None:
+            raw_max_scored = _coerce_cfg_int(
+                session_cfg, "max_scored_tokens", 1, path="session_server"
+            )
+            if raw_max_scored < 1:
+                raise ValueError(
+                    "session_server.max_scored_tokens must be >= 1 or None, "
+                    f"found {raw_max_scored!r}."
+                )
+        session_cfg.max_scored_tokens = raw_max_scored
+        raw_strict_prefix = session_cfg.get("strict_chat_prefix", False)
+        if type(raw_strict_prefix) is not bool:
+            raise ValueError(
+                "session_server.strict_chat_prefix must be a bool, "
+                f"found {raw_strict_prefix!r}."
+            )
+        session_cfg.strict_chat_prefix = raw_strict_prefix
+        session_cfg.minimum_output_tokens = _coerce_cfg_int(
+            session_cfg, "minimum_output_tokens", 0, path="session_server"
+        )
+        if session_cfg.minimum_output_tokens < 0:
+            raise ValueError(
+                "session_server.minimum_output_tokens must be >= 0, "
+                f"found {session_cfg.minimum_output_tokens!r}."
+            )
         suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
         if type(suppress_visual) is not bool:
             raise ValueError(

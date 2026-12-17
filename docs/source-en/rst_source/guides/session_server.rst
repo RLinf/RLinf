@@ -215,6 +215,8 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
      - Chat completions responses with parsed reasoning, tool calls, or unparseable tool-call blocks.
+   * - ``chat_prefix_initial``, ``chat_prefix_reused``, ``chat_prefix_history_changed``, ``chat_prefix_tools_changed``, ``chat_prefix_template_reset``
+     - Breakdown of how ``/v1/chat/completions`` built each turn's prompt (initial render, incremental token reuse, full re-render on history or tool edits, or chat-template fallback).
 
 Configuration and Limits
 ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -297,6 +299,15 @@ Configuration and Limits
       * - ``merge_continuous_turns``
         - ``"auto"``
         - Merge consecutive turns that extend the previous prefix into one training sequence: ``"auto"`` merges multimodal trajectories only, ``True`` merges all continuous turns, and ``False`` trains each turn separately.
+      * - ``max_scored_tokens``
+        - ``null``
+        - Optional positive-integer cap on cumulative kept response tokens per merged training segment; exceeding it starts a new segment to bound actor memory on long multi-turn trajectories.
+      * - ``strict_chat_prefix``
+        - ``False``
+        - Require exact chat history matching (including ``reasoning_content`` presence, tool definition/argument key order, and user/tool-only suffixes) before reusing previous turn tokens. Enable for agents that rewrite or compact history.
+      * - ``minimum_output_tokens``
+        - ``0``
+        - Minimum remaining token headroom required within ``runner.seq_length`` before forwarding a ``/v1/chat/completions`` turn; prompts leaving fewer tokens fail fast with ``context_length_exceeded`` so the agent can compact instead of running a near-empty turn.
       * - ``suppress_visual_special_tokens``
         - ``False``
         - Apply ``-100.0`` logit bias to visual special tokens during sampling (incompatible with ``algorithm.score_centering: true`` and ``session_server.verify_assembly: true``).
