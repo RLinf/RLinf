@@ -418,24 +418,21 @@ class DexJoCoEnv(gym.Env):
             raw_chunk_truncations, dim=1
         )  # [num_envs, chunk_steps]
 
-        past_terminations = raw_chunk_terminations.any(dim=1)
-        past_truncations = raw_chunk_truncations.any(dim=1)
-        past_dones = torch.logical_or(past_terminations, past_truncations)
+        counts_tensor = torch.as_tensor(
+            counts, dtype=torch.long, device=raw_chunk_terminations.device
+        )
+        last_executed = torch.arange(chunk_size, device=counts_tensor.device).unsqueeze(
+            0
+        ) == (counts_tensor - 1).unsqueeze(1)
+        chunk_terminations = raw_chunk_terminations & last_executed
+        chunk_truncations = raw_chunk_truncations & last_executed
+        past_dones = torch.logical_or(chunk_terminations, chunk_truncations).any(dim=1)
 
         if past_dones.any() and self.auto_reset:
             obs_list[-1], infos_list[-1] = self._handle_auto_reset(
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
 
-        if self.auto_reset or self.ignore_terminations:
-            chunk_terminations = torch.zeros_like(raw_chunk_terminations)
-            chunk_terminations[:, -1] = past_terminations
-
-            chunk_truncations = torch.zeros_like(raw_chunk_truncations)
-            chunk_truncations[:, -1] = past_truncations
-        else:
-            chunk_terminations = raw_chunk_terminations.clone()
-            chunk_truncations = raw_chunk_truncations.clone()
         if not self.cfg.is_eval:
             infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
                 counts, chunk_size

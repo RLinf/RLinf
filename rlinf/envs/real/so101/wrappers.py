@@ -28,6 +28,7 @@ from gymnasium.core import ActType, ObsType
 
 from rlinf.envs.real.wrappers.episode.start_end import KeyboardStartEndWrapper
 from rlinf.envs.real.wrappers.teleop.intervention import TeleopIntervention
+from rlinf.envs.utils import get_env_attr
 
 
 class SO101StartEndWrapper(KeyboardStartEndWrapper):
@@ -374,10 +375,7 @@ class SO101HGDAggerWrapper(SO101StartEndWrapper):
     def on_action_chunk_begin(self) -> None:
         """Apply a pending handover after the previous action chunk completes."""
         self._poll_control_keys()
-        try:
-            on_begin = self.env.get_wrapper_attr("on_action_chunk_begin")
-        except AttributeError:
-            on_begin = None
+        on_begin = get_env_attr(self.env, "on_action_chunk_begin")
         if callable(on_begin):
             on_begin()
 

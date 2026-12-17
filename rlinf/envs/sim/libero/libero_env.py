@@ -1184,11 +1184,11 @@ class LiberoEnv(gym.Env):
             first_done_steps,
             torch.full_like(first_done_steps, chunk_size),
         )
-        # Include the ending action and exclude later slots. Terminations below
-        # are folded onto the last chunk index, so this mask is the prefix.
+        # Include the ending action and exclude later padded slots across rewards and dones.
         valid_action_mask = valid_action_mask_from_counts(
             valid_action_counts, chunk_size
         )
+        chunk_rewards = chunk_rewards.masked_fill(~valid_action_mask, 0.0)
 
         # Count only completed trials admitted by the evaluation schedule.
         eval_count_mask = None
@@ -1197,24 +1197,21 @@ class LiberoEnv(gym.Env):
                 past_dones.cpu().numpy(), obs_list[-1], infos_list[-1]
             )
 
-        if self.auto_reset or self.ignore_terminations:
-            chunk_terminations = torch.zeros_like(raw_chunk_terminations)
-            chunk_terminations[:, -1] = past_terminations
-
-            chunk_truncations = torch.zeros_like(raw_chunk_truncations)
-            chunk_truncations[:, -1] = past_truncations
-
-            if eval_count_mask is not None:
-                eval_count_mask = torch.tensor(
-                    eval_count_mask,
-                    dtype=torch.bool,
-                    device=past_terminations.device,
-                )
-                chunk_terminations[:, -1] &= eval_count_mask
-                chunk_truncations[:, -1] &= eval_count_mask
-        else:
-            chunk_terminations = raw_chunk_terminations.clone()
-            chunk_truncations = raw_chunk_truncations.clone()
+        done_step_mask = torch.arange(
+            chunk_size, device=raw_chunk_dones.device
+        ).unsqueeze(0) == (valid_action_counts - 1).unsqueeze(1)
+        chunk_terminations = raw_chunk_terminations & done_step_mask
+        chunk_truncations = (
+            raw_chunk_truncations & ~raw_chunk_terminations
+        ) & done_step_mask
+        if eval_count_mask is not None:
+            eval_count_mask = torch.tensor(
+                eval_count_mask,
+                dtype=torch.bool,
+                device=chunk_terminations.device,
+            ).unsqueeze(1)
+            chunk_terminations &= eval_count_mask
+            chunk_truncations &= eval_count_mask
         if not self.is_eval:
             infos_list[-1]["valid_action_mask"] = valid_action_mask
         if self.art_cluster_states:

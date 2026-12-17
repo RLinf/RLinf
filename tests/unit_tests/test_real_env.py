@@ -1950,12 +1950,14 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     env.step = lambda *args, **kwargs: next(results)
     env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
     obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
-    assert term.tolist() == [[False, False, False, not timeout]]
-    assert trunc.tolist() == [[False, False, False, timeout]]
     if not stop_chunk:
+        assert term.tolist() == [[False, False, False, not timeout]]
+        assert trunc.tolist() == [[False, False, False, timeout]]
         assert infos[-1]["final_observation"]["states"].item() == 3
         assert "valid_action_mask" not in infos[-1]
         return
+    assert term.tolist() == [[False, not timeout, False, False]]
+    assert trunc.tolist() == [[False, timeout, False, False]]
     assert bool(infos[-1]["final_info"]["success"])
     assert infos[-1]["final_observation"]["states"].item() == 1
     assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
@@ -1981,6 +1983,31 @@ def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
     else:
         [episode] = episodes
         assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
+
+    # Multi-env RealWorldEnv broadcasts valid_action_mask to [num_envs, chunk_size].
+    multi_env = object.__new__(RealWorldEnv)
+    multi_env.num_envs = 2
+    multi_env.auto_reset = True
+    multi_env.ignore_terminations = False
+    multi_env.use_fixed_reset_state_ids = False
+    multi_env._notify_action_chunk_begin = lambda: None
+    multi_results = iter(
+        (
+            {"states": torch.full((2, 1), float(i))},
+            torch.tensor([float(i == 1), float(i == 1)]),
+            torch.tensor([i == 1, i == 1]),
+            torch.tensor([False, False]),
+            {"end_action_chunk": i == 1},
+        )
+        for i in range(2)
+    )
+    multi_env.step = lambda *args, **kwargs: next(multi_results)
+    multi_env.reset = lambda **kwargs: ({"states": torch.full((2, 1), 99.0)}, {})
+    _, _, _, _, multi_infos = multi_env.chunk_step(np.zeros((2, 4, 1)))
+    assert multi_infos[-1]["valid_action_mask"].tolist() == [
+        [True, True, False, False],
+        [True, True, False, False],
+    ]
 
 
 @pytest.fixture
@@ -3761,6 +3788,18 @@ def test_so101_env_clips_an_action_to_the_joint_limits():
             env.robot.send_action({"arm": {"joint_position": np.zeros(5)}})
             env.hold_for_takeover()
             np.testing.assert_allclose(env.get_joint_positions(), np.zeros((1, 5)))
+            env.robot.send_action(
+                {"arm": {"joint_position": np.array([0.55, -0.55, 0, 0, 0])}}
+            )
+            env.hold_for_takeover()
+            np.testing.assert_allclose(
+                env.get_joint_positions(), np.array([[0.5, -0.5, 0, 0, 0]])
+            )
+            env.robot.send_action(
+                {"arm": {"joint_position": np.array([np.nan, 0, 0, 0, 0])}}
+            )
+            with pytest.raises(RuntimeError, match="non-finite SO-101 follower pose"):
+                env.hold_for_takeover()
             state = observation["state"]
             assert state["arm_joint_position"][0] == pytest.approx(0.5)
             assert state["arm_joint_position"][1] == pytest.approx(-0.5)

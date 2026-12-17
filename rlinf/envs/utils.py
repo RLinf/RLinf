@@ -173,6 +173,38 @@ def valid_action_mask_from_counts(counts: Any, chunk_size: int) -> torch.Tensor:
     return action_indices.unsqueeze(0) < count_tensor.unsqueeze(1)
 
 
+def scatter_at_last_valid_step(
+    values: torch.Tensor,
+    chunk_size: int,
+    counts: Any = None,
+) -> torch.Tensor:
+    """Place per-environment ``[B]`` values at each env's last executed slot.
+
+    When ``counts`` is ``None``, values land on the final chunk index
+    ``chunk_size - 1``. Environments with ``count <= 0`` remain zero/false.
+    """
+    out = torch.zeros(
+        (values.shape[0], chunk_size),
+        dtype=values.dtype,
+        device=values.device,
+    )
+    if counts is None:
+        out[:, -1] = values
+        return out
+    if isinstance(counts, torch.Tensor):
+        count_tensor = counts.detach().to(device=values.device, dtype=torch.long)
+    else:
+        count_tensor = torch.as_tensor(
+            np.asarray(counts), device=values.device, dtype=torch.long
+        )
+    count_tensor = count_tensor.reshape(values.shape[0]).clamp(min=0, max=chunk_size)
+    valid = count_tensor > 0
+    if valid.any():
+        rows = torch.arange(values.shape[0], device=values.device)[valid]
+        out[rows, count_tensor[valid] - 1] = values[valid]
+    return out
+
+
 def list_of_dict_to_dict_of_list(
     list_of_dict: list[dict[str, Any]],
 ) -> dict[str, list[Any]]:

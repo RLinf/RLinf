@@ -2013,6 +2013,66 @@ def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shap
         assert seen == {"env_a": 1.0, "env_b": 2.0}
 
 
+def test_merge_env_batches_unifies_partial_valid_action_mask_across_envs():
+    actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"masked_env": _embodied_env(2), "plain_env": _embodied_env(2)}}
+        )
+    )
+    masked_batch = _embodied_batch(2, 2, marker=1.0)
+    masked_batch["valid_action_mask"] = torch.tensor(
+        [[[True], [False]], [[True], [True]]], dtype=torch.bool
+    )
+    plain_batch = _embodied_batch(2, 2, marker=2.0)
+    actor.env_batches = {"masked_env": masked_batch, "plain_env": plain_batch}
+
+    pools = actor._merge_env_batches()
+
+    assert len(pools) == 1
+    expected_mask = torch.cat(
+        [
+            torch.tensor([[True], [False], [True], [True]], dtype=torch.bool),
+            torch.ones((4, 1), dtype=torch.bool),
+        ],
+        dim=0,
+    )
+    assert torch.equal(pools[0]["valid_action_mask"], expected_mask)
+
+    # When no env emits valid_action_mask, _merge_env_batches does not fabricate one.
+    plain_actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    plain_actor.env_batches = {
+        "env_a": _embodied_batch(2, 2, marker=1.0),
+        "env_b": _embodied_batch(2, 2, marker=2.0),
+    }
+    [plain_pool] = plain_actor._merge_env_batches()
+    assert "valid_action_mask" not in plain_pool
+
+    # _normalize_advantages_jointly keeps masked-out slots at exact 0.0.
+    norm_actor = _embodied_actor(
+        OmegaConf.create(
+            {"envs": {"env_a": _embodied_env(2), "env_b": _embodied_env(2)}}
+        )
+    )
+    batch_a = _embodied_batch(2, 2, marker=1.0)
+    batch_a["advantages"] = torch.tensor([[[1.0], [3.0]], [[5.0], [99.0]]])
+    batch_a["loss_mask"] = torch.tensor(
+        [[[True], [True]], [[True], [False]]], dtype=torch.bool
+    )
+    batch_b = _embodied_batch(2, 2, marker=2.0)
+    batch_b["advantages"] = torch.tensor([[[2.0], [4.0]], [[6.0], [-50.0]]])
+    batch_b["loss_mask"] = torch.tensor(
+        [[[True], [True]], [[True], [False]]], dtype=torch.bool
+    )
+    norm_actor.env_batches = {"env_a": batch_a, "env_b": batch_b}
+    norm_actor._normalize_advantages_jointly()
+    assert norm_actor.env_batches["env_a"]["advantages"][1, 1, 0].item() == 0.0
+    assert norm_actor.env_batches["env_b"]["advantages"][1, 1, 0].item() == 0.0
+
+
 def _check_dagger_lerobot_ranks(rank, root):
     import asyncio
     import threading

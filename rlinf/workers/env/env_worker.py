@@ -645,11 +645,13 @@ class EnvWorker(Worker):
         if isinstance(infos_list, (list, tuple)):
             infos = infos_list[-1] if infos_list else None
         infos = infos or {}
-        valid_action_mask = None
-        if self.enable_online_lerobot and isinstance(infos, dict):
-            # The train env publishes this after auto-reset. Removing it keeps
-            # the mask out of the stored step metadata.
-            valid_action_mask = infos.pop("valid_action_mask", None)
+        valid_action_mask = (
+            infos.pop("valid_action_mask", None) if isinstance(infos, dict) else None
+        )
+        if valid_action_mask is not None and not isinstance(
+            valid_action_mask, torch.Tensor
+        ):
+            valid_action_mask = torch.as_tensor(valid_action_mask, dtype=torch.bool)
         chunk_dones = torch.logical_or(chunk_terminations, chunk_truncations)
         final_obs = (
             self._build_chunk_final_obs(obs_list, infos_list)
@@ -662,8 +664,9 @@ class EnvWorker(Worker):
         )
         if not self.train_assignment.cfg.auto_reset:
             if self.train_assignment.cfg.ignore_terminations:
-                if chunk_truncations[:, -1].any():
-                    assert chunk_truncations[:, -1].all()
+                truncated_envs = chunk_truncations.any(dim=-1)
+                if truncated_envs.any():
+                    assert truncated_envs.all()
                     if "episode" in infos:
                         for key in infos["episode"]:
                             env_info[key] = infos["episode"][key].cpu()
@@ -674,8 +677,9 @@ class EnvWorker(Worker):
         elif chunk_dones.any():
             if "final_info" in infos:
                 final_info = infos["final_info"]
+                done_envs = chunk_dones.any(dim=-1)
                 for key in final_info["episode"]:
-                    env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
+                    env_info[key] = final_info["episode"][key][done_envs].cpu()
 
         intervene_actions = (
             infos["intervene_action"] if "intervene_action" in infos else None
@@ -701,7 +705,7 @@ class EnvWorker(Worker):
                 intervene_actions=intervene_actions,
                 intervene_flags=intervene_flags,
                 rlt_switch_flags=rlt_switch_flags,
-                executed_mask=infos.get("executed_mask"),
+                valid_action_mask=valid_action_mask,
             ),
         )
         chunk_step_payload = {

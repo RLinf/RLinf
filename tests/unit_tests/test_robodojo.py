@@ -426,6 +426,7 @@ def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
     env = object.__new__(RoboDojoEnv)
     env.num_envs = 2
     env.auto_reset = True
+    env.ignore_terminations = False
     env._done = torch.zeros(2, dtype=torch.bool)
     env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
     obs = {"states": torch.zeros(2, 14)}
@@ -455,14 +456,13 @@ def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
         np.zeros((2, 3, 14), dtype=np.float32)
     )
 
-    assert rewards.tolist() == [[0, 0, 1], [0, 0, 0]]
+    assert rewards.tolist() == [[0, 1, 0], [0, 0, 0]]
     assert terminations.tolist() == [
-        [False, False, True],
+        [False, True, False],
         [False, False, False],
     ]
     assert not truncations.any()
     assert observations[0]["states"].eq(1).all()
-    assert "executed_mask" not in infos[0]
     assert infos[0]["valid_action_mask"].tolist() == [
         [True, True, False],
         [True, True, True],
@@ -533,12 +533,20 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
     assert calls["n"] == 3
     assert len(obs_list) == len(infos) == 3
     assert infos[:-1] == [{}, {}]
-    assert rewards[:, -1].tolist() == [1.0, 0.0]
-    assert terminations[:, -1].tolist() == [True, False]
-    assert truncations[:, -1].tolist() == [False, True]
+    assert rewards.tolist() == [
+        [0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]
+    assert terminations.tolist() == [
+        [False, True, False, False, False],
+        [False, False, False, False, False],
+    ]
+    assert truncations.tolist() == [
+        [False, False, False, False, False],
+        [False, False, True, False, False],
+    ]
     assert infos[-1]["episode"]["return"].tolist() == [1.0, 0.0]
     assert infos[-1]["episode"]["episode_len"].tolist() == [2, 3]
-    assert "executed_mask" not in infos[-1]
     assert infos[-1]["valid_action_mask"].tolist() == [
         [True, True, False, False, False],
         [True, True, True, False, False],
@@ -586,7 +594,10 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot():
         np.zeros((2, 5, 14), dtype=np.float32)
     )
     assert len(obs_ign) == len(infos_ign) == 5
-    assert rew_ign[:, -1].tolist() == [1.0, 0.0]
+    assert rew_ign.tolist() == [
+        [0.0, 1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0],
+    ]
     assert not term_ign.any()
     assert trunc_ign[:, -1].tolist() == [True, True]
     assert infos_ign[-1]["episode"]["return"].tolist() == [1.0, 0.0]
@@ -689,8 +700,8 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout():
     _, _, terminations, truncations, infos = env_train.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
-    assert terminations[:, -1].tolist() == [True]
-    assert truncations[:, -1].tolist() == [False]
+    assert terminations.tolist() == [[False, True, False, False, False]]
+    assert not truncations.any()
     assert infos[0]["episode"]["episode_len"].tolist() == [2]
 
     # save_video=False, ignore_terminations=True (eval): after success, elapsed_steps still

@@ -161,10 +161,7 @@ class SO101Leader(TeleopDevice):
             pass
 
         bus = getattr(device, "bus", None)
-        if not (
-            getattr(device, "is_connected", False)
-            or getattr(bus, "is_connected", False)
-        ):
+        if bus is None or not getattr(bus, "is_connected", False):
             return
 
         try:
@@ -175,19 +172,15 @@ class SO101Leader(TeleopDevice):
         except Exception:  # noqa: BLE001 - try the SDK's final close hook
             pass
 
-        if not (
-            getattr(device, "is_connected", False)
-            or getattr(bus, "is_connected", False)
-        ):
+        if not getattr(bus, "is_connected", False):
             return
-
-        try:
-            port_handler = getattr(bus, "port_handler", None)
-            close_port = getattr(port_handler, "closePort", None)
-            if callable(close_port):
+        port_handler = getattr(bus, "port_handler", None)
+        close_port = getattr(port_handler, "closePort", None)
+        if callable(close_port):
+            try:
                 close_port()
-        except Exception:  # noqa: BLE001 - original error is primary
-            pass
+            except Exception:  # noqa: BLE001 - original error is primary
+                pass
 
     def _open(self) -> Any:
         """Open the leader's servo bus and return lerobot's handle for it.
@@ -365,9 +358,12 @@ class SO101Leader(TeleopDevice):
         self._manual_release_pending = False
         self._manual_release_reference = None
         self._last_action_grip = None
+        grip = context.get("gripper_open")
+        if grip is None:
+            grip = context["gripper_position"]
         self._move_to(
             np.asarray(context["joint_positions"], dtype=float).reshape(-1),
-            np.asarray(context["gripper_open"], dtype=float).reshape(-1),
+            np.asarray(grip, dtype=float).reshape(-1),
             float(context["reset_duration"]),
             max_joint_speed=float(context["reset_joint_speed"]),
         )

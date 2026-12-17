@@ -463,9 +463,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             rollout_batch, spec.cfg.rollout_epoch
         )
 
+        valid_action_mask = rollout_batch.get("valid_action_mask", None)
         if spec.has_loss_mask:
             loss_mask, loss_mask_sum = compute_trajectory_loss_mask(
-                rollout_batch["dones"], algorithm_cfg.reward_type
+                rollout_batch["dones"],
+                algorithm_cfg.reward_type,
+                valid_action_mask=valid_action_mask,
+            )
+            rollout_batch["loss_mask"] = loss_mask
+            rollout_batch["loss_mask_sum"] = loss_mask_sum
+        elif valid_action_mask is not None:
+            loss_mask, loss_mask_sum = compute_trajectory_loss_mask(
+                torch.zeros_like(rollout_batch["dones"]),
+                algorithm_cfg.reward_type,
+                valid_action_mask=valid_action_mask,
             )
             rollout_batch["loss_mask"] = loss_mask
             rollout_batch["loss_mask_sum"] = loss_mask_sum
@@ -562,6 +573,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "reward_type": algorithm_cfg.reward_type,
                 "loss_mask": batch.get("loss_mask", None),
                 "loss_mask_sum": batch.get("loss_mask_sum", None),
+                "valid_action_mask": batch.get("valid_action_mask", None),
                 "advantage_mode": algorithm_cfg.get("advantage_mode", None),
                 "algorithm_cfg": algorithm_cfg,
             }
@@ -615,12 +627,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             torch.cat([values.reshape(-1) for values in advantages]),
             torch.cat([mask.reshape(-1) for mask in masks]),
         )
-        for batch, values, part in zip(
+        for batch, values, mask, part in zip(
             batches,
             advantages,
+            masks,
             normalized.split([values.numel() for values in advantages]),
         ):
-            batch["advantages"] = part.view_as(values)
+            batch["advantages"] = part.view_as(values).masked_fill(~mask, 0.0)
 
     def _model_env_name(self, env_name: str | None) -> str | None:
         """Return ``env_name`` when ``actor.model.envs`` defines a profile for it."""
@@ -650,9 +663,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         pools: dict[tuple[Any, str | None], list[dict[str, Any]]] = {}
         # Env name -> (pool index, first row in the pool, rows).
         self._env_rows: dict[str | None, tuple[int, int, int]] = {}
+        has_valid_action_mask = any(
+            self.env_batches[spec.name].get("valid_action_mask") is not None
+            for spec in self._rollout_geometry.layout.specs
+        )
         for spec in self._rollout_geometry.layout.specs:
             batch = self.env_batches[spec.name]
             algorithm_cfg = self._env_algorithm_cfgs[spec.name]
+            if has_valid_action_mask and batch.get("valid_action_mask") is None:
+                ref = (
+                    batch["rewards"]
+                    if batch.get("rewards") is not None
+                    else batch["dones"][:-1]
+                )
+                batch["valid_action_mask"] = torch.ones_like(ref, dtype=torch.bool)
             if algorithm_cfg.loss_type == "opd":
                 target_steps = int(batch["advantages"].shape[0])
                 for key in [
@@ -664,6 +688,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     assert key in batch, f"OPD training requires {key}."
                     batch[key] = trim_nested_tensor_time_dim(
                         batch[key], target_steps, (key,)
+                    )
+                if batch.get("valid_action_mask") is not None:
+                    batch["valid_action_mask"] = trim_nested_tensor_time_dim(
+                        batch["valid_action_mask"], target_steps, ("valid_action_mask",)
                     )
             add_loss_weights(
                 batch,
@@ -965,12 +993,26 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             recomputed_logprobs - rollout_logprobs, self.cfg
         )
         loss_mask = batch.get("loss_mask", None)
+        valid_action_mask = batch.get("valid_action_mask", None)
         mask = None
         if loss_mask is not None:
-            mask = loss_mask.bool()
+            mask = loss_mask.to(device=log_ratio.device, dtype=torch.bool)
             while mask.ndim < log_ratio.ndim:
                 mask = mask.unsqueeze(-1)
             mask = mask.expand_as(log_ratio)
+        if (
+            valid_action_mask is not None
+            and self.cfg.algorithm.get("logprob_type", None) != "sequence_token_level"
+            and log_ratio.ndim >= 2
+            and valid_action_mask.shape == log_ratio.shape[:2]
+        ):
+            action_mask = valid_action_mask.to(
+                device=log_ratio.device, dtype=torch.bool
+            )
+            while action_mask.ndim < log_ratio.ndim:
+                action_mask = action_mask.unsqueeze(-1)
+            action_mask = action_mask.expand_as(log_ratio)
+            mask = action_mask if mask is None else (mask & action_mask)
         joint_log_ratio = (
             log_ratio if mask is None else log_ratio.masked_fill(~mask, 0)
         ).sum(dim=(-2, -1))
@@ -1224,6 +1266,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         prev_values = micro_batch.get("prev_values", None)
         loss_mask = micro_batch.get("loss_mask", None)
         loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
+        valid_action_mask = micro_batch.get("valid_action_mask", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
         kwargs: dict[str, Any] = (
@@ -1269,7 +1312,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
 
         if kl_probe is not None:
-            kl_probe.capture_reference(output_dict.pop("denoise_probe"), loss_mask)
+            kl_probe.capture_reference(
+                output_dict.pop("denoise_probe"),
+                loss_mask,
+                valid_action_mask=valid_action_mask,
+            )
 
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.GR00T,
@@ -1291,6 +1338,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             old_logprobs=prev_logprobs,
             advantages=advantages,
             loss_mask=loss_mask,
+            valid_action_mask=valid_action_mask,
             rollout_logprobs=rollout_logprobs,
             fast_path_zero_loss_mask=False,
             logprob_type=self.cfg.algorithm.logprob_type,
@@ -1335,6 +1383,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     loss_mask=entropy_mask,
                     action_dim=self.cfg.actor.model.get("action_dim", 7),
                     batch_size=output_dict["logprobs"].shape[0],
+                    valid_action_mask=(
+                        None if logprob_mask is not None else valid_action_mask
+                    ),
                 )
                 if self.cfg.algorithm.entropy_bonus > 0:
                     loss -= self.cfg.algorithm.entropy_bonus * entropy_loss

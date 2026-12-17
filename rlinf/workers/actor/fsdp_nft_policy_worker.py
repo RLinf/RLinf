@@ -483,6 +483,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             batch["loss_mask"],
             schedule=schedule,
             config=self.cfg.algorithm,
+            valid_action_mask=batch.get("valid_action_mask"),
         )
         metrics["actor/nft_tau"] = self._get_current_nft_tau()
         return loss, metrics

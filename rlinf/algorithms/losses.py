@@ -121,7 +121,9 @@ def compute_decoupled_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(pg_loss, dtype=torch.bool)
 
-    behav_weight = torch.exp(proximal_logprobs - old_logprobs)
+    behav_weight = torch.exp(
+        torch.where(loss_mask, proximal_logprobs - old_logprobs, 0.0)
+    )
     behav_mask = (
         (behav_weight <= behave_weight_threshold).logical_and(loss_mask)
         if behave_weight_threshold is not None
@@ -505,10 +507,13 @@ def compute_ppo_critic_loss(
         returns - value_pred_clipped, huber_delta
     )  # [bsz, ] | [bsz, chunk-step]
     value_loss = torch.max(value_loss_original, value_loss_clipped)
-    if loss_mask is None:
+    critic_mask = (
+        kwargs["critic_loss_mask"] if "critic_loss_mask" in kwargs else loss_mask
+    )
+    if critic_mask is None:
         agg_mask = torch.ones_like(value_loss, dtype=torch.bool)
     else:
-        agg_mask = loss_mask.to(device=value_loss.device, dtype=torch.bool)
+        agg_mask = critic_mask.to(device=value_loss.device, dtype=torch.bool)
         if agg_mask.shape != value_loss.shape:
             agg_mask = torch.broadcast_to(agg_mask, value_loss.shape)
     value_loss = _aggregate_loss(
@@ -520,7 +525,7 @@ def compute_ppo_critic_loss(
     # ``value_clip`` can never be true. Padded entries are excluded so the ratio
     # stays comparable with ``critic/value_loss`` and ``critic/explained_variance``.
     value_clip_indicator = ((values - prev_values).detach().abs() > value_clip).float()
-    if loss_mask is None:
+    if critic_mask is None:
         value_clip_ratio = value_clip_indicator.mean()
     else:
         value_clip_ratio = masked_mean(value_clip_indicator, agg_mask)
@@ -528,7 +533,7 @@ def compute_ppo_critic_loss(
     explained_variance_stats = compute_critic_explained_variance_stats(
         returns=returns,
         values=values,
-        loss_mask=loss_mask,
+        loss_mask=critic_mask,
     )
 
     # Compile metrics for logging

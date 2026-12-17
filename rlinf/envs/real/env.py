@@ -459,7 +459,7 @@ class RealWorldEnv(gym.Env):
 
             if (
                 self.auto_reset
-                and infos.get("end_action_chunk", False)
+                and np.asarray(infos.get("end_action_chunk", False), dtype=bool).any()
                 and (terminations | truncations).any()
             ):
                 # Only explicit stop requests cut a chunk short. Other policies
@@ -515,10 +515,13 @@ class RealWorldEnv(gym.Env):
             )
             if executed_steps is not None:
                 infos_list[-1]["valid_action_mask"] = valid_action_mask_from_counts(
-                    executed_steps, chunk_size
+                    [executed_steps] * self.num_envs, chunk_size
                 )
 
-        if self.auto_reset or self.ignore_terminations:
+        if executed_steps is not None:
+            chunk_terminations = raw_chunk_terminations.clone()
+            chunk_truncations = raw_chunk_truncations.clone()
+        elif self.auto_reset or self.ignore_terminations:
             chunk_terminations = torch.zeros_like(raw_chunk_terminations)
             chunk_terminations[:, -1] = past_terminations
 

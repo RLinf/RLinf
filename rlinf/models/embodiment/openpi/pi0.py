@@ -112,6 +112,7 @@ class Pi0(model.BaseModel):
         self.pcd = config.pcd
         self.embed_dtype = _str_to_dtype(config.dtype)
         self._config = config
+        self._vlm_frozen = False
 
         paligemma_config = gemma.get_config(config.paligemma_variant)
         action_expert_config = gemma.get_config(config.action_expert_variant)
@@ -973,11 +974,19 @@ class Pi0(model.BaseModel):
                 )
         return "prefix"
 
+    def train(self, mode: bool = True) -> Pi0:
+        """Keep the frozen vision encoder in evaluation mode during updates."""
+        super().train(mode)
+        if self._vlm_frozen:
+            self.img.eval()
+        return self
+
     def freeze_vlm(self, freeze_action_expert: bool = False) -> int:
         """Freeze PaliGemma (vision + LLM expert-0). Optionally freeze expert-1.
 
         OpenPI also puts the frozen paligemma trunk in ``eval()``.
         """
+        self._vlm_frozen = True
         self.img.eval()
         frozen = 0
         for module in self._vlm_modules(include_action_expert=freeze_action_expert):

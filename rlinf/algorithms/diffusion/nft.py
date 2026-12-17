@@ -147,6 +147,7 @@ def compute_nft_loss(
     *,
     schedule: torch.Tensor,
     config: DictConfig,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute NFT energies, the configured masked objective, and local metrics.
 
@@ -157,6 +158,7 @@ def compute_nft_loss(
         loss_mask: Valid items or action positions.
         schedule: Flow timesteps, including the terminal zero.
         config: The algorithm configuration with ``nft_*`` objective settings.
+        valid_action_mask: Optional executed-action mask of shape ``[B, chunk]``.
 
     Returns:
         The differentiable scalar loss and detached actor metrics.
@@ -169,6 +171,14 @@ def compute_nft_loss(
     x_t = forward_inputs["nft_xcur"][:, :chunk, ...]
     v_old = forward_inputs["nft_v"][:, :chunk, ...].detach()
     batch_size = x_t.shape[0]
+    action_mask: torch.Tensor | None = None
+    if valid_action_mask is not None:
+        action_mask = valid_action_mask.to(device=v_theta.device, dtype=torch.bool)
+        if action_mask.shape != (batch_size, chunk):
+            raise ValueError(
+                "valid_action_mask shape must match [batch_size, chunk], "
+                f"got {tuple(action_mask.shape)} vs {(batch_size, chunk)}."
+            )
     delta_v, v_pos, v_neg = _compute_delta_v_candidates(v_theta, v_old, config=config)
     t_bc, dt_bc, sigma_i, std_t_det = _build_schedule_params(
         schedule, step_indices, forward_inputs["nft_noise_level"], x_t
@@ -189,6 +199,7 @@ def compute_nft_loss(
         "noise_level": noise_level,
         "target": target,
         "gather_type": gather_type,
+        "valid_action_mask": action_mask,
     }
     w_pos = _compute_nft_weight(**weight_kwargs, pred=pred_pos, sample_type="pos")
     w_neg = _compute_nft_weight(**weight_kwargs, pred=pred_neg, sample_type="neg")
@@ -197,13 +208,21 @@ def compute_nft_loss(
         (pred_pos - target) ** 2 * w_pos,
         gather_type,
         energy_reduction,
+        valid_action_mask=action_mask,
     )
     e_neg = _reduce_nft_tensor(
         (pred_neg - target) ** 2 * w_neg,
         gather_type,
         energy_reduction,
+        valid_action_mask=action_mask,
     )
     loss_mask = _align_nft_signal(loss_mask, e_pos, batch_size)
+    if action_mask is not None:
+        mask_bool = loss_mask.to(device=action_mask.device, dtype=torch.bool)
+        if gather_type == "action_level":
+            loss_mask = mask_bool & action_mask
+        else:
+            loss_mask = mask_bool & action_mask.any(dim=1)
     advantages = _align_nft_signal(advantages, e_pos, batch_size)
     advantages = _postprocess_advantages(advantages, config=config)
     delta_e = e_pos - e_neg
@@ -229,6 +248,7 @@ def compute_nft_loss(
             gather_type=gather_type,
             energy_reduction=energy_reduction,
             clip_ratio=float(clip_ratio),
+            valid_action_mask=action_mask,
         )
     loss, clip_loss_frac = _aggregate_nft_loss(
         e_pos,
@@ -241,7 +261,12 @@ def compute_nft_loss(
         e_neg_clip=e_neg_clip,
     )
     with torch.no_grad():
-        delta_v_norm = _reduce_nft_tensor(delta_v, gather_type, "norm")
+        delta_v_norm = _reduce_nft_tensor(
+            delta_v,
+            gather_type,
+            "norm",
+            valid_action_mask=action_mask,
+        )
         delta_v_norm = delta_v_norm.mean().item()
         metrics_data = {
             "actor/nft_loss": loss.item(),
@@ -279,16 +304,39 @@ def _compute_nft_clipped_energies(
     gather_type: str,
     energy_reduction: str,
     clip_ratio: float,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, float]:
     """Compute clipped candidate energies for the NFT MSE objective."""
     delta_norm = _reduce_nft_tensor(
-        delta_v, gather_type, "norm", keepdim=True
+        delta_v,
+        gather_type,
+        "norm",
+        keepdim=True,
+        valid_action_mask=valid_action_mask,
     ).clamp_min(1e-8)
-    old_norm = _reduce_nft_tensor(v_old, gather_type, "norm", keepdim=True).clamp_min(
-        1e-8
-    )
+    old_norm = _reduce_nft_tensor(
+        v_old,
+        gather_type,
+        "norm",
+        keepdim=True,
+        valid_action_mask=valid_action_mask,
+    ).clamp_min(1e-8)
     clip_coef = (clip_ratio * old_norm / delta_norm).clamp(max=1.0)
-    clip_frac = (clip_coef < 1.0).float().mean().item()
+    clipped = (clip_coef < 1.0).float()
+    if valid_action_mask is not None:
+        if gather_type == "action_level":
+            clip_mask = valid_action_mask.reshape(
+                valid_action_mask.shape[0],
+                valid_action_mask.shape[1],
+                *([1] * (clipped.ndim - 2)),
+            )
+        else:
+            clip_mask = valid_action_mask.any(dim=1).reshape(
+                valid_action_mask.shape[0], *([1] * (clipped.ndim - 1))
+            )
+        clip_frac = masked_mean(clipped, clip_mask).item()
+    else:
+        clip_frac = clipped.mean().item()
     delta_v_clip = torch.where(
         clip_coef < 1.0,
         (delta_v * clip_coef).detach(),
@@ -319,11 +367,13 @@ def _compute_nft_clipped_energies(
         (pred_pos_clip - target) ** 2 * w_pos,
         gather_type,
         energy_reduction,
+        valid_action_mask=valid_action_mask,
     )
     e_neg_clip = _reduce_nft_tensor(
         (pred_neg_clip - target) ** 2 * w_neg,
         gather_type,
         energy_reduction,
+        valid_action_mask=valid_action_mask,
     )
     return e_pos_clip, e_neg_clip, clip_frac
 
@@ -431,10 +481,28 @@ def _reduce_nft_tensor(
     reduction: str,
     *,
     keepdim: bool = False,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
     reduce_dims = _get_nft_reduce_dims(gather_type, tensor.ndim)
     if not reduce_dims:
         return tensor.abs() if reduction == "norm" else tensor
+    if valid_action_mask is not None and gather_type == "chunk_level":
+        mask = valid_action_mask.to(device=tensor.device, dtype=torch.bool)
+        while mask.ndim < tensor.ndim:
+            mask = mask.unsqueeze(-1)
+        masked = tensor.masked_fill(~mask, 0.0)
+        if reduction == "sum":
+            return masked.sum(dim=reduce_dims, keepdim=keepdim)
+        if reduction == "mean":
+            denom = (
+                mask.expand_as(tensor)
+                .sum(dim=reduce_dims, keepdim=keepdim)
+                .clamp_min(1)
+            )
+            return masked.sum(dim=reduce_dims, keepdim=keepdim) / denom
+        if reduction == "norm":
+            return torch.linalg.vector_norm(masked, dim=reduce_dims, keepdim=keepdim)
+        raise ValueError(f"Unsupported NFT reduction: {reduction}")
     if reduction == "sum":
         return tensor.sum(dim=reduce_dims, keepdim=keepdim)
     if reduction == "mean":
@@ -513,6 +581,7 @@ def _compute_nft_weight(
     config: DictConfig,
     pred: torch.Tensor,
     sample_type: str,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | float:
     """Compute per-element multiplicative weight for NFT energy.
 
@@ -560,6 +629,7 @@ def _compute_nft_weight(
                 gather_type,
                 "mean",
                 keepdim=True,
+                valid_action_mask=valid_action_mask,
             )
             w = w.clamp(min=1e-5).to(pred.dtype)
         weight /= w

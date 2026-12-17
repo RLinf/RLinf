@@ -75,7 +75,10 @@ class UpdateKLProbe:
         return self._remaining > 0
 
     def capture_reference(
-        self, stats: dict[str, Any], loss_mask: torch.Tensor | None
+        self,
+        stats: dict[str, Any],
+        loss_mask: torch.Tensor | None,
+        valid_action_mask: torch.Tensor | None = None,
     ) -> None:
         """Record reference statistics from a microbatch in the first update."""
         count = min(self._remaining, stats["denoise_mean"].size(0))
@@ -83,6 +86,18 @@ class UpdateKLProbe:
         mean = stats["denoise_mean"][:count]
         std = stats["denoise_std"][:count]
         stochastic = std > 0
+        if valid_action_mask is not None:
+            action_mask = valid_action_mask[:count].to(
+                device=stochastic.device, dtype=torch.bool
+            )
+            if action_mask.shape != stochastic.shape[:2]:
+                raise ValueError(
+                    "valid_action_mask shape must match [batch, action_chunk], "
+                    f"got {tuple(action_mask.shape)} vs {tuple(stochastic.shape[:2])}."
+                )
+            while action_mask.ndim < stochastic.ndim:
+                action_mask = action_mask.unsqueeze(-1)
+            stochastic = stochastic & action_mask
         valid = stochastic.flatten(1).any(dim=1)
         if loss_mask is not None:
             valid &= loss_mask[:count].reshape(count).to(valid)

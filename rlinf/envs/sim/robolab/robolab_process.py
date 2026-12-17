@@ -327,12 +327,6 @@ class RoboLabProcess:
         if self.enable_subtask:
             episode["score"] = self.score.copy()
         if did_auto_reset:
-            rewards[newly_finished, :] = 0.0
-            rewards[newly_finished, -1] = self.success[newly_finished]
-            terminations[newly_finished, :] = False
-            truncations[newly_finished, :] = False
-            terminations[newly_finished, -1] = self.success[newly_finished].astype(bool)
-            truncations[newly_finished, -1] = ~self.success[newly_finished].astype(bool)
             self._reset_selected(np.flatnonzero(newly_finished).tolist())
         elif self.finished.all():
             self._finish_episode()

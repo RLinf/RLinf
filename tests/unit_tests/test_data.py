@@ -2057,13 +2057,13 @@ def test_trajectory_step_owns_intervention_and_transition_conversion():
 
 
 @pytest.mark.parametrize("collect_prev_infos", [False, True])
-def test_trajectory_step_preserves_gate_features_with_executed_action_mask(
+def test_trajectory_step_preserves_gate_features_with_valid_action_mask(
     collect_prev_infos,
 ):
     sources = [TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), 2)]
     actions = torch.ones(2, 3, 4)
     logprobs = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
-    executed_mask = torch.tensor([[True, False, False], [True, True, False]])
+    valid_action_mask = torch.tensor([[True, False, False], [True, True, False]])
     phase_features = torch.ones(2, 1, 6)
     policy = PolicyPart(
         sources=sources,
@@ -2074,7 +2074,7 @@ def test_trajectory_step_preserves_gate_features_with_executed_action_mask(
         sources=sources,
         transition=EnvTransition(
             rewards=torch.ones(2, 3),
-            executed_mask=executed_mask,
+            valid_action_mask=valid_action_mask,
             trajectory_infos={"rlt_gate_phase_features": phase_features},
         ),
     )
@@ -2094,16 +2094,19 @@ def test_trajectory_step_preserves_gate_features_with_executed_action_mask(
         step.trajectory_infos["rlt_gate_phase_features"], phase_features
     )
     assert "rlt_gate_phase_features" not in step.forward_inputs
+    assert "valid_action_mask" not in step.forward_inputs
+    torch.testing.assert_close(step.valid_action_mask, valid_action_mask)
     trajectory = Trajectory.from_steps([step])
     torch.testing.assert_close(
         trajectory.split([1, 1])[1].trajectory_infos["rlt_gate_phase_features"],
         phase_features[None, 1:2],
     )
-    torch.testing.assert_close(step.forward_inputs["executed_mask"], executed_mask)
+    torch.testing.assert_close(
+        trajectory.split([1, 1])[1].valid_action_mask,
+        valid_action_mask[None, 1:2],
+    )
     if collect_prev_infos:
-        torch.testing.assert_close(
-            step.prev_logprobs, logprobs.masked_fill(~executed_mask.unsqueeze(-1), 0)
-        )
+        torch.testing.assert_close(step.prev_logprobs, logprobs)
     else:
         assert step.prev_logprobs is None
     torch.testing.assert_close(policy.output.prev_logprobs, logprobs)
@@ -3158,6 +3161,22 @@ def test_online_lerobot_finishes_recorded_frames_on_an_idle_terminal(only_succes
     assert bool(episode[-1]["done"])
     assert bool(episode[-1]["is_success"])
 
+    # valid_action_mask requires at least as many observations as executed steps.
+    with pytest.raises(ValueError, match="one observation per executed chunk step"):
+        accumulator_multi = LeRobotEpisodeAccumulator(
+            num_envs=1, num_action_chunks=4, action_dim=1
+        )
+        accumulator_multi.append_chunk_episode_data(
+            policy_output=None,
+            chunk_actions=torch.zeros(1, 4, 1),
+            initial_observation={"states": torch.zeros(1, 1)},
+            obs_list=[{"states": torch.ones(1, 1)}],
+            terminations=torch.tensor([[False, True, False, False]]),
+            truncations=torch.zeros(1, 4, dtype=torch.bool),
+            infos_list=[{}],
+            valid_action_mask=torch.tensor([[True, True, False, False]]),
+        )
+
 
 def test_dagger_sync_receive_waits_for_delayed_and_empty_shards(monkeypatch):
     from rlinf.workers.actor.fsdp_dagger_policy_worker import EmbodiedDAGGERFSDPPolicy
@@ -3246,16 +3265,23 @@ def test_lerobot_frame_records_executed_action(executed, expected):
 
 
 @pytest.mark.parametrize(
-    "pre_record, boundary_reward", [(False, True), (False, False), (True, False)]
+    "pre_record, per_step_obs", [(False, True), (False, False), (True, True)]
 )
 def test_collect_episode_exports_only_executed_steps(
-    tmp_path, pre_record, boundary_reward
+    tmp_path, pre_record, per_step_obs
 ):
     actions = np.arange(10, 51, 10).reshape(1, 5, 1).repeat(2, axis=0)
     mask = np.array([[True, True, False, False, False], [True] * 5])
-    dones = np.zeros_like(mask)
-    dones[:, -1] = True
-    infos = [{} for _ in range(5)]
+    dones = np.array(
+        [
+            [False, True, False, False, False],
+            [False, False, False, False, True],
+        ]
+    )
+    rewards = np.array([[0, 1, 0, 0, 0], [0, 1, 2, 3, 4]], dtype=np.float32)
+    full_obs = [actions[:, i] for i in range(4)] + [np.array([[101], [102]])]
+    obs = full_obs if per_step_obs else [full_obs[-1]]
+    infos = [{} for _ in obs]
     infos[-1] = {
         "valid_action_mask": mask,
         "final_observation": np.array([[20], [50]]),
@@ -3266,13 +3292,11 @@ def test_collect_episode_exports_only_executed_steps(
             "intervene_flag": mask.copy(),
         },
     }
-    obs = [actions[:, i] for i in range(4)] + [np.array([[101], [102]])]
     env = SimpleNamespace(
-        rewards_at_chunk_end=boundary_reward,
         reset=lambda **kwargs: (np.zeros((2, 1)), {}),
         chunk_step=lambda _: (
             obs,
-            np.array([[0, 0, 0, 0, 1], [0, 1, 2, 3, 4]], dtype=np.float32),
+            rewards,
             dones,
             np.zeros_like(mask),
             infos,
@@ -3285,8 +3309,14 @@ def test_collect_episode_exports_only_executed_steps(
         collector.chunk_step(actions)
     collector.close()
 
-    for env_idx, expected_actions in enumerate(
+    expected_per_env = (
         ([10] if pre_record else [10, 20], [10, 20, 30, 40, 50])
+        if per_step_obs
+        else ([20], [50])
+    )
+    expected_last_rewards = (1.0, 4.0) if per_step_obs else (1.0, 10.0)
+    for env_idx, (expected_actions, expected_reward) in enumerate(
+        zip(expected_per_env, expected_last_rewards)
     ):
         files = sorted(tmp_path.rglob(f"*_env_{env_idx}_*.pkl"))
         assert len(files) == 2
@@ -3299,9 +3329,7 @@ def test_collect_episode_exports_only_executed_steps(
             )
             if not (env_idx == 0 and pre_record):
                 assert episode["terminated"][-1]
-                assert episode["rewards"][-1] == (
-                    int(boundary_reward) if env_idx == 0 else 4
-                )
+                assert episode["rewards"][-1] == pytest.approx(expected_reward)
                 assert (
                     episode["infos"][-1]["intervene_action"].item()
                     == expected_actions[-1]
@@ -5744,7 +5772,7 @@ def test_decoupled_rollout_and_eval_bucket_different_action_widths():
     ]
 
 
-def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
+def test_env_interact_step_forwards_valid_action_mask_uniformly():
     from rlinf.workers.env.env_worker import EnvWorker
 
     def _run(
@@ -5819,34 +5847,32 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
     mask = torch.tensor(
         [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
     )
-    # 1. valid_action_mask never promotes into executed_mask, so 2D logprobs do not crash
-    # and online LeRobot still receives valid_action_mask in chunk_step_payload.
+    # 1. valid_action_mask forwards to EnvTransition, TrajectoryStep, and online LeRobot
+    # without mutating 2D logprobs during trajectory assembly.
     out_oft, payload_oft, step_oft = _run(
         "openvla_oft",
         {"valid_action_mask": mask},
         torch.full((2, 28), -1.0),
         enable_online_lerobot=True,
     )
-    assert out_oft.transition.executed_mask is None
+    assert torch.equal(out_oft.transition.valid_action_mask, mask)
+    assert torch.equal(step_oft.valid_action_mask, mask)
     assert torch.equal(payload_oft["valid_action_mask"], mask)
     assert step_oft.prev_logprobs.sum().item() == -56.0
 
-    # 2. valid_action_mask also leaves 3D logprobs untouched.
-    out_3d, _, step_3d = _run(
-        "gr00t", {"valid_action_mask": mask}, torch.full((2, 4, 7), -1.0)
-    )
-    assert out_3d.transition.executed_mask is None
-    assert step_3d.prev_logprobs[0].sum().item() == -28.0
+    # 2. 3D logprob models (including gr00t and psi0) share the same unified path;
+    # logprob masking is deferred to preprocess_loss_inputs().
+    for model_type in ("gr00t", "psi0"):
+        out_3d, _, step_3d = _run(
+            model_type, {"valid_action_mask": mask}, torch.full((2, 4, 7), -1.0)
+        )
+        assert torch.equal(out_3d.transition.valid_action_mask, mask)
+        assert torch.equal(step_3d.valid_action_mask, mask)
+        assert "valid_action_mask" not in step_3d.forward_inputs
+        assert step_3d.prev_logprobs[0].sum().item() == -28.0
+        assert step_3d.prev_logprobs[1].sum().item() == -28.0
 
-    # 3. Explicit executed_mask (e.g., SimpleEnv + Psi0) still passes through unchanged.
-    out_psi0, _, step_psi0 = _run(
-        "psi0", {"executed_mask": mask}, torch.full((2, 4, 7), -1.0)
-    )
-    assert torch.equal(out_psi0.transition.executed_mask, mask)
-    assert step_psi0.prev_logprobs[0].sum().item() == -14.0
-    assert step_psi0.prev_logprobs[1].sum().item() == -28.0
-
-    # 4. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
+    # 3. Heterogeneous model.envs.<name>.action_dim overrides the shared model action_dim.
     het_worker = object.__new__(EnvWorker)
     het_worker.model_cfg = OmegaConf.create(
         {
@@ -5859,7 +5885,7 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
     assert het_worker._env_action_dim("robodojo") == 14
     assert het_worker._env_action_dim("other") == 14
     assert het_worker._env_action_dim(None) == 14
-    out_het, _, _ = _run(
+    out_het, _, step_het = _run(
         "openpi",
         {"valid_action_mask": mask},
         torch.full((2, 4, 7), -1.0),
@@ -5867,7 +5893,110 @@ def test_env_interact_step_separates_valid_action_mask_from_executed_mask():
         model_action_dim=14,
         model_envs={"libero": {"action_dim": 7}},
     )
-    assert out_het.transition.executed_mask is None
+    assert torch.equal(out_het.transition.valid_action_mask, mask)
+    assert torch.equal(step_het.valid_action_mask, mask)
+
+
+def test_env_transition_and_trajectory_align_mid_chunk_bootstrap_and_valid_mask():
+    # Mid-chunk termination (slot 1 of 4) and mid-chunk truncation (slot 2 of 4).
+    transition = EnvTransition(
+        rewards=torch.tensor(
+            [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.5, 0.0]], dtype=torch.float32
+        ),
+        dones=torch.tensor([[False, True, False, False], [False, False, True, False]]),
+        terminations=torch.tensor(
+            [[False, True, False, False], [False, False, False, False]]
+        ),
+        truncations=torch.tensor(
+            [[False, False, False, False], [False, False, True, False]]
+        ),
+        valid_action_mask=torch.tensor(
+            [[True, True, False, False], [True, True, True, False]]
+        ),
+    )
+    bootstrap = torch.tensor([[2.0], [4.0]])
+
+    # bootstrap_type="always" bootstraps both envs on their respective finishing slots.
+    always_rewards = transition.compute_rewards(
+        bootstrap_values=bootstrap,
+        env_reward_weight=1.0,
+        reward_weight=1.0,
+        reward_scale=1.0,
+        auto_reset=True,
+        bootstrap_type="always",
+        gamma=0.5,
+    )
+    torch.testing.assert_close(
+        always_rewards,
+        torch.tensor([[0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.5, 0.0]]),
+    )
+
+    # bootstrap_type="standard" bootstraps only the truncated env on slot 2.
+    standard_rewards = transition.compute_rewards(
+        bootstrap_values=bootstrap,
+        env_reward_weight=1.0,
+        reward_weight=1.0,
+        reward_scale=1.0,
+        auto_reset=True,
+        bootstrap_type="standard",
+        gamma=0.5,
+    )
+    torch.testing.assert_close(
+        standard_rewards,
+        torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.5, 0.0]]),
+    )
+
+    # Partial valid_action_mask fills missing fragments/steps/trajectories with all-True.
+    full_transition = EnvTransition(
+        rewards=torch.zeros(1, 4),
+        dones=torch.zeros(1, 4, dtype=torch.bool),
+        terminations=torch.zeros(1, 4, dtype=torch.bool),
+        truncations=torch.zeros(1, 4, dtype=torch.bool),
+        valid_action_mask=None,
+    )
+    merged = EnvTransition.merge([full_transition, transition.split([1, 1])[0]])
+    assert merged.valid_action_mask.tolist() == [
+        [True, True, True, True],
+        [True, True, False, False],
+    ]
+
+    step0 = TrajectoryStep(
+        actions=torch.zeros(2, 4),
+        rewards=always_rewards,
+        dones=transition.dones,
+        initial_dones=torch.zeros(2, 4, dtype=torch.bool),
+        valid_action_mask=transition.valid_action_mask,
+    )
+    step1 = TrajectoryStep(
+        actions=torch.zeros(2, 4),
+        rewards=torch.zeros(2, 4),
+        dones=torch.zeros(2, 4, dtype=torch.bool),
+        valid_action_mask=None,
+    )
+    traj_masked = Trajectory.from_steps([step0, step1])
+    assert traj_masked.valid_action_mask.shape == (2, 2, 4)
+    assert traj_masked.valid_action_mask[1].all()
+
+    traj_unmasked = Trajectory.from_steps(
+        [
+            TrajectoryStep(
+                actions=torch.zeros(1, 4),
+                rewards=torch.zeros(1, 4),
+                dones=torch.zeros(1, 4, dtype=torch.bool),
+                initial_dones=torch.zeros(1, 4, dtype=torch.bool),
+            ),
+            TrajectoryStep(
+                actions=torch.zeros(1, 4),
+                rewards=torch.zeros(1, 4),
+                dones=torch.zeros(1, 4, dtype=torch.bool),
+            ),
+        ]
+    )
+    assert traj_unmasked.valid_action_mask is None
+    batch = Trajectory.to_batch([traj_unmasked, traj_masked])
+    assert batch["valid_action_mask"].shape == (2, 3, 4)
+    assert batch["valid_action_mask"][:, 0].all()
+    assert torch.equal(batch["valid_action_mask"][:, 1:], traj_masked.valid_action_mask)
 
 
 def test_eval_receives_envs_with_different_policy_fields_separately():

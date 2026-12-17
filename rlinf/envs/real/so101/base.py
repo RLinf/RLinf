@@ -341,17 +341,18 @@ class SO101Env(gym.Env):
     def hold_for_takeover(self) -> None:
         """Hold the measured follower pose while the leader moves into position."""
         state = self._arm.get_state()
-        grip = state.gripper_position
+        grip = np.asarray(state.gripper_position, dtype=np.float32).reshape(1)
         pose = np.concatenate((state.arm_joint_position, grip)).astype(np.float32)
-        if not self.action_space.contains(pose):
+        if pose.shape != self.action_space.shape or not np.all(np.isfinite(pose)):
             raise RuntimeError(
-                f"Cannot align to an invalid SO-101 follower pose: {pose}"
+                f"Cannot align to a non-finite SO-101 follower pose: {pose}"
             )
-        sent = self._send_target(state.arm_joint_position, float(grip[0]))
+        opening = float(np.clip(grip[0], 0.0, 1.0))
+        sent = self._send_target(state.arm_joint_position, opening)
         if sent is None:
             raise RuntimeError("SO-101 follower did not accept the takeover hold")
         self._joints = sent
-        self._gripper_position = grip
+        self._gripper_position = np.array([opening], dtype=np.float32)
 
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Execute one step.
