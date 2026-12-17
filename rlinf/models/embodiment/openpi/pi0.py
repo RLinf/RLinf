@@ -895,6 +895,39 @@ class Pi0(model.BaseModel):
             "rlt_loss": rlt_loss,
         }
 
+    def resolve_lora_scope(self, scope: str):
+        """Return a PEFT LoRA target spec for OpenPI's dual-expert layout.
+
+        Supported scopes:
+            - ``"llm"``: adapt PaliGemma language-model attention projections
+              (expert 0) while freezing SigLIP and expert-0 base weights and
+              keeping the full action expert trainable.
+            - ``"action_expert"``: adapt action-expert attention and action/time
+              projections (expert 1) while freezing all base weights.
+        """
+        from rlinf.models import LoraScope
+
+        if scope == "llm":
+            return LoraScope(
+                target_modules=r"^llm\.layers\.\d+\.attn\.(q_proj|k_proj|v_proj|o_proj)\.0$",
+                inject_in_place=True,
+                freeze_fn=lambda m: m.freeze_vlm(freeze_action_expert=False),
+            )
+        if scope == "action_expert":
+            return LoraScope(
+                target_modules=(
+                    r"^(llm\.layers\.\d+\.attn\.(q_proj|k_proj|v_proj|o_proj)\.1"
+                    r"|action_in_proj|action_out_proj|time_mlp_in|time_mlp_out"
+                    r"|state_proj|action_time_mlp_in|action_time_mlp_out)$"
+                ),
+                inject_in_place=True,
+                freeze_fn=lambda m: m.freeze_vlm(freeze_action_expert=True),
+            )
+        raise ValueError(
+            "Unsupported OpenPI lora_target_scope: "
+            f"{scope!r}; expected one of ('all_linear', 'llm', 'action_expert')."
+        )
+
     def freeze_vlm(self, freeze_action_expert: bool = False) -> int:
         """Freeze PaliGemma (vision + LLM expert-0). Optionally freeze expert-1.
 

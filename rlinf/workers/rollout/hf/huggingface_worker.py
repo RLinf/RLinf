@@ -46,7 +46,7 @@ from rlinf.data.schema.embodied_types import (
 )
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
-from rlinf.models import get_model
+from rlinf.models import get_model, merge_model_lora
 from rlinf.models.embodiment.base_policy import BasePolicy
 from rlinf.scheduler import (
     Channel,
@@ -238,8 +238,23 @@ class MultiStepRolloutWorker(Worker):
             )
 
         if self.cfg.runner.get("ckpt_path", None):
-            model_dict = torch.load(self.cfg.runner.ckpt_path)
+            model_dict = torch.load(
+                self.cfg.runner.ckpt_path, map_location="cpu", weights_only=False
+            )
             self.hf_model.load_state_dict(model_dict)
+            if rollout_model_config.get("merge_lora_for_eval", False) and (
+                rollout_model_config.get("lora_path", None) is None
+            ):
+                self.hf_model = merge_model_lora(self.hf_model, freeze=True)
+        elif (
+            self.only_eval
+            and rollout_model_config.get("merge_lora_for_eval", False)
+            and rollout_model_config.get("lora_path", None) is None
+        ):
+            raise ValueError(
+                "Expected rollout.model.lora_path or runner.ckpt_path when "
+                "rollout.model.merge_lora_for_eval=True, but neither was set."
+            )
 
         if isinstance(self.hf_model, BasePolicy):
             self.hf_model.prepare_for_inference(

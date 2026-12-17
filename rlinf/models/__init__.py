@@ -14,6 +14,7 @@
 
 import copy
 import os
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from omegaconf import DictConfig, open_dict
@@ -527,6 +528,74 @@ def _register_builtin_models():
 _register_builtin_models()
 
 
+@dataclass(frozen=True)
+class LoraScope:
+    """Model-owned PEFT LoRA target specification for ``lora_target_scope``."""
+
+    target_modules: str | list[str]
+    exclude_modules: str | list[str] | None = None
+    inject_in_place: bool = True
+    freeze_fn: Callable[[object], None] | None = None
+
+
+def _align_injected_lora_dtypes(model) -> None:
+    """Cast each injected PEFT adapter's parameters to match its base layer."""
+    from peft.tuners.lora import LoraLayer
+
+    for module in model.modules():
+        if not isinstance(module, LoraLayer):
+            continue
+        base_layer = module.get_base_layer()
+        base_weight = getattr(base_layer, "weight", None)
+        if base_weight is None:
+            continue
+        target_dtype = base_weight.dtype
+        for name, param in module.named_parameters(recurse=True):
+            if "lora_" in name and param.dtype != target_dtype:
+                param.data = param.data.to(dtype=target_dtype)
+
+
+def merge_model_lora(model, *, freeze: bool = False):
+    """Merge and unload PEFT LoRA adapters from a wrapped or in-place model.
+
+    Supports both ``PeftModel`` wrappers and models modified in place with
+    ``peft.inject_adapter_in_model``.
+
+    Args:
+        model: Model carrying one or more PEFT LoRA adapters.
+        freeze: When ``True``, freeze all parameters and switch to ``eval()``.
+
+    Returns:
+        Model with LoRA weights folded into base layers and adapter modules
+        removed.
+    """
+    from peft import PeftModel
+    from peft.tuners.lora import LoraLayer
+
+    if isinstance(model, PeftModel):
+        merged = model.merge_and_unload(safe_merge=True)
+    else:
+        targets: list[tuple[object, str, LoraLayer]] = []
+        for parent in model.modules():
+            for child_name, child in list(parent.named_children()):
+                if isinstance(child, LoraLayer):
+                    targets.append((parent, child_name, child))
+        if not targets:
+            raise ValueError(
+                "Expected a PEFT adapter or injected LoraLayer to merge, "
+                f"but found none on {type(model).__name__}."
+            )
+        for parent, child_name, child in targets:
+            child.merge(safe_merge=True)
+            setattr(parent, child_name, child.get_base_layer())
+        merged = model
+
+    if freeze:
+        merged.requires_grad_(False)
+        merged.eval()
+    return merged
+
+
 def merge_lora(model, path: str, scale: float):
     """Fold a saved LoRA adapter, scaled by ``scale``, into ``model``'s weights.
 
@@ -590,6 +659,12 @@ def get_model(cfg: DictConfig):
             model, resolve_model_path(adapter.path), adapter.get("scale", 1.0)
         )
 
+    merge_lora_for_eval = bool(model_cfg.get("merge_lora_for_eval", False))
+    if merge_lora_for_eval and not model_cfg.is_lora:
+        raise ValueError(
+            "Expected is_lora=True when merge_lora_for_eval=True, got is_lora=False."
+        )
+
     if model_cfg.is_lora:
         from peft import (
             LoraConfig,
@@ -600,8 +675,9 @@ def get_model(cfg: DictConfig):
 
         if not hasattr(model_cfg, "lora_path") or model_cfg.lora_path is None:
             target_scope = model_cfg.get("lora_target_scope")
+            lora_scope: LoraScope | None = None
             if target_scope is None:
-                target_modules = [
+                target_modules: str | list[str] = [
                     "proj",
                     "qkv",
                     "fc1",
@@ -619,34 +695,76 @@ def get_model(cfg: DictConfig):
                     "down_proj",
                     "lm_head",  # llm
                 ]
-            elif str(target_scope).lower().replace("-", "_") == "all_linear":
-                target_modules = "all-linear"
             else:
-                raise ValueError(f"Unsupported lora_target_scope: {target_scope!r}")
-            lora_config = LoraConfig(
-                r=model_cfg.lora_rank,
-                lora_alpha=model_cfg.lora_rank,
-                lora_dropout=0.0,
-                target_modules=target_modules,
-                init_lora_weights="gaussian",
-            )
-            if target_modules == "all-linear":
-                for param in model.parameters():
-                    param.requires_grad_(False)
-                model = inject_adapter_in_model(lora_config, model)
-            elif SupportedModel(model_type) == SupportedModel.CFG_MODEL:
-                module_to_lora = model.paligemma_with_expert.paligemma
-                module_to_lora = get_peft_model(module_to_lora, lora_config)
-                tag_vlm_subtree(model, False)
-                tag_vlm_subtree(module_to_lora, True)
-                model.paligemma_with_expert.paligemma = module_to_lora
+                normalized_scope = str(target_scope).lower().replace("-", "_")
+                if normalized_scope == "all_linear":
+                    lora_scope = LoraScope(
+                        target_modules="all-linear",
+                        inject_in_place=True,
+                    )
+                else:
+                    resolver = getattr(model, "resolve_lora_scope", None)
+                    if resolver is None:
+                        raise ValueError(
+                            f"Unsupported lora_target_scope: {target_scope!r}"
+                        )
+                    lora_scope = resolver(normalized_scope)
+
+            if lora_scope is not None:
+                lora_config = LoraConfig(
+                    r=model_cfg.lora_rank,
+                    lora_alpha=model_cfg.lora_rank,
+                    lora_dropout=0.0,
+                    target_modules=lora_scope.target_modules,
+                    exclude_modules=lora_scope.exclude_modules,
+                    init_lora_weights="gaussian",
+                )
+                if lora_scope.freeze_fn is not None:
+                    lora_scope.freeze_fn(model)
+                    preserved_trainable = {
+                        name
+                        for name, param in model.named_parameters()
+                        if param.requires_grad
+                    }
+                else:
+                    preserved_trainable = set()
+                    if lora_scope.inject_in_place:
+                        for param in model.parameters():
+                            param.requires_grad_(False)
+                if lora_scope.inject_in_place:
+                    model = inject_adapter_in_model(lora_config, model)
+                    if preserved_trainable:
+                        for name, param in model.named_parameters():
+                            if name in preserved_trainable:
+                                param.requires_grad_(True)
+                    _align_injected_lora_dtypes(model)
+                else:
+                    model = get_peft_model(model, lora_config)
             else:
-                model = get_peft_model(model, lora_config)
+                lora_config = LoraConfig(
+                    r=model_cfg.lora_rank,
+                    lora_alpha=model_cfg.lora_rank,
+                    lora_dropout=0.0,
+                    target_modules=target_modules,
+                    init_lora_weights="gaussian",
+                )
+                if SupportedModel(model_type) == SupportedModel.CFG_MODEL:
+                    module_to_lora = model.paligemma_with_expert.paligemma
+                    module_to_lora = get_peft_model(module_to_lora, lora_config)
+                    tag_vlm_subtree(model, False)
+                    tag_vlm_subtree(module_to_lora, True)
+                    model.paligemma_with_expert.paligemma = module_to_lora
+                else:
+                    model = get_peft_model(model, lora_config)
         else:
             lora_path = resolve_model_path(model_cfg.lora_path)
             model = PeftModel.from_pretrained(model, lora_path, is_trainable=True)
+            if merge_lora_for_eval:
+                model = merge_model_lora(model, freeze=True)
 
-        if hasattr(model, "value_head"):
+        if hasattr(model, "value_head") and not (
+            merge_lora_for_eval and getattr(model_cfg, "lora_path", None) is not None
+        ):
             for param in model.value_head.parameters():
                 param.requires_grad = True
 
