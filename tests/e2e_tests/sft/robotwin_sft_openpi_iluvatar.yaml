@@ -1,6 +1,4 @@
-# One-step OpenPI π0.5 SFT config for a CoreX node with the vendor CoreX PyTorch.
-# GitHub-hosted CI has no CoreX runner, so stage the dataset and checkpoint at
-# the paths below on that node, then run:
+# One-step OpenPI π0.5 SFT config for Iluvatar CoreX CI runners (2x MR-V100 32 GB):
 #   rlinf train tests/e2e_tests/sft/robotwin_sft_openpi_iluvatar.yaml
 defaults:
   - model/pi0_5@actor.model
@@ -46,7 +44,7 @@ actor:
   seed: 0
 
   model:
-    precision: fp32
+    precision: bf16
     model_path: "/workspace/dataset/pi05_aloha_robotwin"
     num_action_chunks: 50
     action_dim: 14
@@ -74,7 +72,7 @@ actor:
 
   fsdp_config:
     strategy: "fsdp"
-    sharding_strategy: "full_shard"
+    sharding_strategy: "no_shard"
     use_orig_params: True
     gradient_checkpointing: True
     gradient_checkpointing_use_reentrant: False
