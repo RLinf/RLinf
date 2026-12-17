@@ -184,8 +184,10 @@ actor:
     lr: 5.0e-7
     clip_grad: 0.5
   fsdp_config:
-    # Trade spare B300 VRAM + 3.2 TB free host RAM for ~40% less backward recompute
-    # while keeping peak GPU memory safely below 275 GiB on 3-camera RoboDojo seqs.
-    gradient_checkpointing_ratio: 0.6
-    activation_cpu_offload_gpu_limit_gb: 120.0
+    # Full per-layer gradient checkpointing is required on 80K 3-camera RoboDojo
+    # trajectories (~150+ FP32 ViT images + 48 GatedDeltaNet layers): partial ratio=0.6
+    # causes >1.2 TiB single-microbatch activations that overflow the 256 GiB pinned
+    # pool into slow synchronous pageable CPU copies (~45+ min/step -> NCCL timeout).
+    gradient_checkpointing_ratio: 1.0
+    activation_cpu_offload_gpu_limit_gb: 150.0
     activation_cpu_offload_pinned_pool_gb: 256.0
