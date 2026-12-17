@@ -103,7 +103,9 @@ class Scheduler(_Scheduler):
         if not only_eval:
             adapter_cls.validate_training(config)
         self.weight_target = adapter_cls.create_weight_target(
-            self._load_weights, self.server_args.model_path
+            self._load_weights,
+            self.server_args.model_path,
+            model_config=config.rollout.model,
         )
         if only_eval:
             self.weight_target.load_checkpoint(checkpoint)

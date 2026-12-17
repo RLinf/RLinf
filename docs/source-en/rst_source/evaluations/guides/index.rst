@@ -63,8 +63,6 @@ Pick a benchmark below for its end-to-end installation, checkpoint download, lau
 SGLang Serving Guides
 ---------------------
 
-Dedicated guides for world-action models served through RLinf's SGLang embodied backend on LIBERO:
-
 .. grid:: 1 2 2 2
    :gutter: 2
 
@@ -79,6 +77,12 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
       :link-type: doc
 
       LIBERO-Spatial evaluation with SGLang serving for DreamZero WAN2.2-5B.
+
+   .. grid-item-card:: GR00T N1.5 (SGLang)
+      :link: gr00t_sglang
+      :link-type: doc
+
+      Compare SGLang and Hugging Face on LIBERO-Spatial.
 
 .. note::
 
@@ -99,3 +103,4 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
    SuperMimic <supermimic>
    Cosmos3 (SGLang) <cosmos3_sglang>
    DreamZero (SGLang) <dreamzero_sglang>
+   GR00T N1.5 (SGLang) <gr00t_sglang>
