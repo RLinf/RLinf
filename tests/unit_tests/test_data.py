@@ -2856,8 +2856,7 @@ def test_pipeline_flushes_each_epoch_to_the_actor_specific_key():
         assert (2, epoch_id) not in collector._output._accumulators
 
 
-@pytest.mark.parametrize("keep_uint8_images", [False, True])
-def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
+def test_online_lerobot_complete_video_windows(tmp_path):
     pytest.importorskip("lerobot")
     from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
 
@@ -2868,7 +2867,6 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
         action_sequence_keys=["actions", "expert_executed"],
         video_window_size=3,
         window_size=2,
-        keep_uint8_images=keep_uint8_images,
     )
     frames = [
         {
@@ -2891,9 +2889,7 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
         clip = sample[f"vision_{key}s"]
         assert clip.shape == (3, 3, 4, 4)
         assert torch.equal(sample[key], clip[0])
-        expected = torch.arange(2, 5, dtype=torch.uint8) + offset
-        if not keep_uint8_images:
-            expected = expected.float() / 255
+        expected = (torch.arange(2, 5, dtype=torch.float32) + offset) / 255
         torch.testing.assert_close(clip[:, 0, 0, 0], expected)
 
     for i, frame in enumerate(frames):

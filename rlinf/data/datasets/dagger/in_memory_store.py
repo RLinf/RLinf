@@ -55,8 +55,6 @@ class InMemoryArrowStore:
         video_window_size: Optional number of frames to return per camera as
             ``vision_images``, ``vision_wrist_images``, etc. Each clip starts at
             the current frame and stays within a single episode.
-        keep_uint8_images: Store images as decoded CHW uint8 tensors outside
-            Arrow. Image transforms still receive float32 tensors in [0, 1].
     """
 
     def __init__(
@@ -66,11 +64,8 @@ class InMemoryArrowStore:
         fps: int = 10,
         image_transforms: Callable | None = None,
         video_window_size: int | None = None,
-        keep_uint8_images: bool = False,
     ) -> None:
         self._video_window_size = video_window_size
-        self._keep_uint8_images = keep_uint8_images
-        self._episode_images: deque[dict[str, torch.Tensor]] = deque()
         self._chunk_size = chunk_size
         self._fps = max(fps, 1)
         self._image_transforms = image_transforms
@@ -167,9 +162,6 @@ class InMemoryArrowStore:
             hf_features, image_keys = self._infer_hf_features(ep_frames[0])
             if "expert_executed" not in self._delta_indices:
                 hf_features.pop("expert_executed", None)
-            if self._keep_uint8_images:
-                for key in image_keys:
-                    del hf_features[key]
 
         ep_idx = len(self._ep_from) if episode_index is None else int(episode_index)
         base = self._total_frames if base is None else int(base)
@@ -214,17 +206,10 @@ class InMemoryArrowStore:
                         stacked.squeeze(1) if stacked.shape == (n, 1) else stacked
                     )
 
-        images = {}
-        if self._keep_uint8_images:
-            for key in image_keys:
-                pixels = np.stack([frame[key] for frame in ep_frames])
-                images[key] = torch.from_numpy(pixels).permute(0, 3, 1, 2).contiguous()
-
         ep_ds = Dataset.from_dict(ep_dict, features=hf_features)
         ep_ds.set_transform(hf_transform_to_torch)
         return {
             "dataset": ep_ds,
-            "images": images,
             "base": base,
             "num_frames": n,
             "hf_features": hf_features,
@@ -247,8 +232,6 @@ class InMemoryArrowStore:
         self._task_to_idx = prepared_episode["task_to_idx"]
         self._tasks = prepared_episode["tasks"]
         self._episode_datasets.append(prepared_episode["dataset"])
-        if self._keep_uint8_images:
-            self._episode_images.append(prepared_episode["images"])
         self._ep_from.append(base)
         self._ep_to.append(base + n)
         self._total_frames += n
@@ -297,36 +280,23 @@ class InMemoryArrowStore:
         local_frame = local_idx - ep_start
 
         ep_ds = self._episode_datasets[ep_idx]
-        clips = {}
-        if self._video_window_size and not self._keep_uint8_images:
+        if self._video_window_size:
             window = ep_ds[local_frame : local_frame + self._video_window_size]
             item = {key: values[0] for key, values in window.items()}
-            clips = {key: torch.stack(window[key]) for key in self._image_keys}
+            for key in self._image_keys:
+                frames = window[key]
+                if self._image_transforms is not None:
+                    frames = [self._image_transforms(frame) for frame in frames]
+                clip = torch.stack(frames)
+                item[key] = clip[0]
+                item[f"vision_{key}s"] = clip
         else:
             item = ep_ds[local_frame]
-            if self._keep_uint8_images:
-                end = local_frame + (self._video_window_size or 1)
-                clips = {
-                    key: pixels[local_frame:end]
-                    for key, pixels in self._episode_images[ep_idx].items()
-                }
+            if self._image_transforms is not None:
+                for k in self._image_keys:
+                    if k in item:
+                        item[k] = self._image_transforms(item[k])
         item["task"] = self._tasks.get(int(item["task_index"].item()), "")
-
-        if clips:
-            for key, frames in clips.items():
-                if self._image_transforms is not None:
-                    if self._keep_uint8_images:
-                        frames = frames.float().div_(255)
-                    frames = torch.stack(
-                        [self._image_transforms(frame) for frame in frames]
-                    )
-                item[key] = frames[0]
-                if self._video_window_size:
-                    item[f"vision_{key}s"] = frames
-        elif self._image_transforms is not None:
-            for k in self._image_keys:
-                if k in item:
-                    item[k] = self._image_transforms(item[k])
 
         if self._delta_indices:
             query_indices = {

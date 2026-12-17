@@ -93,7 +93,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             chunk_size=chunk_size,
             action_sequence_keys=action_sequence_keys,
             video_window_size=video_window,
-            keep_uint8_images=online_lerobot_cfg.get("keep_uint8_images", False),
             min_frames=online_lerobot_cfg.get("min_frames", 1),
             wait_interval_s=online_lerobot_cfg.get("wait_interval_s", 10.0),
             require_all_intervene=self.cfg.algorithm.dagger.get(

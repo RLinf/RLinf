@@ -105,7 +105,6 @@ class RollingLeRobotDataset(Dataset):
         video_window_size: If specified, expose only starts with a full video
             window and action chunk in the same episode. The default keeps
             the current image and allows padded action chunks.
-        keep_uint8_images: Cache decoded CHW images in each in-memory shard.
     """
 
     def __init__(
@@ -125,7 +124,6 @@ class RollingLeRobotDataset(Dataset):
         in_memory_mode: bool = False,
         fps: int = 10,
         video_window_size: int | None = None,
-        keep_uint8_images: bool = False,
     ) -> None:
         if not in_memory_mode:
             raise ValueError(
@@ -137,7 +135,6 @@ class RollingLeRobotDataset(Dataset):
                 f"Expected a positive video_window_size, got {video_window_size}"
             )
         self.video_window_size = video_window_size
-        self.keep_uint8_images = keep_uint8_images
         self.root_dir = Path(root_dir)
         self.chunk_size = chunk_size
         self.keys = keys
@@ -283,7 +280,6 @@ class RollingLeRobotDataset(Dataset):
             fps=self._shard_cache_fps,
             image_transforms=self.image_transforms,
             video_window_size=self.video_window_size,
-            keep_uint8_images=self.keep_uint8_images,
         )
 
     def append_episode_to_memory(self, path: str | Path, ep_frames: list[dict]) -> None:

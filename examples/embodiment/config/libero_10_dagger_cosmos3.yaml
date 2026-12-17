@@ -55,7 +55,6 @@ algorithm:
       rolling_lerobot_window_size: 20000
       lerobot_num_workers: 0
       video_window_size: ${actor.model.num_frames}
-      keep_uint8_images: true
       # Start training once this many complete training windows are available.
       min_frames: 1024
 
