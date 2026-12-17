@@ -201,6 +201,38 @@ rollout
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
 
+.. dropdown:: 投机解码（MTP）
+
+   在带有原生 Multi-Token Prediction（MTP）头的模型（如 ``model_type: qwen3_5`` 对应的 Qwen3.5 / Qwen3.8 系列）上开启 SGLang 投机解码，可直接用 checkpoint 自带的 MTP 权重加速 rollout。保持 ``actor.model.load_mtp: False`` 时，仅在 rollout 侧使用冻结 MTP 权重，不在 Megatron 中加载或训练 MTP 层（共卡显存卸载时会自动启用 CPU 备份并保留 draft 静态状态）；设为 ``True`` 时，Megatron actor 会同步训练并更新 rollout 侧的 MTP 层。
+
+   .. code:: yaml
+
+     actor:
+       model:
+         load_mtp: False
+
+     rollout:
+       sglang:
+         speculative_algorithm: NEXTN
+         speculative_num_steps: 3
+         speculative_eagle_topk: 1
+         speculative_num_draft_tokens: 4
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 66
+
+      * - 参数
+        - 说明
+      * - ``rollout.sglang.speculative_algorithm``
+        - 投机解码算法（``qwen3_5`` 架构支持 ``NEXTN`` 或别名 ``EAGLE``；``null`` 表示关闭）。
+      * - ``rollout.sglang.speculative_draft_model_path``
+        - draft 模型路径；``qwen3_5`` 开启投机解码时默认与 ``rollout.model.model_path`` 一致，不支持外部 draft 模型，且需同时设置 ``speculative_algorithm``。
+      * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
+        - SGLang draft 参数（默认 ``1`` / ``1`` / ``2``）：依次为每轮 draft 步数、每步 top-k 候选数和每次校验提议的总 draft token 数。
+      * - ``actor.model.load_mtp``
+        - 是否在 Megatron actor 中加载、训练 MTP 层并同步至 rollout（默认 ``False``，仅使用冻结 MTP 权重）。
+
 **vLLM 后端（``rollout.vllm``）：**
 
 .. list-table::

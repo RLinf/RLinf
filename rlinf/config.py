@@ -460,19 +460,19 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "Qwen3.5 does not support an external draft checkpoint; "
                     f"expected {cfg.model.model_path!r}, got {draft_path!r}."
                 )
-                if not load_mtp:
-                    assert algorithm is None and draft_path is None, (
-                        "Qwen3.5 speculative decoding requires load_mtp=True; "
-                        f"got algorithm={algorithm!r}, draft={draft_path!r}."
+                assert algorithm is None or (
+                    isinstance(algorithm, str)
+                    and algorithm.upper() in ("NEXTN", "EAGLE")
+                ), (
+                    "Qwen3.5 speculative decoding supports only NEXTN or "
+                    f"its EAGLE alias, got speculative_algorithm={algorithm!r}."
+                )
+                if not load_mtp and algorithm is None:
+                    assert draft_path is None, (
+                        "speculative_draft_model_path cannot be set without "
+                        f"speculative_algorithm; got draft={draft_path!r}."
                     )
-                if load_mtp:
-                    assert algorithm is None or algorithm.upper() in (
-                        "NEXTN",
-                        "EAGLE",
-                    ), (
-                        "actor.model.load_mtp=True requires NEXTN or its EAGLE "
-                        f"alias, got speculative_algorithm={algorithm!r}."
-                    )
+                if load_mtp or algorithm is not None:
                     mamba_strategy = cfg.sglang.get(
                         "mamba_scheduler_strategy"
                     ) or cfg.sglang.get("mamba_radix_cache_strategy")

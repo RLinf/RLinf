@@ -204,6 +204,7 @@ class Scheduler(_Scheduler):
         # not. is_weight_offloaded above still gates the sync path.
         self.offloaded_tags: dict = dict.fromkeys(GPU_MEMORY_ALL_TYPES, False)
         self.weight_norm_dict = None
+        self._draft_model = None
         self._sync_draft_model = None
         self._draft_static_state = None
 
@@ -280,6 +281,24 @@ class Scheduler(_Scheduler):
             return set(GPU_MEMORY_ALL_TYPES)
         return set(recv_req.tags)
 
+    @staticmethod
+    def _resolve_draft_model(draft_worker):
+        """Locate the draft model module across SGLang speculative layouts."""
+        for attr_path in (
+            ("draft_runner", "model"),
+            ("draft_model_runner", "model"),
+            ("draft_worker", "draft_runner", "model"),
+            ("draft_worker", "model_runner", "model"),
+        ):
+            cur = draft_worker
+            for attr in attr_path:
+                cur = getattr(cur, attr, None)
+                if cur is None:
+                    break
+            if cur is not None:
+                return cur
+        return None
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         requested_tags = self.resolve_memory_tags(recv_req)
         already_offloaded = {
@@ -290,9 +309,9 @@ class Scheduler(_Scheduler):
             f"{sorted(already_offloaded)} already offloaded. "
             f"offload_state={self.offloaded_tags}"
         )
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        if self._draft_model is not None and "weights" in requested_tags:
             export_static_state, _ = _resolve_static_state_helpers()
-            self._draft_static_state = export_static_state(self._sync_draft_model)
+            self._draft_static_state = export_static_state(self._draft_model)
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
@@ -313,9 +332,9 @@ class Scheduler(_Scheduler):
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
         result = self._invoke_memory_occupation("resume_memory_occupation", recv_req)
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        if self._draft_model is not None and "weights" in requested_tags:
             _, import_static_state = _resolve_static_state_helpers()
-            import_static_state(self._sync_draft_model, self._draft_static_state)
+            import_static_state(self._draft_model, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
@@ -413,7 +432,12 @@ class Scheduler(_Scheduler):
     def _sync_draft_embed_and_head(self) -> None:
         """Refresh the draft's copies of target embeddings and output weights."""
         target = self.tp_worker.worker.model_runner.model
-        draft = self._sync_draft_model
+        draft = self._draft_model
+        if draft is None or not (
+            hasattr(target, "get_embed_and_head")
+            and hasattr(draft, "get_embed_and_head")
+        ):
+            return
         for source, dest in zip(
             target.get_embed_and_head(), draft.get_embed_and_head(), strict=True
         ):
@@ -438,7 +462,7 @@ class Scheduler(_Scheduler):
             self.batch_load_hf_weight,
             on_first_bucket=self._resume_weights_if_offloaded,
         )
-        if self._sync_draft_model is not None:
+        if self._draft_model is not None:
             self._sync_draft_embed_and_head()
         if self.weight_norm_dict is not None:
             # validate the weight norm dict between load model and first sync.
@@ -612,13 +636,18 @@ class Scheduler(_Scheduler):
             ):
                 patch_sglang_presharded_weights(model)
             if self.cfg.rollout.sync_mtp:
-                if self.draft_worker.server_args.disable_overlap_schedule:
-                    self._sync_draft_model = self.draft_worker.draft_model_runner.model
-                else:
-                    self._sync_draft_model = (
-                        self.draft_worker.draft_worker.draft_runner.model
+                self._draft_model = self._resolve_draft_model(self.draft_worker)
+                if self._draft_model is None:
+                    raise AttributeError(
+                        f"Unable to locate draft model on {type(self.draft_worker).__name__}"
                     )
+                self._sync_draft_model = self._draft_model
                 patch_sglang_presharded_weights(self._sync_draft_model)
+            elif (
+                self.cfg.rollout.sglang.get("speculative_algorithm") is not None
+                and self.draft_worker is not None
+            ):
+                self._draft_model = self._resolve_draft_model(self.draft_worker)
             # it's important to use load_weight to load resharded weight from megatron
             sync_models = (
                 (model,)

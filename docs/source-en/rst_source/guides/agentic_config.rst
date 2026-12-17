@@ -208,6 +208,38 @@ rollout
    * - ``rollout.sglang.torch_compile_max_bs``
      - Max batch size eligible for ``torch.compile``.
 
+.. dropdown:: Speculative Decoding (MTP)
+
+   Enable SGLang speculative decoding on models with native Multi-Token Prediction (MTP) heads (including ``model_type: qwen3_5`` checkpoints such as Qwen3.5 and Qwen3.8) to speed up rollout with the checkpoint's MTP weights. Keep ``actor.model.load_mtp: False`` to run rollout-only frozen MTP weights without loading or training MTP layers in Megatron (frozen draft weights are backed up to CPU automatically across collocated offload/reload), or set ``True`` to train and sync MTP layers from Megatron.
+
+   .. code:: yaml
+
+     actor:
+       model:
+         load_mtp: False
+
+     rollout:
+       sglang:
+         speculative_algorithm: NEXTN
+         speculative_num_steps: 3
+         speculative_eagle_topk: 1
+         speculative_num_draft_tokens: 4
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 66
+
+      * - Parameter
+        - Description
+      * - ``rollout.sglang.speculative_algorithm``
+        - Speculative decoding algorithm (``qwen3_5`` supports ``NEXTN`` or its ``EAGLE`` alias; ``null`` disables it).
+      * - ``rollout.sglang.speculative_draft_model_path``
+        - Draft model path; defaults to ``rollout.model.model_path`` on ``qwen3_5`` when enabled (external draft checkpoints are unsupported; requires ``speculative_algorithm``).
+      * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
+        - SGLang draft schedule (defaults: ``1`` / ``1`` / ``2``): draft steps, top-k candidates per step, and total draft tokens proposed per verification pass.
+      * - ``actor.model.load_mtp``
+        - Load, train, and sync MTP layers from the Megatron actor (default ``False`` keeps frozen rollout-only MTP weights).
+
 **vLLM backend (``rollout.vllm``):**
 
 .. list-table::

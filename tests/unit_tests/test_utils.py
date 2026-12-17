@@ -3244,15 +3244,22 @@ class TestMegatronModelConfig:
                 },
                 False,
             ),
-            (False, {"speculative_algorithm": "NEXTN"}, False),
+            (False, {"speculative_algorithm": "NEXTN"}, True),
             (
                 False,
                 {
                     "speculative_algorithm": "EAGLE",
                     "speculative_draft_model_path": "/unused/checkpoint",
                 },
+                True,
+            ),
+            (
+                False,
+                {"speculative_draft_model_path": "/unused/checkpoint"},
                 False,
             ),
+            (False, {"speculative_algorithm": "STANDALONE"}, False),
+            (False, {"speculative_algorithm": 123}, False),
             (
                 False,
                 {
@@ -3331,7 +3338,10 @@ class TestMegatronModelConfig:
                     assert result.sglang[name] == value
             assert actor.model.load_mtp is (load_mtp is True)
             assert actor.model.mtp_loss_scaling_factor == 0.1
-            if load_mtp is True:
+            if (
+                load_mtp is True
+                or sglang_options.get("speculative_algorithm") is not None
+            ):
                 assert result.sglang.speculative_algorithm.upper() in ("NEXTN", "EAGLE")
                 assert result.sglang.speculative_draft_model_path == sglang_options.get(
                     "speculative_draft_model_path", rollout.model.model_path
@@ -3348,11 +3358,15 @@ class TestMegatronModelConfig:
             validate_rollout_cfg(result, OmegaConf.create({}), actor)
             assert OmegaConf.to_container(result, resolve=True) == normalized
         else:
+            algo = sglang_options.get("speculative_algorithm")
+            draft_path = sglang_options.get("speculative_draft_model_path")
+            bad_algo = algo is not None and not (
+                isinstance(algo, str) and algo.upper() in ("NEXTN", "EAGLE")
+            )
             error = (
-                "requires NEXTN or its EAGLE alias"
-                if load_mtp is True
-                and sglang_options.get("speculative_algorithm") == "STANDALONE"
-                else "load_mtp|external draft"
+                "NEXTN or its EAGLE alias"
+                if bad_algo and draft_path in (None, rollout.model.model_path)
+                else "speculative_algorithm|load_mtp|external draft"
             )
             with pytest.raises(AssertionError, match=error):
                 validate_megatron_cfg(actor)

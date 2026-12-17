@@ -6076,6 +6076,7 @@ class TestSGLang0522Compatibility:
             }
             s.is_weight_offloaded = False
             s.weight_reload = "sync"
+            s._draft_model = "draft"
             s._sync_draft_model = "draft"
             s._draft_static_state = None
             s.weight_updater = SimpleNamespace(
@@ -6366,6 +6367,65 @@ class TestSGLang0522Compatibility:
         )
         # mamba_radix_cache_strategy='extra_buffer' keeps radix cache enabled.
         assert cfg.sglang.disable_radix_cache is False
+
+        # Inference-only NEXTN MTP is allowed when actor.model.load_mtp=False
+        # (sync_mtp stays False; external draft checkpoints remain rejected).
+        inf_mtp_rollout = OmegaConf.merge(
+            base_rollout,
+            {
+                "sglang": {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_num_steps": 3,
+                    "speculative_eagle_topk": 1,
+                    "speculative_num_draft_tokens": 4,
+                }
+            },
+        )
+        actor_no_mtp = OmegaConf.create(
+            {
+                "training_backend": "megatron",
+                "model": {"model_type": "qwen3_5", "load_mtp": False},
+            }
+        )
+        cfg_inf_mtp = validate_rollout_cfg(
+            inf_mtp_rollout, OmegaConf.create({}), actor_no_mtp
+        )
+        assert cfg_inf_mtp.sync_mtp is False
+        assert cfg_inf_mtp.sglang.speculative_algorithm == "NEXTN"
+        assert cfg_inf_mtp.sglang.speculative_draft_model_path == "/m"
+        assert cfg_inf_mtp.sglang.disable_radix_cache is False
+
+        # Inference-only EAGLE without draft path or mamba strategy gets safe defaults.
+        inf_eagle_rollout = OmegaConf.create(
+            {
+                "rollout_backend": "sglang",
+                "return_logprobs": True,
+                "model": {"model_path": "/m", "model_type": "qwen3_5"},
+                "sglang": {"speculative_algorithm": "EAGLE"},
+            }
+        )
+        cfg_inf_eagle = validate_rollout_cfg(
+            inf_eagle_rollout, OmegaConf.create({}), actor_no_mtp
+        )
+        assert cfg_inf_eagle.sync_mtp is False
+        assert cfg_inf_eagle.sglang.speculative_draft_model_path == "/m"
+        assert cfg_inf_eagle.sglang.speculative_num_steps == 1
+        assert cfg_inf_eagle.sglang.speculative_num_draft_tokens == 2
+        assert cfg_inf_eagle.sglang.speculative_eagle_topk == 1
+        assert cfg_inf_eagle.sglang.disable_radix_cache is True
+
+        bad_draft = OmegaConf.merge(
+            inf_mtp_rollout, {"sglang": {"speculative_draft_model_path": "/other"}}
+        )
+        with pytest.raises(AssertionError, match="external draft checkpoint"):
+            validate_rollout_cfg(bad_draft, OmegaConf.create({}), actor_no_mtp)
+
+        for bad_val_algo in ("STANDALONE", 123):
+            bad_algo = OmegaConf.merge(
+                inf_mtp_rollout, {"sglang": {"speculative_algorithm": bad_val_algo}}
+            )
+            with pytest.raises(AssertionError, match="NEXTN or its EAGLE alias"):
+                validate_rollout_cfg(bad_algo, OmegaConf.create({}), actor_no_mtp)
 
         # Non-string env value or env under backend_type='engine' is rejected.
         bad_val = OmegaConf.create(base_rollout)
@@ -6771,6 +6831,300 @@ class TestSGLang0522Compatibility:
             )
             with pytest.raises(TypeError):
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
+
+    def test_independent_draft_cpu_backup_and_scheduler_preservation(self, monkeypatch):
+        import dataclasses
+        import sys
+        import types
+        from typing import Any, Optional
+
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+        @dataclasses.dataclass
+        class _ServerArgsWithDraftBackup:
+            model_path: str
+            disable_cuda_graph: bool = False
+            tp_size: int = 1
+            ep_size: int = 1
+            dp_size: int = 1
+            enable_dp_attention: bool = False
+            enable_dp_lm_head: bool = False
+            moe_dense_tp_size: Optional[int] = None
+            mem_fraction_static: float = 0.8
+            enable_memory_saver: bool = True
+            enable_torch_compile: bool = False
+            torch_compile_max_bs: int = 8
+            load_format: str = "auto"
+            dtype: Any = None
+            skip_tokenizer_init: bool = False
+            decode_log_interval: int = 40
+            attention_backend: str = "flashinfer"
+            log_level: str = "info"
+            max_running_requests: int = 8
+            dist_init_addr: str = "127.0.0.1:0"
+            tool_call_parser: Optional[str] = None
+            trust_remote_code: bool = False
+            cuda_graph_max_bs: int = 8
+            speculative_algorithm: Optional[str] = None
+            enable_weights_cpu_backup: bool = False
+            enable_draft_weights_cpu_backup: bool = False
+
+        @dataclasses.dataclass
+        class _ServerArgsLegacy:
+            model_path: str
+            disable_cuda_graph: bool = False
+            tp_size: int = 1
+            ep_size: int = 1
+            dp_size: int = 1
+            enable_dp_attention: bool = False
+            enable_dp_lm_head: bool = False
+            moe_dense_tp_size: Optional[int] = None
+            mem_fraction_static: float = 0.8
+            enable_memory_saver: bool = True
+            enable_torch_compile: bool = False
+            torch_compile_max_bs: int = 8
+            load_format: str = "auto"
+            dtype: Any = None
+            skip_tokenizer_init: bool = False
+            decode_log_interval: int = 40
+            attention_backend: str = "flashinfer"
+            log_level: str = "info"
+            max_running_requests: int = 8
+            dist_init_addr: str = "127.0.0.1:0"
+            tool_call_parser: Optional[str] = None
+            trust_remote_code: bool = False
+            cuda_graph_max_bs: int = 8
+            speculative_algorithm: Optional[str] = None
+            enable_weights_cpu_backup: bool = False
+
+        def _build(
+            server_args_cls,
+            *,
+            sync_mtp: bool = False,
+            enforce_eager: bool = False,
+            weight_reload: str = "sync",
+            sglang_extra: Optional[dict] = None,
+        ):
+            fake_sa_mod = types.ModuleType("sglang.srt.server_args")
+            fake_sa_mod.ServerArgs = server_args_cls
+            monkeypatch.setitem(sys.modules, "sglang.srt.server_args", fake_sa_mod)
+
+            worker = object.__new__(SGLangWorker)
+            worker.weight_reload = weight_reload
+            worker.acquire_free_port = lambda: 18888
+            worker.log_on_first_rank = lambda _msg: None
+            worker.log_warning = lambda _msg: None
+            worker._cfg = OmegaConf.create(
+                {
+                    "runner": {"resume_dir": None},
+                    "rollout": {
+                        "sync_mtp": sync_mtp,
+                        "validate_weight": False,
+                        "enforce_eager": enforce_eager,
+                        "tensor_parallel_size": 1,
+                        "cuda_graph_max_bs": 8,
+                        "max_running_requests": 8,
+                        "gpu_memory_utilization": 0.7,
+                        "detokenize": True,
+                        "model": {
+                            "model_path": "/unused",
+                            "precision": "bf16",
+                            "trust_remote_code": False,
+                        },
+                        "sglang": {
+                            "backend_type": "engine",
+                            "use_torch_compile": False,
+                            "torch_compile_max_bs": 8,
+                            "decode_log_interval": 40,
+                            "attention_backend": "flashinfer",
+                            "speculative_algorithm": "NEXTN",
+                            **(sglang_extra or {}),
+                        },
+                    },
+                }
+            )
+            worker._cfg_rollout = worker._cfg.rollout
+            return worker._build_server_args()
+
+        # Inference-only MTP under memory saver auto-enables draft CPU backup and auto load_format.
+        built = _build(_ServerArgsWithDraftBackup)
+        assert built["load_format"] == "auto"
+        assert built["enable_draft_weights_cpu_backup"] is True
+
+        # Explicit False is rejected unless enable_weights_cpu_backup=True covers all weights.
+        with pytest.raises(ValueError, match="enable_draft_weights_cpu_backup"):
+            _build(
+                _ServerArgsWithDraftBackup,
+                sglang_extra={"enable_draft_weights_cpu_backup": False},
+            )
+        built_full = _build(
+            _ServerArgsWithDraftBackup,
+            sglang_extra={
+                "enable_weights_cpu_backup": True,
+                "enable_draft_weights_cpu_backup": False,
+            },
+        )
+        assert built_full["enable_weights_cpu_backup"] is True
+        assert built_full["enable_draft_weights_cpu_backup"] is False
+
+        # Older SGLang lacking enable_draft_weights_cpu_backup fails fast unless full CPU backup is set.
+        with pytest.raises(ValueError, match="enable_draft_weights_cpu_backup"):
+            _build(_ServerArgsLegacy)
+        assert (
+            _build(_ServerArgsLegacy, sglang_extra={"enable_weights_cpu_backup": True})[
+                "enable_weights_cpu_backup"
+            ]
+            is True
+        )
+
+        # sync_mtp=True and enforce_eager=True do not force draft CPU backup.
+        assert (
+            _build(_ServerArgsWithDraftBackup, sync_mtp=True)[
+                "enable_draft_weights_cpu_backup"
+            ]
+            is False
+        )
+        assert (
+            _build(_ServerArgsWithDraftBackup, enforce_eager=True)[
+                "enable_draft_weights_cpu_backup"
+            ]
+            is False
+        )
+
+        # Draftless algorithms (NGRAM / NONE) keep dummy load_format and skip draft backup,
+        # while weight_reload='cpu' still backs up frozen draft weights across offload/reload.
+        built_ngram = _build(
+            _ServerArgsWithDraftBackup,
+            sglang_extra={"speculative_algorithm": "NGRAM"},
+        )
+        assert built_ngram["load_format"] == "dummy"
+        assert built_ngram["enable_draft_weights_cpu_backup"] is False
+        built_cpu = _build(_ServerArgsWithDraftBackup, weight_reload="cpu")
+        assert built_cpu["enable_draft_weights_cpu_backup"] is True
+
+        # Scheduler tracks frozen draft model separately from _sync_draft_model.
+        with monkeypatch.context() as scoped:
+            if "sglang.srt.managers.scheduler" not in sys.modules:
+                for name in (
+                    "sglang",
+                    "sglang.srt",
+                    "sglang.srt.managers",
+                    "sglang.srt.managers.io_struct",
+                    "sglang.srt.managers.scheduler",
+                ):
+                    scoped.setitem(sys.modules, name, types.ModuleType(name))
+
+                class _Req:
+                    def __init__(self, tags=None):
+                        self.tags = tags
+
+                sys.modules[
+                    "sglang.srt.managers.io_struct"
+                ].ReleaseMemoryOccupationReqInput = _Req
+                sys.modules[
+                    "sglang.srt.managers.io_struct"
+                ].ResumeMemoryOccupationReqInput = _Req
+                sys.modules["sglang.srt.managers.scheduler"].Scheduler = object
+                sys.modules["sglang.srt.managers.scheduler"].logger = logging.getLogger(
+                    "test-sgl-sched"
+                )
+                sys.modules["sglang.srt.managers.scheduler"].run_scheduler_process = (
+                    lambda *a, **kw: None
+                )
+                scoped.delitem(
+                    sys.modules,
+                    "rlinf.hybrid_engines.sglang.common.sgl_scheduler",
+                    raising=False,
+                )
+
+            from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+
+            m = object()
+            assert (
+                Scheduler._resolve_draft_model(
+                    SimpleNamespace(draft_runner=SimpleNamespace(model=m))
+                )
+                is m
+            )
+            assert (
+                Scheduler._resolve_draft_model(
+                    SimpleNamespace(draft_model_runner=SimpleNamespace(model=m))
+                )
+                is m
+            )
+            assert (
+                Scheduler._resolve_draft_model(
+                    SimpleNamespace(
+                        draft_worker=SimpleNamespace(
+                            draft_runner=SimpleNamespace(model=m)
+                        )
+                    )
+                )
+                is m
+            )
+            assert Scheduler._resolve_draft_model(SimpleNamespace()) is None
+
+            events: list[tuple] = []
+            fake_wu = types.ModuleType(
+                "sglang.srt.managers.scheduler_components.weight_updater"
+            )
+            fake_wu._export_static_state = lambda mod: (
+                events.append(("export", mod)) or "saved-static"
+            )
+            fake_wu._import_static_state = lambda mod, state: events.append(
+                ("import", mod, state)
+            )
+            scoped.setitem(
+                sys.modules,
+                "sglang.srt.managers.scheduler_components.weight_updater",
+                fake_wu,
+            )
+
+            target_emb = torch.tensor([1.0, 2.0])
+            target_head = torch.tensor([3.0, 4.0])
+            draft_emb = torch.zeros(2)
+            draft_head = torch.zeros(2)
+
+            target_model = SimpleNamespace(
+                get_embed_and_head=lambda: (target_emb, target_head)
+            )
+            draft_model = SimpleNamespace(
+                get_embed_and_head=lambda: (draft_emb, draft_head)
+            )
+
+            sched = object.__new__(Scheduler)
+            sched.offloaded_tags = {
+                "weights": False,
+                "kv_cache": False,
+                "cuda_graph": False,
+            }
+            sched.is_weight_offloaded = False
+            sched.weight_reload = "sync"
+            sched._draft_model = draft_model
+            sched._sync_draft_model = None
+            sched._draft_static_state = None
+            sched.tp_worker = SimpleNamespace(
+                worker=SimpleNamespace(model_runner=SimpleNamespace(model=target_model))
+            )
+            sched.weight_updater = SimpleNamespace(
+                release_memory_occupation=lambda req: "rel",
+                resume_memory_occupation=lambda req: "res",
+            )
+
+            sched.release_memory_occupation(SimpleNamespace(tags=["weights"]))
+            assert sched._draft_static_state == "saved-static"
+            sched.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
+            assert sched._draft_static_state is None
+            assert events == [
+                ("export", draft_model),
+                ("import", draft_model, "saved-static"),
+            ]
+
+            sched._sync_draft_embed_and_head()
+            torch.testing.assert_close(draft_emb, target_emb)
+            torch.testing.assert_close(draft_head, target_head)
 
 
 if __name__ == "__main__":
