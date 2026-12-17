@@ -88,7 +88,7 @@ algorithm
     entropy_bonus: 0.0
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
-    clip_ratio_c: 3.0
+    clip_ratio_c: null
     value_clip: 0.2
     huber_delta: 10.0
 
@@ -129,7 +129,8 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Lower/upper PPO clipping bounds for the importance ratio (asymmetric clip).
    * - ``algorithm.clip_ratio_c``
-     - Dual-clip constant for the pessimistic PPO bound.
+     - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables
+       dual-clip; set a finite number ``> 1.0``, e.g. ``3.0``, to enable it).
    * - ``algorithm.value_clip``
      - Value-function clipping threshold (PPO value loss).
    * - ``algorithm.huber_delta``
@@ -229,6 +230,7 @@ rollout
     enable_offload: True
     pipeline_stage_num: 1
     rollout_queue_size: 0
+    match_actor_precision: False
 
     model:
       model_path: "/path/to/hf_model"
@@ -265,6 +267,12 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
        ``ceil(env_world_size // rollout_world_size)``; a smaller value reduces
        waiting time, a larger value improves inference batch utilization. See
        :doc:`env_decoupled_mode`.
+   * - ``rollout.match_actor_precision``
+     - Mirror the OpenPI actor's FSDP1 mixed-precision policies onto the
+       unsharded Hugging Face rollout model so rollout numerics match actor
+       training (training only, default ``False``). See :ref:`Align rollout
+       and actor FSDP mixed precision <openpi-rollout-precision>` for
+       prerequisites and the OpenPI overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``

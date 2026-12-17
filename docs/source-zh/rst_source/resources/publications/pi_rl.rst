@@ -93,7 +93,7 @@
 
 **完整指南：** :doc:`../../examples/embodied/pi0`
 
-**运行：** ``bash examples/embodiment/run_embodiment.sh <CONFIG_NAME>`` （配置文件位于 ``examples/embodiment/config/``）
+**运行：** ``rlinf train <CONFIG_NAME>`` （配置文件位于 ``examples/embodiment/config/``）
 
 **模型选择：**
 

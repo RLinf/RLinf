@@ -17,6 +17,7 @@ cluster:
     rollout: 0-0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/robodojo_put_bottles_into_dustbin_pi05_eval"

@@ -22,9 +22,13 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.config import validate_cfg
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
-from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.utils.placement import EmbodiedComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
+from rlinf.workers.rollout.utils import (
+    get_rollout_backend_worker,
+    launch_session_server,
+)
 
 mp.set_start_method("spawn", force=True)
 
@@ -41,7 +45,7 @@ def main(cfg) -> None:
     cluster = Cluster(
         cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path
     )
-    component_placement = HybridComponentPlacement(cfg, cluster)
+    component_placement = EmbodiedComponentPlacement(cfg, cluster)
 
     # Create actor worker group
     actor_placement = component_placement.get_strategy("actor")
@@ -156,42 +160,14 @@ def main(cfg) -> None:
 
     # Create rollout worker group
     rollout_placement = component_placement.get_strategy("rollout")
-    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
-    if rollout_backend == "phyai":
-        from rlinf.workers.rollout.phyai import PhyAIRolloutWorker
-
-        rollout_worker_cls = PhyAIRolloutWorker
-    elif rollout_backend == "huggingface" and cfg.algorithm.loss_type == "supermimic":
-        from rlinf.workers.rollout.hf.supermimic_rollout_worker import (
-            SuperMimicRolloutWorker,
-        )
-
-        rollout_worker_cls = SuperMimicRolloutWorker
-    elif rollout_backend == "huggingface":
-        from rlinf.workers.rollout.hf.huggingface_worker import (
-            MultiStepRolloutWorker,
-        )
-
-        if (
-            cfg.algorithm.loss_type == "embodied_art"
-            and cfg.actor.model.model_type == "openpi"
-        ):
-            from rlinf.workers.rollout.hf.art_huggingface_worker import (
-                ARTMultiStepRolloutWorker,
-            )
-
-            rollout_worker_cls = ARTMultiStepRolloutWorker
-        else:
-            rollout_worker_cls = MultiStepRolloutWorker
-    else:
-        raise ValueError(
-            "Expected rollout.rollout_backend 'huggingface' or 'phyai' for "
-            f"embodied training, got {rollout_backend!r}."
-        )
-    rollout_group = rollout_worker_cls.create_group(cfg).launch(
+    rollout_worker_cls = get_rollout_backend_worker(cfg)
+    rollout_group = rollout_worker_cls.create_group(cfg, component_placement).launch(
         cluster,
         name=cfg.rollout.group_name,
         placement_strategy=rollout_placement,
+    )
+    session_server, session_router = launch_session_server(
+        cfg, cluster, rollout_placement
     )
 
     # Create env worker group
@@ -247,13 +223,17 @@ def main(cfg) -> None:
             placement_strategy=reward_placement,
         )
 
-    runner = runner_cls(
-        cfg=cfg,
-        actor=actor_group,
-        rollout=rollout_group,
-        env=env_group,
-        reward=reward_group,
-    )
+    runner_kwargs = {
+        "cfg": cfg,
+        "actor": actor_group,
+        "rollout": rollout_group,
+        "env": env_group,
+        "reward": reward_group,
+    }
+    if session_server is not None or session_router is not None:
+        runner_kwargs["session_server"] = session_server
+        runner_kwargs["session_router"] = session_router
+    runner = runner_cls(**runner_kwargs)
 
     runner.init_workers()
     runner.run()

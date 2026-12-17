@@ -8,7 +8,7 @@
 硬件支持
 --------
 
-模型示例默认使用 NVIDIA CUDA。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA 和壁仞 SUPA 也支持下列模型与环境组合。点击模型或硬件链接查看训练示例及已提供的硬件配置说明。非 CUDA 后端上，ManiSkill 用 CPU 运行 PhysX，渲染后端单独配置。
+模型示例默认使用 NVIDIA CUDA。AMD ROCm、华为昇腾 CANN、摩尔线程 MUSA、Intel XPU、昆仑芯 XPU、沐曦 MACA、壁仞 SUPA 和天数智芯 CoreX 也支持下列模型与环境组合。点击模型或硬件链接查看训练示例及已提供的硬件配置说明。非 CUDA 后端上，ManiSkill 用 CPU 运行 PhysX，渲染后端单独配置。
 
 .. list-table::
    :header-rows: 1
@@ -27,8 +27,8 @@
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA
-     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA）
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA · :ref:`天数智芯 CoreX <sft-openpi-hardware>`
+     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA、天数智芯 CoreX）
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 沐曦 MACA
      - ManiSkill

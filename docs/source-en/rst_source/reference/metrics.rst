@@ -25,6 +25,9 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/clip_fraction``
      - Fraction of tokens or actions whose importance ratio was clipped.
      - Sustained values above ``0.3`` mean the policy is moving too fast per epoch.
+   * - ``train/actor/dual_clip_fraction``
+     - Fraction of entries hitting the dual-clip bound ``clip_ratio_c`` (both synchronous PPO/GRPO and Async PPO; ``0.0`` when disabled).
+     - Persistent high fraction signals overly large policy shifts.
    * - ``train/actor/clipped_ratio``
      - Mean clipped probability ratio.
      - Should remain close to ``1.0``.
@@ -217,9 +220,6 @@ Logged by ``compute_decoupled_ppo_actor_loss`` during :doc:`Async PPO <algorithm
    * - ``train/actor/behav_clip_fraction``
      - Fraction of samples filtered by ``behave_weight_threshold``.
      - High drop rates mean stale samples are being discarded instead of trained on.
-   * - ``train/actor/dual_clip_fraction``
-     - Fraction of entries hitting the dual-clip bound ``clip_ratio_c``.
-     - Persistent high fraction signals overly large policy shifts.
    * - ``train/actor/average_version`` / ``train/actor/current_version``
      - Mean behavior-policy version of the training batch vs. current actor version.
      - Gap ``current_version - average_version`` directly measures policy staleness in steps.

@@ -20,6 +20,7 @@ import asyncio
 import copy
 import importlib.util
 import inspect
+import json
 import logging
 import math
 import os
@@ -27,6 +28,7 @@ import pickle
 import random
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -35,11 +37,13 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from safetensors.torch import load_file, save_file
 
 from rlinf.algorithms.losses import compute_ppo_critic_loss
 from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
+from rlinf.envs.action_utils import prepare_actions
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -62,6 +66,16 @@ from rlinf.models.embodiment.openpi.modules.siglip import (
     SigLIPViT,
 )
 from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
+from rlinf.models.embodiment.openwam.checkpoint import (
+    _checkpoint_with_encoder_override,
+)
+from rlinf.models.embodiment.openwam.openwam_policy import OpenWAMPolicy
+from rlinf.models.embodiment.openwam.processing import (
+    _batch_value,
+    _infer_batch_size,
+    _libero_state_to_eef10,
+    _to_pil,
+)
 from rlinf.models.embodiment.prefix_features import (
     PREFIX_OBS_KEYS,
     PrefixFeatureModel,
@@ -81,6 +95,10 @@ from rlinf.utils.env_helpers.delay_sampler import (
 from rlinf.workers.rollout.embodied_http_worker import EmbodiedRolloutRouterWorker
 from rlinf.workers.rollout.phyai import phyai_rollout_worker
 from rlinf.workers.rollout.phyai.phyai_rollout_worker import PhyAIRolloutWorker
+from toolkits.openwam.export_checkpoint import (
+    export_checkpoint,
+    infer_step,
+)
 
 
 @pytest.mark.parametrize("layout", ["hwc", "chw"])
@@ -1002,6 +1020,35 @@ class _DummyModel:
         return self
 
 
+@pytest.mark.parametrize("train_expert_only", [False, True])
+def test_openpi_dagger_expert_only_freezes_vlm(train_expert_only):
+    """Verify expert-only DAgger freezes VLM parameters but trains the expert."""
+    from rlinf.models.embodiment.openpi import _freeze_after_load
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dagger import Pi0DAgger
+    from rlinf.utils.utils import collect_param_names_need_sync
+
+    with torch.device("meta"):
+        model = Pi0DAgger(Pi0Config(pi05=True), train_expert_only=train_expert_only)
+    _freeze_after_load(model, "dagger")
+    model.eval()
+    model.train()
+    assert model.img.training == (not train_expert_only)
+    assert model.llm.layers[0].mlps[1].training
+
+    block = model.llm.layers[0]
+    vlm_modules = [model.img, model.llm.embedder, block.mlps[0], block.attn.q_proj[0]]
+    for module in vlm_modules:
+        assert all(
+            p.requires_grad == (not train_expert_only) for p in module.parameters()
+        )
+    for module in [block.mlps[1], block.attn.q_proj[1], model.action_out_proj]:
+        assert all(p.requires_grad for p in module.parameters())
+    sync_names = collect_param_names_need_sync(model)
+    assert "action_out_proj.weight" in sync_names
+    assert any(name.startswith("img.") for name in sync_names) != train_expert_only
+
+
 class _DummyBlock(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1014,6 +1061,302 @@ class _DummyFSDPModel(torch.nn.Module):
         self.block = _DummyBlock()
         self.head = torch.nn.Linear(4, 2)
         self.head._fsdp_wrap_name = "custom_head"
+
+
+@pytest.fixture
+def openwam_eval_cluster(monkeypatch):
+    import rlinf.config as config_module
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-node",
+        node_ip="127.0.0.1",
+        num_cpus=32,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")
+                    for _ in range(4)
+                ],
+            )
+        ],
+    )
+    group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+    return cluster
+
+
+@pytest.fixture
+def openwam_eval_recipe(monkeypatch, openwam_eval_cluster):
+    import hydra
+
+    repo = Path(__file__).resolve().parents[2]
+    # The eval recipes resolve ``env/libero_*`` through ${oc.env:EMBODIED_PATH}.
+    monkeypatch.setenv("EMBODIED_PATH", str(repo / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(repo))
+
+    def load(name, overrides=None, subdir="libero"):
+        config_dir = repo / "evaluations" / subdir
+        with hydra.initialize_config_dir(
+            version_base="1.1", config_dir=str(config_dir)
+        ):
+            return hydra.compose(config_name=name, overrides=overrides or [])
+
+    return load
+
+
+@pytest.mark.parametrize(
+    ("name", "suite", "max_steps"),
+    [
+        ("libero_spatial_openwam_eval", "libero_spatial", 600),
+        ("libero_object_openwam_eval", "libero_object", 600),
+        ("libero_goal_openwam_eval", "libero_goal", 600),
+        ("libero_10_openwam_eval", "libero_10", 700),
+    ],
+)
+def test_openwam_libero_eval_recipes_validate(
+    openwam_eval_recipe, openwam_eval_cluster, name, suite, max_steps
+):
+    """Every LIBERO suite recipe follows OpenWAM's LIBERO protocol."""
+    from rlinf.config import validate_cfg
+    from rlinf.utils.placement import HybridComponentPlacement
+
+    cfg = openwam_eval_recipe(name)
+    cfg.runner.task_type = "embodied_eval"
+    cfg = validate_cfg(cfg)
+    assert cfg.env.eval.task_suite_name == suite
+    # benchmarks/libero/policy_config.yml: 600 steps, 700 for libero_10, 30
+    # settling steps after every reset.
+    assert cfg.env.eval.max_episode_steps == max_steps
+    assert cfg.env.eval.max_steps_per_rollout_epoch == max_steps
+    assert cfg.env.eval.num_steps_wait == 30
+    assert cfg.rollout.model.openwam.inference_horizon == 10
+    assert cfg.rollout.model.num_action_chunks == 10
+    assert cfg.rollout.model.load_to_device is True
+    placement = HybridComponentPlacement(cfg, openwam_eval_cluster)
+    env_workers = placement.get_strategy("env").get_placement(openwam_eval_cluster)
+    rollout_workers = placement.get_strategy("rollout").get_placement(
+        openwam_eval_cluster
+    )
+    assert [worker.visible_accelerators for worker in env_workers] == [
+        ["0"],
+        ["1"],
+        ["2"],
+    ]
+    assert [worker.visible_accelerators for worker in rollout_workers] == [["3"]]
+    assert cfg.env.eval.total_num_envs == placement.get_world_size("env") == 3
+    assert cfg.runner.logger.experiment_name == f"{suite}_openwam_eval"
+
+
+def test_openwam_libero_eval_smoke_recipe_validates(openwam_eval_recipe):
+    """The e2e smoke recipe keeps its short step budget divisible by the chunk."""
+    from rlinf.config import validate_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    cfg = openwam_eval_recipe(
+        "libero_spatial_openwam_eval",
+        subdir=str(repo / "tests/e2e_tests/evaluations"),
+    )
+    cfg.runner.task_type = "embodied_eval"
+    cfg = validate_cfg(cfg)
+    env = cfg.env.eval
+    assert env.total_num_envs == 1
+    assert env.max_episode_steps == env.max_steps_per_rollout_epoch == 30
+    assert env.max_steps_per_rollout_epoch % cfg.rollout.model.num_action_chunks == 0
+    assert cfg.rollout.model.openwam.inference_horizon == 10
+    assert env.skip_intermediate_renders is True
+
+
+def test_openwam_observation_adapter_smoke():
+    observations = {
+        "states": np.zeros((2, 7), dtype=np.float32),
+        "main_images": np.zeros((2, 16, 16, 3), dtype=np.uint8),
+        "task_descriptions": ["pick", "place"],
+    }
+
+    assert _infer_batch_size(observations) == 2
+    assert _batch_value(observations, ("states",), 1).shape == (7,)
+    assert _to_pil(_batch_value(observations, ("main_images",), 0)).size == (16, 16)
+
+
+def test_openwam_libero_state_adapter_smoke():
+    state = np.array([0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.04, 0.04], dtype=np.float32)
+    eef10 = _libero_state_to_eef10(state)
+    assert eef10.shape == (10,)
+    np.testing.assert_allclose(eef10[:3], state[:3])
+    np.testing.assert_allclose(eef10[3:9], [1, 0, 0, 0, 1, 0])
+    assert eef10[9] == -1.0
+
+
+@pytest.mark.parametrize("shape", [(1, 10), (2, 3, 10)])
+def test_openwam_libero_action_adapter(shape):
+    angle = 0.4
+    action = np.broadcast_to(
+        [
+            0.25,
+            -0.1,
+            2,
+            np.cos(angle),
+            np.sin(angle),
+            0,
+            -np.sin(angle),
+            np.cos(angle),
+            0,
+            0.75,
+        ],
+        shape,
+    ).copy()
+    converted = prepare_actions(
+        action, "libero", "openwam", num_action_chunks=3, action_dim=10
+    )
+    expected = np.broadcast_to([0.25, -0.1, 1, 0, 0, angle, -0.75], shape[:-1] + (7,))
+    np.testing.assert_allclose(converted, expected, atol=1e-7)
+    assert converted.dtype == np.float32
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf])
+def test_openwam_libero_action_adapter_rejects_nonfinite_values(value):
+    invalid = np.array([[value, 0, 0, 1, 0, 0, 0, 1, 0, 1]], dtype=np.float32)
+    with pytest.raises(ValueError, match="non-finite"):
+        prepare_actions(
+            invalid, "libero", "openwam", num_action_chunks=1, action_dim=10
+        )
+
+
+@pytest.mark.parametrize("load_fails", [False, True])
+def test_openwam_encoder_path_override_stages_checkpoint(tmp_path, load_fails):
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    (checkpoint / "checkpoint_step_1.safetensors").write_bytes(b"weights")
+    (checkpoint / "normalization_stats.npy").write_bytes(b"stats")
+    (checkpoint / "config.yaml").write_text(
+        "model:\n  video_backbone:\n    encoder:\n      name: vjepa2_1\n      model_path: /old/host/path\n",
+        encoding="utf-8",
+    )
+    encoder = tmp_path / "encoder"
+    encoder.mkdir()
+    original_config = (checkpoint / "config.yaml").read_bytes()
+
+    expected = (
+        pytest.raises(RuntimeError, match="checkpoint loader failed")
+        if load_fails
+        else nullcontext()
+    )
+    with expected:
+        with _checkpoint_with_encoder_override(
+            str(checkpoint), str(encoder)
+        ) as staged_path:
+            staged = Path(staged_path)
+            cfg = OmegaConf.load(staged / "config.yaml")
+            assert cfg.model.video_backbone.encoder.model_path == str(encoder.resolve())
+            assert (staged / "checkpoint_step_1.safetensors").is_symlink()
+            assert (staged / "normalization_stats.npy").is_symlink()
+            if load_fails:
+                raise RuntimeError("checkpoint loader failed")
+
+    assert not Path(staged_path).exists()
+    assert (checkpoint / "config.yaml").read_bytes() == original_config
+
+
+def test_openwam_eval_inference_horizon_truncates_chunks():
+    """Eval executes the first ``inference_horizon`` actions of a 32-step chunk."""
+    pytest.importorskip("openwam.dataloader.transforms.multiview")
+
+    class _Engine:
+        architecture = SimpleNamespace(action_dim=10)
+
+        def generate(self, condition):
+            return {"actions": np.tile(np.arange(32, dtype=np.float32)[:, None], 10)}
+
+    obs = {
+        "images": np.zeros((2, 8, 8, 3), dtype=np.uint8),
+        "task_descriptions": ["a", "b"],
+    }
+    full = OpenWAMPolicy(_Engine(), num_frames=33, height=8, width=8, denoise_steps=2)
+    actions, _ = full.predict_action_batch(obs, mode="eval")
+    assert actions.shape == (2, 32, 10)
+
+    policy = OpenWAMPolicy(
+        _Engine(),
+        num_frames=33,
+        height=8,
+        width=8,
+        denoise_steps=2,
+        inference_horizon=10,
+    )
+    actions, _ = policy.predict_action_batch(obs, mode="eval")
+    assert actions.shape == (2, 10, 10)
+    assert torch.equal(actions[0, :, 0], torch.arange(10, dtype=torch.float32))
+
+    with pytest.raises(ValueError, match="inference_horizon"):
+        OpenWAMPolicy(
+            _Engine(),
+            num_frames=33,
+            height=8,
+            width=8,
+            denoise_steps=2,
+            inference_horizon=33,
+        )
+
+
+def test_openwam_policy_rejects_rl_paths():
+    """This adapter trains with SFT and rolls out for evaluation only."""
+    engine = SimpleNamespace(architecture=SimpleNamespace(action_dim=10))
+    policy = OpenWAMPolicy(engine, num_frames=33, height=8, width=8, denoise_steps=2)
+    with pytest.raises(NotImplementedError, match="mode='eval'"):
+        policy.predict_action_batch({"task_descriptions": ["a"]}, mode="train")
+    with pytest.raises(NotImplementedError, match="SFT and evaluation only"):
+        policy(forward_type=ForwardType.SAC)
+
+
+def test_openwam_sft_forward_delegates_native_loss():
+    class _Architecture(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(()))
+            self.seen = None
+
+        def prepare_inputs(self, data):
+            self.seen = data
+            return {"marker": torch.tensor(1.0)}
+
+        def compute_loss(self, **kwargs):
+            assert kwargs["lambda_video"] == 0.25
+            assert kwargs["lambda_action"] == 0.75
+            return {
+                "loss": self.weight * 2,
+                "loss_video": self.weight.detach(),
+                "loss_action": self.weight.detach() * 3,
+            }
+
+    architecture = _Architecture()
+    engine = type("_Engine", (), {"architecture": architecture})()
+    policy = OpenWAMPolicy(
+        engine,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=10,
+        lambda_video=0.25,
+        lambda_action=0.75,
+    )
+    sample = {"video": [], "prompt": "pick"}
+    output = policy(forward_type=ForwardType.SFT, data=[sample])
+    assert output["loss"].requires_grad
+    assert architecture.seen == [sample]
+    assert output["loss_action"].item() == 3
+    assert set(policy.state_dict()) == {"architecture.weight"}
 
 
 def test_custom_model_registration_smoke():
@@ -3373,9 +3716,9 @@ _fake_gym = MagicMock()
 _fake_gym.Env = _FakeGymEnv
 _fake_gym.Wrapper = _FakeGymWrapper
 
-if "gymnasium" not in sys.modules:
+if "gymnasium" not in sys.modules and importlib.util.find_spec("gymnasium") is None:
     sys.modules["gymnasium"] = _fake_gym
-if "imageio" not in sys.modules:
+if "imageio" not in sys.modules and importlib.util.find_spec("imageio") is None:
     sys.modules["imageio"] = MagicMock()
 
 
@@ -4640,6 +4983,18 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
+    from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
+
+    state_key = "omni.net.language_model.model.layers.0.self_attn.q_proj_moe_gen.weight"
+    wrapped_key = state_key.replace(
+        "layers.0.", "layers.0._checkpoint_wrapped_module._orig_mod."
+    )
+    assert actor_to_sglang_key(state_key) == "layers.0.self_attn.add_q_proj.weight"
+    assert actor_to_sglang_key(wrapped_key) == actor_to_sglang_key(state_key)
+    assert actor_to_sglang_key("omni.net_ema.language_model.weight") is None
+
+
 def _cosmos3_sglang_cfg(batching_max_size=None):
     server = (
         {} if batching_max_size is None else {"batching_max_size": batching_max_size}
@@ -4717,13 +5072,857 @@ def test_cosmos3_sglang_response_keeps_every_env_in_input_order():
         values[:, 9] = gripper
         return {"input_index": input_index, "action": {"values": values}}
 
-    actions, _ = adapter.parse_response(
-        {"data": [entry(1, 0.5), entry(0, -0.5)]}, state={}
+    actions, _ = adapter.decode_response(
+        {"data": [entry(1, 0.5), entry(0, -0.5)]}, state={}, mode="eval"
     )
 
     assert actions.shape == (2, 16, 7)
     assert torch.all(actions[0, :, 6] == -0.5)
     assert torch.all(actions[1, :, 6] == 0.5)
+
+
+def test_select_env_rows_and_infer_batch_size_support_ndarray():
+    from rlinf.models.embodiment.sglang_adapter import select_env_rows
+    from rlinf.utils.obs_compression import infer_obs_batch_size
+
+    env_obs = {
+        "main_images": np.arange(12, dtype=np.uint8).reshape(4, 3),
+        "task_descriptions": ["t0", "t1", "t2", "t3"],
+    }
+    assert infer_obs_batch_size(env_obs) == 4
+    sliced = select_env_rows(env_obs, [3, 1])
+    assert isinstance(sliced["main_images"], np.ndarray)
+    assert np.array_equal(
+        sliced["main_images"], np.array([[9, 10, 11], [3, 4, 5]], dtype=np.uint8)
+    )
+    assert sliced["task_descriptions"] == ["t3", "t1"]
+
+
+def test_dreamzero_sglang_adapter_orders_by_input_index_and_per_env_reset_mask(
+    monkeypatch,
+):
+    import importlib.util
+
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    dz_path = (
+        Path(__file__).resolve().parents[2]
+        / "rlinf"
+        / "models"
+        / "embodiment"
+        / "dreamzero"
+        / "sglang_adapter.py"
+    )
+    dz_spec = importlib.util.spec_from_file_location(
+        "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_path
+    )
+    dz_module = importlib.util.module_from_spec(dz_spec)
+    monkeypatch.setitem(
+        sys.modules, "rlinf.models.embodiment.dreamzero.sglang_adapter", dz_module
+    )
+    dz_spec.loader.exec_module(dz_module)
+    DreamZeroSGLangAdapter = dz_module.DreamZeroSGLangAdapter
+
+    adapter = DreamZeroSGLangAdapter.__new__(DreamZeroSGLangAdapter)
+    adapter.rank = 0
+    adapter._model = "dreamzero"
+    adapter._seed = 7
+    adapter._unapply = lambda actions, _obs: actions
+    adapter._actions_from_unapply = lambda actions: actions.numpy()
+
+    payload = adapter._build_payload(
+        {
+            "state": np.zeros((3, 1, 7), dtype=np.float32),
+            "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+        },
+        RequestContext(mode="eval", stage_id=0, reset=[False, True, False]),
+    )
+    assert payload["parameters"]["reset_mask"] == [False, True, False]
+
+    with pytest.raises(ValueError, match="reset_mask length"):
+        adapter._build_payload(
+            {
+                "state": np.zeros((3, 1, 7), dtype=np.float32),
+                "_dreamzero_prompt_texts": ["p0", "p1", "p2"],
+            },
+            RequestContext(mode="eval", stage_id=0, reset=[True, False]),
+        )
+
+    actions, _ = adapter.decode_response(
+        {
+            "data": [
+                {"input_index": 1, "action": {"values": np.full((2, 7), 2.0)}},
+                {"input_index": 0, "action": {"values": np.full((2, 7), 1.0)}},
+            ]
+        },
+        converted_obs={},
+        mode="eval",
+    )
+    assert actions.shape == (2, 2, 7)
+    assert torch.all(actions[0] == 1.0)
+    assert torch.all(actions[1] == 2.0)
+
+
+def test_cosmos3_validate_training_rejects_omitted_ema_enabled():
+    from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+
+    model_cfg = {
+        "model_type": "cosmos3",
+        "model_variant": "edge",
+        "num_action_chunks": 16,
+        "action_dim": 7,
+        "raw_action_dim": 10,
+        "action_mode": "frame_wise_relative",
+        "domain_name": "libero",
+        "domain_id": None,
+        "action_view_point": "ego_view",
+        "action_normalization": "quantile_rot",
+        "action_stats_path": "/tmp/stats.json",
+        "size": [256, 256],
+        "resolution": "256",
+        "num_frames": 1,
+        "fps": 20,
+        "action_fps": 20,
+        "num_inference_steps": 30,
+        "shift": 10.0,
+        "noise_level": 0.7,
+        "prompt_bytes": 128,
+        "tokenizer_path": "/tmp/tok",
+    }
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "embodied_nft",
+                "nft_xcur_source": "resample",
+                "nft_target_space": "x0",
+                "entropy_bonus": 0,
+                "kl_beta": 0,
+            },
+            "actor": {"model": dict(model_cfg)},
+            "rollout": {"model": dict(model_cfg)},
+        }
+    )
+    with pytest.raises(ValueError, match="ema_enabled=false"):
+        Cosmos3SGLangAdapter.validate_training(cfg)
+
+
+def test_cosmos3_flow_sde_transition_and_action_model_cpu_paths(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.base_policy import ForwardType
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import (
+        Cosmos3ActionModel,
+        flow_sde_transition,
+    )
+    from rlinf.models.embodiment.cosmos3.cosmos3_policy import encode_prompts
+
+    x_t = torch.zeros(2, 4)
+    vel = torch.ones(2, 4)
+    mean, std = flow_sde_transition(
+        x_t, vel, torch.tensor([[1.0], [1.0]]), torch.tensor([[0.5], [0.5]]), 0.5
+    )
+    assert torch.isfinite(mean).all() and torch.isfinite(std).all()
+    assert (std > 0).all()
+    with pytest.raises(ValueError, match="strictly decrease"):
+        flow_sde_transition(
+            x_t, vel, torch.tensor([[0.5], [0.5]]), torch.tensor([[0.5], [0.5]]), 0.5
+        )
+
+    class _StubOmni(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+            self.tensor_kwargs = {"device": torch.device("cpu"), "dtype": torch.float32}
+            self.tensor_kwargs_fp32 = {
+                "device": torch.device("cpu"),
+                "dtype": torch.float32,
+            }
+            self.config = SimpleNamespace(
+                ema=SimpleNamespace(enabled=False),
+                sound_gen=False,
+                max_action_dim=12,
+                rectified_flow_inference_config=SimpleNamespace(
+                    num_train_timesteps=1000
+                ),
+            )
+            self.input_video_key = "video"
+
+        def _encode_vision_item(self, state, *args, **kwargs):
+            return state
+
+        def _prepare_inference_data(self, batch, seed):
+            n = len(seed)
+            clean = SimpleNamespace(x0_tokens_action=[torch.zeros(2, 12)])
+            initial = [torch.zeros(28) for _ in range(n)]
+            reference = [torch.zeros(28) for _ in range(n)]
+            mask = [torch.cat([torch.ones(4), torch.zeros(24)]) for _ in range(n)]
+            return None, clean, None, None, initial, reference, mask, True
+
+        def _get_velocity(self, noise_x, **kwargs):
+            del kwargs
+            return [torch.full_like(x, 0.25) for x in noise_x]
+
+        def generate_samples_from_batch(self, batch, seed, **kwargs):
+            del batch, kwargs
+            actions = []
+            for _ in seed:
+                val = torch.zeros(2, 10)
+                val[:, 3] = 1.0
+                val[:, 7] = 1.0
+                actions.append(val)
+            return {"action": actions}
+
+    model_cfg = {
+        "num_action_chunks": 2,
+        "raw_action_dim": 10,
+        "action_dim": 7,
+        "num_inference_steps": 2,
+        "shift": 1.0,
+        "noise_level": 0.5,
+        "size": "16x16",
+        "action_normalization": "none",
+        "prompt_bytes": 32,
+    }
+    policy = Cosmos3ActionModel(_StubOmni(), model_cfg=model_cfg, ema_enabled=False)
+    monkeypatch.setattr(policy, "_build_batch", lambda images, prompts, device=None: {})
+
+    images = torch.zeros(2, 16, 16, 3, dtype=torch.uint8)
+    prompts = encode_prompts(["pick cup", "place cup"], width=32)
+
+    actions, replay = policy.sample_train_actions(images, prompts)
+    assert len(actions) == 2 and actions[0].shape == (2, 10)
+    assert replay["forward_inputs"]["nft_joint_x0"].shape == (2, 28)
+
+    nft_out = policy(
+        forward_type=ForwardType.NFT,
+        forward_inputs=replay["forward_inputs"],
+        nft_inputs={
+            "x_t": torch.zeros(2, 2, 10),
+            "timesteps": torch.tensor([0.5, 0.5]),
+        },
+    )
+    assert nft_out["v_theta"].shape == (2, 2, 10)
+    assert torch.allclose(nft_out["v_theta"], torch.full((2, 2, 10), 0.25))
+
+    eval_actions = policy.generate_eval_actions(images, prompts)
+    assert len(eval_actions) == 2 and eval_actions[0].shape == (2, 10)
+
+    env_obs = {
+        "main_images": torch.zeros(2, 16, 16, 3, dtype=torch.uint8),
+        "task_descriptions": ["pick cup", "place cup"],
+    }
+    pred_eval, eval_info = policy.predict_action_batch(env_obs, mode="eval")
+    assert pred_eval.shape == (2, 2, 7)
+    assert eval_info["forward_inputs"]["action"].shape == (2, 14)
+
+    pred_train, train_info = policy.predict_action_batch(env_obs, mode="train")
+    assert pred_train.shape == (2, 2, 7)
+    assert train_info["forward_inputs"]["nft_x0"].shape == (2, 2, 10)
+
+
+def test_cosmos3_load_diffusers_checkpoint_validates_action_and_target_keys(
+    tmp_path, monkeypatch
+):
+    from types import ModuleType, SimpleNamespace
+
+    from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
+        _load_diffusers_checkpoint,
+    )
+
+    cf_pkg = ModuleType("cosmos_framework")
+    cf_pkg.__path__ = []  # type: ignore[attr-defined]
+    cf_inf = ModuleType("cosmos_framework.inference")
+    cf_inf.__path__ = []  # type: ignore[attr-defined]
+    cf_model = ModuleType("cosmos_framework.inference.model")
+
+    state = {"is_diffusers": False, "weight_map": {}, "loaded_keys": set()}
+
+    class _Planner:
+        def __init__(self, path):
+            del path
+
+        def _normalize_target_state_dict(self, sd):
+            return dict(sd)
+
+        def _build_remapped_state_dict(self, target_sd):
+            del target_sd
+            return ({}, set(state["loaded_keys"]))
+
+    cf_model._is_diffusers_checkpoint = lambda p: state["is_diffusers"]
+    cf_model._diffusers_weight_map = lambda p: state["weight_map"]
+    cf_model._DiffusersLoadPlanner = _Planner
+    cf_model._DiffusersHuggingFaceStorageReader = lambda p: object()
+
+    monkeypatch.setitem(sys.modules, "cosmos_framework", cf_pkg)
+    monkeypatch.setitem(sys.modules, "cosmos_framework.inference", cf_inf)
+    monkeypatch.setitem(sys.modules, "cosmos_framework.inference.model", cf_model)
+
+    dummy_model = SimpleNamespace(net=torch.nn.Linear(2, 2, bias=False))
+
+    with pytest.raises(ValueError, match="missing model_index.json"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+    state["is_diffusers"] = True
+    state["weight_map"] = {"transformer.weight": "shard.safetensors"}
+    with pytest.raises(ValueError, match="missing trained action weights"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+    state["weight_map"] = {
+        "transformer.action_modality_embed": "s",
+        "transformer.action_proj_in.fc.weight": "s",
+        "transformer.action_proj_out.fc.weight": "s",
+    }
+    state["loaded_keys"] = set()
+    with pytest.raises(ValueError, match="must cover every model tensor"):
+        _load_diffusers_checkpoint(dummy_model, tmp_path)
+
+
+def test_hf_rollout_prepare_for_inference_guards_non_base_policy(monkeypatch):
+    from rlinf.models.embodiment.base_policy import BasePolicy
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+    class _NonBasePolicyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(2, 2)
+
+    class _BasePolicyStub(torch.nn.Module, BasePolicy):
+        def __init__(self):
+            super().__init__()
+            self.prepared_device = None
+
+        def prepare_for_inference(self, device):
+            self.prepared_device = device
+
+        def default_forward(self, *args, **kwargs):
+            return None
+
+        def predict_action_batch(self, *args, **kwargs):
+            return None, {}
+
+    for model, expect_prepared in (
+        (_NonBasePolicyModel(), False),
+        (_BasePolicyStub(), True),
+    ):
+        worker = hf_mod.MultiStepRolloutWorker.__new__(hf_mod.MultiStepRolloutWorker)
+        worker.cfg = OmegaConf.create(
+            {
+                "runner": {"ckpt_path": None},
+                "rollout": {
+                    "model": {"model_type": "openpi", "precision": "fp32"},
+                    "rlt_feature_model": None,
+                },
+            }
+        )
+        worker.model_cfg = worker.cfg.rollout.model
+        worker.enable_prefix = False
+        worker.enable_opd = False
+        worker.enable_cuda_graph = False
+        worker.value_only_bootstrap = False
+        worker.enable_offload = False
+        worker.expert_model = None
+        worker.torch_device_type = "cpu"
+        worker.device = 0
+        worker.setup_sample_params = lambda: None
+        monkeypatch.setattr(hf_mod, "get_model", lambda cfg: model)
+        monkeypatch.setattr(
+            hf_mod.PrefixRolloutRuntime,
+            "build",
+            staticmethod(lambda cfg, m, device=None: None),
+        )
+        worker.init_worker()
+        if expect_prepared:
+            assert model.prepared_device == torch.device("cpu:0")
+        else:
+            assert not hasattr(model, "prepare_for_inference")
+
+
+# --- OpenWAM checkpoint export ---------------------------------------------
+
+
+def _make_source(tmp_path: Path) -> Path:
+    source = tmp_path / "openwam-sft"
+    (source / "tokenizer").mkdir(parents=True)
+    (source / "tokenizer" / "tokenizer.json").write_text("{}")
+    (source / "config.yaml").write_text("model:\n  architecture: dual_system\n")
+    np.save(source / "normalization_stats.npy", np.zeros(3, dtype=np.float32))
+    save_file(
+        {
+            "action_backbone.weight": torch.zeros(2, 2),
+            "video_backbone.bias": torch.zeros(2),
+            "vlm_backbone.ignored": torch.zeros(1),
+        },
+        str(source / "checkpoint_step_30000.safetensors"),
+    )
+    return source
+
+
+def _make_rlinf_checkpoint(tmp_path: Path, extra: dict | None = None) -> Path:
+    step_dir = tmp_path / "results" / "checkpoints" / "global_step_7"
+    (step_dir / "actor" / "model_state_dict").mkdir(parents=True)
+    state = {
+        "architecture.action_backbone.weight": torch.full((2, 2), 3.0),
+        "architecture.video_backbone.bias": torch.full((2,), 4.0),
+        "architecture.vlm_backbone.ignored": torch.ones(1),
+    }
+    state.update(extra or {})
+    torch.save(state, step_dir / "actor" / "model_state_dict" / "full_weights.pt")
+    return step_dir
+
+
+def test_openwam_compose_fills_every_camera_slot():
+    """Head on top, left/right wrists below; single-view crops to the canvas."""
+    pytest.importorskip("openwam.dataloader.transforms.multiview")
+    from PIL import Image
+
+    from rlinf.models.embodiment.openwam.processing import (
+        _compose_observation_image,
+    )
+
+    def solid(color, size=(64, 48)):
+        return np.full((size[1], size[0], 3), color, dtype=np.uint8)
+
+    head = Image.fromarray(solid((255, 0, 0)))
+    wrists = np.stack([solid((0, 255, 0)), solid((0, 0, 255))])  # [2, H, W, 3]
+    layout = ["head_camera", "left_camera", "right_camera"]
+    image = _compose_observation_image(
+        head, wrists, multiview=True, camera_layout=layout, height=384, width=320
+    )
+    array = np.asarray(image)
+    assert array.shape == (384, 320, 3)
+    assert tuple(array[100, 160]) == (255, 0, 0)
+    assert tuple(array[320, 80]) == (0, 255, 0)
+    assert tuple(array[320, 240]) == (0, 0, 255)
+    # One wrist camera only: the right slot stays black, as in the dataset reader.
+    array = np.asarray(
+        _compose_observation_image(
+            head, wrists[0], multiview=True, camera_layout=layout, height=384, width=320
+        )
+    )
+    assert tuple(array[320, 80]) == (0, 255, 0) and tuple(array[320, 240]) == (0, 0, 0)
+    single = _compose_observation_image(
+        Image.fromarray(solid((9, 9, 9), size=(640, 480))),
+        None,
+        multiview=False,
+        camera_layout=layout,
+        height=384,
+        width=320,
+    )
+    assert single.size == (320, 384)
+
+
+def test_openwam_sft_recipe_builds_on_cpu_and_rejects_rl(monkeypatch):
+    """The SFT preset defers device placement to FSDP; RL recipes are refused."""
+    import hydra
+
+    from rlinf.config import validate_embodied_cfg, validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    assert cfg.actor.model.load_to_device is False
+    assert cfg.cluster.component_placement.actor == "0-7"
+    assert cfg.actor.global_batch_size == 8
+    assert cfg.actor.fsdp_config.gradient_checkpointing is True
+    # fp32 master weights: bf16 ones round away nearly every update at lr=1e-6.
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.fsdp_config.mixed_precision.param_dtype == "bf16"
+    # One FSDP unit (see OpenWAMPolicy); FSDP2 avoids FSDP1's full-precision
+    # unsharded flat parameter that does not fit for 12B parameters in fp32.
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert list(cfg.actor.fsdp_config.wrap_policy.module_classes_to_wrap) == [
+        "ResidualBlock"
+    ]
+    assert validate_sft_cfg(cfg) is cfg
+
+    rl_cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied", "only_eval": False},
+            "actor": {"model": {"model_type": "openwam"}},
+            "rollout": {"model": {"model_type": "openwam"}},
+            "algorithm": {},
+        }
+    )
+    with pytest.raises(ValueError, match="RL training with the OpenWAM policy"):
+        validate_embodied_cfg(rl_cfg)
+
+
+@pytest.mark.parametrize("name", ["mixture_sft_openwam"])
+def test_openwam_dataset_sft_recipes_inherit_the_libero_recipe(name):
+    """The mixture recipe only changes paths and the experiment name."""
+    import hydra
+
+    from rlinf.config import validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        cfg = hydra.compose(config_name=name)
+        base = hydra.compose(config_name="libero_sft_openwam")
+    assert validate_sft_cfg(cfg) is cfg
+    assert cfg.runner.logger.experiment_name == name
+    assert str(cfg.data.train_data_paths).startswith("/path/to/")
+    assert cfg.data.train_data_paths != base.data.train_data_paths
+    assert str(cfg.actor.model.model_path).startswith("/path/to/")
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.model.load_to_device is False
+    assert cfg.actor.fsdp_config.strategy == "fsdp2"
+    assert cfg.actor.optim.lr == base.actor.optim.lr
+
+
+def test_openwam_libero_sft_smoke_recipe_validates(monkeypatch):
+    """The e2e SFT smoke reads CI assets and keeps the recipe's FSDP2 layout."""
+    import hydra
+
+    from rlinf.config import validate_sft_cfg
+
+    repo = Path(__file__).resolve().parents[2]
+    # The smoke resolves the SFT presets through ${oc.env:REPO_PATH}.
+    monkeypatch.setenv("REPO_PATH", str(repo))
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "tests/e2e_tests/sft")
+    ):
+        cfg = hydra.compose(config_name="libero_sft_openwam")
+    with hydra.initialize_config_dir(
+        version_base="1.1", config_dir=str(repo / "examples/sft/config")
+    ):
+        recipe = hydra.compose(config_name="libero_sft_openwam")
+    assert validate_sft_cfg(cfg) is cfg
+    assert cfg.runner.max_steps == 1
+    assert str(cfg.actor.model.model_path).startswith("/workspace/dataset/")
+    assert str(cfg.data.train_data_paths).startswith("/workspace/dataset/")
+    assert cfg.actor.fsdp_config.strategy == recipe.actor.fsdp_config.strategy
+    assert (
+        cfg.actor.fsdp_config.wrap_policy.module_classes_to_wrap
+        == recipe.actor.fsdp_config.wrap_policy.module_classes_to_wrap
+    )
+
+
+def test_openwam_get_model_requires_model_config_path():
+    """The model factory reports a role-neutral missing checkpoint field."""
+    from rlinf.models.embodiment.openwam import get_model
+
+    with pytest.raises(ValueError, match="model_path.*model config"):
+        get_model(OmegaConf.create({}))
+
+
+def test_openwam_get_model_honors_load_to_device(monkeypatch):
+    """SFT builds the policy on the CPU for FSDP; rollout loads straight to the device."""
+    from rlinf.models.embodiment import openwam as openwam_module
+
+    seen, retargets = [], []
+
+    def fake_from_checkpoint(cls, **kwargs):
+        seen.append(kwargs)
+        policy = torch.nn.Module()
+        policy.retarget_runtime_device = MagicMock()
+        retargets.append(policy.retarget_runtime_device)
+        return policy
+
+    monkeypatch.setattr(
+        OpenWAMPolicy, "from_checkpoint", classmethod(fake_from_checkpoint)
+    )
+    cfg = OmegaConf.create(
+        {
+            "model_path": "/ckpt",
+            "device": "cuda:1",
+            "load_to_device": False,
+            "num_frames": 33,
+            "openwam": {"inference_horizon": 10},
+        }
+    )
+    openwam_module.get_model(cfg, torch.bfloat16)
+    cfg.load_to_device = True
+    openwam_module.get_model(cfg, torch.bfloat16)
+    assert [call["device"] for call in seen] == ["cpu", "cuda:1"]
+    assert seen[0]["inference_horizon"] == 10
+    assert seen[0]["torch_dtype"] == torch.bfloat16
+    # The CPU-built policy still prepares inputs on the accelerator FSDP uses.
+    retargets[0].assert_called_once_with(torch.device("cuda:1"))
+    retargets[1].assert_not_called()
+
+
+def test_openwam_retarget_runtime_device_updates_cached_devices():
+    """Retargeting rewrites OpenWAM's cached devices and leaves weights alone."""
+    video = SimpleNamespace(_device=torch.device("cpu"))
+    architecture = SimpleNamespace(
+        action_dim=10,
+        _device=torch.device("cpu"),
+        backbones={"video": video, "vlm": SimpleNamespace()},
+    )
+    policy = OpenWAMPolicy(
+        SimpleNamespace(architecture=architecture),
+        num_frames=33,
+        height=8,
+        width=8,
+        denoise_steps=2,
+    )
+    policy.retarget_runtime_device("cuda:3")
+    assert architecture._device == torch.device("cuda:3")
+    assert video._device == torch.device("cuda:3")
+    assert not hasattr(architecture.backbones["vlm"], "_device")
+
+
+def test_openwam_from_checkpoint_disables_video_decode(tmp_path, monkeypatch):
+    """The engine reads decode_video from the top-level cfg.optimization only."""
+    import sys
+
+    from omegaconf import OmegaConf
+
+    class _Architecture(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+            self.frozen = torch.nn.Dropout(p=0.5)
+            self._dtype = torch.bfloat16
+            self.calls = []
+
+        def freeze_modules(self, names):
+            self.calls.append(("freeze", list(names)))
+            return list(names)
+
+        def init_training_schedulers(self, num_timesteps):
+            self.calls.append(("schedulers", num_timesteps))
+
+        def set_training_runtime(self, **kwargs):
+            self.calls.append(("runtime", kwargs))
+
+    engines = []
+
+    class _Engine:
+        def __init__(self, cfg, architecture):
+            self.cfg, self.architecture = cfg, architecture
+            engines.append(self)
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "config.yaml").write_text(
+        "model:\n  video_backbone:\n    encoder:\n      name: wan22_vae\n"
+    )
+    loaded_cfg = OmegaConf.create(
+        {
+            "model": {"freeze": ["frozen"]},
+            "dataloader": {"num_frames": 33, "video_stride": 4},
+            "inference": {},
+        }
+    )
+    deploy = ModuleType("openwam.deploy")
+    deploy.JointInferenceEngine = _Engine
+    deploy.load_from_checkpoint_dir = lambda path, device, ckpt_name: (
+        loaded_cfg,
+        _Architecture(),
+    )
+    monkeypatch.setitem(sys.modules, "openwam", ModuleType("openwam"))
+    monkeypatch.setitem(sys.modules, "openwam.deploy", deploy)
+
+    policy = OpenWAMPolicy.from_checkpoint(
+        model_path=str(ckpt),
+        ckpt_name=None,
+        device="cpu",
+        torch_dtype=torch.float32,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=4,
+        runtime_dtype=torch.bfloat16,
+    )
+    cfg = engines[0].cfg
+    # The engine reads the switch from the top-level optimization section.
+    assert cfg.optimization.decode_video is False
+    assert (cfg.inference.num_frames, cfg.inference.denoise_steps) == (33, 4)
+    assert cfg.inference.video_num_frames == 9
+    assert policy.architecture.calls[0] == ("freeze", ["frozen"])
+    # precision reaches the weights: fp32 master weights for the SFT optimizer.
+    assert next(policy.parameters()).dtype == torch.float32
+    assert policy.architecture._dtype == torch.bfloat16
+    policy.train()
+    assert policy.architecture.frozen.training is False
+    # RLinf's fsdp_config.gradient_checkpointing reaches OpenWAM's runtime flags
+    # and keeps the checkpoint's timestep boundaries.
+    policy.gradient_checkpointing_enable()
+    kind, runtime = policy.architecture.calls[-1]
+    assert kind == "runtime" and runtime["use_gradient_checkpointing"] is True
+    assert runtime["max_timestep_boundary"] == 1.0
+
+    # Eval recipes pass no runtime dtype: OpenWAM's cached input dtype must
+    # follow the recast parameters instead of the checkpoint's training dtype.
+    policy = OpenWAMPolicy.from_checkpoint(
+        model_path=str(ckpt),
+        ckpt_name=None,
+        device="cpu",
+        torch_dtype=torch.float32,
+        num_frames=33,
+        height=384,
+        width=320,
+        denoise_steps=4,
+    )
+    assert next(policy.parameters()).dtype == torch.float32
+    assert policy.architecture._dtype == torch.float32
+
+
+def test_openwam_export_rebuilds_native_checkpoint_dir(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(tmp_path)
+    out = tmp_path / "exported"
+
+    written = export_checkpoint(step_dir, source, out)
+
+    assert written == out / "checkpoint_step_7.safetensors"
+    exported = load_file(str(written))
+    assert set(exported) == {"action_backbone.weight", "video_backbone.bias"}
+    assert torch.equal(exported["action_backbone.weight"], torch.full((2, 2), 3.0))
+    assert (out / "config.yaml").read_text() == (source / "config.yaml").read_text()
+    assert (out / "tokenizer" / "tokenizer.json").is_file()
+    assert (out / "normalization_stats.npy").is_file()
+    assert np.array_equal(
+        np.load(out / "normalization_stats.npy"), np.zeros(3, dtype=np.float32)
+    )
+    assert not list(out.glob("checkpoint_step_30000*"))
+    assert not (out / "rlinf_value_head.pt").exists()
+
+    # An explicit --normalization-stats file overrides the source checkpoint's stats.
+    custom_stats = tmp_path / "custom_stats.npy"
+    np.save(custom_stats, np.ones(3, dtype=np.float32))
+    override_out = tmp_path / "exported-override"
+    export_checkpoint(step_dir, source, override_out, normalization_stats=custom_stats)
+    assert np.array_equal(
+        np.load(override_out / "normalization_stats.npy"), np.ones(3, dtype=np.float32)
+    )
+    with pytest.raises(FileNotFoundError, match="Normalization stats file not found"):
+        export_checkpoint(
+            step_dir,
+            source,
+            tmp_path / "missing-stats-out",
+            normalization_stats=tmp_path / "does_not_exist.npy",
+        )
+    # Keys outside architecture.* (for example an RL value head) are rejected.
+    foreign = _make_rlinf_checkpoint(
+        tmp_path / "foreign", {"value_head.0.weight": torch.ones(1, 8)}
+    )
+    with pytest.raises(ValueError, match="outside architecture"):
+        export_checkpoint(foreign, source, tmp_path / "foreign-out")
+
+
+def test_openwam_export_rejects_foreign_source(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(
+        tmp_path, {"architecture.action_backbone.extra": torch.zeros(1)}
+    )
+    with pytest.raises(ValueError, match="differ from the source"):
+        export_checkpoint(step_dir, source, tmp_path / "out")
+    written = export_checkpoint(
+        step_dir, source, tmp_path / "out", allow_key_mismatch=True
+    )
+    assert "action_backbone.extra" in load_file(str(written))
+
+
+def test_openwam_export_links_assets_and_infers_step(tmp_path):
+    source = _make_source(tmp_path)
+    step_dir = _make_rlinf_checkpoint(tmp_path)
+    assert infer_step(step_dir) == 7
+    out = tmp_path / "linked"
+    export_checkpoint(step_dir, source, out, step=12, link_assets=True)
+    assert (out / "tokenizer").is_symlink()
+    assert (out / "checkpoint_step_12.safetensors").is_file()
+    # A bare weights file outside a global_step_N directory needs --step.
+    bare = tmp_path / "weights.pt"
+    bare.write_bytes(
+        (step_dir / "actor" / "model_state_dict" / "full_weights.pt").read_bytes()
+    )
+    assert infer_step(bare) is None
+    with pytest.raises(ValueError, match="--step"):
+        export_checkpoint(bare, source, tmp_path / "nostep")
+    written = export_checkpoint(bare, source, tmp_path / "bare", step=3)
+    assert written.name == "checkpoint_step_3.safetensors"
+
+
+@pytest.mark.parametrize("bad_rotation", [[0, 0, 0, 0, 0, 0], [1, 0, 0, 2, 0, 0]])
+def test_openwam_libero_degenerate_rotation_keeps_orientation(bad_rotation):
+    actions = np.zeros((1, 2, 10), dtype=np.float32)
+    actions[..., :3] = [0.1, -0.2, 0.3]
+    actions[..., 9] = 0.75
+    actions[0, 0, 3:9] = [1, 0, 0, 0, 1, 0]
+    actions[0, 1, 3:9] = bad_rotation
+    result = prepare_actions(actions, "libero", "openwam", 2, 10)
+    expected = np.broadcast_to([0.1, -0.2, 0.3, 0, 0, 0, -0.75], (1, 2, 7))
+    np.testing.assert_allclose(result, expected, atol=1e-6)
+    assert np.isfinite(result).all()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.openwam.inference_horizon=0",
+        ],
+        [
+            "rollout.model.num_action_chunks=0",
+            "rollout.model.num_frames=1",
+            "rollout.model.openwam.inference_horizon=null",
+        ],
+        [
+            "rollout.model.num_action_chunks=-1",
+            "rollout.model.openwam.inference_horizon=-1",
+        ],
+    ],
+)
+def test_openwam_eval_rejects_nonpositive_chunks(openwam_eval_recipe, overrides):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval", overrides)
+    with pytest.raises(ValueError, match="positive"):
+        validate_openwam_eval_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_field,bad_value,message",
+    [
+        (
+            "max_steps_per_rollout_epoch",
+            605,
+            "env.eval.envs.second.max_steps_per_rollout_epoch",
+        ),
+        ("env_type", "robotwin", "env.eval.envs.second.env_type"),
+    ],
+)
+def test_openwam_eval_validates_each_environment(
+    openwam_eval_recipe, bad_field, bad_value, message
+):
+    from rlinf.config import validate_openwam_eval_cfg
+
+    cfg = openwam_eval_recipe("libero_spatial_openwam_eval")
+    env_cfg = OmegaConf.to_container(cfg.env.eval, resolve=True)
+    cfg.env.eval = {"envs": {"first": env_cfg, "second": env_cfg}}
+    validate_openwam_eval_cfg(cfg)
+    cfg.env.eval.envs.second[bad_field] = bad_value
+    with pytest.raises(ValueError, match=message):
+        validate_openwam_eval_cfg(cfg)
+
+
+def test_openwam_eval_validation_rejects_inconsistent_recipes(openwam_eval_recipe):
+    """Chunking, step budget and action bridge are checked before the model loads."""
+    from rlinf.config import validate_cfg
+
+    def validate(*overrides):
+        cfg = openwam_eval_recipe("libero_spatial_openwam_eval", list(overrides))
+        cfg.runner.task_type = "embodied_eval"
+        return validate_cfg(cfg)
+
+    validate()
+    with pytest.raises(ValueError, match="num_action_chunks=10"):
+        validate("rollout.model.num_action_chunks=32")
+    with pytest.raises(ValueError, match="num_action_chunks=48"):
+        validate(
+            "rollout.model.openwam.inference_horizon=null",
+            "rollout.model.num_frames=49",
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        validate("env.eval.max_steps_per_rollout_epoch=605")
 
 
 @pytest.mark.parametrize(
@@ -5940,6 +7139,60 @@ def test_gr00t_n1d6_batched_eagle_processor_aligns_frames_to_patch_factor(monkey
     assert out_224["images"][0].shape == (3, 224, 224)
 
 
+def test_cosmos3_sglang_training_returns_nft_endpoints_without_logprobs():
+    from safetensors.torch import save
+
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import shifted_timesteps
+    from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+
+    cfg = _cosmos3_sglang_cfg(batching_max_size=2)
+    cfg.rollout.model.update(
+        num_action_chunks=2, num_frames=3, num_inference_steps=4, size="32x32"
+    )
+    adapter = Cosmos3SGLangAdapter(cfg, rank=0)
+    obs = {
+        "main_images": torch.zeros(2, 32, 32, 3, dtype=torch.uint8),
+        "task_descriptions": ["pick the bowl", "pick the bowl"],
+    }
+    payload, state = adapter.encode_request(obs, mode="train")
+    assert payload["rollout_return_step_indices"] == [4]
+
+    def tensor(value):
+        return {"__tensor__": True, "data": save({"t": value})}
+
+    times = shifted_timesteps(4, 10.0, torch.device("cpu"))
+    raw_actions = torch.zeros(2, 2, 10)
+    raw_actions[:, :, 3] = 1.0
+    raw_actions[:, :, 7] = 1.0
+    raw_actions[0, :, 9] = -0.5
+    raw_actions[1, :, 9] = 0.5
+    endpoints = torch.arange(56, dtype=torch.float32).reshape(2, 28)
+    response = [
+        {
+            "generated_output": tensor(raw_actions[i]),
+            "dit_trajectory": {
+                "timesteps": tensor(times[-1:] * 1000),
+                "sigmas": tensor(times),
+                "latents": tensor(endpoints[i : i + 1]),
+            },
+        }
+        for i in range(2)
+    ]
+
+    actions, info = adapter.decode_response(response, state, mode="train")
+    assert actions.shape == (2, 2, 7)
+    torch.testing.assert_close(actions[:, :, 6], raw_actions[:, :, 9])
+    inputs = info["forward_inputs"]
+    torch.testing.assert_close(inputs["nft_x0"], raw_actions)
+    torch.testing.assert_close(inputs["nft_joint_x0"], endpoints)
+    assert inputs["nft_joint_noise"].shape == endpoints.shape
+    assert torch.isfinite(inputs["nft_joint_noise"]).all()
+    assert info["prev_logprobs"].shape == (2, 2, 7)
+    assert not info["prev_logprobs"].any()
+    assert info["prev_values"] is None
+    assert not {"latent", "next_latent", "step"}.intersection(inputs)
+
+
 def test_psi0_rtc_prefix_survives_the_last_denoise_step():
     from rlinf.models.embodiment.psi0.psi0_sampler import (
         Psi0StochasticTransitionSampler,
@@ -6054,6 +7307,380 @@ def test_lingbotvlav2_rl_trains_the_action_expert_but_not_its_routers():
     )
 
 
+def test_lingbotvlav2_sft_mode_keeps_backbone_in_train_mode():
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
+    )
+
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.qwenvl_with_expert = torch.nn.Module()
+            self.model.qwenvl_with_expert.qwenvl = torch.nn.Linear(2, 2)
+
+    sft_model = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
+    torch.nn.Module.__init__(sft_model)
+    sft_model.vla_model = Policy()
+    sft_model.train()
+
+    rl_model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    torch.nn.Module.__init__(rl_model)
+    rl_model.vla_model = Policy()
+    rl_model.train()
+
+    assert sft_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not rl_model.vla_model.model.qwenvl_with_expert.qwenvl.training
+    assert not hasattr(rl_model, "apply_fsdp2")
+    assert not hasattr(rl_model, "register_optimizer_hooks")
+
+
+def test_lingbotvlav2_sft_forward_preserves_batch_inputs():
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
+    )
+
+    class CapturingPolicy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = torch.nn.Linear(1, 1)
+            self.received = None
+
+        def forward(self, **kwargs):
+            self.received = kwargs
+            scalar = torch.tensor(1.0)
+            loss_dict = {
+                "router_z_loss": torch.tensor(0.1),
+                "moe_summary/entropy_avg_rank0": torch.tensor(0.5),
+                "batch_mean_losses": torch.tensor([1.0, 2.0]),
+                "extra_detail": torch.tensor(0.25),
+            }
+            return scalar, scalar, scalar, scalar, scalar, scalar, loss_dict, None
+
+    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
+    torch.nn.Module.__init__(adapter)
+    policy = CapturingPolicy()
+    adapter.vla_model = policy
+    adapter.sft_teachers = None
+    adapter.log_detailed_sft_metrics = False
+    joint_mask = torch.tensor([[[True, False], [True, True]]])
+    action_is_pad = torch.tensor([[False, True]])
+    noise = torch.randn(1, 2, 2)
+    time = torch.tensor([0.25])
+    data = {
+        "images": torch.randn(1, 1, 3, 2, 2),
+        "img_masks": torch.ones(1, 1, dtype=torch.bool),
+        "state": torch.randn(1, 2),
+        "lang_tokens": torch.ones(1, 2, dtype=torch.long),
+        "lang_masks": torch.ones(1, 2, dtype=torch.bool),
+        "actions": torch.randn(1, 2, 2),
+        "joint_mask": joint_mask,
+        "action_is_pad": action_is_pad,
+        "noise": noise,
+        "time": time,
+        "depth_targets": torch.randn(1, 3, 2),
+        "future_depth_targets": torch.randn(1, 3, 2),
+        "future_video_targets": torch.randn(1, 3, 2),
+        "future_video_current_patch": torch.randn(1, 3, 2),
+    }
+    original_joint_mask = joint_mask.clone()
+    original_noise = noise.clone()
+    original_time = time.clone()
+
+    output = adapter.sft_forward(data)
+
+    assert torch.equal(policy.received["joint_mask"], original_joint_mask)
+    assert torch.equal(policy.received["action_is_pad"], action_is_pad)
+    assert torch.equal(policy.received["noise"], original_noise)
+    assert torch.equal(policy.received["time"], original_time)
+    assert torch.equal(data["joint_mask"], original_joint_mask)
+    assert policy.received["state"].dtype == data["state"].dtype
+    for key in (
+        "depth_targets",
+        "future_depth_targets",
+        "future_video_targets",
+        "future_video_current_patch",
+    ):
+        torch.testing.assert_close(policy.received[key], data[key], rtol=0, atol=0)
+    assert "router_z_loss" in output
+    assert "moe_summary/entropy_avg" in output
+    assert "moe_summary/entropy_avg_rank0" not in output
+    assert "batch_mean_losses" not in output
+    assert "extra_detail" not in output
+
+    adapter.log_detailed_sft_metrics = True
+    detailed = adapter.sft_forward(data)
+    assert "extra_detail" in detailed
+    assert "batch_mean_losses" not in detailed
+
+
+def test_lingbotvlav2_read_checkpoint_metadata(monkeypatch, tmp_path):
+    from rlinf.models.embodiment.lingbotvlav2.utils import read_checkpoint_metadata
+
+    complete_dir = tmp_path / "complete"
+    complete_dir.mkdir()
+    expected_complete = {
+        "max_action_dim": 55,
+        "chunk_size": 50,
+        "source": "checkpoint",
+    }
+    (complete_dir / "config.json").write_text(json.dumps(expected_complete))
+    invalid_yaml = tmp_path / "invalid.yaml"
+    invalid_yaml.write_text("invalid: [")
+    assert (
+        read_checkpoint_metadata(complete_dir, invalid_yaml, action_chunk_size=32)
+        == expected_complete
+    )
+
+    foundation_dir = tmp_path / "foundation"
+    foundation_dir.mkdir()
+    (foundation_dir / "config.json").write_text(json.dumps({"model_type": "qwen3_vl"}))
+    training_config_path = tmp_path / "lingbotvla_cli.yaml"
+    training_config_path.write_text(
+        "model:\n"
+        "  max_action_dim: 55\n"
+        "  max_state_dim: 55\n"
+        "  chunk_size: 32\n"
+        "train:\n"
+        "  chunk_size: 50\n"
+        "  router_z_loss_coeff: 1e-4\n"
+    )
+    assert read_checkpoint_metadata(
+        foundation_dir, training_config_path, action_chunk_size=50
+    ) == {
+        "max_action_dim": 55,
+        "max_state_dim": 55,
+        "chunk_size": 50,
+        "router_z_loss_coeff": 0.0001,
+        "align_params": {},
+    }
+
+    no_chunk_cfg = tmp_path / "no_chunk.yaml"
+    no_chunk_cfg.write_text(
+        json.dumps(
+            {
+                "model": {"config_key": "LingbotVLAV2Config"},
+                "train": {"max_action_dim": 55, "max_state_dim": 55},
+            }
+        )
+    )
+    metadata = read_checkpoint_metadata(
+        foundation_dir, no_chunk_cfg, action_chunk_size=50
+    )
+    assert metadata["max_action_dim"] == 55
+    assert metadata["max_state_dim"] == 55
+    assert metadata["chunk_size"] == 50
+
+    missing_state_cfg = tmp_path / "missing_state.yaml"
+    missing_state_cfg.write_text(
+        json.dumps({"model": {}, "train": {"max_action_dim": 55}})
+    )
+    with pytest.raises(ValueError, match="max_state_dim"):
+        read_checkpoint_metadata(
+            foundation_dir, missing_state_cfg, action_chunk_size=50
+        )
+
+    if importlib.util.find_spec("lingbotvla") is not None:
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None: (8, 0)
+        )
+        monkeypatch.setattr(
+            torch.cuda, "get_device_name", lambda device=None: "CPU test"
+        )
+        cli_ckpt_dir = tmp_path / "run" / "checkpoints" / "global_step_0" / "hf_ckpt"
+        cli_ckpt_dir.mkdir(parents=True)
+        (cli_ckpt_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen3_vl"})
+        )
+        (tmp_path / "run" / "lingbotvla_cli.yaml").write_text(
+            json.dumps(
+                {
+                    "model": {"max_action_dim": 55, "max_state_dim": 55},
+                    "train": {"chunk_size": 50},
+                }
+            )
+        )
+        assert read_checkpoint_metadata(
+            cli_ckpt_dir, invalid_yaml, action_chunk_size=50
+        ) == {"max_action_dim": 55, "max_state_dim": 55, "chunk_size": 50}
+
+
+def test_lingbotvlav2_sft_config_validation(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_fsdp_cfg, validate_sft_cfg
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_sft_lingbotvlav2")
+    OmegaConf.resolve(cfg)
+    assert not cfg.actor.model.get("is_sft", False)
+    for unused_key in (
+        "num_steps",
+        "noise_level",
+        "forward_micro_batch_size",
+        "add_value_head",
+        "enable_alignment_heads",
+    ):
+        assert unused_key not in cfg.actor.model
+    for unused_path in ("robot_config_path", "stats_path"):
+        assert unused_path not in cfg.actor.model.lingbotvlav2
+    assert cfg.data.train_data_paths == "/path/to/robotwin_train.txt"
+    assert cfg.actor.model.model_path == "/path/to/lingbot-vla-v2-6b"
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert cfg.actor.model.precision == "fp32"
+    assert cfg.actor.model.action_dim == 14
+    assert cfg.actor.model.lingbotvlav2.config_path == "/path/to/lingbot-vla-v2"
+    assert cfg.actor.model.lingbotvlav2.training_config_path == "/path/to/robotwin.yaml"
+    validate_sft_cfg(cfg)
+    validate_fsdp_cfg(cfg.actor)
+
+    assert cfg.actor.model.is_sft is True
+    assert "enable_alignment_heads" not in cfg.actor.model
+    assert cfg.actor.optim.optimizer == "muon"
+    assert cfg.actor.optim.lr_scheduler == "cosine"
+    assert cfg.actor.optim.muon_include_3d_params is True
+
+    alias_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    alias_cfg.actor.model.precision = "32"
+    alias_cfg.actor.fsdp_config.strategy = "FSDP2"
+    alias_cfg.actor.fsdp_config.sharding_strategy = "full-shard"
+    alias_cfg.actor.fsdp_config.amp_autocast = None
+    alias_cfg.actor.fsdp_config.mixed_precision = None
+    alias_cfg.actor.fsdp_config.grad_scaler = None
+    validate_sft_cfg(alias_cfg)
+
+    eval_only_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    eval_only_cfg.data.train_data_paths = None
+    eval_only_cfg.data.val_data_paths = "/tmp/val.txt"
+    with pytest.raises(ValueError, match="train_data_paths"):
+        validate_sft_cfg(eval_only_cfg)
+
+    invalid_cases = [
+        ("actor.model.lingbotvlav2.config_path", "", "config_path"),
+        ("actor.model.is_lora", True, "is_lora"),
+        ("actor.model.precision", "bf16", "precision=fp32"),
+        ("data.val_data_paths", "/tmp/val.txt", "val_data_paths"),
+        ("actor.enable_offload", True, "enable_offload"),
+        ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
+        ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
+        (
+            "actor.fsdp_config.gradient_checkpointing",
+            True,
+            "train.enable_gradient_checkpointing",
+        ),
+        ("actor.fsdp_config.cpu_offload", True, "cpu_offload"),
+        ("actor.fsdp_config.amp_autocast.enabled", True, "amp_autocast"),
+        ("actor.fsdp_config.grad_scaler.enabled", True, "grad_scaler"),
+        ("actor.fsdp_config.mixed_precision.param_dtype", "bf16", "param_dtype=null"),
+    ]
+    for dotted_key, bad_value, match in invalid_cases:
+        bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+        OmegaConf.update(bad_cfg, dotted_key, bad_value)
+        with pytest.raises(ValueError, match=match):
+            validate_sft_cfg(bad_cfg)
+
+
+@pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])
+def test_lingbotvlav2_sft_rejects_missing_future_images(future_images):
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        AlignmentTeachers,
+    )
+
+    teachers = object.__new__(AlignmentTeachers)
+    teachers.align_params = {"depth": None, "use_future_video": True}
+    batch = {"pil_images": torch.ones(1), **future_images}
+
+    with pytest.raises(ValueError, match="requires future_pil_images"):
+        teachers.add_targets(batch, torch.device("cpu"), "cpu")
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_lingbotvlav2_load_vla_checkpoint_handles_disabled_alignment_heads(
+    tmp_path, sharded
+):
+    from safetensors.torch import save_file
+    from torch import nn
+
+    from rlinf.models.embodiment.lingbotvlav2.utils import load_vla_checkpoint
+
+    class FakePolicy(nn.Module):
+        def __init__(self, with_alignment: bool):
+            super().__init__()
+            self.model = nn.Module()
+            self.model.proj = nn.Linear(2, 2, bias=False)
+            if with_alignment:
+                self.model.depth_align_embs = nn.Parameter(torch.empty(3, 2))
+
+    tensors = {
+        "model.proj.weight": torch.ones(2, 2),
+        "model.depth_align_embs": torch.ones(3, 2),
+    }
+    if sharded:
+        shard_name = "model-00001-of-00001.safetensors"
+        save_file(tensors, str(tmp_path / shard_name))
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "total_size": sum(t.numel() * 4 for t in tensors.values())
+                    },
+                    "weight_map": dict.fromkeys(tensors, shard_name),
+                }
+            ),
+            encoding="utf-8",
+        )
+    else:
+        save_file(tensors, str(tmp_path / "model.safetensors"))
+    model = FakePolicy(with_alignment=False)
+
+    def disabled_alignment_keys():
+        full_policy = FakePolicy(with_alignment=True)
+        return (set(full_policy.state_dict()) - set(model.state_dict())) | {
+            "model.future_video_head.weight"
+        }
+
+    load_vla_checkpoint(
+        model,
+        tmp_path,
+        strict=False,
+        allowed_extra_keys_fn=disabled_alignment_keys,
+    )
+    assert torch.equal(model.model.proj.weight, torch.ones(2, 2))
+
+    with pytest.raises(RuntimeError):
+        load_vla_checkpoint(
+            model,
+            tmp_path,
+            strict=True,
+            allowed_extra_keys_fn=lambda: pytest.fail("provider must not run"),
+        )
+
+    if sharded:
+        return
+    save_file(
+        {
+            "model.proj.weight": torch.ones(2, 2),
+            "model.unexpected.weight": torch.ones(1),
+        },
+        str(tmp_path / "model.safetensors"),
+    )
+    with pytest.raises(RuntimeError, match="disabled alignment heads"):
+        load_vla_checkpoint(
+            model,
+            tmp_path,
+            strict=False,
+            allowed_extra_keys_fn=disabled_alignment_keys,
+        )
+
+
 def _lingbotvlav2_ppo_cfg(overrides: dict):
     """The PPO settings LingBot-VLA V2 accepts, with dotted-key overrides."""
     cfg = OmegaConf.create(
@@ -6091,6 +7718,7 @@ def _lingbotvlav2_ppo_cfg(overrides: dict):
             "cast_forward_inputs",
         ),
         ("rollout.model.precision", "fp32", "rollout.model.precision=bf16"),
+        ("actor.model.is_sft", True, "is_sft=false"),
     ],
 )
 def test_lingbotvlav2_rejects_unsupported_ppo_settings(key, value, message):
@@ -6142,6 +7770,9 @@ def test_lingbotvlav2_smoke_config_composes(monkeypatch):
     OmegaConf.resolve(cfg)
     assert dict(cfg.cluster.component_placement) == {"actor, env, rollout": "0-1"}
     assert cfg.actor.model.model_type == "lingbotvlav2"
+    assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
+    rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
+    assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
     assert cfg.actor.model.action_dim == 14
     assert cfg.actor.model.num_action_chunks == 50
     assert cfg.actor.model.precision == "fp32" and cfg.rollout.model.precision == "bf16"
@@ -6495,6 +8126,128 @@ def test_steam_gate_uses_head_metadata_and_warns_on_overrides(tmp_path, caplog):
         gate = SteamRoutingGate(_FakeSteamCritic(), cfg)
     assert gate.enter_threshold == 0.1
     assert "actor_switch.enter_threshold" in caplog.text
+
+
+def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
+    monkeypatch, tmp_path
+):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", str(tmp_path / "assets"))
+    for name in ("LINGBOT_VLA_V2_PATH", "LINGBOT_VLA_V2_ROBOTWIN_ROOT", "QWEN3VL_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_click_bell_ppo_lingbotvlav2")
+    OmegaConf.resolve(cfg)
+
+    assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
+    assert cfg.actor.model.model_path == ""
+    assert cfg.actor.model.tokenizer_path == ""
+    assert cfg.actor.model.lingbotvlav2.training_config_path == ""
+    assert cfg.actor.model.lingbotvlav2.robot_config_path == ""
+    assert cfg.actor.model.lingbotvlav2.stats_path == ""
+    rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
+    assert rollout_model_cfg.model_path == cfg.actor.model.model_path
+    assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
+
+
+def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_path):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("ROBOTWIN_ASSETS_PATH", str(tmp_path / "assets"))
+    for name in ("LINGBOT_VLA_V2_PATH", "LINGBOT_VLA_V2_ROBOTWIN_ROOT", "QWEN3VL_PATH"):
+        monkeypatch.delenv(name, raising=False)
+
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/robotwin"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_click_bell_lingbotvlav2_eval")
+    OmegaConf.resolve(cfg)
+
+    assert cfg.rollout.model.lingbotvlav2.attention_implementation == "eager"
+    assert "enable_alignment_heads" not in cfg.rollout.model
+
+
+def test_lingbotvlav2_sft_eval_config_matches_training_heads(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+    from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+    from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    for name in (
+        "ROBOTWIN_ASSETS_PATH",
+        "LINGBOT_VLA_V2_PATH",
+        "LINGBOT_VLA_V2_ROBOTWIN_ROOT",
+        "QWEN3VL_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    node = NodeInfo(
+        node_labels=[],
+        node_rank=0,
+        ray_id="test-node",
+        node_ip="127.0.0.1",
+        num_cpus=16,
+        python_interpreter_path=sys.executable,
+        default_env_vars={},
+        env_vars={},
+        hardware_resources=[
+            HardwareResource(
+                type=Accelerator.HW_TYPE,
+                infos=[
+                    HardwareInfo(type=Accelerator.HW_TYPE, model="NV_GPU:Mock")
+                    for _ in range(2)
+                ],
+            )
+        ],
+    )
+    group = NodeGroupInfo(label=NodeGroupInfo.DEFAULT_GROUP_LABEL, nodes=[node])
+    cluster = SimpleNamespace(
+        get_node_group=lambda label=None: group,
+        get_node_info=lambda rank: node,
+    )
+    monkeypatch.setattr(config_module, "Cluster", lambda *args, **kwargs: cluster)
+
+    with initialize_config_dir(
+        config_dir=str(root / "evaluations/robotwin"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_click_bell_lingbotvlav2_sft_eval")
+    OmegaConf.resolve(cfg)
+    validate_embodied_cfg(cfg)
+
+    assert cfg.runner.ckpt_path == "/path/to/full_weights.pt"
+    assert cfg.env.eval.assets_path == "/path/to/robotwin_assets"
+    assert cfg.rollout.model.model_path == "/path/to/lingbot-vla-v2-6b"
+    assert cfg.rollout.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert "config_path" not in cfg.rollout.model.lingbotvlav2
+    assert "robot_config_root" not in cfg.rollout.model.lingbotvlav2
+    assert (
+        cfg.rollout.model.lingbotvlav2.training_config_path == "/path/to/robotwin.yaml"
+    )
+    assert (
+        cfg.rollout.model.lingbotvlav2.robot_config_path
+        == "/path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
+    )
+    assert (
+        cfg.rollout.model.lingbotvlav2.stats_path
+        == "/path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json"
+    )
+    assert cfg.rollout.model.add_value_head is False
+    assert "enable_alignment_heads" not in cfg.rollout.model
+    assert cfg.rollout.model.lingbotvlav2.attention_implementation == "eager"
 
 
 def test_entropy_temperatures_are_tuned_per_env_and_keep_scalar_checkpoints():
@@ -8375,37 +10128,53 @@ def test_embodied_router_evaluate_preserves_channels_and_stops(
     assert torch.equal(sent[0]["data"], actions)
 
 
-def test_embodied_router_grouped_transport_without_sglang(_http_router_scheduler):
-    path = (
-        Path(__file__).resolve().parents[2]
-        / "rlinf/workers/rollout/sglang/sglang_embodied_worker.py"
+def test_embodied_router_grouped_transport_without_sglang():
+    from rlinf.models.embodiment.sglang_adapter import (
+        EndpointSpec,
+        SGLangEmbodiedAdapter,
     )
-    spec = importlib.util.spec_from_file_location("sglang_worker_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    worker = module.SGLangEmbodiedWorker(_http_router_cfg(), SimpleNamespace())
+    from rlinf.workers.rollout.session_server.embodied_entry import EmbodiedEntry
 
-    class Adapter:
-        action_path = "/actions"
+    class Adapter(SGLangEmbodiedAdapter):
+        eval_endpoint = EndpointSpec(
+            path="/actions", request_msgpack=True, response_msgpack=False
+        )
 
-        def request_groups(self, obs):
+        def request_groups(self, env_obs):
             return [[2], [0, 1]]
 
-        def build_request(self, obs, mode="eval"):
-            return {"ids": obs["ids"]}, {"ids": obs["ids"]}
+        def encode_request(self, env_obs, mode="eval", context=None):
+            del mode, context
+            return {"ids": env_obs["ids"]}, {"ids": env_obs["ids"]}
 
-        def parse_response(self, response, state):
+        def decode_response(self, response, state, mode="eval"):
+            del response, mode
             return state["ids"].float().view(-1, 1, 1), {"ids": state["ids"]}
 
-    worker.sglang_adapter = Adapter()
     calls = []
 
-    def post(path, payload):
-        calls.append(payload["ids"].tolist())
-        return {}
+    class FakeClient:
+        async def async_post(self, path, payload, **kwargs):
+            del kwargs
+            assert path == "/actions"
+            calls.append(payload["ids"].tolist())
+            return {}
 
-    worker._post_msgpack = post
-    actions, info = worker.predict({"ids": torch.tensor([0, 1, 2])})
+    client = FakeClient()
+    entry = EmbodiedEntry(
+        _http_router_cfg(),
+        rank=0,
+        select_backend_client=lambda routing_key: client,
+        backend_client_count=lambda: 1,
+        has_router=lambda: False,
+        get_min_loaded_version=lambda: 0,
+        record_forward=lambda elapsed_s, num_requests: None,
+        only_eval=True,
+        adapter=Adapter(),
+    )
+    actions, info = asyncio.run(
+        entry.predict({"ids": torch.tensor([0, 1, 2])}, mode="eval")
+    )
     assert calls == [[2], [0, 1]]
     assert actions[:, 0, 0].tolist() == [0.0, 1.0, 2.0]
     assert info["ids"].tolist() == [0, 1, 2]
@@ -8848,6 +10617,449 @@ def test_prefix_eval_config_validates_without_actor(monkeypatch, config_name):
     del cfg.actor
     validate_embodied_cfg(cfg)
     assert isinstance(get_model(cfg.rollout.model), PrefixPolicy)
+
+
+def test_lingbotvlav2_sft_muon_optimizer_groups(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+    from rlinf.hybrid_engines.fsdp.optim import CompositeOptimizer
+    from rlinf.models.embodiment.lingbotvlav2.utils import build_moe_lr_multipliers
+    from rlinf.workers.sft.fsdp_vla_sft_worker import FSDPVlaSftWorker
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="robotwin_sft_lingbotvlav2")
+    OmegaConf.resolve(cfg)
+
+    train_cfg = {
+        "use_moe": True,
+        "use_moe_expert_lr": True,
+        "token_moe_layers": [0],
+        "token_num_experts": 32,
+        "token_top_k": 4,
+    }
+
+    class Policy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lr_multipliers = build_moe_lr_multipliers(train_cfg)
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            layer = self.model.layers[0]
+            layer.mlp = torch.nn.Module()
+            layer.mlp.experts = torch.nn.Module()
+            layer.mlp.experts.gate_proj = torch.nn.Parameter(torch.randn(2, 3, 3))
+            layer.input_layernorm = torch.nn.Module()
+            layer.input_layernorm.beta = torch.nn.Linear(3, 3, bias=False)
+            self.dense = torch.nn.Linear(3, 3)
+            self.embed_tokens = torch.nn.Embedding(8, 3)
+            self.pos_embed = torch.nn.Embedding(4, 3)
+            self.hook_calls = 0
+
+        def register_optimizer_hooks(self, optimizer):
+            optimizer.register_step_pre_hook(
+                lambda opt, args, kwargs: setattr(
+                    self, "hook_calls", self.hook_calls + 1
+                )
+            )
+
+    worker = object.__new__(FSDPVlaSftWorker)
+    worker._cfg = cfg.actor
+    worker._logger = MagicMock()
+    worker.store_requires_grad_param_name = []
+
+    model = Policy()
+    optimizer = worker.build_optimizer(model)
+    assert isinstance(optimizer, CompositeOptimizer)
+    assert len(optimizer.optimizers) == 2
+    muon_opt, adam_opt = optimizer.optimizers
+    assert isinstance(muon_opt, Muon)
+    assert isinstance(adam_opt, torch.optim.AdamW)
+
+    muon_params = {p for g in muon_opt.param_groups for p in g["params"]}
+    adam_params = {p for g in adam_opt.param_groups for p in g["params"]}
+    assert muon_params == {
+        model.model.layers[0].mlp.experts.gate_proj,
+        model.model.layers[0].input_layernorm.beta.weight,
+        model.dense.weight,
+    }
+    assert adam_params == {
+        model.dense.bias,
+        model.embed_tokens.weight,
+        model.pos_embed.weight,
+    }
+    expected_lrs = [1e-4, 1e-4 * 8**0.5]
+    assert sorted({g["lr"] for g in optimizer.param_groups}) == pytest.approx(
+        expected_lrs
+    )
+
+    scheduler = worker.build_lr_scheduler(optimizer, cfg.actor.optim)
+    assert model.hook_calls == 0
+    before = {name: p.detach().clone() for name, p in model.named_parameters()}
+    sum(p.square().sum() for p in model.parameters()).backward()
+    optimizer.step()
+    assert model.hook_calls == 1
+    assert all(not torch.equal(before[n], p) for n, p in model.named_parameters())
+
+    scheduler.step()
+    assert optimizer.param_groups[0]["lr"] <= 1e-4
+    assert optimizer.param_groups[0]["lr"] > 5e-5
+
+
+def test_lingbotvlav2_register_optimizer_hooks_attaches_moe_hook(monkeypatch):
+    pytest.importorskip("lingbotvla")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device=None: "CPU test")
+    from lingbotvla.models.vla.lingbot_vla.qwen2_action_expert import (
+        Qwen2TokenMoeBlock,
+    )
+
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_sft_model import (
+        LingbotVLAV2SftModel,
+    )
+
+    def make_moe_block():
+        block = Qwen2TokenMoeBlock.__new__(Qwen2TokenMoeBlock)
+        torch.nn.Module.__init__(block)
+        block.register_buffer("tokens_per_expert", torch.tensor([10.0, 2.0]))
+        block.register_buffer("e_score_correction_bias", torch.zeros(2))
+        block.register_buffer("last_tokens_per_expert", torch.zeros(2))
+        return block
+
+    param = torch.nn.Parameter(torch.randn(2, 2))
+    adapter = LingbotVLAV2SftModel.__new__(LingbotVLAV2SftModel)
+    torch.nn.Module.__init__(adapter)
+    adapter.moe = make_moe_block()
+    adapter._moe_load_balance_cfg = {
+        "coeff": 0.5,
+        "bias_centering": False,
+        "update_interval": 1,
+    }
+    opt_sft = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_sft)
+    opt_sft.step()
+    torch.testing.assert_close(
+        adapter.moe.e_score_correction_bias, torch.tensor([-0.5, 0.5])
+    )
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.zeros(2))
+
+    adapter.moe = make_moe_block()
+    adapter._moe_load_balance_cfg = None
+    opt_no_moe = torch.optim.SGD([param], lr=1e-3)
+    adapter.register_optimizer_hooks(opt_no_moe)
+    opt_no_moe.step()
+    torch.testing.assert_close(adapter.moe.e_score_correction_bias, torch.zeros(2))
+    torch.testing.assert_close(adapter.moe.tokens_per_expert, torch.tensor([10.0, 2.0]))
+
+
+def test_cosmos3_action_codec_validation_and_1d_array():
+    from rlinf.models.embodiment.cosmos3.action_codec import Cosmos3ActionCodec
+
+    with pytest.raises(ValueError, match="Invalid Cosmos3 size"):
+        Cosmos3ActionCodec.parse_size("bogus")
+    with pytest.raises(ValueError, match="positive"):
+        Cosmos3ActionCodec.parse_size("0x192")
+
+    codec = Cosmos3ActionCodec(
+        {
+            "size": "320x192",
+            "raw_action_dim": 10,
+            "num_action_chunks": 2,
+            "action_normalization": "unknown_norm",
+        }
+    )
+    codec.stats = {
+        "q01": np.zeros(10, dtype=np.float32),
+        "q99": np.ones(10, dtype=np.float32),
+    }
+    with pytest.raises(ValueError, match="Unsupported Cosmos3 action_normalization"):
+        codec.denormalize(np.zeros((2, 10), dtype=np.float32))
+
+    valid_codec = Cosmos3ActionCodec(
+        {"size": "320x192", "raw_action_dim": 10, "num_action_chunks": 2}
+    )
+    one_d = np.array(
+        [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0], dtype=np.float32
+    )
+    env_action = valid_codec.action_to_env(one_d)
+    assert env_action.shape == (2, 7)
+    with pytest.raises(ValueError, match="at least 10 action channels"):
+        valid_codec.action_to_env(np.zeros((2, 7), dtype=np.float32))
+    with pytest.raises(ValueError, match="non-finite"):
+        valid_codec.action_to_env(np.full((2, 10), np.nan, dtype=np.float32))
+
+    obs_mismatch = {
+        "main_images": np.zeros((1, 8, 8, 3), dtype=np.uint8),
+        "wrist_images": np.zeros((1, 4, 4, 3), dtype=np.uint8),
+    }
+    with pytest.raises(ValueError, match="matching shapes"):
+        Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
+
+
+def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):
+    from types import SimpleNamespace
+
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+    from rlinf.scheduler import Worker
+
+    class _WrappedLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._checkpoint_wrapped_module = torch.nn.Linear(2, 2, bias=False)
+
+    class _FakeOmni(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = torch.nn.ModuleDict({"layer": _WrappedLayer()})
+
+    model = Cosmos3ActionModel(_FakeOmni(), ema_enabled=False)
+    expected = torch.full((2, 2), 5.0)
+    incompatible = model.load_state_dict(
+        {"omni.net.layer.weight": expected, "omni.net_ema.layer.weight": expected},
+        strict=True,
+    )
+    assert not incompatible.missing_keys
+    assert not incompatible.unexpected_keys
+    torch.testing.assert_close(
+        model.omni.net["layer"]._checkpoint_wrapped_module.weight, expected
+    )
+    monkeypatch.setattr(Worker, "torch_device_type", "xpu")
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(is_available=lambda: True, current_device=lambda: 3),
+    )
+    model.omni.tensor_kwargs = {"device": 0}
+    assert model._compute_device() == torch.device("xpu", 0)
+    model.omni.tensor_kwargs = {"device": "0"}
+    assert model._compute_device() == torch.device("xpu", 0)
+    model.omni.tensor_kwargs = {"device": "xpu"}
+    assert model._compute_device() == torch.device("xpu", 3)
+    model.omni.tensor_kwargs = {"device": torch.device("xpu")}
+    assert model._compute_device() == torch.device("xpu", 3)
+    model.omni.tensor_kwargs = {"device": torch.device("xpu", 1)}
+    assert model._compute_device() == torch.device("xpu", 1)
+    model.omni.tensor_kwargs = {"device": torch.device("cpu")}
+    assert model._compute_device() == torch.device("cpu")
+
+
+def test_cosmos3_guard_flash_attn_namespace_sets_version(monkeypatch):
+    import importlib.metadata
+    import sys
+    import types
+
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+
+    for preset, version_fn, expected in [
+        (None, lambda _: "2.7.4", "2.7.4"),
+        (
+            None,
+            lambda n: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError(n)),
+            "0.0.0",
+        ),
+        ("2.8.0", lambda _: "2.7.4", "2.8.0"),
+    ]:
+        mod = types.ModuleType("flash_attn")
+        if preset is not None:
+            mod.__version__ = preset
+        monkeypatch.setitem(sys.modules, "flash_attn", mod)
+        monkeypatch.setattr(importlib.metadata, "version", version_fn)
+        _guard_flash_attn_namespace()
+        assert mod.__version__ == expected
+
+
+def test_cosmos3_convert_checkpoint_export_from_template_handles_wrapped_keys(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    from toolkits.cosmos3.convert_checkpoint import export_from_template
+
+    template = tmp_path / "template"
+    for subdir in ("transformer", "text_tokenizer", "vae", "scheduler"):
+        (template / subdir).mkdir(parents=True)
+    (template / "model_index.json").write_text('{"_class_name": "Cosmos3"}')
+    (template / "transformer" / "config.json").write_text("{}")
+    save_file(
+        {
+            "layers.0.self_attn.add_q_proj.weight": torch.zeros(
+                2, 2, dtype=torch.bfloat16
+            ),
+            "scale": torch.tensor(0.0, dtype=torch.float32),
+        },
+        template / "transformer" / "diffusion_pytorch_model.safetensors",
+    )
+    src = tmp_path / "full_weights.pt"
+    torch.save(
+        {
+            "omni.net.language_model.model.layers.0._checkpoint_wrapped_module.self_attn.q_proj_moe_gen.weight": torch.full(
+                (2, 2), 3.0, dtype=torch.float32
+            ),
+            "omni.net.scale": torch.tensor([2.5], dtype=torch.float32),
+        },
+        src,
+    )
+    out = tmp_path / "exported"
+    exported = export_from_template(src, template, out, use_ema=False)
+    tensors = load_file(
+        exported / "transformer" / "diffusion_pytorch_model.safetensors"
+    )
+    assert tensors["layers.0.self_attn.add_q_proj.weight"].dtype == torch.bfloat16
+    torch.testing.assert_close(
+        tensors["layers.0.self_attn.add_q_proj.weight"],
+        torch.full((2, 2), 3.0, dtype=torch.bfloat16),
+    )
+    assert tensors["scale"].shape == ()
+    assert tensors["scale"].item() == 2.5
+
+
+def test_cosmos3_sglang_adapter_preserves_seed_zero_and_independent_nft_seed():
+    from rlinf.models.embodiment.cosmos3.sglang_adapter import Cosmos3SGLangAdapter
+    from rlinf.models.embodiment.sglang_adapter import RequestContext
+
+    cfg = OmegaConf.create(
+        {
+            "env": {"eval": {"env_type": "libero"}},
+            "rollout": {
+                "sglang": {"seed": 0, "server": {"batching_max_size": 4}},
+                "model": {
+                    "model_type": "cosmos3",
+                    "size": "320x192",
+                    "num_action_chunks": 16,
+                    "num_frames": 17,
+                    "raw_action_dim": 10,
+                    "action_dim": 7,
+                    "domain_name": "libero",
+                },
+            },
+        }
+    )
+    adapter = Cosmos3SGLangAdapter(cfg, rank=0)
+    obs = {
+        "task_descriptions": ["pick up cup"],
+        "main_images": np.zeros((1, 16, 16, 3), dtype=np.uint8),
+    }
+    payload, _ = adapter.encode_request(obs, mode="eval")
+    assert payload["parameters"]["seed"] == 0
+
+    ctx = adapter.prepare_request_context(obs, RequestContext(mode="train"))
+    assert "seed" in ctx.extra and "nft_noise_seed" in ctx.extra
+    train_payload, state = adapter.encode_request(
+        obs,
+        mode="train",
+        context=RequestContext(mode="train", extra={"seed": 11, "nft_noise_seed": 22}),
+    )
+    assert train_payload["seed"] == 11
+    assert state["nft_noise_seed"] == 22
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing_ema", "shape_mismatch", "bytes_metadata", "complete_ema", "skipped_ema"],
+)
+def test_cosmos3_native_checkpoint_validates_dcp_metadata(tmp_path, monkeypatch, case):
+    import sys
+    import types
+
+    import torch.distributed.checkpoint as dcp
+
+    from rlinf.models.embodiment.cosmos3.checkpoint_loader import (
+        load_pretrained_checkpoint,
+        native_checkpoint_covers_language_model,
+    )
+    from rlinf.models.embodiment.cosmos3.weight_mapping import strip_wrapper_prefixes
+
+    def _make_net(fill: float) -> torch.nn.Module:
+        inner = torch.nn.Module()
+        inner.register_parameter("weight", torch.nn.Parameter(torch.full((2, 2), fill)))
+        layer = torch.nn.Module()
+        layer._checkpoint_wrapped_module = inner
+        lm = torch.nn.Module()
+        lm.layer = layer
+        net = torch.nn.Module()
+        net.language_model = lm
+        net.action_head = torch.nn.Parameter(torch.full((2,), fill))
+        return net
+
+    model = torch.nn.Module()
+    model.net = _make_net(1.0)
+    model.net_ema = _make_net(-999.0)
+
+    dcp_state = {
+        "net.language_model.layer.weight": torch.full((2, 2), 2.0),
+        "net.action_head": torch.full((2,), 3.0),
+    }
+    if case == "shape_mismatch":
+        dcp_state["net_ema.language_model.layer.weight"] = torch.full((4, 4), 7.0)
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+    elif case == "bytes_metadata":
+        dcp_state["net_ema.language_model.layer.weight"] = {"non_tensor": True}
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+    elif case in {"complete_ema", "skipped_ema"}:
+        dcp_state["net_ema.language_model.layer.weight"] = torch.full((2, 2), 7.0)
+        dcp_state["net_ema.action_head"] = torch.full((2,), 8.0)
+
+    dcp_dir = tmp_path / "model"
+    dcp.save(
+        state_dict=dcp_state,
+        storage_writer=dcp.FileSystemWriter(dcp_dir),
+    )
+
+    if case == "bytes_metadata":
+        lm_bytes_dir = tmp_path / "lm_bytes"
+        dcp.save(
+            state_dict={"net.language_model.layer.weight": {"non_tensor": True}},
+            storage_writer=dcp.FileSystemWriter(lm_bytes_dir),
+        )
+        assert not native_checkpoint_covers_language_model(model, str(lm_bytes_dir), [])
+    elif case == "complete_ema":
+        assert native_checkpoint_covers_language_model(model, str(tmp_path), [])
+        assert not native_checkpoint_covers_language_model(
+            model, str(tmp_path), ["language_model"]
+        )
+
+    def _fake_load_model(
+        target, checkpoint_path, credential_path, keys_to_skip_loading
+    ):
+        skips = [k for k in (keys_to_skip_loading or []) if k]
+        meta = dcp.FileSystemReader(checkpoint_path).read_metadata().state_dict_metadata
+        targets = {
+            strip_wrapper_prefixes(k): t
+            for k, t in target.state_dict().items()
+            if not any(s in strip_wrapper_prefixes(k) for s in skips)
+            and getattr(meta.get(strip_wrapper_prefixes(k)), "size", None) == t.shape
+        }
+        if targets:
+            dcp.load(
+                state_dict=targets,
+                storage_reader=dcp.FileSystemReader(checkpoint_path),
+            )
+
+    loader_mod = types.ModuleType("cosmos_framework.utils.generator.model_loader")
+    loader_mod._is_safetensors_checkpoint = lambda path, cred: False
+    loader_mod._load_model = _fake_load_model
+    for name in (
+        "cosmos_framework",
+        "cosmos_framework.utils",
+        "cosmos_framework.utils.generator",
+    ):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(
+        sys.modules, "cosmos_framework.utils.generator.model_loader", loader_mod
+    )
+
+    skips = ["net_ema"] if case == "skipped_ema" else []
+    load_pretrained_checkpoint(model, str(tmp_path), "native", skips)
+    expected = (7.0, 8.0) if case == "complete_ema" else (2.0, 3.0)
+    torch.testing.assert_close(
+        model.net_ema.language_model.layer._checkpoint_wrapped_module.weight,
+        torch.full((2, 2), expected[0]),
+    )
+    torch.testing.assert_close(model.net_ema.action_head, torch.full((2,), expected[1]))
 
 
 def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):

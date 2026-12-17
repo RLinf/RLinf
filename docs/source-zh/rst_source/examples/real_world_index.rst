@@ -105,8 +105,15 @@
      - ✓
      - ✓
      - ✓
-     - —
+     - HG-DAgger
      - :doc:`SO-101 指南 <embodied/so101>`
+   * - UR5e
+     - ✓
+     - ✓
+     - ✓
+     - ✓
+     - —
+     - :doc:`UR5e 指南 <embodied/ur5e>`
    * - XSquare Turtle2
      - ✓
      - —
@@ -170,6 +177,12 @@
 
       在 SocketCAN 6-DoF 机械臂上结合 VR 遥操作与 SAC / RLPD 训练插孔任务。
 
+   .. grid-item-card:: UR5e
+      :link: embodied/ur5e
+      :link-type: doc
+
+      用 SpaceMouse 采集演示数据，微调 OpenPI π₀.₅，再在 UR5e 真机上评估模型。
+
    .. grid-item-card:: YAM
       :link: embodied/yam_index
       :link-type: doc
@@ -226,4 +239,4 @@
       :link: embodied/so101
       :link-type: doc
 
-      配置并标定 SO-101，采集 leader 示教数据，完成 OpenPI SFT 与本地评估。
+      标定 SO-101，采集示范，运行 OpenPI SFT 和本地评测，并用 leader 接管运行在线 HG-DAgger。

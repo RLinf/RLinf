@@ -57,6 +57,7 @@ cluster:
             right_controller_node_rank: 0
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
     log_path: /workspace/results/realworld_dual_franka_mock_sac_cnn

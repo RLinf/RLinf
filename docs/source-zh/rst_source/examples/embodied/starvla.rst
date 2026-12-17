@@ -37,7 +37,7 @@ StarVLA 强化学习
 
       1 节点 · NVIDIA CUDA · :ref:`华为昇腾 CANN <starvla-hardware>`\ （QwenOFT + LIBERO）
 
-| **你将完成：** 安装 → 下载 StarVLA checkpoint 与 base VLM → 启动 ``run_embodiment.sh`` → 观察 ``env/success_once``。
+| **你将完成：** 安装 → 下载 StarVLA checkpoint 与 base VLM → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 StarVLA LIBERO checkpoint 与 Qwen2.5-VL 基座（见下文）。
 
 任务
@@ -113,7 +113,8 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model starvla --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model starvla --env maniskill_libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -134,7 +135,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       独立评估详见 :doc:`LIBERO 评测指南 <../../evaluations/guides/libero>`。
 
@@ -155,7 +156,8 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model starvla --env libero && source .venv/bin/activate
 
       **2. 下载模型**
 
@@ -180,7 +182,7 @@ StarVLA 推理输出动作块 ``[B, T, D_action]``，其中 ``T = actor.model.nu
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_grpo_starvla
+         rlinf train libero_spatial_grpo_starvla
 
       如果使用 Qwen2.5-VL checkpoint，可以在实验配置中启用以下选项，减少 attention 中的数据复制和重复算子下发：
 
