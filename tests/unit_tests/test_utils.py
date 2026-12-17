@@ -2247,30 +2247,26 @@ def test_balance_complete_rollout_groups_rejects_nonpositive_chunk_bytes():
         balance_rollout_groups([], None, chunk_bytes=-1)
 
 
-def test_materialize_multimodal_inputs_vision_and_validation():
-    from rlinf.utils.multimodal import materialize_multimodal_inputs
+def test_collate_vision_tensors_and_load_multimodal_processor(monkeypatch):
+    from transformers import AutoProcessor
 
-    input_ids = torch.tensor([[1, 2, 3, 4], [5, 6, 0, 0]])
-    attention_mask = torch.tensor(
-        [[True, True, True, True], [True, True, False, False]]
+    from rlinf.utils.multimodal import collate_vision_tensors, load_multimodal_processor
+
+    # Text-only mm_token_type_ids and None rows produce an empty vision dict.
+    assert (
+        collate_vision_tensors(
+            [
+                {"mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8)},
+                None,
+            ],
+            "cpu",
+            require_paired_grids=True,
+        )
+        == {}
     )
 
-    # Text-only mm_token_type_ids rows succeed without vision tensors.
-    text_only = materialize_multimodal_inputs(
-        [
-            {"mm_token_type_ids": torch.tensor([0, 0, 0, 0], dtype=torch.uint8)},
-            {"mm_token_type_ids": torch.tensor([0], dtype=torch.uint8)},
-        ],
-        "cpu",
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        aligned_mode=True,
-    )
-    assert list(text_only.keys()) == ["mm_token_type_ids"]
-    assert text_only["mm_token_type_ids"].tolist() == [[0, 0, 0, 0], [0, 0, 0, 0]]
-
-    # Short mm_token_type_ids is zero-padded; image + video + sequence tensors concatenate.
-    mixed = materialize_multimodal_inputs(
+    # Image, video, and sequence-of-tensors entries concatenate in row order.
+    mixed = collate_vision_tensors(
         [
             {
                 "mm_token_type_ids": torch.tensor([0, 1], dtype=torch.uint8),
@@ -2287,136 +2283,39 @@ def test_materialize_multimodal_inputs_vision_and_validation():
             },
         ],
         "cpu",
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        aligned_mode=True,
+        require_paired_grids=True,
     )
-    assert mixed["mm_token_type_ids"].tolist() == [[0, 1, 0, 0], [2, 2, 0, 0]]
+    assert "mm_token_type_ids" not in mixed
     assert mixed["pixel_values"].shape == (3, 3)
     assert mixed["image_grid_thw"].tolist() == [[1, 2, 2], [1, 2, 4]]
     assert mixed["pixel_values_videos"].shape == (2, 3)
     assert mixed["video_grid_thw"].tolist() == [[2, 2, 2]]
 
-    # Empty payloads list under aligned_mode yields zero mm_token_type_ids.
-    empty_aligned = materialize_multimodal_inputs(
-        [],
-        "cpu",
-        input_ids=input_ids,
-        attention_mask=attention_mask,
-        aligned_mode=True,
-    )
-    assert empty_aligned["mm_token_type_ids"].tolist() == [[0, 0, 0, 0], [0, 0, 0, 0]]
+    # Default require_paired_grids=False keeps non-grid VLMs working (e.g. FSDP LLaVA).
+    no_grid = collate_vision_tensors([{"pixel_values": torch.ones(2, 3)}], "cpu")
+    assert no_grid["pixel_values"].shape == (2, 3)
 
-    # Validation failures.
-    with pytest.raises(ValueError, match="requires both input_ids and attention_mask"):
-        materialize_multimodal_inputs([], "cpu", aligned_mode=True)
-    with pytest.raises(ValueError, match="expected 2 rows, got 1"):
-        materialize_multimodal_inputs(
-            [None],
-            "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
-        )
-    with pytest.raises(ValueError, match="must include mm_token_type_ids"):
-        materialize_multimodal_inputs(
-            [
-                {"pixel_values": torch.ones(1, 3), "image_grid_thw": torch.ones(1, 3)},
-                None,
-            ],
-            "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
-        )
-    with pytest.raises(ValueError, match="must be 1D"):
-        materialize_multimodal_inputs(
-            [{"mm_token_type_ids": torch.zeros(1, 4, dtype=torch.uint8)}, None],
-            "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
-        )
-    with pytest.raises(ValueError, match="exceeds active sequence length"):
-        materialize_multimodal_inputs(
-            [None, {"mm_token_type_ids": torch.zeros(3, dtype=torch.uint8)}],
-            "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
-        )
-    with pytest.raises(ValueError, match="require aligned_mode=True"):
-        materialize_multimodal_inputs(
-            [{"mm_token_type_ids": torch.zeros(4, dtype=torch.uint8)}],
-            "cpu",
-            aligned_mode=False,
-        )
+    # require_paired_grids=True rejects unpaired image or video grid keys.
     with pytest.raises(ValueError, match="pixel_values and image_grid_thw together"):
-        materialize_multimodal_inputs(
-            [
-                {
-                    "mm_token_type_ids": torch.zeros(4, dtype=torch.uint8),
-                    "pixel_values": torch.ones(1, 3),
-                },
-                None,
-            ],
-            "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
+        collate_vision_tensors(
+            [{"pixel_values": torch.ones(1, 3)}], "cpu", require_paired_grids=True
         )
     with pytest.raises(
         ValueError, match="pixel_values_videos and video_grid_thw together"
     ):
-        materialize_multimodal_inputs(
-            [
-                {
-                    "mm_token_type_ids": torch.zeros(4, dtype=torch.uint8),
-                    "pixel_values_videos": torch.ones(1, 3),
-                },
-                None,
-            ],
+        collate_vision_tensors(
+            [{"pixel_values_videos": torch.ones(1, 3)}],
             "cpu",
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            aligned_mode=True,
+            require_paired_grids=True,
         )
-
-
-def test_dense_token_inputs_and_load_multimodal_processor(monkeypatch):
-    from transformers import AutoProcessor
-
-    from rlinf.utils.multimodal import dense_token_inputs, load_multimodal_processor
-
-    dense_in = {
-        "input_ids": torch.tensor([[1, 2]]),
-        "attention_mask": torch.tensor([[True, True]]),
-    }
-    assert dense_token_inputs(dense_in) is dense_in
-
-    ragged_no_mask = dense_token_inputs(
-        {"input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4])]}
-    )
-    assert ragged_no_mask["input_ids"].tolist() == [[1, 2, 3], [4, 0, 0]]
-    assert ragged_no_mask["attention_mask"].tolist() == [
-        [True, True, True],
-        [True, False, False],
-    ]
-
-    ragged_with_mask = dense_token_inputs(
-        {
-            "input_ids": [torch.tensor([1, 2]), torch.tensor([3])],
-            "attention_mask": [torch.tensor([1, 0]), torch.tensor([1])],
-        }
-    )
-    assert ragged_with_mask["attention_mask"].tolist() == [[1, 0], [1, 0]]
 
     calls: list[tuple[str, bool]] = []
     monkeypatch.setattr(
         AutoProcessor,
         "from_pretrained",
-        lambda path, *, trust_remote_code=True: calls.append((path, trust_remote_code))
-        or (path, trust_remote_code),
+        lambda path, *, trust_remote_code=True: (
+            calls.append((path, trust_remote_code)) or (path, trust_remote_code)
+        ),
     )
     assert load_multimodal_processor(
         OmegaConf.create(

@@ -296,7 +296,10 @@ def _patch_mcore_cpu_offload_checkpoint_load(enable: bool):
         def _safe_set_main_param_and_optimizer_states(
             dist_opt_self, model_param, tensors
         ):
-            if dist_opt_self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
+            if (
+                getattr(dist_opt_self.ddp_config, "use_custom_fsdp", False)
+                or dist_opt_self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            ):
                 return orig_set_states(dist_opt_self, model_param, tensors)
             group_index, group_order = dist_opt_self.model_param_group_index_map[
                 model_param
@@ -310,15 +313,12 @@ def _patch_mcore_cpu_offload_checkpoint_load(enable: bool):
                 if isinstance(state_tensor, torch.Tensor):
                     dst_tensors[state_key] = state_tensor
             for key, dst in dst_tensors.items():
-                if key == "master_param" and isinstance(
-                    tensors.get("param"), torch.Tensor
-                ):
+                if key == "step":
+                    continue
+                if key == "master_param":
                     dst.copy_(tensors["param"])
                     continue
-                src = tensors.get(key)
-                if not isinstance(src, torch.Tensor):
-                    continue
-                dst.copy_(src)
+                dst.copy_(tensors[key])
             if hasattr(dist_opt_self.optimizer, "param_to_inner_param"):
                 inner_param = dist_opt_self.optimizer.param_to_inner_param.get(
                     main_param
@@ -517,7 +517,7 @@ class MegatronModelManager:
                 "gradient_accumulation_fusion",
                 "moe_aux_loss_coeff",
                 "moe_router_bias_update_rate",
-            } | custom_override_keys
+            }
             for name in provider_field_names:
                 if not hasattr(self.transformer_config, name):
                     continue
@@ -575,6 +575,9 @@ class MegatronModelManager:
             provider.num_layers_in_last_pipeline_stage = (
                 self._cfg.model.decoder_last_pipeline_num_layers
             )
+
+        for name in custom_override_keys:
+            setattr(provider, name, getattr(self.transformer_config, name))
 
         if self._rank == 0:
             self._logger.info(f"Mbridge Set Provider: {provider}")

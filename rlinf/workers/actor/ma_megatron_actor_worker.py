@@ -43,6 +43,7 @@ from rlinf.data.schema.reasoning_results import (
 from rlinf.hybrid_engines.megatron.multimodal_inputs import build_ragged_model_inputs
 from rlinf.hybrid_engines.megatron.utils import (
     align_next_token_scores,
+    model_packs_inputs,
     postprocess_ragged_seqs,
     preprocess_ragged_seqs,
 )
@@ -134,8 +135,26 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return False
         return bool(self.pack_traj)
 
+    @staticmethod
+    def _reject_multimodal_payload() -> None:
+        raise NotImplementedError(
+            "Multimodal SessionServer payloads and multi_modal_inputs require a "
+            "Megatron-Bridge Qwen3VLModel; non-Bridge Megatron models are not "
+            "supported (use MAFSDPActor or Megatron-Bridge VLM instead)."
+        )
+
+    def _supports_multimodal(self) -> bool:
+        """Whether this Megatron actor supports multimodal payloads."""
+        if not self.mbridge:
+            return False
+        if self.model:
+            return model_packs_inputs(self.model[0])
+        return True
+
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
+        if not self._supports_multimodal():
+            self._reject_multimodal_payload()
         if self._mm_processor is None:
             self._mm_processor = load_multimodal_processor(self.cfg)
         return self._mm_processor
@@ -152,12 +171,20 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         the groups across data-parallel ranks and broadcasts them to the
         model-parallel ranks.
         """
-        return receive_rollout_result(
+        result = receive_rollout_result(
             channel,
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
         )
+        if (
+            isinstance(result, DynamicRolloutResult)
+            and result.multi_modal_inputs is not None
+            and any(item is not None for item in result.multi_modal_inputs)
+            and not self._supports_multimodal()
+        ):
+            self._reject_multimodal_payload()
+        return result
 
     def _restore_source_normalization(
         self, batch: DynamicActorBatch, scale_context: dict

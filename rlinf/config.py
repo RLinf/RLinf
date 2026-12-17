@@ -4952,6 +4952,13 @@ def build_transformer_config(cfg) -> "TransformerConfig":
         "enable_cuda_graph": cfg.get("enable_cuda_graph", False),
     }
 
+    if "attention_backend" in cfg and cfg.get("attention_backend") is not None:
+        raise ValueError(
+            "Configure Megatron attention_backend under "
+            "model.mcore_customization_config.attention_backend instead of "
+            "top-level model.attention_backend."
+        )
+
     valid_transformer_fields = {
         field.name for field in dataclasses.fields(TransformerConfig)
     }
@@ -4969,8 +4976,10 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
-    # Validate and apply explicit mcore customization overrides before constructing
-    # TransformerConfig so unknown keys fail fast and __post_init__ checks apply.
+    # Apply TransformerConfig fields from mcore_customization_config before
+    # construction so __post_init__ checks run, while still allowing
+    # subclass/provider-specific fields (validated against provider on mbridge).
+    extra_custom_fields: dict[str, Any] = {}
     mcore_customization_config_dict = cfg.get("mcore_customization_config", None)
     if mcore_customization_config_dict is not None:
         if not isinstance(mcore_customization_config_dict, (dict, DictConfig)):
@@ -4978,18 +4987,11 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 "mcore_customization_config must be a mapping, "
                 f"got {type(mcore_customization_config_dict).__name__}."
             )
-        unknown_keys = sorted(
-            str(key)
-            for key in mcore_customization_config_dict
-            if key not in valid_transformer_fields
-        )
-        if unknown_keys:
-            raise ValueError(
-                "Unknown TransformerConfig field(s) in mcore_customization_config: "
-                f"{unknown_keys}."
-            )
         for key, value in mcore_customization_config_dict.items():
-            transformer_config_dict[key] = value
+            if key in valid_transformer_fields:
+                transformer_config_dict[key] = value
+            else:
+                extra_custom_fields[key] = value
 
     if isinstance(transformer_config_dict.get("attention_backend"), str):
         from megatron.core.transformer.enums import AttnBackend
@@ -5003,7 +5005,10 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
             ) from error
 
-    return TransformerConfig(**transformer_config_dict)
+    transformer_config = TransformerConfig(**transformer_config_dict)
+    for key, value in extra_custom_fields.items():
+        setattr(transformer_config, key, value)
+    return transformer_config
 
 
 def _build_model_parallel_config(cfg: DictConfig) -> "ModelParallelConfig":

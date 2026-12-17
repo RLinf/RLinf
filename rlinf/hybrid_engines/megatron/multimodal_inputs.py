@@ -14,48 +14,81 @@
 
 """Build TP/CP-aligned ragged model inputs for Megatron-Bridge text and VLM models."""
 
+from collections.abc import Sequence
+from typing import Any
+
 import torch
 
 
 def _validate_no_literal_visual_tokens(
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
-    mm_token_type_ids: torch.Tensor,
+    rows: list[torch.Tensor],
+    payloads: Sequence[dict[str, Any] | None],
     model: torch.nn.Module,
 ) -> None:
     """Reject literal visual special tokens outside real image/video spans."""
-    token_types = mm_token_type_ids.to(device=input_ids.device)
-    active = attention_mask.bool()
-    visual = input_ids == model.image_token_id
-    if model.video_token_id is not None:
-        visual = visual | (input_ids == model.video_token_id)
-    start = input_ids == model.vision_start_token_id
-    actual_start = torch.zeros_like(start)
-    actual_start[..., :-1] = token_types[..., 1:] != 0
-    stray = active & ((visual & (token_types == 0)) | (start & ~actual_start))
-    if bool(stray.any().item()):
+    if len(payloads) != len(rows):
         raise ValueError(
-            "Found literal visual special token(s) outside real image spans; "
-            "mask visual special tokens during sampling or sanitize literal media "
-            "tokens before Megatron-Bridge training."
+            "multi_modal_inputs must align with the training batch: "
+            f"expected {len(rows)} rows, got {len(payloads)}."
         )
+    if not any(
+        entry is not None and "mm_token_type_ids" in entry for entry in payloads
+    ):
+        return
+
+    for row_idx, (row_ids, entry) in enumerate(zip(rows, payloads)):
+        if not entry:
+            token_types = torch.zeros(
+                len(row_ids), dtype=torch.uint8, device=row_ids.device
+            )
+        else:
+            if "mm_token_type_ids" not in entry:
+                raise ValueError(
+                    "Aligned multimodal training rows must include mm_token_type_ids."
+                )
+            row_types = torch.as_tensor(entry["mm_token_type_ids"], dtype=torch.uint8)
+            if row_types.ndim == 2 and row_types.shape[0] == 1:
+                row_types = row_types.squeeze(0)
+            if row_types.ndim != 1:
+                raise ValueError(
+                    f"Row {row_idx} mm_token_type_ids must be 1D, "
+                    f"got shape {tuple(row_types.shape)}."
+                )
+            if len(row_types) != len(row_ids):
+                raise ValueError(
+                    f"Row {row_idx} mm_token_type_ids length ({len(row_types)}) "
+                    f"must match input_ids length ({len(row_ids)})."
+                )
+            token_types = row_types.to(device=row_ids.device)
+
+        visual = row_ids == model.image_token_id
+        if model.video_token_id is not None:
+            visual = visual | (row_ids == model.video_token_id)
+        stray = visual & (token_types == 0)
+        if model.vision_start_token_id is not None:
+            start = row_ids == model.vision_start_token_id
+            actual_start = torch.zeros_like(start)
+            actual_start[:-1] = token_types[1:] != 0
+            stray = stray | (start & ~actual_start)
+        if bool(stray.any().item()):
+            raise ValueError(
+                "Found literal visual special token(s) outside real image spans; "
+                "mask visual special tokens during sampling or sanitize literal media "
+                "tokens before Megatron-Bridge training."
+            )
 
 
 def ragged_multimodal_inputs(
     batch: dict,
     model: torch.nn.Module,
     rows: list[torch.Tensor],
-    *,
-    aligned_mode: bool = True,
 ) -> dict:
     """Build TP/CP-aligned ragged multimodal forward inputs for a Bridge VLM.
 
     Args:
-        batch: Ragged microbatch dict containing ``input_ids`` and
-            ``multi_modal_inputs``.
+        batch: Ragged microbatch dict containing ``multi_modal_inputs``.
         model: Megatron-Bridge VLM module (wrapped or unwrapped).
-        rows: Device-resident 1D token rows corresponding to ``batch["input_ids"]``.
-        aligned_mode: Whether rows carry aligned ``mm_token_type_ids``.
+        rows: Device-resident 1D token rows for this microbatch.
 
     Returns:
         Dict of keyword arguments ready for ``MegatronModelManager.custom_forward``.
@@ -63,47 +96,24 @@ def ragged_multimodal_inputs(
     from megatron.training.training import unwrap_model
 
     from rlinf.hybrid_engines.megatron import utils as megatron_utils
-    from rlinf.utils.multimodal import dense_token_inputs, materialize_multimodal_inputs
+    from rlinf.utils.multimodal import collate_vision_tensors
 
-    model = unwrap_model(model)
-    if not megatron_utils.model_packs_inputs(model):
+    unwrapped = unwrap_model(model)
+    if not megatron_utils.model_packs_inputs(unwrapped):
         raise ValueError(
             "Ragged multimodal training requires a Megatron-Bridge Qwen3VLModel, "
-            f"got {type(model).__name__}."
+            f"got {type(unwrapped).__name__}."
         )
-    device = rows[0].device
-    dense = dense_token_inputs(batch)
-    media = materialize_multimodal_inputs(
-        dense.get("multi_modal_inputs") or [],
-        device,
-        input_ids=dense["input_ids"],
-        attention_mask=dense["attention_mask"],
-        aligned_mode=aligned_mode,
+    payloads = batch.get("multi_modal_inputs") or []
+    _validate_no_literal_visual_tokens(rows, payloads, unwrapped)
+    media = collate_vision_tensors(payloads, rows[0].device, require_paired_grids=True)
+    input_ids, attention_mask, position_ids, packed_params = (
+        megatron_utils.prepare_ragged_model_inputs(rows, unwrapped)
     )
-    raw_ids = dense["input_ids"].to(device)
-    raw_mask = dense["attention_mask"].to(device)
-    ids, aligned_mask, packed_params = megatron_utils.prepare_full_model_inputs(
-        raw_ids, raw_mask
-    )
-    if "mm_token_type_ids" in media:
-        token_types = media["mm_token_type_ids"]
-        order = torch.sort(
-            (~raw_mask.bool()).to(torch.int8), dim=1, stable=True
-        ).indices
-        token_types = token_types.gather(1, order)
-        width = ids.shape[1]
-        if token_types.shape[1] < width:
-            token_types = torch.nn.functional.pad(
-                token_types, (0, width - token_types.shape[1]), value=0
-            )
-        else:
-            token_types = token_types[:, :width]
-        media["mm_token_type_ids"] = token_types
-        _validate_no_literal_visual_tokens(ids, aligned_mask, token_types, model)
     return dict(
-        input_ids=ids,
-        attention_mask=aligned_mask,
-        position_ids=None,
+        input_ids=input_ids,
+        attention_mask=attention_mask,
+        position_ids=position_ids,
         packed_seq_params=packed_params,
         **media,
     )
@@ -130,10 +140,7 @@ def build_ragged_model_inputs(
     """
     payloads = batch.get("multi_modal_inputs")
     if payloads is not None and any(payloads):
-        aligned_mode = any(
-            entry is not None and "mm_token_type_ids" in entry for entry in payloads
-        )
-        return ragged_multimodal_inputs(batch, model, rows, aligned_mode=aligned_mode)
+        return ragged_multimodal_inputs(batch, model, rows)
 
     from rlinf.hybrid_engines.megatron.utils import prepare_ragged_model_inputs
 
