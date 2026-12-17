@@ -241,6 +241,7 @@ def check_mps_prerequisites() -> None:
         raise RuntimeError(
             "NVIDIA MPS requires executable(s) on PATH: " + ", ".join(missing)
         )
+    _inventory()
 
 
 def _inventory() -> dict[str, str]:

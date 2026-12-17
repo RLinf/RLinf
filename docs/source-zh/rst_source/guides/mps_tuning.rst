@@ -38,11 +38,11 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 
    rlinf train maniskill_ppo_mlp_mps
 
-对于 VLA 任务，在 ``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` 中填写 ``actor.model.model_path`` 后运行：
+对于 VLA 任务，通过命令行覆盖 ``actor.model.model_path`` 直接运行：
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps
+   rlinf train maniskill_ppo_openpi_pi05_mps actor.model.model_path=/path/to/RLinf-Pi05-ManiSkill-25Main-SFT
 
 如需在其他同卡 ManiSkill 配置中启用自动调优（参见 :doc:`具身训练配置 <embodiment_config>`），添加以下字段：
 

@@ -793,12 +793,17 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
 
 
 def test_mps_host_prerequisite_guards(config, fake_mps, monkeypatch, tmp_path):
-    """Reject non-NVIDIA hosts and missing MPS binaries before launching trials."""
+    """Reject non-NVIDIA hosts, missing binaries, MIG, and pre-Volta GPUs before trials."""
+    real_popen = subprocess.Popen
+    popen_calls = []
 
-    def fail_popen(*_args, **_kwargs):
-        raise AssertionError("must fail before launching subprocess")
+    def guard_popen(cmd, *args, **kwargs):
+        popen_calls.append(cmd)
+        if not (isinstance(cmd, (list, tuple)) and cmd and cmd[0] == "nvidia-smi"):
+            raise AssertionError(f"must fail before launching {cmd!r}")
+        return real_popen(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    monkeypatch.setattr(subprocess, "Popen", guard_popen)
     script = tmp_path / "train.py"
 
     for accel in (
@@ -836,3 +841,25 @@ def test_mps_host_prerequisite_guards(config, fake_mps, monkeypatch, tmp_path):
                 cfg.mps.env_percentage = 80
             with pytest.raises(RuntimeError, match=missing):
                 tune_before_training(cfg, tmp_path / "log", script)
+
+    assert popen_calls == []
+    monkeypatch.setattr(shutil, "which", real_which)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "MIG-GPU-123")
+    for fixed in (False, True):
+        cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+        if fixed:
+            cfg.mps.env_percentage = 80
+        with pytest.raises(ValueError, match="MIG"):
+            tune_before_training(cfg, tmp_path / "log", script)
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    smi = fake_mps / "nvidia-smi"
+    smi.write_text(f"#!{sys.executable}\nprint('0, GPU-aaa, 6.1')\n")
+    smi.chmod(0o755)
+    for fixed in (False, True):
+        cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+        if fixed:
+            cfg.mps.env_percentage = 80
+        with pytest.raises(ValueError, match="Volta"):
+            tune_before_training(cfg, tmp_path / "log", script)

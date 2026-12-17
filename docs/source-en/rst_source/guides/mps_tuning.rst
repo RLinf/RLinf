@@ -54,12 +54,11 @@ external checkpoint download required):
 
    rlinf train maniskill_ppo_mlp_mps
 
-For a VLA workload, update ``actor.model.model_path`` in
-``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` and run:
+For a VLA workload, pass ``actor.model.model_path`` as a CLI override:
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps
+   rlinf train maniskill_ppo_openpi_pi05_mps actor.model.model_path=/path/to/RLinf-Pi05-ManiSkill-25Main-SFT
 
 To enable automatic MPS tuning on another colocated ManiSkill config (see
 :doc:`Embodied Training Configuration <embodiment_config>`), add:
