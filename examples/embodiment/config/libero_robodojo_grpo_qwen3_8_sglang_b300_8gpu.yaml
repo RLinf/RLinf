@@ -48,6 +48,9 @@ session_server:
   num_servers: 1
   payload_shards: 2
 
+agentloop:
+  env_request_timeout_s: 900.0
+
 envs:
   libero:
     env_type: robot_use_libero
@@ -76,10 +79,18 @@ envs:
     # Lightweight async trajectory handles; GPU concurrency is gated at the
     # GRPO cohort level inside RoboDojoGroupCohortPool.
     num_slots: 256
-    lease_ttl_s: 600.0
+    lease_ttl_s: 900.0
+    startup_timeout_s: 900.0
+    request_timeout_s: 900.0
     mix_weight: 0.5
     tasks:
+      - general_pickup
+      - stack_bowls
+      - stack_blocks_by_language
       - put_bottles_into_dustbin
+      - classify_objects_by_language
+      - make_toast
+      - fill_egg_holder
       - organize_table
     seeds_path: null
     num_layouts_per_task: 50
