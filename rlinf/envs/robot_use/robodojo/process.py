@@ -24,9 +24,11 @@ from __future__ import annotations
 
 import argparse
 import errno
+import faulthandler
 import logging
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -690,6 +692,8 @@ class SubprocessCohortClient:
     simulator venv) without requiring Ray.
     """
 
+    _SIGUSR1_FLUSH_WAIT_S = 0.3
+
     def __init__(
         self,
         *,
@@ -704,6 +708,7 @@ class SubprocessCohortClient:
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
     ) -> None:
+        self._task_name = str(task_config.get("task_name", ""))
         self._request_timeout_s = float(request_timeout_s)
         self._lock = threading.Lock()
         self._closed = False
@@ -779,6 +784,7 @@ class SubprocessCohortClient:
             )
             remaining = max(1.0, deadline - time.monotonic())
             if not self._conn.poll(remaining):
+                self._dump_hung_child_tracebacks_locked("init()", startup_timeout_s)
                 raise CohortProcessError(
                     f"RoboDojo cohort child init timed out after {startup_timeout_s:.1f}s"
                 )
@@ -800,6 +806,39 @@ class SubprocessCohortClient:
             except OSError:
                 pass
 
+    def _dump_hung_child_tracebacks_locked(self, phase: str, timeout_s: float) -> None:
+        """Ask a timed-out cohort child to dump all-thread tracebacks via SIGUSR1."""
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        task_name = getattr(self, "_task_name", "") or "unknown"
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is None:
+            logger.warning(
+                "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
+                "during %s.",
+                proc.pid,
+                task_name,
+                timeout_s,
+                phase,
+            )
+            return
+        logger.warning(
+            "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
+            "during %s; requesting SIGUSR1 traceback dump before kill.",
+            proc.pid,
+            task_name,
+            timeout_s,
+            phase,
+        )
+        try:
+            proc.send_signal(sigusr1)
+        except OSError:
+            return
+        flush_wait_s = float(getattr(self, "_SIGUSR1_FLUSH_WAIT_S", 0.3))
+        if flush_wait_s > 0.0:
+            time.sleep(flush_wait_s)
+
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         with self._lock:
             if self._closed or self._conn is None:
@@ -813,6 +852,9 @@ class SubprocessCohortClient:
             try:
                 self._conn.send((method, args, kwargs))
                 if not self._conn.poll(self._request_timeout_s):
+                    self._dump_hung_child_tracebacks_locked(
+                        f"{method}()", self._request_timeout_s
+                    )
                     self._terminate_locked()
                     raise CohortProcessError(
                         f"RoboDojo cohort process timed out after "
@@ -911,8 +953,24 @@ class SubprocessCohortClient:
             self._terminate_locked()
 
 
+def _register_hang_dump_signal_handler() -> None:
+    """Enable faulthandler and bind SIGUSR1 to dump all-thread tracebacks on hang."""
+    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    try:
+        faulthandler.enable(file=target, all_threads=True)
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        pass
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        try:
+            faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            pass
+
+
 def _worker_main(socket_path: str) -> None:
     """Main-thread IPC loop for one ``RoboDojoCohortProcess`` child worker."""
+    _register_hang_dump_signal_handler()
     authkey_hex = os.environ.pop(_AUTHKEY_ENV_VAR, "")
     if not authkey_hex:
         raise RuntimeError(f"Missing {_AUTHKEY_ENV_VAR} for cohort worker")
@@ -926,6 +984,8 @@ def _worker_main(socket_path: str) -> None:
         init_kw = dict(msg[1])
         try:
             worker = RoboDojoCohortProcess(**init_kw)
+            # Re-register after Isaac Sim / Kit init in case it overwrote SIGUSR1.
+            _register_hang_dump_signal_handler()
             conn.send(("ok", True))
         except Exception as exc:
             conn.send(("err", f"{type(exc).__name__}: {exc}"))

@@ -69,6 +69,7 @@ from rlinf.envs.robot_use.robodojo.env import (
 from rlinf.envs.robot_use.robodojo.process import (
     CohortProcessError,
     RoboDojoCohortProcess,
+    SubprocessCohortClient,
     build_robodojo_runtime_env_vars,
     build_robodojo_task_config,
     create_curobo_configs,
@@ -1698,3 +1699,70 @@ def test_robodojo_pool_non_uniform_task_cohort_counts():
             await env.close()
 
     asyncio.run(_run())
+
+
+def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
+    tmp_path: Path,
+):
+    """Timed-out SubprocessCohortClient._call() sends SIGUSR1 so the child dumps
+    its hung Python stack via faulthandler before being terminated.
+    """
+    import signal
+
+    if not hasattr(signal, "SIGUSR1"):
+        pytest.skip("SIGUSR1 not available on this platform")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    child_code = (
+        "import time\n"
+        "from rlinf.envs.robot_use.robodojo.process import "
+        "_register_hang_dump_signal_handler\n"
+        "_register_hang_dump_signal_handler()\n"
+        "def _fake_hung_step_macro():\n"
+        "    print('READY', flush=True)\n"
+        "    time.sleep(30.0)\n"
+        "_fake_hung_step_macro()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", child_code],
+        cwd=str(repo_root),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stderr is not None
+        ready_line = proc.stdout.readline().strip()
+        assert ready_line == "READY", f"Child failed to start: {proc.stderr.read()}"
+
+        client = SubprocessCohortClient.__new__(SubprocessCohortClient)
+        client._task_name = "stack_blocks_by_language"
+        client._request_timeout_s = 0.05
+        client._lock = threading.Lock()
+        client._closed = False
+        client._proc = proc
+        client._sock_path = tmp_path / "unused.sock"
+        fake_conn = MagicMock()
+        fake_conn.poll.return_value = False
+        client._conn = fake_conn
+
+        with pytest.raises(CohortProcessError, match=r"timed out.*step_macro\(\)"):
+            client._call("step_macro", [])
+
+        assert client._closed is True
+        assert client._proc is None
+        assert client._conn is None
+        assert proc.poll() is not None
+        stderr_out = proc.stderr.read()
+        assert "_fake_hung_step_macro" in stderr_out, (
+            f"Expected faulthandler SIGUSR1 traceback in child stderr, got:\n{stderr_out}"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=2.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()

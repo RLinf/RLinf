@@ -78,7 +78,8 @@ session_server:
   max_media_store_bytes: 34359738368
 
 agentloop:
-  env_request_timeout_s: 3600.0
+  # Covers cohort queue waiting + single RPC latency (kept > request_timeout_s).
+  env_request_timeout_s: 1800.0
   # Scale RoboDojo staged milestone scores (get_score() in [0, 100]) strictly into
   # [0.0, 0.50] for incomplete episodes so partial multi-object progress yields
   # GRPO contrast while full run_reward() success ([0.85, 1.00]) strictly dominates.
@@ -114,9 +115,12 @@ envs:
     # Lightweight async trajectory handles; GPU concurrency is gated at the
     # GRPO cohort level inside RoboDojoGroupCohortPool.
     num_slots: 512
-    lease_ttl_s: 4200.0
+    lease_ttl_s: 2400.0
     startup_timeout_s: 1200.0
-    request_timeout_s: 3600.0
+    # Single-RPC subprocess timeout for reset_macro()/step_macro() (NOT queue wait).
+    # Normal macro calls take 1-15s; 180s recovers hung simulator cohorts 20x faster.
+    request_timeout_s: 180.0
+    max_actor_respawns: 32
     mix_weight: 0.55
     # Stage 3a curriculum: 4 rigid-body (use_fabric=True) tasks with duration-balanced
     # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts on GPU 7). Add articulation /
