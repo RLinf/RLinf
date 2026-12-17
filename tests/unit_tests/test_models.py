@@ -1664,7 +1664,7 @@ _requires_batch_invariant_cuda = pytest.mark.skipif(
 
 
 @_requires_batch_invariant_cuda
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("bias", [True, False])
 def test_batch_invariant_linear(dtype, bias):
     pytest.importorskip("triton")
@@ -1689,14 +1689,164 @@ def test_batch_invariant_linear(dtype, bias):
         )
         ref_samples = samples.detach().clone().requires_grad_()
         expected = reference(ref_samples)
-        torch.testing.assert_close(actual, expected)
+        tol = {"rtol": 1e-2, "atol": 1e-2} if dtype == torch.float16 else {}
+        torch.testing.assert_close(actual, expected, **tol)
         grad = torch.randn_like(actual)
         actual.backward(grad)
         expected.backward(grad)
+        torch.testing.assert_close(samples.grad, ref_samples.grad, **tol)
+        torch.testing.assert_close(linear.weight.grad, reference.weight.grad, **tol)
+        if bias:
+            torch.testing.assert_close(linear.bias.grad, reference.bias.grad, **tol)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+
+
+def test_batch_invariant_linear_validation(monkeypatch):
+    from rlinf.models.ops.batch_invariant.linear import triton_linear
+
+    cpu_x = torch.randn(2, 4)
+    cpu_w = torch.randn(3, 4)
+    with pytest.raises(ValueError, match="same NVIDIA CUDA device"):
+        triton_linear(cpu_x, cpu_w)
+
+    if torch.version.cuda is not None and torch.cuda.is_available():
+        cuda_x = torch.randn(2, 4, device="cuda", dtype=torch.float32)
+        cuda_w_fp32 = torch.randn(3, 4, device="cuda", dtype=torch.float32)
+        cuda_w_bf16 = torch.randn(3, 4, device="cuda", dtype=torch.bfloat16)
+        cuda_b_bf16 = torch.randn(3, device="cuda", dtype=torch.bfloat16)
+        cuda_w_fp64 = torch.randn(3, 4, device="cuda", dtype=torch.float64)
+    else:
+        monkeypatch.setattr(torch.version, "cuda", "12.4")
+        cuda_dev = torch.device("cuda", 0)
+        cuda_x = SimpleNamespace(device=cuda_dev, shape=(2, 4), dtype=torch.float32)
+        cuda_w_fp32 = SimpleNamespace(
+            device=cuda_dev, shape=(3, 4), dtype=torch.float32
+        )
+        cuda_w_bf16 = SimpleNamespace(
+            device=cuda_dev, shape=(3, 4), dtype=torch.bfloat16
+        )
+        cuda_b_bf16 = SimpleNamespace(device=cuda_dev, shape=(3,), dtype=torch.bfloat16)
+        cuda_w_fp64 = SimpleNamespace(
+            device=cuda_dev, shape=(3, 4), dtype=torch.float64
+        )
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    with pytest.raises(ValueError, match="SM80"):
+        triton_linear(cuda_x, cuda_w_fp32)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (8, 0))
+    with pytest.raises(ValueError, match="matching input, weight, and bias dtypes"):
+        triton_linear(cuda_x, cuda_w_bf16)
+    with pytest.raises(ValueError, match="matching input, weight, and bias dtypes"):
+        triton_linear(cuda_x, cuda_w_fp32, cuda_b_bf16)
+    with pytest.raises(ValueError, match="FP32, BF16, or FP16"):
+        triton_linear(cuda_x, cuda_w_fp64)
+
+
+@_requires_batch_invariant_cuda
+def test_batch_invariant_linear_strided_autocast_and_compile():
+    pytest.importorskip("triton")
+    from rlinf.models.ops.batch_invariant.linear import TritonLinear, triton_linear
+
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        torch.manual_seed(0)
+        # 1. Non-contiguous transposed and strided weights: forward + backward + invariance.
+        for layout in ("transposed", "strided"):
+            x = torch.randn(3, 5, 67, device="cuda", requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            if layout == "transposed":
+                w_base = torch.randn(67, 37, device="cuda", requires_grad=True)
+                w_ref_base = w_base.detach().clone().requires_grad_()
+                w = w_base.T
+                w_ref = w_ref_base.T
+            else:
+                w_base = torch.randn(37, 134, device="cuda", requires_grad=True)
+                w_ref_base = w_base.detach().clone().requires_grad_()
+                w = w_base[:, ::2]
+                w_ref = w_ref_base[:, ::2]
+            assert not w.is_contiguous()
+            b = torch.randn(37, device="cuda", requires_grad=True)
+            b_ref = b.detach().clone().requires_grad_()
+
+            actual = triton_linear(x, w, b)
+            expected = torch.nn.functional.linear(x_ref, w_ref, b_ref)
+            torch.testing.assert_close(actual, expected)
+            larger = torch.cat((torch.randn(7, 5, 67, device="cuda"), x.detach()))
+            torch.testing.assert_close(
+                actual.detach(), triton_linear(larger, w, b)[7:], rtol=0, atol=0
+            )
+
+            grad = torch.randn_like(actual)
+            actual.backward(grad)
+            expected.backward(grad)
+            torch.testing.assert_close(x.grad, x_ref.grad)
+            torch.testing.assert_close(w_base.grad, w_ref_base.grad)
+            torch.testing.assert_close(b.grad, b_ref.grad)
+
+        # 2. CUDA BF16 autocast forward + backward with FP32 parameters.
+        linear = TritonLinear(67, 37, bias=True, device="cuda", dtype=torch.float32)
+        reference = torch.nn.Linear(
+            67, 37, bias=True, device="cuda", dtype=torch.float32
+        )
+        reference.load_state_dict(linear.state_dict())
+        samples = torch.randn(3, 5, 67, device="cuda", requires_grad=True)
+        ref_samples = samples.detach().clone().requires_grad_()
+        larger = torch.cat((torch.randn(7, 5, 67, device="cuda"), samples.detach()))
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            actual_amp = linear(samples)
+            actual_amp_large = linear(larger)[7:]
+            expected_amp = reference(ref_samples)
+        assert actual_amp.dtype is torch.bfloat16
+        torch.testing.assert_close(
+            actual_amp.detach(), actual_amp_large.detach(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(actual_amp, expected_amp)
+        grad_amp = torch.randn_like(actual_amp)
+        actual_amp.backward(grad_amp)
+        expected_amp.backward(grad_amp)
+        assert samples.grad.dtype is torch.float32
+        assert linear.weight.grad.dtype is torch.float32
+        assert linear.bias.grad.dtype is torch.float32
         torch.testing.assert_close(samples.grad, ref_samples.grad)
         torch.testing.assert_close(linear.weight.grad, reference.weight.grad)
-        if bias:
-            torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+        torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+
+        # 3. torch.compile(fullgraph=True, dynamic=True) for contiguous and .T weights.
+        compiled_layer = torch.compile(
+            TritonLinear(67, 37, bias=True, device="cuda", dtype=torch.float32),
+            fullgraph=True,
+            dynamic=True,
+        )
+        w_t = torch.randn(67, 37, device="cuda", requires_grad=True)
+        b_t = torch.randn(37, device="cuda", requires_grad=True)
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_transposed(inp, weight_t, bias_t):
+            return triton_linear(inp, weight_t.T, bias_t)
+
+        for batch in (2, 5):
+            inp = torch.randn(batch, 4, 67, device="cuda", requires_grad=True)
+            out = compiled_layer(inp)
+            out_ref = torch.nn.functional.linear(
+                inp.detach(),
+                compiled_layer.weight.detach(),
+                compiled_layer.bias.detach(),
+            )
+            torch.testing.assert_close(out.detach(), out_ref)
+            out.sum().backward()
+            assert inp.grad is not None and torch.isfinite(inp.grad).all()
+
+            inp2 = torch.randn(batch, 67, device="cuda", requires_grad=True)
+            out2 = compiled_transposed(inp2, w_t, b_t)
+            out2_ref = torch.nn.functional.linear(
+                inp2.detach(), w_t.T.detach(), b_t.detach()
+            )
+            torch.testing.assert_close(out2.detach(), out2_ref)
+            out2.sum().backward()
+            assert inp2.grad is not None and torch.isfinite(inp2.grad).all()
     finally:
         torch.set_float32_matmul_precision(previous_precision)
 
@@ -1883,30 +2033,47 @@ def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
             assert type(layer.pre_attention_norms[1].ada_modulation) is TritonLinear
             assert type(layer.pre_ffw_norms[1].ada_modulation) is TritonLinear
 
-    from rlinf.models.embodiment.modules.value_head import ValueHead
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
 
+    rl_cfg = Pi0RLConfig(add_value_head=True, noise_method="flow_noise")
     with torch.device("meta"):
-        baseline_vh = ValueHead(
-            input_dim=32,
-            hidden_sizes=(16,),
-            output_dim=1,
-            activation="relu",
-            bias_last=True,
+        baseline_rl = Pi0RL(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=False,
+            ),
+            rl_cfg=rl_cfg,
         )
-        invariant_vh = ValueHead(
-            input_dim=32,
-            hidden_sizes=(16,),
-            output_dim=1,
-            activation="relu",
-            bias_last=True,
-            linear=TritonLinear,
+        invariant_rl = Pi0RL(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=True,
+            ),
+            rl_cfg=rl_cfg,
         )
-    assert list(invariant_vh.state_dict().keys()) == list(
-        baseline_vh.state_dict().keys()
+    assert list(invariant_rl.state_dict().keys()) == list(
+        baseline_rl.state_dict().keys()
+    )
+    vh_linears = [
+        m for m in invariant_rl.value_head.modules() if isinstance(m, torch.nn.Linear)
+    ]
+    noise_linears = [
+        m for m in invariant_rl.noise_head.modules() if isinstance(m, torch.nn.Linear)
+    ]
+    assert vh_linears and all(type(m) is TritonLinear for m in vh_linears)
+    assert noise_linears and all(type(m) is TritonLinear for m in noise_linears)
+    assert all(
+        type(m) is torch.nn.Linear
+        for m in baseline_rl.value_head.modules()
+        if isinstance(m, torch.nn.Linear)
     )
     assert all(
-        type(m) is TritonLinear
-        for m in invariant_vh.mlp
+        type(m) is torch.nn.Linear
+        for m in baseline_rl.noise_head.modules()
         if isinstance(m, torch.nn.Linear)
     )
 

@@ -35,13 +35,15 @@ if triton is not None:
         rows,
         cols: tl.constexpr,
         depth: tl.constexpr,
+        weight_stride_row,
+        weight_stride_col,
         block_rows: tl.constexpr,
         block_cols: tl.constexpr,
         block_depth: tl.constexpr,
     ):
-        row = tl.program_id(0) * block_rows + tl.arange(0, block_rows)
-        col = tl.program_id(1) * block_cols + tl.arange(0, block_cols)
-        k = tl.arange(0, block_depth)
+        row = tl.program_id(0).to(tl.int64) * block_rows + tl.arange(0, block_rows)
+        col = tl.program_id(1).to(tl.int64) * block_cols + tl.arange(0, block_cols)
+        k = tl.arange(0, block_depth).to(tl.int64)
         total = tl.full((block_rows, block_cols), 0, tl.float32)
 
         # Row count changes only the grid and masks, keeping the K reduction fixed.
@@ -53,7 +55,9 @@ if triton is not None:
                 other=0,
             )
             right = tl.load(
-                weight + col[None, :] * depth + offset[:, None],
+                weight
+                + col[None, :] * weight_stride_row
+                + offset[:, None] * weight_stride_col,
                 (col[None, :] < cols) & (offset[:, None] < depth),
                 other=0,
             )
@@ -79,12 +83,14 @@ if triton is not None:
 
         wrap_triton(_linear_kernel)[(triton.cdiv(rows, 32), triton.cdiv(cols, 64))](
             inputs.contiguous(),
-            weight.contiguous(),
+            weight,
             bias.contiguous() if bias is not None else None,
             output,
             rows,
             cols,
             depth,
+            weight.stride(0),
+            weight.stride(1),
             32,
             64,
             32,
@@ -123,6 +129,10 @@ def triton_linear(
     ):
         raise ValueError(
             "Triton linear requires inputs, weight, and bias on the same NVIDIA CUDA device."
+        )
+    if torch.cuda.get_device_capability(inputs.device)[0] < 8:
+        raise ValueError(
+            "Triton linear requires an NVIDIA Ampere (SM80+) or newer GPU."
         )
     if inputs.shape[-1] != weight.shape[1]:
         raise ValueError(

@@ -98,6 +98,14 @@ class Pi0RL(EnvIO, Pi0):
         paligemma_width = gemma.get_config(config.paligemma_variant).width
         action_expert_width = gemma.get_config(config.action_expert_variant).width
 
+        head_linear = torch.nn.Linear
+        if config.batch_invariant_ops and (
+            rl_cfg.add_value_head or rl_cfg.noise_method == "flow_noise"
+        ):
+            from rlinf.models.ops.batch_invariant.linear import TritonLinear
+
+            head_linear = TritonLinear
+
         if rl_cfg.add_value_head:
             input_dim = (
                 paligemma_width if rl_cfg.value_after_vlm else action_expert_width
@@ -117,18 +125,13 @@ class Pi0RL(EnvIO, Pi0):
                 hidden = tuple(rl_cfg.value_head_hidden_sizes)
             # Stay fp32 like OpenPI: action/value heads sit outside
             # paligemma_with_expert and are never converted to bf16.
-            value_linear = torch.nn.Linear
-            if config.batch_invariant_ops:
-                from rlinf.models.ops.batch_invariant.linear import TritonLinear
-
-                value_linear = TritonLinear
             self.value_head = ValueHead(
                 input_dim=input_dim,
                 hidden_sizes=hidden,
                 output_dim=1,
                 activation="relu",
                 bias_last=True,
-                linear=value_linear,
+                linear=head_linear,
             )
 
         if rl_cfg.noise_method == "flow_noise":
@@ -143,6 +146,7 @@ class Pi0RL(EnvIO, Pi0):
                 activation_type="tanh",
                 noise_logvar_range=list(rl_cfg.noise_logvar_range),
                 noise_scheduler_type="learn",
+                linear=head_linear,
             )
 
         self._mark_fsdp_wrap_names()
