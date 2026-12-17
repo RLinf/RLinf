@@ -1,0 +1,402 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Pure-Python L2 OCI container sandbox (Docker / Podman).
+
+Uses native ``docker``/``podman`` commands for process execution, health checks,
+and pause/resume while performing file I/O directly on the host bind-mounted
+``/workspace`` directory.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import os
+import shutil
+import string
+import subprocess
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any, ClassVar
+
+from ..install.manifest import EnvManifest
+from .base import (
+    ArtifactRef,
+    CoWWorkspaceMixin,
+    ExecResult,
+    LeaseSpec,
+    ProcessGroupMixin,
+    Sandbox,
+    SandboxCapabilities,
+)
+from .registry import SandboxRegistry
+
+
+@SandboxRegistry.register("container")
+class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
+    """L2 OCI container sandbox backed by native ``docker`` or ``podman``."""
+
+    name = "container"
+    DEFAULT_IMAGE: ClassVar[str] = "python:3.11-slim"
+    _KEEPALIVE_CMD: ClassVar[tuple[str, ...]] = (
+        "/bin/sh",
+        "-c",
+        "trap 'exit 0' TERM INT; while :; do sleep 60 & wait $!; done",
+    )
+
+    def __init__(
+        self,
+        *,
+        image: str | None = None,
+        cpu: float | None = None,
+        memory_mb: int | None = None,
+        pids_limit: int | None = None,
+        network: bool | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        warm_size: int | None = None,
+    ) -> None:
+        super().__init__(
+            cpu=cpu,
+            memory_mb=memory_mb,
+            pids_limit=pids_limit,
+            network=network,
+            env_vars=env_vars,
+            warm_size=warm_size,
+        )
+        if image is not None:
+            if not isinstance(image, str) or not image.strip():
+                raise ValueError(f"Expected non-empty string for image, got {image!r}.")
+            image = image.strip()
+        self.image: str | None = image
+        self.container_id: str | None = None
+        self._cli: str = ""
+        self._owns_workdir: bool = False
+        self._paused: bool = False
+        self._tainted: bool = False
+        self._executed: bool = False
+
+    def is_recyclable(self) -> bool:
+        """Executed containers may hold residual ``/tmp`` or process state and must not be recycled."""
+        return not self._tainted and not self._executed
+
+    def to_config(self) -> dict[str, Any]:
+        data = super().to_config()
+        if self.image is not None:
+            data["image"] = self.image
+        return data
+
+    @staticmethod
+    def _detect_cli() -> tuple[str | None, str | None]:
+        reasons: list[str] = []
+        for candidate in ("docker", "podman"):
+            cli = shutil.which(candidate)
+            if cli is None:
+                continue
+            proc = subprocess.run(
+                [cli, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cli, None
+            reason = (proc.stderr or proc.stdout).strip()
+            reasons.append(f"{candidate} daemon unreachable: {reason}")
+        if reasons:
+            return None, "; ".join(reasons)
+        return None, "Neither `docker` nor `podman` found in PATH"
+
+    @classmethod
+    def probe(cls) -> SandboxCapabilities:
+        cli, reason = cls._detect_cli()
+        return SandboxCapabilities(
+            isolation="container",
+            supports_snapshot=False,
+            supports_fork=True,
+            supports_pause=True,
+            supports_gpu=False,
+            supports_vectorized=False,
+            available=cli is not None,
+            reason=reason,
+        )
+
+    def _effective_image(self, manifest: EnvManifest | None = None) -> str:
+        return (
+            self.image
+            or (manifest.image if manifest is not None else None)
+            or self.DEFAULT_IMAGE
+        )
+
+    def requires_task_start(self, manifest: EnvManifest | None = None) -> bool:
+        image = self._effective_image(manifest)
+        try:
+            return any(
+                field_name is not None
+                for _, field_name, _, _ in string.Formatter().parse(image)
+            )
+        except ValueError:
+            return True
+
+    def prepare(self, manifest: EnvManifest, env_dir: Path) -> ArtifactRef:
+        del env_dir
+        return ArtifactRef(image=self._effective_image(manifest))
+
+    def build_run_command(
+        self,
+        *,
+        cli: str,
+        image: str,
+        workdir: Path,
+        lease: LeaseSpec,
+        network: bool,
+        env_vars: Mapping[str, str],
+    ) -> list[str]:
+        """Assemble the ``docker``/``podman run`` command for a container lease."""
+        argv = [
+            cli,
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            f"rlinf-{lease.lease_id}",
+            "--cpus",
+            f"{lease.resources.cpu:g}",
+            "--memory",
+            f"{lease.resources.memory_mb}m",
+            "--pids-limit",
+            str(lease.resources.pids_limit),
+            "-v",
+            f"{workdir}:/workspace:rw",
+            "-w",
+            "/workspace",
+        ]
+        if not network:
+            argv.extend(["--network", "none"])
+        for key, value in sorted(env_vars.items()):
+            argv.extend(["-e", f"{key}={value}"])
+        argv.extend(["--entrypoint", ""])
+        argv.append(image)
+        argv.extend(self._KEEPALIVE_CMD)
+        return argv
+
+    @staticmethod
+    def build_exec_command(
+        *,
+        cli: str,
+        container_id: str,
+        command: str | Sequence[str],
+        cwd_in_container: str = "/workspace",
+        env: Mapping[str, str] | None = None,
+    ) -> list[str]:
+        """Assemble a ``docker``/``podman exec`` argv targeting ``container_id``."""
+        inner = (
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else [str(arg) for arg in command]
+        )
+        argv = [cli, "exec", "-w", cwd_in_container]
+        if env:
+            for key, value in sorted(env.items()):
+                argv.extend(["-e", f"{key}={value}"])
+        argv.append(container_id)
+        argv.extend(inner)
+        return argv
+
+    async def _run_cli(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout_b, stderr_b = await proc.communicate()
+        return (
+            int(proc.returncode if proc.returncode is not None else -1),
+            stdout_b.decode("utf-8", errors="replace"),
+            stderr_b.decode("utf-8", errors="replace"),
+        )
+
+    async def start(
+        self,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> ContainerSandbox:
+        self._require_unstarted()
+        cli, reason = self._detect_cli()
+        if cli is None:
+            raise RuntimeError(f"Container sandbox unavailable: {reason}")
+
+        resolved = self._resolve_lease(manifest, lease)
+        image = self._effective_image(manifest)
+        if "{" in image:
+            try:
+                image = image.format(**resolved.task)
+            except (KeyError, ValueError) as exc:
+                raise ValueError(
+                    f"Failed to format container image template {image!r} with task keys "
+                    f"{sorted(resolved.task)}: {exc}"
+                ) from exc
+
+        workdir = self.create_workspace(
+            lease_id=resolved.lease_id,
+            base_workdir=resolved.base_workdir,
+            scratch_root=resolved.scratch_root,
+            explicit_workdir=resolved.workdir,
+        )
+        owns_workdir = resolved.workdir is None
+        network = self._resolve_network(manifest, resolved)
+        merged_env: dict[str, str] = {}
+        if manifest is not None:
+            merged_env.update(manifest.env_vars)
+        merged_env.update(self.env_vars)
+        merged_env.update(resolved.env_vars)
+
+        argv = self.build_run_command(
+            cli=cli,
+            image=image,
+            workdir=workdir,
+            lease=resolved,
+            network=network,
+            env_vars=merged_env,
+        )
+        rc, stdout, stderr = await self._run_cli(argv)
+        if rc != 0:
+            if owns_workdir:
+                self.remove_workspace(workdir)
+            raise RuntimeError(
+                f"Failed to start container ({image}) via {cli}: "
+                f"{(stderr or stdout).strip()}"
+            )
+
+        self._cli = cli
+        self.container_id = stdout.strip().splitlines()[-1].strip()
+        self.instance_id = resolved.lease_id
+        self.workdir = workdir
+        self._owns_workdir = owns_workdir
+        self._started = True
+        self._alive = True
+        self._paused = False
+        self._tainted = False
+        return self
+
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        self._require_alive()
+        assert self.workdir is not None
+        assert self.container_id is not None
+        if cwd is not None:
+            safe = CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
+            rel = safe.relative_to(self.workdir.resolve())
+            cwd_in_container = (
+                f"/workspace/{rel.as_posix()}" if str(rel) != "." else "/workspace"
+            )
+        else:
+            cwd_in_container = "/workspace"
+        self._executed = True
+        argv = self.build_exec_command(
+            cli=self._cli,
+            container_id=self.container_id,
+            command=command,
+            cwd_in_container=cwd_in_container,
+            env=env,
+        )
+        res = await self.run_subprocess_exec(
+            argv,
+            cwd=self.workdir,
+            env=dict(os.environ),
+            timeout_s=timeout_s,
+        )
+        if res.timed_out:
+            self._tainted = True
+        return res
+
+    async def put_file(self, rel_path: str, content: bytes) -> None:
+        self._require_alive()
+        assert self.workdir is not None
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    async def get_file(self, rel_path: str) -> bytes:
+        self._require_alive()
+        assert self.workdir is not None
+        target = CoWWorkspaceMixin.resolve_safe_path(self.workdir, rel_path)
+        return target.read_bytes()
+
+    async def health(self) -> bool:
+        if (
+            not self._alive
+            or self._tainted
+            or self.container_id is None
+            or not self._cli
+        ):
+            return False
+        rc, stdout, _ = await self._run_cli(
+            [self._cli, "inspect", "-f", "{{.State.Running}}", self.container_id]
+        )
+        return rc == 0 and stdout.strip().lower() == "true"
+
+    async def reset(self) -> None:
+        self._require_alive()
+        assert self.workdir is not None
+        CoWWorkspaceMixin.clear_directory(self.workdir)
+
+    async def pause(self) -> None:
+        self._require_alive()
+        assert self.container_id is not None
+        if self._paused:
+            return
+        rc, stdout, stderr = await self._run_cli(
+            [self._cli, "pause", self.container_id]
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"Failed to pause container {self.container_id}: "
+                f"{(stderr or stdout).strip()}"
+            )
+        self._paused = True
+
+    async def resume(self) -> None:
+        self._require_alive()
+        assert self.container_id is not None
+        if not self._paused:
+            return
+        rc, stdout, stderr = await self._run_cli(
+            [self._cli, "unpause", self.container_id]
+        )
+        if rc != 0:
+            raise RuntimeError(
+                f"Failed to resume container {self.container_id}: "
+                f"{(stderr or stdout).strip()}"
+            )
+        self._paused = False
+
+    async def close(self) -> None:
+        self._alive = False
+        self._paused = False
+        self._tainted = False
+        cid = self.container_id
+        self.container_id = None
+        if cid is not None and self._cli:
+            with contextlib.suppress(Exception):
+                await self._run_cli([self._cli, "rm", "-f", cid])
+        if self._owns_workdir and self.workdir is not None:
+            self.remove_workspace(self.workdir)
+        self._owns_workdir = False

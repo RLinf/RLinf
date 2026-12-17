@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -3792,12 +3793,14 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         runner = runner_cls.__new__(runner_cls)
         runner._session_stopped = False
+        runner._env_stopped = False
         runner._session_serve_handles = []
         runner.logger = SimpleNamespace(warning=lambda msg: None)
         runner.env = SimpleNamespace(
             close_session_proxy=lambda: (
                 events.append("env.close_session_proxy") or _Done()
-            )
+            ),
+            shutdown=lambda: events.append("env.shutdown"),
         )
         runner.session_server = SimpleNamespace(
             stop=lambda: events.append("session_server.stop") or _Fail()
@@ -3824,6 +3827,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         assert "session_router.stop" in events
         assert "rollout.stop" in events
+        assert "env.shutdown" in events
         assert "metric_logger.finish" in events
 
 
@@ -4809,6 +4813,9 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             events.append(("env.close_session_proxy",))
             return _Done()
 
+        def shutdown(self):
+            events.append(("env.shutdown",))
+
     logged: list[dict] = []
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
     runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
@@ -4823,6 +4830,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner._rollout_data_worker = runner.session_server
     runner._session_rollout_offload = True
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._log_stopped = False
     runner._session_serve_handles = []
     runner.env = _Env()
@@ -4927,6 +4935,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
         ("session_server.stop",),
         ("session_router.stop",),
         ("rollout.stop",),
+        ("env.shutdown",),
         ("log.finish",),
         ("log_queue.put", None),
         ("log.finish",),
@@ -5033,6 +5042,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         worker_group_name="Env",
         init_worker=lambda: _Done(),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: early_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="rollout init boom"):
         runner.init_workers()
@@ -5040,6 +5050,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5050,6 +5061,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.session_req_channel = object()
     eval_runner.session_resp_channel = object()
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(finish=lambda: None)
@@ -5074,6 +5086,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.env = SimpleNamespace(
         init_worker=lambda: _Fail("env init boom"),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="env init boom"):
         eval_runner.init_workers()
@@ -5082,6 +5095,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert eval_runner._session_stopped is True
 
@@ -5126,6 +5140,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     # and tears down session server, router, rollout, and log worker once.
     teardown_events: list[str] = []
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._session_serve_handles = []
     runner.rollout = SimpleNamespace(
         worker_group_name="Rollout",
@@ -5158,6 +5173,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         close_session_proxy=lambda: (
             teardown_events.append("env.close_session_proxy") or _Done()
         ),
+        shutdown=lambda: teardown_events.append("env.shutdown"),
     )
     runner.actor = SimpleNamespace(
         worker_group_name="Actor",
@@ -5171,6 +5187,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5599,12 +5616,14 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
     eval_runner.env = SimpleNamespace(
         close_session_proxy=lambda: (
             eval_events.append("env.close_session_proxy") or _Done()
-        )
+        ),
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     eval_runner.session_server = _rec("session_server.stop")
     eval_runner.session_router = _rec("session_router.stop")
     eval_runner.rollout = _rec("rollout.stop")
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(
@@ -5638,6 +5657,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
         "log.finish",
         "log.finish",
     ]
@@ -6707,6 +6727,13 @@ def test_session_server_topk_logprobs_extraction_and_config():
         None,
     )
     assert extract_topk_logprobs({}, [], topk=2) == (None, [], [])
+    assert extract_topk_logprobs({"output_token_logprobs": []}, [], 2) == ([], [], [])
+    with pytest.raises(ValueError, match="got 1, expected 0"):
+        extract_topk_logprobs({"output_token_logprobs": [(-0.1, 99)]}, [], 0)
+    with pytest.raises(ValueError, match="output_token_logprobs.*dict"):
+        extract_topk_logprobs({"output_token_logprobs": {}}, [], 0)
+    with pytest.raises(ValueError, match="output_token_logprobs"):
+        extract_topk_logprobs(meta_tuple, [9, 7], topk=2)
 
     # Missing, short, or malformed entries raise ValueError.
     with pytest.raises(ValueError, match="output_top_logprobs"):
@@ -6717,6 +6744,15 @@ def test_session_server_topk_logprobs_extraction_and_config():
         extract_topk_logprobs(
             {"output_top_logprobs": [[(None, 7), (-1.0, 2)]]}, [7], topk=2
         )
+
+    for invalid in (float("nan"), float("inf"), float("-inf"), 0.2, -1e100):
+        with pytest.raises(ValueError, match="output_top_logprobs"):
+            extract_topk_logprobs({"output_top_logprobs": [[(invalid, 7)]]}, [7], 1)
+    with pytest.raises(ValueError, match="output_top_logprobs"):
+        extract_topk_logprobs({"output_top_logprobs": [[(-0.2, 7)]]}, [], 1)
+    # Masked top-K alternatives can legitimately have zero probability.
+    masked = {"output_top_logprobs": [[(-0.1, 7), (float("-inf"), 8)]]}
+    assert extract_topk_logprobs(masked, [7], 2)[2] == [[-0.1, float("-inf")]]
 
     # Byte accounting includes topk_ids and topk_logprobs.
     base_part = PayloadPart(
@@ -7193,6 +7229,8 @@ class TestMultimodalSessionServer:
         detokenize: bool = True,
         verify_assembly: bool = False,
         max_media_store_bytes: Optional[int] = 8 * 1024**3,
+        model=None,
+        reports=None,
     ):
         cfg = OmegaConf.create(
             {
@@ -7202,6 +7240,7 @@ class TestMultimodalSessionServer:
                     "return_logprobs": True,
                     "detokenize": detokenize,
                     "router": {"max_idle_secs": 600.0},
+                    "model": model,
                 },
                 "session_server": {
                     "per_task": {},
@@ -7260,7 +7299,8 @@ class TestMultimodalSessionServer:
 
         class _FakeChannel:
             def put(self, item, async_op=True):
-                del item, async_op
+                if reports is not None:
+                    reports.append(item)
 
                 class _Work:
                     async def async_wait(self):
@@ -7667,6 +7707,104 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_cap_and_detok())
 
+    def test_visual_placeholder_ids_from_hub_cache(self, tmp_path, monkeypatch):
+        from huggingface_hub import constants
+
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
+        )
+
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        repo = tmp_path / "models--rlinf--tiny-qwen"
+        revision = "a" * 40
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(revision)
+        config = repo / "snapshots" / revision / "config.json"
+        config.parent.mkdir(parents=True)
+        model = "rlinf/tiny-qwen"
+        assert not _visual_placeholder_ids(model)
+        config.write_text(json.dumps({"image_token_id": 77, "video_token_id": 78}))
+        assert _visual_placeholder_ids(model) == {77, 78}
+        config.write_text("{")
+        with pytest.raises(json.JSONDecodeError):
+            _visual_placeholder_ids(model)
+
+    def test_visual_placeholder_ids_without_checkpoint(self, tmp_path):
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
+        )
+
+        assert not _visual_placeholder_ids(None)
+        assert not _visual_placeholder_ids(str(tmp_path / "missing"))
+        (tmp_path / "config.json").write_text('{"image_token_id": null}')
+        assert not _visual_placeholder_ids(str(tmp_path))
+
+    @pytest.mark.parametrize("bad_turn", [0, 1])
+    def test_generated_image_pad_discards_only_its_group(self, tmp_path, bad_turn):
+        from rlinf.data.schema.reasoning_results import DiscardedGroup
+
+        (tmp_path / "config.json").write_text(json.dumps({"image_token_id": 77}))
+        reports = []
+
+        class Router:
+            token = 11
+
+            async def async_post(self, path, body, **kwargs):
+                return {
+                    "output_ids": [self.token],
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": [(-0.1, self.token)],
+                    },
+                }
+
+        router = Router()
+        entry, parts = self._make_entry(
+            router_client=router,
+            model={"model_type": "qwen2_5_vl", "model_path": str(tmp_path)},
+            detokenize=False,
+            reports=reports,
+        )
+        image = {"text": "image", "input_ids": [77], "image_data": [_mm_b64(_MM_PNG_A)]}
+        followup = {"text": "again", "input_ids": [13]}
+
+        async def run():
+            async def open_session(group_id):
+                resp = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "t",
+                    }
+                )
+                return resp.content["session_id"]
+
+            sid = await open_session(1)
+            if bad_turn:
+                assert (await entry.generate(sid, image)).status_code == 200
+            router.token = 77
+            failed = await entry.generate(sid, followup if bad_turn else image)
+            assert failed.status_code == 410
+            assert "77" in failed.content["error"]
+            assert len(parts) == bad_turn
+            assert entry.multimodal_storage_bytes() == (0, 0)
+            assert (await entry.generate(sid, followup)).status_code == 410
+            assert len(reports) == 1 and isinstance(reports[0], DiscardedGroup)
+            assert reports[0].group_id == 1
+
+            router.token = 11
+            assert (
+                await entry.generate(await open_session(2), image)
+            ).status_code == 200
+            assert parts[-1].output_ids == [11]
+            # A plain token-ID request has no image features to overwrite.
+            router.token = 77
+            text = await entry.generate(await open_session(3), {"input_ids": [1]})
+            assert text.status_code == 200
+
+        asyncio.run(run())
+
     def test_void_keeps_inflight_sibling_media_and_logprob_mismatch_fails_fast(self):
         release_turn = asyncio.Event()
         entered_forward = asyncio.Event()
@@ -7720,7 +7858,9 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_void())
 
-        class _MissingLogprobsRouter:
+        class _InvalidLogprobsRouter:
+            scores = [(-0.1, 11)]
+
             async def async_post(self, path, body, headers=None, timeout_s=None):
                 del path, body, headers, timeout_s
                 return {
@@ -7729,12 +7869,13 @@ class TestMultimodalSessionServer:
                     "meta_info": {
                         "finish_reason": {"type": "stop"},
                         "weight_version": 2,
-                        "output_token_logprobs": [(-0.1, 11)],
+                        "output_token_logprobs": self.scores,
                     },
                 }
 
-        entry2, _ = self._make_entry(
-            router_client=_MissingLogprobsRouter(), group_size=1, use_media_urls=False
+        router = _InvalidLogprobsRouter()
+        entry2, parts = self._make_entry(
+            router_client=router, group_size=1, use_media_urls=False
         )
 
         async def _run_bad_lp():
@@ -7746,8 +7887,72 @@ class TestMultimodalSessionServer:
             resp = await entry2.generate(sid, {"text": "U0"})
             assert resp.status_code == 500
             assert "output_token_logprobs" in resp.content["error"]
+            assert "got 1, expected 2" in resp.content["error"]
+            router.scores = [(0.0, 12), (-0.3, 11)]
+            resp = await entry2.generate(sid, {"text": "U0"})
+            assert resp.status_code == 500
+            assert "output_token_logprobs" in resp.content["error"]
+            assert not parts
+            router.scores = [(0.0, 11), (-0.3, 12)]
+            assert (await entry2.generate(sid, {"text": "U0"})).status_code == 200
+            assert parts[0].logprobs == [0.0, -0.3]
 
         asyncio.run(_run_bad_lp())
+
+    @pytest.mark.parametrize(
+        "output_ids, scores, prompt_tokens",
+        [
+            ([11], [(float("nan"), 11)], 1),
+            ([11], [{"logprob": float("inf"), "token_id": 11}], 1),
+            ([11], [float("-inf")], 1),
+            ([11], [(0.2, 11)], 1),
+            ([11], [(-1e100, 11)], 1),
+            ([11], [(False, 11)], 1),
+            ([11], [(-0.1, 11.0)], 1),
+            (["11"], [(-0.1, "11")], 1),
+            ([], [(-0.1, 11)], 1),
+            ([11], [-0.1], "bad"),
+            ([11], [-0.1], -1),
+        ],
+    )
+    def test_invalid_sample_does_not_commit_image_turn(
+        self, output_ids, scores, prompt_tokens
+    ):
+        replies = iter([(output_ids, scores, prompt_tokens), ([11], [(-0.1, 11)], "1")])
+
+        class Router:
+            async def async_post(self, path, body, **kwargs):
+                assert body["input_ids"] == [7]
+                ids, logprobs, count = next(replies)
+                return {
+                    "output_ids": ids,
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": logprobs,
+                        "prompt_tokens": count,
+                    },
+                }
+
+        async def run():
+            entry, parts = self._make_entry(router_client=Router(), detokenize=False)
+            session = await entry.create_session(
+                {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+            sid = session.content["session_id"]
+            request = {
+                "text": "A",
+                "input_ids": [7],
+                "image_data": [_mm_b64(_MM_PNG_A)],
+            }
+            assert (await entry.generate(sid, request)).status_code == 500
+            assert not parts
+            assert entry.multimodal_storage_bytes() == (0, 0)
+
+            assert (await entry.generate(sid, request)).status_code == 200
+            assert len(parts) == 1 and parts[0].turn_index == 0
+            assert parts[0].prompt_tokens == 1
+
+        asyncio.run(run())
 
     def test_fastapi_media_route_and_proxy_generate_multimodal(self):
         import aiohttp
@@ -8158,6 +8363,7 @@ class TestMultimodalSessionServer:
 
         class _ExpandingProcessor:
             image_token_id = img_tok
+            image_processor = SimpleNamespace(merge_size=2)
 
             def __init__(self, *, drift_char: str | None = None):
                 self._drift_char = drift_char
@@ -8194,7 +8400,7 @@ class TestMultimodalSessionServer:
                         (len(images), 3), dtype=torch.float32
                     )
                     out["image_grid_thw"] = torch.tensor(
-                        [[1, 2, 2]] * len(images), dtype=torch.long
+                        [[1, 2, 6]] * len(images), dtype=torch.long
                     )
                 return out
 
@@ -8266,6 +8472,8 @@ class TestMultimodalSessionServer:
         ]
         assert res.prompt_lengths == [5]
         assert res.response_lengths == [5]
+        assert res.response_mask == [[False] * 5 + [True, True, False, False, True]]
+        assert res.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3]]
         assert res.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
             0,
             1,
@@ -8310,6 +8518,71 @@ class TestMultimodalSessionServer:
         assert not factory_called
         assert res_no_img.input_ids == [[10, 20, 30, 40]]
         assert res_no_img.multi_modal_inputs is None
+
+        def assemble_image_turn(turn, processor):
+            return assemble_group_payload(
+                GroupPayload(group_id=11, parts=[turn, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=processor,
+            )
+
+        for width in (0, 2, 3):
+            bad_turn = replace(t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")])
+            with pytest.raises(ValueError, match="placeholder"):
+                assemble_image_turn(bad_turn, _ExpandingProcessor())
+
+        # Keep the total token count unchanged but put the middle text in the wrong place.
+        class _WrongImageWidths(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["image_grid_thw"] = torch.tensor([[1, 2, 4], [1, 2, 8]])
+                return result
+
+        two_images = replace(
+            t0,
+            input_ids=[ord("A"), img_tok, ord("B"), img_tok, ord("C")],
+            delta_text="A@B@C",
+            image_data=[img0, img0],
+            prompt_tokens=9,
+        )
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(two_images, _WrongImageWidths())
+
+        bad_grid = _ExpandingProcessor()
+        bad_grid.image_processor = SimpleNamespace(merge_size=1)
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(t0, bad_grid)
+
+        class _ShiftedImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["mm_token_type_ids"] = result["mm_token_type_ids"].roll(
+                    1, dims=1
+                )
+                return result
+
+        with pytest.raises(ValueError, match="mm_token_type_ids"):
+            assemble_image_turn(t0, _ShiftedImageTypes())
+
+        # A missing image mask must not be filled with text zeros across turns.
+        class _MissingImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                if kwargs["text"] == ["B@A"]:
+                    del result["mm_token_type_ids"]
+                return result
+
+        missing = replace(t0, input_ids=[ord("B"), img_tok, ord("A")], delta_text="B@A")
+        for first, second in ((t0, missing), (missing, t0)):
+            parts = [first, replace(second, turn_index=1, prompt_tokens=12)]
+            with pytest.raises(ValueError, match="mm_token_type_ids"):
+                assemble_group_payload(
+                    GroupPayload(
+                        group_id=11, parts=[*parts, _finalize(11, {0: 2, 1: 2})]
+                    ),
+                    return_logprobs=True,
+                    processor=_MissingImageTypes(),
+                )
 
         # 3. Equal-length text tokenization drift on an image turn fails fast even
         # when total expanded length still matches prompt_tokens.

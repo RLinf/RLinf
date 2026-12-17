@@ -1593,6 +1593,38 @@ class HTTPServer:
             return _register(handler)
         return _register
 
+    def is_on_current_loop(self) -> bool:
+        """Return whether this server is running on the caller's active event loop."""
+        if self._closed or self._loop is None:
+            return False
+        try:
+            return self._loop is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    async def dispatch_local(self, method: str, path: str, payload: Any = None) -> Any:
+        """Invoke a registered route handler directly in-process without serialization."""
+        if self._closed or not self._started:
+            raise RPCError(503, "HTTPServer is not running.")
+        clean_path, params = self._split_path_and_query(path)
+        handler, route_params = self._resolve_route(method.upper(), clean_path, params)
+        if handler is None:
+            raise RPCError(404, f"Unknown route {method.upper()} {clean_path!r}.")
+        try:
+            result = await handler(payload, route_params)
+        except RPCError:
+            raise
+        except web.HTTPException as exc:
+            raise RPCError(int(exc.status), str(exc.text or exc.reason)) from exc
+        except Exception as exc:
+            raise RPCError(500, str(exc)) from exc
+        envelope = self._response_to_rpc_envelope(result)
+        if "__err__" in envelope:
+            raise RPCError(
+                int(envelope.get("__status__", 500)), str(envelope["__err__"])
+            )
+        return envelope["__ok__"]
+
     async def start(self) -> str:
         """Bind and start serving HTTP/WebSocket traffic; returns :attr:`url`."""
         if self._closed:
