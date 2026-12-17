@@ -139,7 +139,9 @@ Each static method answers one scheduler or runtime query:
 - ``get_accelerator_env_var(visible_accelerators)`` runs in the driver when launching workers. Include the ``RAY_EXPERIMENTAL_NOSET_*`` variable so Ray does not override RLinf's device assignment.
 - ``get_visible_devices()`` reads that variable back inside the worker process as a list of integer device indices.
 - ``get_ccl_backend()``, ``get_ccl_socket_ifname_env_var()``, and ``get_accel_pg_options(options)`` configure ``torch.distributed`` collective groups and optional vendor process-group options.
-- ``supports_native_ccl()`` (default ``True``) reports whether the installed build actually exposes that backend. When it returns ``False``, eligible groups log a warning and stage tensors through the CPU plane. ``supports_tensor_ipc()`` (default ``False``) reports native cross-process same-device tensor handles; without it, groups that share one physical device are staged through host shared memory and are not eligible for the CCL backend. ``get_ccl_disable_config_field()`` (default ``None``) names the job-wide ``CollectiveConfig`` boolean that forces host staging even when the backend is available; Ascend NPU returns ``disable_npu_ccl``.
+- ``supports_native_ccl()`` (default ``True``) reports whether the installed build actually exposes that backend. When it returns ``False``, eligible groups log a warning and stage tensors through the CPU plane.
+- ``supports_tensor_ipc()`` (default ``False``) reports native cross-process same-device tensor handles. Without it, groups that share one physical device are staged through host shared memory and are not eligible for the CCL backend.
+- ``get_ccl_disable_config_field()`` (default ``None``) names the job-wide ``CollectiveConfig`` boolean that forces host staging even when the backend is available; Ascend NPU returns ``disable_npu_ccl``.
 - ``get_torch_platform()`` returns the PyTorch backend module bound to ``self.torch_platform``.
 - ``get_device_type()`` returns the exact ``tensor.device.type`` string reported by PyTorch on your hardware (RLinf compares ``tensor.device.type`` against this value during weight sync and utilities).
 
