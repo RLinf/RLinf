@@ -1749,6 +1749,9 @@ class _LifecycleWorker:
     def stop(self) -> _Handle:
         return _Handle()
 
+    def shutdown(self) -> None:
+        return None
+
 
 def _make_async_rollout_worker(
     apply_gates: list[asyncio.Event],
@@ -1863,6 +1866,7 @@ def test_async_embodied_runner_startup_sync_is_blocking(monkeypatch, tmp_path) -
     )
     runner.max_steps = 0
     runner.metric_logger.finish = MagicMock(wraps=runner.metric_logger.finish)
+    runner.env.shutdown = MagicMock()
     runner.update_rollout_weights = MagicMock()
     runner.drain_pending_rollout_weight_sync = MagicMock()
 
@@ -2758,8 +2762,15 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
                 self.status_code = status_code
                 self.detail = detail
 
+        class _Response:
+            def __init__(self, content=b"", media_type=None, status_code=200):
+                self.content = content
+                self.media_type = media_type
+                self.status_code = status_code
+
         fastapi.HTTPException = _HTTPException
         fastapi.Request = object
+        fastapi.Response = _Response
         monkeypatch.setitem(sys.modules, "fastapi", fastapi)
         installed_stub = True
 
