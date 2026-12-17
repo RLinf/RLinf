@@ -1,8 +1,0 @@
-# Public checkpoint profile for the same Reference SAC recipe.
-defaults:
-- libero_spatial_dsrl_reference_openpi_pi05
-- _self_
-
-runner:
-  logger:
-    experiment_name: libero_spatial_dsrl_reference_openpi_pi05_public

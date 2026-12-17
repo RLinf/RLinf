@@ -305,11 +305,23 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
                 OmegaConf.select(model_cfg, "dsrl_color_jitter", default=True)
             ),
         )
-        if dsrl_cfg.architecture == "reference" and target_dtype == torch.float16:
-            raise ValueError(
-                "Reference SAC requires FP32 trainable heads; global OpenPI FP16 casts those heads"
+        if dsrl_cfg.architecture == "reference":
+            from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+                Pi0DSRLReference,
             )
-        model = Pi0DSRL(
+
+            if target_dtype == torch.float16:
+                raise ValueError(
+                    "Reference SAC requires FP32 trainable heads; global OpenPI FP16 casts those heads"
+                )
+            policy_cls = Pi0DSRLReference
+        elif dsrl_cfg.architecture == "compact":
+            policy_cls = Pi0DSRL
+        else:
+            raise ValueError(
+                f"Expected DSRL architecture compact or reference; got {dsrl_cfg.architecture!r}"
+            )
+        model = policy_cls(
             pi0_config,
             **runtime,
             config_name=config_name,

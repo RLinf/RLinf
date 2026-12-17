@@ -58,6 +58,7 @@ class BasePolicy(ABC):
         - sac_q_forward
         - prepare_sac_trajectories
         - prepare_sac_batch
+        - sac_query_reward
         - select_sac_target_parameter
         - after_sac_actor_update
         - crossq_forward

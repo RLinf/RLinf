@@ -20,13 +20,22 @@ The caller owns augmentation and reuses each augmented batch across
 Critic and Actor updates. No JAX dependency is needed at runtime.
 """
 
+from __future__ import annotations
+
 import math
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
+
+from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+from rlinf.utils.nested_dict_process import select_nested_rows
+
+if TYPE_CHECKING:
+    from rlinf.data.schema.embodied_types import Trajectory
 
 
 def _linear(
@@ -296,3 +305,207 @@ def query_reward(terminations: torch.Tensor) -> torch.Tensor:
     """Return 0 for terminated queries and -1 otherwise, with shape [B, 1]."""
     success = terminations.bool().any(dim=-1, keepdim=True)
     return success.float() - 1
+
+
+class Pi0DSRLReference(Pi0DSRL):
+    """Reference noise-space SAC with a frozen Pi0 decoder and FP32 heads."""
+
+    _dsrl_no_split_modules = (
+        "DSRLReferenceGaussianPolicy",
+        "DSRLReferenceImageEncoder",
+        "DSRLReferenceQEnsemble",
+    )
+
+    def _init_dsrl_modules(self, cfg: Pi0DSRLConfig) -> None:
+        self.actor_image_encoder = DSRLReferenceImageEncoder(cfg.image_latent_dim)
+        self.critic_image_encoder = DSRLReferenceImageEncoder(cfg.image_latent_dim)
+        self.actor_state_encoder = torch.nn.Identity()
+        self.critic_state_encoder = torch.nn.Identity()
+        self.dsrl_action_noise_net = DSRLReferenceGaussianPolicy(
+            cfg.image_latent_dim + cfg.state_dim,
+            cfg.action_noise_dim,
+            cfg.hidden_dims,
+            self.action_horizon,
+        )
+        self.q_head = DSRLReferenceQEnsemble(
+            cfg.state_dim,
+            cfg.image_latent_dim,
+            cfg.action_noise_dim,
+            cfg.hidden_dims,
+            cfg.num_q_heads,
+        )
+        for module in (
+            self.actor_image_encoder,
+            self.critic_image_encoder,
+            self.dsrl_action_noise_net,
+            self.q_head,
+        ):
+            module.float()
+        self.register_buffer("dsrl_updates", torch.zeros((), dtype=torch.long))
+
+    def prepare_sac_trajectories(
+        self, trajectories: list[Trajectory]
+    ) -> list[Trajectory]:
+        """Prepare episode queries for noise-space replay.
+
+        Args:
+            trajectories: Collected rollouts with latent actions in forward_inputs.
+
+        Returns:
+            Reference episodes through the first done query, inclusive, with
+            repeated noise actions and resized pixels.
+        """
+        result = []
+        for trajectory in trajectories:
+            for single in trajectory.split(trajectory.rewards.shape[1]):
+                length = single.rewards.shape[0]
+                for name in ("dones", "terminations", "truncations"):
+                    value = getattr(single, name)
+                    if value is None:
+                        raise ValueError(f"Expected a DSRL {name} tensor; got None")
+                    if value.shape[0] == length + 1:
+                        value = value[1:]
+                    if value.shape[0] != length:
+                        raise ValueError(
+                            f"Expected {name} time length {length} or {length + 1}; "
+                            f"got shape {tuple(value.shape)}"
+                        )
+                    setattr(single, name, value)
+                done = (single.terminations | single.truncations).flatten(1).any(-1)
+                indices = done.nonzero()
+                keep = int(indices[0, 0]) + 1 if len(indices) else length
+                for name in single.__dataclass_fields__:
+                    value = getattr(single, name)
+                    if isinstance(value, torch.Tensor):
+                        setattr(single, name, value[:keep].contiguous())
+                    elif isinstance(value, dict):
+                        setattr(
+                            single,
+                            name,
+                            select_nested_rows(value, slice(keep)),
+                        )
+                noise = single.forward_inputs.get("action")
+                noise_dim = self.dsrl_cfg.action_noise_dim
+                if noise is None or noise.ndim != 4 or noise.shape[-1] != noise_dim:
+                    raise ValueError(
+                        f"Expected DSRL latent noise shaped [T,B,H,{noise_dim}]; "
+                        f"got {None if noise is None else tuple(noise.shape)}"
+                    )
+                if not torch.equal(noise, noise[:, :, :1].expand_as(noise)):
+                    raise ValueError(
+                        "Expected identical noise across the horizon; "
+                        f"got unequal slices in shape {tuple(noise.shape)}"
+                    )
+                single.actions = noise[:, :, :1].contiguous()
+                single.forward_inputs = {}
+                for name in ("curr_obs", "next_obs"):
+                    obs = getattr(single, name)
+                    pixels = prepare_pixels(obs["main_images"].flatten(0, 1))
+                    setattr(
+                        single,
+                        name,
+                        {
+                            "main_images": pixels.permute(0, 2, 3, 1)
+                            .unsqueeze(1)
+                            .contiguous(),
+                            "states": obs["states"],
+                        },
+                    )
+                result.append(single)
+        return result
+
+    def prepare_sac_batch(self, batch: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        """Augment each reference observation once for all SAC forward passes.
+
+        Args:
+            batch: Device-resident replay microbatch, modified in place.
+
+        Returns:
+            The batch and whether model augmentation replaces generic DRQ.
+            Current pixels consume RNG before next pixels.
+        """
+        for key in ("curr_obs", "next_obs"):
+            obs = dict(batch[key])
+            images = obs["images"] if "images" in obs else obs["main_images"]
+            obs["dsrl_pixels"] = augment_pixels(
+                prepare_pixels(images), color_jitter=self.dsrl_cfg.color_jitter
+            )
+            batch[key] = obs
+        return batch, True
+
+    def sac_query_reward(
+        self, rewards: torch.Tensor, terminations: torch.Tensor
+    ) -> torch.Tensor:
+        """Return the immediate query reward without changing the replay microbatch."""
+        return query_reward(terminations)
+
+    def select_sac_target_parameter(self, name: str) -> bool:
+        """Select the critic parameters for direct target EMA."""
+        return any(part in name for part in ("critic_image_encoder", "q_head"))
+
+    def after_sac_actor_update(self) -> None:
+        """Advance the persistent counter after the actor/alpha phase."""
+        self.dsrl_updates.add_(1)
+
+    def _reference_inputs(
+        self, obs: dict[str, Any]
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pixels = obs.get("dsrl_pixels")
+        obs = self._normalize_dsrl_obs(obs)
+        if pixels is None:
+            pixels = prepare_pixels(obs["images"])
+        device = next(self.actor_image_encoder.parameters()).device
+        states = (
+            obs["states"]
+            .reshape(pixels.shape[0], -1)
+            .to(device=device, dtype=torch.float32)
+        )
+        return pixels.to(device), states
+
+    def _actor_features(self, obs: dict[str, Any], train: bool = False):
+        pixels, states = self._reference_inputs(obs)
+        return torch.cat([self.actor_image_encoder(pixels), states], dim=-1)
+
+    def _rollout_noise(self, env_obs, mode):
+        if self.dsrl_updates.item() != 0:
+            return super()._rollout_noise(env_obs, mode)
+        # Repeat one Gaussian prior sample across the entire decoder horizon.
+        state = env_obs["states"]
+        noise = torch.randn(
+            state.shape[0], 1, self.dsrl_cfg.action_noise_dim, device=self.device
+        )
+        return noise.expand(-1, self.action_horizon, -1), torch.zeros(
+            state.shape[0], device=self.device
+        )
+
+    def sac_forward(
+        self, obs=None, data=None, train=False, return_dist_params=False, **kwargs
+    ):
+        if obs is None:
+            obs = data.get("obs", data) if data is not None else kwargs.get("obs", {})
+        features = self._actor_features(obs, train=train)
+        return self.dsrl_action_noise_net(
+            features, return_dist_params=return_dist_params
+        )
+
+    def sac_q_forward(
+        self,
+        obs=None,
+        data=None,
+        actions=None,
+        detach_encoder=False,
+        train=False,
+        **kwargs,
+    ):
+        if obs is None:
+            obs = data.get("obs", data) if data is not None else kwargs.get("obs", {})
+        if actions is None:
+            actions = kwargs.get("actions")
+        pixels, states = self._reference_inputs(obs)
+        features = self.critic_image_encoder(pixels)
+        if detach_encoder:
+            features = features.detach()
+        actions = actions[:, 0] if actions.ndim == 3 else actions
+        return self.q_head(
+            states, features, actions.to(device=states.device, dtype=torch.float32)
+        )

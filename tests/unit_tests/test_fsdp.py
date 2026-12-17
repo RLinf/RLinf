@@ -9718,6 +9718,7 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
         DSRLReferenceGaussianPolicy,
         DSRLReferenceImageEncoder,
         DSRLReferenceQEnsemble,
+        Pi0DSRLReference,
     )
     from rlinf.workers.actor import get_sac_worker
 
@@ -9757,8 +9758,9 @@ def dsrl_cpu_worker(tmp_path, monkeypatch, request):
     )
     try:
         # Keep the frozen decoder unallocated; SAC still uses Pi0DSRL.forward.
+        policy_cls = Pi0DSRLReference if architecture == "reference" else Pi0DSRL
         with torch.device("meta"):
-            policy = Pi0DSRL(
+            policy = policy_cls(
                 Pi0Config(pi05=True, action_horizon=10),
                 dsrl_cfg=Pi0DSRLConfig(
                     architecture=architecture,
@@ -10125,17 +10127,18 @@ def test_dsrl_compact_hooks_preserve_batch_state_and_rng(dsrl_cpu_worker):
 
 def _dsrl_reference_policy():
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
-    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRLConfig
     from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
         DSRLReferenceGaussianPolicy,
         DSRLReferenceImageEncoder,
         DSRLReferenceQEnsemble,
+        Pi0DSRLReference,
     )
 
     # Preserve the production module tree and wrapping names. SAC never executes
     # the frozen decoder. One scalar per frozen weight keeps this test CPU-sized.
     with torch.device("meta"):
-        model = Pi0DSRL(
+        model = Pi0DSRLReference(
             Pi0Config(pi05=True, action_horizon=10),
             dsrl_cfg=Pi0DSRLConfig(architecture="reference", image_latent_dim=50),
         )

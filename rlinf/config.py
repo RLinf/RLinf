@@ -2016,8 +2016,40 @@ def is_reference_dsrl(cfg: DictConfig) -> bool:
     )
 
 
+def validate_sac_cfg(cfg: DictConfig) -> None:
+    """Check SAC recipe settings that do not require a cluster or FSDP setup."""
+    if not is_openpi_dsrl(cfg):
+        return
+    architecture = cfg.actor.model.openpi.get("dsrl_architecture", "compact")
+    if architecture not in ("compact", "reference"):
+        raise ValueError(
+            "actor.model.openpi.dsrl_architecture must be 'compact' or 'reference', "
+            f"got {architecture!r}"
+        )
+    if architecture == "compact":
+        return
+    if "dsrl_utd" in cfg.algorithm and cfg.algorithm.dsrl_utd <= 0:
+        raise ValueError(
+            f"algorithm.dsrl_utd must be positive, got {cfg.algorithm.dsrl_utd}"
+        )
+    if (
+        "dsrl_warmup_transitions" in cfg.algorithm
+        and cfg.algorithm.dsrl_warmup_transitions < 0
+    ):
+        raise ValueError(
+            "algorithm.dsrl_warmup_transitions must be non-negative, "
+            f"got {cfg.algorithm.dsrl_warmup_transitions}"
+        )
+    if torch_dtype_from_precision(cfg.actor.model.precision) == torch.float16:
+        raise ValueError(
+            "Reference DSRL requires FP32 trainable heads, "
+            f"got actor.model.precision={cfg.actor.model.precision!r}"
+        )
+
+
 def validate_reference_dsrl_cfg(cfg: DictConfig) -> None:
     """Validate the effective training configuration after FSDP normalization."""
+    validate_sac_cfg(cfg)
     if not is_reference_dsrl(cfg):
         return
     envs = EnvLayout.env_cfgs(cfg.env.train, "env.train")

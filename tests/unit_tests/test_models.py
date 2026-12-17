@@ -10865,11 +10865,10 @@ def test_dsrl_reference_rollout_checkpoint_profile(public, tmp_path):
     from rlinf.config import validate_only_eval_rollout_model
     from rlinf.models.embodiment.openpi import get_model
 
-    name = "libero_spatial_dsrl_reference_openpi_pi05"
     config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
     with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
         cfg = compose(
-            config_name=name + ("_public" if public else ""),
+            config_name="libero_spatial_dsrl_reference_openpi_pi05",
             overrides=[f"actor.model.model_path={tmp_path}"]
             + (
                 []
@@ -10923,12 +10922,14 @@ def test_dsrl_reference_opt_in_preserves_existing_config(monkeypatch):
 def test_dsrl_fsdp_wrap_policy_resolves_selected_architecture(architecture):
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
     from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import Pi0DSRLReference
 
     precision = torch.get_float32_matmul_precision()
     try:
         # Real complete module hierarchy, without allocating the 3B backbone.
+        policy_cls = Pi0DSRLReference if architecture == "reference" else Pi0DSRL
         with torch.device("meta"):
-            model = Pi0DSRL(
+            model = policy_cls(
                 Pi0Config(pi05=True, action_horizon=10),
                 dsrl_cfg=Pi0DSRLConfig(
                     architecture=architecture,
@@ -10960,12 +10961,13 @@ def test_dsrl_fsdp_wrap_policy_resolves_selected_architecture(architecture):
 def test_dsrl_reference_trainable_precision_and_alpha_update():
     from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
-    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import Pi0DSRLReference
 
     precision = torch.get_float32_matmul_precision()
     try:
         with torch.device("meta"):
-            model = Pi0DSRL(
+            model = Pi0DSRLReference(
                 Pi0Config(pi05=True, action_horizon=10),
                 dsrl_cfg=Pi0DSRLConfig(architecture="reference", image_latent_dim=50),
             )

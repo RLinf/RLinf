@@ -24,7 +24,7 @@ The key idea is:
 Overview
 --------
 
-Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params) in latent noise space.
+DSRL trains a SAC agent to choose the initial noise for a frozen diffusion policy.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -37,7 +37,7 @@ Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params
    .. grid-item-card:: Models
       :text-align: center
 
-      π₀ (frozen)
+      π₀ (Compact), π₀.₅ (Reference)
 
    .. grid-item-card:: Environments / Data
       :text-align: center
@@ -47,10 +47,10 @@ Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params
    .. grid-item-card:: Training
       :text-align: center
 
-      ~500K trainable params
+      ~2.56M trainable parameters (Reference)
 
 | **You'll do:** install (same as π₀) → run ``rlinf train`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a pretrained π₀ checkpoint (see :doc:`pi0`).
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a pretrained π₀ or π₀.₅ checkpoint (see :doc:`pi0`).
 
 Tasks
 ~~~~~
@@ -136,11 +136,11 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
       **1. Install**
 
-      See :doc:`/rst_source/start/installation` for CLI setup. Install the OpenPI model and LIBERO environment from the RLinf checkout.
-
       .. code-block:: bash
 
-         rlinf install embodied --model openpi --env maniskill_libero
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -158,7 +158,9 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
          rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
 
-      For standalone evaluation, see :doc:`/rst_source/evaluations/index`. To resume, pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
+      For :doc:`standalone evaluation </rst_source/evaluations/index>`, pass ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt`` to ``rlinf eval``, where ``<step>`` is the saved step directory.
+
+      To resume, pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
 
       .. dropdown:: Training settings
 
@@ -209,7 +211,7 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 Visualization and Results
 -------------------------
 
-A single-A800 run with the public checkpoint completed 1,415 SAC updates, reloaded the checkpoint in a new process, and continued to 2,215 updates. The initial and resumed policies both succeeded on all eight fixed starts. This run verifies training and recovery; it does not establish a long-term success-rate gain.
+With the public π₀.₅ checkpoint, Reference scored 8/8 on the same fixed LIBERO Spatial Task 0 starts before training and after 2,215 SAC updates. Training resumed from the checkpoint at update 1,415.
 
 Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, enable rollout video recording with ``env.eval.video_cfg.save_video=True``, and see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 
