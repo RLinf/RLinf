@@ -2687,6 +2687,191 @@ def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
     )
 
 
+def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_file):
+    world_size = len(counts) * num_groups
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        dp_group = dist.group.WORLD
+        if num_groups > 1:
+            groups = [
+                dist.new_group(list(range(i, world_size, num_groups)))
+                for i in range(num_groups)
+            ]
+            dp_group = groups[rank % num_groups]
+        dp_rank = dist.get_rank(dp_group)
+        total = sum(counts)
+        first_identity = (rank % num_groups) * total
+        start = first_identity + sum(counts[:dp_rank])
+        results = []
+        for i in range(counts[dp_rank]):
+            identity = start + i
+            length = 11 + identity * 7
+            results.append(
+                DynamicRolloutResult(
+                    num_sequence=2,
+                    group_size=2,
+                    idx_to_traj=[0, 1],
+                    input_ids=[[identity] * length, [identity] * (length + 1)],
+                    prompt_lengths=[3, 3],
+                    response_lengths=[length - 3, length - 2],
+                    is_end=[True, True],
+                    rewards=[float(identity), -float(identity)],
+                    rollout_logprobs=[
+                        [-0.5] * (length - 3),
+                        [-0.25] * (length - 2),
+                    ],
+                    group_id=identity,
+                    task_name="osworld",
+                    extra_fields_group={"identity": identity},
+                    extra_fields_train={
+                        "pixel_values": [
+                            torch.full((4, 8), float(identity)),
+                            torch.full((2, 8), float(identity) + 0.5),
+                        ]
+                    },
+                )
+            )
+        output = balance_rollout_groups(results, dp_group, chunk_bytes=chunk_bytes)
+        assert len(output) == total // len(counts)
+        for result in output:
+            identity = result.extra_fields_group["identity"]
+            pvs = result.extra_fields_train["pixel_values"]
+            assert len(pvs) == 2
+            torch.testing.assert_close(pvs[0], torch.full((4, 8), float(identity)))
+            torch.testing.assert_close(
+                pvs[1], torch.full((2, 8), float(identity) + 0.5)
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    ("counts", "num_groups"),
+    [
+        pytest.param((2, 2), 1, id="dp2-chunked"),
+        pytest.param((1, 2, 0, 5), 1, id="dp4-uneven-empty-middle-chunked"),
+        pytest.param((0, 0, 0, 8), 1, id="dp4-single-source-chunked"),
+        pytest.param((1, 3), 2, id="dp2-interleaved-subgroups-chunked"),
+    ],
+)
+def test_balance_complete_rollout_groups_chunked(tmp_path, counts, num_groups):
+    mp.spawn(
+        _balance_groups_chunked_process,
+        args=(counts, num_groups, 128, str(tmp_path / "rendezvous")),
+        nprocs=len(counts) * num_groups,
+        join=True,
+    )
+
+
+def test_balance_complete_rollout_groups_rejects_nonpositive_chunk_bytes():
+    with pytest.raises(ValueError, match="chunk_bytes must be positive"):
+        balance_rollout_groups([], None, chunk_bytes=0)
+    with pytest.raises(ValueError, match="chunk_bytes must be positive"):
+        balance_rollout_groups([], None, chunk_bytes=-1)
+
+
+def test_collate_vision_tensors_and_load_multimodal_processor(monkeypatch):
+    from transformers import AutoProcessor
+
+    from rlinf.utils.multimodal import collate_vision_tensors, load_multimodal_processor
+
+    # Text-only mm_token_type_ids and None rows produce an empty vision dict.
+    assert (
+        collate_vision_tensors(
+            [
+                {"mm_token_type_ids": torch.tensor([0, 0, 0], dtype=torch.uint8)},
+                None,
+            ],
+            "cpu",
+            require_paired_grids=True,
+        )
+        == {}
+    )
+
+    # Image, video, and sequence-of-tensors entries concatenate in row order.
+    mixed = collate_vision_tensors(
+        [
+            {
+                "mm_token_type_ids": torch.tensor([0, 1], dtype=torch.uint8),
+                "pixel_values": [torch.ones(1, 3), torch.full((2, 3), 2.0)],
+                "image_grid_thw": [
+                    torch.tensor([[1, 2, 2]]),
+                    torch.tensor([[1, 2, 4]]),
+                ],
+            },
+            {
+                "mm_token_type_ids": torch.tensor([2, 2], dtype=torch.uint8),
+                "pixel_values_videos": torch.full((2, 3), 3.0),
+                "video_grid_thw": torch.tensor([[2, 2, 2]]),
+            },
+        ],
+        "cpu",
+        require_paired_grids=True,
+    )
+    assert "mm_token_type_ids" not in mixed
+    assert mixed["pixel_values"].shape == (3, 3)
+    assert mixed["image_grid_thw"].tolist() == [[1, 2, 2], [1, 2, 4]]
+    assert mixed["pixel_values_videos"].shape == (2, 3)
+    assert mixed["video_grid_thw"].tolist() == [[2, 2, 2]]
+
+    # Default require_paired_grids=False keeps non-grid VLMs working (e.g. FSDP LLaVA).
+    no_grid = collate_vision_tensors([{"pixel_values": torch.ones(2, 3)}], "cpu")
+    assert no_grid["pixel_values"].shape == (2, 3)
+
+    # require_paired_grids=True rejects unpaired image or video grid keys.
+    with pytest.raises(ValueError, match="pixel_values and image_grid_thw together"):
+        collate_vision_tensors(
+            [{"pixel_values": torch.ones(1, 3)}], "cpu", require_paired_grids=True
+        )
+    with pytest.raises(
+        ValueError, match="pixel_values_videos and video_grid_thw together"
+    ):
+        collate_vision_tensors(
+            [{"pixel_values_videos": torch.ones(1, 3)}],
+            "cpu",
+            require_paired_grids=True,
+        )
+
+    calls: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        AutoProcessor,
+        "from_pretrained",
+        lambda path, *, trust_remote_code=True: (
+            calls.append((path, trust_remote_code)) or (path, trust_remote_code)
+        ),
+    )
+    assert load_multimodal_processor(
+        OmegaConf.create(
+            {
+                "actor": {
+                    "model": {"model_path": "/m1", "trust_remote_code": False},
+                    "tokenizer": {"tokenizer_model": "/m2"},
+                },
+                "rollout": {"model": {"model_path": "/m3"}},
+            }
+        )
+    ) == ("/m1", False)
+    assert load_multimodal_processor(
+        OmegaConf.create(
+            {
+                "actor": {"tokenizer": {"tokenizer_model": "/m2"}},
+                "rollout": {"model": {"model_path": "/m3"}},
+            }
+        )
+    ) == ("/m2", True)
+    assert load_multimodal_processor(
+        OmegaConf.create({"rollout": {"model": {"model_path": "/m3"}}})
+    ) == ("/m3", True)
+    with pytest.raises(ValueError, match="Cannot load multimodal AutoProcessor"):
+        load_multimodal_processor(OmegaConf.create({}))
+
+
 def _source_weights_process(rank, redistribute, init_file):
     import torch
 
