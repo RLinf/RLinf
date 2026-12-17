@@ -37,21 +37,20 @@ from torch.distributed.fsdp.wrap import lambda_auto_wrap_policy
 from rlinf.config import validate_fsdp_cfg
 from rlinf.hybrid_engines.fsdp.compat import apply_buffer_dtype_compatibility
 from rlinf.hybrid_engines.fsdp.mixed_precision import (
-    build_mixed_precision,
     get_mixed_precision_wrap_policy,
     plan_fsdp2,
+    shard_fsdp2,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
     clip_grad_by_total_norm_,
     create_device_mesh,
     get_grad_norm,
-    shard_fsdp2,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster
 from rlinf.utils.fsdp_config import (
     build_fsdp2_mixed_precision,
-    build_global_fsdp2_mixed_precision,
+    build_mixed_precision,
 )
 
 # The timeout a bare init_process_group() installs is backend-specific -- 30
@@ -625,7 +624,7 @@ def test_openpi_sharded_training_requires_fsdp1(sharding):
         validate_fsdp_cfg(actor)
 
 
-def test_openpi_fsdp2_low_precision_checks_output_dtype_not_buffer_dtype():
+def test_openpi_fsdp2_low_precision_uses_output_dtype():
     # Inherited template buffer_dtype is ignored under FSDP2 and must not
     # false-positive as a low-precision OpenPI policy.
     inherited_buffer_cfg = OmegaConf.create(
@@ -795,7 +794,7 @@ def _fsdp2_wrapper_config(
     return OmegaConf.create(data)
 
 
-def test_build_fsdp2_mixed_precision_and_global_policy():
+def test_build_fsdp2_mixed_precision():
     mp = build_fsdp2_mixed_precision(
         OmegaConf.create(
             {
@@ -826,8 +825,8 @@ def test_build_fsdp2_mixed_precision_and_global_policy():
     with pytest.raises(ValueError, match="boolean"):
         build_fsdp2_mixed_precision(OmegaConf.create({"cast_forward_inputs": "yes"}))
 
-    # Global FSDP2 policy tolerates shared template buffer_dtype while rejecting unknown keys.
-    global_mp = build_global_fsdp2_mixed_precision(
+    # ignore_buffer_dtype tolerates shared template buffer_dtype while rejecting unknown keys.
+    global_mp = build_fsdp2_mixed_precision(
         OmegaConf.create(
             {
                 "param_dtype": "bf16",
@@ -836,7 +835,8 @@ def test_build_fsdp2_mixed_precision_and_global_policy():
                 "output_dtype": "fp32",
                 "cast_forward_inputs": False,
             }
-        )
+        ),
+        ignore_buffer_dtype=True,
     )
     assert global_mp == MixedPrecisionPolicy(
         param_dtype=torch.bfloat16,
@@ -845,15 +845,17 @@ def test_build_fsdp2_mixed_precision_and_global_policy():
         cast_forward_inputs=False,
     )
     with pytest.raises(ValueError, match="Unsupported"):
-        build_global_fsdp2_mixed_precision(
-            OmegaConf.create({"param_dtype": "bf16", "unknown_option": True})
+        build_fsdp2_mixed_precision(
+            OmegaConf.create({"param_dtype": "bf16", "unknown_option": True}),
+            ignore_buffer_dtype=True,
         )
 
 
-def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
+def test_validate_fsdp2_mixed_precision_config():
     cfg = _fsdp2_wrapper_config()
     validated = validate_fsdp_cfg(OmegaConf.create({"fsdp_config": cfg}))
     assert validated.fsdp_config.strategy == "fsdp2"
+    assert "buffer_dtype" not in validated.fsdp_config.mixed_precision
 
     # FSDP1-only fields must be rejected in FSDP2 named policies.
     for invalid_field in (
@@ -880,11 +882,22 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
     with pytest.raises(ValueError, match="missing dtype"):
         validate_fsdp_cfg(OmegaConf.create({"fsdp_config": missing_reduce}))
 
-    for bad_strategy in ("megatron", " fsdp2 "):
+    for bad_strategy in ("megatron", "fsdp3", " fsdp2 "):
         with pytest.raises(ValueError, match="strategy"):
             validate_fsdp_cfg(
                 OmegaConf.create(
                     {"fsdp_config": _fsdp2_wrapper_config(strategy=bad_strategy)}
+                )
+            )
+        with pytest.raises(ValueError, match="strategy"):
+            validate_fsdp_cfg(
+                OmegaConf.create(
+                    {
+                        "fsdp_config": {
+                            "strategy": bad_strategy,
+                            "mixed_precision": {},
+                        }
+                    }
                 )
             )
 
@@ -1083,9 +1096,7 @@ def test_yaml_validation_supports_fsdp2_overrides_and_checks_schema():
         ("wrap_names", ["sensitive"]),
     ],
 )
-def test_plan_fsdp2_selectors_and_plain_model_without_no_split_modules(
-    selector, targets
-):
+def test_plan_fsdp2_selectors(selector, targets):
     model = nn.Sequential(nn.ReLU(), nn.Linear(2, 2))
     model[1]._fsdp_wrap_name = "sensitive"
     # Plain model without _no_split_modules should succeed when wrappers are defined.
@@ -1098,7 +1109,7 @@ def test_plan_fsdp2_selectors_and_plain_model_without_no_split_modules(
     assert model not in unit_map
 
 
-def test_plan_fsdp2_wrap_modes_order_and_edge_cases():
+def test_plan_fsdp2_wrap_modes_and_order():
     class Leaf(nn.Module):
         def __init__(self):
             super().__init__()
@@ -1199,6 +1210,28 @@ def test_plan_fsdp2_wrap_modes_order_and_edge_cases():
 
 
 def test_plan_fsdp2_validation_errors(monkeypatch):
+    # Plain model with no wrap targets fails with a clear ValueError.
+    with pytest.raises(ValueError, match="no FSDP2 wrap targets"):
+        plan_fsdp2(nn.Sequential(nn.Linear(2, 2)), {"strategy": "fsdp2"})
+
+    # Class selector matching only the root model class is rejected.
+    class RootOnlyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(2, 2)
+
+        def forward(self, x):
+            return self.proj(x)
+
+    with pytest.raises(ValueError, match="matched no non-root modules"):
+        plan_fsdp2(
+            RootOnlyModel(),
+            {
+                "strategy": "fsdp2",
+                "wrap_policy": {"module_classes_to_wrap": ["RootOnlyModel"]},
+            },
+        )
+
     # Tied parameter crossing explicit wrapper boundary is rejected.
     tied = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
     tied[1].weight = tied[0].weight
@@ -1328,16 +1361,17 @@ def test_plan_fsdp2_validation_errors(monkeypatch):
     assert len(plan_fsdp2(FrozenEncoderWithHead(), head_cfg).units) == 1
 
 
-def test_fsdp2_strategy_wrap_model_forwards_output_dtype_and_wrappers(monkeypatch):
+def test_fsdp2_strategy_wrap_model_mp_policy(monkeypatch):
+    from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
     from rlinf.hybrid_engines.fsdp.strategy import fsdp2 as fsdp2_strategy_module
 
-    captured = {}
+    calls = []
 
-    def fake_shard_fsdp2(**kwargs):
-        captured.update(kwargs)
-        return kwargs["module"]
+    def fake_fully_shard(mod, **kwargs):
+        calls.append((mod, kwargs))
+        return mod
 
-    monkeypatch.setattr(fsdp2_strategy_module, "shard_fsdp2", fake_shard_fsdp2)
+    monkeypatch.setattr(fsdp_mp, "fully_shard", fake_fully_shard)
 
     cfg = OmegaConf.create(
         {
@@ -1364,19 +1398,24 @@ def test_fsdp2_strategy_wrap_model_forwards_output_dtype_and_wrappers(monkeypatc
     strategy = fsdp2_strategy_module.FSDP2Strategy(cfg, world_size=1, dp_group=None)
     model = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
     strategy.wrap_model(model, device_mesh=None)
-    assert captured["mp_policy"] == MixedPrecisionPolicy(
+    called_by_mod = dict(calls)
+    assert called_by_mod[model[1]]["mp_policy"] == MixedPrecisionPolicy(
+        param_dtype=torch.float32,
+        reduce_dtype=torch.float32,
+        cast_forward_inputs=True,
+    )
+    assert called_by_mod[model]["mp_policy"] == MixedPrecisionPolicy(
         param_dtype=torch.bfloat16,
         reduce_dtype=torch.float32,
         output_dtype=torch.float32,
         cast_forward_inputs=False,
     )
-    assert captured["config"] is cfg.fsdp_config
 
 
-def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
+def test_shard_fsdp2_ignored_module_classes(monkeypatch):
     import warnings
 
-    from rlinf.hybrid_engines.fsdp import utils as fsdp_utils
+    from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 
     class InnerBlock(nn.Module):
         def __init__(self):
@@ -1420,7 +1459,7 @@ def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
         calls.append((mod, kwargs))
         return mod
 
-    monkeypatch.setattr(fsdp_utils, "fully_shard", fake_fully_shard)
+    monkeypatch.setattr(fsdp_mp, "fully_shard", fake_fully_shard)
 
     # PyTorch >= 2.7: skip ignored tower subtrees and pass ignored_params to both
     # enclosing parent units and root.
@@ -1477,9 +1516,7 @@ def test_shard_fsdp2_ignored_module_classes_branches(monkeypatch):
     assert not any("ignored_module_classes" in str(w.message) for w in caught)
 
 
-def test_actual_fsdp2_per_wrapper_mixed_precision_train_step(
-    single_rank_env, monkeypatch
-):
+def test_fsdp2_per_wrapper_mixed_precision_train_step(single_rank_env, monkeypatch):
     """Exercise native FSDP2 per-wrapper forward, backward, grad clip, step, and state dict."""
     from packaging.version import Version
     from torch.distributed.checkpoint.state_dict import (
@@ -1615,15 +1652,7 @@ def test_actual_fsdp2_per_wrapper_mixed_precision_train_step(
     )
 
     mesh = create_device_mesh(1)
-    mp_policy = build_global_fsdp2_mixed_precision(cfg.mixed_precision)
-    sharded = shard_fsdp2(
-        model,
-        cfg,
-        mesh,
-        mp_policy,
-        OffloadPolicy(),
-        reshard_after_forward=True,
-    )
+    sharded = shard_fsdp2(model, cfg, mesh, reshard_after_forward=True)
 
     assert isinstance(sharded.nested, FSDPModule)
     assert isinstance(sharded.nested.inner, FSDPModule)
@@ -6218,10 +6247,10 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
         OffloadPolicy,
         Replicate,
     )
+    from rlinf.hybrid_engines.fsdp.mixed_precision import shard_fsdp2
     from rlinf.hybrid_engines.fsdp.muon import Muon, build_muon
     from rlinf.hybrid_engines.fsdp.optim import warmup_optimizer_state
     from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
-    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
 
     assert Replicate is not None
     Worker.torch_platform = SimpleNamespace(
@@ -7508,11 +7537,11 @@ def test_fsdp2_strategy_wrap_model_delegates_to_model_apply_fsdp2_hook(monkeypat
 
     fallback_calls = []
 
-    def fake_apply_fsdp2(module, **kwargs):
+    def fake_shard_fsdp2(module, **kwargs):
         fallback_calls.append(module)
         return module
 
-    monkeypatch.setattr(fsdp2_mod, "shard_fsdp2", fake_apply_fsdp2)
+    monkeypatch.setattr(fsdp2_mod, "shard_fsdp2", fake_shard_fsdp2)
 
     custom = FakeFSDPModel(return_mode="fsdp")
     assert strategy.wrap_model(custom, sentinel_mesh) is custom

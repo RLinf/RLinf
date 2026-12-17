@@ -25,15 +25,14 @@ from rlinf.hybrid_engines.fsdp import (
     FSDPModule,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.mixed_precision import shard_fsdp2
 from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
     clip_grad_by_total_norm_,
     get_grad_norm,
-    shard_fsdp2,
 )
-from rlinf.utils.fsdp_config import build_global_fsdp2_mixed_precision
 from rlinf.utils.utils import clear_memory
 
 
@@ -64,10 +63,6 @@ class FSDP2Strategy(FSDPStrategyBase):
                     )
                 return wrapped
 
-        mp_policy = build_global_fsdp2_mixed_precision(
-            self.cfg.fsdp_config.mixed_precision
-        )
-
         offload_policy = (
             CPUOffloadPolicy(pin_memory=self.cfg.fsdp_config.offload_pin_memory)
             if self.cfg.fsdp_config.cpu_offload
@@ -78,7 +73,6 @@ class FSDP2Strategy(FSDPStrategyBase):
             module=model,
             config=self.cfg.fsdp_config,
             device_mesh=device_mesh,
-            mp_policy=mp_policy,
             offload_policy=offload_policy,
             reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
         )

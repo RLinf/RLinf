@@ -323,6 +323,10 @@ def test_push_summary_groups_trials_by_configured_speed():
             "reduce_dtype must be fp32",
         ),
         (
+            ["+actor.fsdp_config.mixed_precision.output_dtype=bf16"],
+            "output_dtype must be null or fp32",
+        ),
+        (
             ["actor.fsdp_config.amp_autocast.enabled=True"],
             "amp_autocast.enabled must be False",
         ),
@@ -1222,8 +1226,7 @@ def test_each_training_phase_reaches_only_its_network(name):
 def _small_actor(cfg, mesh, motion):
     """The SuperMimic actor of ``cfg`` on one rank, without Ray, over a replay
     of four envs that follow ``motion``'s two clips."""
-    from rlinf.hybrid_engines.fsdp import MixedPrecisionPolicy, OffloadPolicy
-    from rlinf.hybrid_engines.fsdp.utils import shard_fsdp2
+    from rlinf.hybrid_engines.fsdp.mixed_precision import shard_fsdp2
     from rlinf.models.embodiment.supermimic.supermimic_policy import (
         SuperMimicPolicy,
     )
@@ -1244,21 +1247,11 @@ def _small_actor(cfg, mesh, motion):
     actor.log_info = lambda msg: None
     actor.device = "cuda:0"
     actor._device_mesh, actor._dp_group = mesh, mesh["fsdp"].get_group()
-    from rlinf.utils.precision import torch_dtype_from_precision
-
-    mp_cfg = cfg.actor.fsdp_config.mixed_precision
-    mp_policy = MixedPrecisionPolicy(
-        param_dtype=torch_dtype_from_precision(mp_cfg.param_dtype),
-        reduce_dtype=torch_dtype_from_precision(mp_cfg.reduce_dtype),
-        cast_forward_inputs=mp_cfg.get("cast_forward_inputs", True),
-    )
     actor._strategy = SimpleNamespace(
         wrap_model=lambda model, device_mesh: shard_fsdp2(
             model,
             cfg.actor.fsdp_config,
             device_mesh,
-            mp_policy,
-            OffloadPolicy(),
             reshard_after_forward=bool(
                 cfg.actor.fsdp_config.get("reshard_after_forward", True)
             ),

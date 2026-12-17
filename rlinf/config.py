@@ -33,10 +33,10 @@ from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import (
-    build_global_fsdp2_mixed_precision,
+    build_fsdp2_mixed_precision,
     build_mixed_precision,
+    get_fsdp_strategy,
     has_root_forward_input_cast,
-    normalize_fsdp_strategy,
     validate_fsdp_wrapper_config,
 )
 from rlinf.utils.placement import (
@@ -783,36 +783,34 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
 
 
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
-    def validate_amp_cfg(config: DictConfig) -> DictConfig:
+    def validate_amp_cfg(
+        config: DictConfig, mp_policy: Any, is_fsdp2: bool
+    ) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
-        is_fsdp2 = normalize_fsdp_strategy(config) == "fsdp2"
-        param_dtype = torch_dtype_from_precision(config.mixed_precision.param_dtype)
-        reduce_dtype = torch_dtype_from_precision(config.mixed_precision.reduce_dtype)
-        buffer_dtype = (
-            None
-            if is_fsdp2
-            else torch_dtype_from_precision(config.mixed_precision.buffer_dtype)
-        )
-        output_dtype = (
-            torch_dtype_from_precision(config.mixed_precision.get("output_dtype", None))
-            if is_fsdp2
-            else None
-        )
-
-        all_none = (
-            param_dtype is None
-            and reduce_dtype is None
-            and buffer_dtype is None
-            and output_dtype is None
-        )
-
-        all_fp32 = (
-            param_dtype is torch.float32
-            and reduce_dtype is torch.float32
-            and (is_fsdp2 or buffer_dtype is torch.float32)
-            and (not is_fsdp2 or output_dtype in (None, torch.float32))
-        )
+        if is_fsdp2:
+            all_none = (
+                mp_policy.param_dtype is None
+                and mp_policy.reduce_dtype is None
+                and mp_policy.output_dtype is None
+            )
+            # MixedPrecisionPolicy normalizes reduce_dtype == param_dtype to None.
+            all_fp32 = (
+                mp_policy.param_dtype is torch.float32
+                and mp_policy.reduce_dtype in (None, torch.float32)
+                and mp_policy.output_dtype in (None, torch.float32)
+            )
+        else:
+            all_none = (
+                mp_policy.param_dtype is None
+                and mp_policy.reduce_dtype is None
+                and mp_policy.buffer_dtype is None
+            )
+            all_fp32 = (
+                mp_policy.param_dtype is torch.float32
+                and mp_policy.reduce_dtype is torch.float32
+                and mp_policy.buffer_dtype is torch.float32
+            )
 
         use_fsdp_mixed_precision = not (all_none or all_fp32)
 
@@ -936,27 +934,38 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.reduce_dtype = mixed_precision_config.get(
             "reduce_dtype", None
         )
-        mixed_precision_config.buffer_dtype = mixed_precision_config.get(
-            "buffer_dtype", None
-        )
-        strategy = normalize_fsdp_strategy(cfg.fsdp_config)
+        strategy = get_fsdp_strategy(cfg.fsdp_config)
         if strategy == "fsdp2":
-            build_global_fsdp2_mixed_precision(mixed_precision_config)
+            mp_policy = build_fsdp2_mixed_precision(
+                mixed_precision_config, ignore_buffer_dtype=True
+            )
         elif strategy == "fsdp":
-            build_mixed_precision(mixed_precision_config)
-        cfg.fsdp_config = validate_amp_cfg(cfg.fsdp_config)
+            mixed_precision_config.buffer_dtype = mixed_precision_config.get(
+                "buffer_dtype", None
+            )
+            mp_policy = build_mixed_precision(mixed_precision_config)
+        else:
+            raise ValueError(
+                f"Unsupported fsdp_config.strategy {cfg.fsdp_config.strategy!r}; "
+                "expected 'fsdp' or 'fsdp2'."
+            )
+        cfg.fsdp_config = validate_amp_cfg(
+            cfg.fsdp_config, mp_policy, is_fsdp2=(strategy == "fsdp2")
+        )
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
-            mp_fields = (
-                ("param_dtype", "reduce_dtype", "output_dtype")
+            mp_dtypes = (
+                (mp_policy.param_dtype, mp_policy.reduce_dtype, mp_policy.output_dtype)
                 if strategy == "fsdp2"
-                else ("param_dtype", "reduce_dtype", "buffer_dtype")
+                else (
+                    mp_policy.param_dtype,
+                    mp_policy.reduce_dtype,
+                    mp_policy.buffer_dtype,
+                )
             )
             low_precision = any(
-                torch_dtype_from_precision(mixed_precision_config.get(field, None))
-                not in (None, torch.float32)
-                for field in mp_fields
+                dtype not in (None, torch.float32) for dtype in mp_dtypes
             )
             if low_precision and not cfg.fsdp_config.get("mixed_precision_rules"):
                 raise ValueError(
@@ -1931,7 +1940,7 @@ def _validate_rollout_precision_cfg(
         )
 
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
-    strategy = normalize_fsdp_strategy(fsdp_cfg)
+    strategy = get_fsdp_strategy(fsdp_cfg)
     if strategy != "fsdp":
         raise ValueError(
             "rollout.match_actor_precision=True currently only supports "

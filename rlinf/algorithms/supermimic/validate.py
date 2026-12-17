@@ -121,6 +121,7 @@ def _check_actor_backend(actor: DictConfig) -> None:
     param_dtype = torch_dtype_from_precision(mixed.get("param_dtype", None))
     reduce_dtype = torch_dtype_from_precision(mixed.get("reduce_dtype", None))
     buffer_dtype = torch_dtype_from_precision(mixed.get("buffer_dtype", None))
+    output_dtype = torch_dtype_from_precision(mixed.get("output_dtype", None))
     if param_dtype not in (None, torch.float32, torch.bfloat16):
         raise ValueError(
             "actor.fsdp_config.mixed_precision.param_dtype must be null, fp32, "
@@ -145,27 +146,43 @@ def _check_actor_backend(actor: DictConfig) -> None:
                 "mixed_precision.param_dtype is bf16"
             )
     if amp_enabled:
-        raw_dtypes = tuple(
-            mixed.get(name, None)
-            for name in ("param_dtype", "reduce_dtype", "buffer_dtype")
+        all_none = (
+            param_dtype is None
+            and reduce_dtype is None
+            and buffer_dtype is None
+            and output_dtype is None
         )
-        all_none = all(val is None for val in raw_dtypes)
-        all_fp32 = all(val == "fp32" for val in raw_dtypes)
+        all_fp32 = (
+            param_dtype is torch.float32
+            and reduce_dtype is torch.float32
+            and buffer_dtype in (None, torch.float32)
+            and output_dtype in (None, torch.float32)
+        )
         if not (all_none or all_fp32):
+            raw_dtypes = tuple(
+                mixed.get(name, None)
+                for name in (
+                    "param_dtype",
+                    "reduce_dtype",
+                    "buffer_dtype",
+                    "output_dtype",
+                )
+            )
             raise ValueError(
                 "actor.fsdp_config.amp_autocast.enabled cannot be combined with "
                 f"mixed_precision dtypes {raw_dtypes!r}; set param_dtype, "
-                "reduce_dtype, and buffer_dtype all to null (or all to fp32)"
+                "reduce_dtype, buffer_dtype, and output_dtype to null or fp32"
             )
     for name, resolved in (
         ("reduce_dtype", reduce_dtype),
         ("buffer_dtype", buffer_dtype),
+        ("output_dtype", output_dtype),
     ):
         if resolved not in (None, torch.float32):
             raise ValueError(
                 f"actor.fsdp_config.mixed_precision.{name} must be null or fp32, "
-                f"got {mixed.get(name)!r}; SuperMimic keeps float32 buffers and "
-                "gradient reductions"
+                f"got {mixed.get(name)!r}; SuperMimic keeps float32 buffers, "
+                "outputs, and gradient reductions"
             )
     if fsdp.get("cpu_offload", False):
         raise ValueError(

@@ -31,20 +31,20 @@ _SELECTORS = frozenset({"module_names", "module_classes", "wrap_names"})
 _STRATEGIES = frozenset({"fsdp", "fsdp2"})
 
 
-class _WrapMode(str, Enum):
+class WrapMode(str, Enum):
     INDIVIDUAL = "individual"
     SUBTREE = "subtree"
     COMBINED = "combined"
 
 
 @dataclass(frozen=True)
-class _WrapperSpec:
+class WrapperSpec:
     """A validated selector with its optional precision override."""
 
     name: str
     selector: str
     targets: tuple[str, ...]
-    wrap_mode: _WrapMode
+    wrap_mode: WrapMode
     policy_name: str | None
     mixed_precision: MixedPrecision | MixedPrecisionPolicy | None
 
@@ -85,25 +85,21 @@ def build_mixed_precision(config: Mapping[str, Any]) -> MixedPrecision:
     )
 
 
-def build_fsdp2_mixed_precision(config: Mapping[str, Any]) -> MixedPrecisionPolicy:
+def build_fsdp2_mixed_precision(
+    config: Mapping[str, Any], *, ignore_buffer_dtype: bool = False
+) -> MixedPrecisionPolicy:
     """Build FSDP2 precision settings using the installed PyTorch's public fields."""
+    config = _require_mapping(config, "mixed_precision")
+    if ignore_buffer_dtype and "buffer_dtype" in config:
+        config = {k: v for k, v in config.items() if k != "buffer_dtype"}
     return _build_mixed_precision_policy(
         config, MixedPrecisionPolicy, _FSDP2_DTYPE_FIELDS, "FSDP2 MixedPrecisionPolicy"
     )
 
 
-def build_global_fsdp2_mixed_precision(
-    config: Mapping[str, Any],
-) -> MixedPrecisionPolicy:
-    """Build the global FSDP2 policy, ignoring shared template buffer_dtype."""
-    config = _require_mapping(config, "mixed_precision")
-    filtered = {k: v for k, v in config.items() if k != "buffer_dtype"}
-    return build_fsdp2_mixed_precision(filtered)
-
-
-def _parse_wrapper_config(
+def parse_wrapper_config(
     config: Mapping[str, Any], expected_strategy: str | None = None
-) -> tuple[_WrapperSpec, ...]:
+) -> tuple[WrapperSpec, ...]:
     wrappers = _require_mapping(config.get("wrappers", {}), "wrappers")
     policies = _require_mapping(
         config.get("mixed_precision_policies", {}), "mixed_precision_policies"
@@ -151,7 +147,7 @@ def _parse_wrapper_config(
         if not isinstance(policy_name, str) or policy_name not in precision:
             raise ValueError(f"Wrapper {name!r}: unknown policy {policy_name!r}")
 
-    specs: list[_WrapperSpec] = []
+    specs: list[WrapperSpec] = []
     for name, wrapper in wrappers.items():
         if not isinstance(name, str) or not name:
             raise ValueError("Wrapper names must be non-empty strings")
@@ -174,14 +170,14 @@ def _parse_wrapper_config(
             )
         mode = wrapper.get("wrap_mode", "individual")
         try:
-            wrap_mode = _WrapMode(mode)
+            wrap_mode = WrapMode(mode)
         except ValueError as error:
             raise ValueError(
                 f"Wrapper {name!r}: wrap_mode must be individual, subtree, or combined, got {mode!r}"
             ) from error
         policy_name = rules.get(name)
         specs.append(
-            _WrapperSpec(
+            WrapperSpec(
                 name=name,
                 selector=selector,
                 targets=tuple(targets),
@@ -193,7 +189,7 @@ def _parse_wrapper_config(
     return tuple(specs)
 
 
-def normalize_fsdp_strategy(fsdp_cfg: Mapping[str, Any] | None) -> str:
+def get_fsdp_strategy(fsdp_cfg: Mapping[str, Any] | None) -> str:
     """Return the normalized FSDP strategy name from ``fsdp_config``."""
     return str((fsdp_cfg or {}).get("strategy", "fsdp")).lower()
 
@@ -211,4 +207,4 @@ def has_root_forward_input_cast(mp_cfg: Mapping[str, Any] | None) -> bool:
 
 def validate_fsdp_wrapper_config(config: DictConfig) -> None:
     """Validate wrapper definitions and policy references before loading a model."""
-    _parse_wrapper_config(config)
+    parse_wrapper_config(config)

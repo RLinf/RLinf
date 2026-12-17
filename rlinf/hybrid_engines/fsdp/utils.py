@@ -48,16 +48,8 @@ from rlinf.hybrid_engines.fsdp import (
     BackwardPrefetch,
     DTensor,
     FSDPModule,
-    MixedPrecisionPolicy,
-    OffloadPolicy,
     ShardingStrategy,
-    fully_shard,
     to_local_if_dtensor,
-)
-from rlinf.hybrid_engines.fsdp.mixed_precision import (
-    _resolve_base_wrap_targets,
-    _resolve_module_classes_to_wrap,
-    plan_fsdp2,
 )
 from rlinf.scheduler import Worker
 from rlinf.scheduler.cluster import Cluster, ClusterEnvVar
@@ -154,6 +146,108 @@ def get_init_weight_context_manager(use_meta_tensor=True):
     return init_context
 
 
+def _normalize_wrap_targets(value: Any) -> list[Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Iterable):
+        return list(value)
+    return [value]
+
+
+def resolve_base_wrap_targets(
+    module: torch.nn.Module,
+    wrap_policy_config: Mapping[str, Any],
+) -> tuple[bool, list[Any] | None, Any, list[Any] | None]:
+    """Extract custom or model-default FSDP wrap targets without mutating model attributes."""
+    use_custom_wrap_policy = any(
+        key in wrap_policy_config
+        for key in (
+            "transformer_layer_cls_to_wrap",
+            "module_classes_to_wrap",
+            "no_split_names",
+        )
+    )
+    if use_custom_wrap_policy:
+        return (
+            True,
+            _normalize_wrap_targets(
+                wrap_policy_config.get("transformer_layer_cls_to_wrap")
+            ),
+            wrap_policy_config.get("module_classes_to_wrap"),
+            _normalize_wrap_targets(wrap_policy_config.get("no_split_names")),
+        )
+
+    if hasattr(module, "language_model"):
+        lm_targets = _normalize_wrap_targets(
+            getattr(module.language_model, "_no_split_modules", None)
+        )
+        visual_targets = (
+            _normalize_wrap_targets(getattr(module.visual, "_no_split_modules", None))
+            if hasattr(module, "visual")
+            else None
+        )
+        if lm_targets is None and visual_targets is None:
+            transformer_cls_names = None
+        else:
+            transformer_cls_names = [
+                *(lm_targets or []),
+                *(visual_targets or []),
+            ]
+    else:
+        transformer_cls_names = _normalize_wrap_targets(
+            getattr(module, "_no_split_modules", None)
+        )
+
+    no_split_names = _normalize_wrap_targets(getattr(module, "_no_split_names", None))
+    return False, transformer_cls_names, None, no_split_names
+
+
+def match_module_classes(
+    classes: Iterable[type[torch.nn.Module]],
+    targets: Any,
+) -> set[type[torch.nn.Module]]:
+    """Resolve short or qualified class name strings against a set of module classes."""
+    class_set = set(classes)
+    resolved: set[type[torch.nn.Module]] = set()
+    for target in _normalize_wrap_targets(targets) or []:
+        if not isinstance(target, str):
+            raise TypeError("Module class entries must be class name strings")
+        matches = {
+            cls
+            for cls in class_set
+            if target in (cls.__name__, f"{cls.__module__}.{cls.__qualname__}")
+        }
+        if not matches:
+            raise ValueError(
+                f"Module class selector {target!r} matched no non-root modules"
+            )
+        if len(matches) > 1:
+            raise ValueError(
+                f"Ambiguous module class {target!r}; use a qualified class name"
+            )
+        resolved.update(matches)
+    return resolved
+
+
+def resolve_module_classes(
+    module: torch.nn.Module, targets: Any
+) -> set[type[torch.nn.Module]]:
+    """Resolve short or qualified module class names against non-root submodules."""
+    normalized = _normalize_wrap_targets(targets)
+    if not normalized:
+        return set()
+    classes = {
+        cls
+        for child in module.modules()
+        if child is not module
+        for cls in type(child).__mro__
+        if issubclass(cls, torch.nn.Module)
+    }
+    return match_module_classes(classes, normalized)
+
+
 def _module_has_single_floating_dtype(module: torch.nn.Module) -> bool:
     dtype = None
     for param in module.parameters():
@@ -196,10 +290,10 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     wrap_policy_config = config.get("wrap_policy", {}) or {}
     (
         use_custom_wrap_policy,
-        fsdp_transformer_layer_cls_to_wrap,
+        transformer_cls_names,
         module_classes_to_wrap,
         no_split_names,
-    ) = _resolve_base_wrap_targets(module, wrap_policy_config)
+    ) = resolve_base_wrap_targets(module, wrap_policy_config)
 
     # Build policies list
     policies = []
@@ -302,18 +396,16 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
     )
 
     if module_classes_to_wrap:
-        module_classes_to_wrap = _resolve_module_classes_to_wrap(
-            module, module_classes_to_wrap
-        )
+        module_classes_to_wrap = resolve_module_classes(module, module_classes_to_wrap)
         custom_module_policy = functools.partial(
             _module_wrap_policy, module_classes=module_classes_to_wrap
         )
         policies.append(custom_module_policy)
 
     # Add transformer layer policies
-    if fsdp_transformer_layer_cls_to_wrap is not None:
+    if transformer_cls_names is not None:
         transformer_cls_to_wrap = set()
-        for layer_class in fsdp_transformer_layer_cls_to_wrap:
+        for layer_class in transformer_cls_names:
             transformer_cls = get_module_class_from_name(module, layer_class)
             if transformer_cls is None:
                 raise Exception(
@@ -372,56 +464,6 @@ def get_fsdp_wrap_policy(module, config=None, is_lora=False, model_type=None):
         from torch.distributed.fsdp.wrap import _or_policy
 
         return functools.partial(_or_policy, policies=policies)
-
-
-def shard_fsdp2(
-    module: torch.nn.Module,
-    config: Mapping[str, Any] | None,
-    device_mesh: DeviceMesh,
-    mp_policy: MixedPrecisionPolicy,
-    offload_policy: OffloadPolicy,
-    reshard_after_forward: bool,
-) -> FSDPModule:
-    """Apply FSDP2 ``fully_shard`` inside-out using the resolved sharding plan.
-
-    Args:
-        module: The model to be sharded.
-        config: FSDP configuration mapping (supports ``wrap_policy``,
-            ``ignored_module_classes``, and per-wrapper mixed precision settings).
-        device_mesh: The device mesh to use for sharding.
-        mp_policy: Default mixed precision policy for the root and unoverridden units.
-        offload_policy: Offload policy passed to ``fully_shard``.
-        reshard_after_forward: Whether child units reshard after forward.
-
-    Returns:
-        The sharded root ``FSDPModule``.
-    """
-    config = config or {}
-    plan = plan_fsdp2(module, config=config, mp_policy=mp_policy)
-
-    for submodule, unit_mp_policy in plan.units:
-        unit_kwargs = {
-            "mesh": device_mesh,
-            "mp_policy": unit_mp_policy,
-            "offload_policy": offload_policy,
-            "reshard_after_forward": reshard_after_forward,
-        }
-        if plan.ignored_params:
-            unit_ignored = plan.ignored_params.intersection(submodule.parameters())
-            if unit_ignored:
-                unit_kwargs["ignored_params"] = set(unit_ignored)
-        fully_shard(submodule, **unit_kwargs)
-
-    root_kwargs = {
-        "mesh": device_mesh,
-        "mp_policy": plan.root_mp_policy,
-        "offload_policy": offload_policy,
-        "reshard_after_forward": False,
-    }
-    if plan.ignored_params:
-        root_kwargs["ignored_params"] = set(plan.ignored_params)
-
-    return fully_shard(module, **root_kwargs)
 
 
 def get_fsdp2_full_state_dict_all_ranks(
