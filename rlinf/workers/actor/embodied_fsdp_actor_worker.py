@@ -14,8 +14,9 @@
 
 import math
 from collections import defaultdict
+from collections.abc import Callable, Iterator
 from functools import cached_property
-from typing import Any, Callable, Iterator
+from typing import Any
 
 import numpy as np
 import torch
@@ -1244,7 +1245,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             value_clip=self.cfg.algorithm.get("value_clip", None),
             huber_delta=self.cfg.algorithm.get("huber_delta", None),
             loss_mask_ratio=loss_mask_ratio,
-            critic_warmup=self.optimizer_steps < self.critic_warmup_steps,
+            critic_warmup=self.optimizer_warmup.active,
             logprob_mask=output_dict.get("logprob_mask", None),
             log_logprob_diagnostics=self.cfg.algorithm.get(
                 "log_logprob_diagnostics", False
