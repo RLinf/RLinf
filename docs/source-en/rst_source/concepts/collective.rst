@@ -46,6 +46,37 @@ With a ``Connection`` established, the main APIs are:
    Direct tensor sends and receives **must** be paired with each other. Do not mix them with generic ``send``/``recv`` for the same message.
 
 
+Ascend NPU Native Communication
+--------------------------------
+
+On Ascend NPUs an eligible group automatically sends accelerator tensors over
+HCCL when the installed torch-npu build supports it, instead of staging them
+through host memory and the CPU plane. No configuration is required to enable
+HCCL. To force host staging for every NPU group in a job, set:
+
+.. code-block:: yaml
+
+   cluster:
+     collective:
+       disable_npu_ccl: true
+
+A group is eligible when every participant reports the same NPU model and no two
+ranks share one physical NPU. CPU tensors, mixed-model groups, and groups with
+missing device identity always use host staging. Same-device pairs move tensors
+through host shared memory because an NPU has no cross-process device IPC
+equivalent to CUDA IPC.
+
+RLinf probes HCCL availability once per process. If the build does not provide
+HCCL, eligible groups log one warning per accelerator type and use host staging.
+Qualified groups create their HCCL communicators while the transport
+initializes. If creation fails on any rank, all ranks agree through the
+rendezvous store, tear down the HCCL communicators already created, and fall
+back to host staging together, so ranks in one group never use different
+backends. Runtime fallback logs one warning per affected group; expected static
+fallback and explicit disabling log at debug level. The setting is job-wide, so
+every Worker must see the same value.
+
+
 Tensor Compression
 ---------------------------------
 
