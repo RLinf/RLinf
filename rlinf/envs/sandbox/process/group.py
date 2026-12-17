@@ -17,10 +17,9 @@
 from __future__ import annotations
 
 import contextlib
-import multiprocessing as _stdlib_mp
+import multiprocessing
 import numbers
 import pickle
-import sys
 import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
@@ -40,6 +39,17 @@ class OffloadMode(str, Enum):
     NONE = "none"
     PROCESS_RESPAWN = "process_respawn"
 
+    @classmethod
+    def parse(cls, value: OffloadMode | str) -> OffloadMode:
+        """Coerce a string or enum value into :class:`OffloadMode`."""
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as exc:
+            valid = ", ".join(repr(m.value) for m in cls)
+            raise ValueError(f"Expected offload in ({valid}), got {value!r}.") from exc
+
 
 class StartMethod(str, Enum):
     """Multiprocessing start method for :class:`ProcessEnvGroup` workers."""
@@ -47,6 +57,21 @@ class StartMethod(str, Enum):
     SPAWN = "spawn"
     FORK = "fork"
     FORKSERVER = "forkserver"
+
+    @classmethod
+    def parse(cls, value: StartMethod | str | None) -> StartMethod:
+        """Coerce a string, enum, or ``None`` (default ``spawn``) into :class:`StartMethod`."""
+        if value is None:
+            return cls.SPAWN
+        if isinstance(value, cls):
+            return value
+        try:
+            return cls(value)
+        except ValueError as exc:
+            valid = ", ".join(repr(m.value) for m in cls)
+            raise ValueError(
+                f"Expected start_method in ({valid}), got {value!r}."
+            ) from exc
 
 
 class _CloudpickleBox:
@@ -120,8 +145,13 @@ class _ProcessWorker:
     def run(
         child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
+        inherited_parent_conns: tuple[LocalConnection, ...] = (),
     ) -> None:
         """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
+        # Close parent-end sockets inherited across fork() so parent close/death
+        # delivers EOF to this child immediately.
+        for conn in inherited_parent_conns:
+            conn.close()
         _ProcessWorker(child_conn, env_fn_box).serve()
 
     @staticmethod
@@ -138,7 +168,6 @@ class _ProcessWorker:
 
     def serve(self) -> None:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
-        # Register custom RLinf OmegaConf resolvers in spawned children when available.
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
         except ImportError:
@@ -164,10 +193,7 @@ class _ProcessWorker:
 
                 if op != "call":
                     self._conn.send(
-                        (
-                            "error",
-                            ("RuntimeError", f"Unknown worker op {op!r}.", ""),
-                        )
+                        ("error", ("RuntimeError", f"Unknown worker op {op!r}.", ""))
                     )
                     continue
 
@@ -177,16 +203,13 @@ class _ProcessWorker:
         except Exception as exc:
             with contextlib.suppress(Exception):
                 self._conn.send(
-                    (
-                        "fatal",
-                        (type(exc).__name__, str(exc), traceback.format_exc()),
-                    )
+                    ("fatal", (type(exc).__name__, str(exc), traceback.format_exc()))
                 )
         finally:
             if self._env is not None and not self._closed:
                 self.close_env(self._env, suppress_errors=True)
-            # Drop env references before closing the connection so any exported
-            # accelerator IPC storages can be collected cleanly on exit.
+            # Drop env references before closing so exported accelerator IPC
+            # storages can be reclaimed cleanly before process exit.
             self._env = None
             with contextlib.suppress(Exception):
                 self._conn.close()
@@ -199,10 +222,7 @@ class _ProcessWorker:
         except Exception as exc:
             self._closed = True
             self._conn.send(
-                (
-                    "error",
-                    (type(exc).__name__, str(exc), traceback.format_exc()),
-                )
+                ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
             )
 
     def _handle_call(
@@ -221,10 +241,7 @@ class _ProcessWorker:
             raise
         except Exception as exc:
             self._conn.send(
-                (
-                    "error",
-                    (type(exc).__name__, str(exc), traceback.format_exc()),
-                )
+                ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
             )
 
 
@@ -271,10 +288,6 @@ class _GroupSubset(Generic[EnvT]):
         return _forward
 
 
-class _WorkerDisconnectedError(RuntimeError):
-    """Internal signal that a worker pipe broke or process exited mid-RPC."""
-
-
 class ProcessEnvGroup(Generic[EnvT]):
     """Typed parallel worker group replacing per-simulator ``venv.py`` loops.
 
@@ -300,14 +313,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         "ValueError": ValueError,
     }
 
-    @staticmethod
-    def _get_mp_context(start_method: str) -> Any:
-        if "torch" in sys.modules:
-            import torch.multiprocessing as torch_mp
-
-            return torch_mp.get_context(start_method)
-        return _stdlib_mp.get_context(start_method)
-
     @classmethod
     def _build_remote_error(
         cls,
@@ -318,11 +323,10 @@ class ProcessEnvGroup(Generic[EnvT]):
         remote_tb: str,
     ) -> Exception:
         exc_cls = cls._BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
-        detail = (
+        return exc_cls(
             f"ProcessEnvGroup worker {worker_idx} raised {exc_type_name} in "
             f"{method_name}(): {message}\n{remote_tb}"
         )
-        return exc_cls(detail)
 
     @staticmethod
     def _reap_exitcode(proc: Any) -> int | None:
@@ -331,6 +335,19 @@ class ProcessEnvGroup(Generic[EnvT]):
             with contextlib.suppress(Exception):
                 proc.join(timeout=0.05)
         return proc.exitcode
+
+    @staticmethod
+    def _remaining_timeout(
+        deadline: float | None, *, worker_idx: int, action: str
+    ) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(
+                f"ProcessEnvGroup worker {worker_idx} timed out {action}."
+            )
+        return remaining
 
     def __init__(
         self,
@@ -350,28 +367,8 @@ class ProcessEnvGroup(Generic[EnvT]):
                 raise TypeError(
                     f"Expected callable factory at env_fns[{idx}], got {type(fn).__name__}."
                 )
-        try:
-            resolved_offload = (
-                offload if isinstance(offload, OffloadMode) else OffloadMode(offload)
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"Expected offload in ({OffloadMode.NONE.value!r}, "
-                f"{OffloadMode.PROCESS_RESPAWN.value!r}), got {offload!r}."
-            ) from exc
-        raw_start = start_method if start_method is not None else StartMethod.SPAWN
-        try:
-            resolved_start = (
-                raw_start
-                if isinstance(raw_start, StartMethod)
-                else StartMethod(raw_start)
-            )
-        except ValueError as exc:
-            raise ValueError(
-                f"Expected start_method in ({StartMethod.SPAWN.value!r}, "
-                f"{StartMethod.FORK.value!r}, {StartMethod.FORKSERVER.value!r}), "
-                f"got {raw_start!r}."
-            ) from exc
+        resolved_offload = OffloadMode.parse(offload)
+        resolved_start = StartMethod.parse(start_method)
         if rpc_timeout_s is not None and float(rpc_timeout_s) <= 0:
             raise ValueError(
                 f"Expected rpc_timeout_s > 0 or None, got {rpc_timeout_s!r}."
@@ -471,6 +468,99 @@ class ProcessEnvGroup(Generic[EnvT]):
         _forward.__name__ = name
         return _forward
 
+    def _gather_replies(
+        self,
+        items: list[tuple[int, LocalConnection, Any]],
+        *,
+        method_name: str,
+        deadline: float | None,
+        ok_tag: str,
+    ) -> tuple[list[Any], Exception | None, str | None]:
+        """Collect replies from ``items`` in parallel with fail-fast on fatal/IO/timeout errors."""
+        results: list[Any] = [None] * len(items)
+        first_error: Exception | None = None
+        fault_reason: str | None = None
+        pending: dict[LocalConnection, tuple[int, int, Any]] = {
+            conn: (pos, idx, proc) for pos, (idx, conn, proc) in enumerate(items)
+        }
+        wait_action = f"waiting for {method_name}()"
+
+        while pending and fault_reason is None:
+            first_idx = min(idx for _, idx, _ in pending.values())
+            try:
+                timeout = self._remaining_timeout(
+                    deadline, worker_idx=first_idx, action=wait_action
+                )
+            except TimeoutError as exc:
+                first_error = first_error or exc
+                fault_reason = f"timed out {wait_action}"
+                break
+            ready = LocalConnection.wait(pending.keys(), timeout=timeout)
+            if not ready:
+                first_error = first_error or TimeoutError(
+                    f"ProcessEnvGroup worker {first_idx} timed out {wait_action}."
+                )
+                fault_reason = f"timed out {wait_action}"
+                break
+
+            for conn in ready:
+                pos, idx, proc = pending.pop(conn)
+                try:
+                    recv_timeout = self._remaining_timeout(
+                        deadline, worker_idx=idx, action=wait_action
+                    )
+                    tag, payload = conn.recv(timeout=recv_timeout)
+                except TimeoutError as exc:
+                    err = TimeoutError(
+                        f"ProcessEnvGroup worker {idx} timed out {wait_action}."
+                    )
+                    err.__cause__ = exc
+                    first_error = first_error or err
+                    fault_reason = f"timed out {wait_action}"
+                    break
+                except (
+                    EOFError,
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    OSError,
+                ) as exc:
+                    exitcode = self._reap_exitcode(proc)
+                    err = RuntimeError(
+                        f"ProcessEnvGroup worker {idx} terminated unexpectedly "
+                        f"during {method_name}() (exitcode={exitcode})."
+                    )
+                    err.__cause__ = exc
+                    first_error = first_error or err
+                    fault_reason = f"worker {idx} disconnected during {method_name}()"
+                    break
+                except Exception as exc:
+                    first_error = first_error or exc
+                    continue
+
+                if tag == ok_tag:
+                    results[pos] = payload
+                elif tag == "error" and ok_tag == "ok":
+                    exc_name, msg, tb = payload
+                    first_error = first_error or self._build_remote_error(
+                        idx, method_name, exc_name, msg, tb
+                    )
+                elif tag == "fatal":
+                    exc_name, msg, tb = payload
+                    first_error = first_error or self._build_remote_error(
+                        idx, method_name, exc_name, msg, tb
+                    )
+                    fault_reason = f"worker {idx} failed fatally during {method_name}()"
+                    break
+                else:
+                    first_error = first_error or RuntimeError(
+                        f"ProcessEnvGroup worker {idx} sent unexpected reply "
+                        f"tag {tag!r} during {method_name}()."
+                    )
+                    fault_reason = f"worker {idx} protocol error during {method_name}()"
+                    break
+
+        return results, first_error, fault_reason
+
     def _spawn_all(self) -> None:
         """Instantiate local envs or spawn all worker subprocesses with startup rollback."""
         if self._in_process:
@@ -485,17 +575,24 @@ class ProcessEnvGroup(Generic[EnvT]):
             self._local_envs = envs
             return
 
-        ctx = self._get_mp_context(self._start_method)
+        ctx: Any = multiprocessing.get_context(self._start_method.value)
         conns: list[LocalConnection] = []
         procs: list[Any] = []
         try:
             # Phase 1: launch every child process before waiting so init overlaps.
             for idx, fn in enumerate(self._env_fns):
                 parent_conn, child_conn = LocalConnection.pair()
+                # SOCK_CLOEXEC closes parent sockets on exec (spawn/forkserver),
+                # whereas fork() keeps them open in the child unless closed explicitly.
+                inherited_parent_conns = (
+                    (*conns, parent_conn)
+                    if self._start_method == StartMethod.FORK
+                    else ()
+                )
                 proc = ctx.Process(
                     target=_ProcessWorker.run,
                     name=f"ProcessEnvGroup-{idx}",
-                    args=(child_conn, _CloudpickleBox(fn)),
+                    args=(child_conn, _CloudpickleBox(fn), inherited_parent_conns),
                     daemon=self._daemon,
                 )
                 try:
@@ -510,62 +607,20 @@ class ProcessEnvGroup(Generic[EnvT]):
                 conns.append(parent_conn)
                 procs.append(proc)
 
-            # Phase 2: await readiness handshake from every worker, failing fast
-            # as soon as any worker reports an error, exits, or misses deadline.
+            # Phase 2: await readiness from every worker, failing fast on error/timeout.
             deadline = (
                 time.monotonic() + self._rpc_timeout_s
                 if self._rpc_timeout_s is not None
                 else None
             )
-            pending: dict[LocalConnection, tuple[int, Any]] = {
-                conn: (idx, proc) for idx, (conn, proc) in enumerate(zip(conns, procs))
-            }
-            while pending:
-                timeout = (
-                    max(0.0, deadline - time.monotonic())
-                    if deadline is not None
-                    else None
-                )
-                ready = LocalConnection.wait(pending.keys(), timeout=timeout)
-                if not ready:
-                    first_idx = min(idx for idx, _ in pending.values())
-                    raise TimeoutError(
-                        f"ProcessEnvGroup worker {first_idx} timed out waiting for __init__()."
-                    )
-                for conn in ready:
-                    idx, proc = pending.pop(conn)
-                    recv_timeout = (
-                        max(0.0, deadline - time.monotonic())
-                        if deadline is not None
-                        else None
-                    )
-                    try:
-                        status, payload = conn.recv(timeout=recv_timeout)
-                    except TimeoutError as exc:
-                        raise TimeoutError(
-                            f"ProcessEnvGroup worker {idx} timed out waiting for __init__()."
-                        ) from exc
-                    except (
-                        EOFError,
-                        BrokenPipeError,
-                        ConnectionResetError,
-                        OSError,
-                    ) as exc:
-                        exitcode = self._reap_exitcode(proc)
-                        raise _WorkerDisconnectedError(
-                            f"ProcessEnvGroup worker {idx} terminated unexpectedly during "
-                            f"__init__() (exitcode={exitcode})."
-                        ) from exc
-                    if status == "ready":
-                        continue
-                    if status == "fatal":
-                        exc_name, msg, tb = payload
-                        raise self._build_remote_error(
-                            idx, "__init__", exc_name, msg, tb
-                        )
-                    raise RuntimeError(
-                        f"ProcessEnvGroup worker {idx} sent unexpected startup status {status!r}."
-                    )
+            items = [
+                (idx, conn, proc) for idx, (conn, proc) in enumerate(zip(conns, procs))
+            ]
+            _, err, _ = self._gather_replies(
+                items, method_name="__init__", deadline=deadline, ok_tag="ready"
+            )
+            if err is not None:
+                raise err
 
             self._conns = conns
             self._procs = procs
@@ -579,7 +634,7 @@ class ProcessEnvGroup(Generic[EnvT]):
     def _fault_message(self, method_name: str) -> str:
         recovery = (
             "close() it or reset via offload(keep_state=False) and onload()."
-            if self._offload == "process_respawn"
+            if self._offload == OffloadMode.PROCESS_RESPAWN
             else "close() it."
         )
         return (
@@ -588,8 +643,8 @@ class ProcessEnvGroup(Generic[EnvT]):
         )
 
     def _fault(self, reason: str) -> None:
-        # Record fault state before teardown so even a second interrupt during
-        # worker join leaves the group explicitly faulted rather than empty.
+        # Record fault state before teardown so a second interrupt during join
+        # still leaves the group explicitly faulted rather than empty.
         self._faulted_reason = reason
         self._shutdown_workers(graceful=False)
 
@@ -614,22 +669,19 @@ class ProcessEnvGroup(Generic[EnvT]):
                     f"expected {count} to match target workers {target_ids}."
                 )
 
-        per_worker: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        for slot_pos in range(count):
-            w_args = tuple(
-                arg.values[slot_pos] if isinstance(arg, _PerEnvArg) else arg
-                for arg in args
+        return [
+            (
+                tuple(
+                    arg.values[pos] if isinstance(arg, _PerEnvArg) else arg
+                    for arg in args
+                ),
+                {
+                    key: (val.values[pos] if isinstance(val, _PerEnvArg) else val)
+                    for key, val in kwargs.items()
+                },
             )
-            w_kwargs = {
-                key: (
-                    raw_val.values[slot_pos]
-                    if isinstance(raw_val, _PerEnvArg)
-                    else raw_val
-                )
-                for key, raw_val in kwargs.items()
-            }
-            per_worker.append((w_args, w_kwargs))
-        return per_worker
+            for pos in range(count)
+        ]
 
     def _invoke(
         self,
@@ -662,8 +714,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                 results.append(target(*w_args, **w_kwargs))
             return results
 
-        # Duplicate indices share one connection; fall back to sequential
-        # execution so replies cannot interleave on the same connection.
+        # Duplicate indices share one connection; run sequentially so replies cannot interleave.
         if len(set(target_ids)) != len(target_ids):
             return [
                 self._invoke_parallel([idx], method_name, [call])[0]
@@ -678,40 +729,40 @@ class ProcessEnvGroup(Generic[EnvT]):
         calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
     ) -> list[Any]:
         # Single-owner fault invariant: remote Python errors and pre-send
-        # serialization errors keep all workers alive and connections aligned;
-        # any worker crash, timeout, or BaseException mid-RPC tears down the
-        # whole group and marks it faulted so later calls never see stale
-        # replies or split-brain state across surviving workers.
+        # serialization errors keep workers alive and connections aligned; any
+        # crash, timeout, or BaseException mid-RPC faults and tears down the group.
         sent: list[int] = []
         send_started = False
-        send_error: Exception | None = None
+        first_error: Exception | None = None
         fault_reason: str | None = None
         results: list[Any] = []
-        first_error: Exception | None = None
         deadline = (
             time.monotonic() + self._rpc_timeout_s
             if self._rpc_timeout_s is not None
             else None
         )
+        send_action = f"sending {method_name}()"
+
         try:
-            # Phase 1 (scatter): send requests to all targeted workers before blocking.
+            # Phase 1 (scatter): dispatch requests to all targeted workers.
             for idx, (w_args, w_kwargs) in zip(target_ids, calls):
-                payload = (method_name, w_args, w_kwargs)
-                send_timeout = (
-                    max(0.0, deadline - time.monotonic())
-                    if deadline is not None
-                    else None
-                )
                 try:
+                    send_timeout = self._remaining_timeout(
+                        deadline, worker_idx=idx, action=send_action
+                    )
                     send_started = True
-                    self._conns[idx].send(("call", payload), timeout=send_timeout)
+                    self._conns[idx].send(
+                        ("call", (method_name, w_args, w_kwargs)),
+                        timeout=send_timeout,
+                    )
                     sent.append(idx)
                 except TimeoutError as exc:
-                    send_error = TimeoutError(
-                        f"ProcessEnvGroup worker {idx} timed out sending {method_name}()."
+                    err = TimeoutError(
+                        f"ProcessEnvGroup worker {idx} timed out {send_action}."
                     )
-                    send_error.__cause__ = exc
-                    fault_reason = f"timed out sending {method_name}()"
+                    err.__cause__ = exc
+                    first_error = err
+                    fault_reason = f"timed out {send_action}"
                     break
                 except (
                     BrokenPipeError,
@@ -720,119 +771,30 @@ class ProcessEnvGroup(Generic[EnvT]):
                     OSError,
                 ) as exc:
                     exitcode = self._reap_exitcode(self._procs[idx])
-                    send_error = _WorkerDisconnectedError(
-                        f"ProcessEnvGroup worker {idx} closed connection while sending "
-                        f"{method_name}() (exitcode={exitcode})."
+                    err = RuntimeError(
+                        f"ProcessEnvGroup worker {idx} closed connection while "
+                        f"{send_action} (exitcode={exitcode})."
                     )
-                    send_error.__cause__ = exc
+                    err.__cause__ = exc
+                    first_error = err
                     fault_reason = f"worker {idx} disconnected during {method_name}()"
                     break
                 except Exception as exc:
-                    # Preserve serialization errors (e.g. TypeError / PicklingError)
-                    # while still draining replies from earlier workers in Phase 2.
-                    send_error = exc
+                    # Pre-send serialization error: stop scattering but drain
+                    # replies from workers that already received requests.
+                    first_error = exc
                     break
 
-            first_error = send_error
-
-            # Phase 2 (gather): wait across all targeted connections simultaneously
-            # so a fatal crash/disconnect on any worker fails fast, while non-fatal
-            # remote Python exceptions still drain every sibling reply.
+            # Phase 2 (gather): collect replies from every worker that received a request.
             if fault_reason is None and sent:
-                results = [None] * len(sent)
-                pending: dict[LocalConnection, tuple[int, int, Any]] = {
-                    self._conns[idx]: (pos, idx, self._procs[idx])
-                    for pos, idx in enumerate(sent)
-                }
-                while pending and fault_reason is None:
-                    timeout = (
-                        max(0.0, deadline - time.monotonic())
-                        if deadline is not None
-                        else None
-                    )
-                    ready = LocalConnection.wait(pending.keys(), timeout=timeout)
-                    if not ready:
-                        first_idx = min(idx for _, idx, _ in pending.values())
-                        if first_error is None:
-                            first_error = TimeoutError(
-                                f"ProcessEnvGroup worker {first_idx} timed out waiting "
-                                f"for {method_name}()."
-                            )
-                        fault_reason = f"timed out waiting for {method_name}()"
-                        break
-                    for conn in ready:
-                        pos, idx, proc = pending.pop(conn)
-                        recv_timeout = (
-                            max(0.0, deadline - time.monotonic())
-                            if deadline is not None
-                            else None
-                        )
-                        try:
-                            tag, payload = conn.recv(timeout=recv_timeout)
-                        except TimeoutError as exc:
-                            err = TimeoutError(
-                                f"ProcessEnvGroup worker {idx} timed out waiting "
-                                f"for {method_name}()."
-                            )
-                            err.__cause__ = exc
-                            if first_error is None:
-                                first_error = err
-                            fault_reason = f"timed out waiting for {method_name}()"
-                            break
-                        except (
-                            EOFError,
-                            BrokenPipeError,
-                            ConnectionResetError,
-                            OSError,
-                        ) as exc:
-                            exitcode = self._reap_exitcode(proc)
-                            err = _WorkerDisconnectedError(
-                                f"ProcessEnvGroup worker {idx} terminated unexpectedly "
-                                f"during {method_name}() (exitcode={exitcode})."
-                            )
-                            err.__cause__ = exc
-                            if first_error is None:
-                                first_error = err
-                            fault_reason = (
-                                f"worker {idx} disconnected during {method_name}()"
-                            )
-                            break
-                        except Exception as exc:
-                            if first_error is None:
-                                first_error = exc
-                            continue
-
-                        if tag == "ok":
-                            results[pos] = payload
-                        elif tag == "error":
-                            exc_name, msg, tb = payload
-                            err = self._build_remote_error(
-                                idx, method_name, exc_name, msg, tb
-                            )
-                            if first_error is None:
-                                first_error = err
-                        elif tag == "fatal":
-                            exc_name, msg, tb = payload
-                            err = self._build_remote_error(
-                                idx, method_name, exc_name, msg, tb
-                            )
-                            if first_error is None:
-                                first_error = err
-                            fault_reason = (
-                                f"worker {idx} failed fatally during {method_name}()"
-                            )
-                            break
-                        else:
-                            err = RuntimeError(
-                                f"ProcessEnvGroup worker {idx} sent unexpected reply "
-                                f"tag {tag!r} during {method_name}()."
-                            )
-                            if first_error is None:
-                                first_error = err
-                            fault_reason = (
-                                f"worker {idx} protocol error during {method_name}()"
-                            )
-                            break
+                items = [(idx, self._conns[idx], self._procs[idx]) for idx in sent]
+                results, gather_err, fault_reason = self._gather_replies(
+                    items,
+                    method_name=method_name,
+                    deadline=deadline,
+                    ok_tag="ok",
+                )
+                first_error = first_error or gather_err
         except BaseException:
             if send_started:
                 self._fault(f"interrupted during {method_name}()")
@@ -840,14 +802,13 @@ class ProcessEnvGroup(Generic[EnvT]):
 
         if fault_reason is not None:
             self._fault(fault_reason)
-
         if first_error is not None:
             raise first_error
         return results
 
     def offload(self, *, keep_state: bool = True) -> None:
         """Snapshot worker states (optional) and terminate child processes to free memory."""
-        if self._offload != "process_respawn":
+        if self._offload != OffloadMode.PROCESS_RESPAWN:
             raise ValueError(
                 f"offload() requires offload='process_respawn', got {self._offload!r}."
             )
@@ -877,9 +838,11 @@ class ProcessEnvGroup(Generic[EnvT]):
                     )
                 saved_states.append(bytes(state))
 
-        self._shutdown_workers(graceful=True)
+        # Commit offloaded state before teardown so an interrupt during
+        # worker join never leaves empty _conns with _offloaded=False.
         self._saved_states = saved_states
         self._offloaded = True
+        self._shutdown_workers(graceful=True)
 
     def onload(self) -> bool:
         """Respawn offloaded workers and restore buffered states if present.
@@ -925,45 +888,55 @@ class ProcessEnvGroup(Generic[EnvT]):
         self._conns = []
         self._procs = []
 
-        if graceful:
-            for conn, proc in zip(conns, procs):
-                if proc.is_alive():
-                    with contextlib.suppress(Exception):
-                        conn.send(("close", None), timeout=1.0)
-            close_deadline = time.monotonic() + 5.0
-            for conn, proc in zip(conns, procs):
-                if proc.is_alive():
-                    remaining = max(0.0, close_deadline - time.monotonic())
-                    with contextlib.suppress(Exception):
-                        if conn.poll(remaining):
-                            conn.recv(timeout=remaining)
-
-        if graceful:
-            join_deadline = time.monotonic() + 5.0
+        interrupted = False
+        try:
+            if graceful:
+                for conn, proc in zip(conns, procs):
+                    if proc.is_alive():
+                        with contextlib.suppress(Exception):
+                            conn.send(("close", None), timeout=1.0)
+                close_deadline = time.monotonic() + 5.0
+                for conn, proc in zip(conns, procs):
+                    if proc.is_alive():
+                        remaining = max(0.0, close_deadline - time.monotonic())
+                        with contextlib.suppress(Exception):
+                            if remaining > 0.0 and conn.poll(remaining):
+                                conn.recv(timeout=remaining)
+                join_deadline = time.monotonic() + 5.0
+                for proc in procs:
+                    if proc.is_alive():
+                        with contextlib.suppress(Exception):
+                            proc.join(
+                                timeout=max(0.0, join_deadline - time.monotonic())
+                            )
+        except BaseException:
+            interrupted = True
+            raise
+        finally:
+            # Always terminate/kill surviving workers (with shared deadlines)
+            # and close every connection even if interrupted by KeyboardInterrupt.
             for proc in procs:
                 if proc.is_alive():
-                    remaining = max(0.0, join_deadline - time.monotonic())
                     with contextlib.suppress(Exception):
-                        proc.join(timeout=remaining)
-
-        for proc in procs:
-            if proc.is_alive():
+                        proc.terminate()
+            term_deadline = time.monotonic() + (0.2 if interrupted else 2.0)
+            for proc in procs:
+                if proc.is_alive():
+                    with contextlib.suppress(Exception):
+                        proc.join(timeout=max(0.0, term_deadline - time.monotonic()))
+            for proc in procs:
+                if proc.is_alive():
+                    with contextlib.suppress(Exception):
+                        proc.kill()
+            kill_deadline = time.monotonic() + 1.0
+            for proc in procs:
+                if proc.is_alive():
+                    with contextlib.suppress(Exception):
+                        proc.join(timeout=max(0.0, kill_deadline - time.monotonic()))
+            for conn, proc in zip(conns, procs):
+                peer_dead = (not graceful) or interrupted or (proc.exitcode != 0)
                 with contextlib.suppress(Exception):
-                    proc.terminate()
-        for proc in procs:
-            if proc.is_alive():
-                with contextlib.suppress(Exception):
-                    proc.join(timeout=2.0)
-            if proc.is_alive():
-                with contextlib.suppress(Exception):
-                    proc.kill()
-                with contextlib.suppress(Exception):
-                    proc.join(timeout=1.0)
-
-        for conn, proc in zip(conns, procs):
-            peer_dead = (not graceful) or (proc.exitcode != 0)
-            with contextlib.suppress(Exception):
-                conn.close(peer_dead=peer_dead)
+                    conn.close(peer_dead=peer_dead)
 
     def close(self) -> None:
         """Close all environments and terminate worker processes idempotently."""

@@ -4225,9 +4225,13 @@ class _FailOnceLoadEnv:
 class _InitDelayOrFailEnv:
     """Worker env that either sleeps during __init__ or fails immediately."""
 
-    def __init__(self, delay: float, fail: bool) -> None:
+    def __init__(
+        self, delay: float, fail: bool, marker_path: str | None = None
+    ) -> None:
         if delay > 0:
             time.sleep(delay)
+            if marker_path is not None:
+                Path(marker_path).write_text("completed", encoding="utf-8")
         if fail:
             raise ValueError("fast init failure")
 
@@ -4331,13 +4335,24 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         assert group.get_v() == [42]
 
     # F4: Startup fails fast regardless of whether worker 0 or worker 1 fails first.
-    for specs in ([(0.0, True), (12.0, False)], [(12.0, False), (0.0, True)]):
+    # Use a 30s slow worker + completion marker so slow ARM64/NPU spawn imports
+    # never flake while still proving the slow worker was aborted early.
+    for order_idx, specs in enumerate(
+        ([(0.0, True), (30.0, False)], [(30.0, False), (0.0, True)])
+    ):
+        slow_marker = tmp_path / f"slow_init_done_{order_idx}.txt"
         t0 = time.monotonic()
         with pytest.raises(ValueError, match="fast init failure"):
             ProcessEnvGroup(
-                [functools.partial(_InitDelayOrFailEnv, d, f) for d, f in specs]
+                [
+                    functools.partial(
+                        _InitDelayOrFailEnv, d, f, str(slow_marker) if d > 0 else None
+                    )
+                    for d, f in specs
+                ]
             )
-        assert time.monotonic() - t0 < 8.0
+        assert not slow_marker.exists()
+        assert time.monotonic() - t0 < 25.0
 
     # Round-3 F1: KeyboardInterrupt during Phase-1 scatter faults the group instead
     # of leaving stale replies in earlier workers' pipes.
@@ -4418,7 +4433,6 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
         StartMethod,
         register_env,
     )
-    from rlinf.envs.serving.process import serialize_manifest_for_remote
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     env_dir = tmp_path / "rlinf_dir"
@@ -4479,13 +4493,36 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
         mode=EnvMode.VECTOR,
         loader=LazyEnvLoader(_load_vector_sim_env),
     )
-    wire = serialize_manifest_for_remote(lazy_manifest, context="UnitTest")
+    wire = lazy_manifest.to_dict(strict_loader=True, context="UnitTest")
     assert wire["loader"] == {
         "lazy_resolver": f"{_load_vector_sim_env.__module__}:{_load_vector_sim_env.__qualname__}"
     }
     restored = EnvManifest.from_dict(wire)
     assert isinstance(restored.loader, LazyEnvLoader)
     assert restored.resolve_env_cls() is VectorSimEnv
+
+    # Unimportable lambdas and bound instance methods are rejected under strict_loader=True,
+    # and string lazy_resolvers stay lazy until resolve_env_cls().
+    with pytest.raises(ValueError, match="top-level importable"):
+        EnvManifest(name="bad_lambda", loader=lambda: None).to_dict(
+            strict_loader=True, context="UnitTest"
+        )
+    bound_holder = _SlowFastProcessEnv()
+    with pytest.raises(ValueError, match="top-level importable"):
+        EnvManifest(name="bad_bound", loader=bound_holder.fast).to_dict(
+            strict_loader=True, context="UnitTest"
+        )
+    deferred = EnvManifest.from_dict(
+        {
+            "name": "deferred_venv_env",
+            "mode": None,
+            "loader": {"lazy_resolver": "nonexistent_venv_only_pkg.mod:load_env"},
+        }
+    )
+    assert isinstance(deferred.loader, LazyEnvLoader)
+    assert deferred.to_dict()["loader"] == {
+        "lazy_resolver": "nonexistent_venv_only_pkg.mod:load_env"
+    }
 
     # EnvConfigPolicy registers separately from EnvManifest and runs during EnvServer.from_yaml().
     @register_env(
@@ -4608,3 +4645,113 @@ def test_num_envs_sequence_indexing_and_server_side_prepare_actions_rpc():
                 assert "actions" not in dict_payload
 
     asyncio.run(_run())
+
+
+def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
+    tmp_path: Path,
+):
+    """Cover fork FD isolation, built-in/lazy manifest persistence, and smooth_intervene messaging."""
+    import multiprocessing as mp
+
+    from rlinf.envs import (
+        EnvInstaller,
+        EnvManifest,
+        EnvMode,
+        EnvRegistry,
+        ProcessEnvGroup,
+    )
+    from rlinf.envs.install.manifest import LazyEnvLoader
+
+    # 1. ProcessEnvGroup(start_method="fork") closes inherited parent sockets in
+    #    children so closing the parent connection delivers EOF immediately.
+    if "fork" in mp.get_all_start_methods():
+        group = ProcessEnvGroup(
+            [functools.partial(_SlowFastProcessEnv, i) for i in range(3)],
+            start_method="fork",
+        )
+        try:
+            assert group.fast() == ["FROM_FAST", "FROM_FAST", "FROM_FAST"]
+            procs = list(group._procs)
+            for conn in group._conns:
+                conn.close()
+            for proc in procs:
+                proc.join(timeout=5.0)
+                assert not proc.is_alive(), (
+                    "fork worker hung after parent closed socket"
+                )
+        finally:
+            group.close()
+
+    # 2. Tight RPC deadline raises TimeoutError (not worker disconnect / BlockingIOError).
+    with ProcessEnvGroup(
+        [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
+        rpc_timeout_s=30.0,
+    ) as group:
+        group._rpc_timeout_s = 0.0
+        with pytest.raises(TimeoutError):
+            group.fast()
+
+    # 3. Minimal built-in manifest YAML installed via EnvInstaller keeps mode="vector"
+    #    and loader; custom lazy_resolver manifest survives to_dict() + registry.json.
+    env_dir = tmp_path / "env_root"
+    installer = EnvInstaller(env_dir=env_dir)
+
+    libero_yaml = tmp_path / "libero_manifest.yaml"
+    libero_yaml.write_text("name: libero\nsandbox: venv\n", encoding="utf-8")
+    plan_libero = installer.resolve_plan(libero_yaml)
+    assert plan_libero.manifest.mode == EnvMode.VECTOR
+    assert isinstance(plan_libero.manifest.loader, LazyEnvLoader)
+    installer.install(plan_libero, verify=False)
+    reloaded_libero = EnvRegistry.get("libero", env_dir=env_dir)
+    assert reloaded_libero.mode == EnvMode.VECTOR
+    assert isinstance(reloaded_libero.loader, LazyEnvLoader)
+
+    custom_yaml = tmp_path / "custom_lazy.yaml"
+    custom_yaml.write_text(
+        "\n".join(
+            [
+                "name: custom_lazy_sim",
+                "mode: vector",
+                "sandbox: venv",
+                "loader:",
+                "  lazy_resolver: rlinf.envs.builtins:BuiltinEnvCatalog.load_libero",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    parsed_custom = EnvManifest.from_yaml(custom_yaml)
+    roundtrip = EnvManifest.from_dict(parsed_custom.to_dict())
+    assert isinstance(roundtrip.loader, LazyEnvLoader)
+    plan_custom = installer.resolve_plan(custom_yaml)
+    installer.install(plan_custom, verify=False)
+    reloaded_custom = EnvRegistry.get("custom_lazy_sim", env_dir=env_dir)
+    assert reloaded_custom.mode == EnvMode.VECTOR
+    assert isinstance(reloaded_custom.loader, LazyEnvLoader)
+
+    # 4. SmoothInterveneController rejects non-physical env_type with updated 'real' hint.
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.env_helpers.smooth_intervene import SmoothInterveneController
+
+    bad_cfg = OmegaConf.create(
+        {
+            "algorithm": {
+                "loss_type": "embodied_dagger",
+                "dagger": {"online_lerobot": {"enabled": True}},
+            },
+            "env": {
+                "train": {
+                    "env_type": "libero",
+                    "smooth_intervene": {"enabled": True},
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="env.train.env_type='real'"):
+        SmoothInterveneController.from_cfg(
+            bad_cfg,
+            stage_num=1,
+            train_num_envs_per_stage=1,
+            enable_train=True,
+        )

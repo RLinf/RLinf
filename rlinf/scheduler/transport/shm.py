@@ -306,40 +306,12 @@ class SHMBufferPool:
 
         Returns:
             :class:`SHMTensorRef` describing the stored tensor.
-
-        Raises:
-            RuntimeError: If called on an attached non-owner pool or closed pool.
         """
-        if not self._is_owner:
-            raise RuntimeError(
-                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
-            )
-        self._require_open()
-        nbytes = len(mv)
-        shape_tuple = tuple(int(d) for d in shape)
-        if nbytes == 0:
-            return SHMTensorRef(
-                pool_name=self._name,
-                offset=0,
-                nbytes=0,
-                dtype=dtype_name,
-                shape=shape_tuple,
-            )
-        aligned_size = self._align_up(nbytes)
-        with self._lock:
-            buf = self._require_buf()
-            offset = self._alloc(aligned_size)
-            try:
-                buf[offset : offset + nbytes] = mv
-            except BaseException:
-                self._free_locked(offset)
-                raise
-        return SHMTensorRef(
-            pool_name=self._name,
-            offset=offset,
-            nbytes=nbytes,
-            dtype=dtype_name,
-            shape=shape_tuple,
+        return self.put_chunks(
+            (mv,),
+            total_bytes=len(mv),
+            dtype_name=dtype_name,
+            shape=shape,
         )
 
     def put_chunks(
@@ -377,6 +349,11 @@ class SHMBufferPool:
             tuple(int(d) for d in shape) if shape is not None else (total_bytes,)
         )
         if total_bytes == 0:
+            actual = sum(len(chunk) for chunk in chunks)
+            if actual != 0:
+                raise ValueError(
+                    f"Chunk byte length {actual} does not match declared total_bytes=0."
+                )
             return SHMTensorRef(
                 pool_name=self._name,
                 offset=0,
@@ -556,6 +533,17 @@ class SHMBufferPool:
             try:
                 _posixshmem.shm_unlink(f"/{norm}")
             except FileNotFoundError:
+                return
+            # Spawned children share the parent's multiprocessing resource_tracker;
+            # unregister only after a live segment was actually reaped and only
+            # when the tracker is already active in this process.
+            try:
+                from multiprocessing import resource_tracker
+
+                tracker = getattr(resource_tracker, "_resource_tracker", None)
+                if tracker is not None and getattr(tracker, "_fd", None) is not None:
+                    resource_tracker.unregister(f"/{norm}", "shared_memory")
+            except Exception:
                 pass
             return
         try:

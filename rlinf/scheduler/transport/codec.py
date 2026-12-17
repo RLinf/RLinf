@@ -209,8 +209,8 @@ class BinaryFrameCodec:
                 dtype_val = getattr(torch_mod, attr, None)
                 if dtype_val is not None:
                     mapping[dtype_val] = wire
-            cls._DTYPE_TO_NAME = mapping
             cls._NAME_TO_DTYPE = {v: k for k, v in mapping.items()}
+            cls._DTYPE_TO_NAME = mapping
 
     @classmethod
     def _require_torch(cls, operation: str) -> Any:
@@ -523,7 +523,7 @@ class BinaryFrameCodec:
                     _collect(v)
                 return
             if isinstance(obj, torch_mod.Tensor):
-                if obj.device.type != "cpu" and obj.numel() > 0:
+                if obj.device.type not in ("cpu", "meta") and obj.numel() > 0:
                     device_tensors.setdefault(id(obj), obj)
             elif isinstance(obj, dict):
                 for v in obj.values():
@@ -1297,8 +1297,10 @@ class BinaryFrameCodec:
     def _compress(
         self, view: memoryview, owner: Any
     ) -> tuple[bytes | memoryview, Any | None]:
-        native = self._get_native_codec(self.compression)
         torch_mod = _loaded_torch()
+        native = (
+            self._get_native_codec(self.compression) if torch_mod is not None else None
+        )
         if native is not None and torch_mod is not None:
             if (
                 isinstance(owner, torch_mod.Tensor)
@@ -1394,6 +1396,71 @@ class BinaryFrameCodec:
 
     _SPLIT_MAGIC: ClassVar[bytes] = b"RLS1"
 
+    _SCAN_FAST_SCALARS: ClassVar[frozenset[type]] = frozenset(
+        (int, float, str, bytes, bytearray, memoryview, bool, type(None))
+    )
+
+    @classmethod
+    def contains_accelerator_tensor(cls, obj: Any) -> bool:
+        """Return whether ``obj`` contains any non-CPU, non-meta PyTorch tensor.
+
+        Mirrors the container traversal used by :meth:`split_payload` and
+        returns ``False`` without importing ``torch`` if PyTorch is not loaded.
+        """
+        torch_mod = _loaded_torch()
+        if torch_mod is None:
+            return False
+        tensor_cls = torch_mod.Tensor
+        fast_scalars = cls._SCAN_FAST_SCALARS
+        _type = type
+
+        def _scan(value: Any) -> bool:
+            vtype = _type(value)
+            if vtype in fast_scalars:
+                return False
+            if vtype is tensor_cls or isinstance(value, tensor_cls):
+                return value.device.type not in ("cpu", "meta")
+            if vtype is list:
+                if not value or (
+                    len(value) > 4 and set(map(_type, value)) <= fast_scalars
+                ):
+                    return False
+                return any(_scan(item) for item in value)
+            if vtype is dict:
+                if not value:
+                    return False
+                keys_scalar = set(map(_type, value.keys())) <= fast_scalars
+                vals_scalar = set(map(_type, value.values())) <= fast_scalars
+                if keys_scalar and vals_scalar:
+                    return False
+                if not keys_scalar and any(_scan(k) for k in value.keys()):
+                    return True
+                return (not vals_scalar) and any(_scan(v) for v in value.values())
+            if vtype is OrderedDict:
+                if value.__dict__ and _scan(value.__dict__):
+                    return True
+                return any(_scan(k) or _scan(v) for k, v in value.items())
+            if vtype is tuple or vtype is set or isinstance(value, (list, tuple, set)):
+                return any(_scan(item) for item in value)
+            if isinstance(value, dict):
+                return any(_scan(k) or _scan(v) for k, v in value.items())
+            if not isinstance(value, type):
+                field_names = cls._wire_struct_fields(value)
+                if field_names is not None:
+                    seen_fields: set[str] = set()
+                    for field_name in field_names:
+                        if hasattr(value, field_name):
+                            seen_fields.add(field_name)
+                            if _scan(getattr(value, field_name)):
+                                return True
+                    if dataclasses.is_dataclass(value) and hasattr(value, "__dict__"):
+                        for k, v in value.__dict__.items():
+                            if k not in seen_fields and _scan(v):
+                                return True
+            return False
+
+        return _scan(obj)
+
     def split_payload(
         self,
         payload: Any,
@@ -1431,6 +1498,35 @@ class BinaryFrameCodec:
         # Single-pass recursive split: extract CPU/NumPy leaves into
         # cpu_tensors and accelerator tensors into accel_tensors, replacing
         # each with an indexed slot descriptor in the MessagePack skeleton.
+        def _split_dict(mapping: dict[Any, Any]) -> Any:
+            if not mapping:
+                return {} if _type(mapping) is not dict else mapping
+            if (
+                _type(mapping) is dict
+                and not check_bigint
+                and set(map(_type, mapping.keys())) <= fast_scalar_keys
+            ):
+                if marker_key not in mapping:
+                    if set(map(_type, mapping.values())) <= fast_scalars:
+                        return mapping
+                    return {k: _split(v) for k, v in mapping.items()}
+                return {
+                    marker_key: "dict",
+                    "v": {k: _split(v) for k, v in mapping.items()},
+                }
+            if all(_is_scalar_key(k) for k in mapping.keys()):
+                out: dict[Any, Any] = {}
+                escaped = False
+                for k, v in mapping.items():
+                    if k == marker_key:
+                        escaped = True
+                    out[k] = _split(v)
+                return {marker_key: "dict", "v": out} if escaped else out
+            return {
+                marker_key: "kv_dict",
+                "items": [[_split(k), _split(v)] for k, v in mapping.items()],
+            }
+
         def _split(obj: Any) -> Any:
             obj_type = _type(obj)
             if not check_bigint and obj_type in fast_scalars:
@@ -1458,31 +1554,7 @@ class BinaryFrameCodec:
                         return obj
                 return [_split(item) for item in obj]
             if obj_type is dict:
-                if not obj:
-                    return obj
-                if not check_bigint and set(map(_type, obj.keys())) <= fast_scalar_keys:
-                    if marker_key not in obj:
-                        if set(map(_type, obj.values())) <= fast_scalars:
-                            return obj
-                        return {k: _split(v) for k, v in obj.items()}
-                    return {
-                        marker_key: "dict",
-                        "v": {k: _split(v) for k, v in obj.items()},
-                    }
-                if all(_is_scalar_key(k) for k in obj.keys()):
-                    out: dict[Any, Any] = {}
-                    escaped = False
-                    for k, v in obj.items():
-                        if k == marker_key:
-                            escaped = True
-                        out[k] = _split(v)
-                    if escaped:
-                        return {marker_key: "dict", "v": out}
-                    return out
-                return {
-                    marker_key: "kv_dict",
-                    "items": [[_split(k), _split(v)] for k, v in obj.items()],
-                }
+                return _split_dict(obj)
             if _np is not None and isinstance(obj, _np.generic):
                 return obj.item()
             if obj_type is bytearray:
@@ -1556,13 +1628,17 @@ class BinaryFrameCodec:
                 if obj.__dict__:
                     od_node["attrs"] = _split(obj.__dict__)
                 return od_node
+            if isinstance(obj, dict):
+                return _split_dict(obj)
+            if isinstance(obj, list):
+                return [_split(item) for item in obj]
             if obj_type is torch_mod.dtype or isinstance(obj, torch_mod.dtype):
                 return {marker_key: "dtype", "v": self.dtype_to_wire_name(obj)}
             if obj_type is torch_mod.Size or isinstance(obj, torch_mod.Size):
                 return {marker_key: "size", "v": list(obj)}
-            if obj_type is tuple:
+            if obj_type is tuple or isinstance(obj, tuple):
                 return {marker_key: "tuple", "v": [_split(item) for item in obj]}
-            if obj_type is set:
+            if obj_type is set or isinstance(obj, set):
                 return {marker_key: "set", "v": [_split(item) for item in obj]}
             # Dataclasses and msgspec.Struct recurse through their fields so
             # nested tensors still travel on the CPU/accelerator data planes.

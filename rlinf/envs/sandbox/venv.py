@@ -19,15 +19,13 @@ from __future__ import annotations
 import os
 import shutil
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ..install.manifest import EnvManifest
 from .base import (
     ArtifactRef,
-    CoWWorkspaceMixin,
-    ExecResult,
     IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
@@ -135,30 +133,3 @@ class VenvSandbox(LocalWorkspaceSandbox):
         self.python_executable = py_exec
         self._runtime_env = merged_env
         return self
-
-    async def exec(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_s: float = 30.0,
-        cwd: str | None = None,
-        env: dict[str, str] | None = None,
-    ) -> ExecResult:
-        self._require_alive()
-        assert self.workdir is not None
-        argv = (
-            ["/bin/sh", "-c", command]
-            if isinstance(command, str)
-            else [str(arg) for arg in command]
-        )
-        run_cwd = (
-            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
-            if cwd is not None
-            else self.workdir
-        )
-        merged_env = dict(self._runtime_env)
-        if env:
-            merged_env.update(env)
-        return await self.run_subprocess_exec(
-            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
-        )

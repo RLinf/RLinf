@@ -175,10 +175,12 @@ class EnvInstaller:
                 from ..serving.openenv import OpenEnvAdapter
 
                 return OpenEnvAdapter.parse_yaml(candidate)
-            return EnvManifest.from_yaml(candidate)
+            return EnvRegistry.from_raw_manifest(EnvManifest.read_raw_yaml(candidate))
         if candidate.is_dir():
             if (candidate / "manifest.yaml").is_file():
-                return EnvManifest.from_yaml(candidate / "manifest.yaml")
+                return EnvRegistry.from_raw_manifest(
+                    EnvManifest.read_raw_yaml(candidate / "manifest.yaml")
+                )
             if (candidate / "openenv.yaml").is_file():
                 from ..serving.openenv import OpenEnvAdapter
 

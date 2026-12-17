@@ -16,7 +16,7 @@
 
 Bypasses policy inference across action-chunk boundaries while human teleop
 continues. Requires ``algorithm.loss_type=embodied_dagger`` with online LeRobot
-collection enabled, and a ``realworld`` env. PICO and SO-101 Leader with the
+collection enabled, and a physical env (e.g. ``env_type: real``). PICO and SO-101 Leader with the
 HG-DAgger keyboard wrapper are supported; SpaceMouse is not supported. The env
 supplies hold actions and reports whether its controller still owns control.
 This module owns external-action request construction and per-stage state.
@@ -105,7 +105,8 @@ class SmoothInterveneController:
                 is_physical = False
             if not is_physical:
                 raise ValueError(
-                    "smooth_intervene requires env.train.env_type to be 'realworld'"
+                    "smooth_intervene requires a physical environment "
+                    f"(e.g. env.train.env_type='real'), got {train_env_type!r}"
                 )
             if train_num_envs_per_stage != 1:
                 raise ValueError(

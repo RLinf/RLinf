@@ -32,11 +32,12 @@ from ..env import EnvMode
 class LazyEnvLoader:
     """Explicit lazy environment class loader ``(env_cfg) -> env_cls``.
 
-    Keeps optional simulator imports lazy in Python without using opaque
-    ``"module.path:Attr"`` strings.
+    Accepts either a top-level callable or a ``"module.path:attr"`` import
+    string (loaded lazily on first resolution so out-of-tree venv modules are
+    not imported on the host before launch).
     """
 
-    resolve: Callable[[Any], type[Any]]
+    resolve: Callable[[Any], type[Any]] | str
 
 
 EnvLoaderRef = type[Any] | LazyEnvLoader | Callable[..., Any] | str
@@ -217,10 +218,75 @@ class EnvManifest:
                 f"Environment {self.name!r} has no loader configured."
             )
         if isinstance(loaded, LazyEnvLoader):
-            return loaded.resolve(env_cfg)
+            resolver = (
+                self._import_target(
+                    loaded.resolve, field_name="EnvManifest.loader.lazy_resolver"
+                )
+                if isinstance(loaded.resolve, str)
+                else loaded.resolve
+            )
+            return resolver(env_cfg)
         return loaded
 
-    def to_dict(self) -> dict[str, Any]:
+    @staticmethod
+    def _importable_ref(target: Any) -> str | None:
+        """Return ``'module:qualname'`` when ``target`` is a top-level importable symbol."""
+        bound_self = getattr(target, "__self__", None)
+        if bound_self is not None and not isinstance(bound_self, type):
+            return None
+        mod = getattr(target, "__module__", None)
+        qual = getattr(target, "__qualname__", None)
+        if (
+            not isinstance(mod, str)
+            or not mod
+            or not isinstance(qual, str)
+            or not qual
+            or not all(part.isidentifier() for part in qual.split("."))
+        ):
+            return None
+        return f"{mod}:{qual}"
+
+    @classmethod
+    def serialize_loader(
+        cls,
+        loader: EnvLoaderRef | None,
+        *,
+        strict: bool = False,
+        context: str = "EnvManifest.to_dict()",
+    ) -> str | dict[str, str] | None:
+        """Serialize ``loader`` to a declarative JSON/YAML reference when importable."""
+        if loader is None or isinstance(loader, str):
+            return loader
+        if isinstance(loader, LazyEnvLoader):
+            if isinstance(loader.resolve, str):
+                return {"lazy_resolver": loader.resolve}
+            ref = cls._importable_ref(loader.resolve)
+            if ref is not None:
+                return {"lazy_resolver": ref}
+            if strict:
+                raise ValueError(
+                    f"{context} requires a top-level importable LazyEnvLoader resolver "
+                    "(closures, lambdas, and bound instance methods cannot be imported across processes)."
+                )
+            return None
+        if callable(loader):
+            ref = cls._importable_ref(loader)
+            if ref is not None:
+                return ref
+            if strict:
+                raise ValueError(
+                    f"{context} requires a top-level importable Env class/factory "
+                    "or registered EnvManifest (closures, lambdas, and bound instance methods cannot be imported across processes)."
+                )
+            return None
+        return None
+
+    def to_dict(
+        self,
+        *,
+        strict_loader: bool = False,
+        context: str = "EnvManifest.to_dict()",
+    ) -> dict[str, Any]:
         """Serialize declarative fields to a JSON/YAML-compatible dict."""
         data: dict[str, Any] = {
             "name": self.name,
@@ -235,8 +301,11 @@ class EnvManifest:
             "python": self.python,
             "verify_import": self.verify_import,
         }
-        if isinstance(self.loader, str):
-            data["loader"] = self.loader
+        serialized_loader = self.serialize_loader(
+            self.loader, strict=strict_loader, context=context
+        )
+        if serialized_loader is not None:
+            data["loader"] = serialized_loader
         if self.physical:
             data["physical"] = True
         return data
@@ -252,17 +321,13 @@ class EnvManifest:
                     f"Expected EnvManifest.loader mapping to contain 'lazy_resolver', "
                     f"got keys {sorted(raw_loader)}."
                 )
-            resolver_fn = cls._import_target(
-                str(raw_loader["lazy_resolver"]),
-                field_name="EnvManifest.loader.lazy_resolver",
-            )
-            loader = LazyEnvLoader(resolver_fn)
+            loader = LazyEnvLoader(str(raw_loader["lazy_resolver"]))
         else:
             loader = raw_loader
         return cls(
             name=str(data["name"]),
-            mode=EnvMode(data.get("mode", EnvMode.SESSION.value)),
-            sandbox=str(data.get("sandbox", "venv")),
+            mode=EnvMode(data.get("mode") or EnvMode.SESSION.value),
+            sandbox=str(data.get("sandbox") or "venv"),
             loader=loader,
             physical=bool(data.get("physical", False)),
             image=data.get("image"),
@@ -276,11 +341,16 @@ class EnvManifest:
         )
 
     @classmethod
-    def from_yaml(cls, path: str | Path) -> EnvManifest:
-        """Load an :class:`EnvManifest` from a ``manifest.yaml`` file."""
+    def read_raw_yaml(cls, path: str | Path) -> dict[str, Any]:
+        """Parse and validate a ``manifest.yaml`` file as a raw mapping."""
         raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(
                 f"Expected YAML mapping in {path}, got {type(raw).__name__}."
             )
-        return cls.from_dict(raw)
+        return raw
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> EnvManifest:
+        """Load an :class:`EnvManifest` from a ``manifest.yaml`` file."""
+        return cls.from_dict(cls.read_raw_yaml(path))

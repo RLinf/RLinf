@@ -29,14 +29,13 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from rlinf.cli.launcher import VenvResolver
 
 from ..env import ShardConfig
-from ..install.manifest import EnvManifest, LazyEnvLoader
+from ..install.manifest import EnvManifest
 from ..sandbox import SandboxRegistry, VenvSandbox
 from .inspector import _EnvInspector
 
@@ -54,35 +53,6 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
-
-
-def serialize_manifest_for_remote(
-    manifest: EnvManifest, *, context: str
-) -> dict[str, Any]:
-    """Serialize ``manifest`` for subprocess or cluster worker startup."""
-    loader_ref = manifest.loader
-    if isinstance(loader_ref, LazyEnvLoader):
-        fn = loader_ref.resolve
-        mod = getattr(fn, "__module__", None)
-        qual = getattr(fn, "__qualname__", None)
-        if mod and qual and "<locals>" not in qual:
-            data = manifest.to_dict()
-            data["loader"] = {"lazy_resolver": f"{mod}:{qual}"}
-            return data
-        raise ValueError(
-            f"{context} requires a top-level importable LazyEnvLoader resolver "
-            "(local closures cannot be imported across processes)."
-        )
-    if callable(loader_ref) and not isinstance(loader_ref, str):
-        mod = getattr(loader_ref, "__module__", None)
-        qual = getattr(loader_ref, "__qualname__", None)
-        if mod and qual and "<locals>" not in qual:
-            return replace(manifest, loader=f"{mod}:{qual}").to_dict()
-        raise ValueError(
-            f"{context} requires a top-level importable Env class/factory "
-            "or registered EnvManifest (local closures cannot be imported across processes)."
-        )
-    return manifest.to_dict()
 
 
 def build_isolated_subprocess_env(

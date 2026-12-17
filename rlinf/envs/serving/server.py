@@ -71,7 +71,6 @@ from .inspector import (
 from .process import (
     IsolatedVenvProcess,
     build_isolated_subprocess_env,
-    serialize_manifest_for_remote,
 )
 
 if TYPE_CHECKING:
@@ -2360,8 +2359,8 @@ class EnvServer(Generic[EnvT]):
     ) -> None:
         """Write a JSON launch specification for ``python -m rlinf.envs.serving.process``."""
         spec_data = {
-            "manifest": serialize_manifest_for_remote(
-                self._manifest, context="Isolated venv EnvServer"
+            "manifest": self._manifest.to_dict(
+                strict_loader=True, context="Isolated venv EnvServer"
             ),
             "num_envs": self._serialized_num_envs(),
             "host": self._host,
@@ -2423,8 +2422,8 @@ class EnvServer(Generic[EnvT]):
         from .cluster import EnvServerShardWorker
 
         shard_spec = {
-            "manifest": serialize_manifest_for_remote(
-                self._manifest, context="Cluster EnvServer"
+            "manifest": self._manifest.to_dict(
+                strict_loader=True, context="Cluster EnvServer"
             ),
             "num_envs": self._serialized_num_envs(),
             "sandbox": self._sandbox_blueprint.to_config(),

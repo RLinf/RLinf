@@ -21,7 +21,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pytest
@@ -4227,13 +4227,41 @@ def _local_conn_echo_worker(conn: Any) -> None:
 
                 fill = int(payload)
                 gpu_t = _t.full((128, 128, 3), fill, dtype=_t.uint8, device="cuda:0")
+                gpu_f = _t.full((16, 4), float(fill), dtype=_t.float32, device="cuda:0")
+                gpu_b = _t.tensor([True, False, True], dtype=_t.bool, device="cuda:0")
+                gpu_empty = _t.empty((0, 3), dtype=_t.int64, device="cuda:0")
                 cpu_a = np.full((128, 128, 6), fill, dtype=np.uint8)
-                conn.send(("ok", {"gpu": gpu_t, "cpu": cpu_a, "tag": f"step-{fill}"}))
+                conn.send(
+                    (
+                        "ok",
+                        {
+                            "gpu": gpu_t,
+                            "gpu_f": gpu_f,
+                            "gpu_b": gpu_b,
+                            "gpu_empty": gpu_empty,
+                            "cpu": cpu_a,
+                            "tag": f"step-{fill}",
+                        },
+                    )
+                )
             elif cmd == "sleep":
                 time.sleep(float(payload))
                 conn.send(("ok", "awake"))
     finally:
         conn.close()
+
+
+class _LocalConnListSub(list):
+    pass
+
+
+class _LocalConnNamedTuple(NamedTuple):
+    x: Any
+
+
+@dataclass
+class _LocalConnExtraAttrBox:
+    tag: str
 
 
 def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_path):
@@ -4293,6 +4321,12 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             assert tag == "ok" and gpu_res["tag"] == "step-42"
             assert gpu_res["gpu"].device.type == "cuda"
             assert int(gpu_res["gpu"][0, 0, 0].item()) == 42
+            assert gpu_res["gpu_f"].device.type == "cuda"
+            assert float(gpu_res["gpu_f"][-1, -1].item()) == pytest.approx(42.0)
+            assert gpu_res["gpu_b"].device.type == "cuda"
+            assert gpu_res["gpu_b"].tolist() == [True, False, True]
+            assert gpu_res["gpu_empty"].device.type == "cuda"
+            assert gpu_res["gpu_empty"].shape == (0, 3)
             assert int(gpu_res["cpu"][0, 0, 0]) == 42
             saved_gpu = gpu_res["gpu"]
         else:
@@ -4372,3 +4406,132 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
     )
     assert res_sub.returncode == 0, f"stdout={res_sub.stdout}\nstderr={res_sub.stderr}"
     assert "LOCAL_CONN_NO_TORCH_OK" in res_sub.stdout
+
+    # 4. Full-duplex concurrent/pipelined SHM sends, timeout semantics, and
+    #    container-subclass accelerator tensor preservation.
+    a, b = LocalConnection.pair()
+    try:
+        # Negative timeout rejected; timeout=0.0 raises TimeoutError (not BlockingIOError).
+        with pytest.raises(ValueError):
+            a.recv(timeout=-0.1)
+        with pytest.raises(ValueError):
+            a.send("x", timeout=-0.1)
+        with pytest.raises(TimeoutError):
+            a.recv(timeout=0.0)
+        with pytest.raises(TimeoutError):
+            a.send("x", timeout=0.0)
+
+        # Pipelined peer message sent before large SHM send is buffered, not consumed as ACK.
+        b.send("pipelined-hello")
+        big_a = np.arange(100 * 1024, dtype=np.uint8)
+        recv_big_holder: list[Any] = []
+
+        def _recv_b() -> None:
+            recv_big_holder.append(b.recv(timeout=5.0))
+
+        t_b = threading.Thread(target=_recv_b)
+        t_b.start()
+        a.send(big_a, timeout=5.0)
+        t_b.join(timeout=5.0)
+        assert not t_b.is_alive()
+        assert np.array_equal(recv_big_holder[0], big_a)
+        assert a.poll(timeout=0.0) is True
+        assert LocalConnection.wait([a], timeout=0.0) == [a]
+        assert a.recv(timeout=0.0) == "pipelined-hello"
+
+        # Simultaneous bidirectional large SHM sends complete without deadlock or corruption.
+        big_1 = np.full(128 * 1024, 17, dtype=np.uint8)
+        big_2 = np.full(128 * 1024, 29, dtype=np.uint8)
+        errs: list[BaseException] = []
+
+        def _send_end(conn: LocalConnection, arr: np.ndarray) -> None:
+            try:
+                conn.send(arr, timeout=5.0)
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                errs.append(exc)
+
+        t1 = threading.Thread(target=_send_end, args=(a, big_1))
+        t2 = threading.Thread(target=_send_end, args=(b, big_2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert not t1.is_alive() and not t2.is_alive() and not errs
+        assert np.array_equal(a.recv(timeout=5.0), big_2)
+        assert np.array_equal(b.recv(timeout=5.0), big_1)
+
+        # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
+        # dict keys, and dataclass extra attrs preserve device across LocalConnection.
+        if torch.cuda.is_available():
+            from collections import OrderedDict
+
+            gpu_v = torch.arange(16, dtype=torch.float32, device="cuda:0")
+            box = _LocalConnExtraAttrBox(tag="extra")
+            box.extra_gpu = gpu_v  # type: ignore[attr-defined]
+            od_extra = OrderedDict([("k", 1)])
+            od_extra.gpu_attr = gpu_v  # type: ignore[attr-defined]
+            for sample in (
+                _LocalConnListSub([gpu_v]),
+                _LocalConnNamedTuple(gpu_v),
+                {gpu_v},
+                {gpu_v: "val"},
+                od_extra,
+                box,
+            ):
+                assert BinaryFrameCodec.contains_accelerator_tensor(sample) is True
+
+            # Verify cross-process round-trip preserves CUDA device on subclasses
+            # AND never deadlocks the sender when recv timeout expires during unpack.
+            p_sub, c_sub = LocalConnection.pair()
+            sub_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_sub,))
+            sub_proc.start()
+            c_sub.close()
+            try:
+                p_sub.send(
+                    (
+                        "echo",
+                        (
+                            _LocalConnListSub([gpu_v]),
+                            _LocalConnNamedTuple(gpu_v),
+                            {gpu_v},
+                            box,
+                        ),
+                    )
+                )
+                tag, echoed = p_sub.recv(timeout=10.0)
+                assert tag == "ok"
+                e_list, e_nt, e_set, e_box = echoed
+                assert e_list[0].device.type == "cuda"
+                assert e_nt[0].device.type == "cuda"
+                assert next(iter(e_set)).device.type == "cuda"
+                assert e_box.extra_gpu.device.type == "cuda"
+
+                # Tight timeout after header arrival still delivers IPC ACK cleanly.
+                p_sub.send(("make_mixed_gpu", 7))
+                assert p_sub.poll(timeout=10.0) is True
+                tag2, gpu_res2 = p_sub.recv(timeout=0.0005)
+                assert tag2 == "ok" and gpu_res2["gpu"].device.type == "cuda"
+                # Worker must not be deadlocked in _wait_ack; follow-up echo succeeds immediately.
+                p_sub.send(("echo", "post-tight-ipc"))
+                assert p_sub.recv(timeout=5.0) == ("ok", "post-tight-ipc")
+
+                p_sub.send(("stop", None))
+                assert p_sub.recv(timeout=5.0) == ("ok", None)
+            finally:
+                p_sub.close()
+                sub_proc.join(timeout=5.0)
+            assert sub_proc.exitcode == 0
+
+        # SHMBufferPool.put_chunks rejects non-empty chunks when total_bytes=0,
+        # and unlink_name is idempotent without resource_tracker errors.
+        tiny_pool = SHMBufferPool.create(4096)
+        try:
+            with pytest.raises(ValueError, match="total_bytes=0"):
+                tiny_pool.put_chunks([b"abc"], total_bytes=0)
+            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+            SHMBufferPool.unlink_name("rlinf_nonexistent_shm_segment_idempotent")
+        finally:
+            tiny_pool.close()
+    finally:
+        a.close()
+        b.close()

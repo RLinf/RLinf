@@ -20,7 +20,7 @@ import importlib.metadata
 import json
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
@@ -138,6 +138,22 @@ class EnvRegistry:
         return str(installed_sb) if installed_sb else None
 
     @classmethod
+    def from_raw_manifest(cls, raw: Mapping[str, Any]) -> EnvManifest:
+        """Build an :class:`EnvManifest` from raw YAML/JSON, inheriting omitted built-in fields."""
+        manifest = EnvManifest.from_dict(raw)
+        builtin = cls._BUILTINS.get(manifest.name)
+        if builtin is not None and not raw.get("loader"):
+            # Minimal manifests for built-in environments may only declare install
+            # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
+            overrides: dict[str, Any] = {}
+            for field_name in ("mode", "loader", "physical"):
+                if field_name not in raw or raw[field_name] is None:
+                    overrides[field_name] = getattr(builtin, field_name)
+            if overrides:
+                manifest = replace(manifest, **overrides)
+        return manifest
+
+    @classmethod
     def _load_dir_manifest(
         cls, name: str, env_dir: str | Path | None
     ) -> EnvManifest | None:
@@ -147,17 +163,7 @@ class EnvRegistry:
         raw = env_entry["manifest"]
         if not isinstance(raw, dict):
             return None
-        manifest = EnvManifest.from_dict(raw)
-        builtin = cls._BUILTINS.get(name)
-        if builtin is not None and not raw.get("loader"):
-            # Installed entries for built-in environments may only store install
-            # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
-            overrides: dict[str, Any] = {}
-            for field_name in ("mode", "loader", "physical"):
-                if field_name not in raw or raw[field_name] is None:
-                    overrides[field_name] = getattr(builtin, field_name)
-            if overrides:
-                manifest = replace(manifest, **overrides)
+        manifest = cls.from_raw_manifest(raw)
         installed_sb = env_entry.get("sandbox")
         if installed_sb and str(installed_sb) != manifest.sandbox:
             manifest = replace(manifest, sandbox=str(installed_sb))
