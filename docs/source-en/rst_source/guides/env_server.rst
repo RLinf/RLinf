@@ -86,10 +86,10 @@ With two nodes and ``pipeline_stage_num: 2``, traffic flows as follows:
 
    * - Process
      - Role
-     - Global Slots
+     - Global Instances
      - Data Path
    * - Head (``:8000``)
-     - Discovery and slot map
+     - Discovery and instance map
      - Advertises 0–3
      - Discovery only (no tensor proxying)
    * - Shard 0 (Node 0)
@@ -131,9 +131,9 @@ Caveats
 
 .. warning::
 
-   Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation leases never contend for the same slots.
+   Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation leases never contend for the same hosted instances.
 
-Embodied runners close environment workers on both normal and failed exits so resident servers release slots immediately. If a client is killed with ``SIGKILL``, the server reaps the lease after its timeout expires (120 seconds by default).
+Embodied runners close environment workers on both normal and failed exits so resident servers release instances immediately. If a client is killed with ``SIGKILL``, the server reaps the lease after its timeout expires (120 seconds by default).
 
 See Also
 --------

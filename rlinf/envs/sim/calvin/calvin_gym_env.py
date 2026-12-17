@@ -23,6 +23,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.calvin import CalvinBenchmark, make_env
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
@@ -527,3 +528,13 @@ class CalvinEnv(gym.Env):
 
     def close(self):
         self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Adapt policy action chunks for CALVIN gripper conventions."""
+        chunk_actions = context.to_numpy(raw_chunk_actions)
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.sign(chunk_actions[..., -1])
+        else:
+            chunk_actions[..., -1] = np.where(chunk_actions[..., -1] > 0, 1, -1)
+        return chunk_actions

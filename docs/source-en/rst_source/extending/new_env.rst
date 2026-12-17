@@ -97,10 +97,10 @@ To run multiple copies of a single-instance ``Env`` in parallel across worker pr
 Call Flow
 ~~~~~~~~~
 
-1. ``EnvServer`` allocates a pool of environment slots and exposes the class's public methods over HTTP.
-2. ``EnvClient`` connects and acquires an exclusive slot.
-3. Calls to ``reset``, ``step``, ``evaluate``, or custom public methods run on the client's assigned slot and return directly.
-4. Closing the client releases its slot immediately so subsequent episodes can reuse it.
+1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
+2. ``EnvClient`` connects and claims an exclusive instance (or indexes one directly with ``client[i]``).
+3. Calls to ``reset``, ``step``, ``evaluate``, or custom public methods run on that bound instance and return directly.
+4. Closing the client releases its instance immediately so subsequent episodes can reuse it.
 
 Batched Simulator Env
 ---------------------
@@ -132,11 +132,14 @@ Interfaces to Implement
    * - ``chunk_step(chunk_actions)``
      - Optional
      - Execute multi-step action chunks from embodied policies.
+   * - ``prepare_actions(raw_chunk_actions, context)``
+     - Optional
+     - Adapt policy action chunks (rescaling, gripper binarization, coordinate remapping) before ``chunk_step``.
    * - ``get_state()`` / ``load_state()``
      - Optional
      - Serialize and restore simulator state when sharing GPUs with training workers.
 
-Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode="vector"``.
+Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode=EnvMode.VECTOR``.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -235,23 +238,28 @@ The example below implements a complete 2D point-reaching simulator on CPU using
               self.elapsed_steps = state["elapsed_steps"].to(self.device)
               self._generator.set_state(state["rng_state"])
 
-If a simulator needs action rescaling, gripper binarization, or coordinate remapping, write an action-preparer function (for built-in simulators, place it in ``rlinf/envs/action_utils.py``) and pass it as ``action_preparer`` when registering. Omit ``action_preparer`` to pass policy actions through unchanged:
+If a simulator needs action rescaling, gripper binarization, or coordinate remapping, override ``prepare_actions(raw_chunk_actions, context)`` directly on the environment class. Omit it to pass policy actions through as NumPy arrays unchanged:
 
 .. code-block:: python
 
    import numpy as np
 
+   from rlinf.envs import ActionContext
 
-   def prepare_actions_for_point_reach(
-       raw_chunk_actions, action_scale: float = 1.0
-   ):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+   class PointReachEnv(VectorEnv):
+       ...
+
+       @staticmethod
+       def prepare_actions(raw_chunk_actions, context: ActionContext):
+           actions = ActionContext.to_numpy(raw_chunk_actions)
+           return np.clip(actions * context.action_scale, -1.0, 1.0)
 
 Call Flow
 ~~~~~~~~~
 
-1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage with a distinct ``seed_offset``.
-2. During rollout, ``EnvWorker`` calls ``reset`` and ``step`` (or ``chunk_step`` for action-chunk policies), transforming policy actions through ``action_preparer`` if configured.
+1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage (for example ``num_envs=[32, 32]`` for two 32-env stages in one server) with a distinct ``seed_offset``.
+2. During rollout, ``EnvWorker`` resets and steps each environment (or calls ``chunk_step`` for action-chunk policies), running the environment's ``prepare_actions`` on the server right before stepping.
 3. Between rollout and actor updates, RLinf calls ``get_state`` and ``load_state`` when simulator offload is enabled.
 
 Register and Run Your Env
@@ -282,22 +290,18 @@ Choose the registration level that matches how you use RLinf:
 Out-of-Tree Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Decorate your class with ``@register_env``: use ``mode="session"`` for single-instance tasks and ``mode="vector"`` for batched simulators, with ``sandbox`` setting the default isolation backend (see :doc:`../concepts/env_server` and :doc:`../guides/env_server`):
+Decorate your class with ``@register_env``: use ``EnvMode.SESSION`` for single-instance tasks and ``EnvMode.VECTOR`` for batched simulators, with ``sandbox`` setting the default isolation backend (see :doc:`../concepts/env_server` and :doc:`../guides/env_server`):
 
 .. code-block:: python
 
-   from rlinf.envs import register_env
+   from rlinf.envs import EnvMode, register_env
 
 
-   @register_env("grid_goal", mode="session", sandbox="venv")
+   @register_env("grid_goal", mode=EnvMode.SESSION, sandbox="venv")
    class GridGoalEnv(Env):
        ...
 
-   @register_env(
-       "point_reach",
-       mode="vector",
-       action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
-   )
+   @register_env("point_reach", mode=EnvMode.VECTOR)
    class PointReachEnv(VectorEnv):
        ...
 
@@ -320,16 +324,23 @@ Because Ray workers start in separate processes, expose the registration using o
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py``. Use ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
+For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy loader method and ``EnvManifest`` entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import with ``LazyEnvLoader`` so optional simulator packages are imported only when selected, while keeping full IDE navigation and static type checking:
 
 .. code-block:: python
 
    # rlinf/envs/builtins.py
-   BUILTIN_ENV_MANIFESTS["point_reach"] = EnvManifest.embodied(
+   class BuiltinEnvCatalog:
+       @staticmethod
+       def load_point_reach(_env_cfg=None):
+           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+           return PointReachEnv
+
+   # inside BuiltinEnvCatalog.build_manifests()
+   "point_reach": EnvManifest.embodied(
        "point_reach",
-       loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
-       action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
-   )
+       loader=LazyEnvLoader(cls.load_point_reach),
+   ),
 
 Config and Launch
 ~~~~~~~~~~~~~~~~~

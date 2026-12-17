@@ -158,7 +158,6 @@ jobs:
             embodied_all: &embodied_all
               - *shared
               - 'rlinf/envs/__init__.py'
-              - 'rlinf/envs/action_utils.py'
               - 'rlinf/envs/builtins.py'
               - 'rlinf/envs/env.py'
               - 'rlinf/envs/install/**'

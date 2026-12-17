@@ -36,7 +36,7 @@ from typing import Any
 from rlinf.cli.launcher import VenvResolver
 
 from ..env import ShardConfig
-from ..install.manifest import EnvManifest
+from ..install.manifest import EnvManifest, LazyEnvLoader
 from ..sandbox import SandboxRegistry, VenvSandbox
 from .inspector import _EnvInspector
 
@@ -59,8 +59,20 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
 def serialize_manifest_for_remote(
     manifest: EnvManifest, *, context: str
 ) -> dict[str, Any]:
-    """Serialize ``manifest`` with any callable loader converted to ``module:qualname``."""
+    """Serialize ``manifest`` for subprocess or cluster worker startup."""
     loader_ref = manifest.loader
+    if isinstance(loader_ref, LazyEnvLoader):
+        fn = loader_ref.resolve
+        mod = getattr(fn, "__module__", None)
+        qual = getattr(fn, "__qualname__", None)
+        if mod and qual and "<locals>" not in qual:
+            data = manifest.to_dict()
+            data["loader"] = {"lazy_resolver": f"{mod}:{qual}"}
+            return data
+        raise ValueError(
+            f"{context} requires a top-level importable LazyEnvLoader resolver "
+            "(local closures cannot be imported across processes)."
+        )
     if callable(loader_ref) and not isinstance(loader_ref, str):
         mod = getattr(loader_ref, "__module__", None)
         qual = getattr(loader_ref, "__qualname__", None)
@@ -246,10 +258,15 @@ def _run_subprocess_server(spec_path: Path) -> int:
         worker_info = (
             argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
         )
+        raw_num_envs = spec["num_envs"]
+        num_envs: int | list[int] = (
+            [int(n) for n in raw_num_envs]
+            if isinstance(raw_num_envs, list)
+            else int(raw_num_envs)
+        )
         server = EnvServer.from_manifest(
             manifest,
-            num_envs=int(spec["num_envs"]),
-            num_slots=int(spec["num_slots"]),
+            num_envs=num_envs,
             host=str(spec["host"]),
             port=int(spec["port"]),
             sandbox=sandbox,
@@ -283,7 +300,7 @@ def _run_subprocess_server(spec_path: Path) -> int:
                 {
                     "url": server.url,
                     "pid": os.getpid(),
-                    "slots": server.slot_descriptors(),
+                    "envs": server.env_descriptors(),
                     "methods": sorted(server.allowed_methods),
                     "meta": dict(server.meta),
                 },
@@ -291,7 +308,7 @@ def _run_subprocess_server(spec_path: Path) -> int:
         if spec.get("announce_banner"):
             sys.stdout.write(
                 f"Serving env={server.name} (num_envs={server.num_envs}, "
-                f"num_slots={server.num_slots}, warm={server.warm_count}) "
+                f"instances={len(server)}, warm={server.warm_count}) "
                 f"at {server.url}\n"
             )
             sys.stdout.flush()

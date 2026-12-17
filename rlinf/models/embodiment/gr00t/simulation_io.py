@@ -98,7 +98,7 @@ def convert_to_libero_action_n1d6(
     """Convert GR00T N1.6 action chunk to a 7-dim Libero action array.
 
     Gripper normalization is NOT applied here; it is handled by the shared
-    ``prepare_actions_for_libero`` in ``rlinf.envs.action_utils``.
+    ``LiberoEnv.prepare_actions`` in ``rlinf.envs.sim.libero.libero_env``.
     """
     try:
         pos = action_chunk["end_effector_position"][:, :chunk_size]
@@ -142,7 +142,7 @@ def convert_to_libero_action_n1d7(
     """Convert GR00T N1.7 action chunk to a 7-dim Libero action array.
 
     Gripper normalization is NOT applied here; it is handled by the shared
-    ``prepare_actions_for_libero`` in ``rlinf.envs.action_utils``.
+    ``LiberoEnv.prepare_actions`` in ``rlinf.envs.sim.libero.libero_env``.
     """
     try:
         pos = action_chunk["end_effector_position"][:, :chunk_size]
@@ -173,7 +173,7 @@ def convert_to_libero_action_n1d7(
         else:
             raise KeyError(f"can not find Action Keys: {list(action_chunk.keys())}")
     # gripper conversion is handled by the shared
-    # ``prepare_actions_for_libero`` in ``rlinf.envs.action_utils``.
+    # ``LiberoEnv.prepare_actions`` in ``rlinf.envs.sim.libero.libero_env``.
 
     if action_array.shape[-1] != 7:
         raise ValueError(f"Expected 7-dim action, got {action_array.shape[-1]}")

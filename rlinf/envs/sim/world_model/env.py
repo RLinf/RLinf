@@ -22,7 +22,7 @@ generates the frames and loads the reward model that scores them.
 
 from __future__ import annotations
 
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import numpy as np
 import torch
@@ -30,6 +30,7 @@ import torch.nn.functional as F
 import torchvision.transforms as transforms
 
 from rlinf.data.datasets.world_model import NpyTrajectoryDatasetWrapper
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.world_model.backend import WorldModelBackend
 from rlinf.envs.sim.world_model.registry import get_backend, get_backend_name
 from rlinf.envs.utils import recursive_to_device
@@ -776,3 +777,19 @@ class WorldModelEnv:
             self.success_once = self.success_once.to(self.device)
             self.returns = self.returns.to(self.device)
         self._is_offloaded = False
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Adapt actions according to the wrapped world-model task type."""
+        from collections.abc import Mapping
+
+        wm_env_type = context.wm_env_type
+        if wm_env_type is None and isinstance(context.env_cfg, Mapping):
+            wm_env_type = context.env_cfg.get("wm_env_type")
+        if wm_env_type == "libero":
+            from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+            return LiberoEnv.prepare_actions(raw_chunk_actions, context)
+        if wm_env_type == "robotwin":
+            return context.to_numpy(raw_chunk_actions)
+        raise NotImplementedError(f"Env type {wm_env_type} not implemented")

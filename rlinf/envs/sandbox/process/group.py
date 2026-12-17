@@ -26,11 +26,26 @@ import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, ClassVar, Generic, Literal, TypeVar
+from enum import Enum
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 EnvT = TypeVar("EnvT")
-OffloadMode = Literal["none", "process_respawn"]
-StartMethod = Literal["spawn", "fork", "forkserver"]
+_ItemT = TypeVar("_ItemT")
+
+
+class OffloadMode(str, Enum):
+    """Offload strategy for :class:`ProcessEnvGroup` worker processes."""
+
+    NONE = "none"
+    PROCESS_RESPAWN = "process_respawn"
+
+
+class StartMethod(str, Enum):
+    """Multiprocessing start method for :class:`ProcessEnvGroup` workers."""
+
+    SPAWN = "spawn"
+    FORK = "fork"
+    FORKSERVER = "forkserver"
 
 
 class _CloudpickleBox:
@@ -69,25 +84,25 @@ class _CloudpickleBox:
 
 
 @dataclass(frozen=True)
-class _PerEnvArg:
+class _PerEnvArg(Generic[_ItemT]):
     """Marker wrapping per-worker argument values scattered 1-to-1 by :class:`ProcessEnvGroup`."""
 
-    values: list[Any]
+    values: list[_ItemT]
 
     @classmethod
-    def wrap(cls, values: Iterable[Any]) -> _PerEnvArg:
+    def wrap(cls, values: Iterable[_ItemT] | _PerEnvArg[_ItemT]) -> _PerEnvArg[_ItemT]:
         """Validate and wrap an ordered sequence for 1-to-1 worker scattering."""
         if isinstance(values, (str, bytes, bytearray)):
             raise TypeError(
                 "per_env() expects a sequence of per-worker items, not a bare "
                 f"{type(values).__name__}."
             )
-        if isinstance(values, cls):
-            return values
+        if isinstance(values, _PerEnvArg):
+            return cls(list(values.values))
         return cls(list(values))
 
 
-def per_env(values: Iterable[Any]) -> _PerEnvArg:
+def per_env(values: Iterable[_ItemT] | _PerEnvArg[_ItemT]) -> _PerEnvArg[_ItemT]:
     """Mark an argument sequence to be scattered one item per targeted worker.
 
     Args:
@@ -360,8 +375,8 @@ class ProcessEnvGroup(Generic[EnvT]):
         env_fns: Sequence[Callable[[], EnvT]],
         *,
         in_process: bool = False,
-        offload: OffloadMode = "none",
-        start_method: StartMethod | None = None,
+        offload: OffloadMode | str = OffloadMode.NONE,
+        start_method: StartMethod | str | None = None,
         rpc_timeout_s: float | None = None,
         daemon: bool = True,
     ) -> None:
@@ -373,15 +388,28 @@ class ProcessEnvGroup(Generic[EnvT]):
                 raise TypeError(
                     f"Expected callable factory at env_fns[{idx}], got {type(fn).__name__}."
                 )
-        if offload not in ("none", "process_respawn"):
-            raise ValueError(
-                f"Expected offload in ('none', 'process_respawn'), got {offload!r}."
+        try:
+            resolved_offload = (
+                offload if isinstance(offload, OffloadMode) else OffloadMode(offload)
             )
-        resolved_start = start_method or "spawn"
-        if resolved_start not in ("spawn", "fork", "forkserver"):
+        except ValueError as exc:
             raise ValueError(
-                f"Expected start_method in ('spawn', 'fork', 'forkserver'), got {resolved_start!r}."
+                f"Expected offload in ({OffloadMode.NONE.value!r}, "
+                f"{OffloadMode.PROCESS_RESPAWN.value!r}), got {offload!r}."
+            ) from exc
+        raw_start = start_method if start_method is not None else StartMethod.SPAWN
+        try:
+            resolved_start = (
+                raw_start
+                if isinstance(raw_start, StartMethod)
+                else StartMethod(raw_start)
             )
+        except ValueError as exc:
+            raise ValueError(
+                f"Expected start_method in ({StartMethod.SPAWN.value!r}, "
+                f"{StartMethod.FORK.value!r}, {StartMethod.FORKSERVER.value!r}), "
+                f"got {raw_start!r}."
+            ) from exc
         if rpc_timeout_s is not None and float(rpc_timeout_s) <= 0:
             raise ValueError(
                 f"Expected rpc_timeout_s > 0 or None, got {rpc_timeout_s!r}."
@@ -389,7 +417,7 @@ class ProcessEnvGroup(Generic[EnvT]):
 
         self._env_fns: tuple[Callable[[], EnvT], ...] = tuple(factories)
         self._in_process: bool = bool(in_process)
-        self._offload: OffloadMode = offload
+        self._offload: OffloadMode = resolved_offload
         self._start_method: StartMethod = resolved_start
         self._rpc_timeout_s: float | None = (
             float(rpc_timeout_s) if rpc_timeout_s is not None else None
@@ -450,12 +478,19 @@ class ProcessEnvGroup(Generic[EnvT]):
             raise IndexError(f"Worker index {index} out of range for group size {n}.")
         return idx
 
-    def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
-        return _WorkerProxy(self, self._normalize_index(index))
+    if TYPE_CHECKING:
 
-    def on(self, ids: int | Iterable[int]) -> _GroupSubset[EnvT]:
+        def __getitem__(self, index: int) -> EnvT: ...
+    else:
+
+        def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
+            return _WorkerProxy(self, self._normalize_index(index))
+
+    def on(self, ids: int | numbers.Integral | Iterable[int]) -> _GroupSubset[EnvT]:
         """Return a view targeting only the worker indices in ``ids``."""
-        if isinstance(ids, numbers.Integral) and not isinstance(ids, bool):
+        if isinstance(ids, bool):
+            raise TypeError(f"Expected int or iterable of worker indices, got {ids!r}.")
+        if isinstance(ids, (int, numbers.Integral)):
             normalized = [self._normalize_index(int(ids))]
         else:
             normalized = [self._normalize_index(i) for i in ids]
@@ -537,6 +572,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                         f"ProcessEnvGroup worker {first_idx} timed out waiting for __init__()."
                     )
                 for conn in ready:
+                    assert isinstance(conn, _mp_conn.Connection)
                     idx, proc = pending.pop(conn)
                     try:
                         status, payload = conn.recv()
@@ -752,6 +788,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                         fault_reason = f"timed out waiting for {method_name}()"
                         break
                     for conn in ready:
+                        assert isinstance(conn, _mp_conn.Connection)
                         pos, idx, proc = pending.pop(conn)
                         try:
                             tag, payload = conn.recv()

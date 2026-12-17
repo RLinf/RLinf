@@ -20,6 +20,8 @@ import gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
+
 __all__ = ["FrankaSimEnv"]
 
 
@@ -720,3 +722,15 @@ class FrankaSimEnv(gym.Env):
     def sample_action_space(self) -> torch.Tensor:
         a = self.action_space.sample()
         return torch.from_numpy(np.asarray(a, dtype=np.float32)).to(self.device)
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Adapt policy action chunks for MuJoCo FrankaSim environments."""
+        raw = context.to_numpy(raw_chunk_actions)
+        if raw.shape[-1] >= 7:
+            chunk_actions = np.concatenate([raw[..., :3], raw[..., 6:7]], axis=-1)
+        else:
+            chunk_actions = raw[..., :4]
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.clip(chunk_actions[..., -1], -1.0, 1.0)
+        return chunk_actions

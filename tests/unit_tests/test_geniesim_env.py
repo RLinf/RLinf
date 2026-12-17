@@ -23,8 +23,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from rlinf.envs import EnvRegistry
-from rlinf.envs.action_utils import prepare_actions
+from rlinf.envs import ActionContext, EnvRegistry
 from rlinf.envs.sim.geniesim import geniesim_env
 from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv, wrap_geniesim_observation
 from rlinf.envs.sim.geniesim.resolvers import (
@@ -276,7 +275,7 @@ def test_registration_and_observation_action_contract():
     assert obs["task_descriptions"] == ["pick a block", "pick a block"]
 
     actions = np.zeros((2, 3, 16), dtype=np.float64)
-    assert prepare_actions(actions, "geniesim", "openpi", 3, 16) is actions
+    assert ActionContext.to_numpy(actions) is actions
 
 
 def test_reset_and_action_chunk_match_env_worker_contract(simulator):

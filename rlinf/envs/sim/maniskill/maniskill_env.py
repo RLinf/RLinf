@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Optional, OrderedDict, Union
+from typing import Any, Optional, OrderedDict, Union
 
 import gymnasium as gym
 import numpy as np
@@ -25,6 +25,7 @@ from mani_skill.utils.visualization.misc import put_info_on_image, tile_images
 from omegaconf import open_dict
 from omegaconf.omegaconf import OmegaConf
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.maniskill.utils import allow_pci_render_backend
 
 __all__ = ["ManiskillEnv"]
@@ -440,3 +441,33 @@ class ManiskillEnv(gym.Env):
 
     def sample_action_space(self):
         return self.env.action_space.sample()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> Any:
+        """Convert policy output action chunks into ManiSkill's 7-D control format."""
+        raw = context.to_numpy(raw_chunk_actions)
+        policy = context.policy or "widowx_bridge"
+        if "panda" in policy:
+            return raw
+        reshaped = raw.reshape(-1, context.action_dim)
+        batch_size = reshaped.shape[0]
+        raw_actions = {
+            "world_vector": np.array(reshaped[:, :3]),
+            "rotation_delta": np.array(reshaped[:, 3:6]),
+            "open_gripper": np.array(reshaped[:, 6:7]),
+        }
+        actions = {
+            "world_vector": raw_actions["world_vector"] * context.action_scale,
+            "rot_axangle": raw_actions["rotation_delta"] * context.action_scale,
+        }
+        if policy == "google_robot":
+            raise NotImplementedError
+        elif policy in ("widowx_bridge", "panda_wristcam"):
+            actions["gripper"] = 2.0 * (raw_actions["open_gripper"] > 0.5) - 1.0
+        actions["terminate_episode"] = np.array([0.0] * batch_size).reshape(-1, 1)
+        tensors = {k: torch.tensor(v, dtype=torch.float32) for k, v in actions.items()}
+        cat = torch.cat(
+            [tensors["world_vector"], tensors["rot_axangle"], tensors["gripper"]],
+            dim=1,
+        )
+        return cat.reshape(-1, context.num_action_chunks, context.action_dim)

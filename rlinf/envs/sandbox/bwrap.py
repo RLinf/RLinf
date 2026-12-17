@@ -26,6 +26,7 @@ from ..install.manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
@@ -98,7 +99,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         bwrap_bin = shutil.which("bwrap")
         if bwrap_bin is None:
             return SandboxCapabilities(
-                isolation="os",
+                isolation=IsolationLevel.OS,
                 supports_fork=True,
                 available=False,
                 reason="`bwrap` binary not found in PATH",
@@ -120,13 +121,13 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout).strip()
             return SandboxCapabilities(
-                isolation="os",
+                isolation=IsolationLevel.OS,
                 supports_fork=True,
                 available=False,
                 reason=f"bwrap namespace check failed: {err}",
             )
         return SandboxCapabilities(
-            isolation="os",
+            isolation=IsolationLevel.OS,
             supports_fork=True,
             available=True,
         )

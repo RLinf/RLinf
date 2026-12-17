@@ -28,7 +28,7 @@
    * - :doc:`HTTP 高性能传输 <../http_transport>`
      - 对外暴露普通 HTTP 接口，RLinf 客户端自动切换到共享内存、TCP、IPC 或 CCL 传输。
    * - :doc:`环境服务与沙箱 <../env_server>`
-     - 统一客户端-服务端环境运行时、多槽位显存共享与纯 Python 沙箱隔离。
+     - 统一客户端-服务端环境运行时、多实例显存共享与纯 Python 沙箱隔离。
 
 .. toctree::
    :hidden:

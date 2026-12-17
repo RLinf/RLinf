@@ -56,6 +56,7 @@ Subclass ``LocalWorkspaceSandbox`` when your backend runs on the local host and 
 
    from rlinf.envs.sandbox import (
        ExecResult,
+       IsolationLevel,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
        SandboxRegistry,
@@ -68,7 +69,9 @@ Subclass ``LocalWorkspaceSandbox`` when your backend runs on the local host and 
 
        @classmethod
        def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+           return SandboxCapabilities(
+               isolation=IsolationLevel.NONE, supports_fork=True, available=True
+           )
 
        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
            if not self.is_alive:
@@ -79,9 +82,9 @@ Subclass ``LocalWorkspaceSandbox`` when your backend runs on the local host and 
 Call Flow
 ---------
 
-1. Before starting any environment slot, RLinf calls ``probe()`` to confirm host support.
+1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support.
 2. ``EnvServer`` launches warm standby or per-lease instances via ``start(manifest, lease)``.
-3. Client calls to ``exec``, ``put_file``, ``get_file``, and ``fork`` run against the slot's bound sandbox.
+3. Client calls to ``exec``, ``put_file``, ``get_file``, and ``fork`` run against the instance's bound sandbox.
 4. When a lease ends or the server exits, ``EnvServer`` resets healthy sandboxes for reuse or closes them.
 
 Register and Configure
@@ -113,6 +116,7 @@ Run this standalone Python command on CPU (no GPU, PyTorch, or Ray required) to 
    import asyncio
    from rlinf.envs.sandbox import (
        ExecResult,
+       IsolationLevel,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
        SandboxRegistry,
@@ -123,7 +127,7 @@ Run this standalone Python command on CPU (no GPU, PyTorch, or Ray required) to 
        name = "echo_sandbox"
        @classmethod
        def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+           return SandboxCapabilities(isolation=IsolationLevel.NONE, supports_fork=True, available=True)
        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
            if not self.is_alive:
                raise RuntimeError("EchoSandbox is not running.")

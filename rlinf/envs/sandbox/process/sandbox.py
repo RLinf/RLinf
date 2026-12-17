@@ -27,6 +27,7 @@ from ..base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
@@ -44,35 +45,48 @@ class ProcessSandbox(LocalWorkspaceSandbox):
     def __init__(
         self,
         *,
-        start_method: StartMethod = "spawn",
-        offload: OffloadMode = "none",
+        start_method: StartMethod | str = StartMethod.SPAWN,
+        offload: OffloadMode | str = OffloadMode.NONE,
         env_vars: Mapping[str, str] | None = None,
         warm_size: int | None = None,
     ) -> None:
         super().__init__(env_vars=env_vars, warm_size=warm_size)
-        if start_method not in ("spawn", "fork", "forkserver"):
-            raise ValueError(
-                f"Expected start_method in ('spawn', 'fork', 'forkserver'), got {start_method!r}."
+        try:
+            resolved_start = (
+                start_method
+                if isinstance(start_method, StartMethod)
+                else StartMethod(start_method)
             )
-        if offload not in ("none", "process_respawn"):
+        except ValueError as exc:
             raise ValueError(
-                f"Expected offload in ('none', 'process_respawn'), got {offload!r}."
+                f"Expected start_method in ({StartMethod.SPAWN.value!r}, "
+                f"{StartMethod.FORK.value!r}, {StartMethod.FORKSERVER.value!r}), "
+                f"got {start_method!r}."
+            ) from exc
+        try:
+            resolved_offload = (
+                offload if isinstance(offload, OffloadMode) else OffloadMode(offload)
             )
-        self.start_method: StartMethod = start_method
-        self.offload: OffloadMode = offload
+        except ValueError as exc:
+            raise ValueError(
+                f"Expected offload in ({OffloadMode.NONE.value!r}, "
+                f"{OffloadMode.PROCESS_RESPAWN.value!r}), got {offload!r}."
+            ) from exc
+        self.start_method: StartMethod = resolved_start
+        self.offload: OffloadMode = resolved_offload
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
-        if self.start_method != "spawn":
-            data["start_method"] = self.start_method
-        if self.offload != "none":
-            data["offload"] = self.offload
+        if self.start_method != StartMethod.SPAWN:
+            data["start_method"] = self.start_method.value
+        if self.offload != OffloadMode.NONE:
+            data["offload"] = self.offload.value
         return data
 
     @classmethod
     def probe(cls) -> SandboxCapabilities:
         return SandboxCapabilities(
-            isolation="none",
+            isolation=IsolationLevel.NONE,
             supports_snapshot=False,
             supports_fork=True,
             supports_pause=False,

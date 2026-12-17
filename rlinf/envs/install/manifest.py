@@ -18,14 +18,28 @@ from __future__ import annotations
 
 import importlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
 import yaml
 
-EnvMode = Literal["vector", "session"]
+from ..env import EnvMode
+
+
+@dataclass(frozen=True)
+class LazyEnvLoader:
+    """Explicit lazy environment class loader ``(env_cfg) -> env_cls``.
+
+    Keeps optional simulator imports lazy in Python without using opaque
+    ``"module.path:Attr"`` strings.
+    """
+
+    resolve: Callable[[Any], type[Any]]
+
+
+EnvLoaderRef = type[Any] | LazyEnvLoader | Callable[..., Any] | str
 
 
 @dataclass(frozen=True)
@@ -74,7 +88,7 @@ class ResourceSpec:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> ResourceSpec:
+    def from_dict(cls, data: Mapping[str, Any] | None) -> ResourceSpec:
         """Construct a :class:`ResourceSpec` from a dictionary."""
         if not data:
             return cls()
@@ -90,21 +104,15 @@ class ResourceSpec:
 
 @dataclass(frozen=True)
 class EnvManifest:
-    """Declarative specification for an embodied simulator or agentic sandbox.
+    """Install and runtime manifest for an embodied simulator or agentic sandbox.
 
     Attributes:
         name: Unique environment name (e.g. ``"maniskill"``, ``"swe_bench"``).
-        mode: Native interaction style (``"vector"`` or ``"session"``).
+        mode: Native interaction style (:attr:`EnvMode.VECTOR` or :attr:`EnvMode.SESSION`).
         sandbox: Default sandbox type name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
             ``"container"``).
-        loader: Python class/factory or ``"module.path:Attr"`` import target.
-        class_resolver: Optional config-aware resolver ``(env_cfg) -> env_cls``
-            (or ``"module.path:fn"``) when the concrete class depends on config.
-        action_preparer: Optional callable or ``"module.path:fn"`` formatting policy actions.
-        config_hook: Optional config validation/derivation hook or ``"module.path:fn"``.
-        supports_offload: Whether ``enable_offload: true`` is supported for this env.
-        skip_intermediate_renders_default: Default ``skip_intermediate_renders`` value
-            for simulators that support skipping intermediate camera renders, or ``None``.
+        loader: Python class, :class:`LazyEnvLoader`, callable factory, or
+            ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
         image: OCI container image or VM artifact reference.
         command: Optional default command executed inside a sandbox.
@@ -121,14 +129,9 @@ class EnvManifest:
     )
 
     name: str
-    mode: EnvMode = "session"
+    mode: EnvMode = EnvMode.SESSION
     sandbox: str = "venv"
-    loader: str | Callable[..., Any] | None = None
-    class_resolver: str | Callable[[Any], Any] | None = None
-    action_preparer: str | Callable[..., Any] | None = None
-    config_hook: str | Callable[..., None] | None = None
-    supports_offload: bool = True
-    skip_intermediate_renders_default: bool | None = None
+    loader: EnvLoaderRef | None = None
     physical: bool = False
     image: str | None = None
     command: tuple[str, ...] = ()
@@ -151,10 +154,16 @@ class EnvManifest:
 
     def __post_init__(self) -> None:
         self.validate_safe_name(self.name, field_name="EnvManifest.name")
-        if self.mode not in ("vector", "session"):
-            raise ValueError(
-                f"Expected EnvManifest.mode in ('vector', 'session'), got {self.mode!r}."
+        try:
+            coerced_mode = (
+                self.mode if isinstance(self.mode, EnvMode) else EnvMode(self.mode)
             )
+        except ValueError as exc:
+            raise ValueError(
+                f"Expected EnvManifest.mode in ({EnvMode.VECTOR.value!r}, "
+                f"{EnvMode.SESSION.value!r}), got {self.mode!r}."
+            ) from exc
+        object.__setattr__(self, "mode", coerced_mode)
         if not self.sandbox or not self.sandbox.strip():
             raise ValueError("EnvManifest.sandbox must be a non-empty string.")
         if not isinstance(self.network, bool):
@@ -163,68 +172,25 @@ class EnvManifest:
                 f"{type(self.network).__name__} ({self.network!r})."
             )
 
-    def resolve_loader(self) -> Any:
-        """Import and return the Python class or factory referenced by ``loader``."""
-        return self._resolve_callable_ref(self.loader, field_name="EnvManifest.loader")
-
-    def resolve_env_cls(self, env_cfg: Any = None) -> Any:
-        """Resolve the environment class or factory, using ``class_resolver`` if set."""
-        if self.class_resolver is not None:
-            resolver = self._resolve_callable_ref(
-                self.class_resolver, field_name="EnvManifest.class_resolver"
-            )
-            return resolver(env_cfg)
-        if self.loader is not None:
-            return self.resolve_loader()
-        raise NotImplementedError(
-            f"Environment {self.name!r} has neither a loader nor a class_resolver."
-        )
-
-    def resolve_action_preparer(self) -> Any:
-        """Import and return the callable referenced by ``action_preparer``, if set."""
-        return self._resolve_callable_ref(
-            self.action_preparer, field_name="EnvManifest.action_preparer"
-        )
-
-    def resolve_config_hook(self) -> Any:
-        """Import and return the config hook referenced by ``config_hook``, if set."""
-        return self._resolve_callable_ref(
-            self.config_hook, field_name="EnvManifest.config_hook"
-        )
-
     @classmethod
     def embodied(
         cls,
         name: str,
         *,
-        loader: str | Callable[..., Any] | None = None,
-        class_resolver: str | Callable[[Any], Any] | None = None,
-        action_preparer: str | Callable[..., Any] | None = None,
-        config_hook: str | Callable[..., None] | None = None,
-        supports_offload: bool = True,
-        skip_intermediate_renders_default: bool | None = None,
+        loader: EnvLoaderRef | None = None,
         physical: bool = False,
     ) -> EnvManifest:
         """Build a manifest for a vectorized embodied simulator or real-world env."""
         return cls(
             name=name,
-            mode="vector",
+            mode=EnvMode.VECTOR,
             sandbox="venv",
             loader=loader,
-            class_resolver=class_resolver,
-            action_preparer=action_preparer,
-            config_hook=config_hook,
-            supports_offload=supports_offload,
-            skip_intermediate_renders_default=skip_intermediate_renders_default,
             physical=physical,
         )
 
     @staticmethod
-    def _resolve_callable_ref(
-        ref: str | Callable[..., Any] | None, *, field_name: str
-    ) -> Any:
-        if ref is None or callable(ref):
-            return ref
+    def _import_target(ref: str, *, field_name: str) -> Any:
         if ":" not in ref:
             raise ValueError(
                 f"Expected {field_name} as 'module.path:attr', got {ref!r}."
@@ -235,11 +201,30 @@ class EnvManifest:
             obj = getattr(obj, part)
         return obj
 
+    def resolve_loader(self) -> Any:
+        """Return the raw Python class, factory, or :class:`LazyEnvLoader`."""
+        if self.loader is None:
+            return None
+        if isinstance(self.loader, str):
+            return self._import_target(self.loader, field_name="EnvManifest.loader")
+        return self.loader
+
+    def resolve_env_cls(self, env_cfg: Any = None) -> type[Any] | Callable[..., Any]:
+        """Resolve the concrete environment class or instance factory."""
+        loaded = self.resolve_loader()
+        if loaded is None:
+            raise NotImplementedError(
+                f"Environment {self.name!r} has no loader configured."
+            )
+        if isinstance(loaded, LazyEnvLoader):
+            return loaded.resolve(env_cfg)
+        return loaded
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize declarative fields to a JSON/YAML-compatible dict."""
         data: dict[str, Any] = {
             "name": self.name,
-            "mode": self.mode,
+            "mode": self.mode.value,
             "sandbox": self.sandbox,
             "image": self.image,
             "command": list(self.command),
@@ -252,38 +237,33 @@ class EnvManifest:
         }
         if isinstance(self.loader, str):
             data["loader"] = self.loader
-        if isinstance(self.class_resolver, str):
-            data["class_resolver"] = self.class_resolver
-        if isinstance(self.action_preparer, str):
-            data["action_preparer"] = self.action_preparer
-        if isinstance(self.config_hook, str):
-            data["config_hook"] = self.config_hook
-        if not self.supports_offload:
-            data["supports_offload"] = False
-        if self.skip_intermediate_renders_default is not None:
-            data["skip_intermediate_renders_default"] = (
-                self.skip_intermediate_renders_default
-            )
         if self.physical:
             data["physical"] = True
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> EnvManifest:
+    def from_dict(cls, data: Mapping[str, Any]) -> EnvManifest:
         """Build an :class:`EnvManifest` from a dictionary (e.g. parsed YAML)."""
-        raw_skip = data.get("skip_intermediate_renders_default")
+        raw_loader = data.get("loader")
+        loader: EnvLoaderRef | None
+        if isinstance(raw_loader, Mapping):
+            if "lazy_resolver" not in raw_loader:
+                raise ValueError(
+                    f"Expected EnvManifest.loader mapping to contain 'lazy_resolver', "
+                    f"got keys {sorted(raw_loader)}."
+                )
+            resolver_fn = cls._import_target(
+                str(raw_loader["lazy_resolver"]),
+                field_name="EnvManifest.loader.lazy_resolver",
+            )
+            loader = LazyEnvLoader(resolver_fn)
+        else:
+            loader = raw_loader
         return cls(
             name=str(data["name"]),
-            mode=data.get("mode", "session"),
+            mode=EnvMode(data.get("mode", EnvMode.SESSION.value)),
             sandbox=str(data.get("sandbox", "venv")),
-            loader=data.get("loader"),
-            class_resolver=data.get("class_resolver"),
-            action_preparer=data.get("action_preparer"),
-            config_hook=data.get("config_hook"),
-            supports_offload=bool(data.get("supports_offload", True)),
-            skip_intermediate_renders_default=(
-                bool(raw_skip) if raw_skip is not None else None
-            ),
+            loader=loader,
             physical=bool(data.get("physical", False)),
             image=data.get("image"),
             command=tuple(data.get("command", ())),

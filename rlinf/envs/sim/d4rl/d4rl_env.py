@@ -22,6 +22,7 @@ import gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 
 __all__ = ["D4RLEnv"]
@@ -616,3 +617,12 @@ class D4RLEnv(gym.Env):
         infos["_final_observation"] = dones
         infos["_elapsed_steps"] = dones
         return obs, infos
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Slice policy action chunks to D4RL ``action_dim`` and clip for OpenPI."""
+        raw = np.asarray(context.to_numpy(raw_chunk_actions), dtype=np.float32)
+        chunk_actions = raw[..., : context.action_dim].copy()
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.clip(chunk_actions[..., -1], -1.0, 1.0)
+        return chunk_actions

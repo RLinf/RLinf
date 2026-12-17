@@ -25,6 +25,7 @@ from ..install.manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
@@ -104,7 +105,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
             reasons.append(kernel_reason)
         available = nono_bin is not None and kernel_ok
         return SandboxCapabilities(
-            isolation="os",
+            isolation=IsolationLevel.OS,
             supports_snapshot=False,
             supports_fork=True,
             supports_pause=False,

@@ -123,17 +123,27 @@ def test_unified_env_registry_builtins_actions_and_hooks():
 
     import yaml
 
-    from rlinf.envs import EnvRegistry, register_env
-    from rlinf.envs.action_utils import prepare_actions
+    from rlinf.envs import (
+        ActionContext,
+        EnvMode,
+        EnvRegistry,
+        LazyEnvLoader,
+        VectorEnv,
+        register_env,
+    )
     from rlinf.envs.builtins import BUILTIN_ENV_MANIFESTS
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+    from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
 
-    # Every built-in manifest resolves lazily through EnvRegistry.
+    # Every built-in manifest resolves lazily through EnvRegistry with zero string loaders.
     assert len(BUILTIN_ENV_MANIFESTS) >= 29
     for name, expected in BUILTIN_ENV_MANIFESTS.items():
         manifest = EnvRegistry.get(name)
         assert manifest == expected
-        if manifest.mode == "vector":
-            assert manifest.loader is not None or manifest.class_resolver is not None
+        assert not isinstance(manifest.loader, str)
+        if manifest.mode is EnvMode.VECTOR:
+            assert isinstance(manifest.loader, LazyEnvLoader)
 
     # Canonical names resolve cleanly; retired aliases are rejected.
     real_manifest = EnvRegistry.get("real")
@@ -144,13 +154,22 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     with pytest.raises(KeyError):
         EnvRegistry.get("wan_wm")
 
-    assert EnvRegistry.get("robodojo").supports_offload is False
-    assert EnvRegistry.get("robolab").supports_offload is False
-    assert EnvRegistry.get("robotwin").skip_intermediate_renders_default is True
-    assert EnvRegistry.get("libero").skip_intermediate_renders_default is False
-    assert EnvRegistry.get("behavior").skip_intermediate_renders_default is False
+    assert EnvRegistry.get_config_policy("robodojo").supports_offload is False
+    assert EnvRegistry.get_config_policy("robolab").supports_offload is False
+    assert (
+        EnvRegistry.get_config_policy("robotwin").skip_intermediate_renders_default
+        is True
+    )
+    assert (
+        EnvRegistry.get_config_policy("libero").skip_intermediate_renders_default
+        is False
+    )
+    assert (
+        EnvRegistry.get_config_policy("behavior").skip_intermediate_renders_default
+        is False
+    )
 
-    # Config hooks derive defaults cleanly for dict configs (from_yaml path).
+    # Config policies derive defaults cleanly for dict configs (from_yaml path).
     ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
     resolve_embodied_env_defaults(
         "maniskill",
@@ -167,48 +186,53 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             "behavior", {"base_config_name": "wrong_robot"}, {}, mode="train"
         )
 
-    # prepare_actions dispatches through EnvRegistry for built-ins and custom envs.
+    # Action preparation lives on each simulator env class via prepare_actions(raw, context).
     raw = np.array([[[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.8]]], dtype=np.float32)
-    libero_act = prepare_actions(
-        raw.copy(), "libero", "openvla", num_action_chunks=1, action_dim=7
+    libero_act = LiberoEnv.prepare_actions(
+        raw.copy(),
+        ActionContext(model_type="openvla", num_action_chunks=1, action_dim=7),
     )
     assert libero_act[0, 0, -1] == pytest.approx(-1.0)
 
-    robolab_act = prepare_actions(
-        raw.copy(), "robolab", "openpi", num_action_chunks=1, action_dim=7
+    robolab_act = RoboLabEnv.prepare_actions(
+        raw.copy(),
+        ActionContext(model_type="openpi", num_action_chunks=1, action_dim=7),
     )
     assert robolab_act[0, 0, -1] == pytest.approx(1.0)
 
-    wm_act = prepare_actions(
+    wm_act = WorldModelEnv.prepare_actions(
         raw.copy(),
-        "world_model",
-        "openvla",
-        num_action_chunks=1,
-        action_dim=7,
-        wm_env_type="libero",
+        ActionContext(
+            model_type="openvla",
+            num_action_chunks=1,
+            action_dim=7,
+            wm_env_type="libero",
+        ),
     )
     assert wm_act[0, 0, -1] == pytest.approx(-1.0)
 
     @register_env(
         "unit_registry_action_env",
-        mode="vector",
-        action_preparer=lambda *, raw_chunk_actions, **_: raw_chunk_actions * 2.0,
+        mode=EnvMode.VECTOR,
         override=True,
     )
-    class _DummyRegisteredEnv:
-        pass
+    class _DummyRegisteredEnv(VectorEnv):
+        def reset(self, *, seed=None, options=None, env_ids=None):
+            return {}, {}
+
+        def step(self, actions):
+            return {}, 0.0, False, False, {}
+
+        @staticmethod
+        def prepare_actions(raw_chunk_actions, context):
+            return raw_chunk_actions * 2.0
 
     try:
-        assert (
-            EnvRegistry.get("unit_registry_action_env").resolve_env_cls()
-            is _DummyRegisteredEnv
-        )
-        doubled = prepare_actions(
+        resolved_cls = EnvRegistry.get("unit_registry_action_env").resolve_env_cls()
+        assert resolved_cls is _DummyRegisteredEnv
+        doubled = resolved_cls.prepare_actions(
             raw.copy(),
-            "unit_registry_action_env",
-            "openpi",
-            num_action_chunks=1,
-            action_dim=7,
+            ActionContext(model_type="openpi", num_action_chunks=1, action_dim=7),
         )
         np.testing.assert_allclose(doubled, raw * 2.0)
     finally:
@@ -374,13 +398,17 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         return _resolve
 
     import rlinf.envs as envs_module
-    from rlinf.envs import EnvManifest, EnvRegistry
+    from rlinf.envs import EnvManifest, EnvMode, EnvRegistry, LazyEnvLoader
 
     for name in ("libero", "maniskill"):
         monkeypatch.setitem(
             EnvRegistry._MANIFESTS,
             name,
-            EnvManifest(name=name, mode="vector", class_resolver=_make_resolver(name)),
+            EnvManifest(
+                name=name,
+                mode=EnvMode.VECTOR,
+                loader=LazyEnvLoader(_make_resolver(name)),
+            ),
         )
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),

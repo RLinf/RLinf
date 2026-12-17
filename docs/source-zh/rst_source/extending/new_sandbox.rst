@@ -56,6 +56,7 @@
 
    from rlinf.envs.sandbox import (
        ExecResult,
+       IsolationLevel,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
        SandboxRegistry,
@@ -68,7 +69,9 @@
 
        @classmethod
        def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+           return SandboxCapabilities(
+               isolation=IsolationLevel.NONE, supports_fork=True, available=True
+           )
 
        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
            if not self.is_alive:
@@ -79,9 +82,9 @@
 调用流程
 --------
 
-1. 启动环境槽位前，RLinf 先调用 ``probe()`` 检查宿主机环境。
+1. 启动环境实例前，RLinf 先调用 ``probe()`` 检查宿主机环境。
 2. ``EnvServer`` 通过 ``start(manifest, lease)`` 拉起预热实例或按租约创建的新实例。
-3. 客户端上的 ``exec``、``put_file``、``get_file`` 与 ``fork`` 会直接操作对应槽位绑定的沙箱。
+3. 客户端上的 ``exec``、``put_file``、``get_file`` 与 ``fork`` 会直接操作对应实例绑定的沙箱。
 4. 租约释放或服务退出时，``EnvServer`` 重置健康实例以供复用，或调用 ``close()`` 清理资源。
 
 注册与配置
@@ -113,6 +116,7 @@
    import asyncio
    from rlinf.envs.sandbox import (
        ExecResult,
+       IsolationLevel,
        LocalWorkspaceSandbox,
        SandboxCapabilities,
        SandboxRegistry,
@@ -123,7 +127,7 @@
        name = "echo_sandbox"
        @classmethod
        def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+           return SandboxCapabilities(isolation=IsolationLevel.NONE, supports_fork=True, available=True)
        async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
            if not self.is_alive:
                raise RuntimeError("EchoSandbox is not running.")

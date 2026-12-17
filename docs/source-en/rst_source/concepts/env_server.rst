@@ -1,7 +1,7 @@
 Environment Server and Sandboxes
 ================================
 
-RLinf decouples environment execution from training through two layers: a client-server runtime built on :doc:`http_transport` and a pluggable sandbox layer. Together, they keep conflicting simulator dependencies out of the training environment, avoid rebuilding slow-starting simulators on every run, and isolate untrusted agent tasks. This page explains how environments are served and transported, how multiple slots share a GPU or span a cluster, what isolation levels the built-in sandboxes provide, and how leases coordinate rollouts with training updates.
+RLinf decouples environment execution from training through two layers: a client-server runtime built on :doc:`http_transport` and a pluggable sandbox layer. Together, they keep conflicting simulator dependencies out of the training environment, avoid rebuilding slow-starting simulators on every run, and isolate untrusted agent tasks. This page explains how environments are served and transported, how multiple instances share a GPU or span a cluster, what isolation levels the built-in sandboxes provide, and how leases coordinate rollouts with training updates.
 
 Client-Server Runtime
 ---------------------
@@ -12,19 +12,19 @@ The server builds directly on :doc:`http_transport`. When both client and server
 
 Standalone scripts can pass a Python environment class directly to start a local server, or launch an installed environment from an isolated installation directory. If the target environment uses a different Python interpreter, the server starts that interpreter directly and hands clients its address so the caller process never proxies traffic.
 
-Multi-Slot Hosting and Method Forwarding
-----------------------------------------
+Multi-Instance Hosting and Method Forwarding
+--------------------------------------------
 
 Embodied pipelines often run several simulator stages on one GPU (``pipeline_stage_num > 1``) or distribute environment shards across nodes. Spawning a separate process per stage duplicates CUDA contexts and GPU memory.
 
-A single server process therefore hosts multiple slots sharing one CUDA context, keeping video recording, action delay, and data collection beside the simulator. Across multiple nodes, a cluster server launches one shard per node behind a single head URL. Clients read the global slot map from the head once and then exchange tensors directly with the shard owning each slot, so the head node never sits on the data path.
+A single server process therefore hosts multiple environment instances sharing one CUDA context (for example ``num_envs=[32, 32]`` for two 32-env pipeline stages, totaling 64 parallel environments), keeping video recording, action delay, and data collection beside the simulator. Across multiple nodes, a cluster server launches one shard per node behind a single head URL. Clients read the global environment map from the head once and address each hosted instance via ``client[i]``, exchanging tensors directly with the shard owning that instance so the head node never sits on the data path.
 
-At startup, the server exposes all public methods of the hosted environment to clients. Callers invoke domain controls—such as changing reset states or updating sampling weights—as regular methods on the client, while the server rejects private methods starting with ``_``. Clients cache read-only metadata such as batch size and device on connect, so reading those attributes triggers no network call.
+At startup, the server exposes all public methods of the hosted environment to clients. Callers invoke domain controls—such as changing reset states or updating sampling weights—as regular methods on the client, while the server rejects private methods starting with ``_``. Clients cache read-only metadata such as environment count and device on connect, so reading those attributes triggers no network call.
 
 Sandbox Isolation Levels
 ------------------------
 
-Agent tasks and isolated simulators run inside pluggable sandboxes. Before launching any slot, RLinf checks host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing.
+Agent tasks and isolated simulators run inside pluggable sandboxes. Before launching any environment instance, RLinf checks host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing.
 
 .. list-table::
    :header-rows: 1
@@ -60,9 +60,9 @@ The container backend invokes ``docker`` or ``podman`` directly for command exec
 Leases and Training Lifecycle
 -----------------------------
 
-Each connected client holds a lease on its assigned slots. Allocation is atomic: if a request is rejected or the initial reset fails, every reserved slot is released before returning an error.
+Each connected client holds a lease on its assigned environment instances. Allocation is atomic: if a request is rejected or the initial reset fails, every reserved instance is released before returning an error.
 
-Clients send lightweight background heartbeats while active and release their lease immediately on close so resident servers stay ready for the next run. If a client crashes, the server reaps the lease once its timeout expires; for physical robot environments, the server puts the robot into a safe holding state before releasing the slot.
+Clients send lightweight background heartbeats while active and release their lease immediately on close so resident servers stay ready for the next run. If a client crashes, the server reaps the lease once its timeout expires; for physical robot environments, the server puts the robot into a safe holding state before releasing the instance.
 
 Four lifecycle operations coordinate environments with alternating rollout and parameter-update phases:
 

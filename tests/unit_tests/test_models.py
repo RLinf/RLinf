@@ -43,7 +43,8 @@ from rlinf.algorithms.losses import compute_ppo_critic_loss
 from rlinf.algorithms.prefix_off_policy import build_prefix_off_policy_algorithm
 from rlinf.algorithms.refl_scorers import build_refl_scorer, register_refl_scorer
 from rlinf.config import SupportedModel, validate_embodied_cfg
-from rlinf.envs.action_utils import prepare_actions
+from rlinf.envs import ActionContext
+from rlinf.envs.sim.libero.libero_env import LiberoEnv
 from rlinf.hybrid_engines.fsdp.utils import get_fsdp_wrap_policy
 from rlinf.models import get_model, register_model
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -1217,8 +1218,9 @@ def test_openwam_libero_action_adapter(shape):
         ],
         shape,
     ).copy()
-    converted = prepare_actions(
-        action, "libero", "openwam", num_action_chunks=3, action_dim=10
+    converted = LiberoEnv.prepare_actions(
+        action,
+        ActionContext(model_type="openwam", num_action_chunks=3, action_dim=10),
     )
     expected = np.broadcast_to([0.25, -0.1, 1, 0, 0, angle, -0.75], shape[:-1] + (7,))
     np.testing.assert_allclose(converted, expected, atol=1e-7)
@@ -1229,8 +1231,9 @@ def test_openwam_libero_action_adapter(shape):
 def test_openwam_libero_action_adapter_rejects_nonfinite_values(value):
     invalid = np.array([[value, 0, 0, 1, 0, 0, 0, 1, 0, 1]], dtype=np.float32)
     with pytest.raises(ValueError, match="non-finite"):
-        prepare_actions(
-            invalid, "libero", "openwam", num_action_chunks=1, action_dim=10
+        LiberoEnv.prepare_actions(
+            invalid,
+            ActionContext(model_type="openwam", num_action_chunks=1, action_dim=10),
         )
 
 
@@ -5429,7 +5432,10 @@ def test_openwam_libero_degenerate_rotation_keeps_orientation(bad_rotation):
     actions[..., 9] = 0.75
     actions[0, 0, 3:9] = [1, 0, 0, 0, 1, 0]
     actions[0, 1, 3:9] = bad_rotation
-    result = prepare_actions(actions, "libero", "openwam", 2, 10)
+    result = LiberoEnv.prepare_actions(
+        actions,
+        ActionContext(model_type="openwam", num_action_chunks=2, action_dim=10),
+    )
     expected = np.broadcast_to([0.1, -0.2, 0.3, 0, 0, 0, -0.75], (1, 2, 7))
     np.testing.assert_allclose(result, expected, atol=1e-6)
     assert np.isfinite(result).all()

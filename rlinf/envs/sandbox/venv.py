@@ -28,6 +28,7 @@ from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     LocalWorkspaceSandbox,
     SandboxCapabilities,
@@ -84,7 +85,7 @@ class VenvSandbox(LocalWorkspaceSandbox):
     @classmethod
     def probe(cls) -> SandboxCapabilities:
         return SandboxCapabilities(
-            isolation="none",
+            isolation=IsolationLevel.NONE,
             supports_snapshot=False,
             supports_fork=True,
             supports_pause=False,

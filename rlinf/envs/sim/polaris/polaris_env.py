@@ -14,11 +14,13 @@
 
 import os
 import sys
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.isaaclab.isaaclab_env import IsaaclabBaseEnv
 from rlinf.utils.logging import get_logger
 
@@ -346,3 +348,24 @@ class PolarisEnv(IsaaclabBaseEnv):
     @property
     def total_num_group_envs(self):
         return self.num_envs // self.cfg.group_size
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Adapt policy action chunks for Polaris environments."""
+        from rlinf.config import SupportedModel
+
+        raw = context.to_numpy(raw_chunk_actions)
+        chunk_actions = torch.from_numpy(raw) if isinstance(raw, np.ndarray) else raw
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = torch.sign(chunk_actions[..., -1]) * -1.0
+        elif context.is_openpi:
+            chunk_actions[..., -1] = torch.where(
+                chunk_actions[..., -1] > 0.5,
+                torch.ones_like(chunk_actions[..., -1]),
+                torch.zeros_like(chunk_actions[..., -1]),
+            )
+        return chunk_actions

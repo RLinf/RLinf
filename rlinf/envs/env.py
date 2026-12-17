@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight base contracts for single-instance and vectorized environments."""
+"""Lightweight base contracts, enums, and action context for RLinf environments."""
 
 from __future__ import annotations
 
@@ -23,12 +23,123 @@ import threading
 import types
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
 
 _logger = logging.getLogger(__name__)
+
+
+class EnvMode(str, Enum):
+    """Execution mode of an environment hosted by :class:`EnvServer`."""
+
+    VECTOR = "vector"
+    SESSION = "session"
+
+
+class EnvPhase(str, Enum):
+    """RL lifecycle phase signaled to :class:`EnvServer`."""
+
+    ROLLOUT = "rollout"
+    ACTOR_UPDATE = "actor_update"
+    EVAL = "eval"
+    IDLE = "idle"
+
+
+EnvConfigValidator = Callable[..., None]
+
+
+@dataclass(frozen=True)
+class EnvConfigPolicy:
+    """Embodied training-config rules for a registered environment.
+
+    Kept separate from :class:`EnvManifest` so install/runtime manifests stay
+    minimal and free of embodied-training hooks.
+    """
+
+    supports_offload: bool = True
+    skip_intermediate_renders_default: bool | None = None
+    validate: EnvConfigValidator | None = None
+
+
+@dataclass(frozen=True)
+class ActionContext:
+    """Policy metadata passed when adapting raw policy action chunks for an env."""
+
+    model_type: str
+    num_action_chunks: int
+    action_dim: int
+    action_scale: float = 1.0
+    policy: str | None = None
+    wm_env_type: str | None = None
+    env_cfg: Any = None
+
+    @property
+    def is_openpi(self) -> bool:
+        """Whether ``model_type`` is an OpenPI policy."""
+        return str(self.model_type) == "openpi"
+
+    @staticmethod
+    def to_numpy(raw_chunk_actions: Any) -> Any:
+        """Convert CPU/GPU PyTorch tensors (including bfloat16) to contiguous NumPy arrays."""
+        import sys
+
+        if "torch" in sys.modules:
+            torch = sys.modules["torch"]
+            if isinstance(raw_chunk_actions, torch.Tensor):
+                tensor = raw_chunk_actions.detach().cpu().contiguous()
+                if tensor.dtype == torch.bfloat16:
+                    tensor = tensor.float()
+                return tensor.numpy()
+        return raw_chunk_actions
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize transportable action metadata to a plain dictionary."""
+        return {
+            "model_type": str(self.model_type),
+            "num_action_chunks": int(self.num_action_chunks),
+            "action_dim": int(self.action_dim),
+            "action_scale": float(self.action_scale),
+            "policy": self.policy,
+            "wm_env_type": self.wm_env_type,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        env_cfg: Any = None,
+    ) -> ActionContext:
+        """Construct an :class:`ActionContext` from a serialized dictionary."""
+        return cls(
+            model_type=str(data["model_type"]),
+            num_action_chunks=int(data["num_action_chunks"]),
+            action_dim=int(data["action_dim"]),
+            action_scale=float(data.get("action_scale", 1.0)),
+            policy=data.get("policy"),
+            wm_env_type=data.get("wm_env_type"),
+            env_cfg=env_cfg,
+        )
+
+
+@dataclass(frozen=True)
+class ShardConfig:
+    """Shard placement and server-side wrapper metadata for distributed :class:`EnvServer`s."""
+
+    seed_offset: int = 0
+    total_num_processes: int = 1
+    worker_info: Any = None
+    wrapper_cfg: Mapping[str, Any] | None = None
+
+    def __post_init__(self) -> None:
+        if self.seed_offset < 0:
+            raise ValueError(f"Expected seed_offset >= 0, got {self.seed_offset}.")
+        if self.total_num_processes <= 0:
+            raise ValueError(
+                f"Expected total_num_processes > 0, got {self.total_num_processes}."
+            )
 
 
 class EnvExtensionLoader:
@@ -82,33 +193,6 @@ class EnvExtensionLoader:
                     raise
 
 
-class EnvPhase(str, Enum):
-    """RL lifecycle phase signaled to :class:`EnvServer`."""
-
-    ROLLOUT = "rollout"
-    ACTOR_UPDATE = "actor_update"
-    EVAL = "eval"
-    IDLE = "idle"
-
-
-@dataclass(frozen=True)
-class ShardConfig:
-    """Shard placement and server-side wrapper metadata for distributed :class:`EnvServer`s."""
-
-    seed_offset: int = 0
-    total_num_processes: int = 1
-    worker_info: Any = None
-    wrapper_cfg: Mapping[str, Any] | None = None
-
-    def __post_init__(self) -> None:
-        if self.seed_offset < 0:
-            raise ValueError(f"Expected seed_offset >= 0, got {self.seed_offset}.")
-        if self.total_num_processes <= 0:
-            raise ValueError(
-                f"Expected total_num_processes > 0, got {self.total_num_processes}."
-            )
-
-
 @dataclass(frozen=True)
 class EvalResult:
     """Structured grading output returned by :meth:`EnvClient.evaluate`."""
@@ -157,6 +241,11 @@ class Env(ABC):
     @abstractmethod
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Advance one step and return ``(obs, reward, terminated, truncated, info)``."""
+
+    def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
+        """Adapt raw policy action chunks into this environment's action format."""
+        del context
+        return raw_chunk_actions
 
     def hold(self) -> None:
         """Move a physical environment into a safe holding state on abort or fault."""

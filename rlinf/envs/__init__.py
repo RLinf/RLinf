@@ -26,15 +26,23 @@ from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
 install_robosuite_egl_device_shim()
 
 if TYPE_CHECKING:
-    from .env import Env, EnvPhase, EvalResult, ShardConfig
+    from .env import (
+        ActionContext,
+        Env,
+        EnvConfigPolicy,
+        EnvMode,
+        EnvPhase,
+        EvalResult,
+        ShardConfig,
+    )
     from .install import (
         EnvInstaller,
         EnvInstallPlan,
         EnvManifest,
-        EnvMode,
         EnvRegistryStore,
         HostFacts,
         InstalledEnvRecord,
+        LazyEnvLoader,
         ResourceSpec,
         VerifyReport,
     )
@@ -48,16 +56,19 @@ if TYPE_CHECKING:
         LeaseSpec,
         LocalWorkspaceSandbox,
         NonoSandbox,
+        OffloadMode,
         ProcessEnvGroup,
         ProcessSandbox,
         Sandbox,
         SandboxCapabilities,
         SandboxRegistry,
+        StartMethod,
         VenvSandbox,
         per_env,
     )
     from .serving import (
         EnvClient,
+        EnvEndpointInfo,
         EnvServer,
         OpenEnvAdapter,
         OpenEnvState,
@@ -70,14 +81,18 @@ if TYPE_CHECKING:
 
 _LAZY_EXPORTS: dict[str, str] = {
     # env contracts
+    "ActionContext": ".env",
     "BatchVectorEnv": ".vector_env",
     "Env": ".env",
+    "EnvConfigPolicy": ".env",
+    "EnvMode": ".env",
     "EnvPhase": ".env",
     "EvalResult": ".env",
     "ShardConfig": ".env",
     "VectorEnv": ".vector_env",
     # server & client
     "EnvClient": ".serving.client",
+    "EnvEndpointInfo": ".serving.client",
     "EnvServer": ".serving.server",
     "SyncEnvClient": ".serving.client",
     # openenv
@@ -92,10 +107,10 @@ _LAZY_EXPORTS: dict[str, str] = {
     "EnvInstallPlan": ".install",
     "EnvInstaller": ".install",
     "EnvManifest": ".install",
-    "EnvMode": ".install",
     "EnvRegistryStore": ".install",
     "HostFacts": ".install",
     "InstalledEnvRecord": ".install",
+    "LazyEnvLoader": ".install",
     "ResourceSpec": ".install",
     "VerifyReport": ".install",
     # sandboxes & process groups
@@ -107,22 +122,27 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LeaseSpec": ".sandbox",
     "LocalWorkspaceSandbox": ".sandbox",
     "NonoSandbox": ".sandbox",
+    "OffloadMode": ".sandbox",
     "ProcessEnvGroup": ".sandbox",
     "ProcessSandbox": ".sandbox",
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
     "SandboxRegistry": ".sandbox",
+    "StartMethod": ".sandbox",
     "VenvSandbox": ".sandbox",
     "per_env": ".sandbox",
 }
 
 __all__ = [
+    "ActionContext",
     "ArtifactRef",
     "BatchVectorEnv",
     "BwrapSandbox",
     "ContainerSandbox",
     "Env",
     "EnvClient",
+    "EnvConfigPolicy",
+    "EnvEndpointInfo",
     "EnvInstallPlan",
     "EnvInstaller",
     "EnvManifest",
@@ -136,9 +156,11 @@ __all__ = [
     "HostFacts",
     "InstalledEnvRecord",
     "IsolationLevel",
+    "LazyEnvLoader",
     "LeaseSpec",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
+    "OffloadMode",
     "OpenEnvAdapter",
     "OpenEnvState",
     "ProcessEnvGroup",
@@ -148,6 +170,7 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxRegistry",
     "ShardConfig",
+    "StartMethod",
     "SyncEnvClient",
     "ToolResult",
     "ToolSchema",

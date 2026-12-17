@@ -70,7 +70,7 @@ python3 .agents/skills/docs/check.py
 ## Rules CI and reviewers enforce
 
 - **Accelerators.** Unit tests run on CPU, NVIDIA, AMD, Ascend, and MUSA runners. In code that runs on an accelerator, call `self.torch_platform` in a worker (`Worker.torch_platform` elsewhere) rather than `torch.cuda`, and keep tests runnable without a GPU unless the behavior under test needs one. Vendor-specific behavior belongs in `rlinf/scheduler/hardware/accelerators/`.
-- **Optional dependencies.** Simulators, robot SDKs, and model-specific packages are not installed in every environment. Import them lazily inside the function or branch that uses them, or reference them via string import paths (`"module.path:Attr"`) in `EnvManifest`.
+- **Optional dependencies.** Simulators, robot SDKs, and model-specific packages are not installed in every environment. Import them lazily inside the function or branch that uses them, or wrap them in `LazyEnvLoader` inside `EnvManifest`.
 - **Registration is per process.** A registry entry made in the driver does not reach Ray workers. In-tree components register at module import; out-of-tree code registers through `RLINF_EXT_MODULE` (see `extending/new_model_fsdp.rst`).
 - **Package layout.** Every directory under `rlinf/` has an `__init__.py` (`tests/unit_tests/check_missing_init.py`), and every Python file starts with the Apache-2.0 header `# Copyright <year> The RLinf Authors.` (Ruff `CPY001`).
 - **Ruff scopes.** Docstring rules (`D`) apply only to `rlinf/scheduler/`, and annotation rules (`ANN`) only to `rlinf/robotics/` and `rlinf/envs/real/`. Public APIs everywhere still need Google-style docstrings and type hints.
@@ -90,7 +90,7 @@ Each extension point is a registry or an enum. Register the component, select it
 | Policy loss | `@register_policy_loss(name)` in `rlinf/algorithms/registry.py` | `algorithm.loss_type` | `rlinf/algorithms/losses.py` |
 | Rule-based reward | `register_reward(name, cls)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | existing rewards in `rlinf/algorithms/rewards/` |
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
-| Simulator | `EnvManifest` in `BUILTIN_ENV_MANIFESTS` (`rlinf/envs/builtins.py`) or `@register_env` (`rlinf/envs/registry.py`); code in `rlinf/envs/sim/<name>/`; optional `action_preparer` in `rlinf/envs/action_utils.py` | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
+| Simulator | `EnvManifest` with `LazyEnvLoader` in `BUILTIN_ENV_MANIFESTS` (`rlinf/envs/builtins.py`) or `@register_env` (`rlinf/envs/registry.py`); code in `rlinf/envs/sim/<name>/`; optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
 | Robot or real-world task | `rlinf/robotics/` and `rlinf/envs/real/`, with fakes in `tests/robot_mocks/` | `env_type: real` | `extending/new_robot.rst`, `extending/new_task.rst` |
 | Task family | a runner in `rlinf/runners/` and an entry script in `examples/` | entry script | `concepts/execution_flow.rst` |
 

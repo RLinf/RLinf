@@ -22,6 +22,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
@@ -756,3 +757,10 @@ class Robocasa365Env(gym.Env):
         """Close the vectorized RoboCasa365 environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Delegate RoboCasa365 action adaptation to :meth:`RobocasaEnv.prepare_actions`."""
+        from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+        return RobocasaEnv.prepare_actions(raw_chunk_actions, context)

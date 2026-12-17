@@ -28,12 +28,23 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 from ..install.manifest import EnvManifest, ResourceSpec
 
-IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
+
+class IsolationLevel(str, Enum):
+    """OS/container/VM isolation tier reported by a :class:`Sandbox`."""
+
+    NONE = "none"
+    OS = "os"
+    CONTAINER = "container"
+    VM = "vm"
+    REMOTE = "remote"
+
+
 _SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 
 
@@ -49,6 +60,10 @@ class SandboxCapabilities:
     supports_vectorized: bool = False
     available: bool = True
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.isolation, IsolationLevel):
+            object.__setattr__(self, "isolation", IsolationLevel(self.isolation))
 
 
 @dataclass(frozen=True)
@@ -595,6 +610,9 @@ class Sandbox(ABC):
         )
 
 
+_LocalWorkspaceSelfT = TypeVar("_LocalWorkspaceSelfT", bound="LocalWorkspaceSandbox")
+
+
 class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
 
@@ -604,10 +622,10 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._owns_workdir: bool = False
 
     async def start(
-        self: _SandboxSelfT,
+        self: _LocalWorkspaceSelfT,
         manifest: EnvManifest | None = None,
         lease: LeaseSpec | None = None,
-    ) -> _SandboxSelfT:
+    ) -> _LocalWorkspaceSelfT:
         """Initialize the local workspace directory and mark the sandbox running."""
         self._require_unstarted()
         resolved = self._resolve_lease(manifest, lease)

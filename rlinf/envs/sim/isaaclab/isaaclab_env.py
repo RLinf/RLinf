@@ -17,9 +17,11 @@ import functools
 from typing import Any, Callable, Optional
 
 import gymnasium as gym
+import numpy as np
 import torch
 from omegaconf import open_dict
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup
 
 
@@ -299,3 +301,18 @@ class IsaaclabBaseEnv(gym.Env):
             return reward_diff
         else:
             return reward
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Adapt policy action chunks to IsaacLab's 7-DoF tensor convention."""
+        from rlinf.config import SupportedModel
+
+        raw = context.to_numpy(raw_chunk_actions)
+        chunk_actions = torch.from_numpy(raw) if isinstance(raw, np.ndarray) else raw
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = torch.sign(chunk_actions[..., -1]) * -1.0
+        return chunk_actions

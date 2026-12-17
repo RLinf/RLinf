@@ -22,6 +22,7 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.dexjoco.utils import TASK_STEP_LIMITS
 from rlinf.envs.utils import (
@@ -491,3 +492,25 @@ class DexJoCoEnv(gym.Env):
         """Release the simulator subprocesses and their rendering resources."""
         if not self.env.is_closed:
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Convert per-arm ``[pos3, rotvec3, hand16]`` actions into DexJoCo ordering."""
+        from scipy.spatial.transform import Rotation
+
+        raw = context.to_numpy(raw_chunk_actions)
+        action_dim = raw.shape[-1]
+        if action_dim not in (22, 44):
+            raise ValueError(
+                f"DexJoCo expects 22-dim or 44-dim actions, got {action_dim}."
+            )
+        num_arms = action_dim // 22
+        poses = []
+        hands = []
+        for arm_actions in np.split(raw, num_arms, axis=-1):
+            rotvec = arm_actions[..., 3:6].reshape(-1, 3)
+            quat = Rotation.from_rotvec(rotvec).as_quat(scalar_first=True)
+            quat = quat.reshape(*arm_actions.shape[:-1], 4)
+            poses.append(np.concatenate([arm_actions[..., :3], quat], axis=-1))
+            hands.append(arm_actions[..., 6:])
+        return np.concatenate(poses + hands, axis=-1)

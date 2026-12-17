@@ -31,6 +31,7 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
@@ -1467,3 +1468,54 @@ class LiberoEnv(gym.Env):
     def close(self) -> None:
         """Close simulator worker processes."""
         self.env.close()
+
+    @staticmethod
+    def _openwam_eef10_to_libero7(raw_chunk_actions: np.ndarray) -> np.ndarray:
+        """Convert native OpenWAM EEF10 deltas to LIBERO's 7-D OSC action."""
+        from scipy.spatial.transform import Rotation
+
+        from rlinf.utils.rot6d import rot6d_to_quat_xyzw_safe
+
+        raw = np.asarray(raw_chunk_actions, dtype=np.float32)
+        if raw.shape[-1] != 10:
+            raise ValueError(
+                f"OpenWAM LIBERO rollout expects 10-D EEF actions, got {raw.shape}"
+            )
+        if not np.all(np.isfinite(raw)):
+            raise ValueError(
+                "OpenWAM EEF action contains non-finite values; refusing to send "
+                "NaN or Inf into the LIBERO controller."
+            )
+        rotations = raw[..., 3:9].reshape(-1, 6)
+        identity = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+        quaternions = np.stack(
+            [rot6d_to_quat_xyzw_safe(rotation, identity) for rotation in rotations]
+        )
+        rotvec = Rotation.from_quat(quaternions).as_rotvec().astype(np.float32)
+        output = np.concatenate(
+            [raw[..., :3], rotvec.reshape(raw.shape[:-1] + (3,)), -raw[..., 9:10]],
+            axis=-1,
+        )
+        return np.clip(output, -1.0, 1.0).astype(np.float32)
+
+    @classmethod
+    def prepare_actions(
+        cls, raw_chunk_actions: Any, context: ActionContext
+    ) -> np.ndarray:
+        """Adapt policy action chunks for LIBERO controllers."""
+        from rlinf.config import SupportedModel
+
+        chunk_actions = context.to_numpy(raw_chunk_actions)
+        model_type = SupportedModel(context.model_type)
+        if model_type == SupportedModel.OPENWAM:
+            return cls._openwam_eef10_to_libero7(chunk_actions)
+        if model_type in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+            SupportedModel.GR00T_N1D6,
+            SupportedModel.GR00T_N1D7,
+            SupportedModel.COSMOS3,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = np.sign(chunk_actions[..., -1]) * -1.0
+        return chunk_actions

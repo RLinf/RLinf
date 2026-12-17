@@ -12,20 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Built-in environment catalog, lazy class resolvers, and config hooks."""
+"""Built-in environment catalog using typed Python lazy loaders and config policies."""
 
 from __future__ import annotations
 
 from typing import Any
 
-from .install.manifest import EnvManifest, ResourceSpec
+from .env import EnvConfigPolicy, EnvMode
+from .install.manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 
 class BuiltinEnvCatalog:
-    """Declarative catalog of RLinf's built-in environments and lazy hooks."""
+    """Declarative catalog of RLinf's built-in environments with real Python lazy imports."""
+
+    # --- Lazy class loaders (no opaque string import paths) ---
 
     @staticmethod
-    def resolve_maniskill_cls(env_cfg: Any = None) -> type[Any]:
+    def load_maniskill(env_cfg: Any = None) -> type[Any]:
         """Resolve standard or offload ManiSkill environment class."""
         if env_cfg is not None and env_cfg.get("enable_offload", False):
             from rlinf.envs.sim.maniskill.maniskill_offload_env import (
@@ -38,7 +41,31 @@ class BuiltinEnvCatalog:
         return ManiskillEnv
 
     @staticmethod
-    def resolve_isaaclab_cls(env_cfg: Any = None) -> type[Any]:
+    def load_maniskill_rlt(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+
+        return ManiskillRLTEnv
+
+    @staticmethod
+    def load_libero(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+        return LiberoEnv
+
+    @staticmethod
+    def load_robotwin(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
+
+        return RoboTwinEnv
+
+    @staticmethod
+    def load_robodojo(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
+
+        return RoboDojoEnv
+
+    @staticmethod
+    def load_isaaclab(env_cfg: Any = None) -> type[Any]:
         """Resolve an IsaacLab task class from ``env_cfg.init_params.id``."""
         from rlinf.envs.sim.isaaclab import REGISTER_ISAACLAB_ENVS
 
@@ -55,7 +82,127 @@ class BuiltinEnvCatalog:
         return REGISTER_ISAACLAB_ENVS[task_id]
 
     @staticmethod
-    def resolve_g1_mimic_cls(env_cfg: Any = None) -> type[Any]:
+    def load_metaworld(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
+
+        return MetaWorldEnv
+
+    @staticmethod
+    def load_behavior(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.behavior.behavior_env import BehaviorEnv
+
+        return BehaviorEnv
+
+    @staticmethod
+    def load_calvin(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv
+
+        return CalvinEnv
+
+    @staticmethod
+    def load_robocasa(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+        return RobocasaEnv
+
+    @staticmethod
+    def load_robocasa365(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
+
+        return Robocasa365Env
+
+    @staticmethod
+    def load_real(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.real import RealWorldEnv
+
+        return RealWorldEnv
+
+    @staticmethod
+    def load_frankasim(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.frankasim.frankasim_env import FrankaSimEnv
+
+        return FrankaSimEnv
+
+    @staticmethod
+    def load_habitat(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.habitat.habitat_env import HabitatEnv
+
+        return HabitatEnv
+
+    @staticmethod
+    def load_world_model(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.world_model import WorldModelEnv
+
+        return WorldModelEnv
+
+    @staticmethod
+    def load_genesis(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.genesis.genesis_env import GenesisEnv
+
+        return GenesisEnv
+
+    @staticmethod
+    def load_embodichain(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
+
+        return EmbodiChainEnv
+
+    @staticmethod
+    def load_roboverse(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.roboverse.roboverse_env import RoboVerseEnv
+
+        return RoboVerseEnv
+
+    @staticmethod
+    def load_geniesim(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
+
+        return GenieSimEnv
+
+    @staticmethod
+    def load_d4rl(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
+
+        return D4RLEnv
+
+    @staticmethod
+    def load_mujoco_warp(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.mujoco_warp.mujoco_warp_env import MujocoWarpEnv
+
+        return MujocoWarpEnv
+
+    @staticmethod
+    def load_diffusion(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.diffusion.generation_env import GenerationEnv
+
+        return GenerationEnv
+
+    @staticmethod
+    def load_polaris(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.polaris.polaris_env import PolarisEnv
+
+        return PolarisEnv
+
+    @staticmethod
+    def load_dexjoco(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
+
+        return DexJoCoEnv
+
+    @staticmethod
+    def load_robolab(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
+
+        return RoboLabEnv
+
+    @staticmethod
+    def load_simple(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.sim.simple.simple_env import SimpleEnv
+
+        return SimpleEnv
+
+    @staticmethod
+    def load_g1_mimic(env_cfg: Any = None) -> type[Any]:
         """Resolve training or evaluation G1Mimic environment class."""
         if env_cfg is not None and env_cfg.get("eval_tasks", None):
             from rlinf.envs.sim.g1_mimic.g1_mimic_eval_env import G1MimicEvalEnv
@@ -64,6 +211,8 @@ class BuiltinEnvCatalog:
         from rlinf.envs.sim.g1_mimic.g1_mimic_env import G1MimicEnv
 
         return G1MimicEnv
+
+    # --- Embodied training-config validation hooks ---
 
     @staticmethod
     def configure_maniskill_env(
@@ -127,160 +276,92 @@ class BuiltinEnvCatalog:
             )
 
     @classmethod
-    def build(cls) -> dict[str, EnvManifest]:
+    def build_manifests(cls) -> dict[str, EnvManifest]:
         """Construct the mapping of all built-in :class:`EnvManifest` entries."""
         embodied = EnvManifest.embodied
         return {
-            # Built-in embodied simulators and real-world tasks
             "maniskill": embodied(
-                "maniskill",
-                class_resolver="rlinf.envs.builtins:BuiltinEnvCatalog.resolve_maniskill_cls",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_maniskill",
-                config_hook="rlinf.envs.builtins:BuiltinEnvCatalog.configure_maniskill_env",
+                "maniskill", loader=LazyEnvLoader(cls.load_maniskill)
             ),
             "maniskill_rlt": embodied(
-                "maniskill_rlt",
-                loader="rlinf.envs.sim.maniskill.maniskill_rlt_env:ManiskillRLTEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_maniskill",
+                "maniskill_rlt", loader=LazyEnvLoader(cls.load_maniskill_rlt)
             ),
-            "libero": embodied(
-                "libero",
-                loader="rlinf.envs.sim.libero.libero_env:LiberoEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_libero",
-                skip_intermediate_renders_default=False,
-            ),
-            "robotwin": embodied(
-                "robotwin",
-                loader="rlinf.envs.sim.robotwin.robotwin_env:RoboTwinEnv",
-                skip_intermediate_renders_default=True,
-            ),
-            "robodojo": embodied(
-                "robodojo",
-                loader="rlinf.envs.sim.robodojo.robodojo_env:RoboDojoEnv",
-                supports_offload=False,
-            ),
-            "isaaclab": embodied(
-                "isaaclab",
-                class_resolver="rlinf.envs.builtins:BuiltinEnvCatalog.resolve_isaaclab_cls",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_isaaclab",
-            ),
+            "libero": embodied("libero", loader=LazyEnvLoader(cls.load_libero)),
+            "robotwin": embodied("robotwin", loader=LazyEnvLoader(cls.load_robotwin)),
+            "robodojo": embodied("robodojo", loader=LazyEnvLoader(cls.load_robodojo)),
+            "isaaclab": embodied("isaaclab", loader=LazyEnvLoader(cls.load_isaaclab)),
             "metaworld": embodied(
-                "metaworld",
-                loader="rlinf.envs.sim.metaworld.metaworld_env:MetaWorldEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_metaworld",
+                "metaworld", loader=LazyEnvLoader(cls.load_metaworld)
             ),
-            "behavior": embodied(
-                "behavior",
-                loader="rlinf.envs.sim.behavior.behavior_env:BehaviorEnv",
-                config_hook="rlinf.envs.builtins:BuiltinEnvCatalog.configure_behavior_env",
-                skip_intermediate_renders_default=False,
-            ),
-            "calvin": embodied(
-                "calvin",
-                loader="rlinf.envs.sim.calvin.calvin_gym_env:CalvinEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_calvin",
-            ),
-            "robocasa": embodied(
-                "robocasa",
-                loader="rlinf.envs.sim.robocasa.robocasa_env:RobocasaEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_robocasa",
-            ),
+            "behavior": embodied("behavior", loader=LazyEnvLoader(cls.load_behavior)),
+            "calvin": embodied("calvin", loader=LazyEnvLoader(cls.load_calvin)),
+            "robocasa": embodied("robocasa", loader=LazyEnvLoader(cls.load_robocasa)),
             "robocasa365": embodied(
-                "robocasa365",
-                loader="rlinf.envs.sim.robocasa365.robocasa365_env:Robocasa365Env",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_robocasa",
+                "robocasa365", loader=LazyEnvLoader(cls.load_robocasa365)
             ),
             "real": embodied(
-                "real",
-                loader="rlinf.envs.real:RealWorldEnv",
-                physical=True,
+                "real", loader=LazyEnvLoader(cls.load_real), physical=True
             ),
             "frankasim": embodied(
-                "frankasim",
-                loader="rlinf.envs.sim.frankasim.frankasim_env:FrankaSimEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_mujoco",
+                "frankasim", loader=LazyEnvLoader(cls.load_frankasim)
             ),
-            "habitat": embodied(
-                "habitat",
-                loader="rlinf.envs.sim.habitat.habitat_env:HabitatEnv",
-            ),
+            "habitat": embodied("habitat", loader=LazyEnvLoader(cls.load_habitat)),
             "world_model": embodied(
-                "world_model",
-                loader="rlinf.envs.sim.world_model:WorldModelEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_world_model",
+                "world_model", loader=LazyEnvLoader(cls.load_world_model)
             ),
-            "genesis": embodied(
-                "genesis",
-                loader="rlinf.envs.sim.genesis.genesis_env:GenesisEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_genesis",
-            ),
+            "genesis": embodied("genesis", loader=LazyEnvLoader(cls.load_genesis)),
             "embodichain": embodied(
-                "embodichain",
-                loader="rlinf.envs.sim.embodichain.embodichain_env:EmbodiChainEnv",
+                "embodichain", loader=LazyEnvLoader(cls.load_embodichain)
             ),
             "roboverse": embodied(
-                "roboverse",
-                loader="rlinf.envs.sim.roboverse.roboverse_env:RoboVerseEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_roboverse",
+                "roboverse", loader=LazyEnvLoader(cls.load_roboverse)
             ),
-            "geniesim": embodied(
-                "geniesim",
-                loader="rlinf.envs.sim.geniesim.geniesim_env:GenieSimEnv",
-            ),
-            "d4rl": embodied(
-                "d4rl",
-                loader="rlinf.envs.sim.d4rl.d4rl_env:D4RLEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_d4rl",
-            ),
+            "geniesim": embodied("geniesim", loader=LazyEnvLoader(cls.load_geniesim)),
+            "d4rl": embodied("d4rl", loader=LazyEnvLoader(cls.load_d4rl)),
             "mujoco_warp": embodied(
-                "mujoco_warp",
-                loader="rlinf.envs.sim.mujoco_warp.mujoco_warp_env:MujocoWarpEnv",
+                "mujoco_warp", loader=LazyEnvLoader(cls.load_mujoco_warp)
             ),
             "diffusion": embodied(
-                "diffusion",
-                loader="rlinf.envs.sim.diffusion.generation_env:GenerationEnv",
+                "diffusion", loader=LazyEnvLoader(cls.load_diffusion)
             ),
-            "polaris": embodied(
-                "polaris",
-                loader="rlinf.envs.sim.polaris.polaris_env:PolarisEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_polaris",
-            ),
-            "dexjoco": embodied(
-                "dexjoco",
-                loader="rlinf.envs.sim.dexjoco.dexjoco_env:DexJoCoEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_dexjoco",
-            ),
-            "robolab": embodied(
-                "robolab",
-                loader="rlinf.envs.sim.robolab.robolab_env:RoboLabEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_robolab",
-                supports_offload=False,
-            ),
-            "simple": embodied(
-                "simple",
-                loader="rlinf.envs.sim.simple.simple_env:SimpleEnv",
-                action_preparer="rlinf.envs.action_utils:prepare_actions_for_simple",
-            ),
-            "g1_mimic": embodied(
-                "g1_mimic",
-                class_resolver="rlinf.envs.builtins:BuiltinEnvCatalog.resolve_g1_mimic_cls",
-            ),
-            # Built-in sandbox session environments
+            "polaris": embodied("polaris", loader=LazyEnvLoader(cls.load_polaris)),
+            "dexjoco": embodied("dexjoco", loader=LazyEnvLoader(cls.load_dexjoco)),
+            "robolab": embodied("robolab", loader=LazyEnvLoader(cls.load_robolab)),
+            "simple": embodied("simple", loader=LazyEnvLoader(cls.load_simple)),
+            "g1_mimic": embodied("g1_mimic", loader=LazyEnvLoader(cls.load_g1_mimic)),
             "python_sandbox": EnvManifest(
                 name="python_sandbox",
-                mode="session",
+                mode=EnvMode.SESSION,
                 sandbox="nono",
                 command=("python3",),
                 network=False,
             ),
             "swe_bench": EnvManifest(
                 name="swe_bench",
-                mode="session",
+                mode=EnvMode.SESSION,
                 sandbox="container",
                 network=False,
                 resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
             ),
         }
 
+    @classmethod
+    def build_config_policies(cls) -> dict[str, EnvConfigPolicy]:
+        """Construct embodied training-config policies for built-in environments."""
+        return {
+            "maniskill": EnvConfigPolicy(validate=cls.configure_maniskill_env),
+            "libero": EnvConfigPolicy(skip_intermediate_renders_default=False),
+            "robotwin": EnvConfigPolicy(skip_intermediate_renders_default=True),
+            "robodojo": EnvConfigPolicy(supports_offload=False),
+            "behavior": EnvConfigPolicy(
+                skip_intermediate_renders_default=False,
+                validate=cls.configure_behavior_env,
+            ),
+            "robolab": EnvConfigPolicy(supports_offload=False),
+        }
 
-BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = BuiltinEnvCatalog.build()
+
+BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = BuiltinEnvCatalog.build_manifests()
+BUILTIN_ENV_CONFIG_POLICIES: dict[str, EnvConfigPolicy] = (
+    BuiltinEnvCatalog.build_config_policies()
+)

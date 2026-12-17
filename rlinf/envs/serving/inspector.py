@@ -44,10 +44,12 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
         "cancel_group",
         "chunk_step",
         "close",
-        "close_slot",
+        "close_env",
         "connect",
         "device",
         "endpoints",
+        "env_index",
+        "envs",
         "evaluate",
         "exec",
         "fork",
@@ -60,13 +62,11 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
         "num_envs",
         "pause",
         "prefetch",
+        "prepare_actions",
         "put_file",
         "release",
         "reset",
         "resume",
-        "slot",
-        "slot_id",
-        "slots",
         "spec",
         "step",
         "stop",
@@ -151,7 +151,7 @@ class _EnvInspector:
 
     @staticmethod
     def set_thread_device(device: Any) -> None:
-        """Bind the slot affinity thread to ``device`` when PyTorch is already loaded."""
+        """Bind the env affinity thread to ``device`` when PyTorch is already loaded."""
         if device is None or "torch" not in sys.modules:
             return
         torch_mod = sys.modules["torch"]

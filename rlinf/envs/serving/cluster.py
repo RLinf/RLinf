@@ -44,19 +44,25 @@ class EnvServerShardWorker(Worker):
         self._thread: threading.Thread | None = None
 
     def start_shard(self) -> dict[str, Any]:
-        """Start the local :class:`EnvServer` shard and return its slot descriptors."""
+        """Start the local :class:`EnvServer` shard and return its hosted env descriptors."""
         from ..env import ShardConfig
         from .inspector import _EnvInspector
         from .server import EnvServer
 
         spec = dict(self._shard_spec)
         manifest = EnvManifest.from_dict(spec["manifest"])
-        num_slots = int(spec["num_slots"])
-        num_envs = int(spec["num_envs"])
-        slots_per_shard = EnvServer.compute_capacity(manifest.mode, num_slots, num_envs)
+        raw_num_envs = spec["num_envs"]
+        shard_num_envs: int | list[int] = (
+            [int(n) for n in raw_num_envs]
+            if isinstance(raw_num_envs, list)
+            else int(raw_num_envs)
+        )
+        envs_per_shard = len(
+            EnvServer.normalize_env_sizes(manifest.mode, shard_num_envs)
+        )
         total_shards = self._world_size
-        base_seed_offset = int(spec["seed_offset"]) + self._rank * slots_per_shard
-        total_procs = total_shards * slots_per_shard
+        base_seed_offset = int(spec["seed_offset"]) + self._rank * envs_per_shard
+        total_procs = total_shards * envs_per_shard
         sandbox_cfg = spec.get("sandbox")
         sb = (
             SandboxRegistry.from_config(sandbox_cfg)
@@ -83,8 +89,7 @@ class EnvServerShardWorker(Worker):
         )
         server = EnvServer.from_manifest(
             manifest,
-            num_envs=int(spec["num_envs"]),
-            num_slots=slots_per_shard,
+            num_envs=shard_num_envs,
             host="0.0.0.0",
             port=0,
             sandbox=sb,
@@ -138,16 +143,17 @@ class EnvServerShardWorker(Worker):
             "url": advertised_url,
             "methods": sorted(server.allowed_methods),
             "meta": dict(server.meta),
-            "slots": [
+            "envs": [
                 {
                     "url": advertised_url,
-                    "slot_id": desc["slot_id"],
-                    "global_slot_id": self._rank * slots_per_shard
-                    + int(desc["slot_id"]),
+                    "env_index": desc["env_index"],
+                    "global_index": self._rank * envs_per_shard
+                    + int(desc["env_index"]),
+                    "num_envs": int(desc["num_envs"]),
                     "seed_offset": desc["seed_offset"],
                     "total_num_processes": total_procs,
                 }
-                for desc in server.slot_descriptors()
+                for desc in server.env_descriptors()
             ],
         }
 

@@ -18,6 +18,7 @@ from typing import Any
 
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup
 from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 from rlinf.envs.sim.maniskill.utils import (
@@ -201,6 +202,7 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         "get_state",
         "load_state",
         "get_wrapper_attr",
+        "prepare_actions",
     }
 
     def __init__(
@@ -351,3 +353,8 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
                 f"Cannot set private attribute '{name}' on offloaded environment"
             )
         self._worker().set_attr(name, value)
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> Any:
+        """Delegate action adaptation to :meth:`ManiskillEnv.prepare_actions`."""
+        return ManiskillEnv.prepare_actions(raw_chunk_actions, context)

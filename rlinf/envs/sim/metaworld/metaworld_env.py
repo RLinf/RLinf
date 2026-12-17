@@ -24,6 +24,7 @@ import metaworld
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.metaworld import MetaWorldBenchmark
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
@@ -474,3 +475,19 @@ class MetaWorldEnv(gym.Env):
 
     def close(self):
         self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Extract 4-D MetaWorld actions (xyz + gripper) from 7-D VLA outputs."""
+        from rlinf.config import SupportedModel
+
+        chunk_actions = context.to_numpy(raw_chunk_actions)
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            if chunk_actions.shape[-1] == 7:
+                chunk_actions = np.concatenate(
+                    [chunk_actions[..., :3], chunk_actions[..., -1:]], axis=-1
+                )
+        return chunk_actions

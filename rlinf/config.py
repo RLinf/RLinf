@@ -1537,12 +1537,13 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
             train_env.env_type,
             env_dir=train_env.get("dir", None) or env_dir,
         )
-        if manifest.skip_intermediate_renders_default is None:
+        policy = EnvRegistry.get_config_policy(manifest.name)
+        if policy.skip_intermediate_renders_default is None:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
                 "skip_intermediate_renders",
-                manifest.skip_intermediate_renders_default,
+                policy.skip_intermediate_renders_default,
             )
         )
         assert not skip_intermediate_renders, (
@@ -2783,14 +2784,14 @@ def validate_embodied_cfg(cfg):
                 env_cfg.env_type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
-            if not manifest.supports_offload:
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if not policy.supports_offload:
                 assert not env_cfg.get("enable_offload", False), (
                     f"{env_path}.enable_offload must be false for {manifest.name}; "
                     "its simulator lifecycle does not support suspend/resume."
                 )
-            hook = manifest.resolve_config_hook()
-            if hook is not None:
-                hook(
+            if policy.validate is not None:
+                policy.validate(
                     env_cfg,
                     env_path=env_path,
                     mode="eval" if is_eval_env else "train",
@@ -3008,8 +3009,8 @@ def resolve_embodied_env_defaults(
         manifest = EnvRegistry.get(env_type, env_dir=env_dir)
     except KeyError:
         return
-    hook = manifest.resolve_config_hook()
-    if hook is None:
+    policy = EnvRegistry.get_config_policy(manifest.name)
+    if policy.validate is None:
         return
     policy_setup = None
     for section in ("actor", "rollout"):
@@ -3017,7 +3018,7 @@ def resolve_embodied_env_defaults(
         if isinstance(model_block, dict) and model_block.get("policy_setup"):
             policy_setup = str(model_block["policy_setup"])
             break
-    hook(
+    policy.validate(
         env_cfg,
         env_path=f"env.{mode}",
         mode=mode,

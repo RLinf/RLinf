@@ -10,6 +10,18 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.env.EnvMode
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.ActionContext
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EnvConfigPolicy
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.env.EvalResult
    :members:
    :member-order: bysource
@@ -27,11 +39,11 @@ Env 接口
 --------
 
 .. autoclass:: rlinf.envs.serving.server.EnvServer
-   :members: from_name, from_yaml, from_manifest, start, close, client
+   :members: from_name, from_yaml, from_manifest, start, close, client, num_envs, env_sizes
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, close, sync, slot, reset, step, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
+   :members: launch, connect, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
@@ -49,6 +61,10 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.install.manifest.LazyEnvLoader
+   :members:
+   :member-order: bysource
+
 .. autofunction:: rlinf.envs.registry.register_env
 
 沙箱接口
@@ -60,6 +76,10 @@ Env 接口
 
 .. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
    :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.IsolationLevel
    :members:
    :member-order: bysource
 

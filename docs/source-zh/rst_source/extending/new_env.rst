@@ -97,10 +97,10 @@
 调用流程
 ~~~~~~~~
 
-1. ``EnvServer`` 维护固定数量的环境槽位，并通过 HTTP 对外提供该类的公开方法。
-2. ``EnvClient`` 建立连接并获取一个独占槽位。
-3. 客户端上的 ``reset``、``step``、``evaluate`` 以及自定义公开方法会在对应槽位上执行并返回结果。
-4. 关闭客户端后，对应槽位立即归还，供后续任务复用。
+1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 对外提供该类的公开方法。
+2. ``EnvClient`` 建立连接并独占一个环境实例（也可用 ``client[i]`` 直接按索引绑定）。
+3. 客户端上的 ``reset``、``step``、``evaluate`` 以及自定义公开方法会在绑定实例上执行并返回结果。
+4. 关闭客户端后，对应实例立即归还，供后续任务复用。
 
 批量模拟器 Env
 --------------
@@ -132,11 +132,14 @@
    * - ``chunk_step(chunk_actions)``
      - 可选
      - 供输出多步动作块的具身 policy 直接调用。
+   * - ``prepare_actions(raw_chunk_actions, context)``
+     - 可选
+     - 在 ``chunk_step`` 之前对 policy 动作块做缩放、夹爪二值化或坐标变换。
    * - ``get_state()`` / ``load_state()``
      - 可选
      - 模拟器与训练 worker 共享 GPU 时，用于显存状态卸载与恢复。
 
-已有的 ``gym.Env`` 模拟器封装只要满足上述接口并在注册时声明 ``mode="vector"``，同样可以直接接入。
+已有的 ``gym.Env`` 模拟器封装只要满足上述接口并在注册时声明 ``mode=EnvMode.VECTOR``，同样可以直接接入。
 
 实现示例
 ~~~~~~~~
@@ -235,23 +238,28 @@
               self.elapsed_steps = state["elapsed_steps"].to(self.device)
               self._generator.set_state(state["rng_state"])
 
-如果模拟器需要对 policy 动作做缩放、夹爪二值化或坐标变换，编写一个动作转换函数（仓库内置模拟器放在 ``rlinf/envs/action_utils.py`` 中），并在注册时用 ``action_preparer`` 指定；省略时动作张量会原样传入：
+如果模拟器需要对 policy 动作做缩放、夹爪二值化或坐标变换，直接在环境类上重写 ``prepare_actions(raw_chunk_actions, context)``；省略时动作会以 NumPy 数组形式原样传入：
 
 .. code-block:: python
 
    import numpy as np
 
+   from rlinf.envs import ActionContext
 
-   def prepare_actions_for_point_reach(
-       raw_chunk_actions, action_scale: float = 1.0
-   ):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+   class PointReachEnv(VectorEnv):
+       ...
+
+       @staticmethod
+       def prepare_actions(raw_chunk_actions, context: ActionContext):
+           actions = ActionContext.to_numpy(raw_chunk_actions)
+           return np.clip(actions * context.action_scale, -1.0, 1.0)
 
 调用流程
 ~~~~~~~~
 
-1. RLinf 根据 ``env_type`` 解析注册的环境类，为每个流水线阶段创建一份批量实例并分配独立的 ``seed_offset``。
-2. Rollout 阶段，``EnvWorker`` 调用 ``reset`` 与 ``step``\ （动作块 policy 调用 ``chunk_step``\ ）；如果配置了 ``action_preparer``，会先转换动作。
+1. RLinf 根据 ``env_type`` 解析注册的环境类，为每个流水线阶段创建一份批量实例（例如用 ``num_envs=[32, 32]`` 在同一服务进程内托管两段各 32 路并行环境）并分配独立的 ``seed_offset``。
+2. Rollout 阶段，``EnvWorker`` 驱动环境执行重置与步进（动作块 policy 调用 ``chunk_step``\ ），服务端会在步进前直接调用环境的 ``prepare_actions``。
 3. 开启显存卸载后，RLinf 会在 rollout 与参数更新交替时调用 ``get_state`` 与 ``load_state``。
 
 注册与运行
@@ -282,22 +290,18 @@
 仓库外注册
 ~~~~~~~~~~
 
-用 ``@register_env`` 声明环境名称与模式：单实例任务使用 ``mode="session"``，批量模拟器使用 ``mode="vector"``，``sandbox`` 指定默认隔离后端（见 :doc:`../concepts/env_server` 与 :doc:`../guides/env_server`\ ）：
+用 ``@register_env`` 声明环境名称与模式：单实例任务使用 ``EnvMode.SESSION``，批量模拟器使用 ``EnvMode.VECTOR``，``sandbox`` 指定默认隔离后端（见 :doc:`../concepts/env_server` 与 :doc:`../guides/env_server`\ ）：
 
 .. code-block:: python
 
-   from rlinf.envs import register_env
+   from rlinf.envs import EnvMode, register_env
 
 
-   @register_env("grid_goal", mode="session", sandbox="venv")
+   @register_env("grid_goal", mode=EnvMode.SESSION, sandbox="venv")
    class GridGoalEnv(Env):
        ...
 
-   @register_env(
-       "point_reach",
-       mode="vector",
-       action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
-   )
+   @register_env("point_reach", mode=EnvMode.VECTOR)
    class PointReachEnv(VectorEnv):
        ...
 
@@ -320,16 +324,23 @@ Ray worker 在独立进程中启动，用下面任意一种方式让各进程加
 仓库内置模拟器注册
 ~~~~~~~~~~~~~~~~~~
 
-向 RLinf 仓库内新增模拟器时，将代码放在 ``rlinf/envs/sim/<name>/`` 下，并在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中添加一条 ``EnvManifest``。类路径和动作转换函数都用 ``"module.path:Attr"`` 字符串填写，只有选中对应环境时才会按需导入：
+向 RLinf 仓库内新增模拟器时，将代码放在 ``rlinf/envs/sim/<name>/`` 下，并在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中新增一个延迟导入方法与 ``EnvManifest`` 条目。用 ``LazyEnvLoader`` 包装导入函数，既能确保只在选中对应环境时才加载依赖包，又能保留完整的 IDE 跳转与静态类型推导：
 
 .. code-block:: python
 
    # rlinf/envs/builtins.py
-   BUILTIN_ENV_MANIFESTS["point_reach"] = EnvManifest.embodied(
+   class BuiltinEnvCatalog:
+       @staticmethod
+       def load_point_reach(_env_cfg=None):
+           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+           return PointReachEnv
+
+   # 在 BuiltinEnvCatalog.build_manifests() 中登记
+   "point_reach": EnvManifest.embodied(
        "point_reach",
-       loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
-       action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
-   )
+       loader=LazyEnvLoader(cls.load_point_reach),
+   ),
 
 配置与启动
 ~~~~~~~~~~

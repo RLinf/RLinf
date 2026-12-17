@@ -20,10 +20,14 @@ import numbers
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+
+from .env import ActionContext
 
 if TYPE_CHECKING:
-    from .sandbox.process.group import ProcessEnvGroup
+    from .sandbox.process.group import OffloadMode, ProcessEnvGroup, StartMethod
+
+EnvT = TypeVar("EnvT")
 
 
 class VectorEnv(ABC):
@@ -49,21 +53,52 @@ class VectorEnv(ABC):
         """Step an action chunk; subclasses with chunk semantics override this."""
         return self.step(chunk_actions)
 
+    def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
+        """Adapt raw policy action chunks into this environment's action format."""
+        del context
+        return raw_chunk_actions
+
     def close(self) -> None:
         """Release simulator resources idempotently."""
 
 
-class BatchVectorEnv(VectorEnv):
+class BatchVectorEnv(VectorEnv, Generic[EnvT]):
     """Transparent ``Env × N`` wrapper batching single-instance envs over :class:`ProcessEnvGroup`."""
 
+    @overload
     def __init__(
         self,
-        env_fns: Sequence[Callable[[], Any]] | Callable[[], Any],
+        env_fns: Sequence[Callable[[], EnvT]],
         *,
         num_envs: int | None = None,
         in_process: bool = False,
-        offload: Literal["none", "process_respawn"] = "none",
-        start_method: str | None = None,
+        offload: OffloadMode | str = ...,
+        start_method: StartMethod | str | None = None,
+        rpc_timeout_s: float | None = None,
+        daemon: bool = True,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self,
+        env_fns: Callable[[], EnvT],
+        *,
+        num_envs: int,
+        in_process: bool = False,
+        offload: OffloadMode | str = ...,
+        start_method: StartMethod | str | None = None,
+        rpc_timeout_s: float | None = None,
+        daemon: bool = True,
+    ) -> None: ...
+
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], EnvT]] | Callable[[], EnvT],
+        *,
+        num_envs: int | None = None,
+        in_process: bool = False,
+        offload: OffloadMode | str = "none",
+        start_method: StartMethod | str | None = None,
         rpc_timeout_s: float | None = None,
         daemon: bool = True,
     ) -> None:
@@ -76,9 +111,10 @@ class BatchVectorEnv(VectorEnv):
                 when ``env_fns`` is a sequence.
             in_process: Run all instances directly in the caller process instead of
                 spawning worker subprocesses.
-            offload: ``"process_respawn"`` enables state snapshot and worker exit on
-                :meth:`offload`, restoring on :meth:`onload` or the next call.
-            start_method: Multiprocessing start method (defaults to ``"spawn"``).
+            offload: :attr:`OffloadMode.PROCESS_RESPAWN` enables state snapshot and
+                worker exit on :meth:`offload`, restoring on :meth:`onload` or the
+                next call.
+            start_method: Multiprocessing start method (defaults to :attr:`StartMethod.SPAWN`).
             rpc_timeout_s: Optional per-call RPC timeout in seconds.
             daemon: Whether worker subprocesses are created as daemon processes.
         """
@@ -87,7 +123,9 @@ class BatchVectorEnv(VectorEnv):
                 raise ValueError(
                     f"Expected num_envs > 0 when passing a single factory, got {num_envs!r}."
                 )
-            factories: list[Callable[[], Any]] = [env_fns for _ in range(int(num_envs))]
+            factories: list[Callable[[], EnvT]] = [
+                env_fns for _ in range(int(num_envs))
+            ]
         else:
             factories = list(env_fns)
             if not factories:
@@ -99,13 +137,15 @@ class BatchVectorEnv(VectorEnv):
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
 
-        from .sandbox.process.group import ProcessEnvGroup
+        from .sandbox.process.group import OffloadMode, ProcessEnvGroup, StartMethod
 
-        self.group: ProcessEnvGroup[Any] = ProcessEnvGroup(
+        resolved_offload = OffloadMode(offload)
+        resolved_start = StartMethod(start_method) if start_method is not None else None
+        self.group: ProcessEnvGroup[EnvT] = ProcessEnvGroup(
             factories,
             in_process=in_process,
-            offload=offload,
-            start_method=start_method,
+            offload=resolved_offload,
+            start_method=resolved_start,
             rpc_timeout_s=rpc_timeout_s,
             daemon=daemon,
         )
@@ -116,29 +156,37 @@ class BatchVectorEnv(VectorEnv):
         """Stack homogeneous arrays, tensors, or nested mappings; keep lists otherwise."""
         if not values:
             return []
-        first = values[0]
+        first: Any = values[0]
 
-        if isinstance(first, Mapping) and all(
-            isinstance(v, Mapping) and v.keys() == first.keys() for v in values[1:]
-        ):
-            return {
-                k: BatchVectorEnv._batch_values([v[k] for v in values]) for k in first
-            }
+        if isinstance(first, Mapping):
+            if all(
+                isinstance(v, Mapping) and v.keys() == first.keys() for v in values[1:]
+            ):
+                return {
+                    k: BatchVectorEnv._batch_values([v[k] for v in values])
+                    for k in first
+                }
+            return values
 
         if "torch" in sys.modules:
-            torch = sys.modules["torch"]
-            if isinstance(first, torch.Tensor) and all(
-                isinstance(v, torch.Tensor) and v.shape == first.shape
-                for v in values[1:]
-            ):
-                return torch.stack(values, dim=0)
+            torch: Any = sys.modules["torch"]
+            if isinstance(first, torch.Tensor):
+                first_shape = first.shape
+                if all(
+                    isinstance(v, torch.Tensor) and v.shape == first_shape
+                    for v in values[1:]
+                ):
+                    return torch.stack(values, dim=0)
 
         if "numpy" in sys.modules:
-            np = sys.modules["numpy"]
-            if isinstance(first, np.ndarray) and all(
-                isinstance(v, np.ndarray) and v.shape == first.shape for v in values[1:]
-            ):
-                return np.stack(values, axis=0)
+            np: Any = sys.modules["numpy"]
+            if isinstance(first, np.ndarray):
+                first_shape = first.shape
+                if all(
+                    isinstance(v, np.ndarray) and v.shape == first_shape
+                    for v in values[1:]
+                ):
+                    return np.stack(values, axis=0)
 
         return values
 
@@ -153,7 +201,7 @@ class BatchVectorEnv(VectorEnv):
     def reset(
         self,
         *,
-        seed: int | Sequence[int] | None = None,
+        seed: int | numbers.Integral | Sequence[int] | None = None,
         options: dict[str, Any] | Sequence[dict[str, Any] | None] | None = None,
         env_ids: Any = None,
     ) -> tuple[Any, dict[str, Any]]:
@@ -167,7 +215,7 @@ class BatchVectorEnv(VectorEnv):
                 raise TypeError(
                     f"Expected seed to be an integer or sequence of integers, got {seed!r}."
                 )
-            if isinstance(seed, numbers.Integral):
+            if isinstance(seed, (int, numbers.Integral)):
                 kwargs["seed"] = per_env([int(seed) + idx for idx in target_ids])
             else:
                 seed_list = list(seed)
@@ -268,7 +316,7 @@ class BatchVectorEnv(VectorEnv):
         return obs_list, per_env_rewards, per_env_terms, per_env_truncs, infos_list
 
     def offload(self, *, keep_state: bool = True) -> None:
-        """Offload worker processes when configured with ``offload='process_respawn'``."""
+        """Offload worker processes when configured with :attr:`OffloadMode.PROCESS_RESPAWN`."""
         self.group.offload(keep_state=keep_state)
 
     def onload(self) -> bool:
@@ -279,7 +327,7 @@ class BatchVectorEnv(VectorEnv):
         """Close all underlying environment instances and worker processes."""
         self.group.close()
 
-    def __enter__(self) -> BatchVectorEnv:
+    def __enter__(self) -> BatchVectorEnv[EnvT]:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
