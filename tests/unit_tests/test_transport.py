@@ -3906,7 +3906,7 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
             "try:",
             "    assert conn._check_same_device_with_peer() == 1",
-            "    assert conn._supports_native_tensor_ipc() is False",
+            "    assert conn._get_ready_transport().supports_native_tensor_ipc is False",
             "    base = torch.arange(16384, dtype=torch.float32, device='cuda:0')",
             "    empty = torch.empty((0, 4), dtype=torch.float32, device='cuda:0')",
             "    if rank == 0:",
@@ -4180,41 +4180,78 @@ def test_http_connection_mid_transfer_send_failure_aborts_cleanly(monkeypatch):
 
     asyncio.run(_run_http())
 
-    # 2. _send_accel_list_via_ipc wraps RuntimeError from pack_ipc_tensor into TransportError and aborts.
-    aborted: list[str] = []
+    # 2. Transport.send_accel_tensor wraps RuntimeError from pack_ipc_tensor into TransportError and aborts.
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.transport import Transport
 
-    class _DummyTransport:
-        def abort(self, reason: str = "") -> None:
-            aborted.append(reason)
-
-    conn = Connection.__new__(Connection)
-    conn._name = "ipc_abort_probe"
-    conn._supports_native_tensor_ipc = lambda: True
-    conn._get_ready_transport = lambda: _DummyTransport()
+    spec_ipc = ConnectionSpec(
+        name="ipc_abort_probe",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="p0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="p1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+    )
+    tr_ipc = Transport(rank=0, num_channels=1, spec=spec_ipc)
+    tr_ipc._is_initialized = True
+    tr_ipc._cpu_plane = type(
+        "_StubCpuPlane",
+        (),
+        {
+            "send_channels": [object()],
+            "recv_channels": [object()],
+            "abort": lambda self: None,
+        },
+    )()
+    monkeypatch.setattr(
+        AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: True)
+    )
     monkeypatch.setattr(
         AccelPlane,
         "pack_ipc_tensor",
         staticmethod(lambda _t: (_ for _ in ()).throw(RuntimeError("ipc limit"))),
     )
-    with pytest.raises(TransportError, match="CUDA IPC send failed"):
-        conn._send_accel_list_via_ipc([torch.zeros(4)], comm_id=0)
-    assert aborted and "ipc limit" in aborted[0]
+    with pytest.raises(TransportError, match="ipc limit"):
+        tr_ipc.send_accel_tensor(torch.zeros(4), channel_id=0, same_device_ipc=True)
+    assert tr_ipc.is_aborted and "ipc limit" in (tr_ipc.abort_reason or "")
 
 
-def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
-    """Chunk planners align/split mixed tensors cleanly and send_pipelined recycles SHM slots."""
+def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
+    """SlabCodec, CPUTensorGroup native MODE_SHM_STREAM, and Transport.preferred_slab_bytes work end to end."""
+    import struct
     import threading
+    import time
     from datetime import timedelta
 
     import torch.distributed as dist
 
+    from rlinf.scheduler import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+    from rlinf.scheduler.transport import Transport
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
     from rlinf.scheduler.transport.cpu_plane import CPUTensorGroup
     from rlinf.scheduler.transport.slab import SlabCodec
 
-    # 1. SlabCodec.plan_chunks: single tensor stays direct; empty omitted; mixed small dtypes align to 16B.
+    # 1. SlabCodec.plan_chunks: single tensor stays direct; empty omitted; mixed small dtypes align to 16B;
+    #    max_chunk_bytes <= 0 emits direct for every non-empty tensor.
     assert SlabCodec.plan_chunks([], 1024) == []
     assert SlabCodec.plan_chunks([((0, 4), torch.float32)], 1024) == []
     assert SlabCodec.plan_chunks([((8,), torch.float32)], 1024) == [("direct", 0, 32)]
+    assert SlabCodec.plan_chunks([((4,), torch.float32), ((4,), torch.float32)], 0) == [
+        ("direct", 0, 16),
+        ("direct", 1, 16),
+    ]
 
     mixed_specs = [
         ((3,), torch.bool),  # 3B -> offset 0
@@ -4231,41 +4268,83 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
     assert [idx for idx, _, _ in slab_entries] == [0, 1, 4, 5]
     assert all(off % SlabCodec.ALIGN == 0 for _, off, _ in slab_entries)
 
-    # 2. SlabCodec.plan_byte_stream: oversized tensor spans multiple fixed chunks seamlessly.
-    stream_specs = [
-        ((3,), torch.uint8),
-        ((0,), torch.float32),
-        ((500,), torch.float32),  # 2000B with 512B chunks -> spans 4 chunks
-        ((16,), torch.int64),  # 128B
-    ]
-    stream_chunks = SlabCodec.plan_byte_stream(stream_specs, chunk_bytes=512)
-    assert all(1 <= c_len <= 512 for c_len, _ in stream_chunks)
-    covered: dict[int, list[tuple[int, int]]] = {0: [], 2: [], 3: []}
-    for c_len, ops in stream_chunks:
-        for t_idx, t_off, c_off, take in ops:
-            assert 0 <= c_off and c_off + take <= c_len
-            covered[t_idx].append((t_off, t_off + take))
-    for t_idx, expected_bytes in ((0, 3), (2, 2000), (3, 128)):
-        pos = 0
-        for start, end in covered[t_idx]:
-            assert start == pos
-            pos = end
-        assert pos == expected_bytes
+    # 2. Transport.preferred_slab_bytes scales across link classes and HBM capacities/headroom.
+    nv_spec = ConnectionSpec(
+        name="slab_sz_nv",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="a0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="a1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+    )
+    tr_nv = Transport(rank=0, num_channels=1, spec=nv_spec)
+    tr_nv._no_accel_ccl = False
+    dev_fake = torch.device("privateuseone:0")
+    GiB = 1024**3
+    MiB = 1024**2
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: True)
+        )
+        for free_g, total_g, expected_m in (
+            (8, 24, 32),  # 4090D 24 GB
+            (16, 80, 128),  # A100/H100 80 GB spacious
+            (2, 80, 64),  # A100/H100 80 GB collocated
+            (0.5, 80, 16),  # tight HBM clamp
+            (40, 141, 256),  # H200 141 GB
+            (60, 192, 256),  # B200/GB200 192 GB
+            (128, 384, 512),  # next-gen high-HBM cap
+        ):
+            mp.setattr(
+                AccelPlane,
+                "mem_get_info",
+                classmethod(
+                    lambda _cls, _d, f=int(free_g * GiB), t=int(total_g * GiB): (f, t)
+                ),
+            )
+            assert tr_nv.preferred_slab_bytes(dev_fake) == expected_m * MiB
+            assert (
+                tr_nv.preferred_slab_bytes(dev_fake, same_device_ipc=True)
+                == expected_m * MiB
+            )
+        # Non-native IPC and non-CCL always align to their 32 MiB pool unit.
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
+        )
+        assert (
+            tr_nv.preferred_slab_bytes(dev_fake, same_device_ipc=True)
+            == Transport.DEVICE_IPC_SLAB_BYTES
+        )
+        tr_nv._no_accel_ccl = True
+        assert tr_nv.preferred_slab_bytes(dev_fake) == 32 * MiB
 
-    # 3. CPUTensorChannel.send_pipelined across 2 threads/groups with real POSIX SHM
-    #    verifying exact payloads across mixed inline+SHM frames and full SHM release.
+    # 3. CPUTensorGroup native MODE_SHM_STREAM: tensors and byte frames exceeding
+    #    shm_pool_bytes // 2 stream over POSIX SHM without falling back to UDS and
+    #    release every SHM slot cleanly.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         port = int(s.getsockname()[1])
 
     payloads = [
         torch.arange(1024, dtype=torch.float32) + 1.0,  # 4 KB inline
-        torch.arange(128 * 1024, dtype=torch.float32) + 2.0,  # 512 KB SHM
-        torch.arange(256 * 1024, dtype=torch.float32) + 3.0,  # 1 MB SHM
-        torch.arange(192 * 1024, dtype=torch.float32) + 4.0,  # 768 KB SHM
-        torch.arange(256, dtype=torch.uint8),  # 256 B inline (last, sync_ack)
+        torch.arange(128 * 1024, dtype=torch.float32) + 2.0,  # 512 KB single SHM
+        torch.arange(640 * 1024, dtype=torch.float32)
+        + 3.0,  # 2.5 MB > 2 MB pool -> MODE_SHM_STREAM!
+        torch.arange(256, dtype=torch.uint8),  # 256 B inline (sync_ack)
     ]
+    large_bytes = bytes(range(256)) * 6144  # 1.5 MB > 1 MB pool/2 -> MODE_SHM_STREAM
     received: list[torch.Tensor] = []
+    received_bytes: list[bytes] = []
     errors: list[BaseException] = []
 
     def _run_rank(rank: int) -> None:
@@ -4277,28 +4356,30 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
             rank=rank,
             world_size=2,
             num_channels=1,
-            group_name=f"pipe_shm_{port}",
+            group_name=f"stream_shm_{port}",
             timeout=timedelta(seconds=20),
+            shm_pool_bytes=2 * 1024 * 1024,
         )
         try:
             if rank == 0:
-                grp.send_channels[0].send_pipelined(
-                    iter(payloads),
-                    dst_rank=1,
-                    total_count=len(payloads),
-                    max_inflight=2,
-                    sync_ack_last=True,
-                )
+                for idx, tensor in enumerate(payloads):
+                    grp.send_channels[0].broadcast(
+                        tensor, src=0, sync_ack=(idx == len(payloads) - 1)
+                    )
+                grp.send_channels[0].send_bytes(large_bytes, dst_rank=1)
                 pool = grp._shm_pool_box[0]
                 assert pool is not None
                 assert len(pool._allocated) == 0, (
-                    f"Expected all SHM slots released after send_pipelined, got {pool._allocated}"
+                    f"Expected all SHM slots released after MODE_SHM_STREAM, got {pool._allocated}"
                 )
             else:
                 for ref in payloads:
                     buf = torch.empty_like(ref)
                     grp.recv_channels[0].broadcast(buf, src=0)
                     received.append(buf)
+                received_bytes.append(
+                    bytes(grp.recv_channels[0].recv_bytes(src_rank=0))
+                )
         except BaseException as exc:
             errors.append(exc)
         finally:
@@ -4310,16 +4391,14 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
     t1.start()
     t0.join(timeout=30)
     t1.join(timeout=30)
-    assert not errors, f"send_pipelined failed: {errors!r}"
+    assert not errors, f"MODE_SHM_STREAM transfer failed: {errors!r}"
     assert len(received) == len(payloads)
     for got, exp in zip(received, payloads):
         assert torch.equal(got, exp)
+    assert received_bytes == [large_bytes]
 
-    # 4. Peer reset during on_shm_full() drain must propagate ConnectionResetError / EOFError
-    #    directly instead of being swallowed by SHM-fallback OSError handling into EBADF.
-    import struct
-    import time
-
+    # 4. Peer reset during MODE_SHM_STREAM ACK wait must propagate ConnectionResetError / EOFError
+    #    directly instead of being swallowed by SHM fallback.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         err_port = int(s.getsockname()[1])
@@ -4339,7 +4418,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
             rank=rank,
             world_size=2,
             num_channels=1,
-            group_name=f"pipe_shm_err_{err_port}",
+            group_name=f"stream_shm_err_{err_port}",
             timeout=timedelta(seconds=20),
             shm_pool_bytes=2 * 1024 * 1024,
         )
@@ -4352,13 +4431,11 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
                     )
                     sock.close()
             else:
-                # 2 MB pool (1 MB max SHM chunk): chunks 0 & 1 occupy 1.8 MB; chunk 2
-                # triggers MemoryError -> on_shm_full() drain -> peer reset.
-                chunks = [torch.ones(900 * 1024, dtype=torch.uint8) for _ in range(3)]
+                # 3 MB tensor on a 2 MB pool triggers MODE_SHM_STREAM (512 KB chunks);
+                # sender blocks waiting for receiver ACKs when peer resets socket.
+                big = torch.ones(3 * 1024 * 1024, dtype=torch.uint8)
                 try:
-                    grp.send_channels[0].send_pipelined(
-                        iter(chunks), dst_rank=1, total_count=3, max_inflight=3
-                    )
+                    grp.send_channels[0].broadcast(big, src=0)
                 except BaseException as exc:
                     drain_err.append(exc)
         finally:
@@ -4373,7 +4450,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send():
     assert len(drain_err) == 1
     assert isinstance(
         drain_err[0], (ConnectionResetError, BrokenPipeError, EOFError)
-    ), f"Expected peer reset error from on_shm_full(), got {drain_err[0]!r}"
+    ), f"Expected peer reset error during MODE_SHM_STREAM, got {drain_err[0]!r}"
 
 
 def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
@@ -4626,9 +4703,26 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
                 if rank == 0
                 else [torch.empty(sh, dtype=dt, device=dev0) for sh, dt in specs3]
             )
-            needs_sync = c._broadcast_accel_coalesced(
-                bufs, specs3, dev0, "cuda", comm_id=0, src_rank=0, sync_after=False
-            )
+            if rank == 0:
+                needs_sync = c._send_accel_list(
+                    bufs,
+                    comm_id=0,
+                    collective=True,
+                    src_rank=0,
+                    slab_bytes=32 * 1024 * 1024,
+                    sync_after=False,
+                )
+            else:
+                _, needs_sync = c._recv_accel_list(
+                    specs3,
+                    dev0,
+                    comm_id=0,
+                    collective=True,
+                    src_rank=0,
+                    out_tensors=bufs,
+                    slab_bytes=32 * 1024 * 1024,
+                    sync_after=False,
+                )
             needs_sync_by_rank[rank] = needs_sync
             if needs_sync:
                 c._sync_accel_devices(bufs)
@@ -4662,8 +4756,9 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
     from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
     from rlinf.scheduler.hardware.accelerators.ascend_npu import AscendIpcRuntime
+    from rlinf.scheduler.transport import Transport
     from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
-    from rlinf.scheduler.transport.slab import DeviceIpcSlabSession, SlabCodec
+    from rlinf.scheduler.transport.slab import DeviceIpcSlabSession
 
     class _FakeAscendCLLib:
         """In-process CPU-memory fake of libascendcl.so aclrtIpcMem* C ABI with thread-local ACL context."""
@@ -4808,7 +4903,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             device_setter=fake_lib.set_device,
         )
         with monkeypatch.context() as mp:
-            mp.setattr(SlabCodec, "DEVICE_IPC_SLAB_BYTES", 4096)
+            mp.setattr(Transport, "DEVICE_IPC_SLAB_BYTES", 4096)
             mp.setattr(
                 AcceleratorUtil,
                 "get_device_ipc_runtime",
@@ -4889,15 +4984,36 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                 conns[rank] = c
                 try:
                     if rank == 0:
-                        c._send_accel_list_via_ipc(tensors_step1, comm_id=0)
-                        c._send_accel_list_via_ipc(tensors_step2, comm_id=1)
+                        c._send_accel_list(
+                            tensors_step1,
+                            comm_id=0,
+                            same_device_ipc=True,
+                            slab_bytes=4096,
+                        )
+                        c._send_accel_list(
+                            tensors_step2,
+                            comm_id=1,
+                            same_device_ipc=True,
+                            slab_bytes=4096,
+                        )
                     else:
-                        out1 = c._recv_accel_list_via_ipc(
-                            torch.device("cpu"), comm_id=0
+                        specs1 = [(tuple(t.shape), t.dtype) for t in tensors_step1]
+                        specs2 = [(tuple(t.shape), t.dtype) for t in tensors_step2]
+                        out1, _ = c._recv_accel_list(
+                            specs1,
+                            torch.device("cpu"),
+                            comm_id=0,
+                            same_device_ipc=True,
+                            slab_bytes=4096,
                         )
                         out2 = [torch.empty_like(t) for t in tensors_step2]
-                        c._recv_accel_list_via_ipc(
-                            torch.device("cpu"), comm_id=1, out_tensors=out2
+                        c._recv_accel_list(
+                            specs2,
+                            torch.device("cpu"),
+                            comm_id=1,
+                            same_device_ipc=True,
+                            out_tensors=out2,
+                            slab_bytes=4096,
                         )
                         rx_steps.extend([out1, out2])
                 except BaseException as exc:
@@ -4918,8 +5034,14 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                         assert got.dtype == exp.dtype and got.shape == exp.shape
                         assert torch.equal(got, exp)
 
-                assert conns[0]._device_ipc_slab_disabled is expect_disabled
-                assert conns[1]._device_ipc_slab_disabled is expect_disabled
+                assert (
+                    conns[0]._get_ready_transport().device_ipc_slab_disabled
+                    is expect_disabled
+                )
+                assert (
+                    conns[1]._get_ready_transport().device_ipc_slab_disabled
+                    is expect_disabled
+                )
                 if not expect_disabled:
                     # Persistent slabs allocated exactly once (2 slabs) and reused on step 2.
                     malloc_count = sum(1 for ev, _ in fake_lib.events if ev == "malloc")

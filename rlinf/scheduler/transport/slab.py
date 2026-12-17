@@ -31,9 +31,6 @@ class SlabCodec:
     """Stateless planner, packer, and unpacker for 16-byte-aligned flat tensor slabs."""
 
     ALIGN: ClassVar[int] = 16
-    ACCEL_COALESCE_BYTES: ClassVar[int] = 64 * 1024 * 1024
-    SHM_CHUNK_BYTES: ClassVar[int] = 16 * 1024 * 1024
-    DEVICE_IPC_SLAB_BYTES: ClassVar[int] = 32 * 1024 * 1024
     PIPELINE_DEPTH: ClassVar[int] = 2
 
     @staticmethod
@@ -52,9 +49,10 @@ class SlabCodec:
         """Pack tensor specs into direct transfers and 16-byte-aligned slabs.
 
         Zero-byte tensors are omitted (reconstructed locally on receiver). Any
-        oversized tensor (``nbytes > max_chunk_bytes``) or lone packable tensor
-        emits ``("direct", idx, nbytes)`` to preserve zero-copy single-tensor
-        paths; two or more packable tensors emit
+        oversized tensor (``nbytes > max_chunk_bytes``), lone packable tensor,
+        or any tensor when ``max_chunk_bytes <= 0`` emits
+        ``("direct", idx, nbytes)`` to preserve zero-copy single-tensor paths;
+        two or more packable tensors emit
         ``("slab", [(idx, off, nbytes), ...], total)``.
         """
         align = cls.ALIGN
@@ -78,7 +76,7 @@ class SlabCodec:
             nbytes = math.prod(shape) * dtype.itemsize
             if nbytes == 0:
                 continue
-            if nbytes > max_chunk_bytes:
+            if max_chunk_bytes <= 0 or nbytes > max_chunk_bytes:
                 chunks.append(("direct", idx, nbytes))
                 continue
             aligned_off = (slab_offset + align - 1) & ~(align - 1)
@@ -92,102 +90,30 @@ class SlabCodec:
         return chunks
 
     @classmethod
-    def plan_byte_stream(
-        cls,
-        specs: Sequence[tuple[tuple[int, ...], torch.dtype]],
-        chunk_bytes: int,
-    ) -> list[tuple[int, list[tuple[int, int, int, int]]]]:
-        """Slice and pack tensor specs into fixed-cap byte chunks.
-
-        Each returned item is ``(chunk_nbytes, ops)`` where every op is
-        ``(tensor_idx, tensor_byte_off, chunk_byte_off, copy_nbytes)``. Tensors
-        larger than ``chunk_bytes`` span consecutive chunks; small tensors pack
-        into the same chunk with 16-byte aligned offsets.
-        """
-        align = cls.ALIGN
-        chunks: list[tuple[int, list[tuple[int, int, int, int]]]] = []
-        ops: list[tuple[int, int, int, int]] = []
-        chunk_off = 0
-
-        for idx, (shape, dtype) in enumerate(specs):
-            nbytes = math.prod(shape) * dtype.itemsize
-            if nbytes == 0:
-                continue
-            t_off = 0
-            while t_off < nbytes:
-                if chunk_off > 0:
-                    aligned_off = (chunk_off + align - 1) & ~(align - 1)
-                    if aligned_off >= chunk_bytes:
-                        chunks.append((chunk_off, ops))
-                        ops = []
-                        chunk_off = 0
-                    else:
-                        chunk_off = aligned_off
-                take = min(nbytes - t_off, chunk_bytes - chunk_off)
-                ops.append((idx, t_off, chunk_off, take))
-                t_off += take
-                chunk_off += take
-                if chunk_off >= chunk_bytes:
-                    chunks.append((chunk_off, ops))
-                    ops = []
-                    chunk_off = 0
-
-        if ops:
-            chunks.append((chunk_off, ops))
-        return chunks
-
-    @staticmethod
-    def pack_slices(
-        ops: Sequence[tuple[int, int, int, int]],
-        u8_tensors: Sequence[Optional[torch.Tensor]],
-        device: torch.device,
-        *,
-        out: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Pack byte-slice ``ops`` into one flat uint8 slab via a single ``torch.cat``."""
-        parts: list[torch.Tensor] = []
-        pad_cache: dict[int, torch.Tensor] = {}
-        cur_off = 0
-        for idx, t_off, c_off, take in ops:
-            gap = c_off - cur_off
-            if gap > 0:
-                pad = pad_cache.get(gap)
-                if pad is None:
-                    pad = torch.empty((gap,), dtype=torch.uint8, device=device)
-                    pad_cache[gap] = pad
-                parts.append(pad)
-            src_u8 = u8_tensors[idx]
-            assert src_u8 is not None, (
-                f"Expected non-empty uint8 tensor at index {idx}, got None."
-            )
-            part = (
-                src_u8
-                if (t_off == 0 and take == src_u8.numel())
-                else src_u8[t_off : t_off + take]
-            )
-            if part.device != device:
-                part = part.to(device)
-            parts.append(part)
-            cur_off = c_off + take
-        if out is not None:
-            return torch.cat(parts, out=out)
-        return torch.cat(parts)
-
-    @classmethod
     def pack_slab(
         cls,
         entries: Sequence[tuple[int, int, int]],
         tensors: Sequence[torch.Tensor],
         device: torch.device,
     ) -> torch.Tensor:
-        """Pack whole-tensor ``entries`` into one 16-byte-aligned uint8 slab."""
-        u8_tensors: list[Optional[torch.Tensor]] = [None] * len(tensors)
-        ops: list[tuple[int, int, int, int]] = []
+        """Pack whole-tensor ``entries`` into one 16-byte-aligned uint8 slab via ``torch.cat``."""
+        parts: list[torch.Tensor] = []
+        pad_cache: dict[int, torch.Tensor] = {}
+        cur_off = 0
         for idx, aligned_off, nbytes in entries:
-            if u8_tensors[idx] is None:
-                u8_tensors[idx] = cls.as_contiguous_u8(tensors[idx])
-            ops.append((idx, 0, aligned_off, nbytes))
-        return cls.pack_slices(ops, u8_tensors, device)
+            gap = aligned_off - cur_off
+            if gap > 0:
+                pad = pad_cache.get(gap)
+                if pad is None:
+                    pad = torch.empty((gap,), dtype=torch.uint8, device=device)
+                    pad_cache[gap] = pad
+                parts.append(pad)
+            part = cls.as_contiguous_u8(tensors[idx])
+            if part.device != device:
+                part = part.to(device)
+            parts.append(part)
+            cur_off = aligned_off + nbytes
+        return torch.cat(parts)
 
     @staticmethod
     def copy_u8_pairs_batched(

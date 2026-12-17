@@ -254,6 +254,33 @@ class AccelPlane:
             return None
 
     @classmethod
+    def mem_get_info(cls, device: torch.device) -> tuple[int, int] | None:
+        """Return ``(free_bytes, total_bytes)`` for ``device``, or ``None`` if unavailable."""
+        if device.type == "cpu":
+            return None
+        platform = cls.torch_platform_for(device.type)
+        if platform is None:
+            return None
+        try:
+            idx = (
+                device.index
+                if device.index is not None
+                else int(platform.current_device())
+            )
+            mem_info_fn = getattr(platform, "mem_get_info", None)
+            if callable(mem_info_fn):
+                free_b, total_b = mem_info_fn(idx)
+                return int(free_b), int(total_b)
+            props_fn = getattr(platform, "get_device_properties", None)
+            if callable(props_fn):
+                total_b = int(getattr(props_fn(idx), "total_memory", 0))
+                if total_b > 0:
+                    return total_b, total_b
+        except Exception:
+            return None
+        return None
+
+    @classmethod
     def set_current_device(cls, device: torch.device) -> None:
         """Set the active thread-local accelerator device when ``device`` is non-CPU."""
         if device.type == "cpu" or device.index is None:
