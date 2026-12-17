@@ -20,6 +20,7 @@ import os
 import socket
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from threading import Event
 
 import pytest
 import torch
@@ -2760,6 +2761,115 @@ def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("async_save", "false"),
+        ("async_save_pinned_memory", 1),
+        ("async_save_thread_count", True),
+        ("async_save_thread_count", 0),
+    ],
+)
+def test_fsdp_rejects_invalid_async_checkpoint_options(option, value):
+    cfg = OmegaConf.create({"fsdp_config": {"mixed_precision": {}, option: value}})
+    with pytest.raises(ValueError, match=option):
+        validate_fsdp_cfg(cfg)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_async_checkpoint_restores_state_at_submission(
+    tmp_path, single_rank_env, monkeypatch, temporary
+):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    dist.init_process_group("gloo")
+    cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {},
+                    "async_save": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    manager = FSDPModelManager(cfg, world_size=1, rank=0)
+    # Keep accelerator RNG state out of the CPU checkpoint on GPU runners.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
+    model = manager.model = nn.Linear(2, 1, bias=False)
+    fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+    optimizer = manager.optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    scheduler = manager.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    scheduler.step()
+    expected_weight = model.weight.full_tensor().detach().clone()
+    expected_optimizer = copy.deepcopy(optimizer.state_dict())
+    expected_scheduler = copy.deepcopy(scheduler.state_dict())
+    expected_rng = torch.get_rng_state()
+
+    # Hold disk I/O until the next update has modified the live tensors.
+    write_allowed = Event()
+    save = dcp.save
+
+    def delayed_save(*args, **kwargs):
+        assert write_allowed.wait(timeout=30)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", delayed_save)
+    try:
+        assert manager.save_checkpoint(str(tmp_path), step=1, is_temporary=temporary)
+        assert not manager.poll_checkpoint()
+        full_weights = tmp_path / "model_state_dict" / "full_weights.pt"
+        if temporary:
+            assert not full_weights.exists()
+        else:
+            exported = torch.load(full_weights, weights_only=True)
+            torch.testing.assert_close(exported["weight"], expected_weight)
+        model.weight.grad.fill_(torch.rand(()).item())
+        optimizer.step()
+        scheduler.step()
+        assert not torch.equal(model.weight.full_tensor(), expected_weight)
+    finally:
+        write_allowed.set()
+        manager.close_checkpoint()
+
+    manager.load_checkpoint(str(tmp_path))
+    torch.testing.assert_close(
+        model.weight.full_tensor(), expected_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        optimizer.state_dict(), expected_optimizer, rtol=0, atol=0
+    )
+    assert scheduler.state_dict() == expected_scheduler
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+def test_async_checkpoint_write_failure_reaches_every_waiter():
+    def fail_write():
+        raise OSError("disk full")
+
+    task = FSDPCheckpointTask()
+    task.start()
+    task.submit(fail_write)
+    try:
+        for finish in (task.wait, task.poll, task.close):
+            with pytest.raises(OSError, match="disk full"):
+                finish()
+    finally:
+        task.abort()
+
+
 def _make_ema_model_manager(
     model: torch.nn.Module,
     *,
@@ -2851,7 +2961,8 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch, single_ra
     # while preserving raw weights in raw_full_weights.pt.
     ckpt_dir = tmp_path / "ckpt_step_1"
     mgr.is_weight_offloaded = True
-    mgr.save_checkpoint(str(ckpt_dir))
+    mgr._cfg.fsdp_config.async_save = True
+    assert mgr.save_checkpoint(str(ckpt_dir)) is False
 
     assert mgr.is_weight_offloaded is True
     torch.testing.assert_close(model[0].weight, live_w0)

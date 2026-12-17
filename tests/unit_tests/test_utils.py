@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -51,7 +52,11 @@ from rlinf.utils.metric_utils import (
     compute_rollout_metrics,
     compute_staleness_metrics,
 )
-from rlinf.utils.runner_utils import CheckpointManager
+from rlinf.utils.runner_utils import (
+    CheckpointManager,
+    checkpoint_resume_step,
+    is_temporary_checkpoint,
+)
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
@@ -913,6 +918,8 @@ class _StubRunner:
         self.critic = critic
 
     _is_complete_checkpoint = ReasoningRunner._is_complete_checkpoint
+    _save_checkpoint = ReasoningRunner._save_checkpoint
+    _stop_rollouts = ReasoningRunner._stop_rollouts
 
 
 class _ImmediateHandle:
@@ -958,9 +965,11 @@ def _resolve_auto_resume(log_path: Path, *, critic=None) -> str | None:
     return cfg.runner.resume_dir
 
 
-def _saving_runner(tmp_path: Path) -> _StubRunner:
+def _saving_runner(tmp_path: Path, *, max_ckpt_to_keep=None) -> _StubRunner:
     runner = _StubRunner()
-    runner._checkpoint_manager = CheckpointManager()
+    runner._checkpoint_manager = CheckpointManager(
+        max_ckpt_to_keep=max_ckpt_to_keep, is_complete_fn=runner._is_complete_checkpoint
+    )
     runner.cfg = OmegaConf.create(
         {
             "runner": {
@@ -1008,6 +1017,201 @@ def test_checkpoint_requires_the_critic_only_when_configured(tmp_path):
     assert not _StubRunner(critic=object())._is_complete_checkpoint(str(checkpoint))
 
 
+@pytest.mark.parametrize(
+    "task,options,error",
+    [
+        ("sft", {"runner.enable_per_step_save": True}, "enable_per_step_save"),
+        ("reasoning", {"runner.enable_per_step_save": 1}, "must be a boolean"),
+        (
+            "embodied",
+            {"actor.training_backend": "fsdp", "actor.fsdp_config.async_save": True},
+            "actor.fsdp_config.async_save",
+        ),
+        (
+            "sft",
+            {"actor.training_backend": "megatron", "actor.megatron.async_save": True},
+            "actor.megatron.async_save",
+        ),
+        (
+            "reasoning",
+            {
+                "critic.use_critic_model": True,
+                "critic.training_backend": "fsdp",
+                "critic.fsdp_config.async_save": True,
+            },
+            "only for the actor",
+        ),
+    ],
+)
+def test_checkpoint_options_reject_unsupported_tasks_and_roles(task, options, error):
+    from rlinf.config import validate_cfg
+
+    cfg = OmegaConf.create({"cluster": {}, "runner": {"task_type": task}})
+    for key, value in options.items():
+        OmegaConf.update(cfg, key, value)
+    with pytest.raises(ValueError, match=error):
+        validate_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    "overrides,error",
+    [
+        ({}, None),
+        ({"use_dist_ckpt": False}, "use_dist_ckpt=True"),
+        ({"ckpt_format": "torch"}, "ckpt_format='torch_dist'"),
+        ({"async_strategy": "nvrx"}, "async_strategy='mcore'"),
+    ],
+)
+def test_megatron_async_checkpoint_options(overrides, error):
+    from rlinf.config import validate_megatron_cfg
+
+    cfg = OmegaConf.create(
+        {
+            "model": {
+                "model_type": "qwen2.5",
+                "precision": "bf16",
+                "activation": "swiglu",
+                "normalization": "rmsnorm",
+            },
+            "optim": {},
+            "lr_sched": {},
+            "megatron": {
+                "use_hf_ckpt": True,
+                "async_save": True,
+                "use_dist_ckpt": True,
+                **overrides,
+            },
+        }
+    )
+    if error is not None:
+        with pytest.raises(AssertionError, match=error):
+            validate_megatron_cfg(cfg)
+        return
+
+    pytest.importorskip("megatron.training")
+    options = validate_megatron_cfg(cfg).megatron
+    assert options.async_strategy == "mcore"
+    assert options.ckpt_format == "torch_dist"
+    assert options.save_hf_ckpt is True
+
+
+def test_per_step_checkpoint_retains_the_last_scheduled_save(tmp_path):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    root = tmp_path / "experiment" / "checkpoints"
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=False)
+    assert not root.exists()
+
+    runner.cfg.runner.enable_per_step_save = True
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=True)
+    scheduled = root / "global_step_8"
+    assert not is_temporary_checkpoint(scheduled)
+
+    for step in (9, 10):
+        runner.global_steps = step
+        ReasoningRunner._maybe_save_checkpoint(runner, save_model=False)
+        temporary = root / f"global_step_{step}"
+        assert is_temporary_checkpoint(temporary)
+        assert set(root.iterdir()) == {scheduled, temporary}
+        assert _resolve_auto_resume(root.parent) == str(temporary)
+
+    runner.global_steps = 11
+    ReasoningRunner._maybe_save_checkpoint(runner, save_model=True)
+    assert list(root.iterdir()) == [root / "global_step_11"]
+    assert not is_temporary_checkpoint(root / "global_step_11")
+
+
+@pytest.fixture
+def async_actor():
+    # One rank saved synchronously and the other still has an outstanding write.
+    actor = MagicMock()
+    actor.save_checkpoint.return_value.wait.return_value = [False, True]
+    return actor
+
+
+def test_async_checkpoint_publishes_only_after_all_ranks_finish(tmp_path, async_actor):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    root = tmp_path / "experiment" / "checkpoints"
+    previous = _write_checkpoint(root, 7, complete=True)
+    current = root / "global_step_8"
+    runner.actor = async_actor
+    runner.actor.poll_checkpoint.return_value.wait.side_effect = [
+        [True, False],
+        [True, True],
+    ]
+    manager = runner._checkpoint_manager
+    try:
+        runner._save_checkpoint()
+        assert (current / "data" / "data.pt").is_file()
+        assert not manager.poll()
+        assert _resolve_auto_resume(root.parent) == str(previous)
+        with pytest.raises(RuntimeError, match="incomplete checkpoint"):
+            checkpoint_resume_step(str(current))
+
+        assert manager.poll()
+        assert checkpoint_resume_step(str(current)) == 8
+        assert _resolve_auto_resume(root.parent) == str(current)
+    finally:
+        manager.close()
+    assert list(root.iterdir()) == [current]
+
+
+@pytest.mark.parametrize("failure", ["poll", "next_save", "close"])
+def test_failed_async_checkpoint_preserves_last_recovery_point(
+    tmp_path, async_actor, failure
+):
+    runner = _saving_runner(tmp_path, max_ckpt_to_keep=1)
+    runner._save_checkpoint(is_temporary=True)
+    root = tmp_path / "experiment" / "checkpoints"
+    runner.global_steps = 9
+    runner.actor = async_actor
+    runner._save_checkpoint()
+    manager = runner._checkpoint_manager
+    error = OSError("disk full")
+    with pytest.raises(OSError, match="disk full"):
+        if failure == "poll":
+            runner.actor.poll_checkpoint.return_value.wait.side_effect = error
+            manager.poll()
+        elif failure == "next_save":
+            runner.actor.wait_checkpoint.return_value.wait.side_effect = error
+            runner.global_steps = 10
+            runner._save_checkpoint()
+        else:
+            runner.actor.close_checkpoint.return_value.wait.side_effect = error
+            manager.close()
+
+    manager.close()
+    assert not (root / "global_step_10").exists()
+    assert not runner._is_complete_checkpoint(str(root / "global_step_9"))
+    assert _resolve_auto_resume(root.parent) == str(root / "global_step_8")
+
+
+def test_async_checkpoint_closes_before_rollout_shutdown_at_step_limit(
+    tmp_path, async_actor
+):
+    from rlinf.utils.metric_logger import MetricLogger
+
+    runner = _saving_runner(tmp_path)
+    runner.epoch = 0
+    runner.cfg.runner.max_epochs = 2
+    runner.cfg.runner.logger = {"logger_backends": []}
+    runner.metric_logger = MetricLogger(runner.cfg)
+    runner.max_steps = runner.global_steps
+    runner.actor = async_actor
+    runner.rollout = MagicMock()
+    runner._save_checkpoint()
+    current = tmp_path / "experiment" / "checkpoints" / "global_step_8"
+    assert not runner._is_complete_checkpoint(str(current))
+
+    def stop():
+        assert checkpoint_resume_step(str(current)) == 8
+        return _ImmediateHandle()
+
+    runner.rollout.stop.side_effect = stop
+    ReasoningRunner.run(runner)
+    runner.rollout.stop.assert_called_once()
+    runner.rollout.rollout.assert_not_called()
+
+
 def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     runner = _saving_runner(tmp_path)
     written_paths = []
@@ -1028,8 +1232,13 @@ def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     assert runner._is_complete_checkpoint(str(checkpoint))
 
 
-def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monkeypatch):
+@pytest.mark.parametrize("async_save", [False, True])
+def test_interrupted_dataloader_save_does_not_publish_completion(
+    tmp_path, monkeypatch, async_actor, async_save
+):
     runner = _saving_runner(tmp_path)
+    if async_save:
+        runner.actor = async_actor
 
     def interrupted_save(_state, path):
         Path(path).write_bytes(b"partial")
@@ -1040,7 +1249,12 @@ def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monke
     with pytest.raises(RuntimeError, match="interrupted"):
         ReasoningRunner._save_checkpoint(runner)
 
+    runner._checkpoint_manager.close()
+    if async_save:
+        async_actor.abort_checkpoint.return_value.wait.assert_called_once()
     checkpoint = tmp_path / "experiment" / "checkpoints" / "global_step_8"
+    with pytest.raises(RuntimeError, match="incomplete checkpoint"):
+        checkpoint_resume_step(str(checkpoint))
     final_path = checkpoint / "data" / "data.pt"
     assert not final_path.exists()
     assert not Path(f"{final_path}.tmp").exists()
@@ -1909,6 +2123,39 @@ def megatron_cpu(monkeypatch, tmp_path):
         yield make_worker, parallel_state
     finally:
         torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_megatron_async_checkpoint_finalizes_only_on_success(
+    megatron_cpu, monkeypatch, tmp_path, abort
+):
+    from megatron.core.dist_checkpointing.strategies.async_utils import (
+        AsyncCallsQueue,
+        AsyncRequest,
+    )
+    from megatron.training import async_utils, global_vars
+
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronCheckpointTask,
+    )
+
+    args = SimpleNamespace(async_save=True, async_strategy="mcore")
+    monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
+    monkeypatch.setattr(async_utils, "_async_calls_queue", AsyncCallsQueue())
+
+    # A rank with no local shards still participates in distributed finalization.
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    async_utils.schedule_async_save(AsyncRequest(None, (), [tracker.touch]))
+    task = MegatronCheckpointTask()
+    task.pending = True
+    assert not tracker.exists()
+    if abort:
+        task.abort()
+    else:
+        task.close()
+
+    assert async_utils.is_empty_async_queue()
+    assert tracker.exists() is not abort
 
 
 @pytest.mark.parametrize("role", ["actor", "critic"])
