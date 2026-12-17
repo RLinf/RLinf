@@ -114,6 +114,12 @@ class _SharedCohortPoolRegistry:
                     if cfg_dict.get("task_layouts")
                     else _load_seed_map(cfg_dict.get("seeds_path"))
                 )
+                raw_cohort_counts = to_plain_dict(cfg_dict.get("task_cohort_counts"))
+                task_cohort_counts = (
+                    {str(k): int(v) for k, v in raw_cohort_counts.items()}
+                    if raw_cohort_counts
+                    else None
+                )
                 pool = RoboDojoGroupCohortPool(
                     tasks=tasks,
                     gpu_ids=gpu_ids,
@@ -132,6 +138,7 @@ class _SharedCohortPoolRegistry:
                     overlay_coord_ruler=bool(cfg_dict.get("overlay_coord_ruler", True)),
                     num_layouts_per_task=int(cfg_dict.get("num_layouts_per_task", 50)),
                     task_layouts=task_layouts or None,
+                    task_cohort_counts=task_cohort_counts,
                     max_actor_respawns=int(cfg_dict.get("max_actor_respawns", 3)),
                     startup_timeout_s=float(cfg_dict.get("startup_timeout_s", 300.0)),
                     request_timeout_s=float(cfg_dict.get("request_timeout_s", 300.0)),
