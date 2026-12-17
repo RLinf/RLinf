@@ -38,6 +38,7 @@ import logging
 import threading
 import uuid
 import weakref
+import zlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -650,7 +651,7 @@ class EnvClient(Generic[EnvT]):
         self._root_client._child_views.add(child)
         return child
 
-    def _candidate_reset_urls(self) -> list[str]:
+    def _candidate_reset_urls(self, *, group_id: str | None = None) -> list[str]:
         if self._bound_url is not None and (
             self._local_slot_id is not None or self._lease_active
         ):
@@ -658,6 +659,18 @@ class EnvClient(Generic[EnvT]):
         urls = self._unique_shard_urls()
         if not urls:
             raise RuntimeError("No EnvServer shard URLs available.")
+        spec = self._meta.get("spec") if isinstance(self._meta, Mapping) else None
+        if (
+            isinstance(spec, Mapping)
+            and spec.get("group_pinned")
+            and group_id is not None
+        ):
+            gid_str = str(group_id)
+            try:
+                shard_idx = int(gid_str) % len(urls)
+            except ValueError:
+                shard_idx = zlib.crc32(gid_str.encode("utf-8")) % len(urls)
+            return [urls[shard_idx]]
         start = self._rr_counter % len(urls)
         self._rr_counter += 1
         return urls[start:] + urls[:start]
@@ -713,7 +726,7 @@ class EnvClient(Generic[EnvT]):
         if kwargs:
             payload["kwargs"] = kwargs
 
-        candidates = self._candidate_reset_urls()
+        candidates = self._candidate_reset_urls(group_id=group_id)
         last_409: RPCError | None = None
         reply: dict[str, Any] | None = None
         chosen_url = candidates[0]

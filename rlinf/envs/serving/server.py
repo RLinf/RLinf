@@ -107,6 +107,8 @@ class _SlotState:
     sandbox_task: dict[str, Any] | None = None
     is_forked: bool = False
     init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    inflight_ops: int = 0
+    _idle_event: asyncio.Event | None = field(default=None, repr=False)
 
     @property
     def is_free(self) -> bool:
@@ -117,6 +119,27 @@ class _SlotState:
     def is_active(self) -> bool:
         """Return whether this slot is currently leased by a live client."""
         return self.owner_lease_id is not None
+
+    def begin_inflight(self) -> None:
+        self.inflight_ops += 1
+        if self._idle_event is not None:
+            self._idle_event.clear()
+
+    def end_inflight(self) -> None:
+        self.inflight_ops = max(0, self.inflight_ops - 1)
+        if self.inflight_ops == 0 and self._idle_event is not None:
+            self._idle_event.set()
+
+    async def wait_inflight_idle(self, timeout_s: float = 5.0) -> None:
+        if self.inflight_ops <= 0:
+            return
+        if self._idle_event is None:
+            self._idle_event = asyncio.Event()
+            if self.inflight_ops <= 0:
+                self._idle_event.set()
+                return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._idle_event.wait(), timeout=timeout_s)
 
     def ensure_executor(self) -> ThreadPoolExecutor:
         if self.executor is None:
@@ -151,6 +174,7 @@ class _SlotTeardown:
     """Detached slot resources awaiting async teardown outside ``_lease_lock``."""
 
     slot: _SlotState
+    env_to_release: Any | None = None
     env_to_hold: Any | None = None
     env_to_close: Any | None = None
     sandbox: Sandbox | None = None
@@ -505,8 +529,18 @@ class EnvServer:
                 shard_count = max(1, len(resolved_placement.get_placement(cluster)))
             else:
                 shard_count = max(1, int(cluster.num_nodes))
-        total_slots = shard_count * stage_num
-        num_envs_per_slot = max(1, total_num_envs // total_slots)
+        try:
+            manifest_preview = EnvRegistry.get(env_name, env_dir=resolved_dir)
+        except KeyError:
+            manifest_preview = None
+        if manifest_preview is not None and manifest_preview.mode == "session":
+            resolved_num_slots = max(1, total_num_envs // shard_count)
+            total_slots = shard_count * resolved_num_slots
+            num_envs_per_slot = 1
+        else:
+            resolved_num_slots = stage_num
+            total_slots = shard_count * stage_num
+            num_envs_per_slot = max(1, total_num_envs // total_slots)
 
         sandbox_override: Sandbox | None = None
         sandbox_ref = split_dict_mutable.get("sandbox")
@@ -547,7 +581,7 @@ class EnvServer:
         return cls.from_name(
             env_name,
             num_envs=num_envs_per_slot,
-            num_slots=stage_num,
+            num_slots=resolved_num_slots,
             host=host,
             port=port,
             sandbox=sandbox_override,
@@ -885,7 +919,9 @@ class EnvServer:
                 self._allowed_methods.update(_EnvInspector.collect_methods(env_obj))
                 if update_meta:
                     self._meta = _EnvInspector.extract_static_meta(
-                        env_obj, default_num_envs=self._num_envs
+                        env_obj,
+                        default_num_envs=self._num_envs,
+                        env_cfg=self._env_cfg,
                     )
         if set_sandbox:
             if slot.sandbox is not None and slot.sandbox is not sandbox:
@@ -927,6 +963,7 @@ class EnvServer:
         slot: _SlotState,
         *,
         close_env: bool,
+        release_env: bool = False,
         hold_physical: bool,
         allow_recycle: bool,
     ) -> _SlotTeardown | None:
@@ -952,6 +989,16 @@ class EnvServer:
             else None
         )
         env_to_close = slot.env if close_env else None
+        env_to_release = (
+            slot.env
+            if (
+                release_env
+                and not close_env
+                and slot.env is not None
+                and _EnvInspector.has_custom_on_release(slot.env)
+            )
+            else None
+        )
         if close_env:
             slot.env = None
         sb = slot.sandbox
@@ -959,11 +1006,17 @@ class EnvServer:
         can_recycle = (
             allow_recycle and not was_forked and not self._sandbox_requires_task_start
         )
-        if env_to_hold is None and env_to_close is None and sb is None:
+        if (
+            env_to_release is None
+            and env_to_hold is None
+            and env_to_close is None
+            and sb is None
+        ):
             return None
         slot.releasing = True
         return _SlotTeardown(
             slot=slot,
+            env_to_release=env_to_release,
             env_to_hold=env_to_hold,
             env_to_close=env_to_close,
             sandbox=sb,
@@ -988,6 +1041,7 @@ class EnvServer:
             td = self._detach_slot_locked(
                 slot,
                 close_env=should_close_env,
+                release_env=not should_close_env,
                 hold_physical=True,
                 allow_recycle=True,
             )
@@ -1004,12 +1058,27 @@ class EnvServer:
         """Run detached slot teardown outside ``_lease_lock``, then clear ``releasing``."""
         try:
             if td.env_to_hold is not None:
-                # Run out-of-band so a wedged step()/reset() on slot.executor
-                # never blocks physical hold() or unrelated slots.
+                # Run first and out-of-band so a wedged step()/reset() on
+                # slot.executor or slow on_release() never delays physical braking.
                 with contextlib.suppress(Exception):
                     await self._invoke_slot_hook(
                         td.slot, td.env_to_hold, "hold", out_of_band=True
                     )
+            if td.env_to_release is not None:
+                try:
+                    await self._invoke_slot_hook(
+                        td.slot, td.env_to_release, "on_release"
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "EnvServer(%s) slot %d on_release() failed: %r",
+                        self.name,
+                        td.slot.slot_id,
+                        exc,
+                    )
+                # Wait for any woken in-flight reset/step/rpc on this slot to
+                # unwind before clearing releasing and allowing a new lease.
+                await td.slot.wait_inflight_idle(timeout_s=5.0)
             if td.env_to_close is not None:
                 try:
                     await self._invoke_slot_hook(td.slot, td.env_to_close, "close")
@@ -1205,12 +1274,16 @@ class EnvServer:
 
     async def _call_slot_step(self, slot: _SlotState, action: Any) -> Any:
         if slot.env is not None:
-            if inspect.iscoroutinefunction(slot.env.step):
-                res = await _await_or_interrupt(slot.env.step(action))
-            else:
-                res = await slot.run_sync(slot.env.step, action)
-            slot.step_count += 1
-            return res
+            slot.begin_inflight()
+            try:
+                if inspect.iscoroutinefunction(slot.env.step):
+                    res = await _await_or_interrupt(slot.env.step(action))
+                else:
+                    res = await slot.run_sync(slot.env.step, action)
+                slot.step_count += 1
+                return res
+            finally:
+                slot.end_inflight()
 
         if slot.sandbox is None:
             raise RPCError(
@@ -1375,146 +1448,178 @@ class EnvServer:
                     break
             await self._finalize_detached_slots(resize_work)
 
-        try:
-            # Serialize runtime preparation per slot outside _lease_lock so concurrent
-            # reset() calls on the same lease never double-instantiate or leak an
-            # env/sandbox, and replace a slot's sandbox when task options change.
-            req_task = task_dict or {}
-            for slot in target_slots:
-                async with slot.init_lock:
-                    async with self._lease_lock:
-                        cur = self._leases.get(lease_id)
-                        if (
-                            cur is None
-                            or cur.generation != lease_gen
-                            or slot.owner_lease_id != lease_id
-                        ):
-                            raise RPCError(
-                                409,
-                                f"Lease {lease_id!r} was cancelled or expired during reset.",
-                            )
-                        existing_env = slot.env
-                        existing_sb = slot.sandbox
-                        existing_sb_task = slot.sandbox_task
+        for s in target_slots:
+            s.begin_inflight()
+        inflight_active = True
 
-                    replace_sb = existing_sb is not None and (
-                        (
-                            self._sandbox_requires_task_start
-                            and (existing_sb_task or {}) != req_task
-                        )
-                        or not existing_sb.is_recyclable()
-                    )
-                    (
-                        env_obj,
-                        sb_obj,
-                        created_env,
-                        created_sb,
-                    ) = await self._prepare_slot_runtime(
-                        slot,
-                        task=task_dict,
-                        existing_env=None if replace_sb else existing_env,
-                        existing_sandbox=None if replace_sb else existing_sb,
-                    )
-                    if created_env or created_sb:
-                        displaced_env: Any | None = None
-                        displaced_sb: Sandbox | None = None
+        def _release_inflight() -> None:
+            nonlocal inflight_active
+            if inflight_active:
+                inflight_active = False
+                for s in target_slots:
+                    s.end_inflight()
+
+        try:
+            try:
+                # Serialize runtime preparation per slot outside _lease_lock so concurrent
+                # reset() calls on the same lease never double-instantiate or leak an
+                # env/sandbox, and replace a slot's sandbox when task options change.
+                req_task = task_dict or {}
+                for slot in target_slots:
+                    async with slot.init_lock:
                         async with self._lease_lock:
                             cur = self._leases.get(lease_id)
-                            still_valid = (
-                                cur is not None
-                                and cur.generation == lease_gen
-                                and slot.owner_lease_id == lease_id
-                            )
-                            if still_valid:
-                                displaced_env, displaced_sb = (
-                                    self._commit_slot_runtime_locked(
-                                        slot,
-                                        env_obj=env_obj,
-                                        set_env=created_env and env_obj is not None,
-                                        sandbox=sb_obj,
-                                        set_sandbox=created_sb and sb_obj is not None,
-                                        sandbox_task=task_dict,
-                                    )
-                                )
-                        if displaced_env is not None or displaced_sb is not None:
-                            await self._close_uncommitted_runtime(
-                                slot,
-                                env_obj=displaced_env,
-                                sandbox=displaced_sb,
-                            )
                             if (
-                                displaced_sb is not None
-                                and not self._closed
-                                and self._warm_size > 0
+                                cur is None
+                                or cur.generation != lease_gen
+                                or slot.owner_lease_id != lease_id
                             ):
-                                self._schedule_warm_refill()
-                        if not still_valid:
-                            await self._close_uncommitted_runtime(
-                                slot,
-                                env_obj=env_obj if created_env else None,
-                                sandbox=sb_obj if created_sb else None,
-                            )
-                            raise RPCError(
-                                409,
-                                f"Lease {lease_id!r} was cancelled or expired during reset.",
-                            )
+                                raise RPCError(
+                                    409,
+                                    f"Lease {lease_id!r} was cancelled or expired during reset.",
+                                )
+                            existing_env = slot.env
+                            existing_sb = slot.sandbox
+                            existing_sb_task = slot.sandbox_task
 
-            if is_batch_lease or len(target_slots) > 1:
-                results = await asyncio.gather(
-                    *(
-                        self._call_slot_reset(
-                            s,
-                            seed=(seed + idx if isinstance(seed, int) else seed),
-                            options=options,
-                            env_ids=env_ids,
-                            is_start=is_start,
-                            extra_kwargs=extra_kwargs,
+                        replace_sb = existing_sb is not None and (
+                            (
+                                self._sandbox_requires_task_start
+                                and (existing_sb_task or {}) != req_task
+                            )
+                            or not existing_sb.is_recyclable()
                         )
-                        for idx, s in enumerate(target_slots)
-                    )
-                )
-                obs = [r[0] for r in results]
-                info = [r[1] for r in results]
-                endpoints: dict[str, str] = {}
-            else:
-                obs, info = await self._call_slot_reset(
-                    target_slots[0],
-                    seed=seed,
-                    options=options,
-                    env_ids=env_ids,
-                    is_start=is_start,
-                    extra_kwargs=extra_kwargs,
-                )
-                endpoints = (
-                    dict(target_slots[0].sandbox.endpoints)
-                    if target_slots[0].sandbox is not None
-                    else {}
-                )
-        except BaseException:
-            if created_lease and newly_claimed:
-                rb_work: list[_SlotTeardown] = []
-                async with self._lease_lock:
-                    cur = self._leases.get(lease_id)
-                    if cur is not None and cur.generation == lease_gen:
-                        _, rb_work = self._detach_lease_locked(lease_id)
-                if rb_work:
-                    await self._finalize_detached_slots(rb_work)
-            raise
+                        (
+                            env_obj,
+                            sb_obj,
+                            created_env,
+                            created_sb,
+                        ) = await self._prepare_slot_runtime(
+                            slot,
+                            task=task_dict,
+                            existing_env=None if replace_sb else existing_env,
+                            existing_sandbox=None if replace_sb else existing_sb,
+                        )
+                        if created_env or created_sb:
+                            displaced_env: Any | None = None
+                            displaced_sb: Sandbox | None = None
+                            async with self._lease_lock:
+                                cur = self._leases.get(lease_id)
+                                still_valid = (
+                                    cur is not None
+                                    and cur.generation == lease_gen
+                                    and slot.owner_lease_id == lease_id
+                                )
+                                if still_valid:
+                                    displaced_env, displaced_sb = (
+                                        self._commit_slot_runtime_locked(
+                                            slot,
+                                            env_obj=env_obj,
+                                            set_env=created_env and env_obj is not None,
+                                            sandbox=sb_obj,
+                                            set_sandbox=created_sb
+                                            and sb_obj is not None,
+                                            sandbox_task=task_dict,
+                                        )
+                                    )
+                            if displaced_env is not None or displaced_sb is not None:
+                                await self._close_uncommitted_runtime(
+                                    slot,
+                                    env_obj=displaced_env,
+                                    sandbox=displaced_sb,
+                                )
+                                if (
+                                    displaced_sb is not None
+                                    and not self._closed
+                                    and self._warm_size > 0
+                                ):
+                                    self._schedule_warm_refill()
+                            if not still_valid:
+                                await self._close_uncommitted_runtime(
+                                    slot,
+                                    env_obj=env_obj if created_env else None,
+                                    sandbox=sb_obj if created_sb else None,
+                                )
+                                raise RPCError(
+                                    409,
+                                    f"Lease {lease_id!r} was cancelled or expired during reset.",
+                                )
 
-        # Re-verify lease ownership in case cancel_group() or TTL reaping revoked
-        # this lease while slot initialization or reset was awaiting I/O.
-        async with self._lease_lock:
-            current = self._leases.get(lease_id)
-            if (
-                current is None
-                or current.generation != lease_gen
-                or any(s.owner_lease_id != lease_id for s in target_slots)
-            ):
+                if is_batch_lease or len(target_slots) > 1:
+                    results = await asyncio.gather(
+                        *(
+                            self._call_slot_reset(
+                                s,
+                                seed=(seed + idx if isinstance(seed, int) else seed),
+                                options=options,
+                                env_ids=env_ids,
+                                is_start=is_start,
+                                extra_kwargs=extra_kwargs,
+                            )
+                            for idx, s in enumerate(target_slots)
+                        )
+                    )
+                    obs = [r[0] for r in results]
+                    info = [r[1] for r in results]
+                    endpoints: dict[str, str] = {}
+                else:
+                    obs, info = await self._call_slot_reset(
+                        target_slots[0],
+                        seed=seed,
+                        options=options,
+                        env_ids=env_ids,
+                        is_start=is_start,
+                        extra_kwargs=extra_kwargs,
+                    )
+                    endpoints = (
+                        dict(target_slots[0].sandbox.endpoints)
+                        if target_slots[0].sandbox is not None
+                        else {}
+                    )
+            except BaseException:
+                _release_inflight()
+                if created_lease and newly_claimed:
+                    rb_work: list[_SlotTeardown] = []
+                    async with self._lease_lock:
+                        cur = self._leases.get(lease_id)
+                        if cur is not None and cur.generation == lease_gen:
+                            _, rb_work = self._detach_lease_locked(lease_id)
+                    if rb_work:
+                        await self._finalize_detached_slots(rb_work)
+                raise
+
+            # Re-verify lease ownership in case cancel_group() or TTL reaping revoked
+            # this lease while slot initialization or reset was awaiting I/O.
+            revoked_envs: list[tuple[_SlotState, Any]] = []
+            revoked = False
+            async with self._lease_lock:
+                current = self._leases.get(lease_id)
+                if (
+                    current is None
+                    or current.generation != lease_gen
+                    or any(s.owner_lease_id != lease_id for s in target_slots)
+                ):
+                    revoked = True
+                    for s in target_slots:
+                        if (
+                            s.releasing
+                            and s.env is not None
+                            and _EnvInspector.has_custom_on_release(s.env)
+                        ):
+                            revoked_envs.append((s, s.env))
+                else:
+                    current.last_heartbeat = time.monotonic()
+
+            if revoked:
+                for s, env_obj in revoked_envs:
+                    with contextlib.suppress(Exception):
+                        await self._invoke_slot_hook(s, env_obj, "on_release")
                 raise RPCError(
                     409,
                     f"Lease {lease_id!r} was cancelled or expired during reset.",
                 )
-            current.last_heartbeat = time.monotonic()
+        finally:
+            _release_inflight()
 
         reply: dict[str, Any] = {
             "obs": obs,
@@ -1942,12 +2047,16 @@ class EnvServer:
                 404,
                 f"Method {method_name!r} not found on slot {slot.slot_id}.",
             )
-        if inspect.iscoroutinefunction(fn):
-            result = await _await_or_interrupt(fn(*args, **kwargs))
-        else:
-            result = await slot.run_sync(fn, *args, **kwargs)
-            if inspect.isawaitable(result):
-                result = await _await_or_interrupt(result)
+        slot.begin_inflight()
+        try:
+            if inspect.iscoroutinefunction(fn):
+                result = await _await_or_interrupt(fn(*args, **kwargs))
+            else:
+                result = await slot.run_sync(fn, *args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await _await_or_interrupt(result)
+        finally:
+            slot.end_inflight()
         return {"result": result}
 
     def _select_controlled_slots_locked(
@@ -2368,6 +2477,11 @@ class EnvServer:
                     self._allowed_methods.update(
                         _EnvInspector.collect_class_methods(factory)
                     )
+                    factory_spec = _EnvInspector.extract_factory_spec(
+                        factory, self._env_cfg
+                    )
+                    if factory_spec:
+                        self._meta["spec"] = factory_spec
                 if self._warm_size > 0:
                     await self._fill_warm_pool(self._warm_size)
 
