@@ -49,7 +49,7 @@ class XprofilerConfig(ProfileConfig):
     """Parent directory for a unique temporary socket directory per worker launch."""
 
     library_path: Optional[str] = None
-    """Optional absolute path to the NVTX injection library.
+    """Optional absolute path to the NVTX compatibility library.
 
     Sets ``NVTX_INJECTION64_PATH`` when provided. Otherwise, the worker's
     existing environment is used.

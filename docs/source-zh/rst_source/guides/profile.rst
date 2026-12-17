@@ -12,7 +12,7 @@ RLinf 支持使用特定 profiling 工具包装指定的 worker group。通过�
 
 - ``nsight`` — NVIDIA Nsight Systems（``nsys profile``）
 - ``rocprof_sys`` — AMD ROCm Systems Profiler（``rocprof-sys-python``）
-- ``xprofiler`` — 昆仑芯 XPU Xprofiler（``xprofiler``）
+- ``xprofiler`` — 昆仑芯 XProfiler（``xprofiler``）
 
 所有后端共享相同的公共字段（``enabled``、``worker_groups``、``steps``、``output_dir``）。后端专属选项各自独立。
 
@@ -367,13 +367,13 @@ RLinf 会把每个匹配 worker 的 Python 解释器包装成：
 RLinf 会自动从 ``output_dir`` 推导 ``ROCPROFSYS_OUTPUT_PATH`` 和 ``ROCPROFSYS_OUTPUT_PREFIX``；``env`` 中显式设置的值优先级更高。
 
 
-昆仑芯：Xprofiler
------------------
+昆仑芯：XProfiler（``backend: xprofiler``）
+-------------------------------------------
 
 最小配置
 ~~~~~~~~
 
-先确认每个 worker 环境的 ``PATH`` 中包含 ``xprofiler``，再在运行配置中启用它：
+运行前，确保每个 worker 均可通过 ``PATH`` 找到 ``xprofiler`` 可执行文件。在训练配置中启用 ``xprofiler``\ ：
 
 .. code-block:: yaml
 
@@ -381,59 +381,111 @@ RLinf 会自动从 ``output_dir`` 推导 ``ROCPROFSYS_OUTPUT_PATH`` 和 ``ROCPRO
      profiling:
        backend: xprofiler
        enabled: true
-       worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
+       worker_groups: [ActorGroup]
 
-RLinf 会用 ``xprofiler`` 启动每个匹配的 worker，并将各自的 ``.json`` 和 ``.csv`` 报告写入 ``output_dir``。
+RLinf 使用 ``xprofiler`` 启动指定的 worker，默认将各 worker 的 Trace 文件（\ ``.json``\ ）和统计报告（\ ``.csv``\ ）写入 ``output_dir``\ 。
 
-配置 Xprofiler 参数
-~~~~~~~~~~~~~~~~~~~
+XProfiler 在 worker 的整个生命周期内采集设备活动。\ ``steps`` 仅控制 NVTX 标记的范围，默认标记所有训练步，可以按需设置待排查的 step。例如，设置 ``steps: [3]`` 时，仅标记第 4 个训练步及其内部操作。
+
+配置采集参数
+~~~~~~~~~~~~
 
 ``xprofiler`` 专属字段如下：
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 22 60
+   :widths: 18 24 58
 
-   * - 字段
-     - 默认值
+   * - 配置项
+     - RLinf 默认行为
      - 说明
    * - ``options``
-     - ``xpu: all``、``r: 500``
-     - 带值的 CLI 参数（单字符 key 转为 ``-r 500``，多字符 key 转为 ``--xpu=all``）。``e`` 和 ``report-csv-file`` 默认指向 ``output_dir`` 下的文件。把默认开关设为 ``false``\ （如 ``cpu: false``）即可关闭。
+     - ``xpu: all``\ 、\ ``r: 500``
+     - 设置需要指定参数值的命令行选项。
+
+       可选参数：
+
+       - ``xpu`` 指定采集设备，支持单卡（\ ``"0"``\ ）、多卡（\ ``"0,1"``\ ）或当前 worker 可见的全部设备（\ ``all``\ ）。
+       - ``r`` 设置 Trace 时间分辨率（ns）。
+       - ``b`` 设置 Trace 缓冲区大小（MB）。
+       - ``cpu-sampling-interval`` 设置 CPU 采样间隔（ns）。
+       - ``e`` 和 ``report-csv-file`` 分别指定 Trace 文件和 CSV 统计报告的输出路径，默认由 RLinf 在 ``output_dir`` 下自动生成。
+
+       在 ``options`` 中将 ``report``\ 、\ ``xputx`` 或 ``cpu`` 设为 ``false``\ ，可关闭对应的默认开关，例如 ``cpu: false``\ 。
    * - ``flags``
-     - ``report``、``xputx``、``cpu``
-     - 额外的不带值 CLI 开关（单字符转为 ``-s``，多字符转为 ``--flag``）。不能与 ``options`` 重名。
+     - 启用 ``report``\ 、\ ``xputx`` 和 ``cpu``
+     - 设置无需指定参数值的命令行开关，不能与 ``options`` 中的参数重名。
+
+       默认开关：
+
+       - ``report`` 启用性能统计并导出 CSV 报告。
+       - ``xputx`` 采集 XPUTX 事件，用于记录 NVTX 标记。
+       - ``cpu`` 启用 CPU 监控。
+
+       可选开关：
+
+       - ``s`` 追踪 kernel 在 SSE 上的执行过程。
+       - ``A`` 采集 CPU 侧的 XRE API 调用。
+       - ``gzip`` 压缩输出文件。
    * - ``socket_dir``
      - ``/tmp``
-     - 存放每个 worker 临时 socket 的绝对路径。路径不要太长，确保 ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` 短于 108 字节。
+     - 指定 worker 的临时通信目录。RLinf 自动为每个 worker 创建独立子目录。建议使用较短的绝对路径，须短于 108 字节。
    * - ``library_path``
      - ``null``
-     - NVTX 注入库的绝对路径。设置后会在 worker 环境中导出 ``NVTX_INJECTION64_PATH``。
+     - 指定 NVTX 兼容库 ``libxpuToolsExt.so`` 的绝对路径。
    * - ``env``
      - ``null``
-     - 注入 worker 的额外环境变量。``LD_LIBRARY_PATH`` 等路径变量会追加到现有值后。
+     - 为 worker 设置额外的环境变量，例如 ``PATH`` 和 ``LD_LIBRARY_PATH``\ 。
 
-覆盖参数、NVTX 注入库与环境变量的示例：
+RLinf 会自动管理 ``--socket-path`` 和内部 socket 环境变量。配置 socket 目录用 ``socket_dir``\ ，配置 NVTX 兼容库用 ``library_path``\ ，不要手动覆盖这些受管设置。
+
+自定义采集参数示例：
 
 .. code-block:: yaml
 
    cluster:
      profiling:
        backend: xprofiler
-       worker_groups: [ActorGroup, RolloutGroup]
-       steps: [3]
+       enabled: true
+       worker_groups: [ActorGroup]
        options:
          xpu: "0"
-         r: 700
+         b: 512
          cpu: false
        flags: [s]
-       library_path: /opt/xprofiler/so/libxpuToolsExt.so
-       env:
-         LD_LIBRARY_PATH: /opt/xprofiler/lib
 
-.. note::
+注意事项
+~~~~~~~~
 
-   RLinf 会自动管理 ``--socket-path`` 和内部 socket 环境变量。配置 socket 目录用 ``socket_dir``，配置 NVTX 注入库用 ``library_path``，不要手动覆盖这些受管设置。
+避免对共用同一张 XPU 的多个 worker 同时开启 XProfiler。
+
+- 多个 worker 组共用 XPU 时，每次只在 ``worker_groups`` 中指定一个组。
+
+  .. code-block:: yaml
+
+     cluster:
+       num_nodes: 1
+       component_placement:
+         actor,env,rollout: "0-1"
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup]
+
+- 各 worker 组使用独立的 XPU 时，可以同时采集多个组。
+
+  .. code-block:: yaml
+
+     cluster:
+       num_nodes: 1
+       component_placement:
+         actor: "0-1"
+         rollout: "2-3"
+         env: "4-5"
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
 
 
 推荐使用方式
@@ -465,8 +517,19 @@ AMD 第一轮定位：
 
 昆仑芯第一轮定位：
 
-- 以上方最小 ``xprofiler`` 配置起步，加上 ``steps: [3]`` 标记待排查的 step。
-- 运行结束后，查看 ``output_dir`` 下各 worker 的 ``.json`` 和 ``.csv`` 报告。
+- 内联配置 ``xprofiler``：
+
+  .. code-block:: yaml
+
+     cluster:
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup]
+         steps: [3]
+
+- 运行前先确认 ``xprofiler`` 已经在每个 worker 环境的 ``PATH`` 中。通过 ``steps`` 参数设置需要排查的 step。
+- 运行结束后，查看 ``output_dir`` 下各 worker 的 ``.json`` 和 ``.csv`` 文件。
 
 
 Tracing

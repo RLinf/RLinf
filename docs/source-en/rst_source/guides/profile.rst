@@ -23,7 +23,7 @@ command. The backend is selected by the required ``backend`` field:
 
 - ``nsight`` — NVIDIA Nsight Systems (``nsys profile``)
 - ``rocprof_sys`` — AMD ROCm Systems Profiler (``rocprof-sys-python``)
-- ``xprofiler`` — Kunlun XPU Xprofiler (``xprofiler``)
+- ``xprofiler`` — Kunlunxin XProfiler (``xprofiler``)
 
 All backends share the same common fields (``enabled``, ``worker_groups``,
 ``steps``, ``output_dir``). Backend-specific options live under their own keys.
@@ -129,8 +129,7 @@ Override ``worker_groups`` directly in the main YAML:
        backend: nsight
        worker_groups: [ActorGroup, RolloutGroup]
 
-If ``worker_groups`` is omitted or ``null``, no worker is profiled. To profile
-all workers in a run, list the names of every worker group you care about.
+If ``worker_groups`` is omitted or ``null``, no worker is profiled.
 
 One subtle point: ``ChannelWorker`` instances are not children of
 ``ActorGroup`` or ``RolloutGroup`` ranks. ``Channel.create(name)`` launches a
@@ -404,14 +403,14 @@ RLinf automatically derives ``ROCPROFSYS_OUTPUT_PATH`` and
 take precedence.
 
 
-Kunlun: Xprofiler
------------------
+Kunlunxin: XProfiler (``backend: xprofiler``)
+----------------------------------------------
 
 Minimal Configuration
 ~~~~~~~~~~~~~~~~~~~~~
 
-Make sure ``xprofiler`` is on ``PATH`` in each worker's environment, then add
-it to your run config:
+Before training, ensure that the ``xprofiler`` executable is available on
+each worker's ``PATH``. Enable ``xprofiler`` in your training configuration:
 
 .. code-block:: yaml
 
@@ -419,62 +418,133 @@ it to your run config:
      profiling:
        backend: xprofiler
        enabled: true
-       worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
+       worker_groups: [ActorGroup]
 
-RLinf launches each matching worker under ``xprofiler`` and writes per-worker
-``.json`` and ``.csv`` reports to ``output_dir``.
+RLinf launches the selected workers with ``xprofiler``. By default, it
+saves a trace file (``.json``) and a performance report (``.csv``) for
+each worker in ``output_dir``.
 
-Configure Xprofiler Options
-~~~~~~~~~~~~~~~~~~~~~~~~~~~
+XProfiler captures device activity throughout the worker's lifetime.
+The ``steps`` parameter controls only which training steps receive NVTX
+annotations. By default, RLinf annotates all training steps. To investigate
+specific steps, list their indices in ``steps``. For example, setting
+``steps: [3]`` annotates only the fourth training step and the operations
+within it.
 
-Backend-specific fields for ``xprofiler``:
+Overriding ``xprofiler`` Arguments
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The following fields are specific to ``xprofiler``.
 
 .. list-table::
    :header-rows: 1
-   :widths: 18 22 60
+   :widths: 18 24 58
 
    * - Field
-     - Default
+     - RLinf default
      - Description
    * - ``options``
      - ``xpu: all``, ``r: 500``
-     - Key-value CLI options (``-r 500`` for single-character keys, ``--xpu=all`` for longer ones). ``e`` and ``report-csv-file`` default to files under ``output_dir``. Set any default flag (such as ``cpu: false``) here to disable it.
+     - Specify command-line options that require values.
+
+       Available options:
+
+       - ``xpu`` specifies the devices to profile. It supports a single
+         device (``"0"``), multiple devices (``"0,1"``), or all devices
+         visible to the worker (``all``).
+       - ``r`` sets the trace time resolution (ns).
+       - ``b`` sets the trace buffer size (MB).
+       - ``cpu-sampling-interval`` sets the CPU sampling interval (ns).
+       - ``e`` and ``report-csv-file`` specify the output paths for the trace
+         file and the CSV performance report, respectively. By default,
+         RLinf generates both paths under ``output_dir``.
+
+       To disable a default flag, set ``report``, ``xputx``, or ``cpu`` to
+       ``false`` in ``options``. For example, ``cpu: false`` disables CPU
+       monitoring.
    * - ``flags``
-     - ``report``, ``xputx``, ``cpu``
-     - Extra CLI flags that take no value (``-s`` for single-character names, ``--flag`` for longer ones). Do not repeat keys from ``options``.
+     - ``report``, ``xputx``, and ``cpu`` enabled
+     - Specify command-line flags that require no values. Flag names must
+       not overlap with option names in ``options``.
+
+       Default flags:
+
+       - ``report`` collects performance statistics and exports a CSV report.
+       - ``xputx`` captures XPUTX events to record NVTX annotations.
+       - ``cpu`` enables CPU monitoring.
+
+       Optional flags:
+
+       - ``s`` traces kernel execution on the SSE.
+       - ``A`` traces XRE API calls on the CPU.
+       - ``gzip`` compresses the output files.
    * - ``socket_dir``
      - ``/tmp``
-     - Absolute directory for per-worker temporary sockets. Keep it short so ``<socket_dir>/xp.XXXXXX/xprofiler.sock`` stays under 108 bytes.
+     - Set the temporary directory for worker communication. RLinf creates
+       a separate subdirectory for each worker. Use a short absolute path
+       of fewer than 108 bytes.
    * - ``library_path``
      - ``null``
-     - Absolute path to the NVTX injection library. Sets ``NVTX_INJECTION64_PATH`` in the worker environment.
+     - Set the absolute path to the NVTX compatibility library ``libxpuToolsExt.so``.
    * - ``env``
      - ``null``
-     - Extra environment variables merged into the worker environment. Path variables such as ``LD_LIBRARY_PATH`` append to existing values.
+     - Set extra environment variables for workers, such as ``PATH`` and
+       ``LD_LIBRARY_PATH``.
 
-Example overriding options, NVTX injection, and worker environment variables:
+RLinf automatically manages ``--socket-path`` and the internal socket
+environment variables. Use ``socket_dir`` to set the socket directory and
+``library_path`` to specify the NVTX compatibility library. Do not override
+them manually.
+
+Custom configuration example:
 
 .. code-block:: yaml
 
    cluster:
      profiling:
        backend: xprofiler
-       worker_groups: [ActorGroup, RolloutGroup]
-       steps: [3]
+       enabled: true
+       worker_groups: [ActorGroup]
        options:
          xpu: "0"
-         r: 700
+         b: 512
          cpu: false
        flags: [s]
-       library_path: /opt/xprofiler/so/libxpuToolsExt.so
-       env:
-         LD_LIBRARY_PATH: /opt/xprofiler/lib
 
-.. note::
+Notes
+~~~~~
 
-   RLinf manages ``--socket-path`` and internal socket environment variables
-   automatically. Use ``socket_dir`` for sockets and ``library_path`` for NVTX
-   injection; do not override those managed settings manually.
+If multiple workers share an XPU, run XProfiler on only one of them at a time.
+
+- If multiple worker groups share the same XPUs, specify only one group in
+  ``worker_groups`` at a time.
+
+  .. code-block:: yaml
+
+     cluster:
+       num_nodes: 1
+       component_placement:
+         actor,env,rollout: "0-1"
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup]
+
+- If each worker group uses a separate set of XPUs, you can profile multiple
+  groups simultaneously.
+
+  .. code-block:: yaml
+
+     cluster:
+       num_nodes: 1
+       component_placement:
+         actor: "0-1"
+         rollout: "2-3"
+         env: "4-5"
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup, RolloutGroup, EnvGroup]
 
 
 Recommended Workflow
@@ -506,12 +576,22 @@ AMD first pass:
 - Verify ``rocprof-sys-python`` is on ``PATH`` in each worker's environment.
 - Check ``output_dir`` for ``.json`` or binary trace files after the run.
 
-Kunlun first pass:
+Kunlunxin first pass:
 
-- Start from the minimal ``xprofiler`` config above and add ``steps: [3]`` to
-  mark the step you want to inspect.
-- After the run, check ``output_dir`` for per-worker ``.json`` and ``.csv``
-  reports.
+- Configure ``xprofiler`` inline:
+
+  .. code-block:: yaml
+
+     cluster:
+       profiling:
+         backend: xprofiler
+         enabled: true
+         worker_groups: [ActorGroup]
+         steps: [3]
+
+- Before training, check that every worker can find ``xprofiler`` on its
+  ``PATH``. Use ``steps`` to select the training steps to investigate.
+- After the run, check each worker's ``.json`` and ``.csv`` files in ``output_dir``.
 
 
 Tracing
