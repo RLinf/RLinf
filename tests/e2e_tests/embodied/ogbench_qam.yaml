@@ -7,6 +7,7 @@ hydra:
     - file://${oc.env:REPO_PATH}/examples/embodiment/config
 
 runner:
+  type: offline_rl/embodied
   max_steps: 8
   max_epochs: 8
   local_update_steps: 2

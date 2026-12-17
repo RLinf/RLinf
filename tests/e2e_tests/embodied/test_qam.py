@@ -120,10 +120,9 @@ def _run_offline_resume_and_evaluation(tmp_path, wrap):
         run_dir = tmp_path / name
         run_dir.mkdir()
         cmd = [
-            "bash",
-            str(repo / "tests/e2e_tests/embodied/run_offline.sh"),
-            "ogbench_qam",
-            "egl",
+            "rlinf",
+            "train",
+            str(repo / "tests/e2e_tests/embodied/ogbench_qam.yaml"),
             f"runner.logger.log_path={run_dir}",
             "runner.logger.experiment_name=qam",
             f"actor.use_fsdp_wrap={str(wrap).lower()}",

@@ -17,6 +17,7 @@ import copy
 import dataclasses
 import sys
 import traceback
+from collections.abc import Iterable, Mapping
 from typing import Any, Literal, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -25,8 +26,8 @@ from rlinf.config import EMBODIED_SESSION_TASK_TYPES, torch_dtype_from_precision
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
-from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
-from rlinf.scheduler.dynamic_scheduler.utils import (
+from rlinf.workers.dynamic_scheduler.manager import RolloutScalingScheduler
+from rlinf.workers.dynamic_scheduler.utils import (
     get_scheduler_channel,
 )
 from rlinf.workers.rollout.backend import RlinfContext
@@ -42,6 +43,36 @@ from rlinf.workers.rollout.utils import (
     RunningStatusManager,
     print_sglang_outputs,
 )
+
+
+def _get_server_args_fields(server_args_cls: Any) -> set[str]:
+    """Return valid ``ServerArgs`` field names across SGLang versions.
+
+    Supports both ``dataclass`` (SGLang <=0.5.19) and ``msgspec.Struct``
+    (SGLang 0.5.22+).
+    """
+    if dataclasses.is_dataclass(server_args_cls):
+        return {f.name for f in dataclasses.fields(server_args_cls)}
+    struct_fields = getattr(server_args_cls, "__struct_fields__", None)
+    if struct_fields is not None:
+        return set(struct_fields)
+    raise TypeError(
+        f"Unsupported ServerArgs type {server_args_cls!r}: "
+        "expected dataclass or msgspec.Struct."
+    )
+
+
+def _server_args_to_dict(server_args: Any) -> dict[str, Any]:
+    """Convert a ``dataclass`` or ``msgspec.Struct`` ``ServerArgs`` to a dict."""
+    if dataclasses.is_dataclass(server_args):
+        return dataclasses.asdict(server_args)
+    struct_fields = getattr(server_args, "__struct_fields__", None)
+    if struct_fields is not None:
+        return {field: getattr(server_args, field) for field in struct_fields}
+    raise TypeError(
+        f"Unsupported ServerArgs type {type(server_args).__name__}: "
+        "expected dataclass or msgspec.Struct."
+    )
 
 
 class SGLangWorker(Worker):
@@ -224,6 +255,28 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
+            presence_penalty = cfg_sampling_params.get("presence_penalty", None)
+            if presence_penalty is not None and float(presence_penalty) != 0.0:
+                sampling_params["presence_penalty"] = float(presence_penalty)
+        stop_token_ids = cfg_sampling_params.get("stop_token_ids", None)
+        if stop_token_ids is not None:
+            if isinstance(stop_token_ids, (str, bytes, Mapping)) or not isinstance(
+                stop_token_ids, Iterable
+            ):
+                raise TypeError(
+                    "sampling_params.stop_token_ids must be a sequence of token IDs, "
+                    f"got {type(stop_token_ids).__name__}."
+                )
+            parsed_stop_token_ids: list[int] = []
+            for tid in stop_token_ids:
+                if isinstance(tid, bool) or tid is None:
+                    raise TypeError(
+                        "sampling_params.stop_token_ids entries must be integers, "
+                        f"got {tid!r}."
+                    )
+                parsed_stop_token_ids.append(int(tid))
+            if parsed_stop_token_ids:
+                sampling_params["stop_token_ids"] = parsed_stop_token_ids
         return sampling_params
 
     def _build_server_args(self) -> dict:
@@ -234,7 +287,7 @@ class SGLangWorker(Worker):
         """
         from sglang.srt.server_args import ServerArgs
 
-        server_args_fields = {f.name for f in dataclasses.fields(ServerArgs)}
+        server_args_fields = _get_server_args_fields(ServerArgs)
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
         load_format = "dummy"  # dummy means randomize init weight
@@ -276,8 +329,28 @@ class SGLangWorker(Worker):
             if name in (
                 "mm_enable_dp_encoder",
                 "disable_radix_cache",
+                "disable_fast_image_processor",
+                "max_mamba_cache_size",
+                "mm_preprocess_cache_size_mb",
+                "trust_mm_content_hashes",
             ) or name.startswith(("speculative_", "mamba_")):
                 version_dependent_args[name] = value
+        session_cfg = self._cfg.get("session_server", None)
+        cache_mb = self._cfg_rollout.sglang.get("mm_preprocess_cache_size_mb", None)
+        if (
+            "trust_mm_content_hashes" in server_args_fields
+            and "trust_mm_content_hashes" not in version_dependent_args
+            and session_cfg is not None
+            and bool(session_cfg.get("enable", False))
+            and bool(session_cfg.get("use_media_urls", True))
+            and isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
+        ):
+            # SessionServer serves content-addressed /media/<sha256> URLs and
+            # TokenizerManager infers mm_content_hashes from the URL path, so
+            # trusting those digests unlocks zero-I/O preprocess cache hits.
+            version_dependent_args["trust_mm_content_hashes"] = True
         for name in list(version_dependent_args):
             if name in server_args_fields:
                 continue
@@ -353,7 +426,7 @@ class SGLangWorker(Worker):
             server_args.skip_server_warmup = True
 
         self.log_on_first_rank(f"{server_args=}")
-        return dataclasses.asdict(server_args)
+        return _server_args_to_dict(server_args)
 
     def _prepare_embodied_server(
         self,

@@ -16,6 +16,7 @@ cluster:
     env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   only_eval: true
   ckpt_path: null

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import inspect
 import multiprocessing as mp
 import os
@@ -643,6 +644,53 @@ def _assert_sglang_supports_rlinf_patch() -> None:
     )
 
 
+def _resolve_bundled_cudart_paths() -> list[str]:
+    """Return existing ``lib`` directories for torch's bundled CUDA runtime.
+
+    CUDA 12 wheels (``nvidia-cuda-runtime-cu12``) ship ``nvidia/cuda_runtime/lib``
+    (a PEP 420 namespace package without ``__file__`` since 12.9), while CUDA 13+
+    wheels (``nvidia-cuda-runtime`` via ``cuda-toolkit[cudart]``) ship
+    ``nvidia/cu13/lib`` under ``nvidia.cu13``. Ordering candidates by the active
+    torch CUDA major version prevents a stale cu12 wheel from shadowing cu13.
+    """
+    cuda_major: Optional[int] = None
+    try:
+        import torch
+
+        cuda_ver = getattr(getattr(torch, "version", None), "cuda", None) or ""
+        major_str = cuda_ver.split(".", 1)[0]
+        if major_str.isdigit():
+            cuda_major = int(major_str)
+    except ImportError:
+        pass
+
+    if cuda_major is not None and cuda_major >= 13:
+        candidate_modules = (f"nvidia.cu{cuda_major}", "nvidia.cuda_runtime")
+    elif cuda_major is not None:
+        candidate_modules = ("nvidia.cuda_runtime",)
+    else:
+        candidate_modules = ("nvidia.cu13", "nvidia.cuda_runtime")
+
+    for module_name in candidate_modules:
+        try:
+            mod = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        package_roots = list(getattr(mod, "__path__", ()) or ())
+        if not package_roots and getattr(mod, "__file__", None):
+            package_roots = [os.path.dirname(mod.__file__)]
+        bundled_paths = list(
+            dict.fromkeys(
+                os.path.join(path, "lib")
+                for path in package_roots
+                if os.path.isdir(os.path.join(path, "lib"))
+            )
+        )
+        if bundled_paths:
+            return bundled_paths
+    return []
+
+
 @contextmanager
 def _pin_bundled_cudart() -> Iterator[None]:
     """Temporarily prepend torch's bundled CUDA runtime to ``LD_LIBRARY_PATH``.
@@ -657,20 +705,17 @@ def _pin_bundled_cudart() -> Iterator[None]:
     """
     previous = os.environ.get("LD_LIBRARY_PATH")
     updated = False
-    try:
-        import nvidia.cuda_runtime
-
-        _cudart_lib = os.path.join(os.path.dirname(nvidia.cuda_runtime.__file__), "lib")
+    bundled_paths = _resolve_bundled_cudart_paths()
+    if bundled_paths:
         existing_paths = [
             path
             for path in (previous or "").split(os.pathsep)
-            if path and path != _cudart_lib
+            if path and path not in bundled_paths
         ]
-        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join([_cudart_lib, *existing_paths])
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(
+            [*bundled_paths, *existing_paths]
+        )
         updated = True
-    except ImportError:
-        # torch built against system/conda CUDA (no bundled runtime).
-        pass
     try:
         yield
     finally:

@@ -30,10 +30,15 @@ import ray
 import torch
 
 from rlinf.scheduler import (
+    AsyncChannelCommWork,
+    AsyncChannelWork,
+    AsyncFuncWork,
     Channel,
     Cluster,
+    Connection,
     NodePlacementStrategy,
     PackedPlacementStrategy,
+    PeerCommunicationError,
     Worker,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
@@ -61,12 +66,6 @@ from rlinf.scheduler.cluster import (
     resolve_group_sizes,
     resolve_worker_names,
 )
-from rlinf.scheduler.collective import AsyncChannelCommWork, AsyncChannelWork
-from rlinf.scheduler.collective.async_work import (
-    AsyncFuncWork,
-    PeerCommunicationError,
-)
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
 from rlinf.scheduler.worker import WorkerAddress, WorkerGroup
 
 # --- Constants ---
@@ -912,12 +911,12 @@ class TestChannel:
         executor-wait behavior where future.wait() raises."""
         from torch.futures import Future
 
-        from rlinf.scheduler.collective.async_work import _await_torch_future
+        from rlinf.scheduler.connection.async_work import AsyncWork
 
         async def scenario():
             future = Future()
             error = RuntimeError("future failed")
-            waiter = asyncio.ensure_future(_await_torch_future(future))
+            waiter = asyncio.ensure_future(AsyncWork._await_torch_future(future))
             await asyncio.sleep(0.1)
             future.set_exception(error)
             await waiter
@@ -2211,12 +2210,13 @@ class TestPeerCommunicationFailure:
 
     @staticmethod
     def _group(name="direction_group"):
-        """A group with only the state the guard and the recorder read."""
-        group = CollectiveGroup.__new__(CollectiveGroup)
-        group._group_name = name
-        group._logger = logging.getLogger(f"test.{name}")
-        group._direction_failures = {"send": None, "recv": None}
-        return group
+        """A real Connection without background queues for direction-guard tests."""
+        return Connection(
+            spec=None,
+            name=name,
+            logger=logging.getLogger(f"test.{name}"),
+            start_work_queues=False,
+        )
 
     @staticmethod
     def _guarded_work(group, direction, calls, comm_id):
@@ -2263,8 +2263,8 @@ class TestPeerCommunicationFailure:
                 work.wait()
             assert isinstance(excinfo.value.__cause__, ValueError)
             assert str(excinfo.value) == (
-                "an earlier send in collective group direction_group failed "
-                "(ValueError('link down')); later sends in this group are not run"
+                "an earlier send in connection direction_group failed "
+                "(ValueError('link down')); later sends in this connection are not run"
             )
 
         assert calls == [("failed", 8)]
@@ -2290,22 +2290,26 @@ class TestPeerCommunicationFailure:
     def test_the_synchronous_path_raises_the_same_error(self):
         """The synchronous path runs the send in the caller's thread; the
         guard is inside the work, so ``send`` raises there too."""
-        group = self._group()
-        group._direction_failures["send"] = ValueError("link down")
-        group._send_comm_id_iter = iter(range(CollectiveGroup.POOL_SIZE))
-        group._send_work_queues = [
-            SimpleNamespace(done=True) for _ in range(CollectiveGroup.POOL_SIZE)
-        ]
-        sent = []
-        group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
-
-        with pytest.raises(PeerCommunicationError) as excinfo:
-            group.send("item", async_op=False)
-
-        assert sent == []
-        assert "an earlier send in collective group direction_group failed" in str(
-            excinfo.value
+        group = Connection(
+            spec=None,
+            name="direction_group",
+            logger=logging.getLogger("test.direction_group"),
+            start_work_queues=True,
         )
+        try:
+            group._direction_failures["send"] = ValueError("link down")
+            sent = []
+            group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
+
+            with pytest.raises(PeerCommunicationError) as excinfo:
+                group.send("item", async_op=False)
+
+            assert sent == []
+            assert "an earlier send in connection direction_group failed" in str(
+                excinfo.value
+            )
+        finally:
+            group.close()
 
     def test_another_group_is_unaffected(self):
         """The failure state belongs to the group that failed."""
@@ -2350,8 +2354,8 @@ class TestPeerCommunicationFailure:
 
         assert isinstance(group._direction_failures["send"], ValueError)
         logged = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert any("send 3 failed in group direction_group" in m for m in logged)
-        assert any("send 4 failed in group direction_group" in m for m in logged)
+        assert any("send 3 failed in direction_group" in m for m in logged)
+        assert any("send 4 failed in direction_group" in m for m in logged)
 
     def test_a_refused_work_is_logged_at_debug_only(self, caplog):
         """A work refused because its direction failed was not itself a
@@ -2394,7 +2398,7 @@ class TestPeerCommunicationFailure:
 
         assert ran.wait() == "broadcast ran"
         assert any(
-            "collective broadcast 9 failed in group direction_group" in r.getMessage()
+            "connection broadcast 9 failed in direction_group" in r.getMessage()
             for r in caplog.records
         )
 
@@ -2745,8 +2749,8 @@ class TestPeerCommunicationFailure:
                     work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_empty_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_empty_recv()
             )
             with pytest.raises(asyncio.QueueEmpty):
                 channel.get_nowait()
@@ -2762,8 +2766,8 @@ class TestPeerCommunicationFailure:
                 work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_value_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_value_recv()
             )
             assert channel.get_nowait() == "nowait_payload"
 
@@ -2898,6 +2902,7 @@ def _put_channel(send_work):
     send_work(None)
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
+        generation=0,
         send=lambda *args, **kwargs: send_work,
     )
     channel._get_channel_rank_by_key = lambda key: 0
@@ -2917,6 +2922,7 @@ def test_queued_summary_routes_through_call_channel_actor():
     """queued_summary must use _call_channel_actor so it survives channel recovery."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._actors_lock = threading.RLock()
     channel._channel_actors_by_rank = {0: object(), 1: object()}
     called_ranks: list[int] = []
 
@@ -2941,16 +2947,18 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     thread = threading.Thread(target=fake_loop, daemon=True)
     thread.start()
 
-    channel = Channel.__new__(Channel)
-    channel._local_channel = None
-    channel._local_channel_id = None
-    channel._is_owner = True
+    channel = Channel()
+    channel._initialize(
+        channel_name="test_close_owner",
+        channel_worker_group=worker_group,
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=True,
+        auto_recovery=False,
+    )
     channel._recovery_stop_event = stop_event
     channel._recovery_thread = thread
-    channel._recovery_condition = threading.Condition()
-    channel._channel_worker_group = worker_group
-    channel._channel_actors_by_rank = {0: object()}
-    channel._main_channel_worker_actor = object()
 
     channel.close()
     assert stop_event.is_set()
@@ -2959,15 +2967,15 @@ def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
     assert channel._channel_actors_by_rank == {}
 
     # Non-owner connected handles must not shut down the shared worker group.
-    non_owner = Channel.__new__(Channel)
-    non_owner._local_channel = None
-    non_owner._local_channel_id = None
-    non_owner._is_owner = False
-    non_owner._recovery_stop_event = None
-    non_owner._recovery_thread = None
-    non_owner._recovery_condition = threading.Condition()
-    non_owner._channel_worker_group = Mock()
-    non_owner._channel_actors_by_rank = {0: object()}
-    non_owner._main_channel_worker_actor = object()
+    non_owner = Channel()
+    non_owner._initialize(
+        channel_name="test_close_non_owner",
+        channel_worker_group=Mock(),
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=False,
+        auto_recovery=False,
+    )
     non_owner.close()
     non_owner._channel_worker_group.shutdown.assert_not_called()

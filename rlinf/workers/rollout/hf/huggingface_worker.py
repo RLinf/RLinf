@@ -252,6 +252,11 @@ class MultiStepRolloutWorker(Worker):
                 torch.device(f"{self.torch_device_type}:{self.device}")
             )
 
+        if self.cfg.rollout.get("match_actor_precision", False):
+            from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+            apply_mixed_precision(self.hf_model, self.cfg.actor)
+
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
         )
@@ -537,8 +542,7 @@ class MultiStepRolloutWorker(Worker):
 
             AsyncRouteWork wrapping the async channel put operations.
         """
-        from rlinf.scheduler import build_send_key, split_batch
-        from rlinf.scheduler.collective import AsyncRouteWork
+        from rlinf.scheduler import AsyncRouteWork, build_send_key, split_batch
 
         assert tag in self.batch_router, (
             f"{tag=} need to be already in the batch_router"
