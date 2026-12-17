@@ -338,6 +338,72 @@ jobs:
         run: |
           rm -rf .venv
 
+  unit-tests-iluvatar:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).accel == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar CoreX environment and install dependencies
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar --no-flash-attn embodied --env dummy
+          source .venv/bin/activate
+          uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
+
+      - name: Run unit tests
+        timeout-minutes: 60
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests:$PYTHONPATH
+          # Avoid BLAS/OpenMP thread oversubscription across Ray and mp.spawn workers.
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
+          source .venv/bin/activate
+          no_ray_files=()
+          ray_files=()
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
+          for file in tests/unit_tests/test_*.py; do
+              case "$(basename "$file")" in
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                      continue
+                      ;;
+              esac
+              if grep -qE '\bCluster\(|@pytest\.mark\.placement|\bray\.init\b' "$file"; then
+                  ray_files+=("$file")
+              else
+                  no_ray_files+=("$file")
+              fi
+          done
+          if [ ${#no_ray_files[@]} -gt 0 ]; then
+              pytest "${no_ray_files[@]}"
+          fi
+          for file in "${ray_files[@]}"; do
+              code=0
+              pytest "$file" || code=$?
+              ray stop --force
+              [ $code -eq 0 ] || exit $code
+          done
+          code=0
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+          code=0
+          pytest tests/unit_tests/test_scheduler_spec.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
+
   unit-tests-openvla-rocm:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
     runs-on: rocm
@@ -525,6 +591,76 @@ jobs:
         if: always()
         run: |
           bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
+
+  unit-tests-openvla-iluvatar:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar OpenVLA environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar embodied --model openvla --env maniskill_libero
+
+      - name: OpenVLA accelerator unit test
+        timeout-minutes: 60
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export RLINF_RUN_OPENVLA_ACCELERATOR_TEST=1
+          export RLINF_OPENVLA_MODEL_PATH=/workspace/dataset/openvla-7b
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py::test_openvla_predicts_a_finite_action_on_the_accelerator
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
+
+  unit-tests-openvlaoft-iluvatar:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).openvlaoft == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar OpenVLA-OFT environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar embodied --model openvla-oft --env libero
+
+      - name: OpenVLA-OFT accelerator unit test
+        timeout-minutes: 60
+        run: |
+          export PYTHONPATH=$(pwd):$(pwd)/tests/unit_tests
+          export RLINF_RUN_OPENVLA_ACCELERATOR_TEST=1
+          export RLINF_OPENVLA_OFT_MODEL_PATH=/workspace/dataset/Openvla-oft-SFT-libero-goal-traj1
+          export OPENBLAS_NUM_THREADS=1
+          export OMP_NUM_THREADS=1
+          export MKL_NUM_THREADS=1
+          source .venv/bin/activate
+          pytest tests/unit_tests/test_models.py::test_openvla_oft_predicts_a_finite_action_on_the_accelerator
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv
 
   package-build-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).package_build == 'true' }}

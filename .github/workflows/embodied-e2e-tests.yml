@@ -798,6 +798,83 @@ jobs:
         run: |
           rm -rf .venv ../results
 
+  embodied-openpi-maniskill-libero-iluvatar-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).openpi == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar embodied --model openpi --env maniskill_libero
+
+      - name: LIBERO-10 PPO OpenPI Pi05 test
+        timeout-minutes: 60
+        run: |
+          unset PYTHONPATH
+          export ROBOT_PLATFORM=LIBERO
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_10_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
+
+      - name: ManiSkill PPO OpenPI Pi05 test
+        timeout-minutes: 60
+        run: |
+          unset PYTHONPATH
+          export ROBOT_PLATFORM=BRIDGE
+          cp -r /workspace/dataset/maniskill_assets/assets rlinf/envs/sim/maniskill/
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/maniskill_async_ppo_openpi_pi05_musa.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
+
+  embodied-gr00t-libero-iluvatar-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}
+    runs-on: iluvatar
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Iluvatar embodied environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_LOCK_TIMEOUT=7200
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          export GR00T_PATH=/workspace/dataset/Isaac-GR00T/
+          export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
+          pip install -U --pre rlinf-cli
+          rlinf install --platform iluvatar embodied --model gr00t --env libero
+
+      - name: Libero-Spatial PPO test
+        timeout-minutes: 60
+        run: |
+          unset PYTHONPATH
+          export MUJOCO_GL=osmesa
+          export PYOPENGL_PLATFORM=osmesa
+          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_gr00t.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
+
   embodied-reward-model-maniskill-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).reward_vlm == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).sglang == 'true' }}
     runs-on: embodied
