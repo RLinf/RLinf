@@ -459,9 +459,10 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               torch_compile: False
 
-   **LoRA and FSDP sharding**
+   **Gradient checkpointing and FSDP sharding**
 
-   - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).
+   - Keep ``gradient_checkpointing: False`` in RL recipes; SFT, CFG, and online DAgger support enabling it alongside ``gradient_checkpointing_use_reentrant: False`` (see :doc:`sft_openpi`).
+   - PEFT LoRA is not supported on RLinf's PyTorch ``Pi0`` backbone; set ``actor.model.openpi.train_expert_only: True`` to freeze the VLM instead.
    - OpenPI supports FSDP1 ``no_shard``, ``shard_grad_op``, and ``full_shard``. Set ``actor.fsdp_config.sharding_strategy: full_shard`` and ``actor.fsdp_config.use_orig_params: true`` to shard training state across actor ranks while keeping the recipe's mixed-precision settings.
 
    **Minimum test case and OOM tuning**

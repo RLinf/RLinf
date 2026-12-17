@@ -394,11 +394,6 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
-    def _build_openpi_cfg(cfg: DictConfig, torch_dtype):
-        from rlinf.models.embodiment.openpi_cfg import get_model
-
-        return get_model(cfg, torch_dtype)
-
     def _build_recap_value_model(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.value_model.recap import get_model
 
@@ -567,12 +562,6 @@ def _register_builtin_models():
         force=True,
     )
     register_model(
-        SupportedModel.CFG_MODEL.value,
-        _build_openpi_cfg,
-        category="embodied",
-        force=True,
-    )
-    register_model(
         SupportedModel.RECAP_VALUE_MODEL.value,
         _build_recap_value_model,
         category="embodied",
@@ -732,12 +721,6 @@ def get_model(cfg: DictConfig):
                 for param in model.parameters():
                     param.requires_grad_(False)
                 model = inject_adapter_in_model(lora_config, model)
-            elif SupportedModel(model_type) == SupportedModel.CFG_MODEL:
-                module_to_lora = model.paligemma_with_expert.paligemma
-                module_to_lora = get_peft_model(module_to_lora, lora_config)
-                tag_vlm_subtree(model, False)
-                tag_vlm_subtree(module_to_lora, True)
-                model.paligemma_with_expert.paligemma = module_to_lora
             else:
                 model = get_peft_model(model, lora_config)
         else:
@@ -749,8 +732,3 @@ def get_model(cfg: DictConfig):
                 param.requires_grad = True
 
     return model
-
-
-def tag_vlm_subtree(model, is_vlm: bool):
-    for n, m in model.named_modules():
-        setattr(m, "_to_lora", is_vlm)
