@@ -170,6 +170,7 @@ class EnvRegistry:
             # built-in runtime hooks unless explicitly overridden in the entry.
             overrides: dict[str, Any] = {}
             for field_name in (
+                "mode",
                 "loader",
                 "class_resolver",
                 "action_preparer",

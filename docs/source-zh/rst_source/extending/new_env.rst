@@ -162,7 +162,7 @@
 3. 注册环境并适配动作格式
 -------------------------
 
-对于仓库内仿真器，在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中登记一条 ``EnvManifest``；如有需要，再在 ``rlinf/envs/__init__.py`` 补充对应的 ``SupportedEnvType`` 成员。入口类、动作转换和配置钩子都使用 ``"module.path:Attr"`` 字符串填写，只有选中该环境时才会按需导入对应模块：
+对于仓库内仿真器，在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中登记一条 ``EnvManifest``，如有需要可同步补充对应的 ``SupportedEnvType`` 成员。入口类、动作转换和配置钩子都使用 ``"module.path:Attr"`` 字符串填写，只有选中该环境时才会按需导入对应模块：
 
 .. code-block:: python
 

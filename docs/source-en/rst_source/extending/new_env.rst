@@ -162,7 +162,7 @@ If your GPU simulator shares devices with actor or rollout workers, support offl
 3. Register the Environment and Format Actions
 ----------------------------------------------
 
-Register an in-tree simulator by adding an ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py`` (and, if needed, a ``SupportedEnvType`` member in ``rlinf/envs/__init__.py``). Specify the loader, action preparer, and optional config hook as ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
+Register an in-tree simulator by adding an ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py`` (optionally matching a ``SupportedEnvType`` member). Specify the loader, action preparer, and optional config hook as ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
 
 .. code-block:: python
 

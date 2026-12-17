@@ -116,11 +116,10 @@ class MetaWorldEnv(gym.Env):
         # metaworld task and prompt description
         self.env_names_all = self.task_suite.get_env_names()
         self.task_descriptions_all = self.task_suite.get_task_description()
-        env_fns = self.get_env_fns()
         self.use_async_vector_env = False
         if self.use_async_vector_env:
             assert not self.auto_reset, "AsyncVectorEnv does not support auto_reset."
-            self.env = gym.vector.AsyncVectorEnv(env_fns)
+            self.env = gym.vector.AsyncVectorEnv(self.get_env_fns())
         else:
             env_fn_params = self.get_env_fn_params()
             self.env = ProcessEnvGroup(
@@ -132,24 +131,10 @@ class MetaWorldEnv(gym.Env):
 
     def get_env_fns(self):
         env_fn_params = self.get_env_fn_params()
-        env_fns = []
-        for env_fn_param in env_fn_params:
-
-            def env_fn(param=env_fn_param):
-                env_name = param["env_name"]
-                env = gym.make(
-                    "Meta-World/MT1",
-                    env_name=env_name,
-                    render_mode="rgb_array",
-                    camera_id=2,
-                    disable_env_checker=True,
-                )
-                # Set camera position to align with sft
-                env.env.env.env.env.env.env.model.cam_pos[2] = [0.75, 0.075, 0.7]
-                return env
-
-            env_fns.append(env_fn)
-        return env_fns
+        return [
+            functools.partial(_make_metaworld_env, param["env_name"])
+            for param in env_fn_params
+        ]
 
     def get_env_fn_params(self, env_idx=None):
         env_fn_params = []

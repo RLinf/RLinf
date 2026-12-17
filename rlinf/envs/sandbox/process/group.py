@@ -287,6 +287,18 @@ class _GroupSubset(Generic[EnvT]):
         return _forward
 
 
+class _WorkerDisconnectedError(RuntimeError):
+    """Internal signal that a worker pipe broke or process exited mid-RPC."""
+
+
+def _reap_exitcode(proc: Any) -> int | None:
+    """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
+    if proc.exitcode is None:
+        with contextlib.suppress(Exception):
+            proc.join(timeout=0.05)
+    return proc.exitcode
+
+
 class ProcessEnvGroup(Generic[EnvT]):
     """Typed parallel worker group replacing per-simulator ``venv.py`` loops.
 
@@ -490,8 +502,8 @@ class ProcessEnvGroup(Generic[EnvT]):
                     try:
                         status, payload = conn.recv()
                     except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-                        exitcode = proc.exitcode
-                        raise RuntimeError(
+                        exitcode = _reap_exitcode(proc)
+                        raise _WorkerDisconnectedError(
                             f"ProcessEnvGroup worker {idx} terminated unexpectedly during "
                             f"__init__() (exitcode={exitcode})."
                         ) from exc
@@ -530,8 +542,8 @@ class ProcessEnvGroup(Generic[EnvT]):
         try:
             return conn.recv()
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            exitcode = proc.exitcode
-            raise RuntimeError(
+            exitcode = _reap_exitcode(proc)
+            raise _WorkerDisconnectedError(
                 f"ProcessEnvGroup worker {worker_idx} terminated unexpectedly during "
                 f"{method_name}() (exitcode={exitcode})."
             ) from exc
@@ -631,74 +643,97 @@ class ProcessEnvGroup(Generic[EnvT]):
         *,
         detach: bool,
     ) -> list[Any]:
-        # Phase 1 (scatter): send requests to all targeted workers before blocking.
+        # Single-owner fault invariant: remote Python errors and pre-send
+        # serialization errors keep all workers alive and pipes aligned; any
+        # worker crash, timeout, or BaseException mid-RPC tears down the whole
+        # group and marks it faulted so later calls never see stale replies or
+        # split-brain state across surviving workers.
         sent: list[int] = []
+        send_started = False
         send_error: Exception | None = None
-        for idx, (w_args, w_kwargs) in zip(target_ids, calls):
-            payload = (
-                method_name,
-                _detach_owned_tensors(w_args) if detach else w_args,
-                _detach_owned_tensors(w_kwargs) if detach else w_kwargs,
-            )
-            try:
-                self._conns[idx].send(("call", payload))
-                sent.append(idx)
-            except (BrokenPipeError, EOFError, OSError) as exc:
-                exitcode = self._procs[idx].exitcode
-                send_error = RuntimeError(
-                    f"ProcessEnvGroup worker {idx} closed pipe while sending "
-                    f"{method_name}() (exitcode={exitcode})."
-                )
-                send_error.__cause__ = exc
-                break
-            except Exception as exc:
-                # Preserve serialization errors (e.g. TypeError / PicklingError)
-                # while still draining replies from earlier workers in Phase 2.
-                send_error = exc
-                break
-
-        # Phase 2 (gather): drain every worker that received a request so pipes stay aligned.
-        # If a timeout or interrupt leaves an in-flight reply uncollected, terminate
-        # the workers and mark the group faulted so subsequent calls cannot read stale replies.
-        deadline = (
-            time.monotonic() + self._rpc_timeout_s
-            if self._rpc_timeout_s is not None
-            else None
-        )
+        fault_reason: str | None = None
         results: list[Any] = []
-        first_error: Exception | None = send_error
-        desynced = False
+        first_error: Exception | None = None
         try:
-            for idx in sent:
+            # Phase 1 (scatter): send requests to all targeted workers before blocking.
+            for idx, (w_args, w_kwargs) in zip(target_ids, calls):
+                payload = (
+                    method_name,
+                    _detach_owned_tensors(w_args) if detach else w_args,
+                    _detach_owned_tensors(w_kwargs) if detach else w_kwargs,
+                )
                 try:
-                    ok, payload = self._recv_with_deadline(
-                        self._conns[idx], self._procs[idx], idx, method_name, deadline
+                    send_started = True
+                    self._conns[idx].send(("call", payload))
+                    sent.append(idx)
+                except (BrokenPipeError, EOFError, OSError) as exc:
+                    exitcode = _reap_exitcode(self._procs[idx])
+                    send_error = _WorkerDisconnectedError(
+                        f"ProcessEnvGroup worker {idx} closed pipe while sending "
+                        f"{method_name}() (exitcode={exitcode})."
                     )
-                except TimeoutError as exc:
-                    if first_error is None:
-                        first_error = exc
-                    desynced = True
+                    send_error.__cause__ = exc
+                    fault_reason = f"worker {idx} disconnected during {method_name}()"
                     break
                 except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
-                    continue
-                if not ok:
-                    exc_name, msg, tb = payload
-                    err = _build_remote_error(idx, method_name, exc_name, msg, tb)
-                    if first_error is None:
-                        first_error = err
-                    continue
-                results.append(_detach_owned_tensors(payload) if detach else payload)
+                    # Preserve serialization errors (e.g. TypeError / PicklingError)
+                    # while still draining replies from earlier workers in Phase 2.
+                    send_error = exc
+                    break
+
+            first_error = send_error
+
+            # Phase 2 (gather): drain every worker that received a request unless
+            # Phase 1 already hit a fatal transport fault.
+            if fault_reason is None:
+                deadline = (
+                    time.monotonic() + self._rpc_timeout_s
+                    if self._rpc_timeout_s is not None
+                    else None
+                )
+                for idx in sent:
+                    try:
+                        ok, payload = self._recv_with_deadline(
+                            self._conns[idx],
+                            self._procs[idx],
+                            idx,
+                            method_name,
+                            deadline,
+                        )
+                    except TimeoutError as exc:
+                        if first_error is None:
+                            first_error = exc
+                        fault_reason = f"timed out waiting for {method_name}()"
+                        break
+                    except _WorkerDisconnectedError as exc:
+                        if first_error is None:
+                            first_error = exc
+                        fault_reason = (
+                            f"worker {idx} disconnected during {method_name}()"
+                        )
+                        break
+                    except Exception as exc:
+                        if first_error is None:
+                            first_error = exc
+                        continue
+                    if not ok:
+                        exc_name, msg, tb = payload
+                        err = _build_remote_error(idx, method_name, exc_name, msg, tb)
+                        if first_error is None:
+                            first_error = err
+                        continue
+                    results.append(
+                        _detach_owned_tensors(payload) if detach else payload
+                    )
         except BaseException:
-            if sent:
+            if send_started:
                 self._shutdown_workers(graceful=False)
                 self._faulted_reason = f"interrupted during {method_name}()"
             raise
 
-        if desynced:
+        if fault_reason is not None:
             self._shutdown_workers(graceful=False)
-            self._faulted_reason = f"timed out waiting for {method_name}()"
+            self._faulted_reason = fault_reason
 
         if first_error is not None:
             raise first_error

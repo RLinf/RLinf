@@ -26,7 +26,7 @@ Which Guide Should I Read?
      - ``Env`` / ``VectorEnv`` / ``Sandbox`` + ``EnvServer``
      - :doc:`Custom Environments and Sandboxes <env_server>`
    * - New physics simulator
-     - ``SupportedEnvType`` + ``get_env_cls()``
+     - ``BUILTIN_ENV_MANIFESTS`` / ``@register_env``
      - :doc:`Simulator Env <new_env>`
    * - New sensor, arm, or physical robot
      - Local part → robot tree → remote placement

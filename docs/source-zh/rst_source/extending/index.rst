@@ -26,7 +26,7 @@
      - ``Env`` / ``VectorEnv`` / ``Sandbox`` 与 ``EnvServer``
      - :doc:`自定义环境与沙箱 <env_server>`
    * - 接入新的物理仿真 Env
-     - ``SupportedEnvType`` 与 ``get_env_cls()``
+     - ``BUILTIN_ENV_MANIFESTS`` / ``@register_env``
      - :doc:`仿真 Env <new_env>`
    * - 接入新的传感器、机械臂或真机硬件
      - 单部件本地验证 → 组合整机 → 远程 Placement

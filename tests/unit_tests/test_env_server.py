@@ -4123,12 +4123,23 @@ def test_maniskill_offload_env_preserves_state_across_forced_onload(monkeypatch)
 class _SlowFastProcessEnv:
     """Worker env for timeout desync and faulted-group recovery tests."""
 
+    def __init__(self, slot: int = 0) -> None:
+        self.slot = slot
+        self.count = 0
+
     def slow(self, delay: float) -> str:
         time.sleep(delay)
         return "FROM_SLOW"
 
     def fast(self) -> str:
         return "FROM_FAST"
+
+    def bump(self, tag: str = "") -> tuple[int, int, str]:
+        self.count += 1
+        return self.slot, self.count, tag
+
+    def crash(self) -> None:
+        os._exit(9)
 
     def get_state(self) -> bytes:
         return b"ok"
@@ -4138,6 +4149,13 @@ class _SlowFastProcessEnv:
 
     def close(self) -> None:
         return None
+
+
+class _InterruptOnPickle:
+    """Raises KeyboardInterrupt during Phase-1 scatter pickling."""
+
+    def __reduce__(self):
+        raise KeyboardInterrupt("simulated interrupt during scatter")
 
 
 class _FailOnceLoadEnv:
@@ -4234,6 +4252,38 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
             )
         assert time.monotonic() - t0 < 8.0
 
+    # Round-3 F1: KeyboardInterrupt during Phase-1 scatter faults the group instead
+    # of leaving stale replies in earlier workers' pipes.
+    from rlinf.envs import per_env
+
+    with ProcessEnvGroup(
+        [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
+        offload="process_respawn",
+    ) as group:
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+            group.bump(per_env(["STALE", _InterruptOnPickle()]))
+        assert group._procs == []
+        with pytest.raises(RuntimeError, match="interrupted"):
+            group.bump("FRESH")
+        group.offload(keep_state=False)
+        assert group.onload() is False
+        assert group.bump("FRESH") == [(0, 1, "FRESH"), (1, 1, "FRESH")]
+
+    # Round-3 F2: Worker crash reaps exitcode, terminates surviving workers, and
+    # faults the group to prevent split-brain mutations.
+    with ProcessEnvGroup(
+        [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
+        offload="process_respawn",
+    ) as group:
+        with pytest.raises(RuntimeError, match="exitcode=9"):
+            group.on([1]).crash()
+        assert group._procs == []
+        with pytest.raises(RuntimeError, match="disconnected"):
+            group.bump("AFTER_CRASH")
+        group.offload(keep_state=False)
+        assert group.onload() is False
+        assert group.bump("RECOVERED") == [(0, 1, "RECOVERED"), (1, 1, "RECOVERED")]
+
 
 def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_from_yaml_hook(
     tmp_path: Path,
@@ -4245,13 +4295,12 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_from_yam
     reg_data = {
         "version": 1,
         "envs": {
-            # Pre-Phase-2 / minimal built-in entry: must inherit built-in hooks.
+            # Pre-Phase-2 / minimal built-in entry omitting mode and hooks.
             "libero": {
                 "sandbox": "venv",
                 "slot_dir": str(env_dir / "envs" / "libero"),
                 "manifest": {
                     "name": "libero",
-                    "mode": "vector",
                     "sandbox": "venv",
                     "deps": ["custom-dep"],
                 },
@@ -4298,9 +4347,10 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_from_yam
     }
     (env_dir / "registry.json").write_text(json.dumps(reg_data), encoding="utf-8")
 
-    # F2: minimal built-in dir manifest preserves loader, action_preparer, metadata.
+    # F2 + Round-3 F3: minimal built-in dir manifest preserves mode, loader, action_preparer, metadata.
     libero_m = EnvRegistry.get("libero", env_dir=env_dir)
     builtin_libero = EnvRegistry._BUILTINS["libero"]
+    assert libero_m.mode == "vector"
     assert libero_m.deps == ("custom-dep",)
     assert libero_m.loader == builtin_libero.loader
     assert libero_m.action_preparer == builtin_libero.action_preparer
