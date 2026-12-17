@@ -14,46 +14,20 @@
 
 """RLinf control-plane routes mounted onto SRT and SGLang Diffusion FastAPI apps.
 
-Server-mode rollout drives a sglang HTTP server from the RLinf rollout
-worker over loopback. Three capabilities (``run_task_method`` /
-``sync_hf_weight`` / ``abort_generation``) exist only as Python methods,
-so they need matching HTTP routes mounted before uvicorn starts serving.
-
-Requests carry arbitrary Python objects (worker address, placement,
-config) that the ZMQ path already pickles today, so the body is
-``{"payload_b64": base64(pickle.dumps(obj))}`` and each handler unpickles
-it before forwarding to the runtime control manager.
-
-Security: these routes unpickle the request body — an RCE surface. The
-server binds to 127.0.0.1 unless the router or multi-node data plane needs
-otherwise, and ``PeerWhitelistMiddleware`` installed alongside these
-routes keeps non-local requests off them in that mode.
+Server-mode rollout drives a managed SGLang HTTP server over loopback for
+control operations (``run_task_method``, ``sync_hf_weight``, and
+``abort_generation``). Payloads use binary ``application/x-rlinf-frame`` frames
+encoded by :class:`BinaryFrameCodec` behind ``PeerWhitelistMiddleware``.
 """
 
-import base64
-import pickle
 from collections.abc import Collection
-from typing import Any
 
-from fastapi import Request
-from pydantic import BaseModel
+from fastapi import Request, Response
 
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
+from rlinf.scheduler.transport.codec import BinaryFrameCodec
+from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 from rlinf.utils.logging import get_logger
-
-
-class RlinfPayload(BaseModel):
-    """Body of every /rlinf/* route: a pickled request object, b64-wrapped."""
-
-    payload_b64: str
-
-
-def _decode(payload: RlinfPayload) -> Any:
-    return pickle.loads(base64.b64decode(payload.payload_b64))
-
-
-def _encode(result: Any) -> dict:
-    return {"payload_b64": base64.b64encode(pickle.dumps(result)).decode()}
 
 
 def _manager(request: Request):
@@ -65,21 +39,27 @@ def _manager(request: Request):
     return get_global_state().tokenizer_manager
 
 
-async def rlinf_run_task_method(payload: RlinfPayload, request: Request) -> dict:
+async def rlinf_run_task_method(request: Request) -> Response:
     """Run a scheduler method through the runtime's control manager."""
-    result = await _manager(request).run_task_method(_decode(payload), request)
-    return _encode(result)
+    obj = decode_control_frame(await request.body())
+    result = await _manager(request).run_task_method(obj, request)
+    return Response(
+        content=encode_control_frame(result),
+        media_type=BinaryFrameCodec.CONTENT_TYPE,
+    )
 
 
-async def rlinf_sync_hf_weight(payload: RlinfPayload, request: Request) -> dict:
+async def rlinf_sync_hf_weight(request: Request) -> dict:
     """Trigger an actor-to-scheduler weight sync over RLinf communication."""
-    result = await _manager(request).sync_hf_weight(_decode(payload), request)
+    obj = decode_control_frame(await request.body())
+    result = await _manager(request).sync_hf_weight(obj, request)
     return {"status": "ok", **(result if isinstance(result, dict) else {})}
 
 
-async def rlinf_abort_generation(payload: RlinfPayload, request: Request) -> dict:
+async def rlinf_abort_generation(request: Request) -> dict:
     """Abort all in-flight generations."""
-    await _manager(request).abort_generation(_decode(payload), request)
+    obj = decode_control_frame(await request.body())
+    await _manager(request).abort_generation(obj, request)
     return {"status": "ok"}
 
 

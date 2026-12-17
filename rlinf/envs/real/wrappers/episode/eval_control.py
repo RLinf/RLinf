@@ -93,6 +93,7 @@ class KeyboardEvalControlWrapper(KeyboardSession):
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Use the operator's success or failure key to score and end the rollout."""
         if self._holding_until_reset:
             return self._idle_response(event=None)
         if not self._running:
@@ -107,32 +108,18 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             return self._idle_response(event=None)
 
         # Forward policy actions until the operator reports an outcome.
-        obs, reward, terminated, truncated, info = self.env.step(action)
+        obs, _, _, _, info = self.env.step(action)
         self._last_obs = obs
 
-        terminated = False
-        truncated = False
-
-        result: str | None = None
+        result = None
         for key in self.presses():
-            if key == "c":
-                terminated = True
-                reward = 1.0
-                result = "success"
-                # CollectEpisode(only_success=True) keys off info["success"].
-                info["success"] = True
+            if key in {"b", "c"}:
+                result = "success" if key == "c" else "failure"
                 self._running = False
-                self.log("Key 'c': success.")
-                break
-            if key == "b":
-                terminated = True
-                reward = 0.0
-                result = "failure"
-                info["success"] = False
-                self._running = False
-                self.log("Key 'b': failure.")
+                self.log("Key '%s': %s.", key, result)
                 break
 
+        terminated = result is not None
         if terminated:
             hold = getattr(self.env.unwrapped, "hold_measured_pose", None)
             if callable(hold):
@@ -143,7 +130,8 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             self._last_obs = deepcopy(obs)
         info["eval_phase"] = "rec" if self._running else "pre"
         info["eval_result"] = result
-        return obs, reward, terminated, truncated, info
+        info["success"] = result == "success"
+        return obs, float(info["success"]), terminated, False, info
 
     def _hold_fn(self) -> Any:
         env = self.env
