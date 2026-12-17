@@ -190,13 +190,8 @@ class AMLFlowMatchingActionHeadRL(nn.Module):
         else:
             sa_embs = torch.cat((future_tokens, action_features), dim=1)
 
-        try:
-            model_dtype = next(self.base.model.parameters()).dtype
-        except StopIteration:
-            model_buffer = next(self.base.model.buffers(), None)
-            model_dtype = (
-                model_buffer.dtype if model_buffer is not None else sa_embs.dtype
-            )
+        model_param = next(self.base.model.parameters(), None)
+        model_dtype = model_param.dtype if model_param is not None else x_t.dtype
         if sa_embs.dtype != model_dtype:
             sa_embs = sa_embs.to(dtype=model_dtype)
         if vl_embs.dtype != model_dtype:

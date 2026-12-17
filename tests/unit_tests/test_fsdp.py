@@ -390,6 +390,7 @@ def test_abot_value_head_uses_forward_dtype(single_rank_env, strategy):
 
 @pytest.mark.parametrize("strategy", ["fsdp", "fsdp_orig_params", "fsdp2"])
 def test_abot_default_forward_uses_sharded_autocast_dtype(single_rank_env, strategy):
+    import copy
     from functools import partial
     from types import SimpleNamespace
 
@@ -417,6 +418,7 @@ def test_abot_default_forward_uses_sharded_autocast_dtype(single_rank_env, strat
         def __init__(self):
             super().__init__()
             self.proj = nn.Linear(4, 4)
+            self.register_buffer("step_index", torch.zeros(1, dtype=torch.int64))
 
         def forward(self, hidden_states, encoder_hidden_states, timestep):
             return self.proj(hidden_states) + encoder_hidden_states.mean(
@@ -476,8 +478,6 @@ def test_abot_default_forward_uses_sharded_autocast_dtype(single_rank_env, strat
         "chains": chains,
         "denoise_inds": denoise_inds,
     }
-    import copy
-
     rollout_policy = copy.deepcopy(policy).to(torch.bfloat16)
     with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
         reference = rollout_policy(
@@ -501,7 +501,7 @@ def test_abot_default_forward_uses_sharded_autocast_dtype(single_rank_env, strat
         assert not isinstance(head.base.future_tokens, FSDPModule)
         assert get_fsdp_param_dtype(head) == torch.bfloat16
         if not hasattr(torch.cpu.Stream, "record_event"):
-            return
+            pytest.skip("CPU FSDP2 requires streams with record_event")
     else:
         wrapped = FSDP(
             policy,

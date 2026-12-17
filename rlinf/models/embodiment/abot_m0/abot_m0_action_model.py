@@ -535,9 +535,7 @@ class ABotM0ForRLActionPrediction(nn.Module, BasePolicy):
         # FSDP1 calls this method on the inner policy, outside the action head's unshard.
         head = self.action_head_rl
         compute_dtype = (
-            get_fsdp_param_dtype(head)
-            or get_fsdp_param_dtype(self)
-            or head.base.action_encoder.layer1.weight.dtype
+            get_fsdp_param_dtype(head) or head.base.action_encoder.layer1.weight.dtype
         )
         with (
             torch.autocast(device_type=chains.device.type, dtype=compute_dtype)
