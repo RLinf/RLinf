@@ -776,9 +776,11 @@ def validate_hybrid_shard_config(
                 "to be an integer of at least 2; "
                 f"got hybrid_shard_size={hybrid_shard_size!r}."
             )
-        if world_size is not None and world_size % hybrid_shard_size:
+        if world_size is not None and (
+            world_size <= 0 or world_size % hybrid_shard_size != 0
+        ):
             raise ValueError(
-                f"FSDP world size ({world_size}) must be divisible by "
+                f"FSDP world size ({world_size}) must be a positive multiple of "
                 f"hybrid_shard_size ({hybrid_shard_size})."
             )
     elif hybrid_shard_size is not None:
@@ -788,7 +790,7 @@ def validate_hybrid_shard_config(
         )
 
 
-def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
+def validate_fsdp_cfg(cfg: DictConfig, world_size: int | None = None) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
@@ -854,6 +856,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
             strategy=raw_strategy,
             sharding_strategy=raw_sharding,
             hybrid_shard_size=cfg.fsdp_config.get("hybrid_shard_size"),
+            world_size=world_size,
         )
 
         cfg.fsdp_config.strategy = strategy
@@ -4375,7 +4378,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         ), (
             f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
         )
-        cfg.actor = validate_fsdp_cfg(cfg.actor)
+        cfg.actor = validate_fsdp_cfg(cfg.actor, world_size=actor_world_size)
         if (
             cfg.get("inference", None) is not None
             and cfg.inference.get("fsdp_config", None) is not None

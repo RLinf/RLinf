@@ -7443,7 +7443,9 @@ def test_custom_single_turn_reasoning_advantage_and_struct_cfg_validation(monkey
         lambda *_args, **_kwargs: SimpleNamespace(get_world_size=lambda _role: 1),
     )
     monkeypatch.setattr(cfg_mod, "validate_rollout_cfg", lambda rollout, *_: rollout)
-    monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+    monkeypatch.setattr(
+        cfg_mod, "validate_fsdp_cfg", lambda actor, *_args, **_kwargs: actor
+    )
 
     def _make_reasoning_cfg(group_size: int):
         return OmegaConf.create(

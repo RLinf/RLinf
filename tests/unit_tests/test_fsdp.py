@@ -850,6 +850,32 @@ def test_hybrid_config_normalizes_case_and_rejects_hyphen_alias():
     assert validated.fsdp_config.sharding_strategy == "hybrid_shard"
 
 
+@pytest.mark.parametrize("world_size", [0, -4, 6])
+def test_hybrid_config_rejects_incompatible_world_size(world_size):
+    actor = OmegaConf.create(
+        {
+            "fsdp_config": {
+                "strategy": "fsdp",
+                "sharding_strategy": "hybrid_shard",
+                "hybrid_shard_size": 4,
+                "mixed_precision": {},
+            }
+        }
+    )
+    with pytest.raises(ValueError, match="hybrid_shard_size"):
+        validate_fsdp_cfg(actor, world_size=world_size)
+
+
+def test_get_sharding_strategy_normalizes_case_without_stripping():
+    from torch.distributed.fsdp import ShardingStrategy
+
+    from rlinf.hybrid_engines.fsdp.utils import get_sharding_strategy
+
+    assert get_sharding_strategy("HYBRID_SHARD") is ShardingStrategy.HYBRID_SHARD
+    with pytest.raises(AssertionError, match="Unknown sharding strategy"):
+        get_sharding_strategy(" hybrid_shard ")
+
+
 def test_sync_inference_rejects_non_1d_dtensor(tmp_path):
     from types import SimpleNamespace
 

@@ -1009,6 +1009,7 @@ def get_sharding_strategy(strategy_str: str) -> ShardingStrategy:
     Returns:
         ShardingStrategy: The corresponding ShardingStrategy enum value.
     """
+    strategy_str = str(strategy_str).lower()
     SHARDING_STRATEGIES = {
         "full_shard": ShardingStrategy.FULL_SHARD,
         "shard_grad_op": ShardingStrategy.SHARD_GRAD_OP,
