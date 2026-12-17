@@ -71,9 +71,7 @@ class Cosmos3Policy:
 
                 # Relabeling needs the full normalized expert target, even when
                 # the environment executes only a prefix of the predicted chunk.
-                normalized = torch.stack(
-                    [a.squeeze(0) if a.ndim == 3 else a for a in action_list]
-                ).to(self.device, dtype=torch.float32)
+                normalized = torch.stack(action_list).float()
                 model_actions = pad_action_to_max_dim(
                     normalized, int(self.omni.config.max_action_dim)
                 )
@@ -82,8 +80,8 @@ class Cosmos3Policy:
                     "prev_logprobs": None,
                     "prev_values": None,
                     "forward_inputs": {
-                        "action": actions.reshape(n, -1).clone(),
-                        "model_action": model_actions.reshape(n, -1).clone(),
+                        "action": actions.flatten(1),
+                        "model_action": model_actions.flatten(1),
                     },
                     "model_actions": model_actions,
                 }

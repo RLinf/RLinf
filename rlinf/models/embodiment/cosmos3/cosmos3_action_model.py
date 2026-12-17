@@ -394,18 +394,16 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
         n = images.shape[0]
         codec = self._codec()
         if codec.is_dagger:
-            captions = []
-            for task, video, size, fps in zip(
-                batch["prompt"],
-                batch[self.omni.input_video_key],
-                batch["image_size"],
-                batch["conditioning_fps"],
-                strict=True,
-            ):
-                captions.append(
-                    codec.action_caption(task, video[0], size, fps, has_wrist=has_wrist)
+            captions = [
+                codec.action_caption(task, video, size, fps, has_wrist=has_wrist)
+                for task, (video,), size, fps in zip(
+                    batch["prompt"],
+                    batch[self.omni.input_video_key],
+                    batch["image_size"],
+                    batch["conditioning_fps"],
+                    strict=True,
                 )
-                video[0] = video[0].to(compute_device)
+            ]
             batch[self.omni.input_caption_key] = captions
             batch["prompt"] = captions
 
@@ -415,18 +413,14 @@ class Cosmos3ActionModel(Cosmos3Policy, nn.Module, BasePolicy):
             seed = torch.randint(0, 2**31, (n,)).tolist()
         elif isinstance(seed, int):
             seed = [seed] * n
+        if guidance is None:
+            guidance = self._option("guidance", 1.5)
         output = self.omni.generate_samples_from_batch(
             batch,
             seed=seed,
-            num_steps=int(
-                num_steps
-                if num_steps is not None
-                else self._option("num_inference_steps", 30)
-            ),
+            num_steps=self.config.num_steps if num_steps is None else int(num_steps),
             shift=float(self._option("shift", 10.0)),
-            guidance=float(
-                guidance if guidance is not None else self._option("guidance", 1.5)
-            ),
+            guidance=float(guidance),
         )
         if len(output.get("action", [])) != n:
             raise RuntimeError("Cosmos3 native eval returned no action batch")

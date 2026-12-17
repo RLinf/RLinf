@@ -297,26 +297,22 @@ class InMemoryArrowStore:
         local_frame = local_idx - ep_start
 
         ep_ds = self._episode_datasets[ep_idx]
-        item: dict[str, Any] = ep_ds[local_frame]
-        item["task"] = self._tasks.get(int(item["task_index"].item()), "")
-
-        if self._image_keys and (self._video_window_size or self._keep_uint8_images):
-            end = local_frame + (self._video_window_size or 1)
+        clips = {}
+        if self._video_window_size and not self._keep_uint8_images:
+            window = ep_ds[local_frame : local_frame + self._video_window_size]
+            item = {key: values[0] for key, values in window.items()}
+            clips = {key: torch.stack(window[key]) for key in self._image_keys}
+        else:
+            item = ep_ds[local_frame]
             if self._keep_uint8_images:
+                end = local_frame + (self._video_window_size or 1)
                 clips = {
                     key: pixels[local_frame:end]
                     for key, pixels in self._episode_images[ep_idx].items()
                 }
-            elif self._video_window_size == 1:
-                clips = {key: item[key].unsqueeze(0) for key in self._image_keys}
-            else:
-                future = ep_ds.select_columns(list(self._image_keys))[
-                    local_frame + 1 : end
-                ]
-                clips = {
-                    key: torch.stack([item[key], *future[key]])
-                    for key in self._image_keys
-                }
+        item["task"] = self._tasks.get(int(item["task_index"].item()), "")
+
+        if clips:
             for key, frames in clips.items():
                 if self._image_transforms is not None:
                     if self._keep_uint8_images:

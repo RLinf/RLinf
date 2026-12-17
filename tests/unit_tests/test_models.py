@@ -4636,36 +4636,36 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     omni.config = SimpleNamespace(max_action_dim=64)
     omni.input_video_key = "video"
     omni.input_caption_key = "ai_caption"
-    omni.tokenize_text = MagicMock(return_value=torch.tensor([[1, 2, -1]]))
+    omni.vlm_tokenizer = MagicMock()
+    omni.vlm_tokenizer.apply_chat_template.return_value = [1, 2]
     model = Cosmos3ActionModel(omni, model_cfg=cfg, ema_enabled=False)
     video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
     actions = torch.zeros(1, 16, 7)
     actions[..., 0] = 0.2
     actions[..., 4] = 0.1
     actions[..., 6] = 1
-    padding = torch.zeros(1, 16, dtype=torch.bool)
-    padding[:, 14:] = True
     batch = model.prepare_lerobot_sft_batch(
         {
             "task": ["open the drawer"],
             "vision_images": video,
             **({"vision_wrist_images": video} if dual_view else {}),
             "actions": actions,
-            "actions_is_pad": padding,
-            "expert_executed": torch.ones_like(padding),
+            "expert_executed": torch.ones(1, 16, dtype=torch.bool),
         }
     )
     assert batch["mode"] == ["policy"]
+    assert batch["text_token_ids"][0][0].tolist() == [1, 2]
     assert batch["video"][0][0].shape[1] == 17
     assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
-    assert batch["sequence_plan"][0].condition_frame_indexes_action == [14, 15]
-    assert not batch["action"][0][0][14:].any()
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+    assert batch["action"][0][0].shape == (16, omni.config.max_action_dim)
 
     def sample(inputs, **kwargs):
         assert inputs["mode"] == batch["mode"]
         assert inputs["video"][0][0].shape[1] == 17
         assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
-        assert inputs["ai_caption"] == omni.tokenize_text.call_args.args[0]
+        messages = omni.vlm_tokenizer.apply_chat_template.call_args.args[0]
+        assert inputs["ai_caption"] == [messages[0]["content"]]
         assert kwargs["shift"] == cfg["shift"]
         assert kwargs["seed"] == [cfg["seed"]]
         # Feed the supervised target through the sampler's native output conversion.
@@ -4690,14 +4690,12 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     executed[1, -1] = False
     executed[2] = False
     clip = video.expand(3, -1, -1, -1, -1)
-    omni.tokenize_text.return_value = torch.tensor([[1, 2, -1]] * 3)
     mixed = model.prepare_lerobot_sft_batch(
         {
             "task": ["open the drawer"] * 3,
             "vision_images": clip,
             **({"vision_wrist_images": clip} if dual_view else {}),
             "actions": actions.expand(3, -1, -1),
-            "actions_is_pad": torch.zeros_like(executed),
             "expert_executed": executed,
         }
     )
