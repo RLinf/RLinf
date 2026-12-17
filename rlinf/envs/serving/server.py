@@ -471,6 +471,9 @@ class EnvServer:
         # Derive embodied defaults (such as ManiSkill control_mode) without resolving
         # unrelated actor/runner config keys.
         split_dict_mutable = dict(split_dict)
+        resolved_dir = (
+            dir or split_dict_mutable.get("dir") or slices["env_dir"] or ".rlinf"
+        )
         try:
             from rlinf.config import resolve_embodied_env_defaults
 
@@ -480,14 +483,15 @@ class EnvServer:
                     "model": {"policy_setup": slices["policy_setup"]}
                 }
             resolve_embodied_env_defaults(
-                env_name, split_dict_mutable, minimal_full, mode=split
+                env_name,
+                split_dict_mutable,
+                minimal_full,
+                mode=split,
+                env_dir=resolved_dir,
             )
         except ImportError:
             pass
 
-        resolved_dir = (
-            dir or split_dict_mutable.get("dir") or slices["env_dir"] or ".rlinf"
-        )
         raw_total = split_dict_mutable.get("total_num_envs")
         total_num_envs = int(raw_total) if raw_total is not None else 1
         stage_num = int(slices["stage_num"])

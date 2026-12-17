@@ -13,9 +13,9 @@ At a Glance
    * - Item
      - Details
    * - Files to create/edit
-     - ``rlinf/envs/sim/<name>/``, ``rlinf/envs/__init__.py``, ``rlinf/envs/action_utils.py``, ``examples/embodiment/config/env/<name>.yaml``
+     - ``rlinf/envs/sim/<name>/``, ``rlinf/envs/builtins.py``, ``rlinf/envs/action_utils.py``, ``examples/embodiment/config/env/<name>.yaml``
    * - Extension point
-     - ``SupportedEnvType`` and ``get_env_cls()`` in ``rlinf/envs/__init__.py``
+     - ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py`` (or ``@register_env`` for out-of-tree envs)
    * - Required interface
      - ``gym.Env`` with ``reset``, ``step``, ``num_envs``, ``total_num_group_envs``, and ``device``
    * - Local CPU verification
@@ -162,50 +162,44 @@ If your GPU simulator shares devices with actor or rollout workers, support offl
 3. Register the Environment and Format Actions
 ----------------------------------------------
 
-Register the environment in ``rlinf/envs/__init__.py`` by adding a ``SupportedEnvType`` member and a lazy-import branch inside ``get_env_cls()``. Keep the import inside the ``elif`` branch so optional simulator packages are loaded only when selected:
+Register an in-tree simulator by adding an ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py`` (and, if needed, a ``SupportedEnvType`` member in ``rlinf/envs/__init__.py``). Specify the loader, action preparer, and optional config hook as ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
 
 .. code-block:: python
 
-   class SupportedEnvType(Enum):
-       ...
-       POINT_REACH = "point_reach"
+   # rlinf/envs/builtins.py
+   BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = {
+       ...,
+       "point_reach": EnvManifest(
+           name="point_reach",
+           mode="vector",
+           sandbox="venv",
+           loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
+           action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
+       ),
+   }
 
-
-   def get_env_cls(env_type: str, env_cfg=None):
-       env_type = SupportedEnvType(env_type)
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
-
-           return PointReachEnv
-
-Next, check ``prepare_actions()`` in ``rlinf/envs/action_utils.py``. If your simulator consumes the policy's action tensor directly, the default ``else`` branch passes ``raw_chunk_actions`` through unchanged. If your simulator needs rescaling, gripper binarization, or coordinate remapping, add a branch for your ``SupportedEnvType``:
+Out-of-tree simulators can register the same metadata without editing RLinf via ``@register_env`` in a module loaded by ``RLINF_EXT_MODULE``:
 
 .. code-block:: python
 
-   def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+   from rlinf.envs import register_env
 
+   @register_env(
+       "point_reach",
+       mode="vector",
+       action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
+   )
+   class PointReachEnv(gym.Env):
+       ...
 
-   def prepare_actions(
-       raw_chunk_actions,
-       env_type: str,
-       model_type: str,
-       num_action_chunks,
-       action_dim,
-       action_scale: float = 1.0,
-       policy: str = "widowx_bridge",
-       wm_env_type=None,
-       env_cfg=None,
+If your simulator consumes the policy's action tensor directly, omit ``action_preparer`` and ``prepare_actions()`` passes ``raw_chunk_actions`` through unchanged. If it needs rescaling, gripper binarization, or coordinate remapping, define a preparer function accepting keyword arguments (for example in ``rlinf/envs/action_utils.py``):
+
+.. code-block:: python
+
+   def prepare_actions_for_point_reach(
+       *, raw_chunk_actions, action_scale: float = 1.0, **_
    ):
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           chunk_actions = prepare_actions_for_point_reach(
-               raw_chunk_actions=raw_chunk_actions,
-               action_scale=action_scale,
-           )
-       ...
-       return chunk_actions
+       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 4. Add a Hydra Configuration Preset
 -----------------------------------

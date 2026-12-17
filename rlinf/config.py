@@ -2999,12 +2999,13 @@ def resolve_embodied_env_defaults(
     full_cfg: dict[str, Any],
     *,
     mode: str = "train",
+    env_dir: Any = None,
 ) -> None:
     """Fill derived embodied env defaults from a full training YAML dict."""
     from rlinf.envs import EnvRegistry
 
     try:
-        manifest = EnvRegistry.get(env_type)
+        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
     except KeyError:
         return
     hook = manifest.resolve_config_hook()

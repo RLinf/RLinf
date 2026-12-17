@@ -4118,3 +4118,230 @@ def test_maniskill_offload_env_preserves_state_across_forced_onload(monkeypatch)
         assert env.counts() == (1, 3)
     finally:
         env.close()
+
+
+class _SlowFastProcessEnv:
+    """Worker env for timeout desync and faulted-group recovery tests."""
+
+    def slow(self, delay: float) -> str:
+        time.sleep(delay)
+        return "FROM_SLOW"
+
+    def fast(self) -> str:
+        return "FROM_FAST"
+
+    def get_state(self) -> bytes:
+        return b"ok"
+
+    def load_state(self, state: bytes) -> None:
+        del state
+
+    def close(self) -> None:
+        return None
+
+
+class _FailOnceLoadEnv:
+    """Worker env whose first load_state() fails once across respawned processes."""
+
+    def __init__(self, marker_path: str) -> None:
+        self._marker_path = marker_path
+        self.v = 0
+
+    def add(self, delta: int) -> int:
+        self.v += int(delta)
+        return self.v
+
+    def get_v(self) -> int:
+        return self.v
+
+    def get_state(self) -> bytes:
+        return json.dumps({"v": self.v}).encode()
+
+    def load_state(self, state: bytes) -> None:
+        marker = Path(self._marker_path)
+        if not marker.exists():
+            marker.write_text("failed_once", encoding="utf-8")
+            raise RuntimeError("transient load_state failure")
+        self.v = int(json.loads(state.decode())["v"])
+
+    def close(self) -> None:
+        return None
+
+
+class _InitDelayOrFailEnv:
+    """Worker env that either sleeps during __init__ or fails immediately."""
+
+    def __init__(self, delay: float, fail: bool) -> None:
+        if delay > 0:
+            time.sleep(delay)
+        if fail:
+            raise ValueError("fast init failure")
+
+    def close(self) -> None:
+        return None
+
+
+def _custom_dir_config_hook(env_cfg: dict[str, Any], **_kwargs: Any) -> None:
+    env_cfg["hook_applied"] = True
+
+
+def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
+    tmp_path: Path,
+):
+    from rlinf.envs import ProcessEnvGroup
+
+    # F1: Timeout tears down workers and faults group instead of returning stale replies.
+    with ProcessEnvGroup(
+        [_SlowFastProcessEnv], rpc_timeout_s=30.0, offload="process_respawn"
+    ) as group:
+        group._rpc_timeout_s = 0.4
+        with pytest.raises(TimeoutError):
+            group.slow(2.0)
+        time.sleep(0.2)
+        with pytest.raises(RuntimeError, match="timed out"):
+            group.fast()
+        with pytest.raises(RuntimeError, match="offload\\(keep_state=False\\)"):
+            group.offload(keep_state=True)
+        # Explicit stateless offload + onload recovers cleanly.
+        group._rpc_timeout_s = 30.0
+        group.offload(keep_state=False)
+        assert group.onload() is False
+        assert group.fast() == ["FROM_FAST"]
+
+    # F3: onload() preserves _saved_states and kills un-restored workers if load_state fails.
+    marker = str(tmp_path / "fail_once.txt")
+    with ProcessEnvGroup(
+        [functools.partial(_FailOnceLoadEnv, marker)], offload="process_respawn"
+    ) as group:
+        assert group.add(42) == [42]
+        group.offload(keep_state=True)
+        assert group.is_offloaded is True and group.has_saved_state is True
+        with pytest.raises(RuntimeError, match="transient load_state failure"):
+            group.onload()
+        assert group.is_offloaded is True
+        assert group.has_saved_state is True
+        assert group._procs == []
+        # Retrying onload() restores the preserved state cleanly.
+        assert group.onload() is True
+        assert group.get_v() == [42]
+
+    # F4: Startup fails fast regardless of whether worker 0 or worker 1 fails first.
+    for specs in ([(0.0, True), (12.0, False)], [(12.0, False), (0.0, True)]):
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match="fast init failure"):
+            ProcessEnvGroup(
+                [functools.partial(_InitDelayOrFailEnv, d, f) for d, f in specs]
+            )
+        assert time.monotonic() - t0 < 8.0
+
+
+def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_from_yaml_hook(
+    tmp_path: Path,
+):
+    from rlinf.envs.action_utils import prepare_actions
+
+    env_dir = tmp_path / "rlinf_dir"
+    env_dir.mkdir(parents=True)
+    reg_data = {
+        "version": 1,
+        "envs": {
+            # Pre-Phase-2 / minimal built-in entry: must inherit built-in hooks.
+            "libero": {
+                "sandbox": "venv",
+                "slot_dir": str(env_dir / "envs" / "libero"),
+                "manifest": {
+                    "name": "libero",
+                    "mode": "vector",
+                    "sandbox": "venv",
+                    "deps": ["custom-dep"],
+                },
+                "installed_at": 0.0,
+            },
+            # Built-in entry overriding supports_offload=False explicitly.
+            "maniskill": {
+                "sandbox": "venv",
+                "slot_dir": str(env_dir / "envs" / "maniskill"),
+                "manifest": {
+                    "name": "maniskill",
+                    "mode": "vector",
+                    "sandbox": "venv",
+                    "supports_offload": False,
+                },
+                "installed_at": 0.0,
+            },
+            # Built-in name with explicit custom loader: must NOT inherit built-in class.
+            "calvin": {
+                "sandbox": "venv",
+                "slot_dir": str(env_dir / "envs" / "calvin"),
+                "manifest": {
+                    "name": "calvin",
+                    "mode": "vector",
+                    "sandbox": "venv",
+                    "loader": f"{VectorSimEnv.__module__}:VectorSimEnv",
+                },
+                "installed_at": 0.0,
+            },
+            # Custom env installed in env_dir with a config_hook for from_yaml().
+            "dir_hook_env": {
+                "sandbox": "venv",
+                "slot_dir": str(env_dir / "envs" / "dir_hook_env"),
+                "manifest": {
+                    "name": "dir_hook_env",
+                    "mode": "vector",
+                    "sandbox": "venv",
+                    "loader": f"{VectorSimEnv.__module__}:VectorSimEnv",
+                    "config_hook": f"{__name__}:_custom_dir_config_hook",
+                },
+                "installed_at": 0.0,
+            },
+        },
+    }
+    (env_dir / "registry.json").write_text(json.dumps(reg_data), encoding="utf-8")
+
+    # F2: minimal built-in dir manifest preserves loader, action_preparer, metadata.
+    libero_m = EnvRegistry.get("libero", env_dir=env_dir)
+    builtin_libero = EnvRegistry._BUILTINS["libero"]
+    assert libero_m.deps == ("custom-dep",)
+    assert libero_m.loader == builtin_libero.loader
+    assert libero_m.action_preparer == builtin_libero.action_preparer
+    assert (
+        libero_m.skip_intermediate_renders_default
+        == builtin_libero.skip_intermediate_renders_default
+    )
+    raw_action = np.ones((1, 1, 7), dtype=np.float32)
+    prepared = prepare_actions(
+        raw_action,
+        env_type="libero",
+        model_type="openvla",
+        num_action_chunks=1,
+        action_dim=7,
+        env_dir=env_dir,
+    )
+    # prepare_actions_for_libero inverts OpenVLA gripper sign (1.0 -> -1.0).
+    assert float(prepared[0, 0, -1]) == pytest.approx(-1.0)
+
+    # Explicit overrides on a built-in dir entry stay intact while omitted hooks inherit.
+    ms_m = EnvRegistry.get("maniskill", env_dir=env_dir)
+    assert ms_m.supports_offload is False
+    assert ms_m.class_resolver == EnvRegistry._BUILTINS["maniskill"].class_resolver
+    assert ms_m.config_hook == EnvRegistry._BUILTINS["maniskill"].config_hook
+
+    # Explicit custom loader replaces the built-in class cleanly.
+    calvin_srv = EnvServer.from_name("calvin", num_envs=2, dir=env_dir)
+    assert calvin_srv._resolve_factory() is VectorSimEnv
+
+    # F6: EnvServer.from_yaml() forwards env_dir to resolve_embodied_env_defaults().
+    yaml_file = tmp_path / "dir_hook.yaml"
+    yaml_file.write_text(
+        textwrap.dedent(
+            """
+            env:
+              train:
+                env_type: dir_hook_env
+                total_num_envs: 2
+            """
+        ),
+        encoding="utf-8",
+    )
+    srv = EnvServer.from_yaml(yaml_file, dir=env_dir)
+    assert srv._env_cfg.hook_applied is True

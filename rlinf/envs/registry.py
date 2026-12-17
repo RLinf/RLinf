@@ -155,7 +155,33 @@ class EnvRegistry:
         env_entry = cls._read_dir_entry(name, env_dir)
         if not env_entry or "manifest" not in env_entry:
             return None
-        manifest = EnvManifest.from_dict(env_entry["manifest"])
+        raw = env_entry["manifest"]
+        if not isinstance(raw, dict):
+            return None
+        manifest = EnvManifest.from_dict(raw)
+        builtin = cls._BUILTINS.get(name)
+        if (
+            builtin is not None
+            and not raw.get("loader")
+            and not raw.get("class_resolver")
+        ):
+            # Installed built-in slots may only record install metadata (e.g.
+            # deps/sandbox/python) or pre-Phase-2 manifests; inherit omitted
+            # built-in runtime hooks unless explicitly overridden in the entry.
+            overrides: dict[str, Any] = {}
+            for field_name in (
+                "loader",
+                "class_resolver",
+                "action_preparer",
+                "config_hook",
+                "supports_offload",
+                "skip_intermediate_renders_default",
+                "physical",
+            ):
+                if field_name not in raw or raw[field_name] is None:
+                    overrides[field_name] = getattr(builtin, field_name)
+            if overrides:
+                manifest = replace(manifest, **overrides)
         installed_sb = env_entry.get("sandbox")
         if installed_sb and str(installed_sb) != manifest.sandbox:
             manifest = replace(manifest, sandbox=str(installed_sb))

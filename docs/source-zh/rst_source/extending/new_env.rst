@@ -13,9 +13,9 @@
    * - 项目
      - 说明
    * - 新增或修改的文件
-     - ``rlinf/envs/sim/<name>/``、``rlinf/envs/__init__.py``、``rlinf/envs/action_utils.py``、``examples/embodiment/config/env/<name>.yaml``
+     - ``rlinf/envs/sim/<name>/``、``rlinf/envs/builtins.py``、``rlinf/envs/action_utils.py``、``examples/embodiment/config/env/<name>.yaml``
    * - 扩展点
-     - ``rlinf/envs/__init__.py`` 中的 ``SupportedEnvType`` 与 ``get_env_cls()``
+     - ``rlinf/envs/builtins.py`` 中的 ``BUILTIN_ENV_MANIFESTS``，仓库外环境可用 ``@register_env``
    * - 必选接口
      - 继承 ``gym.Env``，提供 ``reset``、``step``、``num_envs``、``total_num_group_envs`` 与 ``device``
    * - 本地 CPU 验证
@@ -162,50 +162,44 @@
 3. 注册环境并适配动作格式
 -------------------------
 
-在 ``rlinf/envs/__init__.py`` 的 ``SupportedEnvType`` 枚举中新增成员，并在 ``get_env_cls()`` 中补充延迟导入分支。将导入放在 ``elif`` 分支内部，确保未选中该环境时不会加载可选仿真器依赖：
+对于仓库内仿真器，在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中登记一条 ``EnvManifest``；如有需要，再在 ``rlinf/envs/__init__.py`` 补充对应的 ``SupportedEnvType`` 成员。入口类、动作转换和配置钩子都使用 ``"module.path:Attr"`` 字符串填写，只有选中该环境时才会按需导入对应模块：
 
 .. code-block:: python
 
-   class SupportedEnvType(Enum):
-       ...
-       POINT_REACH = "point_reach"
+   # rlinf/envs/builtins.py
+   BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = {
+       ...,
+       "point_reach": EnvManifest(
+           name="point_reach",
+           mode="vector",
+           sandbox="venv",
+           loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
+           action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
+       ),
+   }
 
-
-   def get_env_cls(env_type: str, env_cfg=None):
-       env_type = SupportedEnvType(env_type)
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
-
-           return PointReachEnv
-
-接着检查 ``rlinf/envs/action_utils.py`` 中的 ``prepare_actions()``。如果仿真器可以直接消费策略输出的动作张量，默认的 ``else`` 分支会原样透传 ``raw_chunk_actions``；如果需要缩放、夹爪二值化或坐标映射，则按对应的 ``SupportedEnvType`` 新增处理分支：
+如果是仓库外自定义仿真器，无需修改 RLinf 源码，只需在 ``RLINF_EXT_MODULE`` 加载的模块中使用 ``@register_env`` 注册即可：
 
 .. code-block:: python
 
-   def prepare_actions_for_point_reach(raw_chunk_actions, action_scale: float):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+   from rlinf.envs import register_env
 
+   @register_env(
+       "point_reach",
+       mode="vector",
+       action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
+   )
+   class PointReachEnv(gym.Env):
+       ...
 
-   def prepare_actions(
-       raw_chunk_actions,
-       env_type: str,
-       model_type: str,
-       num_action_chunks,
-       action_dim,
-       action_scale: float = 1.0,
-       policy: str = "widowx_bridge",
-       wm_env_type=None,
-       env_cfg=None,
+如果仿真器直接接收策略输出的动作张量，可以省略 ``action_preparer``，``prepare_actions()`` 会原样返回 ``raw_chunk_actions``。若需要缩放、夹爪二值化或坐标变换，实现一个接收关键字参数的转换函数（如放在 ``rlinf/envs/action_utils.py`` 中）并绑定到 ``action_preparer``：
+
+.. code-block:: python
+
+   def prepare_actions_for_point_reach(
+       *, raw_chunk_actions, action_scale: float = 1.0, **_
    ):
-       ...
-       elif env_type == SupportedEnvType.POINT_REACH:
-           chunk_actions = prepare_actions_for_point_reach(
-               raw_chunk_actions=raw_chunk_actions,
-               action_scale=action_scale,
-           )
-       ...
-       return chunk_actions
+       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
 
 4. 添加 Hydra 配置预设
 ----------------------
