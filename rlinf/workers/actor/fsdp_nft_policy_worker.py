@@ -98,13 +98,21 @@ class _RolloutEMA:
                 if torch.is_tensor(value) and value.device.type != "cpu":
                     self.state_dict[key] = value.to("cpu")
 
-    def load(self, device_id: int | torch.device) -> None:
+    def load(self, device_id: int | str | torch.device) -> None:
         """Move cached EMA tensors from CPU back to ``device_id``."""
         if not self.state_dict:
             return
-        device = (
-            device_id if isinstance(device_id, torch.device) else torch.device(device_id)
-        )
+        if isinstance(device_id, torch.device):
+            device = device_id
+        elif isinstance(device_id, int):
+            device_type = Worker.torch_device_type
+            device = (
+                torch.device("cpu")
+                if device_type in (None, "cpu")
+                else torch.device(f"{device_type}:{device_id}")
+            )
+        else:
+            device = torch.device(device_id)
         for key, value in self.state_dict.items():
             if torch.is_tensor(value) and value.device.type == "cpu":
                 self.state_dict[key] = value.to(device)
@@ -252,7 +260,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         return super().get_rollout_state_dict()
 
     def _precompute_training_inputs(
-        self, *, env_name: str | None, use_reference: bool
+        self,
+        *,
+        env_name: str | None,
+        reference_state_dict: dict[str, Any] | None,
     ) -> None:
         forward_inputs = self.rollout_batch["forward_inputs"]
         num_steps = self.model.config.num_steps
@@ -278,7 +289,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
                 forward_inputs,
                 xcur,
                 timesteps,
-                use_reference=use_reference,
+                reference_state_dict=reference_state_dict,
                 executed_only=True,
                 env_name=env_name,
             )
@@ -287,7 +298,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
     def run_training(self) -> dict[str, float]:
         """Run Diffusion-NFT velocity updates with optional lagged EMA decay."""
         tau = self._current_tau()
-        off_policy_ema = tau < 1.0
+        off_policy_ema = self._rollout_ema is not None and self._rollout_ema.active(
+            int(self.version)
+        )
+        reference_state_dict = self._rollout_ema.state_dict if off_policy_ema else None
         # Off-policy EMA replay loads a separate reference model; defer loading
         # training weights until after replay to avoid a GPU->CPU->GPU round trip.
         if not off_policy_ema:
@@ -308,7 +322,8 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
 
         with torch.no_grad():
             self._precompute_training_inputs(
-                env_name=env_name, use_reference=off_policy_ema
+                env_name=env_name,
+                reference_state_dict=reference_state_dict,
             )
 
         if off_policy_ema:
@@ -397,6 +412,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
             del current
         self.optimizer.zero_grad()
         self.rollout_batch = None
+        self.rollout_batches = []
         clear_memory()
         mean_metrics = {key: float(np.mean(values)) for key, values in metrics.items()}
         return all_reduce_dict(mean_metrics, op=torch.distributed.ReduceOp.AVG)

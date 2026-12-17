@@ -77,6 +77,7 @@ class Wan22Model(torch.nn.Module, BasePolicy):
         self.pipeline = pipeline
         self.transformer = pipeline.transformer
         self._compiled_transformer_forward = None
+        self._reference_only = False
 
     @property
     def _no_split_modules(self) -> list[str]:
@@ -87,7 +88,7 @@ class Wan22Model(torch.nn.Module, BasePolicy):
     def to(self, device):
         module = super().to(device)
         device = torch.device(device)
-        if device.type == "cpu" and not getattr(self, "_reference_only", False):
+        if device.type == "cpu" and not self._reference_only:
             self.pipeline.vae.to(device=device)
             self.pipeline.text_encoder.to(device=device)
             if getattr(self.pipeline, "image_encoder", None) is not None:

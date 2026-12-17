@@ -16,120 +16,118 @@ from omegaconf import DictConfig
 
 from rlinf.scheduler.worker.worker import Worker
 
-_NON_PIPELINE_EMBODIED_LOSS_TYPES = frozenset(
-    {
-        "embodied_sac",
-        "rlt_ac",
-        "rlt_td3",
-        "prefix_off_policy",
-        "embodied_dagger",
-        "embodied_nft",
-        "embodied_art",
-        "supermimic",
-        "embodied_refl",
-    }
-)
-
 
 def get_actor_worker(cfg: DictConfig) -> type[Worker]:
     """Select the actor worker class for the configured task, backend, and loss."""
-    training_backend = cfg.actor.training_backend
-    if training_backend == "megatron":
-        from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+    runner_cfg = cfg.get("runner") or {}
+    algorithm_cfg = cfg.get("algorithm") or {}
 
-        return MegatronActor
-
-    if training_backend != "fsdp":
-        raise ValueError(f"Unsupported training backend: {training_backend}")
-
-    task_type = cfg.runner.get("task_type", None)
-    if task_type in (None, "reasoning", "coding_online_rl"):
-        from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
-
-        return FSDPActor
-    if task_type != "embodied":
+    task_type = runner_cfg.get("task_type", None)
+    if task_type not in (None, "reasoning", "coding_online_rl", "embodied"):
         raise ValueError(
             "get_actor_worker supports synchronous 'embodied', 'reasoning', "
             f"and 'coding_online_rl' tasks, got runner.task_type={task_type!r}."
         )
 
+    training_backend = cfg.actor.training_backend
+    if training_backend not in ("fsdp", "megatron"):
+        raise ValueError(f"Unsupported training backend: {training_backend}")
+
+    if task_type in (None, "reasoning", "coding_online_rl"):
+        if training_backend == "megatron":
+            from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+            return MegatronActor
+        from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+
+        return FSDPActor
+
+    if training_backend != "fsdp":
+        raise ValueError(
+            "Embodied tasks support only actor.training_backend='fsdp', "
+            f"got {training_backend!r}."
+        )
+
     if (
-        cfg.algorithm.get("staleness_threshold", None) is not None
-        or cfg.algorithm.get("behave_weight_threshold", None) is not None
+        algorithm_cfg.get("staleness_threshold", None) is not None
+        or algorithm_cfg.get("behave_weight_threshold", None) is not None
     ):
         raise ValueError(
             "Asynchronous embodied configs require examples/embodiment/train_async.py; "
             "get_actor_worker selects synchronous actor workers only."
         )
 
-    loss_type = cfg.algorithm.loss_type
-    use_training_pipeline = bool(cfg.runner.get("use_training_pipeline", False))
-    if use_training_pipeline and loss_type in _NON_PIPELINE_EMBODIED_LOSS_TYPES:
-        raise ValueError(
-            f"runner.use_training_pipeline=True is not supported for {loss_type}."
-        )
+    loss_type = algorithm_cfg.get("loss_type", None)
+    use_training_pipeline = bool(runner_cfg.get("use_training_pipeline", False))
 
+    actor_cls: type[Worker] | None = None
     if loss_type == "embodied_nft":
         from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
 
-        return EmbodiedNFTFSDPPolicy
+        actor_cls = EmbodiedNFTFSDPPolicy
     elif loss_type == "embodied_art":
         from rlinf.workers.actor.fsdp_art_policy_worker import EmbodiedARTFSDPPolicy
 
-        return EmbodiedARTFSDPPolicy
+        actor_cls = EmbodiedARTFSDPPolicy
     elif loss_type == "embodied_sac":
         from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
 
-        return EmbodiedSACFSDPPolicy
+        actor_cls = EmbodiedSACFSDPPolicy
     elif loss_type == "rlt_ac":
         from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
 
-        return RLTACFSDPPolicy
+        actor_cls = RLTACFSDPPolicy
     elif loss_type == "rlt_td3":
         from rlinf.workers.actor.fsdp_rlt_td3_policy_worker import RLTTD3FSDPPolicy
 
-        return RLTTD3FSDPPolicy
+        actor_cls = RLTTD3FSDPPolicy
     elif loss_type == "prefix_off_policy":
         from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
             PrefixOffPolicyFSDPPolicy,
         )
 
-        return PrefixOffPolicyFSDPPolicy
+        actor_cls = PrefixOffPolicyFSDPPolicy
     elif loss_type == "embodied_dagger":
         from rlinf.workers.actor.fsdp_dagger_policy_worker import (
             EmbodiedDAGGERFSDPPolicy,
         )
 
-        return EmbodiedDAGGERFSDPPolicy
+        actor_cls = EmbodiedDAGGERFSDPPolicy
     elif loss_type == "supermimic":
         from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
             EmbodiedSuperMimicFSDPPolicy,
         )
 
-        return EmbodiedSuperMimicFSDPPolicy
+        actor_cls = EmbodiedSuperMimicFSDPPolicy
     elif loss_type == "embodied_refl":
-        from rlinf.workers.actor.fsdp_refl_policy_worker import (
-            EmbodiedReFLFSDPPolicy,
-        )
+        from rlinf.workers.actor.fsdp_refl_policy_worker import EmbodiedReFLFSDPPolicy
 
-        return EmbodiedReFLFSDPPolicy
-    else:
-        if not bool(cfg.runner.get("only_eval", False)):
-            import rlinf.algorithms.losses  # noqa: F401
-            from rlinf.algorithms.registry import LOSS_REGISTRY
-            from rlinf.config import load_user_extension_module
+        actor_cls = EmbodiedReFLFSDPPolicy
 
-            load_user_extension_module()
-            if not isinstance(loss_type, str) or loss_type.lower() not in LOSS_REGISTRY:
-                raise ValueError(
-                    f"Unsupported synchronous embodied algorithm.loss_type={loss_type!r}."
-                )
+    if actor_cls is not None:
         if use_training_pipeline:
-            from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
-                PipelineEmbodiedFSDPActor,
+            raise ValueError(
+                f"runner.use_training_pipeline=True is not supported for {loss_type}."
+            )
+        return actor_cls
+
+    if not bool(runner_cfg.get("only_eval", False)):
+        import rlinf.algorithms.losses  # noqa: F401
+        from rlinf.algorithms.registry import LOSS_REGISTRY
+        from rlinf.config import load_user_extension_module
+
+        load_user_extension_module()
+        if not isinstance(loss_type, str) or loss_type.lower() not in LOSS_REGISTRY:
+            raise ValueError(
+                f"Unsupported synchronous embodied algorithm.loss_type={loss_type!r}."
             )
 
-            return PipelineEmbodiedFSDPActor
-        from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    if use_training_pipeline:
+        from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
+            PipelineEmbodiedFSDPActor,
+        )
 
-        return EmbodiedFSDPActor
+        return PipelineEmbodiedFSDPActor
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    return EmbodiedFSDPActor

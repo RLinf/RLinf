@@ -401,3 +401,376 @@ def test_init_nft_ema_state_normalizes_wrapper_prefixes_on_both_sides():
         use_fp32=True,
     )
     assert ema_unwrapped["omni.net.w"].dtype == torch.float32
+
+
+class _TinyDiffusionVelocityPolicy(torch.nn.Module):
+    """Minimal velocity policy with dropout and executed-chunk slicing."""
+
+    def __init__(self, scale: float = 1.0) -> None:
+        super().__init__()
+        self.config = type("Cfg", (), {"num_steps": 4})()
+        self.scale = torch.nn.Parameter(torch.full((1,), scale, dtype=torch.float32))
+        self.dropout = torch.nn.Dropout(p=0.5)
+        self.reference_prepared = False
+        self.calls: list[dict] = []
+
+    def prepare_reference_model(self) -> None:
+        self.reference_prepared = True
+
+    def forward(
+        self,
+        forward_type,
+        forward_inputs,
+        velocity_inputs,
+        compute_values: bool = False,
+        executed_only: bool = False,
+        env_name: str | None = None,
+    ):
+        from rlinf.models.embodiment.base_policy import ForwardType
+
+        assert forward_type == ForwardType.VELOCITY
+        self.calls.append(
+            {
+                "training": self.training,
+                "executed_only": executed_only,
+                "env_name": env_name,
+            }
+        )
+        x_t = velocity_inputs["x_t"]
+        v = self.dropout(x_t) * self.scale + forward_inputs["cond"].unsqueeze(-1)
+        if executed_only:
+            v = v[:, :2]
+        return {"v_theta": v}
+
+
+def _cpu_worker_platform():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        current_device=lambda: torch.device("cpu"),
+        synchronize=lambda: None,
+        ipc_collect=lambda: None,
+        empty_cache=lambda: None,
+    )
+
+
+def test_rollout_ema_lifecycle_and_device_resolution(monkeypatch):
+    from rlinf.scheduler.worker.worker import Worker
+    from rlinf.workers.actor.fsdp_nft_policy_worker import _RolloutEMA
+
+    ema = _RolloutEMA([0.25, 1.0, 0, 2], use_fp32=True)
+    initial = {
+        "w": torch.tensor([1.0, 3.0], dtype=torch.bfloat16),
+        "frozen": torch.tensor([2.0], dtype=torch.bfloat16),
+        "meta": "v0",
+    }
+    ema.initialize(initial, ["w"])
+    assert ema.state_dict["w"].dtype == torch.float32
+    assert ema.state_dict["frozen"].dtype == torch.bfloat16
+    assert ema.active(0)
+    assert not ema.active(2)
+
+    ema.update(
+        {
+            "w": torch.tensor([5.0, 7.0], dtype=torch.bfloat16),
+            "frozen": torch.tensor([4.0], dtype=torch.bfloat16),
+            "meta": "v1",
+        },
+        version=0,
+    )
+    torch.testing.assert_close(ema.state_dict["w"], torch.tensor([2.0, 4.0]))
+    assert ema.state_dict["meta"] == "v1"
+
+    ema.offload()
+    assert ema.state_dict["w"].device.type == "cpu"
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    ema.load(0)
+    assert ema.state_dict["w"].device.type == "cpu"
+    ema.load(torch.device("cpu"))
+    ema.load("cpu")
+
+    # Non-CUDA integer device_id resolves through Worker.torch_device_type, not cuda:<id>.
+    monkeypatch.setattr(Worker, "torch_device_type", "meta")
+    ema.load(0)
+    assert ema.state_dict["w"].device.type == "meta"
+    assert ema.state_dict["frozen"].device.type == "meta"
+
+
+def test_rollout_ema_checkpoint_save_load_and_validation(tmp_path):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.workers.actor.fsdp_nft_policy_worker import _RolloutEMA
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{tmp_path / 'ema_pg'}",
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        ema = _RolloutEMA(0.5, use_fp32=True)
+        ema.initialize({"w": torch.tensor([1.0, 2.0], dtype=torch.bfloat16)}, ["w"])
+
+        warnings: list[str] = []
+        reinit_calls: list[bool] = []
+        ema.load_checkpoint(
+            str(tmp_path / "missing"),
+            reinit_fn=lambda: reinit_calls.append(True),
+            log_warning=warnings.append,
+        )
+        assert len(warnings) == 1 and reinit_calls == [True]
+
+        ckpt_dir = tmp_path / "ckpt"
+        ckpt_dir.mkdir()
+        ema.save(str(ckpt_dir), rank=0)
+        assert (ckpt_dir / ema.filename).is_file()
+        assert not (ckpt_dir / (ema.filename + ".tmp")).exists()
+
+        ema.state_dict["w"].zero_()
+        ema.load_checkpoint(
+            str(ckpt_dir),
+            reinit_fn=lambda: reinit_calls.append(True),
+            log_warning=warnings.append,
+        )
+        torch.testing.assert_close(ema.state_dict["w"], torch.tensor([1.0, 2.0]))
+
+        # Key mismatch.
+        torch.save({"other": torch.zeros(2)}, ckpt_dir / ema.filename)
+        with pytest.raises(ValueError, match="keys do not match"):
+            ema.load_checkpoint(
+                str(ckpt_dir), reinit_fn=lambda: None, log_warning=lambda _: None
+            )
+
+        # Shape mismatch.
+        torch.save({"w": torch.zeros(3)}, ckpt_dir / ema.filename)
+        with pytest.raises(ValueError, match="expected shape"):
+            ema.load_checkpoint(
+                str(ckpt_dir), reinit_fn=lambda: None, log_warning=lambda _: None
+            )
+
+        # Dtype mismatch.
+        torch.save({"w": torch.zeros(2, dtype=torch.int64)}, ckpt_dir / ema.filename)
+        with pytest.raises(ValueError, match="expected shape"):
+            ema.load_checkpoint(
+                str(ckpt_dir), reinit_fn=lambda: None, log_warning=lambda _: None
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_replay_velocities_multi_step_executed_only_reference_amp_and_rollback(
+    monkeypatch,
+):
+    from rlinf.scheduler.worker.worker import Worker
+    from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
+        EmbodiedDiffusionFSDPPolicy,
+    )
+
+    platform = _cpu_worker_platform()
+    monkeypatch.setattr(Worker, "torch_platform", platform)
+
+    class _TrackingAmp:
+        def __init__(self) -> None:
+            self.entries = 0
+
+        def __enter__(self) -> None:
+            self.entries += 1
+
+        def __exit__(self, *args) -> None:
+            return None
+
+    amp_ctx = _TrackingAmp()
+    actor = object.__new__(EmbodiedDiffusionFSDPPolicy)
+    actor.cfg = OmegaConf.create({"actor": {"micro_batch_size": 2}})
+    actor.device = torch.device("cpu")
+    actor.torch_platform = platform
+    actor.amp_context = amp_ctx
+    actor.is_weight_offloaded = False
+    actor._cached_ref_model = None
+    actor.model = _TinyDiffusionVelocityPolicy(scale=2.0)
+    actor.model.train()
+
+    offload_calls: list[str] = []
+
+    def _offload(offload_grad: bool = False) -> None:
+        actor.is_weight_offloaded = True
+        offload_calls.append("offload")
+
+    def _load(device_id, load_grad: bool = False) -> None:
+        actor.is_weight_offloaded = False
+        offload_calls.append("load")
+
+    actor.offload_param_and_grad = _offload
+    actor.load_param_and_grad = _load
+    actor.model_provider_func = lambda: _TinyDiffusionVelocityPolicy(scale=0.0)
+
+    cond = {"cond": torch.tensor([[0.5, 1.0, 1.5, 2.0]]).expand(3, -1).clone()}
+    states_multi = torch.arange(3 * 2 * 4 * 3, dtype=torch.float32).reshape(3, 2, 4, 3)
+    timesteps_multi = torch.tensor([[0.8, 0.4], [0.6, 0.2], [0.9, 0.1]])
+
+    online = actor.replay_velocities(
+        cond, states_multi, timesteps_multi, executed_only=True, env_name="env_a"
+    )
+    assert online.shape == (3, 2, 2, 3)
+    assert actor.model.training is True
+    assert all(not call["training"] for call in actor.model.calls)
+    assert all(call["env_name"] == "env_a" for call in actor.model.calls)
+    assert amp_ctx.entries == 4
+
+    # Reference replay uses eval() + amp_context and matches online replay for same weights.
+    amp_ctx.entries = 0
+    ref_state = {k: v.detach().clone() for k, v in actor.model.state_dict().items()}
+    replayed_ref = actor.replay_velocities(
+        cond,
+        states_multi,
+        timesteps_multi,
+        reference_state_dict=ref_state,
+        executed_only=True,
+        env_name="env_a",
+    )
+    torch.testing.assert_close(replayed_ref, online)
+    assert actor._cached_ref_model is not None
+    assert actor._cached_ref_model.reference_prepared is True
+    assert amp_ctx.entries == 4
+    assert offload_calls == ["offload", "load"]
+    assert actor.is_weight_offloaded is False
+
+    # Empty batches return empty tensors without crashing.
+    empty_single = actor.replay_velocities(
+        {"cond": torch.empty(0, 4)}, torch.empty(0, 4, 3), torch.empty(0)
+    )
+    assert empty_single.shape == (0, 4, 3)
+    empty_multi = actor.replay_velocities(
+        {"cond": torch.empty(0, 4)}, torch.empty(0, 2, 4, 3), torch.empty(0, 2)
+    )
+    assert empty_multi.shape == (0, 2, 4, 3)
+
+    # Setup exception still rolls back weight offload state.
+    actor._cached_ref_model = None
+    offload_calls.clear()
+
+    def _failing_provider():
+        raise RuntimeError("provider failed")
+
+    actor.model_provider_func = _failing_provider
+    with pytest.raises(RuntimeError, match="provider failed"):
+        actor.replay_velocities(
+            cond,
+            states_multi[:, 0],
+            timesteps_multi[:, 0],
+            reference_state_dict=ref_state,
+        )
+    assert offload_calls == ["offload", "load"]
+    assert actor.is_weight_offloaded is False
+
+
+def test_nft_worker_run_training_updates_ema_and_clears_rollout_batches(monkeypatch):
+    import inspect
+    from contextlib import nullcontext
+
+    from rlinf.scheduler.worker.worker import Worker
+    from rlinf.workers.actor.fsdp_nft_policy_worker import (
+        EmbodiedNFTFSDPPolicy,
+        _RolloutEMA,
+    )
+
+    platform = _cpu_worker_platform()
+    monkeypatch.setattr(Worker, "torch_platform", platform)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: False)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 1)
+
+    actor = object.__new__(EmbodiedNFTFSDPPolicy)
+    actor._rank, actor._world_size, actor.version = 0, 1, 0
+    actor.device, actor.torch_platform = torch.device("cpu"), platform
+    actor.enable_sft_co_train = False
+    actor.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "seed": 42,
+                "micro_batch_size": 2,
+                "global_batch_size": 2,
+            },
+            "algorithm": {
+                "nft_tau": [0.5, 1.0, 0, 1],
+                "nft_xcur_source": "rollout",
+                "recompute_v": True,
+                "nft_target_space": "x0",
+                "nft_loss_form": "mse",
+                "nft_weight_mode": "constant",
+                "update_epoch": 1,
+            },
+        }
+    )
+    actor.model = _TinyDiffusionVelocityPolicy(scale=1.0)
+    actor.optimizer = torch.optim.SGD(actor.model.parameters(), lr=0.1)
+    actor.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(actor.optimizer, lambda _: 1)
+    actor.amp_context = nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.is_weight_offloaded, actor.is_optimizer_offloaded = False, False
+    actor._cached_ref_model = None
+    actor.before_micro_batch = lambda *args, **kwargs: nullcontext()
+    actor.offload_param_and_grad = lambda offload_grad=False: setattr(
+        actor, "is_weight_offloaded", True
+    )
+    actor.load_param_and_grad = lambda device_id, load_grad=False: setattr(
+        actor, "is_weight_offloaded", False
+    )
+    actor.load_optimizer = lambda device_id: setattr(
+        actor, "is_optimizer_offloaded", False
+    )
+    actor.model_provider_func = lambda: _TinyDiffusionVelocityPolicy(scale=0.0)
+    actor.get_model_state_dict = lambda cpu_offload=False, full_state_dict=True: {
+        k: v.detach().clone() for k, v in actor.model.state_dict().items()
+    }
+
+    def _optimizer_step():
+        norm = torch.nn.utils.clip_grad_norm_(actor.model.parameters(), 10.0)
+        actor.optimizer.step()
+        return norm.item(), [0.1]
+
+    actor.optimizer_step = _optimizer_step
+    actor.build_optimizer_step_metrics = lambda grad_norm, lr_list: {
+        "actor/grad_norm": grad_norm,
+        "actor/lr": lr_list[0],
+    }
+
+    ema = _RolloutEMA(actor.cfg.algorithm.nft_tau, use_fp32=False)
+    ema.initialize(actor.get_model_state_dict(), ["scale"])
+    actor._rollout_ema = ema
+
+    assert actor.get_rollout_state_dict() is ema.state_dict
+    actor.version = 1
+    assert actor.get_rollout_state_dict() is not ema.state_dict
+    actor.version = 0
+
+    batch = {
+        "prev_logprobs": torch.zeros(2, 1),
+        "advantages": torch.tensor([[1.0], [0.0]]),
+        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
+        "forward_inputs": {
+            "cond": torch.ones(2, 4),
+            "nft_x0": torch.ones(2, 4, 3),
+            "nft_xcur": torch.full((2, 4, 3), 0.5),
+            "nft_step_index": torch.tensor([1, 2]),
+            "nft_noise_level": torch.zeros(2),
+        },
+    }
+    actor.rollout_batches = [batch]
+    actor._pool_env_names = [None]
+    actor._order_training_batch = lambda: None
+
+    before_scale = actor.model.scale.detach().clone()
+    before_ema = ema.state_dict["scale"].detach().clone()
+    metrics = inspect.unwrap(EmbodiedNFTFSDPPolicy.run_training)(actor)
+    assert metrics["actor/nft_tau"] == pytest.approx(0.5)
+    assert not torch.equal(actor.model.scale, before_scale)
+    torch.testing.assert_close(
+        ema.state_dict["scale"], 0.5 * before_ema + 0.5 * actor.model.scale.detach()
+    )
+    assert actor.rollout_batch is None
+    assert actor.rollout_batches == []

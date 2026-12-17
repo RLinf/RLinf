@@ -49,7 +49,9 @@ from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
     index_nested_batch,
 )
 
-_ROLLOUT_BOOKKEEPING_KEYS = frozenset({"chains", "denoise_inds", "action", "model_action"})
+_ROLLOUT_BOOKKEEPING_KEYS = frozenset(
+    {"chains", "denoise_inds", "action", "model_action"}
+)
 
 
 def _art_mask_count_metrics(counts: torch.Tensor, prefix: str) -> dict[str, float]:

@@ -93,6 +93,7 @@ class StableDiffusion3(torch.nn.Module, BasePolicy):
         self.model_path = str(config.model_path)
         self.pipeline = pipeline
         self.transformer = pipeline.transformer
+        self._reference_only = False
 
     @property
     def _no_split_modules(self) -> list[str]:
@@ -103,7 +104,7 @@ class StableDiffusion3(torch.nn.Module, BasePolicy):
     def to(self, device):
         module = super().to(device)
         device = torch.device(device)
-        if device.type == "cpu" and not getattr(self, "_reference_only", False):
+        if device.type == "cpu" and not self._reference_only:
             move_auxiliary_modules(self.pipeline, device=device)
         return module
 

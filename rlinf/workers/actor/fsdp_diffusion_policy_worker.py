@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
 import torch
@@ -110,11 +109,16 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         states: torch.Tensor,
         timesteps: torch.Tensor,
         *,
-        use_reference: bool = False,
+        reference_state_dict: dict[str, Any] | None = None,
         executed_only: bool = False,
         env_name: str | None = None,
     ) -> torch.Tensor:
-        """Evaluate frozen velocities across micro-batches on the online or ref model.
+        """Evaluate frozen velocities in eval mode under ``self.amp_context``.
+
+        Uses the online actor model when ``reference_state_dict`` is ``None``;
+        otherwise loads ``reference_state_dict`` into a cached non-FSDP
+        reference model while offloading the online actor weights. Always
+        restores model training mode and weight residency on exit.
 
         Supports both single-step inputs (``timesteps`` of shape ``[N]``) and
         multi-timestep trajectories (``timesteps`` of shape ``[N, T]``).
@@ -122,80 +126,71 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         micro_bs = int(self.cfg.actor.micro_batch_size)
         row_count = states.shape[0]
         multi_step = timesteps.ndim == 2
+        use_reference = reference_state_dict is not None
         training_was_on_device = False
         was_training = self.model.training
 
-        if use_reference:
-            training_was_on_device = not self.is_weight_offloaded
-            if training_was_on_device:
-                self.offload_param_and_grad()
-                clear_memory()
-            if self._cached_ref_model is None:
-                ref_model = self.model_provider_func()
-                ref_model.eval()
-                ref_model.requires_grad_(False)
-                ref_model.prepare_reference_model()
-                self._cached_ref_model = ref_model
-            else:
-                ref_model = self._cached_ref_model
-            ref_model.load_state_dict(self.get_rollout_state_dict(), strict=False)
-            ref_model.to(self.device)
-            active_model = ref_model
-            run_ctx = nullcontext()
-        else:
-            self.model.eval()
-            active_model = self.model
-            run_ctx = self.amp_context
-
         try:
-            if multi_step:
-                timestep_count = timesteps.shape[1]
-                replayed = torch.empty_like(states)
-                for start in range(0, row_count, micro_bs):
-                    rows = slice(start, min(start + micro_bs, row_count))
-                    fi_slice = put_tensor_device(
-                        index_nested_batch(condition_inputs, rows), self.device
-                    )
-                    for timestep_index in range(timestep_count):
-                        call_kwargs = self._velocity_call_kwargs(
-                            fi_slice,
-                            states[rows, timestep_index].to(self.device),
-                            timesteps[rows, timestep_index].to(self.device),
-                            executed_only=executed_only,
-                            env_name=env_name,
-                        )
-                        with run_ctx:
-                            out = active_model(**call_kwargs)
-                        replayed[rows, timestep_index] = out["v_theta"].detach().to(
-                            replayed.device
-                        )
+            if use_reference:
+                if not self.is_weight_offloaded:
+                    self.offload_param_and_grad()
+                    training_was_on_device = True
+                    clear_memory()
+                if self._cached_ref_model is None:
+                    ref_model = self.model_provider_func()
+                    ref_model.eval()
+                    ref_model.requires_grad_(False)
+                    ref_model.prepare_reference_model()
+                    self._cached_ref_model = ref_model
+                self._cached_ref_model.load_state_dict(
+                    reference_state_dict, strict=False
+                )
+                self._cached_ref_model.to(self.device)
+                active_model = self._cached_ref_model
             else:
-                chunks: list[torch.Tensor] = []
-                for start in range(0, row_count, micro_bs):
-                    rows = slice(start, min(start + micro_bs, row_count))
-                    fi_slice = put_tensor_device(
-                        index_nested_batch(condition_inputs, rows), self.device
-                    )
+                self.model.eval()
+                active_model = self.model
+
+            states_seq = states if multi_step else states.unsqueeze(1)
+            timesteps_seq = timesteps if multi_step else timesteps.unsqueeze(1)
+            timestep_count = timesteps_seq.shape[1]
+            if row_count == 0 or timestep_count == 0:
+                empty_shape = (
+                    (row_count, timestep_count, *states.shape[2:])
+                    if multi_step
+                    else (0, *states.shape[1:])
+                )
+                return states.new_empty(empty_shape)
+
+            chunks: list[torch.Tensor] = []
+            for start in range(0, row_count, micro_bs):
+                rows = slice(start, min(start + micro_bs, row_count))
+                fi_slice = put_tensor_device(
+                    index_nested_batch(condition_inputs, rows), self.device
+                )
+                step_chunks: list[torch.Tensor] = []
+                for timestep_index in range(timestep_count):
                     call_kwargs = self._velocity_call_kwargs(
                         fi_slice,
-                        states[rows].to(self.device),
-                        timesteps[rows].to(self.device),
+                        states_seq[rows, timestep_index].to(self.device),
+                        timesteps_seq[rows, timestep_index].to(self.device),
                         executed_only=executed_only,
                         env_name=env_name,
                     )
-                    with run_ctx:
+                    with self.amp_context:
                         out = active_model(**call_kwargs)
-                    chunks.append(out["v_theta"].detach().cpu())
-                replayed = torch.cat(chunks, dim=0).to(states.device)
+                    step_chunks.append(out["v_theta"].detach().cpu())
+                chunks.append(torch.stack(step_chunks, dim=1))
+            replayed = torch.cat(chunks, dim=0).to(states.device)
+            return replayed if multi_step else replayed.squeeze(1)
         finally:
             if use_reference:
-                with pinned_offload_context():
-                    self._cached_ref_model.to("cpu")
+                if self._cached_ref_model is not None:
+                    with pinned_offload_context():
+                        self._cached_ref_model.to("cpu")
                 clear_memory()
                 if training_was_on_device:
                     self.load_param_and_grad(self.device)
             else:
                 self.model.train(was_training)
                 self.torch_platform.empty_cache()
-
-        return replayed

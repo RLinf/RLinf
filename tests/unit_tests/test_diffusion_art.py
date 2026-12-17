@@ -950,7 +950,9 @@ def test_image_video_art_keep_full_latents_and_recompute_the_reference(
             super().__init__()
             self.offset = torch.nn.Parameter(torch.zeros(4, *latent_shape))
 
-        def forward(self, forward_type, forward_inputs, velocity_inputs, compute_values):
+        def forward(
+            self, forward_type, forward_inputs, velocity_inputs, compute_values
+        ):
             ids = forward_inputs["observation/state"][:, 0].long()
             assert forward_type == ForwardType.VELOCITY
             return {"v_theta": velocity_inputs["x_t"] + self.offset[ids]}
@@ -1175,32 +1177,35 @@ def test_openpi_art_and_nft_share_velocity_but_keep_distinct_horizons(
     assert model.action_out_proj.weight.grad.abs().sum() > 0
 
 
-def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
-    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+def test_art_rollout_shares_reference_and_keeps_eval_unchanged(
+    single_thread_eager_torch,
+):
     from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
 
-    policy = object.__new__(Pi0RL)
-    policy.action_horizon = 4
-    policy.model_action_dim = 3
-    policy.rl_cfg = Pi0RLConfig(rl_mode="art", seed=3)
-    policy._art_anchor_cache = None
-    policy.set_global_step(2)
-    reference = policy._default_art_anchor_noise()
-    assert reference.shape == (4, 3)
-    assert torch.equal(reference, policy._default_art_anchor_noise())
-    policy.set_global_step(3)
-    next_reference = policy._default_art_anchor_noise()
-    assert not torch.equal(reference, next_reference)
+    model, config = _tiny_art_pi0()
+    model.rl_cfg = replace(model.rl_cfg, seed=3)
+    model._art_anchor_cache = None
+    model.eval()
 
-    calls = []
+    fake = config.fake_obs(batch_size=1)
+
+    def _transform_sample(sample):
+        return {
+            "image": {k: v[0].numpy() for k, v in fake.images.items()},
+            "image_mask": {k: v[0].numpy() for k, v in fake.image_masks.items()},
+            "state": sample["observation/state"],
+            "tokenized_prompt": fake.tokenized_prompt[0].numpy(),
+            "tokenized_prompt_mask": fake.tokenized_prompt_mask[0].numpy(),
+        }
+
+    model._input_transform_fn = _transform_sample
+
     worker = object.__new__(MultiStepRolloutWorker)
     worker.cfg = OmegaConf.create({"actor": {"seed": 3}})
-    worker.version = 3
-    worker.hf_model = SimpleNamespace(
-        predict_action_batch=lambda **kwargs: (
-            calls.append(kwargs) or (torch.zeros(1, 1), {"forward_inputs": {}})
-        )
-    )
+    worker.version = 0
+    worker.global_step = 0
+    worker._decoupled_step = 0
+    worker.hf_model = model
     worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
     worker.algorithm_cfg = OmegaConf.create({})
     worker.enable_dagger = False
@@ -1211,20 +1216,58 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged():
     worker._eval_sampling_params = {}
     worker._timer_metrics = {}
     worker._accelerator_type = AcceleratorType.NO_ACCEL
-    policy_inputs = {"art_cluster_features": torch.ones(1, 26)}
-    _, result = worker._predict_rollout_actions(
-        PolicyInput(obs={"policy_inputs": policy_inputs}),
+
+    policy_inputs = {"art_cluster_features": torch.ones(2, 26)}
+    base_obs = {
+        "main_images": torch.zeros(2, 4, 4, 3, dtype=torch.uint8),
+        "states": torch.zeros(2, 4, dtype=torch.float32),
+        "task_descriptions": ["pick", "pick"],
+    }
+
+    worker.set_global_step(2)
+    assert model.global_step == 2
+    torch.manual_seed(11)
+    actions_a, train_a = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
         mode="train",
-        policy_kwargs={"unnorm_key": "libero_10"},
-        dagger_beta=0.5,
     )
-    torch.testing.assert_close(result["forward_inputs"], policy_inputs)
-    assert calls[0]["unnorm_key"] == "libero_10"
-    _, result = worker._predict_rollout_actions(
-        PolicyInput(obs={}), mode="eval", policy_kwargs={"unnorm_key": "libero_10"}
+    torch.manual_seed(12)
+    actions_b, train_b = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
     )
-    assert calls[1]["unnorm_key"] == "libero_10"
-    assert not result["forward_inputs"]
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_anchor"],
+        train_b["forward_inputs"]["art_anchor"],
+    )
+    assert not torch.equal(actions_a, actions_b)
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_cluster_features"],
+        policy_inputs["art_cluster_features"],
+    )
+
+    worker.set_global_step(3)
+    assert model.global_step == 3
+    torch.manual_seed(11)
+    _, train_next = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
+    )
+    assert not torch.equal(
+        train_a["forward_inputs"]["art_anchor"],
+        train_next["forward_inputs"]["art_anchor"],
+    )
+
+    torch.manual_seed(21)
+    eval_actions, eval_result = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="eval",
+    )
+    torch.manual_seed(21)
+    direct_eval_actions, _ = model.predict_action_batch(base_obs, mode="eval")
+    torch.testing.assert_close(eval_actions, direct_eval_actions)
+    assert "art_anchor" not in eval_result["forward_inputs"]
+    assert "art_cluster_features" not in eval_result["forward_inputs"]
 
 
 def test_cluster_training_gathers_states_across_ranks(tmp_path):

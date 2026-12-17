@@ -5171,3 +5171,141 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def test_get_actor_worker_dispatch_and_validation():
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
+    from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
+        PipelineEmbodiedFSDPActor,
+    )
+    from rlinf.workers.actor.fsdp_art_policy_worker import EmbodiedARTFSDPPolicy
+    from rlinf.workers.actor.fsdp_dagger_policy_worker import (
+        EmbodiedDAGGERFSDPPolicy,
+    )
+    from rlinf.workers.actor.fsdp_nft_policy_worker import EmbodiedNFTFSDPPolicy
+    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+        PrefixOffPolicyFSDPPolicy,
+    )
+    from rlinf.workers.actor.fsdp_refl_policy_worker import EmbodiedReFLFSDPPolicy
+    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACFSDPPolicy
+    from rlinf.workers.actor.fsdp_rlt_td3_policy_worker import RLTTD3FSDPPolicy
+    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+    from rlinf.workers.actor.fsdp_supermimic_policy_worker import (
+        EmbodiedSuperMimicFSDPPolicy,
+    )
+    from rlinf.workers.actor.utils import get_actor_worker
+
+    # Non-embodied synchronous FSDP tasks.
+    for task_type in (None, "reasoning", "coding_online_rl"):
+        cfg = OmegaConf.create(
+            {"actor": {"training_backend": "fsdp"}, "runner": {"task_type": task_type}}
+        )
+        assert get_actor_worker(cfg) is FSDPActor
+
+    # Optional Megatron check when megatron is installed.
+    if importlib.util.find_spec("megatron") is not None:
+        from rlinf.workers.actor.megatron_actor_worker import MegatronActor
+
+        cfg = OmegaConf.create(
+            {
+                "actor": {"training_backend": "megatron"},
+                "runner": {"task_type": "reasoning"},
+            }
+        )
+        assert get_actor_worker(cfg) is MegatronActor
+
+    # Invalid task_type, invalid backend, and megatron on embodied are rejected cleanly.
+    with pytest.raises(ValueError, match="runner.task_type"):
+        get_actor_worker(
+            OmegaConf.create(
+                {"actor": {"training_backend": "fsdp"}, "runner": {"task_type": "sft"}}
+            )
+        )
+    with pytest.raises(ValueError, match="Unsupported training backend"):
+        get_actor_worker(
+            OmegaConf.create(
+                {
+                    "actor": {"training_backend": "deepspeed"},
+                    "runner": {"task_type": "embodied"},
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="actor.training_backend='fsdp'"):
+        get_actor_worker(
+            OmegaConf.create(
+                {
+                    "actor": {"training_backend": "megatron"},
+                    "runner": {"task_type": "embodied"},
+                }
+            )
+        )
+
+    # Async embodied configs are rejected.
+    for async_key in ("staleness_threshold", "behave_weight_threshold"):
+        with pytest.raises(ValueError, match="Asynchronous embodied"):
+            get_actor_worker(
+                OmegaConf.create(
+                    {
+                        "actor": {"training_backend": "fsdp"},
+                        "runner": {"task_type": "embodied"},
+                        "algorithm": {"loss_type": "actor", async_key: 1},
+                    }
+                )
+            )
+
+    # Specialized embodied FSDP workers dispatch and reject training pipeline.
+    specialized = {
+        "embodied_nft": EmbodiedNFTFSDPPolicy,
+        "embodied_art": EmbodiedARTFSDPPolicy,
+        "embodied_sac": EmbodiedSACFSDPPolicy,
+        "rlt_ac": RLTACFSDPPolicy,
+        "rlt_td3": RLTTD3FSDPPolicy,
+        "prefix_off_policy": PrefixOffPolicyFSDPPolicy,
+        "embodied_dagger": EmbodiedDAGGERFSDPPolicy,
+        "supermimic": EmbodiedSuperMimicFSDPPolicy,
+        "embodied_refl": EmbodiedReFLFSDPPolicy,
+    }
+    for loss_type, expected_cls in specialized.items():
+        cfg = OmegaConf.create(
+            {
+                "actor": {"training_backend": "fsdp"},
+                "runner": {"task_type": "embodied"},
+                "algorithm": {"loss_type": loss_type},
+            }
+        )
+        assert get_actor_worker(cfg) is expected_cls
+        cfg.runner.use_training_pipeline = True
+        with pytest.raises(ValueError, match="use_training_pipeline=True"):
+            get_actor_worker(cfg)
+
+    # Registered policy loss supports both standard and pipeline actors.
+    cfg = OmegaConf.create(
+        {
+            "actor": {"training_backend": "fsdp"},
+            "runner": {"task_type": "embodied"},
+            "algorithm": {"loss_type": "actor"},
+        }
+    )
+    assert get_actor_worker(cfg) is EmbodiedFSDPActor
+    cfg.runner.use_training_pipeline = True
+    assert get_actor_worker(cfg) is PipelineEmbodiedFSDPActor
+
+    # Unknown loss fails during training, while only_eval tolerates omitted loss_type.
+    with pytest.raises(ValueError, match="Unsupported synchronous embodied"):
+        get_actor_worker(
+            OmegaConf.create(
+                {
+                    "actor": {"training_backend": "fsdp"},
+                    "runner": {"task_type": "embodied"},
+                    "algorithm": {"loss_type": "unknown_loss"},
+                }
+            )
+        )
+    only_eval_cfg = OmegaConf.create(
+        {
+            "actor": {"training_backend": "fsdp"},
+            "runner": {"task_type": "embodied", "only_eval": True},
+        }
+    )
+    assert get_actor_worker(only_eval_cfg) is EmbodiedFSDPActor
