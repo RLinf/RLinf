@@ -19,6 +19,7 @@ import ctypes
 import logging
 import os
 import shlex
+import threading
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,14 +27,14 @@ from functools import cache
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from omegaconf import ListConfig
-from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 logger = logging.getLogger(__name__)
+_NVML_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # Module-level profiling state — toggled by the runner around gated steps.
@@ -346,7 +347,19 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of NVIDIA GPU devices on the node."""
-        return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+        try:
+            from ray._private.accelerators.nvidia_gpu import NvidiaGPUAcceleratorManager
+
+            return NvidiaGPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return torch.cuda.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -356,28 +369,65 @@ class NvidiaGPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the NVIDIA GPU."""
-        import ray._private.thirdparty.pynvml as pynvml
-
-        initialized = False
         try:
-            pynvml.nvmlInit()
-            initialized = True
-            handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            model = pynvml.nvmlDeviceGetName(handle)
-            if isinstance(model, bytes):
-                model = model.decode("utf-8")
-            model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
-            pynvml.nvmlShutdown()
-            return model
-        except pynvml.NVMLError as _:
-            return "UNKNOWN"
-        finally:
-            if initialized:
-                try:
-                    pynvml.nvmlShutdown()
-                except Exception:
-                    # Ignore shutdown errors to avoid masking earlier exceptions.
-                    pass
+            import ray._private.thirdparty.pynvml as pynvml
+        except ImportError:
+            import torch
+
+            if (
+                torch.cuda.is_available()
+                and getattr(torch.version, "hip", None) is None
+            ):
+                return NvidiaGPUManager._parse_nvidia_gpu_model(
+                    torch.cuda.get_device_name(0)
+                )
+            return None
+
+        with _NVML_LOCK:
+            initialized = False
+            try:
+                pynvml.nvmlInit()
+                initialized = True
+                handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                model = pynvml.nvmlDeviceGetName(handle)
+                if isinstance(model, bytes):
+                    model = model.decode("utf-8")
+                model = NvidiaGPUManager._parse_nvidia_gpu_model(model)
+                return model
+            except pynvml.NVMLError as _:
+                return "UNKNOWN"
+            finally:
+                if initialized:
+                    try:
+                        pynvml.nvmlShutdown()
+                    except Exception:
+                        # Ignore shutdown errors to avoid masking earlier exceptions.
+                        pass
+
+    @staticmethod
+    def get_nccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables shared by workers and servers."""
+        env_vars: dict[str, str] = {"NCCL_CUMEM_ENABLE": "0"}
+        if _torch_needs_avoid_record_streams():
+            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
+        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
+            warnings.warn(
+                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
+                "This may increase memory overhead with cudagraph+allreduce: "
+                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
+            )
+            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        return env_vars
+
+    @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default NCCL environment variables via the accelerator manager hook."""
+        return NvidiaGPUManager.get_nccl_env_vars()
+
+    @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether CUDA cross-process tensor IPC handles are supported."""
+        return True
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
@@ -417,16 +467,7 @@ class NvidiaGPUManager(AcceleratorManager):
                 env_vars[env_var] = str(egl_device_id)
 
         # NCCL env vars
-        env_vars["NCCL_CUMEM_ENABLE"] = "0"
-        if _torch_needs_avoid_record_streams():
-            env_vars["TORCH_NCCL_AVOID_RECORD_STREAMS"] = "1"
-        if os.environ.get("NCCL_CUMEM_ENABLE", "0") != "0":
-            warnings.warn(
-                f"NCCL_CUMEM_ENABLE is set to {os.environ['NCCL_CUMEM_ENABLE']}. However, "
-                "This may increase memory overhead with cudagraph+allreduce: "
-                "https://github.com/NVIDIA/nccl/issues/1234, and thus set to 0 by both vLLM and SGLang, see https://github.com/vllm-project/vllm/pull/24141.",
-            )
-            env_vars["NCCL_CUMEM_ENABLE"] = os.environ["NCCL_CUMEM_ENABLE"]
+        env_vars.update(NvidiaGPUManager.get_nccl_env_vars())
 
         return env_vars
 
@@ -499,7 +540,7 @@ class NvidiaGPUManager(AcceleratorManager):
         return "cuda"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupNCCL
 
