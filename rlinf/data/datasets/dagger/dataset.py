@@ -32,7 +32,7 @@ from rlinf.data.datasets.dagger.lerobot_io import (
     _episode_parquet_path,
     _hf_column_to_numpy_bool_1d,
     _load_lerobot_episode_frames,
-    _read_jsonl,
+    _read_lerobot_episodes,
     _read_lerobot_tasks,
 )
 from rlinf.utils.logging import get_logger
@@ -381,16 +381,21 @@ class RollingLeRobotDataset(Dataset):
             )
         return n_evicted
 
-    def _num_episode_starts(self, num_frames: int) -> int:
-        if self.video_window_size is None:
+    @staticmethod
+    def _num_episode_starts(
+        num_frames: int, video_window_size: int | None, chunk_size: int = 1
+    ) -> int:
+        if video_window_size is None:
             return num_frames
-        return max(0, num_frames - max(self.chunk_size, self.video_window_size) + 1)
+        return max(0, num_frames - max(chunk_size, video_window_size) + 1)
 
     def _append_episode_indices(self, episode: Any, physical_start: int) -> None:
         """Index eligible chunk starts identically for live and restored data."""
         if self._valid_physical_indices is None:
             return
-        count = self._num_episode_starts(len(episode))
+        count = self._num_episode_starts(
+            len(episode), self.video_window_size, self.chunk_size
+        )
         if self.require_all_intervene:
             if self.intervene_flag_key in episode.column_names:
                 flags = _hf_column_to_numpy_bool_1d(episode, self.intervene_flag_key)
@@ -416,51 +421,81 @@ class RollingLeRobotDataset(Dataset):
     # Archived shard resume
     # ------------------------------------------------------------------
 
-    def archived_shard_info(self, path: str | Path) -> dict[str, Any] | None:
-        """Count usable window starts in a finalized shard before intervention filtering."""
+    @staticmethod
+    def archived_shard_info(
+        path: str | Path, *, video_window_size: int | None = None
+    ) -> dict[str, Any] | None:
+        """Return shard metadata, counting complete clips when a video window is set."""
         path = Path(path)
         info_path = path / "meta" / "info.json"
-        episodes_path = path / "meta" / "episodes.jsonl"
         data_dir = path / "data"
-        if (
-            not info_path.is_file()
-            or not episodes_path.is_file()
-            or not data_dir.is_dir()
-        ):
+        if not info_path.is_file() or not data_dir.is_dir():
             return None
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
 
         try:
             with info_path.open() as f:
                 info = json.load(f)
-            episodes = _read_jsonl(episodes_path)
-        except (OSError, json.JSONDecodeError):
+            episodes = _read_lerobot_episodes(path)
+        except (OSError, ValueError, pa.ArrowException):
             return None
 
         if not episodes:
             return None
 
-        import pyarrow.parquet as pq
-
+        frames_by_file: dict[Path, int] = {}
+        episode_ids = set()
         total_starts = 0
-        total_frames = 0
         for episode in episodes:
             try:
+                episode_id = int(episode["episode_index"])
+                if episode_id in episode_ids:
+                    return None
+                episode_ids.add(episode_id)
                 parquet_path = _episode_parquet_path(path, info, episode)
                 if not parquet_path.is_file():
                     return None
-                num_frames = int(pq.read_metadata(parquet_path).num_rows)
-                total_frames += num_frames
-                total_starts += self._num_episode_starts(num_frames)
-            except Exception:  # noqa: BLE001
+                length = episode.get("length")
+                if length is None and "data/file_index" not in episode:
+                    length = pq.read_metadata(parquet_path).num_rows
+                episode_frames = int(length)
+                if episode_frames <= 0:
+                    return None
+                frames_by_file[parquet_path] = (
+                    frames_by_file.get(parquet_path, 0) + episode_frames
+                )
+                total_starts += RollingLeRobotDataset._num_episode_starts(
+                    episode_frames, video_window_size
+                )
+            except (
+                ArithmeticError,
+                AttributeError,
+                LookupError,
+                TypeError,
+                ValueError,
+                OSError,
+                pa.ArrowException,
+            ):
                 return None
 
-        if total_frames <= 0:
+        try:
+            if any(
+                pq.read_metadata(file).num_rows != count
+                for file, count in frames_by_file.items()
+            ):
+                return None
+        except (OSError, ValueError, pa.ArrowException):
             return None
 
-        return {
-            "num_episodes": len(episodes),
-            "num_frames": total_starts,
-        }
+        num_frames = sum(frames_by_file.values())
+        if (
+            info.get("total_episodes", len(episodes)) != len(episodes)
+            or info.get("total_frames", num_frames) != num_frames
+        ):
+            return None
+        return {"num_episodes": len(episodes), "num_frames": total_starts}
 
     def _load_archived_shard_store(
         self, path: str | Path
@@ -553,12 +588,11 @@ class RollingLeRobotDataset(Dataset):
         """Decode archived shard episodes without mutating dataset indexes."""
         path = Path(path)
         info_path = path / "meta" / "info.json"
-        episodes_path = path / "meta" / "episodes.jsonl"
         tasks = _read_lerobot_tasks(path / "meta" / "tasks.jsonl")
 
         with info_path.open() as f:
             info = json.load(f)
-        episodes = _read_jsonl(episodes_path)
+        episodes = _read_lerobot_episodes(path)
         feature_specs = info.get("features", {})
 
         shard_episodes = []
@@ -569,9 +603,16 @@ class RollingLeRobotDataset(Dataset):
                 shard_path=path,
                 feature_specs=feature_specs,
                 task_by_index=tasks,
+                episode_index=episode["episode_index"]
+                if "data/file_index" in episode
+                else None,
             )
-            if not ep_frames:
-                continue
+            length = episode.get("length")
+            if length is not None and len(ep_frames) != int(length):
+                raise ValueError(
+                    f"Expected {length} frames for episode {episode['episode_index']} "
+                    f"in {parquet_path}, found {len(ep_frames)}"
+                )
             shard_episodes.append(ep_frames)
 
         return path, shard_episodes
