@@ -130,6 +130,10 @@ def _format_macro_result(
         out["remaining_native_budget"] = item["remaining_native_budget"]
     if "cameras" in item:
         out["cameras"] = list(item["cameras"])
+    if "progress_score" in item:
+        out["progress_score"] = float(item["progress_score"])
+    if "task_score" in item:
+        out["task_score"] = float(item["task_score"])
     if "timing" in item:
         out["timing"] = item["timing"]
     return out

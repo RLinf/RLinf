@@ -1826,3 +1826,99 @@ def test_subprocess_cohort_cold_reset_uses_startup_timeout_until_warm(tmp_path: 
     assert client.reset_macro([2]) == [{"done": False}]
 
     assert seen_poll_timeouts == [1200.0, 1200.0, 180.0, 180.0]
+
+
+def test_robodojo_progress_score_propagates_through_pool_and_env():
+    """Milestone progress_score/task_score emitted by RoboDojoCohortProcess.step_macro()
+    must survive cohort_pool._format_macro_result() and reach RoboDojoRobotUseEnv.step()."""
+    state0 = _sample_robodojo_state()
+
+    class _ScoringWorker:
+        def __init__(self, num_envs: int):
+            self.num_envs = num_envs
+
+        def reset_macro(self, seeds):
+            del seeds
+            return [
+                {
+                    "state": state0,
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
+                    "instruction": "stack blocks",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                    "budget_left_pct": 100,
+                    "cameras": list(ROBODOJO_CAMERAS),
+                }
+                for _ in range(self.num_envs)
+            ]
+
+        def step_macro(self, actions):
+            del actions
+            scores = [0.25, 0.40]
+            return [
+                {
+                    "state": state0,
+                    "image_data": ["b64_head", "b64_left", "b64_right"],
+                    "instruction": "stack blocks",
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": "reached",
+                    "native_steps": 10,
+                    "budget_left_pct": 90,
+                    "cameras": list(ROBODOJO_CAMERAS),
+                    "progress_score": scores[i],
+                    "task_score": scores[i] * 100.0,
+                }
+                for i in range(self.num_envs)
+            ]
+
+        def close(self, clear_cache=False):
+            del clear_cache
+
+    async def _run():
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_blocks_by_language"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            actor_factory=lambda _t, _g, n, _c: _ScoringWorker(n),
+        )
+        await pool.start()
+        env0 = RoboDojoRobotUseEnv({"task_name": "stack_blocks_by_language"}, pool=pool)
+        env1 = RoboDojoRobotUseEnv({"task_name": "stack_blocks_by_language"}, pool=pool)
+        try:
+            await asyncio.gather(
+                env0.reset(
+                    options={
+                        "task_name": "stack_blocks_by_language",
+                        "group_id": "prog_grp",
+                        "group_size": 2,
+                        "layout_id": 0,
+                    }
+                ),
+                env1.reset(
+                    options={
+                        "task_name": "stack_blocks_by_language",
+                        "group_id": "prog_grp",
+                        "group_size": 2,
+                        "layout_id": 0,
+                    }
+                ),
+            )
+            (_, _, _, _, info0), (_, _, _, _, info1) = await asyncio.gather(
+                env0.step({"tool": "move_to", "arm": "left", "x": 30.0}),
+                env1.step({"tool": "move_to", "arm": "left", "x": 30.0}),
+            )
+            assert math.isclose(info0["progress_score"], 0.25)
+            assert math.isclose(info0["task_score"], 25.0)
+            assert math.isclose(info1["progress_score"], 0.40)
+            assert math.isclose(info1["task_score"], 40.0)
+        finally:
+            await asyncio.gather(env0.close(), env1.close())
+            await pool.astop()
+
+    asyncio.run(_run())

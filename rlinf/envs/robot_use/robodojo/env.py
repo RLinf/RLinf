@@ -195,9 +195,10 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         self._owns_registry_ref = False
         self._pool_key: Optional[str] = None
         self._shared_entry: Optional[_SharedPoolEntry] = None
+        self._start_lock: Optional[asyncio.Lock] = None
+        self._start_task: Optional[asyncio.Task[None]] = None
         if pool is not None:
             self._pool = pool
-            self._start_lock: Optional[asyncio.Lock] = None
         else:
             key, entry = _SHARED_POOL_REGISTRY.acquire(
                 self._cfg,
@@ -208,8 +209,6 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._shared_entry = entry
             self._pool = entry.pool
             self._owns_registry_ref = True
-            self._start_lock = None
-            self._start_task: Optional[asyncio.Task[None]] = None
         self._active_session_id: Optional[str] = None
         self._release_generation: int = 0
         self._closed = False
