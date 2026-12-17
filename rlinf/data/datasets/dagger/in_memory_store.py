@@ -165,6 +165,8 @@ class InMemoryArrowStore:
         image_keys = self._image_keys
         if hf_features is None:
             hf_features, image_keys = self._infer_hf_features(ep_frames[0])
+            if "expert_executed" not in self._delta_indices:
+                hf_features.pop("expert_executed", None)
             if self._keep_uint8_images:
                 for key in image_keys:
                     del hf_features[key]
@@ -350,6 +352,14 @@ class InMemoryArrowStore:
                 for key, q_idxs in query_indices.items()
                 if key in self._hf_features and key not in self._image_keys
             }
+            # Legacy shards record expert labels but not who acted.
+            if (
+                "expert_executed" in query_indices
+                and "expert_executed" not in query_result
+            ):
+                query_result["expert_executed"] = torch.zeros_like(
+                    padding["expert_executed_is_pad"]
+                )
             item = {**item, **padding}
             for k, v in query_result.items():
                 item[k] = v

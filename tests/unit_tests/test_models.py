@@ -4581,6 +4581,7 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     worker._build_lerobot_dataset()
     assert type(worker.dataset) is RollingLeRobotDataset
     assert worker.dataset.chunk_size == 10
+    assert worker.dataset.action_sequence_keys == ["actions"]
 
     worker.cfg.algorithm.dagger.online_lerobot.video_window_size = (
         "${actor.model.num_frames}"
@@ -4588,12 +4589,14 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     worker._build_lerobot_dataset()
     assert worker.dataset.chunk_size == 16
     assert worker.dataset.video_window_size == 17
+    assert worker.dataset.action_sequence_keys == ["actions", "expert_executed"]
     assert worker.cfg.actor.model.num_action_chunks == 10
 
     worker.cfg.actor.model.sft_objective = "action_only"
     worker._build_lerobot_dataset()
     assert worker.dataset.chunk_size == 16
     assert worker.dataset.video_window_size is None
+    assert worker.dataset.action_sequence_keys == ["actions"]
 
 
 @pytest.mark.parametrize(
@@ -4656,6 +4659,7 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
             **({"vision_wrist_images": video} if dual_view else {}),
             "actions": actions,
             "actions_is_pad": padding,
+            "expert_executed": torch.ones_like(padding),
         }
     )
     assert batch["mode"] == ["policy"]
@@ -4687,6 +4691,26 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
         1,
         16 * omni.config.max_action_dim,
     )
+
+    # The last action in a mixed window still determines the final video frame.
+    executed = torch.ones(3, 16, dtype=torch.bool)
+    executed[1, -1] = False
+    executed[2] = False
+    clip = video.expand(3, -1, -1, -1, -1)
+    omni.tokenize_text.return_value = torch.tensor([[1, 2, -1]] * 3)
+    mixed = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"] * 3,
+            "vision_images": clip,
+            **({"vision_wrist_images": clip} if dual_view else {}),
+            "actions": actions.expand(3, -1, -1),
+            "actions_is_pad": torch.zeros_like(executed),
+            "expert_executed": executed,
+        }
+    )
+    assert [v.shape[1] for (v,) in mixed["video"]] == [17, 1, 1]
+    for (target,) in mixed["action"][1:]:
+        torch.testing.assert_close(target, mixed["action"][0][0])
 
 
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():

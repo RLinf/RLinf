@@ -83,14 +83,18 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             )
         video_window = online_lerobot_cfg.get("video_window_size")
         chunk_size = self.cfg.actor.model.num_action_chunks
+        action_sequence_keys = ["actions"]
         if video_window is not None:
             # A video with T frames has T-1 actions, even for action-only supervision.
             chunk_size = video_window - 1
             if self.cfg.actor.model.get("sft_objective") == "action_only":
                 video_window = None
+            else:
+                action_sequence_keys.append("expert_executed")
         self.dataset = RollingLeRobotDataset(
             root_dir=online_lerobot_cfg.data_path,
             chunk_size=chunk_size,
+            action_sequence_keys=action_sequence_keys,
             video_window_size=video_window,
             keep_uint8_images=online_lerobot_cfg.get("keep_uint8_images", False),
             min_frames=online_lerobot_cfg.get("min_frames", 1),
@@ -461,6 +465,7 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             extra_view_image_keys=extra_view_image_keys,
             has_intervene_flag="intervene_flag" in first,
             has_segment_id="segment_id" in first,
+            has_expert_executed="expert_executed" in first,
         )
         for ep_frames in pending_episodes:
             writer.add_episode(ep_frames)

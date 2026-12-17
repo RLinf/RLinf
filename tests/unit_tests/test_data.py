@@ -2865,6 +2865,7 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
         root_dir=tmp_path,
         in_memory_mode=True,
         chunk_size=2,
+        action_sequence_keys=["actions", "expert_executed"],
         video_window_size=3,
         window_size=2,
         keep_uint8_images=keep_uint8_images,
@@ -2884,6 +2885,7 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
     assert len(dataset) == 2
     sample = dataset[0]
     assert sample["actions"][:, 0].tolist() == [2, 3]
+    assert sample["expert_executed"].tolist() == [False, False]
     assert not sample["actions_is_pad"].any()
     for key, offset in (("image", 0), ("wrist_image", 10)):
         clip = sample[f"vision_{key}s"]
@@ -2894,10 +2896,19 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
             expected = expected.float() / 255
         torch.testing.assert_close(clip[:, 0, 0, 0], expected)
 
+    for i, frame in enumerate(frames):
+        frame["expert_executed"] = np.array([i < 4], dtype=bool)
     dataset.append_episode_to_memory(tmp_path / "id_2", frames)
     assert len(dataset) == 2
     assert dataset.get_stats()["shard_cache_shards"] == 1
     assert dataset[1]["actions"][:, 0].tolist() == [3, 4]
+    assert dataset[0]["expert_executed"].tolist() == [True, True]
+    assert dataset[1]["expert_executed"].tolist() == [True, False]
+
+    # Action-only training can resume from archives with either schema.
+    plain = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True, chunk_size=2)
+    plain.append_episode_to_memory(tmp_path / "id_2", frames)
+    assert "expert_executed" not in plain[0]
 
 
 @pytest.mark.parametrize(
@@ -3162,6 +3173,58 @@ def test_online_lerobot_accumulator_uses_policy_intervention_metadata():
     assert [frame["actions"].item() for frame in episode] == [1.0, 8.0]
     assert [frame["intervene_flag"].item() for frame in episode] == [False, True]
     assert [frame["state"].item() for frame in episode] == [0.0, 10.0]
+    assert all("expert_executed" not in frame for frame in episode)
+
+
+def test_online_lerobot_dagger_distinguishes_execution_from_relabeling():
+    class ConstantPolicy:
+        def __init__(self, action):
+            self.action = action
+
+        def predict_action_batch(self, env_obs, mode):
+            actions = torch.full((1, 2, 1), self.action)
+            return actions, {
+                "forward_inputs": {"action": actions, "model_action": actions}
+            }
+
+    rollout = object.__new__(MultiStepRolloutWorker)
+    rollout.model_cfg = SimpleNamespace(model_type="cosmos3", num_action_chunks=2)
+    rollout.algorithm_cfg = {
+        "dagger": {
+            "only_save_expert": False,
+            "online_lerobot": {"enabled": True, "video_window_size": 3},
+        }
+    }
+    rollout.enable_dagger = True
+    rollout.collect_prev_infos = False
+    rollout._train_sampling_params = {}
+    rollout.hf_model = ConstantPolicy(1.0)
+    rollout.expert_model = ConstantPolicy(2.0)
+    accumulator = LeRobotEpisodeAccumulator(num_action_chunks=2, action_dim=1)
+    obs = {"states": torch.zeros(1, 1)}
+    for beta in (0.0, 1.0):
+        actions, result = inspect.unwrap(MultiStepRolloutWorker.predict)(
+            rollout, obs, dagger_beta=beta
+        )
+        states = obs["states"] + actions.cumsum(dim=1)
+        observations = [{"states": state} for state in states.unbind(dim=1)]
+        accumulator.append_chunk_episode_data(
+            policy_output=rollout._build_policy_output(actions, result),
+            chunk_actions=actions,
+            initial_observation=obs,
+            obs_list=observations,
+            terminations=torch.tensor([[False, beta == 1.0]]),
+            truncations=torch.zeros(1, 2, dtype=torch.bool),
+            infos_list=[{}, {}],
+        )
+        obs = observations[-1]
+
+    [episode] = accumulator.drain_episodes()
+    assert [frame["state"].item() for frame in episode] == [0, 1, 2, 4]
+    assert [frame["actions"].item() for frame in episode] == [2, 2, 2, 2]
+    assert all(frame["intervene_flag"].item() for frame in episode)
+    executed = [frame["expert_executed"].item() for frame in episode]
+    assert executed == [False, False, True, True]
 
 
 def test_online_lerobot_accumulator_filters_by_intervention_step_count():

@@ -144,6 +144,13 @@ def _prepare_observations(
         if dropout_rate > 0 and random.random() < dropout_rate:
             caption = ""
         captions.append(caption)
+    if frame_count > 1:
+        # Future frames match the expert labels only when the expert acted throughout.
+        joint = batch["expert_executed"].all(dim=1).tolist()
+        videos = [
+            video if use_joint else video[:, :1].contiguous()
+            for video, use_joint in zip(videos, joint, strict=True)
+        ]
     plan = build_sequence_plan_from_mode(
         mode=codec.action_mode, video_length=frame_count, action_length=horizon
     )

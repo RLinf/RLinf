@@ -681,9 +681,8 @@ class MultiStepRolloutWorker(Worker):
         ]:
             kwargs["return_obs"] = not hasattr(self.hf_model, "q_head")
 
-        only_save_expert = self.algorithm_cfg.get("dagger", {}).get(
-            "only_save_expert", True
-        )
+        dagger_cfg = self.algorithm_cfg.get("dagger", {})
+        only_save_expert = dagger_cfg.get("only_save_expert", True)
 
         if mode == "train" and self.expert_model is not None and self.enable_dagger:
             # training with expert model. Beta-probability acting.
@@ -735,6 +734,13 @@ class MultiStepRolloutWorker(Worker):
             actions = torch.from_numpy(actions)
 
         result["expert_label_flag"] = bool(expert_label_flag)
+        if self.enable_dagger and mode == "train":
+            online_cfg = dagger_cfg.get("online_lerobot", {})
+            if online_cfg.get("enabled") and online_cfg.get("video_window_size"):
+                # Relabeling changes the target, but the video follows the acting policy.
+                result.setdefault("trajectory_infos", {})["expert_executed"] = (
+                    torch.full((actions.shape[0],), use_expert, dtype=torch.bool)
+                )
         return actions, result
 
     def _predict_rollout_actions(
