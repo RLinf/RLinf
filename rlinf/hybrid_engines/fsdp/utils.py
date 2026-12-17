@@ -43,7 +43,7 @@ from torch.distributed.fsdp.wrap import (
 from torch.optim import Optimizer
 from transformers.trainer_pt_utils import get_module_class_from_name
 
-from rlinf.config import SupportedModel, validate_hybrid_shard_config
+from rlinf.config import SupportedModel
 from rlinf.data.schema.actor_batch import TokenRows
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -68,34 +68,45 @@ class FSDPVersion(str, Enum):
 
 def create_device_mesh(
     world_size: int,
-    sharding_strategy: str = "full_shard",
-    *,
-    hybrid_shard_size: int | None = None,
+    shard_size: int | None = None,
 ) -> DeviceMesh:
-    """Build a sharding mesh, with an outer replica dimension for hybrid sharding.
+    """Build a 1-D ``("fsdp",)`` mesh or a 2-D ``("ddp", "fsdp")`` replica/shard mesh.
 
     New process groups use RLinf's collective timeout. Existing default groups
     keep their original timeout.
 
     Args:
-        world_size: Number of ranks participating in FSDP.
-        sharding_strategy: Sharding strategy; ``"no_shard"`` builds a
-            ``(world_size, 1)`` replica mesh for FSDP2 and ``"hybrid_shard"``
-            builds a 2-D ``(ddp, fsdp)`` mesh.
-        hybrid_shard_size: Shard group size (integer >= 2 dividing
-            ``world_size``), required for ``"hybrid_shard"`` and forbidden for
-            other strategies.
+        world_size: Total number of FSDP ranks.
+        shard_size: Shard group size for a 2-D ``(world_size // shard_size, shard_size)``
+            mesh (``1`` for FSDP2 ``no_shard`` replication, ``>= 2`` for hybrid
+            sharding), or ``None`` for a 1-D ``(world_size,)`` sharding mesh.
 
     Returns:
-        DeviceMesh: A mesh named ``fsdp``, or ``(ddp, fsdp)`` for replicated meshes.
+        DeviceMesh: A 1-D ``("fsdp",)`` mesh when ``shard_size`` is ``None``,
+        otherwise a 2-D ``("ddp", "fsdp")`` mesh.
     """
-    normalized_sharding = str(sharding_strategy).lower()
-    validate_hybrid_shard_config(
-        sharding_strategy=sharding_strategy,
-        hybrid_shard_size=hybrid_shard_size,
-        world_size=world_size,
-    )
+    if (
+        isinstance(world_size, bool)
+        or not isinstance(world_size, int)
+        or world_size <= 0
+    ):
+        raise ValueError(f"world_size must be a positive integer; got {world_size!r}.")
+    if shard_size is not None:
+        if (
+            isinstance(shard_size, bool)
+            or not isinstance(shard_size, int)
+            or shard_size < 1
+        ):
+            raise ValueError(
+                f"shard_size must be a positive integer; got {shard_size!r}."
+            )
+        if world_size % shard_size != 0:
+            raise ValueError(
+                f"FSDP world size ({world_size}) must be a positive multiple of "
+                f"shard_size ({shard_size})."
+            )
 
+    timeout = Cluster.get_collective_timeout()
     if torch.distributed.is_initialized():
         get_logger().warning(
             "The existing default process group keeps its original timeout. "
@@ -105,14 +116,8 @@ def create_device_mesh(
     else:
         # No backend is passed, so torch still resolves the per-device backend
         # it would have picked on its own; only the timeout changes.
-        torch.distributed.init_process_group(timeout=Cluster.get_collective_timeout())
-    if normalized_sharding == "no_shard":
-        return init_device_mesh(
-            Worker.torch_device_type,
-            mesh_shape=(world_size, 1),
-            mesh_dim_names=("ddp", "fsdp"),
-        )
-    if hybrid_shard_size is None:
+        torch.distributed.init_process_group(timeout=timeout)
+    if shard_size is None:
         return init_device_mesh(
             Worker.torch_device_type,
             mesh_shape=(world_size,),
@@ -120,11 +125,10 @@ def create_device_mesh(
         )
 
     # Explicit groups keep RLINF_TIMEOUT on both mesh dimensions across torch versions.
-    mesh_shape = (world_size // hybrid_shard_size, hybrid_shard_size)
+    mesh_shape = (world_size // shard_size, shard_size)
     mesh_dim_names = ("ddp", "fsdp")
     rank_mesh = torch.arange(world_size, device="cpu").reshape(mesh_shape)
     rank = torch.distributed.get_rank()
-    timeout = Cluster.get_collective_timeout()
     groups = []
     for dim in range(2):
         for ranks in rank_mesh.movedim(dim, -1).reshape(-1, mesh_shape[dim]).tolist():

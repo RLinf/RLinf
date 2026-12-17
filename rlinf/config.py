@@ -776,20 +776,23 @@ def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
     return ratio
 
 
+SUPPORTED_FSDP_STRATEGIES = ("fsdp", "fsdp2")
+SUPPORTED_FSDP_SHARDING_STRATEGIES = (
+    "full_shard",
+    "shard_grad_op",
+    "hybrid_shard",
+    "no_shard",
+)
+
+
 def validate_hybrid_shard_config(
     *,
     sharding_strategy: str,
     hybrid_shard_size: Any,
-    strategy: str | None = None,
     world_size: int | None = None,
 ) -> None:
     """Validate ``hybrid_shard`` and ``hybrid_shard_size`` FSDP settings."""
     if str(sharding_strategy).lower() == "hybrid_shard":
-        if strategy is not None and str(strategy).lower() != "fsdp":
-            raise ValueError(
-                "hybrid_shard requires fsdp_config.strategy='fsdp'; "
-                f"got strategy={strategy!r}."
-            )
         if (
             isinstance(hybrid_shard_size, bool)
             or not isinstance(hybrid_shard_size, int)
@@ -862,13 +865,23 @@ def validate_fsdp_cfg(cfg: DictConfig, world_size: int | None = None) -> DictCon
         raw_strategy = cfg.fsdp_config.get("strategy", "fsdp")
         raw_sharding = cfg.fsdp_config.get("sharding_strategy", "full_shard")
         strategy = str(raw_strategy).lower()
-        sharding = str(raw_sharding).lower()
+        sharding_strategy = str(raw_sharding).lower()
+        if strategy not in SUPPORTED_FSDP_STRATEGIES:
+            raise ValueError(
+                f"Unknown fsdp_config.strategy {raw_strategy!r}. "
+                f"Expected one of {list(SUPPORTED_FSDP_STRATEGIES)}."
+            )
+        if sharding_strategy not in SUPPORTED_FSDP_SHARDING_STRATEGIES:
+            raise ValueError(
+                f"Unknown fsdp_config.sharding_strategy {raw_sharding!r}. "
+                f"Expected one of {list(SUPPORTED_FSDP_SHARDING_STRATEGIES)}."
+            )
 
         model_type = OmegaConf.select(cfg, "model.model_type", default=None)
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
-            assert sharding == "no_shard" or (
+            assert sharding_strategy == "no_shard" or (
                 strategy == "fsdp"
-                and sharding in ("shard_grad_op", "full_shard", "hybrid_shard")
+                and sharding_strategy in ("shard_grad_op", "full_shard", "hybrid_shard")
             ), (
                 "openpi sharded training requires actor.fsdp_config.strategy='fsdp' "
                 "and sharding_strategy in ['shard_grad_op', 'full_shard', 'hybrid_shard']; "
@@ -877,14 +890,13 @@ def validate_fsdp_cfg(cfg: DictConfig, world_size: int | None = None) -> DictCon
             )
 
         validate_hybrid_shard_config(
-            strategy=raw_strategy,
-            sharding_strategy=raw_sharding,
+            sharding_strategy=sharding_strategy,
             hybrid_shard_size=cfg.fsdp_config.get("hybrid_shard_size"),
             world_size=world_size,
         )
 
         cfg.fsdp_config.strategy = strategy
-        cfg.fsdp_config.sharding_strategy = sharding
+        cfg.fsdp_config.sharding_strategy = sharding_strategy
 
         cfg.fsdp_config.forward_prefetch = cfg.fsdp_config.get(
             "forward_prefetch", False
@@ -4996,6 +5008,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
     )
 
+    component_placement = None
     if cfg.actor.training_backend == "megatron":
         cfg.actor = validate_megatron_cfg(cfg.actor)
         cfg.actor = validate_model_cfg_by_hf_config(
@@ -5024,7 +5037,14 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             cfg.get("inference", None) is not None
             and cfg.inference.get("fsdp_config", None) is not None
         ):
-            cfg.inference = validate_fsdp_cfg(cfg.inference)
+            inference_world_size = (
+                component_placement.get_world_size("inference")
+                if "inference" in component_placement.components
+                else None
+            )
+            cfg.inference = validate_fsdp_cfg(
+                cfg.inference, world_size=inference_world_size
+            )
 
     if cfg.get("critic", None) is not None:
         if cfg.critic.use_critic_model and cfg.critic.training_backend == "megatron":
@@ -5039,7 +5059,14 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 cfg.critic, cfg.rollout.model.model_path, hf_config=critic_hf_config
             )
         elif cfg.critic.use_critic_model and cfg.critic.training_backend == "fsdp":
-            cfg.critic = validate_fsdp_cfg(cfg.critic)
+            if component_placement is None:
+                component_placement = HybridComponentPlacement(cfg, Cluster())
+            critic_world_size = (
+                component_placement.get_world_size("critic")
+                if "critic" in component_placement.components
+                else None
+            )
+            cfg.critic = validate_fsdp_cfg(cfg.critic, world_size=critic_world_size)
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)

@@ -1350,9 +1350,10 @@ def _update_with_and_without_graph(
             )
             mesh = create_device_mesh(
                 1,
-                sharding_strategy=cfg.actor.fsdp_config.get(
-                    "sharding_strategy", "full_shard"
-                ),
+                shard_size=1
+                if cfg.actor.fsdp_config.get("sharding_strategy", "full_shard")
+                == "no_shard"
+                else None,
             )
             torch.manual_seed(0)
             actor = _small_actor(validate_supermimic_cfg(cfg), mesh, motion)

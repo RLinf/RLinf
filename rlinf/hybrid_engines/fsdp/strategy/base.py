@@ -43,10 +43,10 @@ if TYPE_CHECKING:
     from rlinf.workers.inference.fsdp_inference_worker import FSDPInference
 
 
-def _build_sync_local_meta(
+def _collect_local_shard_ranges(
     state_dict: dict[str, torch.Tensor], rank: int, world_size: int
 ) -> dict[str, tuple[int, int]]:
-    local_meta: dict[str, tuple[int, int]] = {}
+    local_ranges: dict[str, tuple[int, int]] = {}
     for name, param in state_dict.items():
         if isinstance(param, DTensor):
             if param.device_mesh.ndim != 1:
@@ -59,13 +59,13 @@ def _build_sync_local_meta(
             global_start = rank * shard_size
             # Last rank may hold a smaller shard.
             global_end = min(global_start + shard_size, full_tensor_size)
-            needed_size = global_end - global_start
-            if needed_size > 0:
-                local_meta[name] = (global_start, needed_size)
+            local_size = global_end - global_start
+            if local_size > 0:
+                local_ranges[name] = (global_start, local_size)
         elif torch.is_tensor(param):
             full_tensor_size = param.numel()
-            local_meta[name] = (0, full_tensor_size)
-    return local_meta
+            local_ranges[name] = (0, full_tensor_size)
+    return local_ranges
 
 
 class FSDPStrategyBase(ABC):
@@ -460,15 +460,15 @@ class FSDPStrategyBase(ABC):
         inference_model_state_dict = inference.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        # param name -> (global_start, needed_size)
-        local_meta = _build_sync_local_meta(
+        # param name -> (global_start, local_size)
+        local_ranges = _collect_local_shard_ranges(
             inference_model_state_dict, inference._rank, inference._world_size
         )
 
         actor_group = inference._actor_group_name
         for actor_rank in range(inference._actor_world_size):
             inference.send(
-                dst_rank=actor_rank, dst_group_name=actor_group, object=local_meta
+                dst_rank=actor_rank, dst_group_name=actor_group, object=local_ranges
             )
 
         jobs = [
@@ -509,7 +509,7 @@ class FSDPStrategyBase(ABC):
         actor_model_state_dict = actor.get_model_state_dict(
             cpu_offload=False, full_state_dict=False
         )
-        local_meta = _build_sync_local_meta(
+        local_ranges = _collect_local_shard_ranges(
             actor_model_state_dict, actor._rank, actor._world_size
         )
 
@@ -517,8 +517,8 @@ class FSDPStrategyBase(ABC):
             resp = {}
             has_intersection = False
             for name, (inf_offset, inf_size) in inference_param_metadata.items():
-                if name in local_meta:
-                    act_offset, act_size = local_meta[name]
+                if name in local_ranges:
+                    act_offset, act_size = local_ranges[name]
                     # check overlap
                     start1, end1 = inf_offset, inf_offset + inf_size
                     start2, end2 = act_offset, act_offset + act_size
