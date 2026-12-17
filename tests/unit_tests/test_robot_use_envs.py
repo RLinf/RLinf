@@ -1766,3 +1766,63 @@ def test_subprocess_cohort_timeout_dumps_sigusr1_traceback_and_terminates(
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+
+
+def test_subprocess_cohort_cold_reset_uses_startup_timeout_until_warm(tmp_path: Path):
+    """Cold first reset_macro() uses startup_timeout_s (including across UnStableError
+    retries before warmup completes), then steady-state reset_macro() and step_macro()
+    enforce request_timeout_s.
+    """
+    client = SubprocessCohortClient.__new__(SubprocessCohortClient)
+    client._task_name = "stack_blocks_by_language"
+    client._startup_timeout_s = 1200.0
+    client._request_timeout_s = 180.0
+    client._warmed_up = False
+    client._lock = threading.Lock()
+    client._closed = False
+    client._sock_path = tmp_path / "unused.sock"
+
+    fake_proc = MagicMock()
+    fake_proc.poll.return_value = None
+    client._proc = fake_proc
+
+    seen_poll_timeouts: list[float] = []
+    responses = iter(
+        [
+            ("err", ("UnStableError", "scene unstable")),
+            ("ok", [{"done": False}]),
+            ("ok", [{"done": False}]),
+            ("ok", [{"done": False}]),
+        ]
+    )
+
+    class _FakeConn:
+        def send(self, payload: Any) -> None:
+            del payload
+
+        def poll(self, timeout: float) -> bool:
+            seen_poll_timeouts.append(timeout)
+            return True
+
+        def recv(self) -> Any:
+            return next(responses)
+
+        def close(self) -> None:
+            pass
+
+    client._conn = _FakeConn()
+
+    # 1. First cold reset hits UnStableError -> uses startup_timeout_s and stays cold.
+    with pytest.raises(RuntimeError, match="UnStableError"):
+        client.reset_macro([0])
+    assert client._warmed_up is False
+
+    # 2. Retry cold reset succeeds -> still uses startup_timeout_s, then marks warmed up.
+    assert client.reset_macro([1]) == [{"done": False}]
+    assert client._warmed_up is True
+
+    # 3. Steady-state step_macro and subsequent warm reset_macro use request_timeout_s.
+    assert client.step_macro([None]) == [{"done": False}]
+    assert client.reset_macro([2]) == [{"done": False}]
+
+    assert seen_poll_timeouts == [1200.0, 1200.0, 180.0, 180.0]

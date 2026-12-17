@@ -709,7 +709,9 @@ class SubprocessCohortClient:
         request_timeout_s: float = 300.0,
     ) -> None:
         self._task_name = str(task_config.get("task_name", ""))
+        self._startup_timeout_s = float(startup_timeout_s)
         self._request_timeout_s = float(request_timeout_s)
+        self._warmed_up = False
         self._lock = threading.Lock()
         self._closed = False
         self._proc: subprocess.Popen[bytes] | None = None
@@ -849,16 +851,26 @@ class SubprocessCohortClient:
                 raise CohortProcessError(
                     f"RoboDojo cohort process exited unexpectedly (code={rc})"
                 )
+            is_cold_reset = method == "reset_macro" and not getattr(
+                self, "_warmed_up", True
+            )
+            timeout_s = (
+                max(
+                    self._request_timeout_s,
+                    float(getattr(self, "_startup_timeout_s", self._request_timeout_s)),
+                )
+                if is_cold_reset
+                else self._request_timeout_s
+            )
+            phase = f"{method}()[cold]" if is_cold_reset else f"{method}()"
             try:
                 self._conn.send((method, args, kwargs))
-                if not self._conn.poll(self._request_timeout_s):
-                    self._dump_hung_child_tracebacks_locked(
-                        f"{method}()", self._request_timeout_s
-                    )
+                if not self._conn.poll(timeout_s):
+                    self._dump_hung_child_tracebacks_locked(phase, timeout_s)
                     self._terminate_locked()
                     raise CohortProcessError(
                         f"RoboDojo cohort process timed out after "
-                        f"{self._request_timeout_s:.1f}s during {method}()"
+                        f"{timeout_s:.1f}s during {phase}"
                     )
                 status, payload = self._conn.recv()
             except CohortProcessError:
@@ -869,6 +881,8 @@ class SubprocessCohortClient:
                     f"RoboDojo cohort process IPC failed during {method}(): {exc}"
                 ) from exc
             if status == "ok":
+                if method == "reset_macro":
+                    self._warmed_up = True
                 return payload
             exc_type, msg = payload
             if exc_type == "UnStableError":
