@@ -17,14 +17,14 @@ import importlib.util
 import logging
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
-from omegaconf import OmegaConf, open_dict
+from omegaconf import ListConfig, OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
@@ -1537,10 +1537,15 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         SupportedEnvType.LIBERO: False,
         SupportedEnvType.BEHAVIOR: False,
     }
+    from rlinf.envs import EnvRegistry
+
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
+    env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = SupportedEnvType(train_env.env_type)
-        if env_type not in skip_intermediate_renders_default:
+        env_type = EnvRegistry.resolve_supported_env_type(
+            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        )
+        if env_type is None or env_type not in skip_intermediate_renders_default:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
@@ -1849,6 +1854,130 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
+
+
+def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
+    rollout_cfg = cfg.get("rollout") or {}
+    match_actor_precision = rollout_cfg.get("match_actor_precision", False)
+    if not isinstance(match_actor_precision, bool):
+        raise ValueError(
+            "Expected a boolean for rollout.match_actor_precision, "
+            f"got {match_actor_precision!r}."
+        )
+    return match_actor_precision
+
+
+def _validate_rollout_precision_cfg(
+    cfg: DictConfig, model_type: Optional[SupportedModel | str], only_eval: bool
+) -> None:
+    if not _parse_rollout_match_actor_precision(cfg):
+        return
+    rollout_cfg = cfg.get("rollout") or {}
+
+    if only_eval:
+        raise ValueError(
+            "rollout.match_actor_precision=True is not supported when only_eval=True "
+            "or task_type='embodied_eval'."
+        )
+    if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
+        supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
+        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
+        raise ValueError(
+            f"rollout.match_actor_precision=True currently only supports {supported}, "
+            f"got model_type={got!r}."
+        )
+    if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "rollout.rollout_backend='huggingface'."
+        )
+    actor_cfg = cfg.get("actor")
+    if actor_cfg is None or actor_cfg.get("training_backend") != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires actor.training_backend='fsdp'."
+        )
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        has_root_forward_input_cast,
+        normalize_fsdp_strategy,
+    )
+
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    strategy = normalize_fsdp_strategy(fsdp_cfg)
+    if strategy != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True currently only supports "
+            f"actor.fsdp_config.strategy='fsdp', got {strategy!r}."
+        )
+    if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "actor.fsdp_config.amp_autocast.enabled=False."
+        )
+    if has_root_forward_input_cast(fsdp_cfg.get("mixed_precision")):
+        raise ValueError(
+            "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
+            "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
+            "and cast_forward_inputs=False."
+        )
+
+    weight_syncer_cfg = cfg.get("weight_syncer") or {}
+    if weight_syncer_cfg.get("type", "bucket") == "bucket":
+        from rlinf.utils.utils import normalize_dtype
+
+        bucket_dtype = OmegaConf.select(
+            cfg, "weight_syncer.bucket.bucket_dtype", default=None
+        )
+        try:
+            resolved_bucket_dtype = normalize_dtype(bucket_dtype)
+        except TypeError as exc:
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            ) from exc
+        if resolved_bucket_dtype not in (None, torch.float32):
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            )
+
+    actor_model_cfg = actor_cfg.model
+    rollout_model_cfg = rollout_cfg.get("model") or {}
+    actor_precision = torch_dtype_from_precision(actor_model_cfg.get("precision", None))
+    if "precision" in rollout_model_cfg:
+        rollout_precision = torch_dtype_from_precision(
+            rollout_model_cfg.get("precision")
+        )
+        if rollout_precision != actor_precision:
+            raise ValueError(
+                "rollout.match_actor_precision=True requires rollout.model.precision "
+                f"({rollout_model_cfg.get('precision')!r}) to match "
+                f"actor.model.precision ({actor_model_cfg.get('precision')!r})."
+            )
+    if model_type == SupportedModel.OPENPI:
+        rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
+        if "embed_dtype" in rollout_openpi_cfg:
+            from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
+
+            rollout_embed = rollout_openpi_cfg.get("embed_dtype")
+            actor_embed = OmegaConf.select(
+                cfg, "actor.model.openpi.embed_dtype", default=None
+            )
+            actor_embed_dtype = resolve_openpi_embed_dtype(actor_embed, actor_precision)
+            rollout_embed_dtype = resolve_openpi_embed_dtype(
+                rollout_embed, actor_precision
+            )
+            if rollout_embed_dtype != actor_embed_dtype:
+                raise ValueError(
+                    "rollout.match_actor_precision=True requires "
+                    f"rollout.model.openpi.embed_dtype ({rollout_embed!r}) to match "
+                    f"actor effective embed_dtype ({actor_embed_dtype})."
+                )
+
+
 def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
     """Validate incremental updates to resident, unsharded serving parameters."""
     syncer = cfg.get("weight_syncer")
@@ -1943,6 +2072,7 @@ def validate_embodied_cfg(cfg):
             )
         validate_openwam_eval_cfg(cfg)
 
+    _validate_rollout_precision_cfg(cfg, model_type, only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -2645,41 +2775,54 @@ def validate_embodied_cfg(cfg):
             SupportedEnvType.ROBODOJO,
             SupportedEnvType.ROBOLAB,
         }
+        from rlinf.envs import EnvRegistry
+
+        env_root_dir = cfg.env.get("dir", None) or ".rlinf"
+        train_mode_dir = (
+            cfg.env.train.get("dir", None)
+            if cfg.env.get("train", None) is not None
+            else None
+        )
+        eval_mode_dir = (
+            cfg.env.eval.get("dir", None)
+            if cfg.env.get("eval", None) is not None
+            else None
+        )
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
+            )
             if env_type in terminal_offload_envs:
                 assert not env_cfg.get("enable_offload", False), (
                     f"{env_path}.enable_offload must be false for {env_type.value}; "
                     "its Isaac simulator lifecycle does not support suspend/resume."
                 )
         for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
+            eval_env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
+            )
+            if eval_env_type == SupportedEnvType.MANISKILL:
                 with open_dict(env_cfg):
                     env_cfg._reconfigure_on_full_reset = (
                         env_cfg.use_fixed_reset_state_ids
                     )
 
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
+            )
             if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
+                env_cfg.init_params.control_mode = resolve_robot_control_mode(
                     model_cfg.policy_setup
                 )
             elif env_type == SupportedEnvType.BEHAVIOR:
@@ -2697,9 +2840,222 @@ def validate_embodied_cfg(cfg):
         validate_supermimic_cfg(cfg, only_eval=only_eval)
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
+    validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
+
+
+def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
+    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
+    if sandboxes_cfg is None:
+        return {}
+    if not isinstance(sandboxes_cfg, (dict, DictConfig)):
+        raise ValueError(
+            "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
+            f"got {sandboxes_cfg!r}."
+        )
+    from rlinf.envs.sandbox import SandboxRegistry
+
+    resolved: dict[str, Any] = {}
+    for name, entry in sandboxes_cfg.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
+            )
+        clean_name = name.strip()
+        if clean_name in resolved:
+            raise ValueError(
+                f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
+            )
+        container = (
+            OmegaConf.to_container(entry, resolve=True)
+            if OmegaConf.is_config(entry)
+            else entry
+        )
+        resolved[clean_name] = SandboxRegistry.from_config(
+            container, path=f"sandboxes.{clean_name}"
+        )
+    return resolved
+
+
+def resolve_env_sandbox(
+    sandbox_ref: Any,
+    sandboxes: Mapping[str, Any],
+    *,
+    path: str = "env",
+) -> Any:
+    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
+    if sandbox_ref is None:
+        return None
+    if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
+        raise ValueError(
+            f"Expected {path}.sandbox to be a sandbox name defined under top-level "
+            f"'sandboxes:', got {sandbox_ref!r}."
+        )
+    ref = sandbox_ref.strip()
+    if ref not in sandboxes:
+        known = sorted(sandboxes)
+        raise ValueError(
+            f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
+            f"top-level 'sandboxes:' (defined: {known})."
+        )
+    return sandboxes[ref].clone()
+
+
+def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
+    """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
+    from typing import get_args
+
+    from rlinf.scheduler.transport.codec import CompressionCodec
+
+    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+    valid_compressions = get_args(CompressionCodec)
+    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
+    blocks: list[tuple[str, Any]] = [("env", env_root)]
+    for mode in ("train", "eval"):
+        sub = env_root.get(mode, None)
+        if sub is None:
+            continue
+        if EnvLayout.is_heterogeneous(sub):
+            for key in serving_keys:
+                if sub.get(key, None) is not None:
+                    raise ValueError(
+                        f"env.{mode} lists its envs under env.{mode}.{EnvLayout.ENVS_KEY}, "
+                        f"so env.{mode}.{key} cannot be set at mode level; set it on each "
+                        f"env under env.{mode}.{EnvLayout.ENVS_KEY} instead."
+                    )
+            for item_path, item in EnvLayout.env_cfgs(sub, f"env.{mode}").items():
+                if isinstance(item, (dict, DictConfig)):
+                    blocks.append((item_path, item))
+        else:
+            blocks.append((f"env.{mode}", sub))
+    for path, block in blocks:
+        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
+        comp = block.get("transport_compression", None)
+        if comp is not None and str(comp) not in valid_compressions:
+            raise ValueError(
+                f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
+            )
+        warm_size = block.get("warm_size", None)
+        if warm_size is not None and int(warm_size) < 0:
+            raise ValueError(f"Expected {path}.warm_size >= 0, got {warm_size!r}.")
+        endpoint = block.get("endpoint", None)
+        if endpoint is not None:
+            if isinstance(endpoint, str):
+                endpoints = [endpoint]
+            elif isinstance(endpoint, (list, tuple, ListConfig)):
+                endpoints = list(endpoint)
+                if not endpoints:
+                    raise ValueError(f"Expected non-empty list in {path}.endpoint.")
+            else:
+                raise ValueError(
+                    f"Expected HTTP/HTTPS string or list in {path}.endpoint, got {endpoint!r}."
+                )
+            for ep in endpoints:
+                ep_str = str(ep)
+                if not (ep_str.startswith("http://") or ep_str.startswith("https://")):
+                    raise ValueError(
+                        f"Expected HTTP/HTTPS URL in {path}.endpoint, got {ep!r}."
+                    )
+
+    top_endpoint = env_root.get("endpoint", None)
+    if top_endpoint is not None:
+        train_sub = env_root.get("train", None)
+        eval_sub = env_root.get("eval", None)
+        runner_cfg = cfg.get("runner", None)
+        eval_enabled = eval_sub is not None and (
+            runner_cfg is None
+            or runner_cfg.get("only_eval", False)
+            or int(runner_cfg.get("val_check_interval", 0)) > 0
+        )
+        train_enabled = train_sub is not None and (
+            runner_cfg is None or not runner_cfg.get("only_eval", False)
+        )
+
+        def _mode_has_explicit_endpoints(sub: Any, path: str) -> bool:
+            env_cfgs = EnvLayout.env_cfgs(sub, path)
+            return bool(env_cfgs) and all(
+                isinstance(item, (dict, DictConfig))
+                and item.get("endpoint", None) is not None
+                for item in env_cfgs.values()
+            )
+
+        if (
+            train_enabled
+            and eval_enabled
+            and (
+                not _mode_has_explicit_endpoints(train_sub, "env.train")
+                or not _mode_has_explicit_endpoints(eval_sub, "env.eval")
+            )
+        ):
+            raise ValueError(
+                "Top-level env.endpoint cannot be shared when both env.train and "
+                "env.eval are enabled; set env.train.endpoint and/or env.eval.endpoint separately."
+            )
+
+
+def resolve_robot_control_mode(robot: str) -> str:
+    """Derive ManiSkill ``control_mode`` from a model ``policy_setup`` string."""
+    if robot == "panda-qpos":
+        return "pd_joint_delta_pos"
+    elif robot == "panda-ee-dpos":
+        return "pd_ee_delta_pos"
+    elif robot == "panda-ee-target-dpos":  # for GSEnv
+        return "pd_ee_target_delta_pose"
+    elif "google_robot_static" in robot:
+        return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+    elif "widowx" in robot:
+        return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+    elif "panda" in robot:
+        return "pd_ee_body_target_delta_pose_real_root_frame"
+    else:
+        raise NotImplementedError(f"Robot {robot} not supported")
+
+
+def resolve_embodied_env_defaults(
+    env_type: str,
+    env_cfg: dict[str, Any],
+    full_cfg: dict[str, Any],
+    *,
+    mode: str = "train",
+) -> None:
+    """Fill derived embodied env defaults from a full training YAML dict."""
+    try:
+        resolved_type = SupportedEnvType(env_type)
+    except ValueError:
+        return
+    if resolved_type == SupportedEnvType.BEHAVIOR:
+        base_name = env_cfg.get("base_config_name")
+        if base_name is not None and base_name != "r1pro_behavior":
+            raise ValueError(
+                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
+            )
+        return
+    if resolved_type != SupportedEnvType.MANISKILL:
+        return
+    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
+        env_cfg.setdefault(
+            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
+        )
+    init_params = env_cfg.get("init_params")
+    if not isinstance(init_params, dict):
+        return
+    if init_params.get("control_mode") not in (None, "None", ""):
+        return
+    policy_setup = None
+    for section in ("actor", "rollout"):
+        model_block = (full_cfg.get(section) or {}).get("model")
+        if isinstance(model_block, dict) and model_block.get("policy_setup"):
+            policy_setup = str(model_block["policy_setup"])
+            break
+    if not policy_setup:
+        init_params["control_mode"] = None
+        return
+    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:
@@ -2805,6 +3161,7 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         raise AssertionError("offline training requires algorithm.gamma")
     if actor_seed is None:
         raise AssertionError("offline training requires actor.seed")
+    validate_env_sandbox_cfg(cfg)
 
     actor_global_int = int(actor_global)
     actor_micro_int = int(actor_micro)
@@ -2842,6 +3199,26 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
+    if _parse_rollout_match_actor_precision(cfg):
+        raw_model_type = OmegaConf.select(
+            cfg,
+            "rollout.model.model_type"
+            if cfg.runner.only_eval
+            else "actor.model.model_type",
+            default=None,
+        )
+        if raw_model_type is None:
+            raw_model_type = OmegaConf.select(
+                cfg, "actor.model.model_type", default=None
+            )
+        if raw_model_type is None:
+            model_type: Optional[SupportedModel | str] = None
+        else:
+            try:
+                model_type = SupportedModel(raw_model_type)
+            except NotImplementedError:
+                model_type = raw_model_type
+        _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:
         component_placement = HybridComponentPlacement(cfg, Cluster())
@@ -4561,6 +4938,12 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     )
 
     _validate_lm_head_chunk_size(cfg)
+    if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
+        if _parse_rollout_match_actor_precision(cfg):
+            raise ValueError(
+                "rollout.match_actor_precision=True is only supported for "
+                f"embodied and offline tasks, got task_type={cfg.runner.task_type!r}."
+            )
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"

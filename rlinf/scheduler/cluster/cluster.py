@@ -434,8 +434,8 @@ class Cluster:
 
         # Launch managers
         from ..manager import (
-            CollectiveManager,
             CommandManager,
+            ConnectionManager,
             DeviceLockManager,
             Manager,
             NetEmulationManager,
@@ -454,8 +454,8 @@ class Cluster:
             self._command_manager_actor = self._launch_manager_actor(
                 CommandManager, manager_node, runtime_env
             )
-            self._coll_manager_actor = self._launch_manager_actor(
-                CollectiveManager, manager_node, runtime_env
+            self._conn_manager_actor = self._launch_manager_actor(
+                ConnectionManager, manager_node, runtime_env
             )
             self._node_manager_actor = self._launch_manager_actor(
                 NodeManager,

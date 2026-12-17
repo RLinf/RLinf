@@ -23,7 +23,6 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Union
 
 import numpy as np
-import torch
 
 from rlinf.utils.logging import get_logger
 
@@ -137,7 +136,10 @@ def quat2axisangle(quat: np.ndarray) -> np.ndarray:
 def _aggregated_libero_benchmark(
     benchmark, benchmark_cls, name: str, suite_names: tuple[str, ...]
 ):
-    """Build a LIBERO benchmark that keeps each task's source suite."""
+    """Build (or reuse cached) LIBERO benchmark keeping each task's source suite."""
+    cached = benchmark.BENCHMARK_MAPPING.get(name)
+    if cached is not None:
+        return cached
     tasks = []
     task_suite_names: list[str] = []
     for suite_name in suite_names:
@@ -164,6 +166,7 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     """
     Return the Benchmark class for a given name.
     For "libero_130": return a dynamically aggregated class from all suites.
+    For "libero_gso" / "libero_all": return an aggregated class keeping source suites.
     For others: delegate to the original LIBERO get_benchmark.
 
     Args:
@@ -284,8 +287,8 @@ def record_completed_episode_task_stats(
         return count_mask
 
     success = episode[success_key]
-    if isinstance(success, torch.Tensor):
-        success = success.cpu().numpy()
+    if hasattr(success, "detach") and hasattr(success, "cpu"):
+        success = success.detach().cpu().numpy()
     else:
         success = np.asarray(success)
 

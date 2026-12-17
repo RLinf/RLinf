@@ -44,12 +44,6 @@ from rlinf.hybrid_engines.megatron.megatron_model_manager import (
 )
 from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
 from rlinf.scheduler import Channel, Worker
-from rlinf.scheduler.dynamic_scheduler.utils import (
-    get_scheduler_channel,
-    get_scheduler_request_queue,
-    get_scheduler_response_queue,
-    get_valid_dp_sizes,
-)
 from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
@@ -91,6 +85,12 @@ from rlinf.utils.utils import (
     cpu_dict,
     cpu_weight_swap,
     get_loss_agg_func,
+)
+from rlinf.workers.dynamic_scheduler.utils import (
+    get_scheduler_channel,
+    get_scheduler_request_queue,
+    get_scheduler_response_queue,
+    get_valid_dp_sizes,
 )
 
 try:
