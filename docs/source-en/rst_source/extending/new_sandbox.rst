@@ -1,0 +1,145 @@
+Sandbox Backend
+===============
+
+Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond RLinf's built-in virtual environment, OS sandbox, and container backends—for example a microVM, Kubernetes pod, or remote execution service. If you only want to configure built-in sandboxes in YAML, see :doc:`../guides/env_server`.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 74
+
+   * - Item
+     - Details
+   * - Base class
+     - ``Sandbox`` (or ``LocalWorkspaceSandbox`` when reusing a local host workspace)
+   * - Registration
+     - ``@SandboxRegistry.register("<name>")``
+   * - Out-of-tree loading
+     - ``RLINF_EXT_MODULE`` or ``[project.entry-points."rlinf.sandboxes"]``
+   * - Config selector
+     - ``sandboxes.<alias>.type: <name>`` in Hydra YAML
+
+Interfaces to Implement
+-----------------------
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 16 56
+
+   * - Method
+     - Required
+     - Role
+   * - ``probe()``
+     - Yes
+     - Check host prerequisites and return ``SandboxCapabilities`` so missing runtimes fail fast.
+   * - ``start(manifest, lease)``
+     - Yes
+     - Start a running sandbox instance from its configuration.
+   * - ``exec(command, ...)``
+     - Yes
+     - Run a command inside the isolated runtime and return ``ExecResult``.
+   * - ``put_file`` / ``get_file``
+     - Yes
+     - Read and write workspace bytes relative to the workspace root, rejecting path escapes.
+   * - ``health`` / ``reset`` / ``close``
+     - Yes
+     - Check liveness, wipe episode files between runs, and release resources idempotently.
+   * - ``pause`` / ``resume``
+     - Optional
+     - Suspend and resume the runtime between rollout and training updates.
+
+Implementation Example
+----------------------
+
+Subclass ``LocalWorkspaceSandbox`` when your backend runs on the local host and can reuse workspace setup, ``start``, file I/O, and copy-on-write cloning—then you only need to implement ``probe`` and ``exec``. For remote or VM-based runtimes, subclass ``Sandbox`` directly and implement all required methods.
+
+.. code-block:: python
+
+   from rlinf.envs.sandbox import (
+       ExecResult,
+       LocalWorkspaceSandbox,
+       SandboxCapabilities,
+       SandboxRegistry,
+   )
+
+
+   @SandboxRegistry.register("echo_sandbox")
+   class EchoSandbox(LocalWorkspaceSandbox):
+       name = "echo_sandbox"
+
+       @classmethod
+       def probe(cls) -> SandboxCapabilities:
+           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+
+       async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
+           if not self.is_alive:
+               raise RuntimeError("EchoSandbox is not running.")
+           text = command if isinstance(command, str) else " ".join(command)
+           return ExecResult(exit_code=0, stdout=f"echo: {text}\n", stderr="")
+
+Call Flow
+---------
+
+1. Before starting any environment slot, RLinf calls ``probe()`` to confirm host support.
+2. ``EnvServer`` launches warm standby or per-lease instances via ``start(manifest, lease)``.
+3. Client calls to ``exec``, ``put_file``, ``get_file``, and ``fork`` run against the slot's bound sandbox.
+4. When a lease ends or the server exits, ``EnvServer`` resets healthy sandboxes for reuse or closes them.
+
+Register and Configure
+----------------------
+
+To expose a custom sandbox outside the RLinf repository, load the module with ``RLINF_EXT_MODULE=<your_pkg.module>`` or publish a ``[project.entry-points."rlinf.sandboxes"]`` entry point in ``pyproject.toml``.
+
+Once registered, reference the sandbox type in Hydra YAML or pass an instance directly in Python:
+
+.. code-block:: yaml
+
+   sandboxes:
+     demo:
+       type: echo_sandbox
+
+   env:
+     train:
+       env_type: python_sandbox
+       sandbox: demo
+
+Local CPU Verification
+----------------------
+
+Run this standalone Python command on CPU (no GPU, PyTorch, or Ray required) to verify probing, file I/O, command execution, reset, and cleanup:
+
+.. code-block:: bash
+
+   python3 -c '
+   import asyncio
+   from rlinf.envs.sandbox import (
+       ExecResult,
+       LocalWorkspaceSandbox,
+       SandboxCapabilities,
+       SandboxRegistry,
+   )
+
+   @SandboxRegistry.register("echo_sandbox")
+   class EchoSandbox(LocalWorkspaceSandbox):
+       name = "echo_sandbox"
+       @classmethod
+       def probe(cls) -> SandboxCapabilities:
+           return SandboxCapabilities(isolation="none", supports_fork=True, available=True)
+       async def exec(self, command, *, timeout_s=30.0, cwd=None, env=None) -> ExecResult:
+           if not self.is_alive:
+               raise RuntimeError("EchoSandbox is not running.")
+           text = command if isinstance(command, str) else " ".join(command)
+           return ExecResult(exit_code=0, stdout=f"echo: {text}\n", stderr="")
+
+   async def main():
+       sb_cls = SandboxRegistry.get("echo_sandbox")
+       assert sb_cls.probe().available
+       async with sb_cls() as sb:
+           await sb.put_file("note.txt", b"hello")
+           assert await sb.get_file("note.txt") == b"hello"
+           res = await sb.exec(["ping"])
+           assert res.exit_code == 0 and res.stdout.strip() == "echo: ping"
+           await sb.reset()
+       print("Sandbox backend check passed")
+
+   asyncio.run(main())
+   '

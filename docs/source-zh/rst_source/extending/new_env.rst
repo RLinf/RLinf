@@ -1,42 +1,158 @@
-仿真 Env
+新增 Env
 ========
 
-将向量化仿真器封装为 ``gym.Env``、注册环境类型、完成动作格式映射，并在本地 CPU 上验证接口契约。注册完成后，任意具身强化学习配置都可以通过 ``env.train.env_type`` 或 ``env.eval.env_type`` 直接选用该环境。
-
-接入速览
---------
+在 RLinf 中接入自定义 Python 任务、批量模拟器或外部 OpenEnv 服务，即可通过 ``EnvServer`` 和 ``EnvClient`` 在训练脚本与 Hydra 配置里直接驱动。仓库外的自定义 Env 无需 fork RLinf，可以直接注册或启动。
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 76
+   :widths: 26 34 40
 
-   * - 项目
-     - 说明
-   * - 新增或修改的文件
-     - ``rlinf/envs/sim/<name>/``、``rlinf/envs/builtins.py``、``rlinf/envs/action_utils.py``、``examples/embodiment/config/env/<name>.yaml``
-   * - 扩展点
-     - ``rlinf/envs/builtins.py`` 中的 ``BUILTIN_ENV_MANIFESTS``，仓库外环境可用 ``@register_env``
-   * - 必选接口
-     - 继承 ``gym.Env``，提供 ``reset``、``step``、``num_envs``、``total_num_group_envs`` 与 ``device``
-   * - 本地 CPU 验证
-     - 无需启动 Ray，直接在 CPU 上运行纯 PyTorch 示例环境的 ``reset`` 与 ``step`` 检查
+   * - Env 类型
+     - 基类或适配器
+     - 适用场景
+   * - 单实例任务
+     - ``Env``\ （可搭配 ``BatchVectorEnv``\ ）
+     - Agent 任务、小游戏或单场景 CPU 模拟器，每个对象负责一条轨迹
+   * - 批量模拟器
+     - ``VectorEnv``\ （或 ``gym.Env``\ ）
+     - GPU 并行模拟器或原生支持同时步进 ``num_envs`` 个实例的引擎
+   * - 外部 OpenEnv 服务
+     - ``OpenEnvAdapter`` 与 ``openenv.yaml``
+     - 已经提供 OpenEnv HTTP 接口的独立服务
+   * - 真机硬件与任务
+     - 见 :doc:`new_robot` 与 :doc:`new_task`
+     - 接入新真机硬件，或在已支持真机上定义新任务
 
-1. 实现向量化环境
------------------
+单实例 Env
+----------
 
-在 ``rlinf/envs/sim/<name>/`` 下创建仿真器包并添加 ``__init__.py``。每个仿真环境类都继承自 ``gym.Env``，并在单个 worker stage 内管理 ``num_envs`` 个并行实例。
+如果一个 Python 对象对应一条独立 episode（如代码任务、交互式评测或单场景模拟），从单实例 ``Env`` 起步。
 
-下面的示例仅依赖 ``torch`` 和 ``gymnasium`` 实现了一个可直接运行的二维点位到达环境（PointReachEnv），完整展示了并行张量形状，可直接在 CPU 上运行验证。将其保存为 ``rlinf/envs/sim/point_reach/point_reach_env.py``：
+需要实现的接口
+~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 16 56
+
+   * - 方法或属性
+     - 是否必需
+     - 作用
+   * - ``reset(*, seed, options)``
+     - 必需
+     - 重置 episode 状态并返回 ``(observation, info)``。
+   * - ``step(action)``
+     - 必需
+     - 推进单步并返回 ``(obs, reward, terminated, truncated, info)``。
+   * - ``evaluate(sample)``
+     - 可选
+     - 对当前 episode 打分，返回浮点数或 ``EvalResult``。
+   * - 自定义公开方法
+     - 可选
+     - 所有公开方法都会自动暴露到 ``EnvClient`` 上供远程调用。
+
+实现示例
+~~~~~~~~
+
+继承 ``Env`` 并实现 ``reset`` 与 ``step``。下面示例中的 ``set_goal`` 等公开方法会自动转发给客户端：
 
 .. code-block:: python
 
-   import gymnasium as gym
+   from rlinf.envs import Env, EvalResult
+
+
+   class GridGoalEnv(Env):
+       def __init__(self) -> None:
+           self.pos = 0
+           self.goal = 5
+
+       def reset(self, *, seed=None, options=None):
+           self.pos = int(seed or 0)
+           self.goal = int((options or {}).get("goal", 5))
+           return {"pos": self.pos}, {"goal": self.goal}
+
+       def step(self, action):
+           self.pos += int(action)
+           done = self.pos >= self.goal
+           return {"pos": self.pos}, float(done), done, False, {}
+
+       def set_goal(self, goal: int) -> int:
+           self.goal = int(goal)
+           return self.goal
+
+       def evaluate(self, sample=None) -> EvalResult:
+           hit = self.pos >= self.goal
+           return EvalResult(reward=1.0 if hit else 0.0, success=hit)
+
+想把单实例 ``Env`` 扩展为多进程并行执行时，用 ``BatchVectorEnv`` 包装即可：
+
+.. code-block:: python
+
+   from rlinf.envs import BatchVectorEnv
+
+   with BatchVectorEnv(GridGoalEnv, num_envs=4) as vec_env:
+       obs, info = vec_env.reset(seed=0)
+       obs, rewards, terminated, truncated, info = vec_env.step([1, 2, 1, 3])
+
+调用流程
+~~~~~~~~
+
+1. ``EnvServer`` 维护固定数量的环境槽位，并通过 HTTP 对外提供该类的公开方法。
+2. ``EnvClient`` 建立连接并获取一个独占槽位。
+3. 客户端上的 ``reset``、``step``、``evaluate`` 以及自定义公开方法会在对应槽位上执行并返回结果。
+4. 关闭客户端后，对应槽位立即归还，供后续任务复用。
+
+批量模拟器 Env
+--------------
+
+如果底层模拟器原生支持一次推进 ``num_envs`` 个并行实例（例如 GPU 物理引擎），直接实现批量接口。
+
+需要实现的接口
+~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 16 54
+
+   * - 方法或属性
+     - 是否必需
+     - 作用
+   * - ``__init__(cfg, num_envs, ...)``
+     - 必需
+     - 接收 Hydra 配置、``num_envs``、``seed_offset``、``total_num_processes`` 与 ``worker_info``，按 ``cfg.seed + seed_offset`` 设置随机种子。
+   * - ``reset(*, seed, options, env_ids)``
+     - 必需
+     - 重置全部或指定索引的实例，返回首维为 ``num_envs`` 的 ``(obs, info)``。
+   * - ``step(actions)``
+     - 必需
+     - 接收形状为 ``[num_envs, action_dim]`` 的动作，返回 ``(obs, reward, terminated, truncated, info)``。
+   * - ``num_envs`` 与 ``device``
+     - 必需
+     - 向 worker 声明并行数与张量所在设备。
+   * - ``chunk_step(chunk_actions)``
+     - 可选
+     - 供输出多步动作块的具身 policy 直接调用。
+   * - ``get_state()`` / ``load_state()``
+     - 可选
+     - 模拟器与训练 worker 共享 GPU 时，用于显存状态卸载与恢复。
+
+已有的 ``gym.Env`` 模拟器封装只要满足上述接口并在注册时声明 ``mode="vector"``，同样可以直接接入。
+
+实现示例
+~~~~~~~~
+
+下面用 ``VectorEnv`` 和 PyTorch 实现了一个可在 CPU 上直接运行的二维点位到达模拟环境：
+
+.. code-block:: python
+
    import numpy as np
    import torch
 
+   from rlinf.envs import VectorEnv
 
-   class PointReachEnv(gym.Env):
-       """运行在 CPU 上的向量化二维点位到达环境。"""
+
+   class PointReachEnv(VectorEnv):
+       """运行在 CPU 上的批量二维点位到达环境。"""
 
        def __init__(
            self,
@@ -47,55 +163,27 @@
            worker_info=None,
        ):
            self.cfg = cfg
-           self._num_envs = num_envs
+           self.num_envs = num_envs
            self.seed = cfg.seed + seed_offset
-           self.total_num_processes = total_num_processes
-           self.worker_info = worker_info
-           self.group_size = cfg.group_size
-           self.num_group = self._num_envs // self.group_size
            self.max_episode_steps = cfg.max_episode_steps
-           self._device = torch.device("cpu")
-           self._generator = torch.Generator(device=self._device).manual_seed(self.seed)
+           self.device = torch.device("cpu")
+           self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
 
-           self.action_space = gym.spaces.Box(
-               low=-1.0, high=1.0, shape=(2,), dtype=np.float32
-           )
-           self.observation_space = gym.spaces.Dict(
-               {
-                   "states": gym.spaces.Box(
-                       low=-np.inf, high=np.inf, shape=(4,), dtype=np.float32
-                   )
-               }
-           )
-           self.pos = torch.zeros(self._num_envs, 2, device=self._device)
-           self.target = torch.zeros(self._num_envs, 2, device=self._device)
+           self.pos = torch.zeros(self.num_envs, 2, device=self.device)
+           self.target = torch.zeros(self.num_envs, 2, device=self.device)
            self.elapsed_steps = torch.zeros(
-               self._num_envs, dtype=torch.long, device=self._device
+               self.num_envs, dtype=torch.long, device=self.device
            )
-
-       @property
-       def num_envs(self) -> int:
-           return self._num_envs
-
-       @property
-       def total_num_group_envs(self) -> int:
-           return self.num_group
-
-       @property
-       def device(self) -> torch.device:
-           return self._device
 
        def _get_obs(self) -> dict[str, torch.Tensor]:
            return {"states": torch.cat([self.pos, self.target], dim=-1)}
 
-       def reset(self, *, seed: int | None = None, options: dict | None = None):
+       def reset(self, *, seed=None, options=None, env_ids=None):
            if seed is not None:
                self._generator.manual_seed(seed)
            self.pos.zero_()
            self.target = (
-               torch.rand(
-                   self._num_envs, 2, generator=self._generator, device=self._device
-               )
+               torch.rand(self.num_envs, 2, generator=self._generator, device=self.device)
                * 2.0
                - 1.0
            )
@@ -104,7 +192,7 @@
 
        def step(self, actions: torch.Tensor | np.ndarray):
            actions = torch.as_tensor(
-               actions, dtype=torch.float32, device=self._device
+               actions, dtype=torch.float32, device=self.device
            ).clamp(-1.0, 1.0)
            self.pos = self.pos + 0.1 * actions
            self.elapsed_steps += 1
@@ -116,95 +204,137 @@
            info = {"distance": dist, "success": terminated}
            return self._get_obs(), reward, terminated, truncated, info
 
-``EnvWorker`` 按调用顺序依赖以下接口：
+.. dropdown:: 可选：GPU 状态卸载（``get_state`` 与 ``load_state``）
 
-- ``__init__(cfg, num_envs, seed_offset, total_num_processes, worker_info)``：``EnvWorker`` 传入 Hydra 环境配置、当前流水线 stage 的并行环境数、各 stage 独立的 ``seed_offset``、总进程数 ``total_num_processes`` 以及 ``worker_info``。用 ``cfg.seed + seed_offset`` 初始化随机种子，避免不同 rank 采出完全相同的轨迹。
-- ``reset(seed=None, options=None)``：重置全部 ``num_envs`` 个实例并返回 ``(obs, info)``，``obs`` 中每个张量的首维均为 ``num_envs``\ （本例中 ``states`` 的形状为 ``[num_envs, 4]``\ ）。
-- ``step(actions)``：接收形状为 ``[num_envs, action_dim]`` 的动作，返回 ``(obs, reward, terminated, truncated, info)``，其中 ``reward`` 为形状 ``[num_envs]`` 的浮点张量，``terminated`` 与 ``truncated`` 为形状 ``[num_envs]`` 的布尔张量。
-- ``num_envs``、``total_num_group_envs`` 与 ``device``：供 ``EnvWorker`` 及封装器读取，用于批处理、GRPO 分组索引和设备放置。
+   GPU 模拟器需要与训练 worker 共享显存时，可以在这两个方法中把模拟器与随机数状态序列化到 CPU 内存并在下一轮 rollout 前恢复：
 
-.. note::
+   .. code-block:: python
 
-   输出多步动作块的具身策略会调用环境的 ``chunk_step(chunk_actions)``\ （完整实现和 ``auto_reset`` 处理可参考 ``rlinf/envs/sim/maniskill/maniskill_env.py``\ ）。
-
-2. 支持状态卸载（可选）
------------------------
-
-如果 GPU 仿真器需要与 actor 或 rollout worker 共享显存，可以实现 ``get_state()`` 和 ``load_state()`` 将仿真状态与随机数状态序列化到 CPU 内存并按需恢复（完整代理模式见 ``rlinf/envs/sim/maniskill/maniskill_offload_env.py`` 中的 ``EnvOffloadMixin`` 和 ``ManiskillOffloadEnv``\ ）：
-
-.. code-block:: python
-
-   import io
-   import torch
+      import io
+      import torch
 
 
-   class PointReachOffloadEnv(PointReachEnv):
-       def get_state(self) -> bytes:
-           state = {
-               "pos": self.pos.cpu(),
-               "target": self.target.cpu(),
-               "elapsed_steps": self.elapsed_steps.cpu(),
-               "rng_state": self._generator.get_state(),
-           }
-           buffer = io.BytesIO()
-           torch.save(state, buffer)
-           return buffer.getvalue()
+      class PointReachOffloadEnv(PointReachEnv):
+          def get_state(self) -> bytes:
+              state = {
+                  "pos": self.pos.cpu(),
+                  "target": self.target.cpu(),
+                  "elapsed_steps": self.elapsed_steps.cpu(),
+                  "rng_state": self._generator.get_state(),
+              }
+              buf = io.BytesIO()
+              torch.save(state, buf)
+              return buf.getvalue()
 
-       def load_state(self, state_buffer: bytes) -> None:
-           state = torch.load(
-               io.BytesIO(state_buffer), map_location="cpu", weights_only=True
-           )
-           self.pos = state["pos"].to(self._device)
-           self.target = state["target"].to(self._device)
-           self.elapsed_steps = state["elapsed_steps"].to(self._device)
-           self._generator.set_state(state["rng_state"])
+          def load_state(self, state_buffer: bytes) -> None:
+              state = torch.load(
+                  io.BytesIO(state_buffer), map_location="cpu", weights_only=True
+              )
+              self.pos = state["pos"].to(self.device)
+              self.target = state["target"].to(self.device)
+              self.elapsed_steps = state["elapsed_steps"].to(self.device)
+              self._generator.set_state(state["rng_state"])
 
-3. 注册环境并适配动作格式
--------------------------
-
-对于仓库内仿真器，在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中登记一条 ``EnvManifest``。入口类、动作转换和配置钩子都使用 ``"module.path:Attr"`` 字符串填写，只有选中该环境时才会按需导入对应模块：
+如果模拟器需要对 policy 动作做缩放、夹爪二值化或坐标变换，编写一个动作转换函数（仓库内置模拟器放在 ``rlinf/envs/action_utils.py`` 中），并在注册时用 ``action_preparer`` 指定；省略时动作张量会原样传入：
 
 .. code-block:: python
 
-   # rlinf/envs/builtins.py
-   BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = {
-       ...,
-       "point_reach": EnvManifest(
-           name="point_reach",
-           mode="vector",
-           sandbox="venv",
-           loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
-           action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
-       ),
-   }
+   import numpy as np
 
-如果是仓库外自定义仿真器，无需修改 RLinf 源码，只需在 ``RLINF_EXT_MODULE`` 加载的模块中使用 ``@register_env`` 注册即可：
+
+   def prepare_actions_for_point_reach(
+       raw_chunk_actions, action_scale: float = 1.0
+   ):
+       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+调用流程
+~~~~~~~~
+
+1. RLinf 根据 ``env_type`` 解析注册的环境类，为每个流水线阶段创建一份批量实例并分配独立的 ``seed_offset``。
+2. Rollout 阶段，``EnvWorker`` 调用 ``reset`` 与 ``step``\ （动作块 policy 调用 ``chunk_step``\ ）；如果配置了 ``action_preparer``，会先转换动作。
+3. 开启显存卸载后，RLinf 会在 rollout 与参数更新交替时调用 ``get_state`` 与 ``load_state``。
+
+注册与运行
+----------
+
+按使用方式选择最合适的接入层级：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 26 36 38
+
+   * - 接入方式
+     - 配置方法
+     - 适用场景
+   * - 独立 Python 库调用
+     - 直接将类传入 ``EnvServer(MyEnv)``
+     - 快速验证或自定义评测脚本
+   * - 仓库外插件注册（无需 fork）
+     - ``@register_env`` 配合 ``RLINF_EXT_MODULE`` 或 ``rlinf.envs`` 入口点
+     - 在独立代码库中维护自己的 Env
+   * - 隔离目录安装
+     - 提供 ``manifest.yaml`` 并运行 ``rlinf env install``
+     - 依赖冲突，需要独立 ``--dir`` 虚拟环境
+   * - 仓库内置模拟器
+     - 在 ``BUILTIN_ENV_MANIFESTS`` 中登记 ``EnvManifest``
+     - 向 RLinf 主仓库贡献新模拟器
+
+仓库外注册
+~~~~~~~~~~
+
+用 ``@register_env`` 声明环境名称与模式：单实例任务使用 ``mode="session"``，批量模拟器使用 ``mode="vector"``，``sandbox`` 指定默认隔离后端（见 :doc:`../concepts/env_server` 与 :doc:`../guides/env_server`\ ）：
 
 .. code-block:: python
 
    from rlinf.envs import register_env
+
+
+   @register_env("grid_goal", mode="session", sandbox="venv")
+   class GridGoalEnv(Env):
+       ...
 
    @register_env(
        "point_reach",
        mode="vector",
        action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
    )
-   class PointReachEnv(gym.Env):
+   class PointReachEnv(VectorEnv):
        ...
 
-如果仿真器直接接收策略输出的动作张量，可以省略 ``action_preparer``，``prepare_actions()`` 会原样返回 ``raw_chunk_actions``。若需要缩放、夹爪二值化或坐标变换，实现一个接收关键字参数的转换函数（如放在 ``rlinf/envs/action_utils.py`` 中）并绑定到 ``action_preparer``：
+Ray worker 在独立进程中启动，用下面任意一种方式让各进程加载注册信息：
+
+- 导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，并在模块内提供 ``register()`` 函数。
+- 在包的 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]`` 入口点。
+- 在包目录旁编写 ``manifest.yaml``，然后执行 ``rlinf env install ./my_env --dir ./.rlinf`` 完成隔离安装：
+
+.. code-block:: yaml
+
+   name: grid_goal
+   mode: session
+   sandbox: venv
+   loader: "my_pkg.grid_env:GridGoalEnv"
+   deps:
+     - "numpy>=1.26"
+   verify_import: "my_pkg.grid_env"
+
+仓库内置模拟器注册
+~~~~~~~~~~~~~~~~~~
+
+向 RLinf 仓库内新增模拟器时，将代码放在 ``rlinf/envs/sim/<name>/`` 下，并在 ``rlinf/envs/builtins.py`` 的 ``BUILTIN_ENV_MANIFESTS`` 中添加一条 ``EnvManifest``。类路径和动作转换函数都用 ``"module.path:Attr"`` 字符串填写，只有选中对应环境时才会按需导入：
 
 .. code-block:: python
 
-   def prepare_actions_for_point_reach(
-       *, raw_chunk_actions, action_scale: float = 1.0, **_
-   ):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+   # rlinf/envs/builtins.py
+   BUILTIN_ENV_MANIFESTS["point_reach"] = EnvManifest.embodied(
+       "point_reach",
+       loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
+       action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
+   )
 
-4. 添加 Hydra 配置预设
-----------------------
+配置与启动
+~~~~~~~~~~
 
-在 ``examples/embodiment/config/env/point_reach.yaml`` 中创建静态默认配置：
+编写静态 Hydra 环境配置文件（例如 ``examples/embodiment/config/env/point_reach.yaml``），再在训练配置或命令行中引用：
 
 .. code-block:: yaml
 
@@ -220,38 +350,112 @@
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-5. 在本地 CPU 上验证
---------------------
+随后运行 ``rlinf train <your_config.yaml>`` 启动训练，或用 ``rlinf env serve`` 拉起常驻环境服务（隔离目录安装与集群常驻部署见 :doc:`../guides/env_server`\ ）。
 
-启动完整 Ray 训练前，直接在本地 CPU 上验证 ``reset``、``step``、张量形状、数据类型以及必选属性：
+连接外部 OpenEnv 服务
+---------------------
+
+如果目标环境已经作为外部 OpenEnv HTTP 服务运行（含 MCP 工具接口），可以直接用 ``OpenEnvAdapter`` 连接，或把包含 ``openenv.yaml`` 的目录交给 ``rlinf env install`` 安装（见 :doc:`../guides/env_server`\ ）：
 
 .. code-block:: python
 
-   import torch
-   from omegaconf import OmegaConf
+   import asyncio
+   from rlinf.envs import OpenEnvAdapter
 
-   from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
 
-   cfg = OmegaConf.create(
-       {
-           "env_type": "point_reach",
-           "total_num_envs": 8,
-           "group_size": 4,
-           "max_episode_steps": 50,
-           "seed": 42,
-       }
-   )
-   env = PointReachEnv(cfg, num_envs=cfg.total_num_envs)
+   async def main() -> None:
+       async with OpenEnvAdapter("http://127.0.0.1:8000", env_name="my_openenv") as env:
+           obs, info = await env.reset(seed=0)
+           obs, reward, done, truncated, info = await env.step({"action": "noop"})
+           state = await env.state()
+           print(obs, reward, state.step_count)
 
-   obs, info = env.reset(seed=42)
-   assert obs["states"].shape == (8, 4) and info == {}
 
-   actions = torch.zeros(env.num_envs, 2)
-   next_obs, reward, terminated, truncated, step_info = env.step(actions)
-   assert next_obs["states"].shape == (8, 4)
-   assert reward.shape == (8,) and reward.dtype == torch.float32
-   assert terminated.shape == (8,) and terminated.dtype == torch.bool
-   assert truncated.shape == (8,) and truncated.dtype == torch.bool
-   assert "distance" in step_info and "success" in step_info
-   assert env.total_num_group_envs == 2 and env.device == torch.device("cpu")
-   print("PointReachEnv check passed:", env.num_envs, env.device)
+   asyncio.run(main())
+
+本地 CPU 验证
+-------------
+
+启动完整 Ray 任务前，先在本地 CPU 上跑通接口检查：
+
+.. tab-set::
+
+   .. tab-item:: 单实例 Env
+
+      无需 GPU、PyTorch 或 Ray，直接验证服务启动、公开方法转发与状态分叉：
+
+      .. code-block:: bash
+
+         python3 -c '
+         import asyncio
+         from rlinf.envs import Env, EnvServer
+
+         class GridGoalEnv(Env):
+             def __init__(self): self.pos, self.goal = 0, 5
+             def reset(self, *, seed=None, options=None):
+                 self.pos = int(seed or 0); return {"pos": self.pos}, {}
+             def step(self, action):
+                 self.pos += int(action)
+                 done = self.pos >= self.goal
+                 return {"pos": self.pos}, float(done), done, False, {}
+             def set_goal(self, goal: int) -> int:
+                 self.goal = int(goal); return self.goal
+
+         async def main():
+             async with EnvServer(GridGoalEnv, num_envs=4) as srv:
+                 async with srv.client() as c:
+                     obs, _ = await c.reset(seed=1)
+                     assert obs == {"pos": 1} and await c.set_goal(10) == 10
+                     b0, b1 = await c.fork(2)
+                     o0, *_ = await b0.step(2)
+                     o1, *_ = await b1.step(9)
+                     assert o0 == {"pos": 3} and o1 == {"pos": 10}
+                     await b0.close(); await b1.close()
+             print("Single-instance env check passed")
+
+         asyncio.run(main())
+         '
+
+   .. tab-item:: 批量模拟器 Env
+
+      直接在 CPU 上校验 ``reset``、``step`` 以及返回张量的形状与数据类型：
+
+      .. code-block:: bash
+
+         python3 -c '
+         from types import SimpleNamespace
+         import torch
+         from rlinf.envs import VectorEnv
+
+         class PointReachEnv(VectorEnv):
+             def __init__(self, cfg, num_envs, seed_offset=0, total_num_processes=1, worker_info=None):
+                 self.num_envs = num_envs
+                 self.max_episode_steps = cfg.max_episode_steps
+                 self.device = torch.device("cpu")
+                 self._gen = torch.Generator(device=self.device).manual_seed(cfg.seed + seed_offset)
+                 self.pos = torch.zeros(num_envs, 2)
+                 self.target = torch.zeros(num_envs, 2)
+                 self.steps = torch.zeros(num_envs, dtype=torch.long)
+             def reset(self, *, seed=None, options=None, env_ids=None):
+                 if seed is not None: self._gen.manual_seed(seed)
+                 self.pos.zero_()
+                 self.target = torch.rand(self.num_envs, 2, generator=self._gen) * 2.0 - 1.0
+                 self.steps.zero_()
+                 return {"states": torch.cat([self.pos, self.target], dim=-1)}, {}
+             def step(self, actions):
+                 self.pos = self.pos + 0.1 * torch.as_tensor(actions, dtype=torch.float32).clamp(-1.0, 1.0)
+                 self.steps += 1
+                 dist = torch.linalg.norm(self.pos - self.target, dim=-1)
+                 done = dist < 0.05
+                 trunc = self.steps >= self.max_episode_steps
+                 return {"states": torch.cat([self.pos, self.target], dim=-1)}, -dist, done, trunc, {"success": done}
+
+         cfg = SimpleNamespace(seed=42, max_episode_steps=50)
+         env = PointReachEnv(cfg, num_envs=8)
+         obs, info = env.reset(seed=42)
+         assert obs["states"].shape == (8, 4) and info == {}
+         next_obs, reward, term, trunc, info = env.step(torch.zeros(8, 2))
+         assert next_obs["states"].shape == (8, 4)
+         assert reward.shape == (8,) and term.dtype == torch.bool and trunc.dtype == torch.bool
+         print("Batched simulator env check passed")
+         '

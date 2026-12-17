@@ -1,13 +1,40 @@
 Env Interface
 =============
 
-Use these environment APIs when launching simulator or real-world environment workers, resolving an environment class from ``env_type``, or implementing custom embodied tasks. To integrate a new simulator, see :doc:`../../extending/new_env`.
+Look up RLinf's environment base classes, serving runtime, environment registry, sandbox interface, distributed environment worker, and real-world environment wrapper. To add a new environment, see :doc:`../../extending/new_env`; to add a custom sandbox backend, see :doc:`../../extending/new_sandbox`.
 
-EnvWorker
----------
+Environment Contracts
+---------------------
 
-.. autoclass:: rlinf.workers.env.env_worker.EnvWorker
+.. autoclass:: rlinf.envs.env.Env
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EvalResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.VectorEnv
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.BatchVectorEnv
    :show-inheritance:
+   :members:
+   :member-order: bysource
+
+Environment Serving
+-------------------
+
+.. autoclass:: rlinf.envs.serving.server.EnvServer
+   :members: from_name, from_yaml, from_manifest, start, close, client
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.client.EnvClient
+   :members: launch, connect, close, sync, slot, reset, step, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
    :members:
    :member-order: bysource
 
@@ -23,6 +50,38 @@ Environment Registry
    :member-order: bysource
 
 .. autofunction:: rlinf.envs.registry.register_env
+
+Sandbox Interface
+-----------------
+
+.. autoclass:: rlinf.envs.sandbox.base.Sandbox
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.ExecResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.registry.SandboxRegistry
+   :members:
+   :member-order: bysource
+
+EnvWorker
+---------
+
+.. autoclass:: rlinf.workers.env.env_worker.EnvWorker
+   :show-inheritance:
+   :members:
+   :member-order: bysource
 
 RealWorldEnv
 ------------

@@ -1,13 +1,40 @@
 Env 接口
 ========
 
-查阅分布式环境 worker、通过 ``env_type`` 解析环境类的工厂接口，以及真机环境封装类。接入新仿真器的步骤见 :doc:`../../extending/new_env`。
+查阅 RLinf 的环境基类、环境服务运行时、环境注册表、沙箱接口、分布式环境 worker 以及真机环境封装类。接入新 Env 见 :doc:`../../extending/new_env`，开发自定义沙箱后端见 :doc:`../../extending/new_sandbox`。
 
-EnvWorker
----------
+环境基类
+--------
 
-.. autoclass:: rlinf.workers.env.env_worker.EnvWorker
+.. autoclass:: rlinf.envs.env.Env
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EvalResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.VectorEnv
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.BatchVectorEnv
    :show-inheritance:
+   :members:
+   :member-order: bysource
+
+环境服务
+--------
+
+.. autoclass:: rlinf.envs.serving.server.EnvServer
+   :members: from_name, from_yaml, from_manifest, start, close, client
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.client.EnvClient
+   :members: launch, connect, close, sync, slot, reset, step, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
    :members:
    :member-order: bysource
 
@@ -23,6 +50,38 @@ EnvWorker
    :member-order: bysource
 
 .. autofunction:: rlinf.envs.registry.register_env
+
+沙箱接口
+--------
+
+.. autoclass:: rlinf.envs.sandbox.base.Sandbox
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.ExecResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.registry.SandboxRegistry
+   :members:
+   :member-order: bysource
+
+EnvWorker
+---------
+
+.. autoclass:: rlinf.workers.env.env_worker.EnvWorker
+   :show-inheritance:
+   :members:
+   :member-order: bysource
 
 RealWorldEnv
 ------------

@@ -1,41 +1,157 @@
-Simulator Env
-=============
+Add an Env
+==========
 
-Wrap a vectorized simulator as a ``gym.Env``, register its environment type, map policy actions to its action space, and verify the interface locally on CPU. Once registered, any embodied RL config can select the environment through ``env.train.env_type`` or ``env.eval.env_type``.
-
-At a Glance
------------
+Add a custom Python task, a batched simulator, or an external OpenEnv service to RLinf so training scripts and Hydra configs can drive it through ``EnvServer`` and ``EnvClient``. Out-of-tree environments can be served or registered from your own repository without forking RLinf.
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 76
+   :widths: 28 34 38
 
-   * - Item
-     - Details
-   * - Files to create/edit
-     - ``rlinf/envs/sim/<name>/``, ``rlinf/envs/builtins.py``, ``rlinf/envs/action_utils.py``, ``examples/embodiment/config/env/<name>.yaml``
-   * - Extension point
-     - ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py`` (or ``@register_env`` for out-of-tree envs)
-   * - Required interface
-     - ``gym.Env`` with ``reset``, ``step``, ``num_envs``, ``total_num_group_envs``, and ``device``
-   * - Local CPU verification
-     - Run reset and step on the pure-PyTorch example environment directly on CPU without launching Ray
+   * - Environment Type
+     - Base Class or Adapter
+     - When to Use
+   * - Single-instance task
+     - ``Env`` (with optional ``BatchVectorEnv``)
+     - Agent tasks, games, or CPU simulators where each instance runs one episode
+   * - Batched simulator
+     - ``VectorEnv`` (or ``gym.Env``)
+     - GPU-parallel or native multi-instance simulators stepping ``num_envs`` at once
+   * - External OpenEnv server
+     - ``OpenEnvAdapter`` + ``openenv.yaml``
+     - Existing HTTP services speaking the OpenEnv protocol
+   * - Physical robot or task
+     - See :doc:`new_robot` and :doc:`new_task`
+     - Real-world hardware bring-up or tasks on a supported robot
 
-1. Implement a Vectorized Environment
--------------------------------------
+Single-Instance Env
+-------------------
 
-Place your simulator package under ``rlinf/envs/sim/<name>/`` with an ``__init__.py``. Every simulator wrapper inherits from ``gym.Env`` and manages ``num_envs`` parallel instances per worker stage.
+Start here for Python tasks, coding benchmarks, or simulators where one object represents one episode.
 
-The example below implements a complete, runnable 2D point-reaching environment (PointReachEnv) using only ``torch`` and ``gymnasium`` so you can inspect the exact tensor shapes and run it on CPU. Save it as ``rlinf/envs/sim/point_reach/point_reach_env.py``:
+Interfaces to Implement
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 16 56
+
+   * - Method or Attribute
+     - Required
+     - Role
+   * - ``reset(*, seed, options)``
+     - Yes
+     - Reset episode state and return ``(observation, info)``.
+   * - ``step(action)``
+     - Yes
+     - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
+   * - ``evaluate(sample)``
+     - Optional
+     - Grade an episode and return a float or ``EvalResult``.
+   * - Custom public methods
+     - Optional
+     - Any public method is automatically callable on ``EnvClient``.
+
+Implementation Example
+~~~~~~~~~~~~~~~~~~~~~~
+
+Subclass ``Env`` and implement ``reset`` and ``step``. Public helper methods such as ``set_goal`` are forwarded to remote clients automatically:
 
 .. code-block:: python
 
-   import gymnasium as gym
+   from rlinf.envs import Env, EvalResult
+
+
+   class GridGoalEnv(Env):
+       def __init__(self) -> None:
+           self.pos = 0
+           self.goal = 5
+
+       def reset(self, *, seed=None, options=None):
+           self.pos = int(seed or 0)
+           self.goal = int((options or {}).get("goal", 5))
+           return {"pos": self.pos}, {"goal": self.goal}
+
+       def step(self, action):
+           self.pos += int(action)
+           done = self.pos >= self.goal
+           return {"pos": self.pos}, float(done), done, False, {}
+
+       def set_goal(self, goal: int) -> int:
+           self.goal = int(goal)
+           return self.goal
+
+       def evaluate(self, sample=None) -> EvalResult:
+           hit = self.pos >= self.goal
+           return EvalResult(reward=1.0 if hit else 0.0, success=hit)
+
+To run multiple copies of a single-instance ``Env`` in parallel across worker processes, wrap it with ``BatchVectorEnv``:
+
+.. code-block:: python
+
+   from rlinf.envs import BatchVectorEnv
+
+   with BatchVectorEnv(GridGoalEnv, num_envs=4) as vec_env:
+       obs, info = vec_env.reset(seed=0)
+       obs, rewards, terminated, truncated, info = vec_env.step([1, 2, 1, 3])
+
+Call Flow
+~~~~~~~~~
+
+1. ``EnvServer`` allocates a pool of environment slots and exposes the class's public methods over HTTP.
+2. ``EnvClient`` connects and acquires an exclusive slot.
+3. Calls to ``reset``, ``step``, ``evaluate``, or custom public methods run on the client's assigned slot and return directly.
+4. Closing the client releases its slot immediately so subsequent episodes can reuse it.
+
+Batched Simulator Env
+---------------------
+
+Use this path when a simulator already steps a batch of ``num_envs`` instances at once, such as a GPU physics engine.
+
+Interfaces to Implement
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 16 54
+
+   * - Method or Attribute
+     - Required
+     - Role
+   * - ``__init__(cfg, num_envs, ...)``
+     - Yes
+     - Accept Hydra config, ``num_envs``, ``seed_offset``, ``total_num_processes``, and ``worker_info``; seed with ``cfg.seed + seed_offset``.
+   * - ``reset(*, seed, options, env_ids)``
+     - Yes
+     - Reset all environments (or ``env_ids``) and return ``(obs, info)`` with leading dimension ``num_envs``.
+   * - ``step(actions)``
+     - Yes
+     - Step ``[num_envs, action_dim]`` actions and return ``(obs, reward, terminated, truncated, info)``.
+   * - ``num_envs`` and ``device``
+     - Yes
+     - Report batch size and tensor device for worker batching and placement.
+   * - ``chunk_step(chunk_actions)``
+     - Optional
+     - Execute multi-step action chunks from embodied policies.
+   * - ``get_state()`` / ``load_state()``
+     - Optional
+     - Serialize and restore simulator state when sharing GPUs with training workers.
+
+Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode="vector"``.
+
+Implementation Example
+~~~~~~~~~~~~~~~~~~~~~~
+
+The example below implements a complete 2D point-reaching simulator on CPU using ``VectorEnv`` and PyTorch:
+
+.. code-block:: python
+
    import numpy as np
    import torch
 
+   from rlinf.envs import VectorEnv
 
-   class PointReachEnv(gym.Env):
+
+   class PointReachEnv(VectorEnv):
        """Vectorized 2D point-reaching environment running on CPU."""
 
        def __init__(
@@ -47,55 +163,27 @@ The example below implements a complete, runnable 2D point-reaching environment 
            worker_info=None,
        ):
            self.cfg = cfg
-           self._num_envs = num_envs
+           self.num_envs = num_envs
            self.seed = cfg.seed + seed_offset
-           self.total_num_processes = total_num_processes
-           self.worker_info = worker_info
-           self.group_size = cfg.group_size
-           self.num_group = self._num_envs // self.group_size
            self.max_episode_steps = cfg.max_episode_steps
-           self._device = torch.device("cpu")
-           self._generator = torch.Generator(device=self._device).manual_seed(self.seed)
+           self.device = torch.device("cpu")
+           self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
 
-           self.action_space = gym.spaces.Box(
-               low=-1.0, high=1.0, shape=(2,), dtype=np.float32
-           )
-           self.observation_space = gym.spaces.Dict(
-               {
-                   "states": gym.spaces.Box(
-                       low=-np.inf, high=np.inf, shape=(4,), dtype=np.float32
-                   )
-               }
-           )
-           self.pos = torch.zeros(self._num_envs, 2, device=self._device)
-           self.target = torch.zeros(self._num_envs, 2, device=self._device)
+           self.pos = torch.zeros(self.num_envs, 2, device=self.device)
+           self.target = torch.zeros(self.num_envs, 2, device=self.device)
            self.elapsed_steps = torch.zeros(
-               self._num_envs, dtype=torch.long, device=self._device
+               self.num_envs, dtype=torch.long, device=self.device
            )
-
-       @property
-       def num_envs(self) -> int:
-           return self._num_envs
-
-       @property
-       def total_num_group_envs(self) -> int:
-           return self.num_group
-
-       @property
-       def device(self) -> torch.device:
-           return self._device
 
        def _get_obs(self) -> dict[str, torch.Tensor]:
            return {"states": torch.cat([self.pos, self.target], dim=-1)}
 
-       def reset(self, *, seed: int | None = None, options: dict | None = None):
+       def reset(self, *, seed=None, options=None, env_ids=None):
            if seed is not None:
                self._generator.manual_seed(seed)
            self.pos.zero_()
            self.target = (
-               torch.rand(
-                   self._num_envs, 2, generator=self._generator, device=self._device
-               )
+               torch.rand(self.num_envs, 2, generator=self._generator, device=self.device)
                * 2.0
                - 1.0
            )
@@ -104,7 +192,7 @@ The example below implements a complete, runnable 2D point-reaching environment 
 
        def step(self, actions: torch.Tensor | np.ndarray):
            actions = torch.as_tensor(
-               actions, dtype=torch.float32, device=self._device
+               actions, dtype=torch.float32, device=self.device
            ).clamp(-1.0, 1.0)
            self.pos = self.pos + 0.1 * actions
            self.elapsed_steps += 1
@@ -116,95 +204,137 @@ The example below implements a complete, runnable 2D point-reaching environment 
            info = {"distance": dist, "success": terminated}
            return self._get_obs(), reward, terminated, truncated, info
 
-How ``EnvWorker`` interacts with this class, in call order:
+.. dropdown:: Optional GPU state offload (``get_state`` and ``load_state``)
 
-- ``__init__(cfg, num_envs, seed_offset, total_num_processes, worker_info)``: ``EnvWorker`` passes the Hydra env config, the number of parallel environments for this pipeline stage, a unique ``seed_offset`` per stage, ``total_num_processes``, and ``worker_info``. Use ``cfg.seed + seed_offset`` so ranks do not sample identical rollouts.
-- ``reset(seed=None, options=None)``: resets all ``num_envs`` instances and returns ``(obs, info)`` where every tensor in ``obs`` has leading batch dimension ``num_envs`` (here ``states`` has shape ``[num_envs, 4]``).
-- ``step(actions)``: accepts actions of shape ``[num_envs, action_dim]`` and returns ``(obs, reward, terminated, truncated, info)`` where ``reward`` is float tensor ``[num_envs]`` and ``terminated`` / ``truncated`` are boolean tensors ``[num_envs]``.
-- ``num_envs``, ``total_num_group_envs``, and ``device``: properties read by ``EnvWorker`` and wrappers for batching, GRPO group indexing, and device placement.
+   When a GPU simulator shares devices with actor or rollout workers, serialize simulation and RNG state to CPU bytes on offload and restore them before the next rollout:
 
-.. note::
+   .. code-block:: python
 
-   Embodied policies that output multi-step action chunks call ``chunk_step(chunk_actions)`` on the environment (see ``rlinf/envs/sim/maniskill/maniskill_env.py`` for a full ``chunk_step`` and ``auto_reset`` implementation).
-
-2. Add Offload Support (Optional)
----------------------------------
-
-If your GPU simulator shares devices with actor or rollout workers, support offloading by serializing simulator and RNG state in ``get_state()`` and restoring it in ``load_state()`` (see ``EnvOffloadMixin`` and ``ManiskillOffloadEnv`` in ``rlinf/envs/sim/maniskill/maniskill_offload_env.py``):
-
-.. code-block:: python
-
-   import io
-   import torch
+      import io
+      import torch
 
 
-   class PointReachOffloadEnv(PointReachEnv):
-       def get_state(self) -> bytes:
-           state = {
-               "pos": self.pos.cpu(),
-               "target": self.target.cpu(),
-               "elapsed_steps": self.elapsed_steps.cpu(),
-               "rng_state": self._generator.get_state(),
-           }
-           buffer = io.BytesIO()
-           torch.save(state, buffer)
-           return buffer.getvalue()
+      class PointReachOffloadEnv(PointReachEnv):
+          def get_state(self) -> bytes:
+              state = {
+                  "pos": self.pos.cpu(),
+                  "target": self.target.cpu(),
+                  "elapsed_steps": self.elapsed_steps.cpu(),
+                  "rng_state": self._generator.get_state(),
+              }
+              buf = io.BytesIO()
+              torch.save(state, buf)
+              return buf.getvalue()
 
-       def load_state(self, state_buffer: bytes) -> None:
-           state = torch.load(
-               io.BytesIO(state_buffer), map_location="cpu", weights_only=True
-           )
-           self.pos = state["pos"].to(self._device)
-           self.target = state["target"].to(self._device)
-           self.elapsed_steps = state["elapsed_steps"].to(self._device)
-           self._generator.set_state(state["rng_state"])
+          def load_state(self, state_buffer: bytes) -> None:
+              state = torch.load(
+                  io.BytesIO(state_buffer), map_location="cpu", weights_only=True
+              )
+              self.pos = state["pos"].to(self.device)
+              self.target = state["target"].to(self.device)
+              self.elapsed_steps = state["elapsed_steps"].to(self.device)
+              self._generator.set_state(state["rng_state"])
 
-3. Register the Environment and Format Actions
-----------------------------------------------
-
-Register an in-tree simulator by adding an ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py``. Specify the loader, action preparer, and optional config hook as ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
+If a simulator needs action rescaling, gripper binarization, or coordinate remapping, write an action-preparer function (for built-in simulators, place it in ``rlinf/envs/action_utils.py``) and pass it as ``action_preparer`` when registering. Omit ``action_preparer`` to pass policy actions through unchanged:
 
 .. code-block:: python
 
-   # rlinf/envs/builtins.py
-   BUILTIN_ENV_MANIFESTS: dict[str, EnvManifest] = {
-       ...,
-       "point_reach": EnvManifest(
-           name="point_reach",
-           mode="vector",
-           sandbox="venv",
-           loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
-           action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
-       ),
-   }
+   import numpy as np
 
-Out-of-tree simulators can register the same metadata without editing RLinf via ``@register_env`` in a module loaded by ``RLINF_EXT_MODULE``:
+
+   def prepare_actions_for_point_reach(
+       raw_chunk_actions, action_scale: float = 1.0
+   ):
+       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+
+Call Flow
+~~~~~~~~~
+
+1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage with a distinct ``seed_offset``.
+2. During rollout, ``EnvWorker`` calls ``reset`` and ``step`` (or ``chunk_step`` for action-chunk policies), transforming policy actions through ``action_preparer`` if configured.
+3. Between rollout and actor updates, RLinf calls ``get_state`` and ``load_state`` when simulator offload is enabled.
+
+Register and Run Your Env
+-------------------------
+
+Choose the registration level that matches how you use RLinf:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 36 36
+
+   * - Workflow
+     - How to Wire It
+     - Best For
+   * - Standalone Python library
+     - Pass the class directly to ``EnvServer(MyEnv)``
+     - Prototyping or custom evaluation loops
+   * - Out-of-tree plugin (no fork)
+     - ``@register_env`` + ``RLINF_EXT_MODULE`` or ``rlinf.envs`` entry point
+     - Keeping your env in a separate repository
+   * - Isolated directory install
+     - Ship ``manifest.yaml`` and run ``rlinf env install``
+     - Conflicting Python dependencies under ``--dir``
+   * - Built-in RLinf simulator
+     - Add ``EnvManifest`` to ``BUILTIN_ENV_MANIFESTS``
+     - Contributing a new simulator to RLinf
+
+Out-of-Tree Registration
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Decorate your class with ``@register_env``: use ``mode="session"`` for single-instance tasks and ``mode="vector"`` for batched simulators, with ``sandbox`` setting the default isolation backend (see :doc:`../concepts/env_server` and :doc:`../guides/env_server`):
 
 .. code-block:: python
 
    from rlinf.envs import register_env
+
+
+   @register_env("grid_goal", mode="session", sandbox="venv")
+   class GridGoalEnv(Env):
+       ...
 
    @register_env(
        "point_reach",
        mode="vector",
        action_preparer="my_pkg.point_reach:prepare_actions_for_point_reach",
    )
-   class PointReachEnv(gym.Env):
+   class PointReachEnv(VectorEnv):
        ...
 
-If your simulator consumes the policy's action tensor directly, omit ``action_preparer`` and ``prepare_actions()`` passes ``raw_chunk_actions`` through unchanged. If it needs rescaling, gripper binarization, or coordinate remapping, define a preparer function accepting keyword arguments (for example in ``rlinf/envs/action_utils.py``):
+Because Ray workers start in separate processes, expose the registration using one of three mechanisms:
+
+- Export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` pointing to a module with a ``register()`` function.
+- Declare ``[project.entry-points."rlinf.envs"]`` in your package's ``pyproject.toml``.
+- Ship a ``manifest.yaml`` alongside your package and install it into an isolated environment with ``rlinf env install ./my_env --dir ./.rlinf``:
+
+.. code-block:: yaml
+
+   name: grid_goal
+   mode: session
+   sandbox: venv
+   loader: "my_pkg.grid_env:GridGoalEnv"
+   deps:
+     - "numpy>=1.26"
+   verify_import: "my_pkg.grid_env"
+
+Built-In Simulator Registration
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy ``EnvManifest`` entry to ``BUILTIN_ENV_MANIFESTS`` in ``rlinf/envs/builtins.py``. Use ``"module.path:Attr"`` strings so optional simulator packages are imported only when selected:
 
 .. code-block:: python
 
-   def prepare_actions_for_point_reach(
-       *, raw_chunk_actions, action_scale: float = 1.0, **_
-   ):
-       return np.clip(raw_chunk_actions * action_scale, -1.0, 1.0)
+   # rlinf/envs/builtins.py
+   BUILTIN_ENV_MANIFESTS["point_reach"] = EnvManifest.embodied(
+       "point_reach",
+       loader="rlinf.envs.sim.point_reach.point_reach_env:PointReachEnv",
+       action_preparer="rlinf.envs.action_utils:prepare_actions_for_point_reach",
+   )
 
-4. Add a Hydra Configuration Preset
------------------------------------
+Config and Launch
+~~~~~~~~~~~~~~~~~
 
-Create a Hydra preset at ``examples/embodiment/config/env/point_reach.yaml`` with static defaults:
+Create a static Hydra env config file (for example ``examples/embodiment/config/env/point_reach.yaml``) and select it in a training config or launch command:
 
 .. code-block:: yaml
 
@@ -220,38 +350,112 @@ Create a Hydra preset at ``examples/embodiment/config/env/point_reach.yaml`` wit
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-5. Verify Locally on CPU
-------------------------
+Then launch training with ``rlinf train <your_config.yaml>``, or start a resident server with ``rlinf env serve`` (see :doc:`../guides/env_server` for isolated ``--dir`` installs and cluster serving).
 
-Before launching a full Ray training job, verify ``reset``, ``step``, tensor shapes, dtypes, and required properties directly on CPU:
+Connect an OpenEnv Server
+-------------------------
+
+To connect an external service that implements the OpenEnv HTTP protocol (or MCP tools), use ``OpenEnvAdapter`` directly in Python, or install a directory containing ``openenv.yaml`` with ``rlinf env install`` (see :doc:`../guides/env_server`):
 
 .. code-block:: python
 
-   import torch
-   from omegaconf import OmegaConf
+   import asyncio
+   from rlinf.envs import OpenEnvAdapter
 
-   from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
 
-   cfg = OmegaConf.create(
-       {
-           "env_type": "point_reach",
-           "total_num_envs": 8,
-           "group_size": 4,
-           "max_episode_steps": 50,
-           "seed": 42,
-       }
-   )
-   env = PointReachEnv(cfg, num_envs=cfg.total_num_envs)
+   async def main() -> None:
+       async with OpenEnvAdapter("http://127.0.0.1:8000", env_name="my_openenv") as env:
+           obs, info = await env.reset(seed=0)
+           obs, reward, done, truncated, info = await env.step({"action": "noop"})
+           state = await env.state()
+           print(obs, reward, state.step_count)
 
-   obs, info = env.reset(seed=42)
-   assert obs["states"].shape == (8, 4) and info == {}
 
-   actions = torch.zeros(env.num_envs, 2)
-   next_obs, reward, terminated, truncated, step_info = env.step(actions)
-   assert next_obs["states"].shape == (8, 4)
-   assert reward.shape == (8,) and reward.dtype == torch.float32
-   assert terminated.shape == (8,) and terminated.dtype == torch.bool
-   assert truncated.shape == (8,) and truncated.dtype == torch.bool
-   assert "distance" in step_info and "success" in step_info
-   assert env.total_num_group_envs == 2 and env.device == torch.device("cpu")
-   print("PointReachEnv check passed:", env.num_envs, env.device)
+   asyncio.run(main())
+
+Local CPU Verification
+----------------------
+
+Verify your environment locally on CPU before launching a Ray job:
+
+.. tab-set::
+
+   .. tab-item:: Single-Instance Env
+
+      Run this command without GPU, PyTorch, or Ray to check serving, custom method forwarding, and branching:
+
+      .. code-block:: bash
+
+         python3 -c '
+         import asyncio
+         from rlinf.envs import Env, EnvServer
+
+         class GridGoalEnv(Env):
+             def __init__(self): self.pos, self.goal = 0, 5
+             def reset(self, *, seed=None, options=None):
+                 self.pos = int(seed or 0); return {"pos": self.pos}, {}
+             def step(self, action):
+                 self.pos += int(action)
+                 done = self.pos >= self.goal
+                 return {"pos": self.pos}, float(done), done, False, {}
+             def set_goal(self, goal: int) -> int:
+                 self.goal = int(goal); return self.goal
+
+         async def main():
+             async with EnvServer(GridGoalEnv, num_envs=4) as srv:
+                 async with srv.client() as c:
+                     obs, _ = await c.reset(seed=1)
+                     assert obs == {"pos": 1} and await c.set_goal(10) == 10
+                     b0, b1 = await c.fork(2)
+                     o0, *_ = await b0.step(2)
+                     o1, *_ = await b1.step(9)
+                     assert o0 == {"pos": 3} and o1 == {"pos": 10}
+                     await b0.close(); await b1.close()
+             print("Single-instance env check passed")
+
+         asyncio.run(main())
+         '
+
+   .. tab-item:: Batched Simulator Env
+
+      Verify ``reset``, ``step``, tensor shapes, and dtypes directly on CPU:
+
+      .. code-block:: bash
+
+         python3 -c '
+         from types import SimpleNamespace
+         import torch
+         from rlinf.envs import VectorEnv
+
+         class PointReachEnv(VectorEnv):
+             def __init__(self, cfg, num_envs, seed_offset=0, total_num_processes=1, worker_info=None):
+                 self.num_envs = num_envs
+                 self.max_episode_steps = cfg.max_episode_steps
+                 self.device = torch.device("cpu")
+                 self._gen = torch.Generator(device=self.device).manual_seed(cfg.seed + seed_offset)
+                 self.pos = torch.zeros(num_envs, 2)
+                 self.target = torch.zeros(num_envs, 2)
+                 self.steps = torch.zeros(num_envs, dtype=torch.long)
+             def reset(self, *, seed=None, options=None, env_ids=None):
+                 if seed is not None: self._gen.manual_seed(seed)
+                 self.pos.zero_()
+                 self.target = torch.rand(self.num_envs, 2, generator=self._gen) * 2.0 - 1.0
+                 self.steps.zero_()
+                 return {"states": torch.cat([self.pos, self.target], dim=-1)}, {}
+             def step(self, actions):
+                 self.pos = self.pos + 0.1 * torch.as_tensor(actions, dtype=torch.float32).clamp(-1.0, 1.0)
+                 self.steps += 1
+                 dist = torch.linalg.norm(self.pos - self.target, dim=-1)
+                 done = dist < 0.05
+                 trunc = self.steps >= self.max_episode_steps
+                 return {"states": torch.cat([self.pos, self.target], dim=-1)}, -dist, done, trunc, {"success": done}
+
+         cfg = SimpleNamespace(seed=42, max_episode_steps=50)
+         env = PointReachEnv(cfg, num_envs=8)
+         obs, info = env.reset(seed=42)
+         assert obs["states"].shape == (8, 4) and info == {}
+         next_obs, reward, term, trunc, info = env.step(torch.zeros(8, 2))
+         assert next_obs["states"].shape == (8, 4)
+         assert reward.shape == (8,) and term.dtype == torch.bool and trunc.dtype == torch.bool
+         print("Batched simulator env check passed")
+         '
