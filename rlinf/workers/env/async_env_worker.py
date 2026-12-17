@@ -203,7 +203,7 @@ class AsyncEnvWorker(EnvWorker):
             await self._close_envs(
                 self.env_list,
                 (self._env_future, self._interact_task),
-                cancel_task=self._interact_task,
+                cancel_tasks=(self._interact_task,),
             )
         finally:
             if self._env_future is not None and self._env_future.done():

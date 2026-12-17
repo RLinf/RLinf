@@ -23,7 +23,7 @@ from omegaconf import ListConfig
 from ..hardware import Hardware, HardwareConfig, HardwareInfo, HardwareResource
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +225,25 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
+    def get_ccl_env_vars() -> dict[str, str]:
+        """Return default CCL environment variables shared by workers and servers.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables for this accelerator.
+        """
+        return {}
+
+    @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether cross-process same-device tensor IPC handles are supported.
+
+        Returns:
+            bool: ``True`` if native tensor IPC handles are supported; ``False``
+            to stage same-device transfers over shared host memory.
+        """
+        return False
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -249,11 +268,11 @@ class AcceleratorManager:
         raise NotImplementedError
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options.
 
         Args:
-            options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            options (Optional[ConnectionOptions]): The options for the connection.
 
         Returns:
             Optional[dist.ProcessGroup.Options]: The accelerator CCL process group options.
@@ -400,6 +419,17 @@ class AcceleratorUtil:
         return AcceleratorType.NO_ACCEL
 
     @staticmethod
+    def get_accelerator_model(accelerator_type: AcceleratorType) -> Optional[str]:
+        """Get the accelerator model string for ``accelerator_type``, or ``None``."""
+        if accelerator_type == AcceleratorType.NO_ACCEL:
+            return None
+        if accelerator_type in AcceleratorManager.manager_register:
+            return AcceleratorManager.manager_register[
+                accelerator_type
+            ].get_accelerator_model()
+        raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
+
+    @staticmethod
     def get_accelerator_env_var(
         accelerator_type: AcceleratorType, visible_accelerators: list[str]
     ) -> dict[str, str]:
@@ -472,6 +502,36 @@ class AcceleratorUtil:
         raise ValueError(f"Unsupported accelerator type: {accelerator_type}")
 
     @staticmethod
+    def get_ccl_env_vars(accelerator_type: AcceleratorType) -> dict[str, str]:
+        """Return default CCL environment variables for ``accelerator_type``.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            dict[str, str]: Default CCL environment variables to apply.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_ccl_env_vars()
+        return {}
+
+    @staticmethod
+    def supports_tensor_ipc(accelerator_type: AcceleratorType) -> bool:
+        """Return whether ``accelerator_type`` supports native tensor IPC handles.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` if native same-device tensor IPC handles are supported.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_tensor_ipc()
+        return False
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var(accelerator_type: AcceleratorType):
         """Get the network socket interface name environment variable based on the accelerator type.
 
@@ -517,7 +577,7 @@ class AcceleratorUtil:
 
     @staticmethod
     def get_accel_pg_options(
-        accelerator_type: AcceleratorType, options: Optional["CollectiveGroupOptions"]
+        accelerator_type: AcceleratorType, options: Optional["ConnectionOptions"]
     ):
         """Get the accelerator CCL process group options based on the accelerator type."""
         if accelerator_type == AcceleratorType.NO_ACCEL:

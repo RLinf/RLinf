@@ -89,6 +89,7 @@ class EmbodiedRunner:
         )
         self._session_stopped = False
         self._session_serve_handles: list[Handle] = []
+        self._env_stopped = False
         self._log_stopped = False
         self.env = env
         self.critic = critic
@@ -204,6 +205,9 @@ class EmbodiedRunner:
         )
 
     def init_workers(self):
+        self._init_workers()
+
+    def _init_workers(self, *, on_error=None):
         # create worker in order to decrease the maximum memory usage
         env_proxy_bound = False
         try:
@@ -260,8 +264,12 @@ class EmbodiedRunner:
                 f"resume_dir {actor_checkpoint_path} does not exist."
             )
             self.actor.load_checkpoint(actor_checkpoint_path).wait()
-        except BaseException:
-            self._finish_run(close_env_proxy=env_proxy_bound)
+        except BaseException as exc:
+            try:
+                if on_error is not None:
+                    on_error(exc)
+            finally:
+                self._finish_run(close_env_proxy=env_proxy_bound)
             raise
 
     def update_rollout_weights(self):
@@ -617,6 +625,13 @@ class EmbodiedRunner:
                     close_env_proxy=close_env_proxy,
                 )
             )
+        if not self._env_stopped:
+            self._env_stopped = True
+            try:
+                self.env.shutdown()
+            except BaseException as exc:
+                self.logger.warning(f"Teardown step env.shutdown failed: {exc!r}")
+                errors.append(exc)
         try:
             self.metric_logger.finish()
         except BaseException as exc:

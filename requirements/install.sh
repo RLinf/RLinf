@@ -79,8 +79,9 @@ PLATFORM_RELAX_TORCHCODEC=0
 # (e.g. `"evdev<1.9"` on Ascend where newer evdev fails to build against
 # older kernel headers). Set per-platform by configure_<platform>.
 PLATFORM_EXTRA_OVERRIDES=()
-# Override entries an environment needs in place of the project-wide pin for
-# the same package (that pin is removed first). Set by apply_env_default_torch.
+# Override entries that replace the project-wide pin for the same package
+# (that pin is removed first). apply_torch_override adds the ones a torch
+# version needs.
 ENV_OVERRIDE_REPLACEMENTS=()
 # torchvision version an environment pairs with its torch when that index does
 # not follow torchvision's usual numbering. Set by apply_env_torch_source.
@@ -207,8 +208,9 @@ Common options:
                            system (/opt/rocm/.info/version, hipconfig, rocminfo). Composes
                            UV_TORCH_BACKEND=rocm<version>. Ignored on other platforms.
     --python <version>     Python version for the venv (e.g. 3.11.14). Defaults to 3.11.14,
-                           3.12 for arx5, or 3.12.12 for agentic on the torch 2.11 stack.
-                           Must be >=3.10. Some envs (behavior, d4rl) require 3.10 and will override this.
+                           3.12 for arx5, or 3.12.12 for agentic on the mcore 0.18 stack
+                           (torch 2.11 / 2.14). Must be >=3.10. Some envs (behavior, d4rl)
+                           require 3.10 and will override this.
     --use-mirror           Use mirrors for faster downloads. GitHub downloads go through
                            the proxy in the GITHUB_PREFIX environment variable
                            (default https://gh-proxy.com/).
@@ -1215,11 +1217,6 @@ configure_metax() {
 # UV_TORCH_BACKEND together instead of a mid-install `uv pip install torch==...`
 # that leaves a mixed torch tree. An explicit --torch always wins.
 apply_env_default_torch() {
-    case "$ENV_NAME:$PLATFORM" in
-        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
-        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
-        supermimic:nvidia) ENV_OVERRIDE_REPLACEMENTS=("setuptools>=77.0.3,<82") ;;
-    esac
     [ -n "$TORCH_VERSION" ] && return 0
     local env_torch=""
     case "$ENV_NAME" in
@@ -1662,6 +1659,7 @@ sglang_torch_version() {
         0.4.6.post5) echo "2.6.0" ;;
         0.5.2|0.5.4) echo "2.8.0" ;;
         0.5.19)      echo "2.13.0" ;;
+        0.5.22)      echo "2.14.1" ;;
         *)           echo "-" ;;
     esac
 }
@@ -1674,8 +1672,10 @@ agentic_torch_for_engine() {
     esac
 }
 
-engine_needs_torch211() {
-    [ "$(agentic_torch_for_engine)" = "-" ]
+engine_uses_mcore018_stack() {
+    local torch_ver
+    torch_ver=$(agentic_torch_for_engine)
+    [ "$torch_ver" = "-" ] || [ "$torch_ver" = "2.14.1" ]
 }
 
 agentic_cuda_line() {
@@ -1834,6 +1834,14 @@ apply_model_default_torch() {
     echo "[install.sh] Embodied target (${MODEL:-env-only}${ENGINE:+, engine=${ENGINE}}) pins torch ${TORCH_VERSION}; overriding the project default (pass --torch to override)."
 }
 
+# Succeeds when torch $1 (2.Y.Z) needs setuptools>=77.0.3 (torch >= 2.14).
+torch_needs_setuptools77() {
+    local tmaj tmin _rest
+    IFS='.' read -r tmaj tmin _rest <<< "$1"
+    [[ "$tmaj" =~ ^[0-9]+$ ]] && [[ "$tmin" =~ ^[0-9]+$ ]] || return 1
+    [ "$tmaj" -gt 2 ] || { [ "$tmaj" -eq 2 ] && [ "$tmin" -ge 14 ]; }
+}
+
 apply_torch_override() {
     # Fires when --torch is given (rewrite versions), PLATFORM_TORCH_STR is
     # non-empty (append a PEP 440 local segment so uv picks the platform-specific
@@ -1854,6 +1862,12 @@ apply_torch_override() {
         local _tmaj _tmin _tpatch
         IFS='.' read -r _tmaj _tmin _tpatch <<< "$_eff_torch"
         _torchcodec_spec=$(derive_torchcodec_spec "$_tmaj" "$_tmin")
+    fi
+    if torch_needs_setuptools77 "$_eff_torch" \
+        && [[ ! " ${ENV_OVERRIDE_REPLACEMENTS[*]} " =~ " setuptools" ]]; then
+        # torch 2.14 requires setuptools>=77.0.3, above the project-wide
+        # setuptools<75.9 override; setuptools 82 removes pkg_resources.
+        ENV_OVERRIDE_REPLACEMENTS+=("setuptools>=77.0.3,<82")
     fi
     if [ -f "$PYPROJECT_FILE" ]; then
         _cur_torchcodec=$(sed -nE 's/.*"(torchcodec[<>=!][^"]*)".*/\1/p' "$PYPROJECT_FILE" | head -1)
@@ -3386,8 +3400,12 @@ install_lingbot_vla_v2_model() {
             exit 1
             ;;
     esac
+    # Depth teacher (MoGe-2) dependency for LingBot-VLA V2 SFT.
+    uv pip install "utils3d @ git+${GITHUB_PREFIX}https://github.com/EasternJournalist/utils3d.git@3fab839f0be9931dac7c8488eb0e1600c236e183"
     # Model pins go last so the env install cannot move them.
     uv pip install -r "$SCRIPT_DIR/embodied/models/lingbotvlav2.txt"
+    # Keep the training stack while installing the LeRobot v3 dataset API.
+    uv pip install --no-config --no-deps "datasets==4.1.1" "lerobot==0.4.4"
     install_flash_attn
 }
 
@@ -3729,7 +3747,12 @@ install_qwen3_vl_model() {
 
     install_qwen3_vl_sglang_deps
 
-    install_flash_attn
+    select_flash_attn_variant
+    if [ "${FA4_KEPT:-0}" -eq 1 ]; then
+        drop_fa2_for_fa4
+    else
+        install_flash_attn
+    fi
 }
 
 # SGLang Diffusion runtime for embodied evaluation and action RL (--engine sglang).
@@ -4990,6 +5013,53 @@ install_mbridge() {
     uv pip install "nvidia-modelopt==0.45.0"
     # Megatron's GDN layers use FLA's kernels and normalization modules.
     uv pip install "fla-core==0.6.0"
+    # megatron-bridge depends on qwen-vl-utils for Qwen-VL datasets (--no-deps drops it).
+    uv pip install "qwen-vl-utils==0.0.14"
+
+    # transformers>=5.19 ships a built-in qwen3_asr config; megatron-bridge 0.5.0
+    # registers qwen3_asr without exist_ok=True and raises ValueError on import.
+    # Write via temp file + os.replace so uv hardlinks/symlinks into the shared
+    # cache are broken instead of mutated in place (or failing on a read-only cache).
+    # Drop this workaround once megatron-bridge fixes the registration upstream.
+    python - <<'EOF'
+import importlib.util
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+spec = importlib.util.find_spec("megatron.bridge")
+if spec and spec.submodule_search_locations:
+    target = Path(spec.submodule_search_locations[0]) / "models/qwen3_asr/hf_qwen3_asr/__init__.py"
+    if target.is_file():
+        text = target.read_text(encoding="utf-8")
+        updated = text
+        for line in (
+            'AutoConfig.register("qwen3_asr", Qwen3ASRConfig)',
+            "AutoModel.register(Qwen3ASRConfig, Qwen3ASRForConditionalGeneration)",
+            "AutoProcessor.register(Qwen3ASRConfig, Qwen3ASRProcessor)",
+        ):
+            updated = updated.replace(line, f"{line[:-1]}, exist_ok=True)")
+        if updated != text:
+            mode = (target.stat().st_mode & 0o777) | 0o200
+            fd, tmp_path = tempfile.mkstemp(
+                dir=target.parent, prefix=".hf_qwen3_asr_", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(updated)
+                os.chmod(tmp_path, mode)
+                os.replace(tmp_path, target)
+            except BaseException:
+                os.unlink(tmp_path)
+                raise
+        elif "exist_ok=True" not in updated:
+            print(
+                f"[install.sh] WARNING: expected qwen3_asr registration lines "
+                f"not found in {target}; exist_ok=True workaround not applied.",
+                file=sys.stderr,
+            )
+EOF
 
     local mbridge_ver modelopt_ver
     mbridge_ver=$(uv pip show megatron-bridge 2>/dev/null | awk '/^Version:/{print $2}')
@@ -5067,12 +5137,12 @@ EOF
 }
 
 install_agentic() {
-    local engine engine_ver torch211_stack=0
+    local engine engine_ver mcore018_stack=0
     engine=$(effective_engine)
     engine_ver=$(effective_engine_version)
-    if engine_needs_torch211; then
-        torch211_stack=1
-        echo "[install.sh] ${engine} ${engine_ver} runs on torch 2.11: using TE 2.17, mcore 0.18, megatron-bridge."
+    if engine_uses_mcore018_stack; then
+        mcore018_stack=1
+        echo "[install.sh] ${engine} ${engine_ver} runs on torch ${TORCH_VERSION:-2.11}: using TE 2.17, mcore 0.18, megatron-bridge."
     fi
 
     local engine_req
@@ -5095,16 +5165,16 @@ install_agentic() {
     # otherwise clone into the venv.
     local megatron_branch="core_r0.13.0"
     # megatron-bridge 0.5.0 needs mcore 0.18+.
-    [ "$torch211_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
+    [ "$mcore018_stack" -eq 1 ] && megatron_branch="core_r0.18.0"
     local megatron_dir
     megatron_dir=$(clone_or_reuse_repo MEGATRON_PATH "$VENV_DIR/Megatron-LM" https://github.com/NVIDIA/Megatron-LM.git -b "$megatron_branch")
 
     echo "export PYTHONPATH=$(realpath "$megatron_dir"):\$PYTHONPATH" >> "$VENV_DIR/bin/activate"
 
     # If TEST_BUILD is 1, skip the heavy transformer-engine build (megatron.txt
-    # pins TE 2.1.0; the torch 2.11 stack builds TE 2.17 instead).
+    # pins TE 2.1.0; the mcore 0.18 stack builds TE 2.17 instead).
     if [ "$TEST_BUILD" -ne 1 ]; then
-        if [ "$torch211_stack" -eq 1 ]; then
+        if [ "$mcore018_stack" -eq 1 ]; then
             if [ -f /etc/profile.d/cuda.sh ]; then
                 source /etc/profile.d/cuda.sh
             fi
@@ -5114,7 +5184,7 @@ install_agentic() {
         fi
     fi
 
-    if [ "$torch211_stack" -eq 1 ]; then
+    if [ "$mcore018_stack" -eq 1 ]; then
         # megatron-bridge requires Python 3.12; an explicit --python below that
         # still gets the rest of the stack, just without Megatron-Bridge models.
         if python -c 'import sys; sys.exit(sys.version_info < (3, 12))'; then
@@ -5167,6 +5237,11 @@ main() {
     apply_env_default_torch
     apply_agentic_torch_default
     configure_platform
+    if [ "$TARGET" = "agentic" ]; then
+        # Fail fast if the requested engine version has no build for the
+        # resolved CUDA line, before patching pyproject.toml or creating a venv.
+        agentic_requirements_file "$(effective_engine)" "$(effective_engine_version)" >/dev/null
+    fi
     apply_env_torch_source
     setup_mirror
     apply_torch_override
@@ -5266,10 +5341,10 @@ main() {
             fi
             ;;
         agentic)
-            # mcore 0.18 on the torch 2.11 stack needs Python 3.12. Older engine
+            # mcore 0.18 stacks (torch 2.11 / 2.14) need Python 3.12. Older engine
             # stacks keep 3.11 (no cp312 flash-attn/apex wheels); a venv over a
             # vendor image's site-packages keeps the image interpreter.
-            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_needs_torch211; then
+            if [ "$USER_SET_PYTHON" -eq 0 ] && [ "$PLATFORM_SYSTEM_SITE_PACKAGES" -eq 0 ] && engine_uses_mcore018_stack; then
                 PYTHON_VERSION="3.12.12"
             fi
             create_and_sync_venv
