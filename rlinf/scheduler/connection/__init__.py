@@ -40,6 +40,7 @@ if TYPE_CHECKING:
         TransportMode,
         WebSocketStream,
     )
+    from .local import LocalConnection
     from .rendezvous import ClusterRendezvous
     from .spec import ConnectionOptions, ConnectionSpec, PeerSpec
 
@@ -59,6 +60,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ConnectionWorkQueue": ".connection",
     "HTTPClient": ".http",
     "HTTPServer": ".http",
+    "LocalConnection": ".local",
     "PeerCommunicationError": ".async_work",
     "PeerSpec": ".spec",
     "RPCError": ".http",
@@ -83,6 +85,7 @@ __all__ = [
     "ConnectionWorkQueue",
     "HTTPClient",
     "HTTPServer",
+    "LocalConnection",
     "PeerCommunicationError",
     "PeerSpec",
     "RPCError",

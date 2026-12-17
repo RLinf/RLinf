@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing as _stdlib_mp
-import multiprocessing.connection as _mp_conn
 import numbers
 import pickle
 import sys
@@ -28,6 +27,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+
+from rlinf.scheduler.connection import LocalConnection
 
 EnvT = TypeVar("EnvT")
 _ItemT = TypeVar("_ItemT")
@@ -49,24 +50,10 @@ class StartMethod(str, Enum):
 
 
 class _CloudpickleBox:
-    """Picklable wrapper for closures and local callables sent to spawned workers."""
+    """Picklable wrapper for ``env_fn`` closures passed to ``spawn`` workers."""
 
     def __init__(self, obj: Any) -> None:
         self._obj = obj
-
-    @staticmethod
-    def box(value: Any) -> Any:
-        """Wrap non-class callables so ``spawn`` workers can unpickle closures."""
-        if callable(value) and not isinstance(value, type):
-            return _CloudpickleBox(value)
-        return value
-
-    @staticmethod
-    def unbox(value: Any) -> Any:
-        """Unwrap a :class:`_CloudpickleBox`, returning plain values unchanged."""
-        if isinstance(value, _CloudpickleBox):
-            return value.unwrap()
-        return value
 
     def __getstate__(self) -> tuple[bool, Any]:
         try:
@@ -121,43 +108,21 @@ class _ProcessWorker:
 
     def __init__(
         self,
-        child_conn: Any,
+        child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
-        *,
-        detach_tensors: bool,
     ) -> None:
         self._conn = child_conn
         self._env_fn_box = env_fn_box
-        self._detach_tensors = detach_tensors
         self._env: Any = None
         self._closed = False
 
     @staticmethod
     def run(
-        child_conn: Any,
+        child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
-        detach_tensors: bool,
     ) -> None:
         """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
-        _ProcessWorker(child_conn, env_fn_box, detach_tensors=detach_tensors).serve()
-
-    @staticmethod
-    def detach_owned_tensors(obj: Any) -> Any:
-        """Clone shared or accelerator tensors so values remain valid after a child exits."""
-        if "torch" not in sys.modules:
-            return obj
-        torch = sys.modules["torch"]
-        if isinstance(obj, torch.Tensor):
-            if obj.is_shared() or obj.device.type != "cpu":
-                return obj.clone()
-            return obj
-        if isinstance(obj, list):
-            return [_ProcessWorker.detach_owned_tensors(item) for item in obj]
-        if isinstance(obj, tuple):
-            return tuple(_ProcessWorker.detach_owned_tensors(item) for item in obj)
-        if isinstance(obj, dict):
-            return {k: _ProcessWorker.detach_owned_tensors(v) for k, v in obj.items()}
-        return obj
+        _ProcessWorker(child_conn, env_fn_box).serve()
 
     @staticmethod
     def close_env(env: Any, *, suppress_errors: bool = False) -> None:
@@ -172,7 +137,7 @@ class _ProcessWorker:
             close_fn()
 
     def serve(self) -> None:
-        """Construct the hosted env and serve pipe RPC requests until close or EOF."""
+        """Construct the hosted env and serve connection RPC requests until close or EOF."""
         # Register custom RLinf OmegaConf resolvers in spawned children when available.
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
@@ -190,7 +155,7 @@ class _ProcessWorker:
             while True:
                 try:
                     op, payload = self._conn.recv()
-                except EOFError:
+                except (EOFError, BrokenPipeError, ConnectionResetError):
                     break
 
                 if op == "close":
@@ -220,6 +185,9 @@ class _ProcessWorker:
         finally:
             if self._env is not None and not self._closed:
                 self.close_env(self._env, suppress_errors=True)
+            # Drop env references before closing the connection so any exported
+            # accelerator IPC storages can be collected cleanly on exit.
+            self._env = None
             with contextlib.suppress(Exception):
                 self._conn.close()
 
@@ -240,23 +208,17 @@ class _ProcessWorker:
     def _handle_call(
         self, payload: tuple[str, tuple[Any, ...], dict[str, Any]]
     ) -> None:
-        method_name, raw_args, raw_kwargs = payload
+        method_name, args, kwargs = payload
         try:
-            args = tuple(_CloudpickleBox.unbox(a) for a in raw_args)
-            kwargs = {k: _CloudpickleBox.unbox(v) for k, v in raw_kwargs.items()}
-            if self._detach_tensors:
-                args = self.detach_owned_tensors(args)
-                kwargs = self.detach_owned_tensors(kwargs)
-
             target = getattr(self._env, method_name)
             if not callable(target):
                 raise TypeError(
                     f"Attribute {method_name!r} on {type(self._env).__name__} is not callable."
                 )
             result = target(*args, **kwargs)
-            if self._detach_tensors:
-                result = self.detach_owned_tensors(result)
             self._conn.send(("ok", result))
+        except (BrokenPipeError, ConnectionResetError, EOFError):
+            raise
         except Exception as exc:
             self._conn.send(
                 (
@@ -425,7 +387,7 @@ class ProcessEnvGroup(Generic[EnvT]):
         self._daemon: bool = bool(daemon)
 
         self._local_envs: list[EnvT] = []
-        self._conns: list[Any] = []
+        self._conns: list[LocalConnection] = []
         self._procs: list[Any] = []
         self._saved_states: list[bytes] | None = None
         self._offloaded: bool = False
@@ -524,17 +486,16 @@ class ProcessEnvGroup(Generic[EnvT]):
             return
 
         ctx = self._get_mp_context(self._start_method)
-        detach = self._offload == "process_respawn"
-        conns: list[Any] = []
+        conns: list[LocalConnection] = []
         procs: list[Any] = []
         try:
             # Phase 1: launch every child process before waiting so init overlaps.
             for idx, fn in enumerate(self._env_fns):
-                parent_conn, child_conn = ctx.Pipe(duplex=True)
+                parent_conn, child_conn = LocalConnection.pair()
                 proc = ctx.Process(
                     target=_ProcessWorker.run,
                     name=f"ProcessEnvGroup-{idx}",
-                    args=(child_conn, _CloudpickleBox(fn), detach),
+                    args=(child_conn, _CloudpickleBox(fn)),
                     daemon=self._daemon,
                 )
                 try:
@@ -556,7 +517,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                 if self._rpc_timeout_s is not None
                 else None
             )
-            pending: dict[Any, tuple[int, Any]] = {
+            pending: dict[LocalConnection, tuple[int, Any]] = {
                 conn: (idx, proc) for idx, (conn, proc) in enumerate(zip(conns, procs))
             }
             while pending:
@@ -565,17 +526,25 @@ class ProcessEnvGroup(Generic[EnvT]):
                     if deadline is not None
                     else None
                 )
-                ready = _mp_conn.wait(list(pending.keys()), timeout=timeout)
+                ready = LocalConnection.wait(pending.keys(), timeout=timeout)
                 if not ready:
                     first_idx = min(idx for idx, _ in pending.values())
                     raise TimeoutError(
                         f"ProcessEnvGroup worker {first_idx} timed out waiting for __init__()."
                     )
                 for conn in ready:
-                    assert isinstance(conn, _mp_conn.Connection)
                     idx, proc = pending.pop(conn)
+                    recv_timeout = (
+                        max(0.0, deadline - time.monotonic())
+                        if deadline is not None
+                        else None
+                    )
                     try:
-                        status, payload = conn.recv()
+                        status, payload = conn.recv(timeout=recv_timeout)
+                    except TimeoutError as exc:
+                        raise TimeoutError(
+                            f"ProcessEnvGroup worker {idx} timed out waiting for __init__()."
+                        ) from exc
                     except (
                         EOFError,
                         BrokenPipeError,
@@ -629,8 +598,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         target_ids: list[int],
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
-        *,
-        box_callables: bool,
     ) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
         """Validate ``per_env`` lengths and build per-worker ``(args, kwargs)`` tuples."""
         count = len(target_ids)
@@ -649,19 +616,19 @@ class ProcessEnvGroup(Generic[EnvT]):
 
         per_worker: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
         for slot_pos in range(count):
-            w_args_list: list[Any] = []
-            for arg in args:
-                val = arg.values[slot_pos] if isinstance(arg, _PerEnvArg) else arg
-                w_args_list.append(_CloudpickleBox.box(val) if box_callables else val)
-            w_kwargs: dict[str, Any] = {}
-            for key, raw_val in kwargs.items():
-                val = (
+            w_args = tuple(
+                arg.values[slot_pos] if isinstance(arg, _PerEnvArg) else arg
+                for arg in args
+            )
+            w_kwargs = {
+                key: (
                     raw_val.values[slot_pos]
                     if isinstance(raw_val, _PerEnvArg)
                     else raw_val
                 )
-                w_kwargs[key] = _CloudpickleBox.box(val) if box_callables else val
-            per_worker.append((tuple(w_args_list), w_kwargs))
+                for key, raw_val in kwargs.items()
+            }
+            per_worker.append((w_args, w_kwargs))
         return per_worker
 
     def _invoke(
@@ -677,9 +644,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             )
         if self._faulted_reason is not None:
             raise RuntimeError(self._fault_message(method_name))
-        calls = self._prepare_worker_call(
-            target_ids, args, kwargs, box_callables=not self._in_process
-        )
+        calls = self._prepare_worker_call(target_ids, args, kwargs)
         if not target_ids:
             return []
         if self._offloaded:
@@ -697,53 +662,66 @@ class ProcessEnvGroup(Generic[EnvT]):
                 results.append(target(*w_args, **w_kwargs))
             return results
 
-        detach = self._offload == "process_respawn"
-        # Duplicate indices share one pipe; fall back to sequential execution so
-        # replies cannot interleave on the same connection.
+        # Duplicate indices share one connection; fall back to sequential
+        # execution so replies cannot interleave on the same connection.
         if len(set(target_ids)) != len(target_ids):
             return [
-                self._invoke_parallel([idx], method_name, [call], detach=detach)[0]
+                self._invoke_parallel([idx], method_name, [call])[0]
                 for idx, call in zip(target_ids, calls)
             ]
-        return self._invoke_parallel(target_ids, method_name, calls, detach=detach)
+        return self._invoke_parallel(target_ids, method_name, calls)
 
     def _invoke_parallel(
         self,
         target_ids: list[int],
         method_name: str,
         calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
-        *,
-        detach: bool,
     ) -> list[Any]:
         # Single-owner fault invariant: remote Python errors and pre-send
-        # serialization errors keep all workers alive and pipes aligned; any
-        # worker crash, timeout, or BaseException mid-RPC tears down the whole
-        # group and marks it faulted so later calls never see stale replies or
-        # split-brain state across surviving workers.
+        # serialization errors keep all workers alive and connections aligned;
+        # any worker crash, timeout, or BaseException mid-RPC tears down the
+        # whole group and marks it faulted so later calls never see stale
+        # replies or split-brain state across surviving workers.
         sent: list[int] = []
         send_started = False
         send_error: Exception | None = None
         fault_reason: str | None = None
         results: list[Any] = []
         first_error: Exception | None = None
+        deadline = (
+            time.monotonic() + self._rpc_timeout_s
+            if self._rpc_timeout_s is not None
+            else None
+        )
         try:
             # Phase 1 (scatter): send requests to all targeted workers before blocking.
             for idx, (w_args, w_kwargs) in zip(target_ids, calls):
-                payload = (
-                    method_name,
-                    _ProcessWorker.detach_owned_tensors(w_args) if detach else w_args,
-                    _ProcessWorker.detach_owned_tensors(w_kwargs)
-                    if detach
-                    else w_kwargs,
+                payload = (method_name, w_args, w_kwargs)
+                send_timeout = (
+                    max(0.0, deadline - time.monotonic())
+                    if deadline is not None
+                    else None
                 )
                 try:
                     send_started = True
-                    self._conns[idx].send(("call", payload))
+                    self._conns[idx].send(("call", payload), timeout=send_timeout)
                     sent.append(idx)
-                except (BrokenPipeError, EOFError, OSError) as exc:
+                except TimeoutError as exc:
+                    send_error = TimeoutError(
+                        f"ProcessEnvGroup worker {idx} timed out sending {method_name}()."
+                    )
+                    send_error.__cause__ = exc
+                    fault_reason = f"timed out sending {method_name}()"
+                    break
+                except (
+                    BrokenPipeError,
+                    ConnectionResetError,
+                    EOFError,
+                    OSError,
+                ) as exc:
                     exitcode = self._reap_exitcode(self._procs[idx])
                     send_error = _WorkerDisconnectedError(
-                        f"ProcessEnvGroup worker {idx} closed pipe while sending "
+                        f"ProcessEnvGroup worker {idx} closed connection while sending "
                         f"{method_name}() (exitcode={exitcode})."
                     )
                     send_error.__cause__ = exc
@@ -757,17 +735,12 @@ class ProcessEnvGroup(Generic[EnvT]):
 
             first_error = send_error
 
-            # Phase 2 (gather): wait across all targeted pipes simultaneously so a
-            # fatal crash/disconnect on any worker fails fast, while non-fatal remote
-            # Python exceptions still drain every sibling reply to keep pipes aligned.
+            # Phase 2 (gather): wait across all targeted connections simultaneously
+            # so a fatal crash/disconnect on any worker fails fast, while non-fatal
+            # remote Python exceptions still drain every sibling reply.
             if fault_reason is None and sent:
-                deadline = (
-                    time.monotonic() + self._rpc_timeout_s
-                    if self._rpc_timeout_s is not None
-                    else None
-                )
                 results = [None] * len(sent)
-                pending: dict[Any, tuple[int, int, Any]] = {
+                pending: dict[LocalConnection, tuple[int, int, Any]] = {
                     self._conns[idx]: (pos, idx, self._procs[idx])
                     for pos, idx in enumerate(sent)
                 }
@@ -777,7 +750,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                         if deadline is not None
                         else None
                     )
-                    ready = _mp_conn.wait(list(pending.keys()), timeout=timeout)
+                    ready = LocalConnection.wait(pending.keys(), timeout=timeout)
                     if not ready:
                         first_idx = min(idx for _, idx, _ in pending.values())
                         if first_error is None:
@@ -788,10 +761,24 @@ class ProcessEnvGroup(Generic[EnvT]):
                         fault_reason = f"timed out waiting for {method_name}()"
                         break
                     for conn in ready:
-                        assert isinstance(conn, _mp_conn.Connection)
                         pos, idx, proc = pending.pop(conn)
+                        recv_timeout = (
+                            max(0.0, deadline - time.monotonic())
+                            if deadline is not None
+                            else None
+                        )
                         try:
-                            tag, payload = conn.recv()
+                            tag, payload = conn.recv(timeout=recv_timeout)
+                        except TimeoutError as exc:
+                            err = TimeoutError(
+                                f"ProcessEnvGroup worker {idx} timed out waiting "
+                                f"for {method_name}()."
+                            )
+                            err.__cause__ = exc
+                            if first_error is None:
+                                first_error = err
+                            fault_reason = f"timed out waiting for {method_name}()"
+                            break
                         except (
                             EOFError,
                             BrokenPipeError,
@@ -816,11 +803,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                             continue
 
                         if tag == "ok":
-                            results[pos] = (
-                                _ProcessWorker.detach_owned_tensors(payload)
-                                if detach
-                                else payload
-                            )
+                            results[pos] = payload
                         elif tag == "error":
                             exc_name, msg, tb = payload
                             err = self._build_remote_error(
@@ -946,18 +929,14 @@ class ProcessEnvGroup(Generic[EnvT]):
             for conn, proc in zip(conns, procs):
                 if proc.is_alive():
                     with contextlib.suppress(Exception):
-                        conn.send(("close", None))
+                        conn.send(("close", None), timeout=1.0)
             close_deadline = time.monotonic() + 5.0
             for conn, proc in zip(conns, procs):
                 if proc.is_alive():
                     remaining = max(0.0, close_deadline - time.monotonic())
                     with contextlib.suppress(Exception):
                         if conn.poll(remaining):
-                            conn.recv()
-
-        for conn in conns:
-            with contextlib.suppress(Exception):
-                conn.close()
+                            conn.recv(timeout=remaining)
 
         if graceful:
             join_deadline = time.monotonic() + 5.0
@@ -980,6 +959,11 @@ class ProcessEnvGroup(Generic[EnvT]):
                     proc.kill()
                 with contextlib.suppress(Exception):
                     proc.join(timeout=1.0)
+
+        for conn, proc in zip(conns, procs):
+            peer_dead = (not graceful) or (proc.exitcode != 0)
+            with contextlib.suppress(Exception):
+                conn.close(peer_dead=peer_dead)
 
     def close(self) -> None:
         """Close all environments and terminate worker processes idempotently."""

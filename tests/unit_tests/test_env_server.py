@@ -3424,6 +3424,12 @@ class _StatefulProcessEnv(Env):
             )
         return out
 
+    def make_large_payload(self) -> dict[str, Any]:
+        return {
+            "tensor": torch.full((64, 64, 32), float(self.pos), dtype=torch.float32),
+            "array": np.full((128, 128, 6), self.pos % 256, dtype=np.uint8),
+        }
+
     def get_state(self) -> bytes:
         return json.dumps(
             {"slot": self.slot, "pos": self.pos, "flag": self.flag}
@@ -3716,6 +3722,9 @@ class TinyEnv(Env):
     def step(self, action):
         self.val += int(action)
         return self.val, float(action), False, False, {}
+    def render_big(self):
+        import numpy as np
+        return np.full((128, 128, 6), self.val, dtype=np.uint8)
     def get_state(self):
         return str(self.val).encode()
     def load_state(self, state):
@@ -3726,6 +3735,10 @@ with BatchVectorEnv(TinyEnv, num_envs=2, offload="process_respawn") as vec:
     assert obs == [5, 6]
     obs, rew, *_ = vec.step([2, 3])
     assert obs == [7, 9] and rew == [2.0, 3.0]
+    # Exercise LocalConnection SHM path (> 64 KiB) without importing torch or ray.
+    frames = vec.group.render_big()
+    assert len(frames) == 2 and frames[0].shape == (128, 128, 6) and int(frames[0][0, 0, 0]) == 7
+    assert int(frames[1][0, 0, 0]) == 9
     vec.offload(keep_state=True)
     assert vec.onload() is True
     obs, *_ = vec.step([1, 1])
@@ -3795,7 +3808,6 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     import inspect
 
     from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, ProcessSandbox, per_env
-    from rlinf.envs.sandbox.process.group import _ProcessWorker
 
     # F2: ProcessSandbox reports supports_pause=False and EnvServer pause/resume works.
     assert ProcessSandbox.probe().supports_pause is False
@@ -3837,16 +3849,22 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
 
     asyncio.run(_check_custom_manifest())
 
-    # F8: _ProcessWorker.detach_owned_tensors clones shared CPU and non-CPU tensors.
-    plain_cpu = torch.arange(3, dtype=torch.float32)
-    assert _ProcessWorker.detach_owned_tensors(plain_cpu) is plain_cpu
-    shared_cpu = torch.arange(3, dtype=torch.float32).share_memory_()
-    detached_shared = _ProcessWorker.detach_owned_tensors(shared_cpu)
-    assert not detached_shared.is_shared()
-    torch.testing.assert_close(detached_shared, shared_cpu)
-    meta_t = torch.empty(3, device="meta")
-    detached_meta = _ProcessWorker.detach_owned_tensors(meta_t)
-    assert detached_meta is not meta_t and detached_meta.device.type == "meta"
+    # F8: ProcessEnvGroup over LocalConnection returns owned tensors/arrays that
+    # survive child offload/termination and leaves no orphaned /dev/shm segments.
+    with ProcessEnvGroup(
+        [functools.partial(_StatefulProcessEnv, 3)],
+        offload="process_respawn",
+    ) as group:
+        large_cpu = group[0].make_large_payload()
+        assert not large_cpu["tensor"].is_shared()
+        peer_pool = group._conns[0]._peer_pool_name
+        assert peer_pool is not None
+        group.offload(keep_state=False)
+        torch.testing.assert_close(
+            large_cpu["tensor"], torch.full((64, 64, 32), 30.0, dtype=torch.float32)
+        )
+        assert int(large_cpu["array"][0, 0, 0]) == 30
+        assert not Path(f"/dev/shm/{peer_pool}").exists()
 
     # F9: BatchVectorEnv accepts numpy integral seeds, rejects bool, has no _last_obs.
     with BatchVectorEnv(

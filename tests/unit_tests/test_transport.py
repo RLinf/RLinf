@@ -4199,3 +4199,176 @@ def test_http_connection_mid_transfer_send_failure_aborts_cleanly(monkeypatch):
     with pytest.raises(TransportError, match="CUDA IPC send failed"):
         conn._send_accel_list_via_ipc([torch.zeros(4)], comm_id=0)
     assert aborted and "ipc limit" in aborted[0]
+
+
+def _local_conn_echo_worker(conn: Any) -> None:
+    """Spawned child worker for LocalConnection cross-process tests."""
+    import time
+
+    import numpy as np
+
+    try:
+        while True:
+            try:
+                cmd, payload = conn.recv()
+            except EOFError:
+                break
+            if cmd == "stop":
+                conn.send(("ok", None))
+                break
+            if cmd == "echo":
+                conn.send(("ok", payload))
+            elif cmd == "make_large":
+                nbytes, fill = payload
+                arr = np.full((nbytes,), fill, dtype=np.uint8)
+                conn.send(("ok", {"arr": arr, "fill": fill}))
+            elif cmd == "make_mixed_gpu":
+                import torch as _t
+
+                fill = int(payload)
+                gpu_t = _t.full((128, 128, 3), fill, dtype=_t.uint8, device="cuda:0")
+                cpu_a = np.full((128, 128, 6), fill, dtype=np.uint8)
+                conn.send(("ok", {"gpu": gpu_t, "cpu": cpu_a, "tag": f"step-{fill}"}))
+            elif cmd == "sleep":
+                time.sleep(float(payload))
+                conn.send(("ok", "awake"))
+    finally:
+        conn.close()
+
+
+def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_path):
+    """LocalConnection / Connection.pair covers SHM growth, buffer isolation, SIGKILL cleanup, CUDA IPC, and zero-torch standalone."""
+    import multiprocessing as mp
+    import signal
+    import threading
+    from pathlib import Path
+
+    from rlinf.scheduler import Connection, LocalConnection
+
+    ctx = mp.get_context("spawn")
+
+    # 1. Connection.pair() delegates to LocalConnection.pair(); test inline,
+    #    closures, tuples, SHM offload + pool growth, and multi-step buffer safety.
+    p_conn, c_conn = Connection.pair()
+    assert isinstance(p_conn, LocalConnection) and isinstance(c_conn, LocalConnection)
+    proc = ctx.Process(target=_local_conn_echo_worker, args=(c_conn,))
+    proc.start()
+    c_conn.close()
+    try:
+        # Inline small payload + tuple/list/closure fidelity.
+        p_conn.send(("echo", (1, [2, 3], {"fn": lambda x: x + 7})))
+        assert p_conn.poll(timeout=5.0)
+        tag, rep = p_conn.recv(timeout=5.0)
+        assert tag == "ok" and type(rep) is tuple and rep[0] == 1 and rep[1] == [2, 3]
+        assert rep[2]["fn"](5) == 12
+
+        # Pre-send serialization error leaves the connection aligned.
+        with pytest.raises(TypeError):
+            p_conn.send(("echo", threading.Lock()))
+        p_conn.send(("echo", "still-aligned"))
+        assert p_conn.recv(timeout=5.0) == ("ok", "still-aligned")
+
+        # Multi-step SHM retention (no aliasing across recycled buffers) + pool growth
+        # (256 KiB -> 3 MiB exceeds initial 2 MiB pool and replaces it cleanly).
+        held = []
+        for idx, sz in enumerate((256 * 1024, 300 * 1024, 3 * 1024 * 1024)):
+            p_conn.send(("make_large", (sz, idx + 11)))
+            assert LocalConnection.wait([p_conn], timeout=5.0) == [p_conn]
+            tag, res = p_conn.recv(timeout=5.0)
+            assert tag == "ok" and res["fill"] == idx + 11
+            held.append((sz, idx + 11, res["arr"]))
+        for sz, fill, arr in held:
+            assert arr.shape == (sz,) and int(arr[0]) == fill and int(arr[-1]) == fill
+        held.clear()
+
+        # Timeout leaves connection intact when waiting on a slow worker.
+        p_conn.send(("sleep", 0.3))
+        assert LocalConnection.wait([p_conn], timeout=0.05) == []
+        assert p_conn.recv(timeout=5.0) == ("ok", "awake")
+
+        # Cross-process CUDA IPC + sibling CPU SHM when a GPU is available.
+        if torch.cuda.is_available():
+            p_conn.send(("make_mixed_gpu", 42))
+            tag, gpu_res = p_conn.recv(timeout=10.0)
+            assert tag == "ok" and gpu_res["tag"] == "step-42"
+            assert gpu_res["gpu"].device.type == "cuda"
+            assert int(gpu_res["gpu"][0, 0, 0].item()) == 42
+            assert int(gpu_res["cpu"][0, 0, 0]) == 42
+            saved_gpu = gpu_res["gpu"]
+        else:
+            saved_gpu = None
+
+        p_conn.send(("stop", None))
+        assert p_conn.recv(timeout=5.0) == ("ok", None)
+    finally:
+        p_conn.close()
+        proc.join(timeout=5.0)
+    assert proc.exitcode == 0
+    if saved_gpu is not None:
+        # Receiver-owned GPU tensor remains valid after child process exits.
+        assert int(saved_gpu[-1, -1, -1].item()) == 42
+
+    # 2. SIGKILL dead-peer cleanup reaps orphaned child /dev/shm segment.
+    p_kill, c_kill = LocalConnection.pair()
+    kill_proc = ctx.Process(target=_local_conn_echo_worker, args=(c_kill,))
+    kill_proc.start()
+    c_kill.close()
+    try:
+        p_kill.send(("make_large", (256 * 1024, 5)))
+        tag, res = p_kill.recv(timeout=5.0)
+        assert tag == "ok" and int(res["arr"][0]) == 5
+        peer_pool_name = p_kill._peer_pool_name
+        assert peer_pool_name is not None
+        assert Path(f"/dev/shm/{peer_pool_name}").exists()
+        os.kill(kill_proc.pid, signal.SIGKILL)
+        kill_proc.join(timeout=5.0)
+        assert kill_proc.exitcode == -signal.SIGKILL
+        # Orphaned segment still exists until supervising end cleans up with peer_dead=True.
+        assert Path(f"/dev/shm/{peer_pool_name}").exists()
+        p_kill.close(peer_dead=True)
+        assert not Path(f"/dev/shm/{peer_pool_name}").exists()
+    finally:
+        p_kill.close(peer_dead=True)
+        if kill_proc.is_alive():
+            kill_proc.kill()
+            kill_proc.join(timeout=2.0)
+
+    # 3. Zero-torch / zero-ray standalone check for LocalConnection SHM round-trip.
+    standalone_script = tmp_path / "local_conn_no_torch.py"
+    standalone_script.write_text(
+        "\n".join(
+            [
+                "import multiprocessing as mp, sys, numpy as np",
+                "from rlinf.scheduler.connection import LocalConnection",
+                "assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "def child(c):",
+                "    arr = c.recv()",
+                "    c.send(arr + 1)",
+                "    c.close()",
+                "if __name__ == '__main__':",
+                "    p, c = LocalConnection.pair()",
+                "    proc = mp.get_context('spawn').Process(target=child, args=(c,))",
+                "    proc.start(); c.close()",
+                "    src = np.arange(64 * 1024, dtype=np.int32)",
+                "    p.send(src)",
+                "    dst = p.recv()",
+                "    p.close(); proc.join(timeout=5)",
+                "    assert proc.exitcode == 0 and np.array_equal(dst, src + 1)",
+                "    assert 'torch' not in sys.modules and 'ray' not in sys.modules",
+                "    print('LOCAL_CONN_NO_TORCH_OK')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    res_sub = subprocess.run(
+        [sys.executable, str(standalone_script)],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert res_sub.returncode == 0, f"stdout={res_sub.stdout}\nstderr={res_sub.stderr}"
+    assert "LOCAL_CONN_NO_TORCH_OK" in res_sub.stdout
