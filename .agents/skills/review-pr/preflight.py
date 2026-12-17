@@ -181,6 +181,24 @@ def _scan_design_structure(
         max_elif = 0
         feature_switches = 0
         defensive_guards = 0
+        bypass_kwargs = 0
+        daemon_threads = 0
+        max_class_locks = 0
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                class_locks = 0
+                for item in stmt.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr in ("Lock", "RLock", "Condition")
+                            ):
+                                class_locks += 1
+                if class_locks > max_class_locks:
+                    max_class_locks = class_locks
 
         for node in ast.walk(tree):
             if isinstance(node, ast.If):
@@ -193,11 +211,31 @@ def _scan_design_structure(
                 test_src = ast.get_source_segment(source, node.test) or ""
                 if FEATURE_SWITCH_RE.search(test_src):
                     feature_switches += 1
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "hasattr" or (
-                    node.func.id == "getattr" and len(node.args) >= 3
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_args = [
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                for arg in all_args:
+                    if arg.arg.startswith(("ignore_", "skip_", "allow_")):
+                        bypass_kwargs += 1
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and (
+                    node.func.id == "hasattr"
+                    or (node.func.id == "getattr" and len(node.args) >= 3)
                 ):
                     defensive_guards += 1
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "Thread"
+                    and any(
+                        kw.arg == "daemon"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                ):
+                    daemon_threads += 1
             elif isinstance(node, ast.ExceptHandler):
                 if node.type is None or (
                     isinstance(node.type, ast.Name) and node.type.id == "Exception"
@@ -218,6 +256,12 @@ def _scan_design_structure(
             flags.append("feature-switch")
         if defensive_guards >= 3:
             flags.append("defensive-guards")
+        if max_class_locks >= 4:
+            flags.append("lock-sprawl")
+        if bypass_kwargs >= 3:
+            flags.append("bypass-kwargs")
+        if daemon_threads >= 3:
+            flags.append("daemon-thread-sprawl")
 
         if flags:
             signals.append(
@@ -232,10 +276,62 @@ def _scan_design_structure(
                     "max_elif": max_elif,
                     "feature_switches": feature_switches,
                     "defensive_guards": defensive_guards,
+                    "max_class_locks": max_class_locks,
+                    "bypass_kwargs": bypass_kwargs,
+                    "daemon_threads": daemon_threads,
                     "flags": flags,
                 }
             )
     return signals
+
+
+HUNK_HEADER_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def _scan_added_attr_probes(
+    repo_root: Path, diff_start: str, head: str, py_files: list[str]
+) -> list[dict[str, object]]:
+    """List every added hasattr() or 3-arg getattr() call in product rlinf/ code."""
+    probes: list[dict[str, object]] = []
+    for path in sorted(py_files):
+        if not path.startswith("rlinf/") or not path.endswith(".py"):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        diff = _git(
+            repo_root, "diff", "-U0", f"{diff_start}..{head}", "--", path, check=False
+        )
+        added_lines: set[int] = set()
+        for hunk in HUNK_HEADER_RE.finditer(diff):
+            start, count = int(hunk[1]), int(hunk[2] or 1)
+            added_lines.update(range(start, start + count))
+        if not added_lines:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            is_hasattr = node.func.id == "hasattr" and len(node.args) >= 2
+            is_getattr_default = node.func.id == "getattr" and len(node.args) >= 3
+            if not (is_hasattr or is_getattr_default):
+                continue
+            if node.lineno not in added_lines:
+                continue
+            target = node.args[0]
+            snippet = " ".join((ast.get_source_segment(source, node) or "").split())
+            probes.append(
+                {
+                    "path": path,
+                    "line": node.lineno,
+                    "self_probe": isinstance(target, ast.Name) and target.id == "self",
+                    "snippet": snippet,
+                }
+            )
+    return probes
 
 
 def _scan_tooling_signals(
@@ -624,6 +720,7 @@ def build_brief(
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
     design_signals = _scan_design_structure(repo_root, head, changed_py)
+    added_attr_probes = _scan_added_attr_probes(repo_root, diff_start, head, changed_py)
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
     cli_bypass_signals = _scan_cli_bypass_signals(
@@ -648,6 +745,7 @@ def build_brief(
         "needs_blind_pass": needs_blind_pass,
         "partitions": {k: sorted(v) for k, v in partitions.items() if v},
         "design_signals": design_signals,
+        "added_attr_probes": added_attr_probes,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
         "cli_bypass_signals": cli_bypass_signals,
@@ -684,8 +782,23 @@ def _render_text(brief: dict[str, object]) -> str:
                 f"globals={sig['globals']} (mutable={sig['mutable_globals']}), "
                 f"elif>=3={sig['long_elifs']} (max={sig['max_elif']}), "
                 f"feature_switches={sig['feature_switches']}, "
-                f"defensive_guards={sig['defensive_guards']} -> [{flags}]"
+                f"defensive_guards={sig['defensive_guards']}, "
+                f"locks={sig['max_class_locks']}, "
+                f"bypass_kwargs={sig['bypass_kwargs']}, "
+                f"daemon_threads={sig['daemon_threads']} -> [{flags}]"
             )
+
+    added_attr_probes: list[dict[str, object]] = brief.get("added_attr_probes", [])  # type: ignore[assignment]
+    if added_attr_probes:
+        lines.append("")
+        lines.append(
+            f"Added hasattr/getattr probes in rlinf/ ({len(added_attr_probes)} — audit against mock-appeasing guards):"
+        )
+        for item in added_attr_probes[:20]:
+            tag = " [self-probe]" if item["self_probe"] else ""
+            lines.append(f"  - {item['path']}:{item['line']}{tag}: `{item['snippet']}`")
+        if len(added_attr_probes) > 20:
+            lines.append(f"  - ... (+{len(added_attr_probes) - 20} more)")
 
     tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
     if tooling_signals:

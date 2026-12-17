@@ -226,14 +226,13 @@ class TestControlPlaneUrl:
 
 @pytest.mark.parametrize("allowed_paths", [None, EMBODIED_WHITELISTED_PATHS])
 def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
-    import base64
-    import pickle
-
     httpx = pytest.importorskip("httpx")
     fastapi = pytest.importorskip("fastapi")
     FastAPI = fastapi.FastAPI
 
     from rlinf.hybrid_engines.sglang.common.http_routes import add_rlinf_routes
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+    from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 
     class Manager:
         async def run_task_method(self, obj, request):
@@ -258,31 +257,70 @@ def test_add_rlinf_routes_enforces_peer_whitelist(allowed_paths):
                 for method in ("run_task_method", "sync_hf_weight", "abort_generation"):
                     response = await client.post(
                         f"/rlinf/{method}",
-                        json={
-                            "payload_b64": base64.b64encode(pickle.dumps(7)).decode()
-                        },
+                        content=encode_control_frame(7),
+                        headers={"Content-Type": BinaryFrameCodec.CONTENT_TYPE},
                     )
                     assert response.status_code == (403 if remote_blocked else 200)
                     if not remote_blocked:
                         if method == "run_task_method":
-                            assert pickle.loads(
-                                base64.b64decode(response.json()["payload_b64"])
-                            ) == {"version": 7}
+                            assert decode_control_frame(response.content) == {
+                                "version": 7
+                            }
                         elif method == "sync_hf_weight":
                             assert response.json()["version"] == 7
 
     asyncio.run(run())
 
 
+def test_control_frame_codec_roundtrip():
+    from rlinf.hybrid_engines.sglang.common.io_struct import (
+        AbortGenerationInput,
+        SyncHFWeightInput,
+        TaskMethodInput,
+    )
+    from rlinf.scheduler.manager.worker_manager import WorkerAddress
+    from rlinf.utils.http_client import decode_control_frame, encode_control_frame
+
+    sync_in = SyncHFWeightInput(pause_mode="retract")
+    raw_sync = encode_control_frame(sync_in)
+    assert raw_sync.startswith(b"RLF1")
+    assert decode_control_frame(raw_sync) == sync_in
+
+    abort_in = AbortGenerationInput()
+    assert decode_control_frame(encode_control_frame(abort_in)) == abort_in
+
+    # Custom Python objects (e.g. WorkerAddress in init_rlinf_worker) round-trip
+    # automatically inside control frames without type registration.
+    addr = WorkerAddress("rollout", 0)
+    task_in = TaskMethodInput(method_name="init_rlinf_worker", args=[addr, "sync"])
+    raw_task = encode_control_frame(task_in)
+    assert raw_task.startswith(b"RLF1")
+    restored = decode_control_frame(raw_task)
+    assert restored.method_name == "init_rlinf_worker"
+    assert restored.args == [addr, "sync"]
+
+
 def test_http_client_preserves_headers_and_raises_status_error():
     from aiohttp import web
 
-    from rlinf.utils.http_client import HTTPStatusError, InferenceHTTPClient
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+    from rlinf.utils.http_client import (
+        HTTPStatusError,
+        InferenceHTTPClient,
+        decode_control_frame,
+        encode_control_frame,
+    )
 
     async def run():
         async def handle(request):
             if request.path == "/fail":
                 return web.Response(status=409, text="conflict")
+            if request.path == "/rlinf/run_task_method":
+                payload = decode_control_frame(await request.read())
+                return web.Response(
+                    body=encode_control_frame({"echo": payload}),
+                    content_type=BinaryFrameCodec.CONTENT_TYPE,
+                )
             return web.json_response(
                 {
                     "routing": request.headers.get("X-Routing-Key"),
@@ -305,6 +343,7 @@ def test_http_client_preserves_headers_and_raises_status_error():
                 assert response["routing"] == "session-1"
                 assert headers == {"X-Routing-Key": "session-1"}
             assert (await client.async_sync_hf_weight())["version"] == 7
+            assert await client.async_run_task_method({"k": 1}) == {"echo": {"k": 1}}
             with pytest.raises(HTTPStatusError) as error:
                 await client.async_post("/fail", {})
             assert error.value.status == 409
