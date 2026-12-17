@@ -204,6 +204,64 @@ Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, e
    * - OpenPI π₀.₅ RL-tuned model (SFT + RL)
      - 0.953
 
+Train an MLP with SAPG
+----------------------
+
+Train a state-based MLP on Allegro Hand cube reorientation with
+`SAPG <https://arxiv.org/abs/2407.20230>`__. This synchronous recipe uses six
+exploration blocks, evaluates the final block, and runs simulation on NVIDIA GPUs.
+
+Install the simulator dependencies and initialize Isaac Sim 5.1.0. Replace
+`<isaac_sim>` with its installation directory.
+
+.. code:: bash
+
+   bash requirements/install.sh embodied --env isaaclab
+   source .venv/bin/activate
+   export ISAAC_PATH=<isaac_sim>
+   source "$ISAAC_PATH/setup_conda_env.sh"
+   export EMBODIED_PATH=$PWD/examples/embodiment
+
+Start the single-GPU recipe from the repository root:
+
+.. code:: bash
+
+   python examples/embodiment/train_embodied_agent.py \
+      --config-dir "$EMBODIED_PATH/config" \
+      --config-name isaaclab_allegro_sapg_mlp
+
+The model starts from random weights. The default configuration uses 24,576
+environments (six blocks of 4,096), eight steps per rollout, and 101,726 updates
+(~20B environment steps), with ``sapg.embd_size=32``, ``reward_coef=0.01``,
+``lr=5e-4``, ``global_batch_size=98304``, and ``micro_batch_size=8192``.
+Observations contain 124 state values; actions contain 16 joint commands.
+Set ``cluster.component_placement`` to select GPUs. Environment counts must
+divide evenly across exploration blocks and rollout partitions.
+
+Run the two-GPU test to exercise episode boundaries and evaluation:
+
+.. code:: bash
+
+   export REPO_PATH=$PWD
+   bash tests/e2e_tests/embodied/run.sh isaaclab_sapg_mlp
+
+This test runs three iterations with 48 training environments, 12 evaluation
+environments and a maximum episode length of 16 steps. It checks the training path; use the training
+recipe for learning experiments.
+
+If the remote USD availability check times out, use a local mirror containing
+the ``Isaac/`` subtree with Allegro Hand, DexCube and Grid assets and all their
+dependencies. Add these overrides to the training command:
+
+.. code:: bash
+
+   env.train.init_params.asset_root=<asset_root> \
+   env.eval.init_params.asset_root=<asset_root>
+
+The recipe sets ``ppo_compat`` to use the reference PPO's shared ELU actor-critic,
+observation and value normalization, and adaptive KL learning rate, aligned with
+the full 24,576-environment Allegro Hand setup on IsaacLab.
+
 .. note::
 
    **Acknowledgements:** Credit to `Minghui Xu <https://github.com/smallcracker>`__ and `Nan Yang <https://github.com/AquaSage18>`__ for the GR00T N1.5 example, and `Yifan Wu <https://github.com/YifWRobotics>`__ for the OpenPI π₀.₅ example.

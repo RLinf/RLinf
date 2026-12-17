@@ -202,6 +202,49 @@ IsaacLab 强化学习
    * - OpenPI π₀.₅ RL 微调模型（SFT + RL）
      - 0.953
 
+用 SAPG 训练 MLP
+----------------
+
+这个示例用 SAPG 训练以状态向量为输入的 MLP，让 Allegro Hand 调整方块朝向。模型从随机权重开始学习。同步训练包含六个探索块，评估使用最后一个块；仿真运行在 NVIDIA GPU 上。算法背景见 `SAPG 论文 <https://arxiv.org/abs/2407.20230>`__。
+
+先安装仿真依赖，再准备 Isaac Sim 5.1.0。将 `<isaac_sim>` 换成实际安装目录。
+
+.. code:: bash
+
+   bash requirements/install.sh embodied --env isaaclab
+   source .venv/bin/activate
+   export ISAAC_PATH=<isaac_sim>
+   source "$ISAAC_PATH/setup_conda_env.sh"
+   export EMBODIED_PATH=$PWD/examples/embodiment
+
+在仓库根目录启动单卡训练：
+
+.. code:: bash
+
+   python examples/embodiment/train_embodied_agent.py \
+      --config-dir "$EMBODIED_PATH/config" \
+      --config-name isaaclab_allegro_sapg_mlp
+
+默认配置使用 24,576 个环境（六个探索块、每块 4,096 个环境），每轮采样八步，总计 101,726 次更新（约 200 亿环境步），并配置 ``sapg.embd_size=32``、``reward_coef=0.01``、``lr=5e-4``、``global_batch_size=98304`` 与 ``micro_batch_size=8192``。观测包含 124 个状态值，动作包含 16 个关节控制量。通过 ``cluster.component_placement`` 选择 GPU。环境数量需满足探索块和 rollout 分片的整除要求。
+
+以下双卡测试覆盖回合结束后的重置、继续采样和评估：
+
+.. code:: bash
+
+   export REPO_PATH=$PWD
+   bash tests/e2e_tests/embodied/run.sh isaaclab_sapg_mlp
+
+测试运行三轮，使用 48 个训练环境和 12 个评估环境，回合长度限制为 16 步。短测试用于检查训练流程；学习效果实验应使用前面的训练配置。
+
+若远端 USD 资产检查超时，可以使用本地资产镜像。镜像根目录下须有 ``Isaac/`` 子目录，包含 Allegro Hand、DexCube、Grid 资产及其依赖。在训练命令后添加以下参数：
+
+.. code:: bash
+
+   env.train.init_params.asset_root=<asset_root> \
+   env.eval.init_params.asset_root=<asset_root>
+
+示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率，并对齐至 IsaacLab 下的 24,576 环境全量 Allegro Hand 配方。
+
 .. note::
 
    **致谢：** 感谢 `许明辉 <https://github.com/smallcracker>`__ 和 `杨楠 <https://github.com/AquaSage18>`__ 对 GR00T N1.5 示例的贡献与支持，也感谢 `Yifan Wu <https://github.com/YifWRobotics>`__ 对 OpenPI π₀.₅ 示例的贡献与支持。
