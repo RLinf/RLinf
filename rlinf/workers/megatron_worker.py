@@ -1519,6 +1519,24 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
+    def _validate_mbridge_provider(self, provider) -> None:
+        super()._validate_mbridge_provider(provider)
+        if (
+            hasattr(provider, "vision_config")
+            and self._cfg.optim.get("overlap_grad_reduce", False)
+            and (
+                not provider.freeze_vision_model
+                or not provider.freeze_vision_projection
+            )
+        ):
+            raise ValueError(
+                "Megatron-Bridge VLM training with unfrozen vision modules does not "
+                "support optim.overlap_grad_reduce=True because text-only "
+                "microbatches skip the vision tower and stall DDP grad-bucket "
+                "synchronization. Set optim.overlap_grad_reduce=False or "
+                "freeze both vision model and vision projection."
+            )
+
     def _get_response_loss_mask(
         self, batch: DynamicActorBatch
     ) -> Sequence[torch.Tensor]:
