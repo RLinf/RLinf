@@ -42,6 +42,12 @@ Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compu
 
 .. _sft-openpi-hardware:
 
+If your dataset uses fewer cameras than the model has slots, set
+``actor.model.openpi.prune_invalid_image_slots=true`` for π₀.₅ SFT with short memory disabled.
+The vision encoder skips a camera when its mask is false for every sample in the current batch across all training ranks.
+If all cameras are masked, it keeps one slot for the backward pass. The option defaults to
+``false``.
+
 Setup and Run
 -------------
 
