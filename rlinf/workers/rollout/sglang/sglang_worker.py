@@ -715,7 +715,9 @@ class SGLangWorker(Worker):
                 if self.weight_reload == "sync":
                     if self._cfg_rollout.validate_weight:
                         await self._validate_weight_at_first()
-                    if self._placement.is_collocated:
+                    if self._placement.is_collocated and not (
+                        self._session_server_enabled and self._backend_type == "server"
+                    ):
                         await self.offload_engine()
                     if self._use_auto_scheduler:
                         asyncio.create_task(self._scheduler.main_loop())

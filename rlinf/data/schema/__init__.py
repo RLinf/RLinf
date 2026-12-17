@@ -53,6 +53,7 @@ from rlinf.data.schema.reasoning_results import (
     GroupMetadata,
     PayloadRef,
     RolloutResult,
+    TrajectoryFinished,
 )
 
 __all__ = [
@@ -67,6 +68,7 @@ __all__ = [
     "RolloutResult",
     "SeqGroupInfo",
     "TokenRows",
+    "TrajectoryFinished",
     "get_batch_size",
     "get_seq_length",
     "EnvOutput",

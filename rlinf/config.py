@@ -3588,11 +3588,10 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if not component_placement.is_disaggregated:
+    if not (component_placement.is_disaggregated or component_placement.is_collocated):
         raise ValueError(
-            "Async agent training requires the actor and the rollout "
-            "to be deployed on separate GPUs (disaggregated placement); "
-            "the current placement mode is "
+            "Async agent training requires disaggregated or collocated "
+            "placement for actor and rollout; the current placement mode is "
             f"{component_placement.placement_mode.name}."
         )
     # Deliberately no setdefault for backend_type: this runs after
@@ -3652,7 +3651,15 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
-        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+        has_episode_cap = cfg.rollout_buffer.get(
+            "max_inflight_episodes", None
+        ) is not None or bool(
+            cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+        )
+        if (
+            cfg.rollout_buffer.get("max_inflight_groups", None) is None
+            and not has_episode_cap
+        ):
             if rollout_batch_size is not None and max_running_requests is not None:
                 group_size = cfg.algorithm.group_size
                 num_instances = component_placement.rollout_num_model_instances
@@ -3666,17 +3673,35 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
-    if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+    has_episode_cap = cfg.rollout_buffer.get(
+        "max_inflight_episodes", None
+    ) is not None or bool(
+        cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+    )
+    if (
+        cfg.rollout_buffer.get("max_inflight_groups", None) is None
+        and not has_episode_cap
+    ):
         raise ValueError(
             "rollout_buffer.max_inflight_groups is not set and cannot "
             "be derived: async training derives it from "
             "rollout.max_running_requests. Set rollout."
-            "max_running_requests or rollout_buffer.max_inflight_groups."
+            "max_running_requests, rollout_buffer.max_inflight_groups, "
+            "or rollout_buffer.max_inflight_episodes[_per_task]."
         )
-    if cfg.rollout_buffer.max_inflight_groups < 1:
+    if (
+        cfg.rollout_buffer.get("max_inflight_groups", None) is not None
+        and cfg.rollout_buffer.max_inflight_groups < 1
+    ):
         raise ValueError(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
+        )
+    max_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", 1.3)
+    if isinstance(max_ready_factor, bool) or float(max_ready_factor) < 1.0:
+        raise ValueError(
+            f"rollout_buffer.max_ready_buffer_factor must be >= 1.0, found "
+            f"{max_ready_factor!r}."
         )
     rollout_batch_size = cfg.data.get("rollout_batch_size", None)
     if rollout_batch_size is not None and (
@@ -4183,6 +4208,13 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.payload_shards = _coerce_cfg_int(
             session_cfg, "payload_shards", 1, path="session_server"
         )
+        raw_early_close = session_cfg.get("early_close_trajectories", False)
+        if type(raw_early_close) is not bool:
+            raise ValueError(
+                "session_server.early_close_trajectories must be a bool, "
+                f"found {raw_early_close!r}."
+            )
+        session_cfg.early_close_trajectories = raw_early_close
         session_cfg.payload_put_timeout_s = _coerce_cfg_float(
             session_cfg, "payload_put_timeout_s", 300.0, path="session_server"
         )

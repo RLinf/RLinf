@@ -372,6 +372,12 @@ class AgenticEntry:
         self._next_payload_shard = 0
         self._reported_groups: dict[int, tuple[str, ...]] = {}
         self._reported_sessions: dict[str, int] = {}
+        # Forwarding gate for collocated pause/offload cycles: while cleared,
+        # new /generate calls wait before touching the engine or starting the
+        # generate_timeout_s clock.
+        self._forwarding = asyncio.Event()
+        self._forwarding.set()
+        self._forwarding_stopped = False
 
         for key in (
             *(f"session_server/chat_prefix_{s.value}" for s in ChatPrefixStatus),
@@ -1126,6 +1132,13 @@ class AgenticEntry:
 
         turn_committed = False
         try:
+            try:
+                await self._wait_for_forwarding()
+            except Exception as exc:
+                return None, (503, str(exc))
+            latest_version_start = self._get_min_loaded_version()
+            if latest_version_start is not None:
+                version_start = latest_version_start
             if group.discard_reason is not None:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
@@ -1369,6 +1382,25 @@ class AgenticEntry:
                 await asyncio.sleep(0.5 * (attempt + 1))
         return await self._post_generate(body, headers, routing_key, timeout_s)
 
+    def set_forwarding(self, enabled: bool) -> None:
+        """Open or close the forwarding gate for collocated engine pauses."""
+        if enabled:
+            self._forwarding.set()
+        else:
+            self._forwarding.clear()
+
+    def stop_forwarding(self) -> None:
+        """Unblock any requests parked at the forwarding gate during shutdown."""
+        self._forwarding_stopped = True
+        self._forwarding.set()
+
+    async def _wait_for_forwarding(self) -> None:
+        """Block until forwarding is open; raise if the server is stopping."""
+        if not self._forwarding.is_set():
+            await self._forwarding.wait()
+        if self._forwarding_stopped:
+            raise RuntimeError("session server stopped while forwarding was paused")
+
     async def _post_generate(
         self,
         body: dict,
@@ -1377,6 +1409,7 @@ class AgenticEntry:
         timeout_s: float,
     ) -> dict:
         """One /generate POST, with the forward-time metrics accounted."""
+        await self._wait_for_forwarding()
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)
         result = await client.async_post(

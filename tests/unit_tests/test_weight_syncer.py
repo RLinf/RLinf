@@ -7104,7 +7104,12 @@ class TestSGLang0522Compatibility:
 
         sched_mod_name = "rlinf.hybrid_engines.sglang.common.sgl_scheduler"
         prev_sched_mod = sys.modules.get(sched_mod_name)
-        use_stubs = importlib.util.find_spec("sglang") is None
+        try:
+            use_stubs = (
+                importlib.util.find_spec("sglang.srt.managers.scheduler") is None
+            )
+        except ModuleNotFoundError:
+            use_stubs = True
         try:
             with monkeypatch.context() as scoped:
                 if use_stubs:
@@ -7391,6 +7396,196 @@ class TestSGLang0522Compatibility:
                     sys.modules.pop(sched_mod_name, None)
                 else:
                     sys.modules[sched_mod_name] = prev_sched_mod
+
+    def test_sglang_multimodal_double_retraction_and_idle_pause(
+        self, monkeypatch
+    ) -> None:
+        """Verify multi-retract M-RoPE slicing, late-request parking, and split resume."""
+        schedule_batch = pytest.importorskip("sglang.srt.managers.schedule_batch")
+        sampling_mod = pytest.importorskip("sglang.srt.sampling.sampling_params")
+        sgl_sched_mod = pytest.importorskip(
+            "rlinf.hybrid_engines.sglang.common.sgl_scheduler"
+        )
+        Req = schedule_batch.Req
+        SamplingParams = sampling_mod.SamplingParams
+        Scheduler = sgl_sched_mod.Scheduler
+        Worker = sgl_sched_mod.Worker
+        _Scheduler = sgl_sched_mod._Scheduler
+
+        class _Batch:
+            def __init__(self, reqs):
+                self.reqs = reqs
+
+            def filter_batch(self, keep_indices):
+                self.reqs = [self.reqs[i] for i in keep_indices]
+
+        req = Req(
+            "mm-active",
+            "",
+            [1, 2, 3, 4],
+            SamplingParams(max_new_tokens=20),
+            return_logprob=True,
+        )
+        req.output_ids = [10, 11]
+        req.output_token_logprobs_val = [-0.2, -0.3]
+        req.logprob_start_len = 4
+        mm_item = SimpleNamespace(
+            feature=torch.zeros(2, 4),
+            precomputed_embeddings=None,
+            image_grid_thw=None,
+        )
+        req.multimodal_inputs = SimpleNamespace(
+            mrope_positions=torch.arange(6).unsqueeze(0).expand(3, -1).clone(),
+            mm_items=[mm_item],
+            vision_position_ids=None,
+            visible_frame_counts=None,
+        )
+        late = Req(
+            "mm-late",
+            "",
+            [5, 6],
+            SamplingParams(max_new_tokens=20),
+            return_logprob=True,
+        )
+
+        scheduler = Scheduler.__new__(Scheduler)
+        scheduler._parked_requests = None
+        scheduler.waiting_queue = []
+        scheduler.running_batch = _Batch([req])
+        scheduler.last_batch = scheduler.cur_batch = scheduler.chunked_req = None
+        scheduler.enable_overlap = False
+        scheduler._engine_paused = True
+        scheduler.model_config = SimpleNamespace(is_multimodal=False)
+        scheduler.offloaded_tags = dict.fromkeys(
+            ["weights", "kv_cache", "cuda_graph"], False
+        )
+        scheduler.is_weight_offloaded = False
+        scheduler._draft_model = None
+        scheduler._sync_draft_model = None
+        scheduler._draft_static_state = None
+        scheduler.weight_reload = "sync"
+
+        monkeypatch.setattr(
+            Worker,
+            "torch_platform",
+            SimpleNamespace(synchronize=lambda: None),
+        )
+
+        def _retract(self, _request):
+            for r in list(self.running_batch.reqs):
+                r.reset_for_retract()
+                self._add_request_to_queue(r)
+            self.running_batch.filter_batch(keep_indices=[])
+
+        monkeypatch.setattr(_Scheduler, "pause_generation", _retract)
+        monkeypatch.setattr(
+            _Scheduler,
+            "flush_cache",
+            lambda self: (
+                not self.waiting_queue
+                and not self.running_batch.reqs
+                and self.chunked_req is None
+            ),
+        )
+        monkeypatch.setattr(
+            _Scheduler,
+            "_add_request_to_queue",
+            lambda self, r, is_retracted=False: self.waiting_queue.append(r),
+        )
+        monkeypatch.setattr(
+            _Scheduler,
+            "is_fully_idle",
+            lambda self: not self.waiting_queue and not self.running_batch.reqs,
+        )
+
+        def _release_mem(self, _r):
+            if not self.is_fully_idle():
+                raise AssertionError("release_memory_occupation called while not idle")
+            return None
+
+        def _resume_mem(self, _r):
+            return None
+
+        if hasattr(_Scheduler, "release_memory_occupation"):
+            monkeypatch.setattr(_Scheduler, "release_memory_occupation", _release_mem)
+            monkeypatch.setattr(_Scheduler, "resume_memory_occupation", _resume_mem)
+        else:
+            scheduler.weight_updater = SimpleNamespace(
+                release_memory_occupation=lambda r: _release_mem(scheduler, r),
+                resume_memory_occupation=lambda r: _resume_mem(scheduler, r),
+            )
+
+        scheduler.release_memory_occupation(
+            SimpleNamespace(tags=["weights", "kv_cache", "cuda_graph"])
+        )
+        assert req.multimodal_inputs.mrope_positions.shape == (3, 4)
+        assert req.logprob_start_len == -1
+        scheduler._add_request_to_queue(late)
+        assert set(scheduler._parked_requests) == {"mm-active", "mm-late"}
+
+        scheduler.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
+        assert scheduler.waiting_queue == []
+        scheduler.resume_memory_occupation(
+            SimpleNamespace(tags=["kv_cache", "cuda_graph"])
+        )
+        assert scheduler.waiting_queue == [req, late]
+
+        scheduler.waiting_queue.clear()
+        scheduler.release_memory_occupation(
+            SimpleNamespace(tags=["weights", "kv_cache", "cuda_graph"])
+        )
+        assert scheduler._parked_requests == {}
+        scheduler._add_request_to_queue(late)
+        assert scheduler.waiting_queue == []
+        assert list(scheduler._parked_requests) == ["mm-late"]
+        scheduler.resume_memory_occupation(
+            SimpleNamespace(tags=["weights", "kv_cache", "cuda_graph"])
+        )
+        assert scheduler.waiting_queue == [late]
+
+    def test_patch_sglang_presharded_weights_supports_tp_group_without_tp_size(
+        self,
+    ) -> None:
+        """SGLang 0.5.22 linear layers expose ``tp_group`` instead of ``tp_size``."""
+        pytest.importorskip("sglang.srt.models.qwen3_5")
+        from sglang.srt.models.qwen3_5 import Qwen3_5GatedDeltaNet
+
+        from rlinf.hybrid_engines.sglang.common.sgl_scheduler import (
+            patch_sglang_presharded_weights,
+        )
+
+        loaded: list[tuple[int, tuple[int, ...]]] = []
+
+        class _FakeProj(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.use_presharded_weights = True
+                self.output_sizes = [8, 4]
+                self.tp_group = SimpleNamespace(world_size=2)
+                self.weight = torch.nn.Parameter(torch.zeros(6, 3), requires_grad=False)
+                self.weight.output_dim = 0
+                self.weight.weight_loader = self._orig_loader
+
+            def _orig_loader(self, _param, chunk, shard_id):
+                loaded.append((shard_id, tuple(chunk.shape)))
+
+        class _FakeGatedDeltaNet(Qwen3_5GatedDeltaNet):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+                self.in_proj_qkvz = _FakeProj()
+                self.A_log = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                self.dt_bias = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                self.conv1d = SimpleNamespace(
+                    weight=torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+                )
+                for p in (self.A_log, self.dt_bias, self.conv1d.weight):
+                    p.weight_loader = lambda *_a, **_kw: None
+
+        mod = _FakeGatedDeltaNet()
+        patch_sglang_presharded_weights(mod)
+        packed = torch.ones(6, 3)
+        mod.in_proj_qkvz.weight.weight_loader(mod.in_proj_qkvz.weight, packed, (0, 1))
+        assert loaded == [(0, (4, 3)), (1, (2, 3))]
 
 
 if __name__ == "__main__":

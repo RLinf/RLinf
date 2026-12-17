@@ -902,6 +902,21 @@ class DiscardedGroup:
 
 
 @dataclass(kw_only=True)
+class TrajectoryFinished:
+    """Signal that one trajectory of an in-flight group has finished.
+
+    Sent onto ``agent_output_channel`` as soon as a trajectory completes so the
+    rollout buffer can release its active-episode slot immediately (before
+    slower sibling trajectories finish) and optionally record an unshaped
+    ``sampling_score`` for difficulty-aware sampling.
+    """
+
+    group_id: int
+    traj_index: int
+    sampling_score: Optional[float] = None
+
+
+@dataclass(kw_only=True)
 class GroupDelivery:
     """Message the rollout buffer puts on the actor's channel when the
     session server is enabled.

@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
 
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
 from rlinf.agents.tool_call.schema import (
     ToolChannelRequest,
@@ -35,6 +35,7 @@ from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     DynamicRolloutResult,
     RolloutResult,
+    TrajectoryFinished,
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
@@ -188,8 +189,10 @@ class AgentLoopWorker(Worker):
         # Task running run_agentloop_rollout_continuously, None while idle.
         self._agentloop_task = None
         self._agent_metric_channel = None
+        self._agent_output_channel: Optional[Channel] = None
         self._producer_error = None
         self._inflight_groups = set()
+        self._early_close_trajectories = False
         # Session server proxy, injected by init_worker when the runner starts
         # a unified SessionServerGroup instead of a generate channel pair.
         self.session_proxy: Optional[SessionProxy] = None
@@ -228,6 +231,8 @@ class AgentLoopWorker(Worker):
         # With a SessionProxy, generate and group lifecycle calls go through
         # the unified session server transport instead of the generate channel pair.
         self.session_proxy = session_proxy
+        self._agent_output_channel = None
+        self._early_close_trajectories = False
         if self.session_proxy is not None:
             self.session_proxy.bind_caller(
                 rank=self._rank,
@@ -236,6 +241,11 @@ class AgentLoopWorker(Worker):
             # The block is complete here (validate_session_server_cfg
             # filled it); runs without session servers never read this value.
             self._verify_assembly = bool(self.cfg.session_server.verify_assembly)
+            self._early_close_trajectories = bool(
+                OmegaConf.select(
+                    self.cfg, "session_server.early_close_trajectories", default=False
+                )
+            )
             # The session server returns logprobs only for the assembly
             # check; training reads them from the payload.
             self.return_logprobs = self.return_logprobs and self._verify_assembly
@@ -477,6 +487,7 @@ class AgentLoopWorker(Worker):
         self._agentloop_task = asyncio.current_task()
         self._producer_error = None
         self._agent_metric_channel = agent_metric_channel
+        self._agent_output_channel = output_channel
         self._inflight_groups: set[asyncio.Task] = set()
         self._idle_seconds = 0.0
         self._idle_window_start = time.monotonic()
@@ -532,6 +543,7 @@ class AgentLoopWorker(Worker):
                         )
             finally:
                 self._agentloop_task = None
+                self._agent_output_channel = None
 
     def _on_group_done(self, task: asyncio.Task):
         self._inflight_groups.discard(task)
@@ -873,7 +885,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
             await self.session_proxy.abort(group_id, exc.reason)
             return {}
-        outputs = [output for _, output, _, _ in trajectories]
+        outputs = [output for _, output, _, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]
         assert all(agent_side) or not any(agent_side), (
             "the trajectories of one group must all produce agent-side "
@@ -891,7 +903,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             )
             verify_result = (
                 self._verify_reference(
-                    [(binding, output) for binding, output, _, _ in trajectories],
+                    [(binding, output) for binding, output, _, _, _ in trajectories],
                     (extra_turn, extra_traj, extra_group, extra_train),
                 )
                 if self._verify_assembly
@@ -921,12 +933,21 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             )
             traj_fields_slices = [
                 dict(close_fields.get("extra_fields_train", {}))
-                for _, _, close_fields, _ in trajectories
+                for _, _, close_fields, _, _ in trajectories
             ]
             verify_result = None
+        self.prepare_session_group_close(trajectories, answer)
         try:
             last_index = group_size - 1
-            for index, (binding, _, close_fields, reward) in enumerate(trajectories):
+            for index, (
+                binding,
+                _,
+                close_fields,
+                reward,
+                already_closed,
+            ) in enumerate(trajectories):
+                if already_closed:
+                    continue
                 verify = verify_result if index == last_index else None
                 await self.session_proxy.close(
                     group_id,
@@ -946,6 +967,32 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 f"server discarded it ({exc.reason})."
             )
             return {}
+        return self.get_session_group_metrics(
+            [close_fields for _, _, close_fields, _, _ in trajectories],
+            [reward for _, _, _, reward, _ in trajectories],
+            answer,
+        )
+
+    def prepare_session_group_close(
+        self,
+        trajectories: list[
+            tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]
+        ],
+        answer: Any,
+    ) -> None:
+        """Hook run once all group rewards are known, before deferred closes.
+
+        Subclasses may mutate ``close_fields`` (for example ``kept_lens`` or
+        metrics metadata) for trajectories whose ``already_closed`` is
+        ``False``. Set ``close_fields["defer_close"] = True`` in
+        :meth:`run_session_trajectory` when a trajectory must wait for this
+        hook even with ``session_server.early_close_trajectories=True``.
+        """
+
+    def get_session_group_metrics(
+        self, close_fields: list[dict], rewards: list[float], answer: Any
+    ) -> dict:
+        """Hook for session-server subclasses to report group rollout metrics."""
         return {}
 
     async def _run_session_query(
@@ -956,7 +1003,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         traj_index: int,
         task_name: str,
         group_size: int,
-    ) -> tuple[SessionBinding, MultiAgentLoopOutput]:
+    ) -> tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]:
         """Run one trajectory with its session bound to this task."""
         session_id = await self.session_proxy.create_session(
             group_id, traj_index, group_size, task_name
@@ -971,7 +1018,37 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             )
         finally:
             self._session_binding.reset(token)
-        return binding, output, close_fields, reward
+        # Notify the buffer before any early close/reward so sampling_score
+        # lands strictly ahead of the group's final GroupMetadata.
+        if self._agent_output_channel is not None:
+            raw_score = close_fields.get("sampling_score")
+            sampling_score = None if raw_score is None else float(raw_score)
+            await self._agent_output_channel.put(
+                TrajectoryFinished(
+                    group_id=group_id,
+                    traj_index=traj_index,
+                    sampling_score=sampling_score,
+                ),
+                async_op=True,
+            ).async_wait()
+        already_closed = False
+        if (
+            self._early_close_trajectories
+            and output is None
+            and not self._verify_assembly
+            and not close_fields.get("defer_close", False)
+        ):
+            await self.session_proxy.close(
+                group_id,
+                binding.session_id,
+                close_fields.get("kept_lens", {}),
+                dict(close_fields.get("extra_fields_train", {})),
+                None,
+                is_end=close_fields.get("is_end", {}),
+            )
+            await self.session_proxy.reward(group_id, binding.session_id, reward)
+            already_closed = True
+        return binding, output, close_fields, reward, already_closed
 
     async def run_session_trajectory(
         self, binding: SessionBinding, input_ids: list[int], answer: str
@@ -994,7 +1071,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             The trajectory's output, the fields its close request carries,
             and the trajectory reward. An override returns ``None`` as the
-            output. Set ``kept_lens`` if the override truncates turns.
+            output. Set ``kept_lens`` if the override truncates turns, and set
+            ``defer_close=True`` if a trajectory needs group-level rewards in
+            :meth:`prepare_session_group_close` before closing.
             For ``agent_level`` loss scaling, each ``extra_fields_train`` field
             is a list with one value per trained turn, excluding rolled-back
             turns. Multimodal sessions fold all turns into one training
