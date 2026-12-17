@@ -12,5 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
 """Batch-invariant operator implementations."""
+
+from .linear import BatchInvariantLinear, batch_invariant_linear, replace_linear_modules
+from .patch_embedding import batch_invariant_patch_embedding
+
+__all__ = [
+    "BatchInvariantLinear",
+    "batch_invariant_linear",
+    "batch_invariant_patch_embedding",
+    "replace_linear_modules",
+]

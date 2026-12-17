@@ -87,10 +87,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         raise ValueError(
             f"Expected a boolean for openpi.batch_invariant_ops, got {batch_invariant_ops!r}."
         )
-    mha_fastpath = model_cfg.get("mha_fastpath", True)
-    if not isinstance(mha_fastpath, bool):
+    siglip_mha_fast_path = model_cfg.get("siglip_mha_fast_path", True)
+    if not isinstance(siglip_mha_fast_path, bool):
         raise ValueError(
-            f"Expected a boolean for openpi.mha_fastpath, got {mha_fastpath!r}."
+            "Expected a boolean for openpi.siglip_mha_fast_path, "
+            f"got {siglip_mha_fast_path!r}."
         )
     set_torch_compile(
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
@@ -144,7 +145,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "dtype": _pi0_dtype_name(embed_dtype),
         "pcd": False,
         "batch_invariant_ops": batch_invariant_ops,
-        "mha_fastpath": mha_fastpath,
+        "siglip_mha_fast_path": siglip_mha_fast_path,
         "pytorch_numerics": bool(
             OmegaConf.select(model_cfg, "pytorch_numerics", default=False)
         ),

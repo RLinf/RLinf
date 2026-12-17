@@ -379,7 +379,7 @@ actor
        modulation, action/state/time MLPs, value head, and ``flow_noise`` head
        to reduce log-prob differences across batch sizes. See
        :doc:`../examples/embodied/pi0`.
-   * - ``actor.model.openpi.mha_fastpath``
+   * - ``actor.model.openpi.siglip_mha_fast_path``
      - Whether OpenPI's SigLIP ``nn.MultiheadAttention`` blocks may use
        PyTorch's inference-only fast path (default ``true``). Set to ``false``
        to keep rollout/eval attention numerically aligned with actor training.

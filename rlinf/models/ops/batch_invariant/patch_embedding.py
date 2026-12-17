@@ -15,10 +15,10 @@
 
 import torch
 
-from .linear import triton_linear
+from .linear import batch_invariant_linear
 
 
-def triton_patch_embedding(
+def batch_invariant_patch_embedding(
     image: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
@@ -30,5 +30,5 @@ def triton_patch_embedding(
     patches = patches.permute(0, 2, 3, 1, 4, 5).reshape(
         batch, rows, cols, in_channels * patch_h * patch_w
     )
-    tokens = triton_linear(patches, weight.flatten(1), bias)
+    tokens = batch_invariant_linear(patches, weight.flatten(1), bias)
     return tokens.permute(0, 3, 1, 2)

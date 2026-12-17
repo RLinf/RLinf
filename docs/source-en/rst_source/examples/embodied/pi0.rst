@@ -468,18 +468,18 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               batch_invariant_ops: true
 
-     Hugging Face rollout inherits the actor setting unless you override ``rollout.model.openpi.batch_invariant_ops``. Omit the key or set it to ``false`` to use standard PyTorch operators. To verify the effect, match weights, forward precision, and attention implementation (for example, set ``mha_fastpath: false`` below) between rollout and actor, enable ``algorithm.recompute_logprobs: True``, and check ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step; also check step time and peak GPU memory at your usual batch sizes because the patch embedding builds a temporary patch matrix.
+     Hugging Face rollout inherits the actor setting unless you override ``rollout.model.openpi.batch_invariant_ops``. Omit the key or set it to ``false`` to use standard PyTorch operators. To verify the effect, match weights, forward precision, and attention implementation (for example, set ``siglip_mha_fast_path: false`` below) between rollout and actor, enable ``algorithm.recompute_logprobs: True``, and check ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step; also check step time and peak GPU memory at your usual batch sizes because the patch embedding builds a temporary patch matrix.
 
-   - **SigLIP MHA fast path**: PyTorch's ``nn.MultiheadAttention`` uses an inference-only fast path in ``eval()`` with ``torch.no_grad()`` that differs numerically from the training attention path. Set ``mha_fastpath: false`` to disable it in SigLIP encoder blocks so rollout/eval and actor training run the same PyTorch attention path (has no effect when ``pytorch_numerics: true``):
+   - **SigLIP MHA fast path**: PyTorch's ``nn.MultiheadAttention`` uses an inference-only fast path in ``eval()`` with ``torch.no_grad()`` that differs numerically from the training attention path. Set ``siglip_mha_fast_path: false`` to disable it in SigLIP encoder blocks so rollout/eval and actor training run the same PyTorch attention path (has no effect when ``pytorch_numerics: true``):
 
      .. code-block:: yaml
 
         actor:
           model:
             openpi:
-              mha_fastpath: false
+              siglip_mha_fast_path: false
 
-     Defaults to ``true``. Hugging Face rollout inherits ``actor.model.openpi.mha_fastpath`` unless overridden via ``rollout.model.openpi.mha_fastpath``; eval-only configs set it under ``rollout.model.openpi.mha_fastpath``.
+     Defaults to ``true``. Hugging Face rollout inherits ``actor.model.openpi.siglip_mha_fast_path`` unless overridden via ``rollout.model.openpi.siglip_mha_fast_path``; eval-only configs set it under ``rollout.model.openpi.siglip_mha_fast_path``.
 
    **LoRA and FSDP sharding**
 

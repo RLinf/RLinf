@@ -855,7 +855,6 @@ jobs:
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/openpi/**'
               - 'rlinf/models/ops/**'
-              - 'rlinf/models/embodiment/modules/value_head.py'
               - 'rlinf/models/embodiment/openwam/**'
               - 'rlinf/models/embodiment/supermimic/**'
               - 'rlinf/models/embodiment/openvla/**'

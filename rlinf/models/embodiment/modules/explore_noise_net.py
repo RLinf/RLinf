@@ -46,14 +46,12 @@ class ExploreNoiseNet(nn.Module):
         activation_type: str,
         noise_logvar_range: list,  # [min_std, max_std]
         noise_scheduler_type: str,
-        linear: type[nn.Linear] = nn.Linear,
     ):
         super().__init__()
         self.mlp_logvar = MLP(
             [in_dim] + hidden_dims + [out_dim],
             activation_type=activation_type,
             out_activation_type="Identity",
-            linear=linear,
         )
         self.noise_scheduler_type = noise_scheduler_type
         self.set_noise_range(noise_logvar_range)
@@ -115,7 +113,6 @@ class MLP(nn.Module):
         use_drop_final=False,
         out_bias_init=None,
         verbose=False,
-        linear: type[nn.Linear] = nn.Linear,
     ):
         super(MLP, self).__init__()
 
@@ -130,7 +127,7 @@ class MLP(nn.Module):
             o_dim = dim_list[idx + 1]
             if append_dim > 0 and idx in self.append_layers:
                 i_dim += append_dim
-            linear_layer = linear(i_dim, o_dim)
+            linear_layer = nn.Linear(i_dim, o_dim)
 
             # Add module components
             layers = [("linear_1", linear_layer)]
