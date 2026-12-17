@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import importlib
 import importlib.util
 import io
@@ -772,12 +773,20 @@ def test_gim_arm_reopens_the_existing_camera_after_a_stall(monkeypatch):
     assert frames["wrist_1"].shape == (4, 4, 3)
 
 
+@pytest.mark.parametrize("attempts", [0, 1.5, True])
+def test_so101_camera_retry_budget_requires_positive_integer(attempts):
+    from rlinf.envs.real.so101 import SO101ReachEnv
+
+    with pytest.raises(ValueError, match="camera_reopen_attempts"):
+        SO101ReachEnv({"is_dummy": True, "camera_reopen_attempts": attempts})
+
+
 def test_so101_camera_failure_uses_camera_retry_policy():
     """Let BaseCamera own retries instead of keeping a second stale cache."""
     from rlinf.envs.real.so101.base import SO101Env
 
     env = SO101Env.__new__(SO101Env)
-    env.config = SimpleNamespace(camera_max_age=0.5)
+    env.config = SimpleNamespace(camera_max_age=0.5, camera_reopen_attempts=5)
     env._logger = SimpleNamespace(warning=lambda *args, **kwargs: None)
     env.observation_space = gym.spaces.Dict(
         {
@@ -802,7 +811,7 @@ def test_so101_camera_failure_uses_camera_retry_policy():
 
     with pytest.raises(RuntimeError, match="camera_max_age=0.500s"):
         env._get_camera_frames()
-    assert camera.calls == [{"timeout": 0.5, "attempts": 3, "max_age": 0.5}]
+    assert camera.calls == [{"timeout": 0.5, "attempts": 5, "max_age": 0.5}]
 
 
 def test_so101_close_keeps_robot_for_a_retry_after_cleanup_failure():
@@ -1586,8 +1595,68 @@ def test_streaming_device_lifecycle_without_hardware():
 # Keyboard sessions
 
 
-def _keyboard_session(monkeypatch, queued):
-    """Build a keyboard session that replays queued key batches."""
+def test_keyboard_reopens_its_stable_path_after_a_connection_reset(monkeypatch, caplog):
+    """A reset drops stale edges and resumes reading from the selected keyboard."""
+    from collections import deque
+
+    from rlinf.envs.real.wrappers.episode import keyboard
+
+    class Finished(BaseException):
+        pass
+
+    class Device:
+        path = "/dev/input/event9"
+
+        def __init__(self, failed):
+            self.failed = failed
+
+        def read_loop(self):
+            if self.failed:
+                raise OSError(errno.ECONNRESET, "Connection reset")
+            yield SimpleNamespace(type=1, code=30, value=1)
+            raise Finished
+
+        def capabilities(self, verbose=False):
+            return {1: [30, 48, 46, 16]}
+
+        def close(self):
+            pass
+
+    listener = object.__new__(keyboard.KeyboardListener)
+    listener._device_path = "/dev/input/by-id/test-keyboard"
+    listener._ecodes = SimpleNamespace(
+        EV_KEY=1,
+        KEY_A=30,
+        KEY_B=48,
+        KEY_C=46,
+        KEY_Q=16,
+        bytype={1: {30: "KEY_A"}},
+    )
+    listener.state_lock = threading.Lock()
+    listener.latest_data = {"key": "c"}
+    listener._press_events = deque(["c"])
+    listener.device = Device(failed=True)
+    opened = []
+
+    def reopen(path):
+        opened.append(path)
+        if len(opened) <= 2:
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return Device(failed=False)
+
+    listener._input_device_cls = reopen
+    monkeypatch.setattr(keyboard.time, "sleep", lambda _: None)
+    with pytest.raises(Finished):
+        listener._listen_loop()
+    assert opened == ["/dev/input/by-id/test-keyboard"] * 3
+    warnings = [r.getMessage() for r in caplog.records if "Cannot reopen" in r.msg]
+    assert len(warnings) == 1
+    assert opened[0] in warnings[0] and "Permission denied" in warnings[0]
+    assert listener.pop_pressed_keys() == ["a"]
+
+
+def _mock_keyboard(monkeypatch, queued=()):
+    """Replay queued batches in place of a physical keyboard."""
     from rlinf.envs.real.wrappers.episode import session as session_module
 
     class FakeListener:
@@ -1603,6 +1672,12 @@ def _keyboard_session(monkeypatch, queued):
 
     monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
 
+
+def _keyboard_session(monkeypatch, queued):
+    from rlinf.envs.real.wrappers.episode.session import KeyboardSession
+
+    _mock_keyboard(monkeypatch, queued)
+
     class Env(gym.Env):
         def __init__(self):
             self.resets = 0
@@ -1614,7 +1689,7 @@ def _keyboard_session(monkeypatch, queued):
         def step(self, action):
             return {}, 0.0, False, False, {}
 
-    return session_module.KeyboardSession(Env())
+    return KeyboardSession(Env())
 
 
 def test_repeat_presses_within_the_debounce_window_are_dropped(monkeypatch):
@@ -1635,17 +1710,9 @@ def test_presses_queued_between_episodes_do_not_leak(monkeypatch):
 
 
 def test_start_end_c_sets_success_so_collect_episode_can_flush(monkeypatch):
-    from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.episode.start_end import KeyboardStartEndWrapper
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [["a"], ["c"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [["a"], ["c"]])
 
     class Env(gym.Env):
         def reset(self, seed=None, options=None):
@@ -1669,14 +1736,6 @@ def test_start_end_c_sets_success_so_collect_episode_can_flush(monkeypatch):
 
 def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"], ["a"], ["a"], ["a"], ["c"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Env(gym.Env):
         def __init__(self):
@@ -1685,11 +1744,14 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
         def reset(self, seed=None, options=None):
             return {}, {}
 
+        def get_hold_action(self, action):
+            return np.full_like(action, -1.0)
+
         def step(self, action):
             self.actions.append(action)
             return {}, 0.25, False, False, {}
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], ["a"], ["a"], ["a"], ["a"], ["c"]])
     env = SO101StartEndWrapper(Env())
     env.DEBOUNCE_S = 0.0
     env.reset()
@@ -1721,18 +1783,12 @@ def test_so101_start_end_preserves_abort_lockout_and_episode_accounting(monkeypa
     assert terminated
     assert reward == 1.0
     assert info["pre_record"] is False
+    np.testing.assert_array_equal(info["intervene_action"], [-1.0])
+    assert info["intervene_flag"].item()
 
 
 def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Device(TeleopDevice):
         group = SimpleNamespace(devices=())
@@ -1760,7 +1816,7 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
             self.actions.append(np.asarray(action).copy())
             return {}, 0.0, False, False, {}
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch)
     inner = Env()
     wrapper = SO101StartEndWrapper(TeleopIntervention(inner, Device()))
     wrapper.reset()
@@ -1773,16 +1829,8 @@ def test_so101_hold_bypasses_inner_teleop_intervention(monkeypatch):
 def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
     from rlinf.data.schema.embodied_types import LeRobotFrame
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
 
     idle_action = np.array([0.2, -0.3, 0.4, 0.5, -0.6, 0.7])
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"], []]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Device(TeleopDevice):
         group = SimpleNamespace(devices=())
@@ -1790,6 +1838,9 @@ def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
         def context_from(self, env):
             del env
             return {}
+
+        def get_hold_action(self, env, fallback_action=None):
+            return idle_action
 
         def read(self, env, policy_action):
             del env, policy_action
@@ -1818,7 +1869,7 @@ def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
                 {},
             )
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], ["a"], []])
     env = Env()
     wrapper = SO101StartEndWrapper(TeleopIntervention(env, Device()))
     wrapper.DEBOUNCE_S = 0.0
@@ -1842,18 +1893,510 @@ def test_so101_idle_leader_hold_is_recorded_as_the_executed_action(monkeypatch):
     np.testing.assert_array_equal(frame.action, idle_action.astype(np.float32))
 
 
+def test_so101_hg_dagger_selects_its_episode_wrapper():
+    """Select the HG-DAgger wrapper from the SO-101 environment config."""
+    from rlinf.envs.real.so101.base import SO101Env
+    from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
+
+    env = SimpleNamespace(config=SimpleNamespace(is_dummy=False))
+
+    assert SO101Env.episode_wrappers(env, {"so101_episode_wrapper": "hg_dagger"}) == (
+        SO101HGDAggerWrapper,
+    )
+
+
+def test_realworld_env_exposes_optional_wrapper_smooth_control_state(so101_hg_dagger):
+    """Forward the SO-101 wrapper's next-chunk decision."""
+    from rlinf.envs.real.env import RealWorldEnv
+
+    wrapper, _, _ = so101_hg_dagger
+    env = object.__new__(RealWorldEnv)
+    env.env = SimpleNamespace(envs=[wrapper])
+    wrapper.listener.batches = [["a"]]
+    wrapper.step(np.zeros(1))
+    assert env.smooth_intervention_active() is False
+    wrapper.listener.batches = [["Key.space"]]
+    assert env.smooth_intervention_active() is True
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["terminated", "truncated"])
+@pytest.mark.parametrize("stop_chunk", [True, False])
+def test_realworld_chunk_retains_the_actual_terminal_step(timeout, stop_chunk):
+    """Only explicit stop requests shorten the chunk and preserve the terminal step."""
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+    from rlinf.envs.real.env import RealWorldEnv
+
+    env = object.__new__(RealWorldEnv)
+    env.num_envs = 1
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.use_fixed_reset_state_ids = False
+    env._notify_action_chunk_begin = lambda: None
+    results = iter(
+        (
+            {"states": torch.tensor([[float(i)]])},
+            torch.tensor([float(i == 1)]),
+            torch.tensor([i == 1 and not timeout]),
+            torch.tensor([i == 1 and timeout]),
+            {
+                "success": i == 1,
+                "end_action_chunk": stop_chunk and i == 1,
+                "intervene_action": torch.tensor([[2.0]]),
+                "intervene_flag": torch.tensor([True]),
+            },
+        )
+        for i in range(2 if stop_chunk else 4)
+    )
+    env.step = lambda *args, **kwargs: next(results)
+    env.reset = lambda **kwargs: ({"states": torch.tensor([[99.0]])}, {})
+    obs, _, term, trunc, infos = env.chunk_step(np.zeros((1, 4, 1)))
+    assert term.tolist() == [[False, False, False, not timeout]]
+    assert trunc.tolist() == [[False, False, False, timeout]]
+    if not stop_chunk:
+        assert infos[-1]["final_observation"]["states"].item() == 3
+        assert "valid_action_mask" not in infos[-1]
+        return
+    assert bool(infos[-1]["final_info"]["success"])
+    assert infos[-1]["final_observation"]["states"].item() == 1
+    assert infos[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
+    assert infos[-1]["final_info"]["intervene_flag"].tolist() == [
+        [True, True, False, False]
+    ]
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1, num_action_chunks=4, action_dim=1, only_success=True
+    )
+    accumulator.append_chunk_episode_data(
+        policy_output=None,
+        chunk_actions=np.zeros((1, 4, 1)),
+        initial_observation={"states": torch.tensor([[-1.0]])},
+        obs_list=obs,
+        terminations=term,
+        truncations=trunc,
+        infos_list=infos,
+        valid_action_mask=infos[-1]["valid_action_mask"],
+    )
+    episodes = accumulator.drain_episodes()
+    if timeout:
+        assert not episodes
+    else:
+        [episode] = episodes
+        assert [frame["state"].item() for frame in episode] == [-1.0, 0.0]
+
+
+@pytest.fixture
+def so101_hg_dagger(monkeypatch):
+    from rlinf.envs.real.so101.wrappers import SO101HGDAggerWrapper
+
+    class Leader:
+        manual_start_hold_seconds = 0.0
+
+        def __init__(self):
+            self.events = []
+
+        def set_dagger_control_mode(self, mode):
+            self.mode = mode
+            self.events.append(mode)
+
+        def align_to_follower(self, context):
+            self.events.append("align")
+
+        def release_for_manual(self, context):
+            self.events.append("release")
+
+        def hold_for_reset(self, context):
+            self.events.append("hold")
+
+    class Device(TeleopDevice):
+        timeout = 0.0
+
+        def __init__(self, leader):
+            self.leader = leader
+            self.group = SimpleNamespace(devices=(leader,))
+
+        def context_from(self, env):
+            del env
+            return {}
+
+        def read(self, env, policy_action):
+            del env
+            if self.leader.mode == "manual":
+                return TeleopSample(np.full_like(policy_action, 7.0), active=True)
+            return TeleopSample(None, active=False)
+
+        def get_hold_action(self, env, fallback_action=None):
+            del env
+            return np.full_like(fallback_action, -1.0)
+
+    class Env(gym.Env):
+        def __init__(self):
+            self.actions = []
+
+        def hold_for_takeover(self):
+            leader.events.append("hold_follower")
+
+        def reset(self, seed=None, options=None):
+            del seed, options
+            return {}, {}
+
+        def step(self, action):
+            self.actions.append(np.asarray(action).copy())
+            return {}, 0.0, False, False, {"executed_action": self.actions[-1]}
+
+    _mock_keyboard(monkeypatch)
+    inner = Env()
+    leader = Leader()
+    wrapper = SO101HGDAggerWrapper(TeleopIntervention(inner, Device(leader)))
+    wrapper.DEBOUNCE_S = 0.0
+    wrapper.reset()
+    return wrapper, inner, leader
+
+
+def test_so101_failed_hold_never_sends_a_policy_action(so101_hg_dagger):
+    wrapper, inner, _ = so101_hg_dagger
+
+    def failed_hold(env, fallback_action=None):
+        raise AttributeError("missing follower pose")
+
+    wrapper.env.device.get_hold_action = failed_hold
+    with pytest.raises(AttributeError, match="missing follower pose"):
+        wrapper.step(np.array([99.0]))
+    assert not inner.actions
+
+
+def test_so101_hg_dagger_switches_control_at_next_action_step(so101_hg_dagger):
+    """Apply leader handovers before the next environment step."""
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+
+    wrapper, inner, leader = so101_hg_dagger
+    assert leader.mode == "policy"
+    wrapper.listener.batches = [["a"]]
+
+    _, _, _, _, started = wrapper.step(np.array([1.0]))
+    assert started["keyboard_event"] == "start"
+    assert leader.mode == "policy"
+    assert not wrapper.smooth_intervention_active()
+
+    _, _, _, _, queued = wrapper.step(np.array([2.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    wrapper.listener.batches = [["Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    assert leader.mode == "policy"
+
+    _, _, _, _, manual = wrapper.step(np.array([3.0]))
+    assert leader.mode == "manual"
+    assert leader.events[-4:] == ["hold_follower", "align", "release", "manual"]
+    assert manual["intervene_flag"].tolist() == [True]
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
+
+    wrapper.listener.batches = [["Key.space"]]
+    _, _, _, _, returned = wrapper.step(np.array([4.0]))
+    assert leader.mode == "policy"
+    assert leader.events[-2:] == ["hold", "policy"]
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    assert "intervene_action" not in returned
+    assert "intervene_flag" not in returned
+
+    _, _, _, _, next_policy = wrapper.step(np.array([5.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    assert "intervene_action" not in next_policy
+    assert "intervene_flag" not in next_policy
+    assert not wrapper.smooth_intervention_active()
+
+    wrapper.on_action_chunk_begin()
+    _, _, _, _, resumed = wrapper.step(np.array([6.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [6.0])
+
+    wrapper.listener.batches = [["c"]]
+    _, _, terminated, truncated, closed = wrapper.step(np.array([7.0]))
+    infos = [started, queued, manual, returned, next_policy, resumed, closed]
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1, num_action_chunks=len(infos), action_dim=1, only_success=True
+    )
+    accumulator.append_chunk_episode_data(
+        policy_output=None,
+        chunk_actions=np.arange(1, 8, dtype=np.float32).reshape(1, -1, 1),
+        initial_observation={"states": np.array([[0.0]])},
+        obs_list=[{"states": np.array([[i + 1.0]])} for i in range(len(infos))],
+        terminations=np.array([[False] * 6 + [terminated]]),
+        truncations=np.array([[False] * 6 + [truncated]]),
+        infos_list=infos,
+    )
+    [episode] = accumulator.drain_episodes()
+    np.testing.assert_array_equal(
+        [frame["actions"] for frame in episode], inner.actions[1:-1]
+    )
+    assert [frame["intervene_flag"].item() for frame in episode] == [
+        False,
+        True,
+        False,
+        False,
+        False,
+    ]
+    assert [frame["state"].item() for frame in episode] == [1, 2, 3, 4, 5]
+
+
+@pytest.fixture
+def manual_so101_hg_dagger(so101_hg_dagger):
+    wrapper, inner, leader = so101_hg_dagger
+    wrapper.listener.batches = [["a"]]
+
+    wrapper.step(np.array([1.0]))
+    wrapper.listener.batches = [["Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, _, _, manual = wrapper.step(np.array([2.0]))
+    assert manual["intervene_flag"].tolist() == [True]
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
+
+    return wrapper, inner, leader
+
+
+@pytest.mark.parametrize(
+    "smooth_enabled,handback_before_decision,expected_action",
+    [
+        pytest.param(True, True, 3.0, id="handback-before-inference-decision"),
+        pytest.param(True, False, -1.0, id="handback-after-inference-skipped"),
+        pytest.param(False, False, 3.0, id="inference-always-enabled"),
+    ],
+)
+def test_so101_hg_dagger_handback_at_chunk_boundary(
+    manual_so101_hg_dagger, smooth_enabled, handback_before_decision, expected_action
+):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    if handback_before_decision:
+        wrapper.listener.batches = [["Key.space"]]
+    skip_inference = smooth_enabled and wrapper.smooth_intervention_active()
+    assert skip_inference == (smooth_enabled and not handback_before_decision)
+    if not handback_before_decision:
+        wrapper.listener.batches = [["Key.space"]]
+
+    # Distinct values expose any execution of a supplied chunk after handback.
+    action = np.array([99.0 if skip_inference else 3.0])
+    wrapper.on_action_chunk_begin()
+    for _ in range(2):
+        _, _, _, _, info = wrapper.step(action)
+        assert leader.mode == "policy"
+        assert "intervene_action" not in info
+        np.testing.assert_array_equal(inner.actions[-1], [expected_action])
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([4.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [4.0])
+
+
+def test_so101_autonomous_episode_has_no_interventions(so101_hg_dagger):
+    wrapper, inner, _ = so101_hg_dagger
+    for keys in ([], ["a"], [], ["c"]):
+        wrapper.listener.batches = [keys]
+        _, _, done, _, info = wrapper.step(np.array([3.0]))
+        assert "intervene_action" not in info and "intervene_flag" not in info
+    assert done and info["success"]
+    assert info["executed_action"] == inner.actions[-1]
+
+
+def test_so101_hg_dagger_starts_only_after_physical_reset(manual_so101_hg_dagger):
+    wrapper, inner, _ = manual_so101_hg_dagger
+
+    def reset(**kwargs):
+        wrapper.listener.batches.append(["a"])
+        return {}, {}
+
+    inner.reset = reset
+    wrapper.reset()
+    *_, info = wrapper.step(np.array([3.0]))
+    assert info["keyboard_event"] is None
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    wrapper.listener.batches = [["a"]]
+    *_, info = wrapper.step(np.array([3.0]))
+    assert info["keyboard_event"] == "start"
+    wrapper.step(np.array([99.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([4.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [4.0])
+
+
+def test_so101_hg_dagger_two_presses_cancel_before_handover(manual_so101_hg_dagger):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    wrapper.DEBOUNCE_S = 0.2
+    wrapper.drain()
+    wrapper.listener.batches = [["Key.space", "Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([99.0]))
+    assert leader.mode == "manual"
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
+
+
+@pytest.fixture
+def policy_so101_hg_dagger(manual_so101_hg_dagger):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    wrapper.listener.batches = [["Key.space"]]
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    assert leader.mode == "policy"
+    return wrapper, inner, leader
+
+
+def test_so101_hg_dagger_cancels_takeover_after_inference_was_skipped(
+    policy_so101_hg_dagger,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.listener.batches = [["Key.space"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.listener.batches = [["Key.space"]]
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([99.0]))
+    assert leader.mode == "policy"
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    assert not wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    wrapper.step(np.array([3.0]))
+    np.testing.assert_array_equal(inner.actions[-1], [3.0])
+
+
+@pytest.mark.parametrize("at_boundary", [False, True])
+@pytest.mark.parametrize("key", ["a", "c", None])
+def test_so101_hg_dagger_discards_only_space_pressed_during_alignment(
+    policy_so101_hg_dagger,
+    key,
+    at_boundary,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.ABORT_LOCKOUT_S = 0
+    pressed = ["Key.space"] if key is None else ["Key.space", key]
+    if key is not None:
+        leader.release_for_manual = lambda ctx: pytest.fail(
+            "released after terminal key"
+        )
+    leader.align_to_follower = lambda context: wrapper.listener.batches.append(pressed)
+    wrapper.listener.batches = [["Key.space"]]
+    if at_boundary:
+        assert wrapper.smooth_intervention_active()
+        wrapper.on_action_chunk_begin()
+    calls_before = len(inner.actions)
+    _, _, done, _, info = wrapper.step(np.array([99.0]))
+    if key is None:
+        assert not done and leader.mode == "manual"
+        np.testing.assert_array_equal(inner.actions[-1], [7.0])
+    else:
+        assert done and leader.mode == "policy"
+        assert info["pre_record"] and "intervene_action" not in info
+        assert len(inner.actions) == calls_before + 1
+        assert info["keyboard_event"] == {"a": "abort", "c": "end_success"}[key]
+        np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+
+
+@pytest.mark.parametrize("key", ["a", "c"])
+def test_so101_hg_dagger_terminal_key_preempts_physical_alignment(
+    policy_so101_hg_dagger,
+    key,
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    wrapper.ABORT_LOCKOUT_S = 0
+    leader.align_to_follower = lambda ctx: pytest.fail("aligned after terminal key")
+    wrapper.listener.batches = [["Key.space", key]]
+    wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, done, _, info = wrapper.step(np.array([99.0]))
+    assert done and leader.mode == "policy"
+    assert info["keyboard_event"] == {"a": "abort", "c": "end_success"}[key]
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+
+
+def test_so101_hg_dagger_abort_lockout_allows_takeover(
+    policy_so101_hg_dagger, monkeypatch
+):
+    wrapper, inner, leader = policy_so101_hg_dagger
+    now = time.monotonic() + 1
+    wrapper.ABORT_LOCKOUT_S = 10
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def align(context):
+        nonlocal now
+        now += wrapper.ABORT_LOCKOUT_S + 1
+
+    leader.align_to_follower = align
+    wrapper.listener.batches = [["Key.space", "a"]]
+    assert wrapper.smooth_intervention_active()
+    wrapper.on_action_chunk_begin()
+    _, _, done, _, _ = wrapper.step(np.array([99.0]))
+    assert not done and leader.mode == "manual"
+    np.testing.assert_array_equal(inner.actions[-1], [7.0])
+
+
+def test_so101_hg_dagger_success_hold_is_not_labeled_as_intervention(
+    manual_so101_hg_dagger,
+):
+    wrapper, inner, leader = manual_so101_hg_dagger
+    wrapper.listener.batches = [["c"]]
+    _, reward, terminated, _, info = wrapper.step(np.array([2.0]))
+
+    np.testing.assert_array_equal(inner.actions[-1], [-1.0])
+    assert leader.mode == "policy"
+    assert reward == 1.0
+    assert terminated
+    assert info["keyboard_event"] == "end_success"
+    assert info["success"] is True
+    assert info["pre_record"] is True
+    assert "intervene_action" not in info
+    assert "intervene_flag" not in info
+
+
+def test_so101_hg_dagger_leader_uses_explicit_control_owner():
+    """Route leader actions only while HG-DAgger assigns manual ownership."""
+    from rlinf.robotics.parts.teleop import SO101Leader
+
+    leader = SO101Leader(port="/dev/unused")
+    joints = np.array([0.1, -0.2, 0.3, -0.4, 0.5])
+    reading = {"joint_position": joints, "grip": np.array([0.25])}
+    context = {"joint_positions": joints[None, :], "gripper_position": np.array([0.25])}
+
+    leader.set_dagger_control_mode("policy")
+    policy = leader.action(reading, context)
+    assert not policy.driving
+    assert policy.parts == {}
+
+    leader.set_dagger_control_mode("manual")
+    manual = leader.action(reading, context)
+    assert manual.driving
+    np.testing.assert_array_equal(manual.parts["arm"], joints)
+    np.testing.assert_array_equal(manual.parts["end_effector"], [0.25])
+
+
+def test_so101_hg_dagger_leader_aligns_to_follower_before_manual_handover():
+    """Move the leader to the follower pose before manual control starts."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop import SO101Leader
+
+    joints = np.array([[0.1, -0.2, 0.3, -0.4, 0.5]])
+    context = {
+        "joint_positions": joints,
+        "gripper_open": np.array([0.25]),
+        "reset_duration": 0.02,
+        "reset_joint_speed": 10.0,
+    }
+
+    with mocked_sdks():
+        leader = SO101Leader(port="/dev/mock-leader")
+        leader.connect()
+        try:
+            leader.align_to_follower(context)
+            assert leader._device.torque_enabled
+            leader.release_for_manual(context)
+            assert not leader._device.torque_enabled
+            reading = leader.get_observation()
+            np.testing.assert_allclose(reading["joint_position"], joints[0])
+            np.testing.assert_allclose(reading["grip"], context["gripper_open"])
+        finally:
+            leader.disconnect()
+
+
 def _so101_random_reset_stack(monkeypatch):
     from rlinf.envs.real.so101 import SO101ReachEnv
     from rlinf.envs.real.so101.wrappers import SO101StartEndWrapper
-    from rlinf.envs.real.wrappers.episode import session as session_module
     from rlinf.envs.real.wrappers.teleop.composed import ComposedTeleop
-
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
 
     class Group:
         parts = ()
@@ -1871,7 +2414,7 @@ def _so101_random_reset_stack(monkeypatch):
         def abort_reset(self, context):
             del context
 
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch)
     inner = SO101ReachEnv(
         {
             "is_dummy": True,
@@ -1928,21 +2471,14 @@ def test_so101_random_reset_restores_config_after_context_failure(monkeypatch):
     assert inner.config.enable_random_reset is True
 
 
+@pytest.mark.parametrize(("key", "success"), [("b", False), ("c", True)])
 @pytest.mark.parametrize("wait_for_reset", [False, True])
-def test_eval_control_c_sets_success_so_collect_episode_can_flush(
-    monkeypatch, wait_for_reset
+def test_eval_control_scores_only_the_operator_outcome(
+    monkeypatch, key, success, wait_for_reset
 ):
     from rlinf.envs.real.wrappers import build_stack
-    from rlinf.envs.real.wrappers.episode import session as session_module
 
-    class FakeListener:
-        def __init__(self, device=None):
-            self.batches = [[], ["a"], ["c"], ["a"]]
-
-        def pop_pressed_keys(self):
-            return self.batches.pop(0) if self.batches else []
-
-    monkeypatch.setattr(session_module, "KeyboardListener", FakeListener)
+    _mock_keyboard(monkeypatch, [[], ["a"], [], [key], ["a"]])
 
     class Env(gym.Env):
         config = SimpleNamespace(is_dummy=False)
@@ -1951,20 +2487,21 @@ def test_eval_control_c_sets_success_so_collect_episode_can_flush(
             return {}, {}
 
         def step(self, action):
-            return {"pose": 1}, 0.0, False, False, {"intervene_action": action}
+            info = {"success": True, "intervene_action": action}
+            return {"pose": 1}, 1.0, True, False, info
 
     cfg = {"keyboard_reward_wrapper": "eval_control", "auto_reset": True}
     if wait_for_reset:
         cfg["wait_for_reset_after_outcome"] = True
     env = build_stack(Env(), cfg)
     env.reset()
+    _, reward, terminated, _, info = env.step(0.25)
+    assert (reward, terminated, info["success"]) == (0.0, False, False)
     obs, reward, terminated, _, info = env.step(0.75)
     assert obs == {"pose": 1}
     assert info["intervene_action"] == 0.75
-    assert info["eval_result"] == "success"
-    assert info["success"] is True
-    assert reward == 1.0
-    assert terminated is True
+    assert info["eval_result"] == ("success" if success else "failure")
+    assert (reward, terminated, info["success"]) == (float(success), True, success)
     assert env.step(0.5)[-1]["eval_event"] == (None if wait_for_reset else "start")
     assert env.step(0.5)[-1].get("intervene_action") == (
         None if wait_for_reset else 0.5
@@ -3216,10 +3753,14 @@ def test_so101_env_clips_an_action_to_the_joint_limits():
         env = _so101_env(joint_limit_low=[-0.5] * 5, joint_limit_high=[0.5] * 5)
         try:
             env.reset()
-            observation, *_ = env.step(
+            observation, *_, info = env.step(
                 np.array([10.0, -10.0, 0, 0, 0, 2.0], dtype=np.float32)
             )
 
+            np.testing.assert_allclose(info["executed_action"], [0.5, -0.5, 0, 0, 0, 1])
+            env.robot.send_action({"arm": {"joint_position": np.zeros(5)}})
+            env.hold_for_takeover()
+            np.testing.assert_allclose(env.get_joint_positions(), np.zeros((1, 5)))
             state = observation["state"]
             assert state["arm_joint_position"][0] == pytest.approx(0.5)
             assert state["arm_joint_position"][1] == pytest.approx(-0.5)
@@ -3887,6 +4428,10 @@ def test_so101_leader_reports_radians_and_a_zero_to_one_grip():
             reading = leader.get_observation()
             assert reading["joint_position"][0] == pytest.approx(np.pi / 2)
             assert reading["grip"][0] == pytest.approx(0.4)
+            leader.set_dagger_control_mode("manual")
+            leader._device.positions["shoulder_pan.pos"] = np.nan
+            with pytest.raises(RuntimeError, match="invalid initial reading"):
+                leader.get_observation()
             # It never reaches lerobot's interactive calibration.
             assert leader._device.calibrate_calls == 0
         finally:
@@ -3910,6 +4455,94 @@ def test_so101_leader_releases_the_servo_bus():
         assert handle.is_connected
         leader.disconnect()
         assert not handle.is_connected
+
+
+@pytest.mark.parametrize(
+    "message,retry",
+    [
+        ("Missing motor IDs:\n  - 3", True),
+        ("Missing motor IDs:\nMotors with incorrect model numbers:", False),
+        ("[RxPacketError] Overheat error!", False),
+        ("[RxPacketError] Overload error!", False),
+    ],
+)
+def test_so101_leader_retries_missing_responses_but_propagates_faults(
+    monkeypatch, message, retry
+):
+    """Only recoverable vendor errors may consume another connection attempt."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    with mocked_sdks() as made:
+        vendor = made["lerobot.teleoperators.so_leader"].SO101Leader
+        original_connect = vendor.connect
+        attempts = []
+
+        def connect(device, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError(message)
+            return original_connect(device, *args, **kwargs)
+
+        monkeypatch.setattr(vendor, "connect", connect)
+        leader = SO101Leader(port="/dev/mock-leader")
+        if retry:
+            leader.connect()
+            leader.disconnect()
+            assert len(attempts) == 2
+        else:
+            with pytest.raises(RuntimeError, match="RxPacketError|Missing motor IDs"):
+                leader.connect()
+            assert len(attempts) == 1
+
+
+def test_so101_leader_closes_a_partially_connected_bus_before_retry(monkeypatch):
+    """A failed handshake cannot leave the serial handle open for the retry."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts.teleop.so101_leader import SO101Leader
+
+    with mocked_sdks() as made:
+        vendor = made["lerobot.teleoperators.so_leader"].SO101Leader
+        original_connect = vendor.connect
+        original_disconnect = vendor.disconnect
+        attempts = []
+        forced_disconnects = []
+        cleanup_failure = True
+
+        def disconnect(device, *args, **kwargs):
+            nonlocal cleanup_failure
+            if cleanup_failure:
+                cleanup_failure = False
+                raise RuntimeError("torque disable failed")
+            return original_disconnect(device, *args, **kwargs)
+
+        def connect(device, *args, **kwargs):
+            attempts.append(1)
+            if len(attempts) == 1:
+                device.is_connected = True
+                device.bus.is_connected = True
+
+                def force_disconnect(*, disable_torque=True):
+                    forced_disconnects.append(disable_torque)
+                    device.bus.is_connected = False
+
+                device.bus.disconnect = force_disconnect
+                raise RuntimeError("Missing motor IDs:\n  - 3")
+            if device.bus.is_connected:
+                raise ConnectionError("serial handle is still open")
+            return original_connect(device, *args, **kwargs)
+
+        monkeypatch.setattr(vendor, "connect", connect)
+        monkeypatch.setattr(vendor, "disconnect", disconnect)
+        leader = SO101Leader(port="/dev/mock-leader")
+        leader.connect()
+        try:
+            assert len(attempts) == 2
+            assert forced_disconnects == [False]
+        finally:
+            leader.disconnect()
 
 
 def test_so101_leader_refuses_an_uncalibrated_arm():
@@ -6975,8 +7608,12 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
     runner.session_server = None
     runner.session_router = None
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._session_serve_handles = []
-    runner.logger = SimpleNamespace(info=lambda msg: events.append(("log", msg)))
+    runner.logger = SimpleNamespace(
+        info=lambda msg: events.append(("log", msg)),
+        warning=lambda msg: events.append(("warn", msg)),
+    )
     runner.metric_logger = SimpleNamespace(
         log_path=str(tmp_path),
         log=lambda step, data: events.append(("metric_log", data)),
@@ -6989,13 +7626,20 @@ def test_embodied_eval_runner_logs_metrics_before_close_eval_envs(tmp_path):
             events.append(("close_eval_envs", None))
             or ImmediateHandle(error=RuntimeError("park timeout"))
         ),
+        shutdown=lambda: events.append(("env_shutdown", None)),
     )
 
     with pytest.raises(RuntimeError, match="park timeout"):
         runner.run()
 
     names = [name for name, _ in events]
-    assert names == ["log", "metric_log", "close_eval_envs", "metric_finish"]
+    assert names == [
+        "log",
+        "metric_log",
+        "close_eval_envs",
+        "env_shutdown",
+        "metric_finish",
+    ]
 
 
 def test_env_worker_close_eval_envs_closes_all_stages_and_keeps_active_future():

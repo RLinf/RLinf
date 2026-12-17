@@ -135,30 +135,84 @@ def _matches_mm_type_segments(
     return 1 <= tail_gap <= span_lens[-1]
 
 
+def _expand_image_placeholders(
+    recorded: list[int],
+    image_token_id: int,
+    image_count: int,
+    image_grid_thw: Any,
+    merge_size: int,
+    location: str,
+) -> tuple[list[int], list[int]]:
+    """Expand one marker per image according to its grid, preserving the text IDs."""
+    grids = image_grid_thw.reshape(-1, 3).tolist()
+    markers = [i for i, token in enumerate(recorded) if token == image_token_id]
+    if len(markers) != image_count or len(grids) != image_count:
+        raise ValueError(
+            f"{location}: expected one placeholder and grid per image, "
+            f"got {len(markers)} placeholders, {len(grids)} grids and {image_count} images."
+        )
+    ids = []
+    types = []
+    cursor = 0
+    for pos, (t, h, w) in zip(markers, grids, strict=True):
+        width, remainder = divmod(t * h * w, merge_size**2)
+        if remainder or width <= 0:
+            raise ValueError(
+                f"{location}: image_grid_thw {[t, h, w]} is incompatible "
+                f"with merge_size={merge_size}."
+            )
+        ids.extend(recorded[cursor:pos])
+        types.extend([0] * (pos - cursor))
+        ids.extend([image_token_id] * width)
+        types.extend([1] * width)
+        cursor = pos + 1
+    ids.extend(recorded[cursor:])
+    types.extend([0] * (len(recorded) - cursor))
+    return ids, types
+
+
 def _verify_tito_input_ids(
     recorded: list[int],
     proc_ids: list[int],
     *,
     processor: Any,
     mm_token_type_ids: Any,
+    image_grid_thw: Any,
+    image_count: int,
     group_id: int,
     traj_index: int,
     turn_index: int,
 ) -> None:
     """Verify actor processor token IDs match caller-supplied TITO ``input_ids``.
 
-    Accepts exact token-ID equality as well as image placeholder expansion
-    (where each unexpanded image placeholder in ``recorded`` expands to one or
-    more vision tokens in ``proc_ids`` while every non-image token stays
-    bit-for-bit identical). Raises :class:`ValueError` on any text drift.
+    When the processor exposes a grid and merge size, check the position
+    and width of each image rather than just the total sequence length.
     """
-    if proc_ids == recorded:
-        return
     mm_types = (
         _extract_1d_ints(mm_token_type_ids) if mm_token_type_ids is not None else None
     )
     image_token_id = _resolve_image_token_id(processor, proc_ids, mm_types)
-    if image_token_id is not None:
+    merge_size = getattr(
+        getattr(processor, "image_processor", None), "merge_size", None
+    )
+    if image_token_id is not None and image_grid_thw is not None and merge_size:
+        location = f"group {group_id} trajectory {traj_index} turn {turn_index}"
+        expected_ids, expected_types = _expand_image_placeholders(
+            recorded, image_token_id, image_count, image_grid_thw, merge_size, location
+        )
+        if len(expected_ids) != len(proc_ids):
+            raise ValueError(
+                f"{location}: image_grid_thw implies {len(expected_ids)} tokens, "
+                f"but the processor returned {len(proc_ids)}."
+            )
+        if mm_types is not None and mm_types != expected_types:
+            raise ValueError(
+                f"{location}: mm_token_type_ids disagree with image_grid_thw."
+            )
+        matched = proc_ids == expected_ids
+    elif proc_ids == recorded:
+        return
+    elif image_token_id is not None:
         matched = _matches_single_placeholder_expansion(
             recorded, proc_ids, image_token_id
         )
@@ -187,6 +241,7 @@ def assemble_multimodal_trajectory(
     response_budget: Optional[int] = None,
     pixel_dtype: Optional[str] = None,
     expect_topk: bool = False,
+    image_processor_device: Optional[str] = None,
 ) -> dict[str, Any]:
     """Fold one multimodal/text-mode trajectory into a single episode sequence.
 
@@ -261,12 +316,17 @@ def assemble_multimodal_trajectory(
                 "input_ids": [int(tok) for tok in part.input_ids]
             }
         else:
+            # Scope the device to the HF image processor, leaving text handling unchanged.
+            kwargs = {}
+            if turn_images and image_processor_device is not None:
+                kwargs["images_kwargs"] = {"device": image_processor_device}
             turn_inputs = processor(
                 text=[part.delta_text],
                 images=turn_images,
                 return_tensors="pt",
                 padding=True,
                 add_special_tokens=False,
+                **kwargs,
             )
             if is_tito:
                 _verify_tito_input_ids(
@@ -274,6 +334,8 @@ def assemble_multimodal_trajectory(
                     _extract_1d_ints(turn_inputs["input_ids"]),
                     processor=processor,
                     mm_token_type_ids=turn_inputs.get("mm_token_type_ids"),
+                    image_grid_thw=turn_inputs.get("image_grid_thw"),
+                    image_count=len(turn_images),
                     group_id=group_id,
                     traj_index=traj_index,
                     turn_index=part.turn_index,

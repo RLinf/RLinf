@@ -57,7 +57,7 @@ _DOF = len(SO101Arm.MOTORS)
 # BaseCamera reopens the device between attempts and owns frame freshness. The
 # environment only supplies the per-attempt read budget.
 _CAMERA_FRAME_TIMEOUT_S = 0.5
-_CAMERA_REOPEN_ATTEMPTS = 3
+_DEFAULT_CAMERA_REOPEN_ATTEMPTS = 3
 
 
 def _zero_observation(space: gym.Space) -> Any:
@@ -87,6 +87,9 @@ class SO101EnvConfig:
 
     camera_max_age: float = 0.5
     """Maximum age for a reused frame; zero disables frame reuse."""
+
+    camera_reopen_attempts: int = _DEFAULT_CAMERA_REOPEN_ATTEMPTS
+    """Number of camera read and reopen attempts allowed per environment step."""
 
     reset_joint_qpos: list[float] = field(default_factory=lambda: [0.0] * _DOF)
     """Rest configuration, in radians."""
@@ -168,6 +171,11 @@ class SO101Env(gym.Env):
             raise ValueError("step_frequency must be finite and positive.")
         if not np.isfinite(config.camera_max_age) or config.camera_max_age < 0:
             raise ValueError("camera_max_age must be finite and nonnegative.")
+        if (
+            type(config.camera_reopen_attempts) is not int
+            or config.camera_reopen_attempts < 1
+        ):
+            raise ValueError("camera_reopen_attempts must be a positive integer.")
         for name in ("reset_duration", "reset_joint_speed"):
             value = getattr(config, name)
             if not np.isfinite(value) or value <= 0:
@@ -298,10 +306,15 @@ class SO101Env(gym.Env):
         """Add the SO-101 collection wrapper without changing shared wrappers."""
         if getattr(self.config, "is_dummy", False):
             return ()
-        if cfg.get("so101_episode_wrapper") == "start_end":
+        wrapper_name = cfg.get("so101_episode_wrapper")
+        if wrapper_name == "start_end":
             from .wrappers import SO101StartEndWrapper
 
             return (SO101StartEndWrapper,)
+        if wrapper_name == "hg_dagger":
+            from .wrappers import SO101HGDAggerWrapper
+
+            return (SO101HGDAggerWrapper,)
         return ()
 
     def action_parts(self) -> tuple[ActionPart, ...]:
@@ -310,6 +323,35 @@ class SO101Env(gym.Env):
             ActionPart("arm", _DOF, ActionKind.JOINT_POSITION),
             ActionPart("end_effector", 1, ActionKind.GRIPPER),
         )
+
+    def _send_target(self, joints: np.ndarray, opening: float) -> np.ndarray | None:
+        """Return the joint target sent by the driver, or None during recovery."""
+        sent = self.robot.send_action(
+            {
+                "arm": {
+                    "joint_position": np.clip(
+                        joints, self._joint_limit_low, self._joint_limit_high
+                    ),
+                    "end_effector": {"target": np.array([opening])},
+                }
+            }
+        )
+        return sent["arm"].get("joint_position")
+
+    def hold_for_takeover(self) -> None:
+        """Hold the measured follower pose while the leader moves into position."""
+        state = self._arm.get_state()
+        grip = state.gripper_position
+        pose = np.concatenate((state.arm_joint_position, grip)).astype(np.float32)
+        if not self.action_space.contains(pose):
+            raise RuntimeError(
+                f"Cannot align to an invalid SO-101 follower pose: {pose}"
+            )
+        sent = self._send_target(state.arm_joint_position, float(grip[0]))
+        if sent is None:
+            raise RuntimeError("SO-101 follower did not accept the takeover hold")
+        self._joints = sent
+        self._gripper_position = grip
 
     def step(self, action: np.ndarray) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Execute one step.
@@ -326,6 +368,7 @@ class SO101Env(gym.Env):
         action = np.clip(action, self.action_space.low, self.action_space.high)
 
         gripper_moved = False
+        info = {}
         if not self.config.is_dummy:
             opening = float(np.clip(action[_DOF], 0.0, 1.0))
             gripper_moved = (
@@ -333,21 +376,14 @@ class SO101Env(gym.Env):
                 and abs(opening - self._last_gripper) > self.config.reward_threshold
             )
             self._last_gripper = opening
-            # One action for the whole arm: the gripper rides beneath it, so
-            # the robot dispatches both without reaching for the driver.
-            self.robot.send_action(
-                {
-                    "arm": {
-                        "joint_position": np.clip(
-                            action[:_DOF], self._joint_limit_low, self._joint_limit_high
-                        ),
-                        "end_effector": {"target": np.array([opening])},
-                    }
-                }
-            )
+            sent = self._send_target(action[:_DOF], opening)
 
         self._num_steps += 1
         observation = self._get_observation()
+        if not self.config.is_dummy:
+            if sent is None:
+                sent, opening = self._joints, self._gripper_position[0]
+            info["executed_action"] = np.append(sent, opening).astype(np.float32)
         reward = self._calc_step_reward(observation, gripper_moved)
 
         terminated = (
@@ -357,7 +393,7 @@ class SO101Env(gym.Env):
         truncated = self._num_steps >= self.config.max_num_steps
         step_time = time.monotonic() - start_time
         time.sleep(max(0.0, (1.0 / self.config.step_frequency) - step_time))
-        return observation, reward, terminated, truncated, {}
+        return observation, reward, terminated, truncated, info
 
     def get_joint_positions(self) -> np.ndarray:
         """Arm joints as ``(1, 5)``, the shape teleop bindings index by arm."""
@@ -535,13 +571,13 @@ class SO101Env(gym.Env):
                 size = declared[name].shape[:2][::-1]
                 raw_frame = camera.get_frame(
                     timeout=_CAMERA_FRAME_TIMEOUT_S,
-                    attempts=_CAMERA_REOPEN_ATTEMPTS,
+                    attempts=self.config.camera_reopen_attempts,
                     max_age=self.config.camera_max_age,
                 )
             except queue.Empty as exc:
                 raise RuntimeError(
                     f"Camera {name} did not produce a fresh frame after "
-                    f"{_CAMERA_REOPEN_ATTEMPTS} attempts or exceeded "
+                    f"{self.config.camera_reopen_attempts} attempts or exceeded "
                     f"camera_max_age={self.config.camera_max_age:.3f}s."
                 ) from exc
             frames[name] = self._crop_frame(raw_frame, size)

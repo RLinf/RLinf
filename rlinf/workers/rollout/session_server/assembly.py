@@ -73,6 +73,7 @@ def assemble_group_payload(
     processor_factory: Optional[Callable[[], Any]] = None,
     response_budget: Optional[int] = None,
     pixel_dtype: Optional[str] = None,
+    image_processor_device: Optional[str] = None,
 ) -> DynamicRolloutResult:
     """Assemble one group's parts into a `DynamicRolloutResult`.
 
@@ -105,6 +106,8 @@ def assemble_group_payload(
             (``None`` keeps replay unbounded).
         pixel_dtype: Optional target dtype precision for assembled
             ``pixel_values`` tensors.
+        image_processor_device: Device for image preprocessing during replay.
+            Leave unset to keep the processor default.
 
     Returns:
         The assembled result, without group identity — the caller sets it
@@ -209,6 +212,7 @@ def assemble_group_payload(
                 processor,
                 response_budget=response_budget,
                 pixel_dtype=pixel_dtype,
+                image_processor_device=image_processor_device,
                 expect_topk=rollout_topk_ids is not None,
             )
             for name, values in traj_fields.items():
@@ -471,6 +475,7 @@ def receive_rollout_result(
         processor_factory=processor_factory,
         response_budget=response_budget,
         pixel_dtype=pixel_dtype,
+        image_processor_device=OmegaConf.select(cfg, "data.image_processor_device"),
     )
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name
