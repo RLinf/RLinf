@@ -16,13 +16,15 @@
 
 Bypasses policy inference across action-chunk boundaries while human teleop
 continues. Requires ``algorithm.loss_type=embodied_dagger`` with online LeRobot
-collection enabled, a ``realworld`` env, and PICO teleop
-(``env.train.teleop: pico``); SpaceMouse is not supported. The env only
-supplies hold actions; this module owns external-action request construction and the
-per-stage continue/skip state.
+collection enabled, and a ``realworld`` env. PICO and SO-101 Leader with the
+HG-DAgger keyboard wrapper are supported; SpaceMouse is not supported. The env
+supplies hold actions and reports whether its controller still owns control.
+This module owns external-action request construction and per-stage state.
 """
 
 from __future__ import annotations
+
+from typing import Any
 
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -70,6 +72,7 @@ class SmoothInterveneController:
         enable_train: bool,
         train_num_envs_per_stage: int,
     ) -> SmoothInterveneController:
+        """Validate online collection and build the per-stage controller."""
         enabled = bool(
             enable_train
             and OmegaConf.select(cfg, "env.train.smooth_intervene", default=False)
@@ -89,8 +92,16 @@ class SmoothInterveneController:
                 raise ValueError(
                     "smooth_intervene requires algorithm.dagger.online_lerobot.enabled=True"
                 )
+            from rlinf.envs import EnvRegistry
+
+            train_env_type = OmegaConf.select(cfg, "env.train.env_type")
+            train_env_dir = OmegaConf.select(
+                cfg, "env.train.dir", default=None
+            ) or OmegaConf.select(cfg, "env.dir", default=None)
             if (
-                SupportedEnvType(OmegaConf.select(cfg, "env.train.env_type"))
+                EnvRegistry.resolve_supported_env_type(
+                    train_env_type, env_dir=train_env_dir
+                )
                 is not SupportedEnvType.REAL
             ):
                 raise ValueError(
@@ -100,26 +111,11 @@ class SmoothInterveneController:
                 raise ValueError(
                     "smooth_intervene requires exactly one env per EnvWorker stage"
                 )
-            # Imported here so a worker that never touches real hardware does
-            # not pay for the realworld env package at import time.
             from rlinf.envs.real.wrappers.teleop.config import (
-                resolve_teleop_devices,
+                validate_smooth_intervention,
             )
-            from rlinf.robotics.parts.teleop import TeleopDevice
 
-            # Every registered device, so a config naming a real one that this
-            # check then rejects says why -- rather than reporting it as a
-            # device that does not exist.
-            devices = resolve_teleop_devices(
-                OmegaConf.select(cfg, "env.train") or {},
-                supported=TeleopDevice.names(),
-            )
-            named = [d if isinstance(d, str) else next(iter(dict(d))) for d in devices]
-            if not named or any(name != "pico" for name in named):
-                raise ValueError(
-                    "smooth_intervene requires every env.train.teleop entry to be "
-                    f"pico (PICO-only; got {named!r})"
-                )
+            validate_smooth_intervention(cfg.env.train)
         model_path = "actor.model" if enable_train else "rollout.model"
         return cls(
             stage_num=stage_num,
@@ -191,11 +187,22 @@ class SmoothInterveneController:
         stage_id: int,
         intervene_flags: torch.Tensor | None,
         dones: torch.Tensor,
+        *,
+        env: Any = None,
     ) -> bool:
         """Update and return whether the next chunk should skip inference."""
         if not self.enabled:
             self.next_intervene_flags[stage_id] = False
             return False
-        continue_smooth = should_continue_smooth_intervene(intervene_flags, dones)
+        if bool(dones.any().item()):
+            continue_smooth = False
+        else:
+            get_state = get_env_attr(env, "smooth_intervention_active")
+            env_control_state = get_state() if get_state is not None else None
+            continue_smooth = (
+                should_continue_smooth_intervene(intervene_flags, dones)
+                if env_control_state is None
+                else bool(env_control_state)
+            )
         self.next_intervene_flags[stage_id] = continue_smooth
         return continue_smooth

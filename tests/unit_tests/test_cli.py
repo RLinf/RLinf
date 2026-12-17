@@ -2874,3 +2874,111 @@ def test_hydra_quoting_for_special_chars_in_log_dir_and_robocasa365_eval(
     rc_eval = CATALOG.resolve("robocasa365_opendrawer_ppo_openpi", RecipeMode.EVAL)
     rc_plan = PLANNER.build_plan(rc_eval, base_env={}, python_executable=sys.executable)
     assert rc_plan.env.get("NUMBA_DISABLE_JIT") == "1"
+
+
+def test_cli_env_install_doctor_list_remove_and_install_dir(tmp_path):
+    import io
+    import json
+
+    from rlinf.cli.main import main as cli_main
+
+    env_dir = tmp_path / "rlinf_root"
+    manifest_dir = tmp_path / "my_env_pkg"
+    manifest_dir.mkdir()
+    (manifest_dir / "manifest.yaml").write_text(
+        "name: cli_demo_env\nmode: session\nsandbox: venv\n",
+        encoding="utf-8",
+    )
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        ["env", "install", str(manifest_dir), "--dir", str(env_dir), "--dry-run"],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert "Dry run complete" in out.getvalue()
+    assert not (env_dir / "registry.json").exists()
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        ["env", "install", str(manifest_dir), "--dir", str(env_dir)],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert "Verify [PASS]" in out.getvalue()
+    assert (env_dir / "registry.json").is_file()
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        ["env", "list", "--dir", str(env_dir), "--json"],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    listed = json.loads(out.getvalue())["envs"]
+    assert "cli_demo_env" in listed
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        ["env", "doctor", "cli_demo_env", "--dir", str(env_dir)],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert "Target 'cli_demo_env': ready via sandbox=venv" in out.getvalue()
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        ["env", "remove", "cli_demo_env", "--dir", str(env_dir)],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert "Removed cli_demo_env" in out.getvalue()
+    assert not (env_dir / "envs" / "cli_demo_env").exists()
+
+    # rlinf install --dir maps to <dir>/venv and rejects combining --dir and --venv.
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        [
+            "install",
+            "embodied",
+            "--env",
+            "dummy",
+            "--dir",
+            str(env_dir),
+            "--dry-run",
+        ],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 0, err.getvalue()
+    assert str(env_dir / "venv") in out.getvalue()
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = cli_main(
+        [
+            "install",
+            "embodied",
+            "--env",
+            "dummy",
+            "--dir",
+            str(env_dir),
+            "--venv",
+            str(tmp_path / "other"),
+            "--dry-run",
+        ],
+        repo_root=REPO_ROOT,
+        stream=out,
+        err_stream=err,
+    )
+    assert rc == 2
+    assert "Cannot pass both '--dir' and '--venv'" in err.getvalue()
