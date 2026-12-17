@@ -1193,7 +1193,10 @@ def test_robodojo_pool_p0_fixes_registry_key_and_env_server_integration():
                     group_id="cancel_grp",
                 )
             )
-            await asyncio.sleep(0.05)
+            for _ in range(100):
+                if (await c0.health())["active_slots"] >= 1:
+                    break
+                await asyncio.sleep(0.02)
             cancelled = await c0.cancel_group("cancel_grp")
             assert cancelled == 1
             with pytest.raises(RPCError):
@@ -1588,5 +1591,110 @@ def test_cohort_pool_concurrency_retry_and_cancel_group_zero_fixes():
             assert spawn_count == 1
         finally:
             await slow_pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_pool_non_uniform_task_cohort_counts():
+    """Duration-balanced task_cohort_counts allocates exact per-task cohorts,
+    interleaves across GPUs, validates invalid counts, and flows through RoboDojoRobotUseEnv.
+    """
+    from collections import Counter
+
+    from rlinf.envs.robot_use.robodojo.cohort_pool import RoboDojoGroupCohortPool
+    from rlinf.envs.robot_use.robodojo.env import RoboDojoRobotUseEnv
+
+    tasks = [
+        "general_pickup",
+        "stack_blocks_by_language",
+        "stack_bowls",
+        "put_bottles_into_dustbin",
+    ]
+    counts = {
+        "general_pickup": 2,
+        "stack_blocks_by_language": 4,
+        "stack_bowls": 5,
+        "put_bottles_into_dustbin": 5,
+    }
+
+    # Validation checks
+    with pytest.raises(ValueError, match="sum\\(task_cohort_counts\\)"):
+        RoboDojoGroupCohortPool(
+            tasks=tasks,
+            gpu_ids=[0],
+            cohorts_per_gpu=8,
+            cohort_size=8,
+            task_cohort_counts=counts,
+        )
+    with pytest.raises(ValueError, match="unknown task"):
+        RoboDojoGroupCohortPool(
+            tasks=tasks,
+            gpu_ids=[0],
+            cohorts_per_gpu=16,
+            cohort_size=8,
+            task_cohort_counts={**counts, "bogus": 1},
+        )
+    with pytest.raises(ValueError, match="missing"):
+        RoboDojoGroupCohortPool(
+            tasks=tasks,
+            gpu_ids=[0],
+            cohorts_per_gpu=16,
+            cohort_size=8,
+            task_cohort_counts={
+                "general_pickup": 6,
+                "stack_blocks_by_language": 5,
+                "stack_bowls": 5,
+            },
+        )
+    with pytest.raises(ValueError, match="positive"):
+        RoboDojoGroupCohortPool(
+            tasks=tasks,
+            gpu_ids=[0],
+            cohorts_per_gpu=16,
+            cohort_size=8,
+            task_cohort_counts={
+                "general_pickup": 0,
+                "stack_blocks_by_language": 6,
+                "stack_bowls": 5,
+                "put_bottles_into_dustbin": 5,
+            },
+        )
+
+    spawned: list[tuple[str, int]] = []
+
+    class _NoopWorker:
+        def close(self, clear_cache: bool = False):
+            del clear_cache
+
+    def _factory(task: str, gpu: int, size: int, cfg: dict):
+        del size, cfg
+        spawned.append((task, gpu))
+        return _NoopWorker()
+
+    async def _run():
+        env = RoboDojoRobotUseEnv(
+            {
+                "tasks": tasks,
+                "gpu_ids": [0, 1],
+                "cohorts_per_gpu": 8,
+                "cohort_size": 8,
+                "task_cohort_counts": counts,
+            },
+            actor_factory=_factory,
+        )
+        try:
+            await env._ensure_pool_started()
+            assert len(spawned) == 16
+            assert Counter(t for t, _ in spawned) == Counter(counts)
+            # Both GPUs receive all 4 tasks via interleaved assignment.
+            gpu0_tasks = {t for t, g in spawned if g == 0}
+            gpu1_tasks = {t for t, g in spawned if g == 1}
+            assert gpu0_tasks == set(tasks)
+            assert gpu1_tasks == set(tasks)
+            for t, c in counts.items():
+                assert env.pool._live_cohorts_by_task[t] == c
+                assert env.pool._idle_by_task[t].qsize() == c
+        finally:
+            await env.close()
 
     asyncio.run(_run())

@@ -593,6 +593,7 @@ class RoboDojoGroupCohortPool:
         overlay_coord_ruler: bool = True,
         num_layouts_per_task: int = 50,
         task_layouts: dict[str, list[int]] | None = None,
+        task_cohort_counts: dict[str, int] | None = None,
         max_actor_respawns: int = _MAX_WORKER_RESPAWNS_PER_SLOT,
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
@@ -618,6 +619,36 @@ class RoboDojoGroupCohortPool:
                 f"(len(gpu_ids)={len(self.gpu_ids)} * cohorts_per_gpu={self.cohorts_per_gpu}) "
                 f"< len(tasks)={len(self.tasks)}; every configured task needs at least one cohort."
             )
+        self.task_cohort_counts: dict[str, int] | None = None
+        if task_cohort_counts is not None:
+            normalized_counts = {
+                str(k).strip(): int(v) for k, v in task_cohort_counts.items()
+            }
+            unknown = [t for t in normalized_counts if t not in self.tasks]
+            if unknown:
+                raise ValueError(
+                    f"task_cohort_counts contains unknown task(s) {unknown!r}; "
+                    f"configured tasks: {self.tasks}"
+                )
+            missing = [t for t in self.tasks if t not in normalized_counts]
+            if missing:
+                raise ValueError(
+                    f"task_cohort_counts must specify every configured task; "
+                    f"missing: {missing!r}"
+                )
+            non_positive = {t: c for t, c in normalized_counts.items() if c <= 0}
+            if non_positive:
+                raise ValueError(
+                    f"task_cohort_counts values must be positive, got {non_positive!r}"
+                )
+            total_assigned = sum(normalized_counts.values())
+            if total_assigned != self.total_cohorts:
+                raise ValueError(
+                    f"sum(task_cohort_counts)={total_assigned} must equal "
+                    f"total_cohorts={self.total_cohorts} "
+                    f"(len(gpu_ids)={len(self.gpu_ids)} * cohorts_per_gpu={self.cohorts_per_gpu})"
+                )
+            self.task_cohort_counts = normalized_counts
         self.assets_path = assets_path or os.environ.get("ROBODOJO_ASSETS_ROOT")
         self.source_root = source_root or os.environ.get("ROBODOJO_SOURCE_ROOT")
         self.save_dir = Path(save_dir or _default_save_dir())
@@ -741,13 +772,27 @@ class RoboDojoGroupCohortPool:
         self._live_cohorts_by_task = dict.fromkeys(self.tasks, 0)
 
         spawn_specs: list[tuple[str, int, int, str]] = []
-        idx = 0
-        for gpu_id in self.gpu_ids:
-            for local_idx in range(self.cohorts_per_gpu):
-                task_name = self.tasks[idx % len(self.tasks)]
-                cohort_id = f"gpu{gpu_id}_c{local_idx}_{task_name}"
-                spawn_specs.append((task_name, gpu_id, local_idx, cohort_id))
-                idx += 1
+        if self.task_cohort_counts is not None:
+            # Assign each task's cohorts round-robin across GPUs so every GPU
+            # receives a balanced share of fast/slow tasks.
+            per_gpu_local_idx = dict.fromkeys(self.gpu_ids, 0)
+            gpu_cursor = 0
+            for task_name in self.tasks:
+                for _ in range(self.task_cohort_counts[task_name]):
+                    gpu_id = self.gpu_ids[gpu_cursor % len(self.gpu_ids)]
+                    gpu_cursor += 1
+                    local_idx = per_gpu_local_idx[gpu_id]
+                    per_gpu_local_idx[gpu_id] = local_idx + 1
+                    cohort_id = f"gpu{gpu_id}_c{local_idx}_{task_name}"
+                    spawn_specs.append((task_name, gpu_id, local_idx, cohort_id))
+        else:
+            idx = 0
+            for gpu_id in self.gpu_ids:
+                for local_idx in range(self.cohorts_per_gpu):
+                    task_name = self.tasks[idx % len(self.tasks)]
+                    cohort_id = f"gpu{gpu_id}_c{local_idx}_{task_name}"
+                    spawn_specs.append((task_name, gpu_id, local_idx, cohort_id))
+                    idx += 1
 
         handles: list[_CohortHandle] = []
         cancel_event = threading.Event()

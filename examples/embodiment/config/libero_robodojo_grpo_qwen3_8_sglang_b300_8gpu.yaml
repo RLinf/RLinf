@@ -63,7 +63,7 @@ session_server:
   max_media_store_bytes: 34359738368
 
 agentloop:
-  env_request_timeout_s: 1800.0
+  env_request_timeout_s: 3600.0
 
 envs:
   libero:
@@ -95,19 +95,25 @@ envs:
     # Lightweight async trajectory handles; GPU concurrency is gated at the
     # GRPO cohort level inside RoboDojoGroupCohortPool.
     num_slots: 512
-    lease_ttl_s: 2400.0
+    lease_ttl_s: 4200.0
     startup_timeout_s: 1200.0
-    request_timeout_s: 1800.0
+    request_timeout_s: 3600.0
     mix_weight: 0.55
+    # Stage 3a curriculum: 4 rigid-body (use_fabric=True) tasks with duration-balanced
+    # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts on GPU 7). Add articulation /
+    # ultra-long-horizon tasks (fill_egg_holder, organize_table,
+    # classify_objects_by_language, make_toast) in Stage 3b once dual-arm & return-to-origin
+    # skills are established.
     tasks:
       - general_pickup
-      - stack_bowls
       - stack_blocks_by_language
+      - stack_bowls
       - put_bottles_into_dustbin
-      - classify_objects_by_language
-      - make_toast
-      - fill_egg_holder
-      - organize_table
+    task_cohort_counts:
+      general_pickup: 2
+      stack_blocks_by_language: 4
+      stack_bowls: 5
+      put_bottles_into_dustbin: 5
     seeds_path: null
     num_layouts_per_task: 50
     gpu_ids: [7]
