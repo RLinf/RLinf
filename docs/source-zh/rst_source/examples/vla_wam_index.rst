@@ -21,14 +21,14 @@
      - :ref:`华为昇腾 CANN <sft-dreamzero-hardware>`
      - SFT（LeRobot 数据集）
    * - :doc:`GR00T N1.5 / N1.7 <embodied/gr00t>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>` · Intel XPU
-     - N1.5：LIBERO · ManiSkill（全部四种后端）· N1.7：LIBERO · ManiSkill（Intel XPU）；ManiSkill 需要带有 ``maniskill_widowx`` head 的 checkpoint
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX <gr00t-hardware>` · Intel XPU
+     - N1.5：LIBERO（全部五种后端）· ManiSkill（AMD、昇腾、MUSA、Intel）· N1.7：LIBERO · ManiSkill（Intel XPU）；ManiSkill 需要带有 ``maniskill_widowx`` head 的 checkpoint
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA · :ref:`天数智芯 CoreX <sft-openpi-hardware>`
-     - LIBERO（AMD、昇腾、MUSA、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA、天数智芯 CoreX）
+     - :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX <pi0-hardware>` · Intel XPU · 昆仑芯 XPU · 沐曦 MACA · 壁仞 SUPA
+     - LIBERO（AMD、昇腾、MUSA、天数智芯、Intel、昆仑芯、沐曦）· ManiSkill（AMD、昇腾、MUSA、天数智芯、Intel）· :ref:`RoboTwin（ROCm） <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>`\ （壁仞 SUPA、天数智芯 CoreX）
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 沐曦 MACA
      - ManiSkill

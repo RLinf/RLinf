@@ -40,7 +40,7 @@ ManiSkill 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA（取决于模型）
+      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX（取决于模型）
 
 | **你将完成：** 安装依赖 → 下载资产与基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · ManiSkill 资产与基座检查点（见下文步骤）。
@@ -87,7 +87,7 @@ ManiSkill 强化学习
 
 .. seealso::
 
-   各模型在 ManiSkill 上的后端配置见 :ref:`OpenVLA-OFT <openvla-oft-hardware>`、:ref:`GR00T N1.5 <gr00t-hardware>` 与 :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`。AMD、昇腾和 MUSA 使用 CPU PhysX simulation，模型仍在所选 accelerator 上运行。GR00T 需要带有 ``maniskill_widowx`` embodiment head 的兼容 checkpoint；MUSA 需要厂商模拟器包。
+   各模型在 ManiSkill 上的后端配置见 :ref:`OpenVLA-OFT <openvla-oft-hardware>`、:ref:`GR00T N1.5 <gr00t-hardware>` 与 :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`。AMD、昇腾、MUSA 和天数智芯使用 CPU PhysX simulation，模型仍在所选 accelerator 上运行。GR00T 需要带有 ``maniskill_widowx`` embodiment head 的兼容 checkpoint；MUSA 需要厂商模拟器包。
 
 安装与运行
 ----------

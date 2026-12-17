@@ -1,5 +1,5 @@
-Use CPU rendering for LIBERO on AMD, Huawei Ascend, and Moore Threads. Set both
-variables in the active model environment before launching a run:
+Use CPU rendering for LIBERO on AMD, Huawei Ascend, Moore Threads, and Iluvatar
+CoreX. Set both variables in the active model environment before launching a run:
 
 .. code-block:: bash
 

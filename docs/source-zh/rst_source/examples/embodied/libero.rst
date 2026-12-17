@@ -46,7 +46,7 @@ LIBERO 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA
+      NVIDIA CUDA · AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX
 
 | **你将完成：** 安装依赖 → 下载基座模型 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 已下载的基座检查点（见下文步骤）。

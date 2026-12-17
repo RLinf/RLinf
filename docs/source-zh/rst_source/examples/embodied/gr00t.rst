@@ -16,7 +16,9 @@ GR00T 强化学习
 
 .. note::
 
-   RLinf 同时支持 GR00T-N1.5、GR00T-N1.6 和 GR00T-N1.7。N1.6 引入了流匹配动作头、FSDP 训练和更强的跨具身支持；N1.7 则进一步将官方 backbone 升级到 Cosmos-Reason2-2B / Qwen3-VL，并显著扩展了官方通用 state/action 空间。版本差异以 **N1.5** / **N1.6** / **N1.7** 标注区分。本页的 AMD、昇腾与 MUSA 步骤适用于 N1.5 + LIBERO 或 ManiSkill；昇腾还可运行 N1.6 与 N1.7，其余组合在这些后端上需要分别验证。
+   RLinf 同时支持 GR00T-N1.5、GR00T-N1.6 和 GR00T-N1.7。N1.6 引入了流匹配动作头、FSDP 训练和更强的跨具身支持；N1.7 则进一步将官方 backbone 升级到 Cosmos-Reason2-2B / Qwen3-VL，并显著扩展了官方通用 state/action 空间。版本差异以 **N1.5** / **N1.6** / **N1.7** 标注区分。
+
+   本页的 AMD、昇腾与 MUSA 步骤适用于 N1.5 + LIBERO 或 ManiSkill，天数智芯 CoreX 适用于 N1.5 + LIBERO，昇腾还可运行 N1.6 与 N1.7，其余组合在这些后端上需要分别验证。
 
 概览
 ----------------------------------------
@@ -44,7 +46,7 @@ GR00T 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>`\ （N1.5，LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 天数智芯 CoreX <gr00t-hardware>`\ （N1.5，LIBERO · ManiSkill）
 
 | **你将完成：** 安装目标 GR00T 版本 → 下载 SFT / 任务 checkpoint → 选择配置 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 GR00T LIBERO checkpoint（见下文）。
@@ -104,7 +106,7 @@ GR00T 强化学习
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行，昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行。AMD 与 MUSA 上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
+NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行，天数智芯 CoreX 支持 GR00T N1.5 在 LIBERO 上运行，昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行。AMD、MUSA 和天数智芯上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
 
 .. tab-set::
 
@@ -445,6 +447,41 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
              model_path: /path/to/maniskill-gr00t-checkpoint
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
+
+   .. tab-item:: 天数智芯 CoreX
+      :sync: iluvatar
+
+      天数智芯 CoreX 镜像未预装 ``flash-attn``，RLinf 会自动改用 PyTorch SDPA 加载 GR00T N1.5 的 Eagle2 backbone。
+
+      **1. 安装环境（LIBERO）**
+
+      .. include:: _iluvatar_container.rst
+
+      进入容器后，安装 GR00T N1.5 与 LIBERO：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform iluvatar embodied --model gr00t --env libero
+
+      **2. 下载模型**
+
+      下载 LIBERO-Spatial SFT checkpoint：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Gr00t-SFT-Spatial --local-dir ./RLinf-Gr00t-SFT-Spatial
+
+      **3. 启动 LIBERO 训练**
+
+      启用 OSMesa 软件渲染，并传入下载好的模型路径启动 LIBERO-Spatial PPO：
+
+      .. include:: _libero_osmesa.rst
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t \
+           actor.model.model_path=./RLinf-Gr00t-SFT-Spatial
 
 可视化与结果
 ----------------------------------------
