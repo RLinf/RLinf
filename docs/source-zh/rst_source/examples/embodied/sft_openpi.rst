@@ -315,6 +315,21 @@ OpenPI 监督微调
 
       训练 π₀.₅ 时可复制 ``examples/sft/config/libero_sft_openpi_pi05.yaml`` 作为起点，替换 ``config_name``、``action_dim``、``num_action_chunks`` 与 ``discrete_state_input``。
 
+.. _openpi-pi05-flashattention:
+
+.. dropdown:: π₀.₅ 的 FlashAttention 配置
+
+   π₀.₅ 默认使用 ``eager`` attention。主干激活使用 FP16 或 BF16（``openpi.embed_dtype``），且关闭 ``openpi.pytorch_numerics`` 与评测时的 ``openpi.sample_compile`` 时，可以切换为 FlashAttention-2 或 FlashAttention-3。
+
+   SFT 与 RL 场景设置 ``actor.model.openpi.attn_implementation``，独立评测设置 ``rollout.model.openpi.attn_implementation``，取值为 ``flash_attention_2`` 或 ``flash_attention_3``。NVIDIA GPU 上 ``eager`` 以 FP32 计算 attention score，切换后数值可能略有差异。
+
+   - **FlashAttention-2**\ （``flash_attention_2``）：多数 ``rlinf install embodied --model openpi`` 环境已自带 ``flash-attn`` 2.x；未预装的环境（如 ``polaris``、``robolab``），请在已激活的 OpenPI 环境中安装匹配当前 PyTorch 和 CUDA 的 2.x 版本。
+   - **FlashAttention-3**\ （``flash_attention_3``，Hopper GPU 且 CUDA Toolkit 12.3 及以上）：需 12.3 及以上版本的 ``nvcc`` 与编译工具。启用 ``flash_attention_3`` 前，先在已激活的 OpenPI 环境中从源码编译安装 FlashAttention-3：
+
+     .. code-block:: bash
+
+        uv pip install --no-build-isolation 'git+https://github.com/Dao-AILab/flash-attention.git@bd26bc8e10e7c8f10dce6e17276156accecd2994#subdirectory=hopper'
+
 JAX 对齐与收敛关键配置
 ----------------------
 

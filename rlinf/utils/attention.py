@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Picking the HuggingFace attention implementation a venv can actually run."""
+"""Attention backend selection and packed FlashAttention kernel dispatch."""
 
 from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING, Callable
 
 import transformers.utils as transformers_utils
 
 from rlinf.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    import torch
 
 logger = get_logger()
 
@@ -66,3 +72,85 @@ def resolve_attn_implementation(preferred: str = "flash_attention_2") -> str:
         f"{preferred} is unavailable and no flash-attn is installed; using sdpa."
     )
     return "sdpa"
+
+
+def resolve_flash_attention_varlen(
+    attn_implementation: str,
+) -> Callable[..., torch.Tensor]:
+    """Resolve and validate the packed varlen FlashAttention kernel."""
+    if attn_implementation == "flash_attention_2":
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError as exc:
+            raise ImportError(
+                "attn_implementation='flash_attention_2' requires the "
+                "`flash-attn` package."
+            ) from exc
+        return functools.partial(flash_attn_varlen_func, dropout_p=0.0)
+    if attn_implementation == "flash_attention_3":
+        import torch
+
+        if (
+            torch.cuda.is_available()
+            and torch.version.hip is None
+            and torch.cuda.get_device_capability()[0] < 9
+        ):
+            raise RuntimeError(
+                "attn_implementation='flash_attention_3' requires a "
+                "Hopper or newer GPU (SM90+)."
+            )
+        try:
+            from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+        except ImportError as exc:
+            raise ImportError(
+                "attn_implementation='flash_attention_3' requires the "
+                "`flash_attn_3` package."
+            ) from exc
+        return functools.partial(flash_attn_varlen_func, return_attn_probs=False)
+    raise ValueError(
+        f"Unsupported FlashAttention implementation {attn_implementation!r}"
+    )
+
+
+def flash_attention_varlen(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    *,
+    attn_implementation: str,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+) -> torch.Tensor:
+    """Apply dropout-free FA2 or FA3 to already packed CUDA FP16/BF16 inputs.
+
+    Args:
+        query: Packed queries with shape ``[tokens, heads, head_dim]``.
+        key: Packed keys with shape ``[tokens, kv_heads, head_dim]``.
+        value: Packed values with the same shape and dtype as ``key``.
+        cu_seqlens_q: Int32 cumulative query lengths, starting at zero.
+        cu_seqlens_k: Int32 cumulative key lengths, starting at zero.
+        max_seqlen_q: Maximum query sequence length in the batch.
+        max_seqlen_k: Maximum key sequence length in the batch.
+        attn_implementation: ``flash_attention_2`` or ``flash_attention_3``.
+        softmax_scale: Score scale; ``None`` uses the kernel's head-dimension scale.
+        causal: Use the kernel's bottom-right-aligned causal mask.
+
+    Returns:
+        Attention outputs with the same shape as ``query``.
+    """
+    kernel = resolve_flash_attention_varlen(attn_implementation)
+    return kernel(
+        query,
+        key,
+        value,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale=softmax_scale,
+        causal=causal,
+    )
