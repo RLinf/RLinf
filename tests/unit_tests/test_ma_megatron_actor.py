@@ -5173,7 +5173,11 @@ def test_offload_megatron_optimizer_skips_ddp_aliased_master_param(monkeypatch):
 
     ddp_chunk = _FakeDDP.__new__(_FakeDDP)
     ddp_buf = torch.arange(16, dtype=torch.float32)
-    ddp_chunk.buffers = [SimpleNamespace(param_data=ddp_buf)]
+    # Include a param_data=None buffer as produced when use_distributed_optimizer=False.
+    ddp_chunk.buffers = [
+        SimpleNamespace(param_data=None),
+        SimpleNamespace(param_data=ddp_buf),
+    ]
     ddp_chunk.expert_parallel_buffers = []
 
     aliased_master = ddp_buf[4:12]
@@ -5222,56 +5226,47 @@ def test_offload_megatron_optimizer_skips_ddp_aliased_master_param(monkeypatch):
 
 
 def test_mbridge_vlm_rejects_overlap_grad_reduce_when_vision_unfrozen(monkeypatch):
-    """Megatron-Bridge VLM setup fails fast when overlap_grad_reduce=True with unfrozen vision."""
-    pytest.importorskip("megatron.bridge")
-    from dataclasses import dataclass, field
-
-    from megatron.bridge import AutoBridge
-
-    from rlinf.hybrid_engines.megatron import megatron_model_manager as mmm_mod
+    """Dynamic Megatron-Bridge VLM RL setup rejects overlap_grad_reduce=True with unfrozen vision, while SFT allows it."""
+    pytest.importorskip("megatron.core")
     from rlinf.hybrid_engines.megatron.megatron_model_manager import (
         MegatronModelManager,
     )
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+    from rlinf.workers.sft.megatron_vlm_sft_worker import MegatronVlmSftWorker
 
-    @dataclass
-    class _FakeVLMProvider:
-        vision_config: SimpleNamespace = field(default_factory=SimpleNamespace)
-        mrope_section: list[int] = field(default_factory=lambda: [16, 24, 24])
-        position_embedding_type: str = "mrope"
-        freeze_language_model: bool = False
-        freeze_vision_model: bool = False
-        freeze_vision_projection: bool = False
+    def _fake_base_setup(self):
+        self.provider = SimpleNamespace(
+            vision_config=SimpleNamespace(),
+            freeze_vision_model=self._cfg.model.freeze_vision_model,
+            freeze_vision_projection=self._cfg.model.freeze_vision_projection,
+        )
 
-        def finalize(self):
-            return None
-
-    fake_bridge = SimpleNamespace(
-        to_megatron_provider=lambda load_weights=True: _FakeVLMProvider()
-    )
     monkeypatch.setattr(
-        AutoBridge,
-        "from_hf_pretrained",
-        classmethod(lambda cls, path, trust_remote_code=True: fake_bridge),
+        MegatronModelManager, "setup_mbridge_model_and_optimizer", _fake_base_setup
     )
-    monkeypatch.setattr(mmm_mod, "resolve_attn_implementation", lambda: "sdpa")
 
-    for freeze_vm, freeze_vp in ((False, False), (True, False), (False, True)):
-        mgr = MegatronModelManager.__new__(MegatronModelManager)
-        mgr._rank = 1
-        mgr.transformer_config = SimpleNamespace()
-        mgr._cfg = OmegaConf.create(
+    def _make_worker(cls, freeze_vm: bool, freeze_vp: bool):
+        worker = cls.__new__(cls)
+        worker._cfg = OmegaConf.create(
             {
-                "megatron": {"load": "/tmp/fake-vlm"},
                 "model": {
-                    "model_type": "qwen3_vl",
                     "freeze_vision_model": freeze_vm,
                     "freeze_vision_projection": freeze_vp,
                 },
-                "optim": {
-                    "use_distributed_optimizer": True,
-                    "overlap_grad_reduce": True,
-                },
+                "optim": {"overlap_grad_reduce": True},
             }
         )
-        with pytest.raises(ValueError, match="overlap_grad_reduce=True"):
-            mgr.setup_mbridge_model_and_optimizer()
+        return worker
+
+    for cls in (MAMegatronActor, MAMegatronCritic):
+        for freeze_vm, freeze_vp in ((False, False), (True, False), (False, True)):
+            with pytest.raises(ValueError, match="overlap_grad_reduce=True"):
+                _make_worker(
+                    cls, freeze_vm, freeze_vp
+                ).setup_mbridge_model_and_optimizer()
+        # Frozen vision modules remain allowed with overlap_grad_reduce=True.
+        _make_worker(cls, True, True).setup_mbridge_model_and_optimizer()
+
+    # SFT workers do not mix text-only microbatches via DynamicMegatronBatchMixin.
+    _make_worker(MegatronVlmSftWorker, False, False).setup_mbridge_model_and_optimizer()

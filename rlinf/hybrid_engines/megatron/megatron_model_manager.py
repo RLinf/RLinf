@@ -585,25 +585,9 @@ class MegatronModelManager:
 
         provider.finalize()
         self.provider = provider
-        overlap_grad_reduce = self._cfg.optim.get("overlap_grad_reduce", False)
-        if (
-            hasattr(provider, "vision_config")
-            and overlap_grad_reduce
-            and (
-                not provider.freeze_vision_model
-                or not provider.freeze_vision_projection
-            )
-        ):
-            raise ValueError(
-                "Megatron-Bridge VLM training with unfrozen vision modules does not "
-                "support actor.optim.overlap_grad_reduce=True because text-only "
-                "microbatches skip the vision tower and stall DDP grad-bucket "
-                "synchronization. Set actor.optim.overlap_grad_reduce=False or "
-                "freeze both vision model and vision projection."
-            )
         ddp_config = DistributedDataParallelConfig(
             use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
-            overlap_grad_reduce=overlap_grad_reduce,
+            overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
             overlap_param_gather=self._cfg.optim.get("overlap_param_gather", False),
             check_for_nan_in_grad=True,
             grad_reduce_in_fp32=True,
@@ -1460,7 +1444,8 @@ class MegatronModelManager:
                 getattr(model_chunk, "expert_parallel_buffers", [])
             )
             for buffer in param_grad_buffers:
-                storage_ids.add(buffer.param_data.untyped_storage()._cdata)
+                if buffer.param_data is not None:
+                    storage_ids.add(buffer.param_data.untyped_storage()._cdata)
         return storage_ids
 
     def offload_megatron_optimizer(self):
