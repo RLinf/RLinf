@@ -108,6 +108,7 @@ class _SlotState:
     is_forked: bool = False
     init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     inflight_ops: int = 0
+    release_when_idle: bool = False
     _idle_event: asyncio.Event | None = field(default=None, repr=False)
 
     @property
@@ -127,8 +128,12 @@ class _SlotState:
 
     def end_inflight(self) -> None:
         self.inflight_ops = max(0, self.inflight_ops - 1)
-        if self.inflight_ops == 0 and self._idle_event is not None:
-            self._idle_event.set()
+        if self.inflight_ops == 0:
+            if self._idle_event is not None:
+                self._idle_event.set()
+            if self.release_when_idle:
+                self.release_when_idle = False
+                self.releasing = False
 
     async def wait_inflight_idle(self, timeout_s: float = 5.0) -> None:
         if self.inflight_ops <= 0:
@@ -355,6 +360,7 @@ class EnvServer:
 
         self._slots: list[_SlotState] = []
         self._leases: dict[str, _LeaseRecord] = {}
+        self._cancelled_groups: dict[str, float] = {}
         self._lease_gen: int = 0
         self._warm_sandboxes: list[Sandbox] = []
         self._allowed_methods: set[str] = set()
@@ -1123,9 +1129,17 @@ class EnvServer:
         finally:
             if self._lease_lock is not None:
                 async with self._lease_lock:
-                    td.slot.releasing = False
+                    if td.slot.inflight_ops > 0:
+                        td.slot.release_when_idle = True
+                    else:
+                        td.slot.release_when_idle = False
+                        td.slot.releasing = False
             else:
-                td.slot.releasing = False
+                if td.slot.inflight_ops > 0:
+                    td.slot.release_when_idle = True
+                else:
+                    td.slot.release_when_idle = False
+                    td.slot.releasing = False
 
     def _spawn_teardown_task(
         self,
@@ -1378,6 +1392,16 @@ class EnvServer:
         while True:
             resize_work: list[_SlotTeardown] = []
             async with self._lease_lock:
+                if group_id is not None:
+                    gid_str = str(group_id)
+                    cancelled_at = self._cancelled_groups.get(gid_str)
+                    if cancelled_at is not None:
+                        if time.monotonic() - cancelled_at < 60.0:
+                            raise RPCError(
+                                409,
+                                f"Group {gid_str!r} was cancelled; rejecting late /reset.",
+                            )
+                        self._cancelled_groups.pop(gid_str, None)
                 existing = self._leases.get(lease_id)
                 if existing is not None:
                     if slot_id is not None and existing.slot_ids != [slot_id]:
@@ -2213,11 +2237,21 @@ class EnvServer:
 
     async def _handle_cancel_group(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        group_id = str(body.get("group_id") or "")
+        raw_gid = body.get("group_id")
+        if raw_gid is None or str(raw_gid) == "":
+            return {"cancelled": 0}
+        group_id = str(raw_gid)
         assert self._lease_lock is not None
         cancelled = 0
         cancel_work: list[_SlotTeardown] = []
         async with self._lease_lock:
+            now = time.monotonic()
+            self._cancelled_groups[group_id] = now
+            if len(self._cancelled_groups) > 4096:
+                cutoff = now - 60.0
+                self._cancelled_groups = {
+                    k: v for k, v in self._cancelled_groups.items() if v > cutoff
+                }
             matching = [
                 lid for lid, rec in self._leases.items() if rec.group_id == group_id
             ]
@@ -2538,6 +2572,7 @@ class EnvServer:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(workers.shutdown)
 
+        close_work: list[_SlotTeardown] = []
         for slot in self._slots:
             td = self._detach_slot_locked(
                 slot,
@@ -2546,7 +2581,9 @@ class EnvServer:
                 allow_recycle=False,
             )
             if td is not None:
-                await self._run_slot_teardown(td)
+                close_work.append(td)
+        if close_work:
+            await self._finalize_detached_slots(close_work)
         while self._pending_teardowns:
             await asyncio.gather(*list(self._pending_teardowns), return_exceptions=True)
         for slot in self._slots:

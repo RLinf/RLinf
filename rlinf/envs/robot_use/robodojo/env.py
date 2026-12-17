@@ -64,6 +64,7 @@ class _SharedPoolEntry:
     pool: RoboDojoGroupCohortPool
     refcount: int = 0
     start_lock: Optional[asyncio.Lock] = None
+    start_task: Optional[asyncio.Task[None]] = None
 
 
 class _SharedCohortPoolRegistry:
@@ -201,6 +202,7 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._pool = entry.pool
             self._owns_registry_ref = True
             self._start_lock = None
+            self._start_task: Optional[asyncio.Task[None]] = None
         self._active_session_id: Optional[str] = None
         self._release_generation: int = 0
         self._closed = False
@@ -213,16 +215,19 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         if self._pool._started:
             return
         if self._shared_entry is not None:
-            if self._shared_entry.start_lock is None:
-                self._shared_entry.start_lock = asyncio.Lock()
-            lock = self._shared_entry.start_lock
+            entry = self._shared_entry
+            if entry.start_task is None or (
+                entry.start_task.done() and not self._pool._started
+            ):
+                entry.start_task = asyncio.create_task(self._pool.start())
+            task = entry.start_task
         else:
-            if self._start_lock is None:
-                self._start_lock = asyncio.Lock()
-            lock = self._start_lock
-        async with lock:
-            if not self._pool._started:
-                await self._pool.start()
+            if self._start_task is None or (
+                self._start_task.done() and not self._pool._started
+            ):
+                self._start_task = asyncio.create_task(self._pool.start())
+            task = self._start_task
+        await asyncio.shield(task)
 
     async def reset(
         self,
@@ -243,7 +248,11 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         sid = str(episode_spec.get("session_id") or f"rd-{uuid4().hex[:12]}")
         self._active_session_id = sid
         try:
-            raw = await self._pool.open_session(sid, episode_spec)
+            raw = await self._pool.open_session(
+                sid,
+                episode_spec,
+                cancelled_fn=lambda: self._release_generation != gen,
+            )
         except BaseException:
             if self._active_session_id == sid:
                 self._active_session_id = None
