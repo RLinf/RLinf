@@ -201,6 +201,7 @@ class EnvClient(Generic[EnvT]):
         self._methods: frozenset[str] = methods if methods is not None else frozenset()
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._bound_url: str | None = bound_url
+        self._pending_reset_url: str | None = None
         self._local_slot_id: int | None = local_slot_id
         self._assigned_slot_id: int | None = local_slot_id
         self._lease_active: bool = lease_active
@@ -522,10 +523,15 @@ class EnvClient(Generic[EnvT]):
     async def _heartbeat_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(self._heartbeat_interval_s)
-            if self._closed or not self._lease_active or self._bound_url is None:
+            if self._closed:
+                continue
+            target_url = (
+                self._bound_url if self._lease_active else self._pending_reset_url
+            )
+            if target_url is None:
                 continue
             with contextlib.suppress(Exception):
-                http = self._get_http_client(self._bound_url)
+                http = self._get_http_client(target_url)
                 await http.post(
                     "/heartbeat",
                     {"lease_id": self._lease_id},
@@ -730,19 +736,29 @@ class EnvClient(Generic[EnvT]):
         last_409: RPCError | None = None
         reply: dict[str, Any] | None = None
         chosen_url = candidates[0]
-        for idx, target_url in enumerate(candidates):
-            http = self._get_http_client(target_url)
-            try:
-                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
-                chosen_url = target_url
-                break
-            except RPCError as exc:
-                if exc.status == STOPPED_HTTP_STATUS:
-                    raise KeyboardInterrupt(str(exc)) from None
-                if exc.status == 409 and idx + 1 < len(candidates):
-                    last_409 = exc
-                    continue
-                raise
+        try:
+            for idx, target_url in enumerate(candidates):
+                http = self._get_http_client(target_url)
+                # Keep the pending lease alive during slow resets (e.g. cold
+                # simulator boot or queued cohort acquisition) while still
+                # allowing the server to reap crashed/silent clients.
+                self._pending_reset_url = target_url
+                self._ensure_heartbeat_running()
+                try:
+                    reply = await http.post(
+                        "/reset", payload, timeout_s=self._timeout_s
+                    )
+                    chosen_url = target_url
+                    break
+                except RPCError as exc:
+                    if exc.status == STOPPED_HTTP_STATUS:
+                        raise KeyboardInterrupt(str(exc)) from None
+                    if exc.status == 409 and idx + 1 < len(candidates):
+                        last_409 = exc
+                        continue
+                    raise
+        finally:
+            self._pending_reset_url = None
         if reply is None:
             assert last_409 is not None
             raise last_409
