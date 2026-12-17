@@ -13,18 +13,51 @@
 # limitations under the License.
 
 import copy
+import functools
 import os
 
 # Ensure MW envs only register once
-from typing import Optional, Union
+from typing import Any, Callable, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.calvin import CalvinBenchmark, make_env
-from rlinf.envs.sim.calvin.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+
+
+class _CalvinWorkerEnv:
+    """Single CALVIN simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    def __init__(self, env_fn: Callable[[], Any]) -> None:
+        self.env = env_fn()
+
+    def step(self, action: Any) -> Any:
+        return self.env.step(action)
+
+    def reset(
+        self,
+        robot_obs: Optional[np.ndarray] = None,
+        scene_obs: Optional[np.ndarray] = None,
+    ) -> Any:
+        if robot_obs is not None and scene_obs is not None:
+            return self.env.reset(robot_obs=robot_obs, scene_obs=scene_obs)
+        return self.env.reset()
+
+    def get_obs(self) -> Any:
+        return self.env.get_obs()
+
+    def get_info(self) -> Any:
+        return self.env.get_info()
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        self.env.close()
+        self.env = make_env(**params) if params else make_env()
+
+    def close(self) -> None:
+        self.env.close()
 
 
 class CalvinEnv(gym.Env):
@@ -69,7 +102,9 @@ class CalvinEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self.get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns)
+        self.env = ProcessEnvGroup(
+            [functools.partial(_CalvinWorkerEnv, fn) for fn in env_fns]
+        )
 
     def get_env_fns(self):
         env_fn_params = self.get_env_fn_params()
@@ -206,7 +241,7 @@ class CalvinEnv(gym.Env):
             task = self.task_sequence[i][0]
             self.current_task[i] = task
             self.current_task_idx[i] = 0
-            self.previous_info[i] = self.env.get_info(id=i)[0]
+            self.previous_info[i] = self.env[i].get_info()
             self.task_descriptions[i] = self.task_suite.get_task_descriptions(task)
 
     @property
@@ -309,10 +344,12 @@ class CalvinEnv(gym.Env):
 
         if reconfig_env_idx:
             env_fn_params = self.get_env_fn_params(reconfig_env_idx)
-            self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
+            self.env.on(reconfig_env_idx).reconfigure(per_env(env_fn_params))
         init_state = self._get_reset_states(env_idx=env_idx)
         robot_obs, scene_obs = self.task_suite.get_obs_for_initial_condition(init_state)
-        self.env.reset(id=env_idx, robot_obs=robot_obs, scene_obs=scene_obs)
+        self.env.on(env_idx).reset(
+            robot_obs=per_env(robot_obs), scene_obs=per_env(scene_obs)
+        )
         self._get_task_info(env_idx)
 
     def reset(
@@ -348,7 +385,9 @@ class CalvinEnv(gym.Env):
             actions = actions.detach().cpu().numpy()
 
         self._elapsed_steps += 1
-        raw_obs, _, _, info_lists = self.env.step(actions)
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         subtask_success = self._check_subtask_success(info_lists)
         self._reset_current_task(subtask_success, info_lists)
         infos = list_of_dict_to_dict_of_list(info_lists)
@@ -484,3 +523,6 @@ class CalvinEnv(gym.Env):
                     )
                 else:
                     self.current_task_idx[env_id] = 5
+
+    def close(self):
+        self.env.close()

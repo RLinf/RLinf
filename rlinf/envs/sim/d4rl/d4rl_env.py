@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import copy
+import functools
+import inspect
 import time
 from typing import Any, Optional, Union
 
@@ -21,9 +23,85 @@ import gym
 import numpy as np
 import torch
 
-from rlinf.envs.venv.venv import DummyVectorEnv, SubprocVectorEnv
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 
 __all__ = ["D4RLEnv"]
+
+
+class _D4RLWorkerEnv:
+    """Single D4RL gym instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    def __init__(self, task_name: str, render_mode: str | None) -> None:
+        if render_mode is not None:
+            try:
+                self.env = gym.make(task_name, render_mode=render_mode)
+            except TypeError:
+                # Older gym may not accept render_mode in make().
+                self.env = gym.make(task_name)
+        else:
+            self.env = gym.make(task_name)
+        self._reset_accepts_seed = (
+            "seed" in inspect.signature(self.env.reset).parameters
+        )
+
+    def seed(self, seed: int) -> Any:
+        seed_fn = getattr(self.env, "seed", None)
+        if callable(seed_fn):
+            return seed_fn(seed)
+        if self._reset_accepts_seed:
+            self.env.reset(seed=seed)
+        return None
+
+    def reset(self, seed: int | None = None) -> np.ndarray:
+        if seed is not None:
+            if self._reset_accepts_seed:
+                reset_out = self.env.reset(seed=seed)
+            else:
+                seed_fn = getattr(self.env, "seed", None)
+                if callable(seed_fn):
+                    seed_fn(seed)
+                reset_out = self.env.reset()
+        else:
+            reset_out = self.env.reset()
+        obs = reset_out[0] if isinstance(reset_out, tuple) else reset_out
+        return np.asarray(obs, dtype=np.float32)
+
+    def step(self, action: Any) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
+        step_out = self.env.step(action)
+        if len(step_out) == 5:
+            obs, reward, terminated, truncated, info = step_out
+            return (
+                np.asarray(obs, dtype=np.float32),
+                float(reward),
+                bool(terminated),
+                bool(truncated),
+                dict(info) if isinstance(info, dict) else {},
+            )
+        if len(step_out) == 4:
+            obs, reward, done, info = step_out
+            info_dict = dict(info) if isinstance(info, dict) else {}
+            truncated = bool(info_dict.get("TimeLimit.truncated", False))
+            terminated = bool(done) and not truncated
+            return (
+                np.asarray(obs, dtype=np.float32),
+                float(reward),
+                terminated,
+                truncated,
+                info_dict,
+            )
+        raise RuntimeError(f"Unexpected step output length: {len(step_out)}")
+
+    def render(self, **kwargs: Any) -> Any:
+        render_fn = getattr(self.env, "render", None)
+        if not callable(render_fn):
+            return None
+        try:
+            return render_fn(**kwargs)
+        except TypeError:
+            return render_fn()
+
+    def close(self) -> None:
+        self.env.close()
 
 
 def _cfg_get(cfg: Any, key: str, default: Any) -> Any:
@@ -114,22 +192,13 @@ class D4RLEnv(gym.Env):
         self._save_video = _save_video
         _task_name = self.task_name
 
-        def _make_env() -> gym.Env:
-            if _render_mode is not None:
-                try:
-                    return gym.make(_task_name, render_mode=_render_mode)
-                except TypeError:
-                    # Older gym may not accept render_mode in make().
-                    return gym.make(_task_name)
-            return gym.make(_task_name)
-
-        env_fns = [_make_env for _ in range(self.num_envs)]
-        if self.use_subproc_vector_env:
-            self.env = SubprocVectorEnv(env_fns)
-        else:
-            self.env = DummyVectorEnv(env_fns)
+        env_fns = [
+            functools.partial(_D4RLWorkerEnv, _task_name, _render_mode)
+            for _ in range(self.num_envs)
+        ]
+        self.env = ProcessEnvGroup(env_fns, in_process=not self.use_subproc_vector_env)
         self._seed_list = [self.seed + i for i in range(self.num_envs)]
-        self.env.seed(self._seed_list)
+        self.env.seed(per_env(self._seed_list))
         self._generator = np.random.default_rng(seed=self.seed)
         self.start_idx = 0
         self._score_env = self._build_score_env(self.task_name)
@@ -281,63 +350,26 @@ class D4RLEnv(gym.Env):
         env_idx = np.asarray(env_idx, dtype=np.int64)
 
         if reset_state_ids is None:
-            reset_out = self.env.reset(id=env_idx)
-            if isinstance(reset_out, tuple):
-                obs = reset_out[0]
-            else:
-                obs = reset_out
-            return np.asarray(obs, dtype=np.float32)
+            obs_list = self.env.on(env_idx).reset()
+            return np.asarray(obs_list, dtype=np.float32)
 
         if len(reset_state_ids) != len(env_idx):
             raise ValueError("reset_state_ids and env_idx length mismatch.")
 
-        obs_chunks: list[np.ndarray] = []
-        for idx, state_id in zip(env_idx, reset_state_ids):
-            try:
-                reset_out = self.env.reset(
-                    id=[int(idx)], seed=int(self.seed + int(state_id))
-                )
-            except TypeError as exc:
-                # Old Gym Mujoco reset does not accept `seed` kwarg.
-                if "unexpected keyword argument 'seed'" not in str(exc):
-                    raise
-                reset_out = self.env.reset(id=[int(idx)])
-            if isinstance(reset_out, tuple):
-                obs = reset_out[0]
-            else:
-                obs = reset_out
-            obs_chunks.append(np.asarray(obs, dtype=np.float32))
-        return np.concatenate(obs_chunks, axis=0)
+        seeds = [int(self.seed + int(state_id)) for state_id in reset_state_ids]
+        obs_list = self.env.on(env_idx).reset(seed=per_env(seeds))
+        return np.asarray(obs_list, dtype=np.float32)
 
     def _vector_step(
         self, actions: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
-        step_out = self.env.step(actions)
-        if len(step_out) == 5:
-            obs, rewards, terminations, truncations, infos = step_out
-            terminations = np.asarray(terminations, dtype=bool)
-            truncations = np.asarray(truncations, dtype=bool)
-        elif len(step_out) == 4:
-            obs, rewards, dones, infos = step_out
-            dones = np.asarray(dones, dtype=bool)
-            info_list = _to_info_list(infos, self.num_envs)
-            truncations = np.asarray(
-                [bool(info.get("TimeLimit.truncated", False)) for info in info_list],
-                dtype=bool,
-            )
-            terminations = np.logical_and(dones, np.logical_not(truncations))
-            infos = info_list
-        else:
-            raise RuntimeError(f"Unexpected step output length: {len(step_out)}")
-
-        info_list = _to_info_list(infos, self.num_envs)
-        return (
-            np.asarray(obs, dtype=np.float32),
-            np.asarray(rewards, dtype=np.float32),
-            terminations,
-            truncations,
-            info_list,
-        )
+        step_results = self.env.step(per_env(actions))
+        obs = np.asarray([r[0] for r in step_results], dtype=np.float32)
+        rewards = np.asarray([r[1] for r in step_results], dtype=np.float32)
+        terminations = np.asarray([r[2] for r in step_results], dtype=bool)
+        truncations = np.asarray([r[3] for r in step_results], dtype=bool)
+        info_list = _to_info_list([r[4] for r in step_results], self.num_envs)
+        return obs, rewards, terminations, truncations, info_list
 
     def _sample_reset_state_ids(self, env_idx: np.ndarray) -> np.ndarray:
         if self.use_fixed_reset_state_ids:

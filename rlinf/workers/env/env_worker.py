@@ -37,9 +37,9 @@ from rlinf.data.schema.embodied_types import (
     TrajectoryKey,
     TrajectorySource,
 )
-from rlinf.envs import EnvClient, ShardConfig, SupportedEnvType, SyncEnvClient
+from rlinf.envs import EnvClient, ShardConfig, SyncEnvClient
 from rlinf.envs.action_utils import prepare_actions
-from rlinf.envs.layout import EnvAssignment, EnvLayout, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvAssignment, EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
@@ -60,14 +60,6 @@ class EnvWorker(Worker):
     reward models or wrappers, and streams observations and transitions over
     channels.
     """
-
-    @classmethod
-    def python_interpreter_for_rank(
-        cls, rank: int, world_size: int, cfg: DictConfig, *args, **kwargs
-    ) -> str | None:
-        """Start this rank in the interpreter of the simulator it hosts."""
-        del args, kwargs
-        return resolve_env_worker_interpreter(cfg, rank, world_size)
 
     # Class-level default so the observation send path is safe even when the
     # instance is built without running ``__init__`` (e.g. ``object.__new__`` in
@@ -358,10 +350,7 @@ class EnvWorker(Worker):
         from rlinf.envs import EnvRegistry
 
         env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
-        if (
-            EnvRegistry.resolve_supported_env_type(env_cfg.env_type, env_dir=env_dir)
-            is not SupportedEnvType.REAL
-        ):
+        if not EnvRegistry.get(env_cfg.env_type, env_dir=env_dir).physical:
             return
 
         reward_placements = self._component_placement.get_strategy(
@@ -551,6 +540,8 @@ class EnvWorker(Worker):
                     warm_size=warm_size,
                     compression=compression,
                     device=worker_device,
+                    # Match direct-call semantics: real-robot resets and heavy simulators can exceed 120s.
+                    timeout_s=None,
                     shard=ShardConfig(
                         seed_offset=base_seed_offset,
                         total_num_processes=expected_total_stages,

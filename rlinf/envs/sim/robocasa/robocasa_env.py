@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
+import functools
 from typing import Optional, Union
 
 import gymnasium as gym
@@ -19,12 +20,13 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.robocasa.utils import (
     OBS_KEY_CAMERA_NAME_MAPPING,
     OBS_KEY_ROBOCASA_IMAGE_MAPPING,
+    RobocasaWorkerEnv,
     get_image_space,
 )
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     to_tensor,
@@ -121,8 +123,10 @@ class RobocasaEnv(gym.Env):
         # Create environment factory functions for subprocess isolation
         env_fns = self.get_env_fns()
 
-        # Use subprocess vector environment to avoid OpenGL context sharing
-        self.env = RobocasaSubprocEnv(env_fns)
+        # Use subprocess isolation to avoid OpenGL context sharing
+        self.env = ProcessEnvGroup(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns]
+        )
 
     def get_env_fns(self):
         """Create environment factory functions for each parallel environment."""
@@ -351,9 +355,9 @@ class RobocasaEnv(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        # Reset using vectorized environment (subprocess isolation avoids OpenGL issues)
-        # Use libero's SubprocVectorEnv reset interface
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         obs = self._wrap_obs(raw_obs, info_list)
         self._reset_metrics(env_idx)
@@ -383,9 +387,10 @@ class RobocasaEnv(gym.Env):
 
         self._elapsed_steps += 1
 
-        # Use vectorized environment step (subprocess isolation avoids OpenGL issues)
         # Robosuite returns 4 values: (obs, reward, done, info)
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         infos = list_of_dict_to_dict_of_list(info_lists)
 
         # Extract success from infos

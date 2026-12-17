@@ -111,7 +111,7 @@ class EnvClient(Generic[EnvT]):
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: Any = None,
-        timeout_s: float = 120.0,
+        timeout_s: float | None = 120.0,
         heartbeat_interval_s: float = 15.0,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
@@ -159,7 +159,7 @@ class EnvClient(Generic[EnvT]):
         transport: TransportMode,
         compression: CompressionCodec,
         device: Any,
-        timeout_s: float,
+        timeout_s: float | None,
         heartbeat_interval_s: float,
         managed_server: EnvServer | None,
         shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] | None,
@@ -181,7 +181,9 @@ class EnvClient(Generic[EnvT]):
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
-        self._timeout_s = float(timeout_s)
+        self._timeout_s: float | None = (
+            float(timeout_s) if timeout_s is not None else None
+        )
         self._heartbeat_interval_s = float(heartbeat_interval_s)
 
         self._managed_server: EnvServer | None = managed_server
@@ -219,7 +221,7 @@ class EnvClient(Generic[EnvT]):
         transport: TransportMode,
         compression: CompressionCodec,
         device: Any,
-        timeout_s: float,
+        timeout_s: float | None,
     ) -> EnvClient[Any]:
         inst = cls.__new__(cls)
         inst._init_state(
@@ -301,7 +303,7 @@ class EnvClient(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float = 120.0,
+        timeout_s: float | None = 120.0,
     ) -> EnvClient[Any]:
         """Create an :class:`EnvClient` backed by a managed :class:`EnvServer`.
 
@@ -429,6 +431,9 @@ class EnvClient(Generic[EnvT]):
     def is_start(self, value: bool) -> None:
         self._pending_is_start = bool(value)
 
+    def _bounded_timeout(self, cap_s: float) -> float:
+        return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
+
     def _get_http_client(self, url: str) -> HTTPClient | _InProcessHTTPClient:
         normalized = url.rstrip("/")
         client = self._shared_clients.get(normalized)
@@ -447,7 +452,9 @@ class EnvClient(Generic[EnvT]):
                     transport=self._transport,
                     compression=self._compression,
                     device=self._device,
-                    timeout_s=self._timeout_s,
+                    timeout_s=(
+                        self._timeout_s if self._timeout_s is not None else 120.0
+                    ),
                 )
             self._shared_clients[normalized] = client
         return client
@@ -528,7 +535,7 @@ class EnvClient(Generic[EnvT]):
                 await http.post(
                     "/heartbeat",
                     {"lease_id": self._lease_id},
-                    timeout_s=min(5.0, self._timeout_s),
+                    timeout_s=self._bounded_timeout(5.0),
                 )
 
     async def connect(
@@ -816,7 +823,13 @@ class EnvClient(Generic[EnvT]):
         if env is not None:
             payload["env"] = dict(env)
         reply = await self._require_target_http().post(
-            "/exec", payload, timeout_s=max(self._timeout_s, timeout_s + 10.0)
+            "/exec",
+            payload,
+            timeout_s=(
+                None
+                if self._timeout_s is None
+                else max(self._timeout_s, timeout_s + 10.0)
+            ),
         )
         return ExecResult.from_dict(reply)
 
@@ -996,7 +1009,7 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_slot_id is not None:
             payload["slot_id"] = self._local_slot_id
-        timeout = aiohttp.ClientTimeout(total=min(10.0, self._timeout_s))
+        timeout = aiohttp.ClientTimeout(total=self._bounded_timeout(10.0))
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(f"{target_url}/stop", json=payload) as resp:
                 data = await resp.json()
@@ -1069,7 +1082,7 @@ class EnvClient(Generic[EnvT]):
         reply = await http.post(
             "/release",
             {"lease_id": self._lease_id},
-            timeout_s=min(5.0, self._timeout_s),
+            timeout_s=self._bounded_timeout(5.0),
         )
         return int(reply.get("released", 0))
 

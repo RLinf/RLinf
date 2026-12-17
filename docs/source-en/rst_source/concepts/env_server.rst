@@ -80,6 +80,10 @@ Agentic tasks and isolated simulators run inside a ``Sandbox`` subclass that mov
      - L0
      - Embodied simulators, trusted Python envs
      - Isolated ``--dir`` virtual environment and workspace directory
+   * - ``ProcessSandbox``
+     - L0
+     - Multi-process simulators, GPU offload via process respawn
+     - Subprocess worker group with scatter/gather RPC and state-snapshot respawn
    * - ``NonoSandbox``
      - L1
      - Code execution and shell tasks

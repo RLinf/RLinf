@@ -28,6 +28,7 @@ from .base import (
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
 from .nono import NonoSandbox
+from .process import ProcessEnvGroup, ProcessSandbox, per_env
 from .registry import SandboxRegistry, load_env_extension_modules
 from .venv import VenvSandbox
 
@@ -41,10 +42,13 @@ __all__ = [
     "LeaseSpec",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
+    "ProcessEnvGroup",
     "ProcessGroupMixin",
+    "ProcessSandbox",
     "Sandbox",
     "SandboxCapabilities",
     "SandboxRegistry",
     "VenvSandbox",
     "load_env_extension_modules",
+    "per_env",
 ]

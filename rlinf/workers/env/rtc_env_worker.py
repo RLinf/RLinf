@@ -33,7 +33,6 @@ from rlinf.data.schema.embodied_types import (
     RTCActionResponse,
     RTCRequest,
 )
-from rlinf.envs import SupportedEnvType
 from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.layout import EnvLayout
 from rlinf.scheduler import Channel
@@ -88,10 +87,7 @@ class RTCEnvWorker(EnvWorker):
         inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
 
-        if (
-            EnvRegistry.resolve_supported_env_type(env_type, env_dir=env_dir)
-            is SupportedEnvType.REAL
-        ):
+        if EnvRegistry.get(env_type, env_dir=env_dir).physical:
             assert chunk_pause_seconds == 0.0, (
                 f"RTC real-world evaluation: chunk_pause_seconds must be 0.0 "
                 f"(real robot has real execution time), got {chunk_pause_seconds}."

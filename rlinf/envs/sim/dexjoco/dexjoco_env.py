@@ -22,13 +22,13 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.dexjoco.utils import TASK_STEP_LIMITS
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     to_tensor,
     valid_action_mask_from_counts,
 )
-from rlinf.envs.venv import SubprocVectorEnv
 from rlinf.utils.logging import get_logger
 
 
@@ -105,6 +105,10 @@ class DexJoCoTaskEnv(gym.Wrapper):
         info = {"success": success}
         transformed_obs = self._extract_image_and_state(obs, self._render_now)
         return transformed_obs, reward, terminated, truncated, info
+
+    def set_render_countdown(self, value: int) -> None:
+        """Control how many steps remain before the next full camera render."""
+        self.env.unwrapped.render_countdown = value
 
     def _render_cached(self) -> list[np.ndarray]:
         if self._render_now or self._frames is None:
@@ -192,7 +196,7 @@ class DexJoCoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = SubprocVectorEnv(env_fns)
+        self.env = ProcessEnvGroup(env_fns)
 
     def get_env_fns(self):
         init_params = OmegaConf.to_container(self.cfg.init_params, resolve=True)
@@ -312,7 +316,11 @@ class DexJoCoEnv(gym.Env):
             num_reset_states = len(env_idx)
             reset_state_ids = self._get_random_reset_state_ids(num_reset_states)
 
-        raw_obs, info_lists = self.env.reset(id=env_idx, seed=reset_state_ids.tolist())
+        reset_results = self.env.on(env_idx).reset(
+            seed=per_env(reset_state_ids.tolist())
+        )
+        raw_obs = [r[0] for r in reset_results]
+        info_lists = [r[1] for r in reset_results]
         for i, idx in enumerate(env_idx):
             self.current_raw_obs[idx] = raw_obs[i]
             self.current_info_list[idx] = info_lists[i]
@@ -338,10 +346,13 @@ class DexJoCoEnv(gym.Env):
             truncating = active[
                 self._elapsed_steps[active] + 1 >= self.cfg.max_episode_steps
             ]
-            self.env.set_env_attr("render_countdown", 1, id=truncating)
-            raw_obs, reward, terminated, truncated, info_lists = self.env.step(
-                actions[active], id=active
-            )
+            self.env.on(truncating).set_render_countdown(1)
+            step_results = self.env.on(active).step(per_env(actions[active]))
+            raw_obs = [r[0] for r in step_results]
+            reward = np.asarray([r[1] for r in step_results])
+            terminated = np.asarray([r[2] for r in step_results], dtype=bool)
+            truncated = np.asarray([r[3] for r in step_results], dtype=bool)
+            info_lists = [r[4] for r in step_results]
             for i, idx in enumerate(active):
                 # Reuse cached frames between image refreshes.
                 self.current_raw_obs[idx] = {**self.current_raw_obs[idx], **raw_obs[i]}
@@ -388,7 +399,7 @@ class DexJoCoEnv(gym.Env):
         if not self.video_cfg.save_video and not self.cfg.get(
             "data_collection", {}
         ).get("enabled", False):
-            self.env.set_env_attr("render_countdown", chunk_size)
+            self.env.set_render_countdown(chunk_size)
         obs_list = []
         infos_list = []
 

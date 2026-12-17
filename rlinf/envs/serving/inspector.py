@@ -409,6 +409,8 @@ class _EnvInspector:
         try:
             from omegaconf import OmegaConf
 
+            if OmegaConf.is_config(value):
+                return value
             return OmegaConf.create(dict(value))
         except ImportError:
             return dict(value)

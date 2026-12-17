@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -29,6 +31,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 from omegaconf import DictConfig, OmegaConf
@@ -3255,3 +3258,487 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
                 await b0.close()
 
     asyncio.run(_run_async())
+
+
+def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
+    import rlinf.envs as envs_module
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    class _SlowResetEnv(Env):
+        def reset(self, *, seed=None, options=None):
+            del options
+            time.sleep(0.08)
+            return {"seed": seed}, {}
+
+        def step(self, action):
+            return {"action": action}, 1.0, False, False, {}
+
+        def request_stop(self) -> None:
+            return None
+
+    async def _run_timeout_checks():
+        # Bounded timeout rejects a slow reset.
+        async with EnvClient.launch(_SlowResetEnv, timeout_s=0.02) as bounded:
+            with pytest.raises(TimeoutError):
+                await bounded.reset(seed=1)
+
+        # Unbounded timeout_s=None completes reset/step/stop/release without TypeError.
+        async with EnvClient.launch(_SlowResetEnv, timeout_s=None) as unbounded:
+            obs, _ = await unbounded.reset(seed=7)
+            assert obs == {"seed": 7}
+            obs2, reward, *_ = await unbounded.step("go")
+            assert obs2 == {"action": "go"} and reward == 1.0
+            assert await unbounded.stop() == 1
+            assert await unbounded.release() == 1
+
+        # Network client with timeout_s=None also supports reset/step/release.
+        async with EnvServer(_SlowResetEnv, num_envs=1) as srv:
+            async with srv.client(timeout_s=None) as net_client:
+                obs, _ = await net_client.reset(seed=9)
+                assert obs == {"seed": 9}
+                assert await net_client.release() == 1
+
+    asyncio.run(_run_timeout_checks())
+
+    # EnvWorker local launch disables the 120s request cutoff to match direct calls.
+    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+    train_cfg = OmegaConf.create(
+        {
+            "env_type": "maniskill",
+            "total_num_envs": 2,
+            "max_steps_per_rollout_epoch": 2,
+            "max_episode_steps": 2,
+            "auto_reset": True,
+            "ignore_terminations": False,
+            "video_cfg": {"save_video": False},
+        }
+    )
+    worker = object.__new__(EnvWorker)
+    worker.cfg = OmegaConf.create({"env": {"train": train_cfg}})
+    worker.stage_num = 1
+    worker._rank = 0
+    worker._worker_info = None
+    worker.env_list = []
+    worker.eval_env_list = []
+    worker.torch_platform = None
+    worker.train_assignment = EnvLayout(train_cfg, 1, "env.train").assign(0)
+    worker.env_list = worker._setup_env_and_wrappers(
+        worker.train_assignment,
+        num_envs_per_stage=2,
+        insert_delay=False,
+        split="train",
+    )
+    try:
+        assert worker.env_list[0].async_client._timeout_s is None
+        obs, _ = worker.env_list[0].reset()
+        assert obs["states"].shape == (2, 4)
+    finally:
+        worker._close_env_clients()
+
+    # _EnvInspector.to_cfg_obj keeps attached DictConfigs bound to root interpolations
+    # while still converting plain dicts into DictConfig.
+    root_cfg = OmegaConf.create(
+        {
+            "runner": {"logger": {"log_path": "/tmp/rlinf-run"}},
+            "env": {
+                "train": {
+                    "video_cfg": {
+                        "save_video": True,
+                        "video_base_dir": "${runner.logger.log_path}/video",
+                        "nested": {"out": "${runner.logger.log_path}/nested"},
+                    }
+                }
+            },
+        }
+    )
+    preserved = _EnvInspector.to_cfg_obj(root_cfg.env.train.video_cfg)
+    assert preserved is root_cfg.env.train.video_cfg
+    assert preserved.video_base_dir == "/tmp/rlinf-run/video"
+    assert preserved.nested.out == "/tmp/rlinf-run/nested"
+
+    wrapped_plain = _EnvInspector.to_cfg_obj({"save_video": False, "fps": 15})
+    assert OmegaConf.is_config(wrapped_plain)
+    assert wrapped_plain.fps == 15
+
+
+class _StatefulProcessEnv(Env):
+    """Real single-instance env supporting state snapshot/restore for ProcessEnvGroup tests."""
+
+    def __init__(self, slot: int = 0) -> None:
+        self.slot = slot
+        self.pos = slot * 10
+        self.flag = True
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        if seed is not None:
+            self.pos = int(seed)
+        else:
+            self.pos = self.slot * 10
+        tag = (options or {}).get("tag", "default")
+        return {"vec": np.array([self.pos, self.slot], dtype=np.float32)}, {"tag": tag}
+
+    def step(self, action: Any):
+        delta = int(action)
+        self.pos += delta
+        return (
+            {"vec": np.array([self.pos, self.slot], dtype=np.float32)},
+            float(delta),
+            self.pos >= 100,
+            False,
+            {"slot": self.slot, "pid": os.getpid()},
+        )
+
+    def set_flag(self, enabled: bool) -> bool:
+        self.flag = bool(enabled)
+        return self.flag
+
+    def add_pair(self, base: int, delta: int) -> int:
+        self.pos += base + delta
+        return self.pos
+
+    def sleep_and_pid(self, delay: float) -> int:
+        time.sleep(delay)
+        return os.getpid()
+
+    def apply_fn(self, fn) -> int:
+        self.pos = int(fn(self.pos))
+        return self.pos
+
+    def maybe_fail(self, fail_slot: int) -> int:
+        if self.slot == fail_slot:
+            raise ValueError(f"boom on slot {self.slot}")
+        return self.pos
+
+    def make_tensor_payload(self, use_cuda: bool = False) -> dict[str, Any]:
+        cpu_t = torch.arange(4, dtype=torch.float32) + float(self.pos)
+        cpu_t.share_memory_()
+        out: dict[str, Any] = {"cpu": cpu_t}
+        if use_cuda and torch.cuda.is_available():
+            out["cuda"] = torch.arange(4, dtype=torch.float32, device="cuda") + float(
+                self.pos
+            )
+        return out
+
+    def get_state(self) -> bytes:
+        return json.dumps(
+            {"slot": self.slot, "pos": self.pos, "flag": self.flag}
+        ).encode()
+
+    def load_state(self, state: bytes) -> None:
+        data = json.loads(state.decode())
+        self.slot = int(data["slot"])
+        self.pos = int(data["pos"])
+        self.flag = bool(data["flag"])
+
+
+@pytest.mark.parametrize("in_process", [False, True])
+def test_process_env_group_broadcast_scatter_subset_indexing_and_errors(
+    in_process: bool,
+):
+    from rlinf.envs import ProcessEnvGroup, per_env
+
+    fns = [functools.partial(_StatefulProcessEnv, i) for i in range(3)]
+    with ProcessEnvGroup(fns, in_process=in_process) as group:
+        assert len(group) == 3
+        assert group.in_process is in_process
+
+        # Broadcast to all workers.
+        assert group.set_flag(False) == [False, False, False]
+
+        # Broadcast + per_env scatter simultaneously.
+        assert group.add_pair(1, per_env([10, 20, 30])) == [11, 31, 51]
+
+        # Single-worker bare return + negative index.
+        assert group[0].add_pair(0, 5) == 16
+        assert group[-1].add_pair(0, 4) == 55
+        with pytest.raises(IndexError):
+            _ = group[5]
+
+        # Subset targeting in custom order, numpy scalar/array, duplicate index, and empty.
+        assert group.on(np.array([2, 0])).add_pair(0, per_env([1, 2])) == [56, 18]
+        assert group.on(np.int64(1)).add_pair(0, 2) == [33]
+        assert group.on([0, 0]).add_pair(0, per_env([1, 2])) == [19, 21]
+        assert group.on([]).set_flag(True) == []
+
+        # Cloudpickled local closure passed via per_env().
+        closures = [lambda x, k=k: x + k for k in (100, 200, 300)]
+        assert group.apply_fn(per_env(closures)) == [121, 233, 356]
+
+        # Invalid per_env length fails before sending; pipes stay clean.
+        with pytest.raises(ValueError, match="expected 3"):
+            group.add_pair(0, per_env([1, 2]))
+
+        # Remote exception preserves exception type and keeps pipes synchronized.
+        with pytest.raises(ValueError, match="boom on slot 1"):
+            group.maybe_fail(1)
+        assert group.add_pair(0, 0) == [121, 233, 356]
+
+        # Subprocess mode executes scatter-gather in parallel across workers.
+        if not in_process:
+            t0 = time.monotonic()
+            pids = group.sleep_and_pid(0.12)
+            elapsed = time.monotonic() - t0
+            assert len(set(pids)) == 3
+            assert os.getpid() not in pids
+            assert elapsed < 0.32
+
+    assert group.is_closed
+    with pytest.raises(RuntimeError, match="closed"):
+        group.set_flag(True)
+
+
+def test_process_env_group_respawn_offload_and_tensor_ownership():
+    from rlinf.envs import ProcessEnvGroup, per_env
+
+    fns = [functools.partial(_StatefulProcessEnv, i) for i in range(2)]
+    with ProcessEnvGroup(fns, offload="process_respawn") as group:
+        pids_before = group.sleep_and_pid(0.0)
+        assert group.add_pair(0, per_env([7, 13])) == [7, 23]
+
+        # Receive CPU shared (and CUDA if available) tensors before offload.
+        use_cuda = torch.cuda.is_available()
+        tensors = group.make_tensor_payload(use_cuda=use_cuda)
+
+        # Offload saves state and terminates workers.
+        group.offload(keep_state=True)
+        assert group.is_offloaded
+        assert group.has_saved_state
+        # Detached tensors remain valid after child processes exit.
+        torch.testing.assert_close(
+            tensors[0]["cpu"], torch.tensor([7.0, 8.0, 9.0, 10.0])
+        )
+        if use_cuda:
+            torch.testing.assert_close(
+                tensors[1]["cuda"].cpu(), torch.tensor([23.0, 24.0, 25.0, 26.0])
+            )
+
+        # Explicit onload respawns fresh worker processes and restores exact state.
+        assert group.onload() is True
+        assert not group.is_offloaded
+        pids_after = group.sleep_and_pid(0.0)
+        assert set(pids_before).isdisjoint(set(pids_after))
+        assert group.add_pair(0, 0) == [7, 23]
+
+        # Auto-onload triggers transparently on any method call after offload.
+        group.offload(keep_state=True)
+        assert group.add_pair(0, 1) == [8, 24]
+        assert not group.is_offloaded
+
+        # keep_state=False drops saved state and respawns cleanly from scratch.
+        group.offload(keep_state=False)
+        assert group.onload() is False
+        assert group.add_pair(0, 0) == [0, 10]
+
+
+def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
+    from rlinf.config import parse_sandboxes_cfg
+    from rlinf.envs import (
+        BatchVectorEnv,
+        ProcessEnvGroup,
+        ProcessSandbox,
+        SandboxRegistry,
+        per_env,
+    )
+    from rlinf.envs.sim.isaaclab.isaaclab_env import _IsaacLabWorkerEnv
+    from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
+
+    # 1. ProcessSandbox registration, config round-trip, and live exec/file I/O.
+    assert SandboxRegistry.get("process") is ProcessSandbox
+    sb = ProcessSandbox(
+        start_method="spawn", offload="process_respawn", env_vars={"FOO": "bar"}
+    )
+    cfg_dict = sb.to_config()
+    assert cfg_dict["type"] == "process"
+    assert cfg_dict["offload"] == "process_respawn"
+    rebuilt = SandboxRegistry.from_config(cfg_dict)
+    assert isinstance(rebuilt, ProcessSandbox)
+    assert rebuilt.offload == "process_respawn"
+    parsed = parse_sandboxes_cfg(
+        {"sim": {"type": "process", "offload": "process_respawn"}}
+    )
+    assert isinstance(parsed["sim"], ProcessSandbox)
+
+    async def _run_process_sandbox():
+        live = sb.clone()
+        await live.start()
+        try:
+            assert await live.health()
+            await live.put_file("hello.txt", b"phase2")
+            assert await live.get_file("hello.txt") == b"phase2"
+            res = await live.exec("cat hello.txt && printf :$FOO")
+            assert res.exit_code == 0 and res.stdout == "phase2:bar"
+        finally:
+            await live.close()
+
+    asyncio.run(_run_process_sandbox())
+
+    # 2. BatchVectorEnv wraps Env × N transparently in subprocess mode with offload.
+    with BatchVectorEnv(
+        [functools.partial(_StatefulProcessEnv, i) for i in range(3)],
+        offload="process_respawn",
+    ) as vec:
+        assert vec.num_envs == 3
+        obs, info = vec.reset(seed=10, options={"tag": "init"})
+        np.testing.assert_array_equal(
+            obs["vec"], np.array([[10, 0], [11, 1], [12, 2]], dtype=np.float32)
+        )
+        assert [item["tag"] for item in info["per_env"]] == ["init", "init", "init"]
+
+        obs2, rewards, terms, truncs, _ = vec.step([1, 2, 3])
+        np.testing.assert_array_equal(
+            obs2["vec"], np.array([[11, 0], [13, 1], [15, 2]], dtype=np.float32)
+        )
+        assert rewards == [1.0, 2.0, 3.0]
+        assert terms == [False, False, False] and truncs == [False, False, False]
+
+        # Partial reset + chunk_step + offload/onload.
+        partial_obs, _ = vec.reset(seed=[50], env_ids=[1])
+        np.testing.assert_array_equal(
+            partial_obs["vec"], np.array([[50, 1]], dtype=np.float32)
+        )
+        chunk_obs, chunk_rews, _, _, _ = vec.chunk_step([[1, 2], [3, 4], [5, 6]])
+        assert len(chunk_obs) == 2
+        assert chunk_rews == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+
+        vec.offload(keep_state=True)
+        assert vec.onload() is True
+        obs3, *_ = vec.step([0, 0, 0])
+        np.testing.assert_array_equal(
+            obs3["vec"], np.array([[14, 0], [57, 1], [26, 2]], dtype=np.float32)
+        )
+
+    # 3. Migrated RobocasaWorkerEnv + _IsaacLabWorkerEnv work over real ProcessEnvGroup.
+    class _FakeRobocasaSim:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self.closed = False
+
+        def reset(self):
+            return {"tag": self.tag}
+
+        def step(self, action):
+            return {"tag": self.tag, "a": action}, 1.0, False, {}
+
+        def _check_success(self):
+            return self.tag == "reconfigured"
+
+        def get_ep_meta(self):
+            return {"lang": self.tag}
+
+        def close(self):
+            self.closed = True
+
+    with ProcessEnvGroup(
+        [
+            functools.partial(RobocasaWorkerEnv, lambda t=t: _FakeRobocasaSim(t))
+            for t in ("a", "b")
+        ]
+    ) as rc_group:
+        reset_out = rc_group.reset()
+        assert [r[1]["ep_meta"]["lang"] for r in reset_out] == ["a", "b"]
+        rc_group.on([1]).reconfigure(
+            per_env([lambda: _FakeRobocasaSim("reconfigured")])
+        )
+        step_out = rc_group.step(per_env([1, 2]))
+        assert [r[3]["success"] for r in step_out] == [False, True]
+        assert [r[3]["ep_meta"]["lang"] for r in step_out] == ["a", "reconfigured"]
+
+    class _FakeSimApp:
+        def __init__(self, log_file: str) -> None:
+            self._log_file = log_file
+
+        def close(self) -> None:
+            Path(self._log_file).write_text("sim_app_closed", encoding="utf-8")
+
+    class _FakeIsaacEnv:
+        device = torch.device("cpu")
+
+        def reset(self, seed=None, env_ids=None):
+            return {
+                "seed": seed,
+                "ids": env_ids.tolist() if env_ids is not None else None,
+            }, {}
+
+        def step(self, action):
+            return (
+                {"act": action},
+                torch.ones(2),
+                torch.zeros(2, dtype=torch.bool),
+                torch.zeros(2, dtype=torch.bool),
+                {},
+            )
+
+        def close(self) -> None:
+            return None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        marker = str(Path(tmpdir) / "closed.txt")
+        with ProcessEnvGroup(
+            [
+                functools.partial(
+                    _IsaacLabWorkerEnv, lambda: (_FakeIsaacEnv(), _FakeSimApp(marker))
+                )
+            ]
+        ) as isaac_group:
+            worker = isaac_group[0]
+            assert worker.device() == torch.device("cpu")
+            obs, _ = worker.reset(seed=7, env_ids=torch.tensor([0, 1]))
+            assert obs == {"seed": 7, "ids": [0, 1]}
+            step_obs, rew, *_ = worker.step(torch.tensor([1.0, 2.0]))
+            torch.testing.assert_close(step_obs["act"], torch.tensor([1.0, 2.0]))
+            torch.testing.assert_close(rew, torch.ones(2))
+        assert Path(marker).read_text(encoding="utf-8") == "sim_app_closed"
+
+
+def test_phase2_standalone_zero_torch_zero_ray_import():
+    repo_root = Path(__file__).resolve().parents[2]
+    script = """
+import sys
+from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessEnvGroup, ProcessSandbox, SandboxRegistry, per_env
+
+assert "torch" not in sys.modules, "torch should not be imported"
+assert "ray" not in sys.modules, "ray should not be imported"
+assert "maniskill" in EnvRegistry.list_envs()
+assert EnvRegistry.get("libero").mode == "vector"
+assert SandboxRegistry.get("process") is ProcessSandbox
+
+class TinyEnv(Env):
+    def __init__(self, base=0):
+        self.val = base
+    def reset(self, *, seed=None, options=None):
+        self.val = int(seed or 0)
+        return self.val, {}
+    def step(self, action):
+        self.val += int(action)
+        return self.val, float(action), False, False, {}
+    def get_state(self):
+        return str(self.val).encode()
+    def load_state(self, state):
+        self.val = int(state.decode())
+
+with BatchVectorEnv(TinyEnv, num_envs=2, offload="process_respawn") as vec:
+    obs, _ = vec.reset(seed=5)
+    assert obs == [5, 6]
+    obs, rew, *_ = vec.step([2, 3])
+    assert obs == [7, 9] and rew == [2.0, 3.0]
+    vec.offload(keep_state=True)
+    assert vec.onload() is True
+    obs, *_ = vec.step([1, 1])
+    assert obs == [8, 10]
+
+assert "torch" not in sys.modules, "torch must stay unloaded after BatchVectorEnv run"
+assert "ray" not in sys.modules, "ray must stay unloaded after BatchVectorEnv run"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"Standalone check failed:\n{proc.stdout}\n{proc.stderr}"
+    )

@@ -30,7 +30,6 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.data.schema.embodied_types import PolicyInput
-from rlinf.envs import SupportedEnvType
 from rlinf.envs.utils import get_env_attr
 
 
@@ -98,12 +97,13 @@ class SmoothInterveneController:
             train_env_dir = OmegaConf.select(
                 cfg, "env.train.dir", default=None
             ) or OmegaConf.select(cfg, "env.dir", default=None)
-            if (
-                EnvRegistry.resolve_supported_env_type(
+            try:
+                is_physical = EnvRegistry.get(
                     train_env_type, env_dir=train_env_dir
-                )
-                is not SupportedEnvType.REAL
-            ):
+                ).physical
+            except KeyError:
+                is_physical = False
+            if not is_physical:
                 raise ValueError(
                     "smooth_intervene requires env.train.env_type to be 'realworld'"
                 )

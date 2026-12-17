@@ -27,7 +27,7 @@ class PolarisEnv(IsaaclabBaseEnv):
     """RLinf wrapper for PolaRiS environments.
 
     The wrapper:
-    - Launches PolaRiS inside a subprocess via ``SubProcIsaacLabEnv``.
+    - Launches PolaRiS inside a subprocess via ``ProcessEnvGroup``.
     - Exposes the canonical RLinf observation dict (``main_images``,
       ``wrist_images``, ``states``, ``task_descriptions``).
     - Supports ``chunk_step``, metrics tracking, auto-reset and
@@ -63,12 +63,12 @@ class PolarisEnv(IsaaclabBaseEnv):
         """Return a factory that creates the PolaRiS env inside a subprocess.
 
         The factory is pickled and shipped to a child process by
-        ``SubProcIsaacLabEnv``.  It must:
+        ``ProcessEnvGroup``.  It must:
         1. Start the Isaac Sim ``AppLauncher``.
         2. Create a ``ManagerBasedRLSplatEnv`` wrapped inside a thin
            ``InnerPolarisEnv`` adapter that translates the standard
            ``reset(seed, env_ids)`` / ``step(actions)`` protocol used by
-           ``SubProcIsaacLabEnv._torch_worker`` into PolaRiS-specific calls.
+           ``IsaaclabBaseEnv`` into PolaRiS-specific calls.
         3. Return ``(inner_env, sim_app)``.
         """
         cfg = self.cfg
@@ -139,8 +139,8 @@ class PolarisEnv(IsaaclabBaseEnv):
 
             class _InnerPolarisEnv:
                 """Adapts PolaRiS's custom API to the protocol expected by
-                ``SubProcIsaacLabEnv._torch_worker`` (``reset`` / ``step`` /
-                ``close`` / ``device``)."""
+                ``IsaaclabBaseEnv`` (``reset`` / ``step`` / ``close`` /
+                ``device``)."""
 
                 def __init__(self, open_loop_horizon=None):
                     self.env = real_env

@@ -98,7 +98,14 @@ class EnvManifest:
         sandbox: Default sandbox type name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
             ``"container"``).
         loader: Python class/factory or ``"module.path:Attr"`` import target.
+        class_resolver: Optional config-aware resolver ``(env_cfg) -> env_cls``
+            (or ``"module.path:fn"``) when the concrete class depends on config.
         action_preparer: Optional callable or ``"module.path:fn"`` formatting policy actions.
+        config_hook: Optional config validation/derivation hook or ``"module.path:fn"``.
+        supports_offload: Whether ``enable_offload: true`` is supported for this env.
+        skip_intermediate_renders_default: Default ``skip_intermediate_renders`` value
+            for simulators that support skipping intermediate camera renders, or ``None``.
+        physical: Whether this environment controls physical hardware (real robots).
         image: OCI container image or VM artifact reference.
         command: Optional default command executed inside a sandbox.
         deps: Python dependency specifiers installed into an isolated venv.
@@ -117,7 +124,12 @@ class EnvManifest:
     mode: EnvMode = "session"
     sandbox: str = "venv"
     loader: str | Callable[..., Any] | None = None
+    class_resolver: str | Callable[[Any], Any] | None = None
     action_preparer: str | Callable[..., Any] | None = None
+    config_hook: str | Callable[..., None] | None = None
+    supports_offload: bool = True
+    skip_intermediate_renders_default: bool | None = None
+    physical: bool = False
     image: str | None = None
     command: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
@@ -155,10 +167,29 @@ class EnvManifest:
         """Import and return the Python class or factory referenced by ``loader``."""
         return self._resolve_callable_ref(self.loader, field_name="EnvManifest.loader")
 
+    def resolve_env_cls(self, env_cfg: Any = None) -> Any:
+        """Resolve the environment class or factory, using ``class_resolver`` if set."""
+        if self.class_resolver is not None:
+            resolver = self._resolve_callable_ref(
+                self.class_resolver, field_name="EnvManifest.class_resolver"
+            )
+            return resolver(env_cfg)
+        if self.loader is not None:
+            return self.resolve_loader()
+        raise NotImplementedError(
+            f"Environment {self.name!r} has neither a loader nor a class_resolver."
+        )
+
     def resolve_action_preparer(self) -> Any:
         """Import and return the callable referenced by ``action_preparer``, if set."""
         return self._resolve_callable_ref(
             self.action_preparer, field_name="EnvManifest.action_preparer"
+        )
+
+    def resolve_config_hook(self) -> Any:
+        """Import and return the config hook referenced by ``config_hook``, if set."""
+        return self._resolve_callable_ref(
+            self.config_hook, field_name="EnvManifest.config_hook"
         )
 
     @staticmethod
@@ -192,19 +223,39 @@ class EnvManifest:
         }
         if isinstance(self.loader, str):
             data["loader"] = self.loader
+        if isinstance(self.class_resolver, str):
+            data["class_resolver"] = self.class_resolver
         if isinstance(self.action_preparer, str):
             data["action_preparer"] = self.action_preparer
+        if isinstance(self.config_hook, str):
+            data["config_hook"] = self.config_hook
+        if not self.supports_offload:
+            data["supports_offload"] = False
+        if self.skip_intermediate_renders_default is not None:
+            data["skip_intermediate_renders_default"] = (
+                self.skip_intermediate_renders_default
+            )
+        if self.physical:
+            data["physical"] = True
         return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EnvManifest:
         """Build an :class:`EnvManifest` from a dictionary (e.g. parsed YAML)."""
+        raw_skip = data.get("skip_intermediate_renders_default")
         return cls(
             name=str(data["name"]),
             mode=data.get("mode", "session"),
             sandbox=str(data.get("sandbox", "venv")),
             loader=data.get("loader"),
+            class_resolver=data.get("class_resolver"),
             action_preparer=data.get("action_preparer"),
+            config_hook=data.get("config_hook"),
+            supports_offload=bool(data.get("supports_offload", True)),
+            skip_intermediate_renders_default=(
+                bool(raw_skip) if raw_skip is not None else None
+            ),
+            physical=bool(data.get("physical", False)),
             image=data.get("image"),
             command=tuple(data.get("command", ())),
             deps=tuple(data.get("deps", ())),

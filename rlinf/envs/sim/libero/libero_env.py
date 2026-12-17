@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import glob
 import importlib
 import os
@@ -30,7 +31,8 @@ import numpy as np
 import torch
 from omegaconf import DictConfig, OmegaConf
 
-from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
     distribute_reset_state_ids_round_robin,
@@ -38,10 +40,10 @@ from rlinf.envs.sim.libero.utils import (
     get_libero_image,
     get_libero_type,
     get_libero_wrist_image,
+    import_libero_module,
     quat2axisangle,
     record_completed_episode_task_stats,
 )
-from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     to_tensor,
@@ -73,6 +75,141 @@ def _repoint_libero_config(libero_module: ModuleType) -> None:
 
 
 logger = get_logger()
+
+LIBERO_CAMERA_OBS_NAMES = ("agentview_image", "robot0_eye_in_hand_image")
+
+
+def _update_subgoal_progress(env: Any) -> dict[str, float | int | bool]:
+    """Advance the ordered goals once per control step."""
+    core = env.env
+    core._check_success(inc=True)
+    completed = len(core._satisfied_subgoals)
+    total = core.get_goal_sequence_len()
+    return {
+        "strict_success": completed >= total and bool(core._check_success()),
+        "subgoals_completed": completed,
+        "subgoals_total": total,
+        "subgoal_progress": completed / total,
+        "overshot": bool(core._overshot),
+    }
+
+
+def _unwrap_robosuite_env(env: Any) -> Any:
+    rob = getattr(env, "env", env)
+    while hasattr(rob, "env"):
+        rob = rob.env
+    return rob
+
+
+class _LiberoWorkerEnv:
+    """Single LIBERO simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    def __init__(
+        self,
+        env_fn: Callable[[], gym.Env],
+        *,
+        is_libero_mem: bool = False,
+    ) -> None:
+        self.env = env_fn()
+        self.is_libero_mem = is_libero_mem
+        # Reset settling steps must not advance LIBERO-Mem subgoals.
+        self._track_subgoals = False
+
+    def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
+        env_return = self.env.step(action)
+        if self.is_libero_mem and self._track_subgoals:
+            obs, reward, _done, info = env_return
+            progress = _update_subgoal_progress(self.env)
+            return (
+                obs,
+                reward,
+                progress["strict_success"],
+                {**info, **progress},
+            )
+        return env_return
+
+    def reset(self, **kwargs: Any) -> Any:
+        self._track_subgoals = False
+        return self.env.reset(**kwargs)
+
+    def seed(self, seed: int) -> Any:
+        return self.env.seed(seed)
+
+    def set_init_state(self, state: Any) -> Any:
+        return self.env.set_init_state(state)
+
+    def get_sim_state(self) -> Any:
+        return self.env.get_sim_state()
+
+    def reconfigure(self, params: dict[str, Any]) -> None:
+        OffScreenRenderEnv = import_libero_module("envs").OffScreenRenderEnv
+        self.env.close()
+        init_params = dict(params)
+        seed = init_params.pop("seed")
+        self.env = OffScreenRenderEnv(**init_params)
+        self.env.seed(seed)
+        self._track_subgoals = False
+
+    def reset_memory_progress(self) -> None:
+        core = self.env.env
+        core.reset_subgoal_progress()
+        # LIBERO-Mem 0eee0def workaround: reset leaves the overshoot latch set.
+        core._overshot = False
+        self._track_subgoals = True
+
+    def object_state(self) -> dict[str, Any]:
+        return object_state(self.env)
+
+    def get_camera_meta(
+        self,
+        camera_name: str = "agentview",
+        height: int = 256,
+        width: int = 256,
+    ) -> dict[str, Any]:
+        from robosuite.utils import camera_utils
+
+        sim = _unwrap_robosuite_env(self.env).sim
+        h, w = int(height), int(width)
+        K = camera_utils.get_camera_intrinsic_matrix(sim, camera_name, h, w)
+        E = camera_utils.get_camera_extrinsic_matrix(sim, camera_name)
+        extent = float(sim.model.stat.extent)
+        near = float(sim.model.vis.map.znear) * extent
+        far = float(sim.model.vis.map.zfar) * extent
+        return {
+            "camera_name": camera_name,
+            "height": h,
+            "width": w,
+            "intrinsic_K": K.tolist(),
+            "extrinsic_cam2world": E.tolist(),
+            "depth_near": near,
+            "depth_far": far,
+        }
+
+    def render_camera(
+        self,
+        camera_name: str = "agentview",
+        height: int = 1024,
+        width: int = 1024,
+        depth: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+        sim = _unwrap_robosuite_env(self.env).sim
+        return sim.render(
+            width=int(width),
+            height=int(height),
+            camera_name=camera_name,
+            depth=bool(depth),
+        )
+
+    def set_camera_rendering(self, enabled: bool) -> None:
+        observables = getattr(_unwrap_robosuite_env(self.env), "_observables", None)
+        if observables is None:
+            return
+        for name in LIBERO_CAMERA_OBS_NAMES:
+            if name in observables:
+                observables[name]._enabled = enabled
+
+    def close(self) -> None:
+        self.env.close()
 
 
 def _read_bddl_language_and_goal(
@@ -246,7 +383,14 @@ class LiberoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns, is_libero_mem=self.is_libero_mem)
+        self.env = ProcessEnvGroup(
+            [
+                functools.partial(
+                    _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
+                )
+                for fn in env_fns
+            ]
+        )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
         """Return simulator constructors for the current task assignments."""
@@ -921,17 +1065,19 @@ class LiberoEnv(gym.Env):
                 reconfig_env_idx.append(env_id)
         if reconfig_env_idx:
             env_fn_params = self.get_env_fn_params(reconfig_env_idx)
-            self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
-        reset_seed = self.seed * len(env_idx)
+            self.env.on(reconfig_env_idx).reconfigure(per_env(env_fn_params))
+        base_seed = self.seed * len(env_idx)
         if self.cfg.get("art_grouped_reset", False) and not self.is_eval:
             # Saved MuJoCo states omit static fixture poses sampled by reset.
             # Match simulator seeds within each ART group, not policy noise.
-            reset_seed = [
-                reset_seed + (env_id // self.group_size) * self.group_size
+            reset_seeds = [
+                base_seed + (env_id // self.group_size) * self.group_size
                 for env_id in range(self.num_envs)
             ]
-        self.env.seed(reset_seed)
-        self.env.reset(id=env_idx)
+        else:
+            reset_seeds = [base_seed + env_id for env_id in range(self.num_envs)]
+        self.env.seed(per_env(reset_seeds))
+        self.env.on(env_idx).reset()
         variant = os.environ.get(
             "LIBERO_TYPE",
             self.cfg.get("libero_variant", "standard")
@@ -940,7 +1086,7 @@ class LiberoEnv(gym.Env):
         )
         if variant != "plus":
             init_state = self._get_reset_states(env_idx=env_idx)
-            self.env.set_init_state(init_state=init_state, id=env_idx)
+            self.env.on(env_idx).set_init_state(per_env(init_state))
 
     def reset(
         self,
@@ -976,9 +1122,8 @@ class LiberoEnv(gym.Env):
             zero_actions = np.zeros((len(env_idx), 7))
             if self.cfg.reset_gripper_open:
                 zero_actions[:, -1] = -1
-            raw_obs, _reward, terminations, info_lists = self.env.step(
-                zero_actions, env_idx
-            )
+            step_results = self.env.on(env_idx).step(per_env(zero_actions))
+            raw_obs = [r[0] for r in step_results]
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
         for i, idx in enumerate(env_idx):
@@ -986,7 +1131,7 @@ class LiberoEnv(gym.Env):
 
         self._reset_metrics(env_idx)
         if self.is_libero_mem:
-            self.env.reset_memory_progress(id=env_idx)
+            self.env.on(env_idx).reset_memory_progress()
         obs = self._wrap_obs(self.current_raw_obs)
         if self.short_memory is not None:
             for index in env_idx:
@@ -1000,7 +1145,7 @@ class LiberoEnv(gym.Env):
 
     def _add_art_cluster_states(self, obs: dict) -> None:
         """Attach ART cluster coordinates and task-phase buckets at a decision."""
-        states = self.env.object_states()
+        states = self.env.object_state()
         remaining = self.cfg.max_episode_steps - self.elapsed_steps
         features = torch.from_numpy(
             np.stack(
@@ -1032,7 +1177,7 @@ class LiberoEnv(gym.Env):
         matrix, cam-to-world transform, and depth near/far.  The agentview
         camera is fixed in the world, so this is constant per episode.
         """
-        return self.env.workers[0].get_camera_meta(
+        return self.env[0].get_camera_meta(
             camera_name=camera_name, height=height, width=width
         )
 
@@ -1049,7 +1194,7 @@ class LiberoEnv(gym.Env):
             The rendered RGB image, or a ``(rgb, depth)`` tuple when
             *depth* is True.
         """
-        return self.env.workers[0].render_camera(
+        return self.env[0].render_camera(
             camera_name=camera_name,
             height=height,
             width=width,
@@ -1071,7 +1216,10 @@ class LiberoEnv(gym.Env):
             actions = actions.detach().cpu().numpy()
 
         self._elapsed_steps += 1
-        raw_obs, _reward, terminations, info_lists = self.env.step(actions)
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        terminations = np.asarray([r[2] for r in step_results], dtype=bool)
+        info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs
         infos = list_of_dict_to_dict_of_list(info_lists)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
@@ -1312,3 +1460,7 @@ class LiberoEnv(gym.Env):
             return reward_diff
         else:
             return reward
+
+    def close(self) -> None:
+        """Close simulator worker processes."""
+        self.env.close()

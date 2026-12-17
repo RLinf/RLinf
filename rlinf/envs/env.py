@@ -163,28 +163,5 @@ class Env(ABC):
         """Release any resources owned by this environment instance."""
 
 
-class VectorEnv(ABC):
-    """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
-
-    num_envs: int
-
-    @abstractmethod
-    def reset(
-        self,
-        *,
-        seed: int | None = None,
-        options: dict[str, Any] | None = None,
-        env_ids: Any = None,
-    ) -> tuple[Any, dict[str, Any]]:
-        """Reset all environments (or ``env_ids``) and return ``(obs, info)``."""
-
-    @abstractmethod
-    def step(self, actions: Any) -> Any:
-        """Step the vector of environments with ``actions``."""
-
-    def chunk_step(self, chunk_actions: Any) -> Any:
-        """Step an action chunk; subclasses with chunk semantics override this."""
-        return self.step(chunk_actions)
-
-    def close(self) -> None:
-        """Release simulator resources idempotently."""
+# Re-exported here so existing imports from ``rlinf.envs.env`` remain valid.
+from .vector_env import VectorEnv  # noqa: E402, F401

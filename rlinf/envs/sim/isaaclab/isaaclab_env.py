@@ -13,13 +13,47 @@
 # limitations under the License.
 
 import copy
-from typing import Optional
+import functools
+from typing import Any, Callable, Optional
 
 import gymnasium as gym
 import torch
 from omegaconf import open_dict
 
-from rlinf.envs.sim.isaaclab.venv import SubProcIsaacLabEnv
+from rlinf.envs.sandbox.process import ProcessEnvGroup
+
+
+class _IsaacLabWorkerEnv:
+    """Single IsaacLab GPU simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    def __init__(self, env_fn: Callable[[], tuple[Any, Any]]) -> None:
+        self.isaac_env, self.sim_app = env_fn()
+        self._device = self.isaac_env.device
+        self._closed = False
+
+    def device(self) -> Any:
+        return self._device
+
+    def reset(
+        self,
+        seed: Optional[int] = None,
+        env_ids: Optional[torch.Tensor] = None,
+    ) -> Any:
+        if env_ids is None:
+            return self.isaac_env.reset(seed=seed)
+        return self.isaac_env.reset(seed=seed, env_ids=env_ids.to(self._device))
+
+    def step(self, action: torch.Tensor) -> Any:
+        return self.isaac_env.step(action)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.isaac_env.close()
+        finally:
+            self.sim_app.close()
 
 
 class IsaaclabBaseEnv(gym.Env):
@@ -66,7 +100,10 @@ class IsaaclabBaseEnv(gym.Env):
 
     def _init_isaaclab_env(self):
         env_fn = self._make_env_function()
-        self.env = SubProcIsaacLabEnv(env_fn)
+        self._env_group = ProcessEnvGroup(
+            [functools.partial(_IsaacLabWorkerEnv, env_fn)]
+        )
+        self.env = self._env_group[0]
         self.env.reset(seed=self.seed)
 
     def _init_metrics(self):
@@ -229,7 +266,7 @@ class IsaaclabBaseEnv(gym.Env):
         raise NotImplementedError
 
     def close(self):
-        self.env.close()
+        self._env_group.close()
 
     def update_reset_state_ids(self):
         """

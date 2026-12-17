@@ -646,7 +646,7 @@ class EnvServer:
         *,
         slot_id: int | None = None,
         transport: Any = "auto",
-        timeout_s: float = 120.0,
+        timeout_s: float | None = 120.0,
     ) -> EnvClient[Any]:
         """Return an :class:`EnvClient` connected directly to this server."""
         from .client import EnvClient
@@ -667,13 +667,20 @@ class EnvServer:
     def _resolve_factory(self) -> Callable[..., Any] | None:
         if self._env_factory is not None:
             return self._env_factory
-        if self._manifest.loader is not None:
-            self._env_factory = self._manifest.resolve_loader()
-            return self._env_factory
-        if self._manifest.mode == "vector":
+        if (
+            self._manifest.mode == "vector"
+            and EnvRegistry.is_builtin(self._manifest.name)
+            and not EnvRegistry.has_registered_override(self._manifest.name)
+        ):
             from .. import get_env_cls
 
             self._env_factory = get_env_cls(self._manifest.name, self._env_cfg)
+            return self._env_factory
+        if (
+            self._manifest.class_resolver is not None
+            or self._manifest.loader is not None
+        ):
+            self._env_factory = self._manifest.resolve_env_cls(self._env_cfg)
             return self._env_factory
         return None
 

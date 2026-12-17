@@ -35,6 +35,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from .builtins import BUILTIN_ENV_MANIFESTS, resolve_env_alias
 from .env import load_env_extension_modules
 from .install.manifest import EnvManifest, EnvMode, ResourceSpec
 
@@ -49,22 +50,7 @@ class EnvRegistry:
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
-    _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
-        "python_sandbox": EnvManifest(
-            name="python_sandbox",
-            mode="session",
-            sandbox="nono",
-            command=("python3",),
-            network=False,
-        ),
-        "swe_bench": EnvManifest(
-            name="swe_bench",
-            mode="session",
-            sandbox="container",
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
-        ),
-    }
+    _BUILTINS: ClassVar[dict[str, EnvManifest]] = BUILTIN_ENV_MANIFESTS
 
     @classmethod
     def register(
@@ -97,6 +83,18 @@ class EnvRegistry:
         """Remove a dynamically registered environment (idempotent)."""
         with cls._LOCK:
             cls._MANIFESTS.pop(name, None)
+
+    @classmethod
+    def is_builtin(cls, name: object) -> bool:
+        """Return whether ``name`` resolves to a built-in manifest."""
+        return resolve_env_alias(name, warn=False) in cls._BUILTINS
+
+    @classmethod
+    def has_registered_override(cls, name: object) -> bool:
+        """Return whether ``name`` has an explicit in-process registration."""
+        canonical = resolve_env_alias(name, warn=False)
+        with cls._LOCK:
+            return canonical in cls._MANIFESTS
 
     @classmethod
     def load_external(cls) -> None:
@@ -136,7 +134,8 @@ class EnvRegistry:
         cls, name: str, *, env_dir: str | Path | None = None
     ) -> str | None:
         """Return the sandbox type recorded when ``name`` was installed in ``env_dir``."""
-        entry = cls._read_dir_entry(name, env_dir)
+        canonical = resolve_env_alias(name, warn=False)
+        entry = cls._read_dir_entry(canonical, env_dir)
         if entry is None:
             return None
         installed_sb = entry.get("sandbox")
@@ -156,50 +155,9 @@ class EnvRegistry:
         return manifest
 
     @classmethod
-    def resolve_supported_env_type(
-        cls,
-        name: str,
-        *,
-        env_dir: str | Path | None = None,
-    ) -> Any:
-        """Resolve ``name`` to a built-in :class:`SupportedEnvType` or validate via :class:`EnvRegistry`.
-
-        Returns the :class:`SupportedEnvType` member for built-in environments, or
-        ``None`` when ``name`` is an external environment registered in
-        :class:`EnvRegistry`. Raises :class:`ValueError` if unknown.
-        """
-        from . import SupportedEnvType
-
-        try:
-            return SupportedEnvType(name)
-        except ValueError:
-            pass
-        try:
-            cls.get(name, env_dir=env_dir)
-        except KeyError as exc:
-            raise ValueError(
-                f"{name!r} is not a valid SupportedEnvType or registered EnvRegistry environment."
-            ) from exc
-        return None
-
-    @staticmethod
-    def _builtin_embodied_manifest(name: str) -> EnvManifest | None:
-        from . import SupportedEnvType
-
-        try:
-            SupportedEnvType(name)
-        except ValueError:
-            return None
-        return EnvManifest(
-            name=name,
-            mode="vector",
-            sandbox="venv",
-        )
-
-    @classmethod
     def get(
         cls,
-        name: str,
+        name: object,
         *,
         env_dir: str | Path | None = None,
     ) -> EnvManifest:
@@ -208,27 +166,24 @@ class EnvRegistry:
         Lookup order:
         1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
         2. Installed declarative manifests in ``<env_dir>/registry.json``.
-        3. Built-in sandbox manifests and built-in embodied ``SupportedEnvType`` entries.
+        3. Built-in manifests (all embodied simulators, real-world tasks, and sandboxes).
 
         Raises:
             KeyError: If no environment matches ``name``.
         """
         cls.load_external()
+        canonical = resolve_env_alias(name)
         with cls._LOCK:
-            registered = cls._MANIFESTS.get(name)
+            registered = cls._MANIFESTS.get(canonical)
         if registered is not None:
             return registered
 
-        from_dir = cls._load_dir_manifest(name, env_dir)
+        from_dir = cls._load_dir_manifest(canonical, env_dir)
         if from_dir is not None:
             return from_dir
 
-        if name in cls._BUILTINS:
-            return cls._BUILTINS[name]
-
-        builtin = cls._builtin_embodied_manifest(name)
-        if builtin is not None:
-            return builtin
+        if canonical in cls._BUILTINS:
+            return cls._BUILTINS[canonical]
 
         available = cls.list_envs(env_dir=env_dir)
         raise KeyError(
@@ -246,9 +201,6 @@ class EnvRegistry:
             if registry_file.is_file():
                 data = json.loads(registry_file.read_text(encoding="utf-8"))
                 names.update((data.get("envs") or {}).keys())
-        from . import SupportedEnvType
-
-        names.update(member.value for member in SupportedEnvType)
         return sorted(names)
 
 
@@ -257,7 +209,12 @@ def register_env(
     *,
     mode: EnvMode = "session",
     sandbox: str = "venv",
+    class_resolver: str | Callable[[Any], Any] | None = None,
     action_preparer: str | Callable[..., Any] | None = None,
+    config_hook: str | Callable[..., None] | None = None,
+    supports_offload: bool = True,
+    skip_intermediate_renders_default: bool | None = None,
+    physical: bool = False,
     image: str | None = None,
     command: tuple[str, ...] = (),
     deps: tuple[str, ...] = (),
@@ -276,7 +233,12 @@ def register_env(
             mode=mode,
             sandbox=sandbox,
             loader=target,
+            class_resolver=class_resolver,
             action_preparer=action_preparer,
+            config_hook=config_hook,
+            supports_offload=supports_offload,
+            skip_intermediate_renders_default=skip_intermediate_renders_default,
+            physical=physical,
             image=image,
             command=tuple(command),
             deps=tuple(deps),

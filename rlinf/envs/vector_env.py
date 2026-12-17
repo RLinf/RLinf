@@ -1,0 +1,291 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Vectorized environment contract and transparent ``Env × N`` batch wrapper."""
+
+from __future__ import annotations
+
+import numbers
+import sys
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .sandbox.process.group import ProcessEnvGroup
+
+
+def _batch_values(values: list[Any]) -> Any:
+    """Stack homogeneous arrays, tensors, or nested mappings; keep lists otherwise."""
+    if not values:
+        return []
+    first = values[0]
+
+    if isinstance(first, Mapping) and all(
+        isinstance(v, Mapping) and v.keys() == first.keys() for v in values[1:]
+    ):
+        return {k: _batch_values([v[k] for v in values]) for k in first}
+
+    if "torch" in sys.modules:
+        torch = sys.modules["torch"]
+        if isinstance(first, torch.Tensor) and all(
+            isinstance(v, torch.Tensor) and v.shape == first.shape for v in values[1:]
+        ):
+            return torch.stack(values, dim=0)
+
+    if "numpy" in sys.modules:
+        np = sys.modules["numpy"]
+        if isinstance(first, np.ndarray) and all(
+            isinstance(v, np.ndarray) and v.shape == first.shape for v in values[1:]
+        ):
+            return np.stack(values, axis=0)
+
+    return values
+
+
+def _normalize_env_ids(env_ids: Any, num_envs: int) -> list[int]:
+    if env_ids is None:
+        return list(range(num_envs))
+    if isinstance(env_ids, numbers.Integral) and not isinstance(env_ids, bool):
+        return [int(env_ids)]
+    return [int(i) for i in env_ids]
+
+
+class VectorEnv(ABC):
+    """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
+
+    num_envs: int
+
+    @abstractmethod
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+        env_ids: Any = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Reset all environments (or ``env_ids``) and return ``(obs, info)``."""
+
+    @abstractmethod
+    def step(self, actions: Any) -> Any:
+        """Step the vector of environments with ``actions``."""
+
+    def chunk_step(self, chunk_actions: Any) -> Any:
+        """Step an action chunk; subclasses with chunk semantics override this."""
+        return self.step(chunk_actions)
+
+    def close(self) -> None:
+        """Release simulator resources idempotently."""
+
+
+class BatchVectorEnv(VectorEnv):
+    """Transparent ``Env × N`` wrapper batching single-instance envs over :class:`ProcessEnvGroup`."""
+
+    def __init__(
+        self,
+        env_fns: Sequence[Callable[[], Any]] | Callable[[], Any],
+        *,
+        num_envs: int | None = None,
+        in_process: bool = False,
+        offload: Literal["none", "process_respawn"] = "none",
+        start_method: str | None = None,
+        rpc_timeout_s: float | None = None,
+        daemon: bool = True,
+    ) -> None:
+        """Create a batched :class:`VectorEnv` from one factory or ``N`` factories.
+
+        Args:
+            env_fns: Either a sequence of ``N`` zero-arg env factories, or a single
+                factory repeated ``num_envs`` times.
+            num_envs: Required when ``env_fns`` is a single callable; optional check
+                when ``env_fns`` is a sequence.
+            in_process: Run all instances directly in the caller process instead of
+                spawning worker subprocesses.
+            offload: ``"process_respawn"`` enables state snapshot and worker exit on
+                :meth:`offload`, restoring on :meth:`onload` or the next call.
+            start_method: Multiprocessing start method (defaults to ``"spawn"``).
+            rpc_timeout_s: Optional per-call RPC timeout in seconds.
+            daemon: Whether worker subprocesses are created as daemon processes.
+        """
+        if callable(env_fns):
+            if num_envs is None or num_envs <= 0:
+                raise ValueError(
+                    f"Expected num_envs > 0 when passing a single factory, got {num_envs!r}."
+                )
+            factories: list[Callable[[], Any]] = [env_fns for _ in range(int(num_envs))]
+        else:
+            factories = list(env_fns)
+            if not factories:
+                raise ValueError(
+                    "Expected at least one environment factory in env_fns."
+                )
+            if num_envs is not None and int(num_envs) != len(factories):
+                raise ValueError(
+                    f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
+                )
+
+        from .sandbox.process.group import ProcessEnvGroup
+
+        self.group: ProcessEnvGroup[Any] = ProcessEnvGroup(
+            factories,
+            in_process=in_process,
+            offload=offload,
+            start_method=start_method,
+            rpc_timeout_s=rpc_timeout_s,
+            daemon=daemon,
+        )
+        self.num_envs = len(self.group)
+        self._last_obs: list[Any] | None = None
+
+    def reset(
+        self,
+        *,
+        seed: int | Sequence[int] | None = None,
+        options: dict[str, Any] | Sequence[dict[str, Any] | None] | None = None,
+        env_ids: Any = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Reset all (or ``env_ids``) instances in parallel and return batched ``(obs, info)``."""
+        from .sandbox.process.group import per_env
+
+        target_ids = _normalize_env_ids(env_ids, self.num_envs)
+        kwargs: dict[str, Any] = {}
+        if seed is not None:
+            if isinstance(seed, int):
+                kwargs["seed"] = per_env([seed + idx for idx in target_ids])
+            else:
+                seed_list = list(seed)
+                if len(seed_list) != len(target_ids):
+                    raise ValueError(
+                        f"Expected {len(target_ids)} seeds for env_ids={target_ids}, "
+                        f"got {len(seed_list)}."
+                    )
+                kwargs["seed"] = per_env(seed_list)
+        if options is not None:
+            if isinstance(options, Mapping):
+                kwargs["options"] = dict(options)
+            else:
+                opt_list = list(options)
+                if len(opt_list) != len(target_ids):
+                    raise ValueError(
+                        f"Expected {len(target_ids)} options entries for env_ids={target_ids}, "
+                        f"got {len(opt_list)}."
+                    )
+                kwargs["options"] = per_env(opt_list)
+
+        results = self.group.on(target_ids).reset(**kwargs)
+        obs_items: list[Any] = []
+        info_items: list[dict[str, Any]] = []
+        for item in results:
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict):
+                obs_items.append(item[0])
+                info_items.append(item[1])
+            else:
+                obs_items.append(item)
+                info_items.append({})
+
+        if len(target_ids) == self.num_envs and target_ids == list(
+            range(self.num_envs)
+        ):
+            self._last_obs = list(obs_items)
+        else:
+            if self._last_obs is None:
+                self._last_obs = [None] * self.num_envs
+            for pos, slot_id in enumerate(target_ids):
+                self._last_obs[slot_id] = obs_items[pos]
+
+        return _batch_values(obs_items), {"per_env": info_items}
+
+    def step(
+        self, actions: Any
+    ) -> tuple[Any, list[Any], list[bool], list[bool], dict[str, Any]]:
+        """Scatter ``actions`` across all instances in parallel and batch step outputs."""
+        from .sandbox.process.group import per_env
+
+        action_list = list(actions)
+        if len(action_list) != self.num_envs:
+            raise ValueError(
+                f"Expected {self.num_envs} actions, got {len(action_list)}."
+            )
+        results = self.group.step(per_env(action_list))
+        obs_items = [r[0] for r in results]
+        rewards = [r[1] for r in results]
+        terminateds = [bool(r[2]) for r in results]
+        truncateds = [bool(r[3]) for r in results]
+        info_items = [r[4] for r in results]
+        self._last_obs = list(obs_items)
+        return (
+            _batch_values(obs_items),
+            rewards,
+            terminateds,
+            truncateds,
+            {"per_env": info_items},
+        )
+
+    def chunk_step(
+        self, chunk_actions: Any
+    ) -> tuple[
+        list[Any],
+        list[list[Any]],
+        list[list[bool]],
+        list[list[bool]],
+        list[dict[str, Any]],
+    ]:
+        """Step a sequence of chunk slices shaped ``[num_envs, chunk_len, ...]``."""
+        if len(chunk_actions) != self.num_envs:
+            raise ValueError(
+                f"Expected outer length {self.num_envs} in chunk_actions, got {len(chunk_actions)}."
+            )
+        chunk_len = len(chunk_actions[0])
+        obs_list: list[Any] = []
+        rewards_steps: list[list[Any]] = []
+        term_steps: list[list[bool]] = []
+        trunc_steps: list[list[bool]] = []
+        infos_list: list[dict[str, Any]] = []
+        for t in range(chunk_len):
+            step_actions = [chunk_actions[i][t] for i in range(self.num_envs)]
+            obs, rew, term, trunc, info = self.step(step_actions)
+            obs_list.append(obs)
+            rewards_steps.append(rew)
+            term_steps.append(term)
+            trunc_steps.append(trunc)
+            infos_list.append(info)
+        per_env_rewards = [
+            [rewards_steps[t][i] for t in range(chunk_len)]
+            for i in range(self.num_envs)
+        ]
+        per_env_terms = [
+            [term_steps[t][i] for t in range(chunk_len)] for i in range(self.num_envs)
+        ]
+        per_env_truncs = [
+            [trunc_steps[t][i] for t in range(chunk_len)] for i in range(self.num_envs)
+        ]
+        return obs_list, per_env_rewards, per_env_terms, per_env_truncs, infos_list
+
+    def offload(self, *, keep_state: bool = True) -> None:
+        """Offload worker processes when configured with ``offload='process_respawn'``."""
+        self.group.offload(keep_state=keep_state)
+
+    def onload(self, *, force: bool = False) -> bool:
+        """Respawn worker processes and restore saved states if available."""
+        return self.group.onload(force=force)
+
+    def close(self) -> None:
+        """Close all underlying environment instances and worker processes."""
+        self.group.close()
+
+    def __enter__(self) -> BatchVectorEnv:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()

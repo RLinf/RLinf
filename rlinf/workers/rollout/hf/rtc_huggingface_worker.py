@@ -27,7 +27,6 @@ from omegaconf.omegaconf import DictConfig
 from tqdm import tqdm
 
 from rlinf.data.schema.embodied_types import RTCActionResponse, RTCRequest
-from rlinf.envs import SupportedEnvType
 from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
@@ -106,13 +105,10 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
             eval_env_dir = (
                 self.cfg.env.eval.get("dir") or self.cfg.env.get("dir") or ".rlinf"
             )
-            resolved_eval_env = EnvRegistry.resolve_supported_env_type(
+            is_physical = EnvRegistry.get(
                 self.cfg.env.eval.env_type, env_dir=eval_env_dir
-            )
-            if (
-                resolved_eval_env is not SupportedEnvType.REAL
-                and self.eval_chunk_pause_seconds > 0
-            ):
+            ).physical
+            if not is_physical and self.eval_chunk_pause_seconds > 0:
                 delay_steps = max(
                     self.fixed_delay_steps, rtc_request.predicted_delay_steps
                 )
@@ -120,9 +116,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 elapsed = time.time() - start_time
                 if elapsed < target_time:
                     time.sleep(target_time - elapsed)
-            elif (
-                resolved_eval_env is SupportedEnvType.REAL and self.inject_delay_ms > 0
-            ):
+            elif is_physical and self.inject_delay_ms > 0:
                 target_time = self.inject_delay_ms / 1000.0
                 elapsed = time.time() - start_time
                 if elapsed < target_time:

@@ -51,18 +51,23 @@ Env workers are assigned in listing order in proportion to ``total_num_envs``:
 
 Each env configuration must fill whole env workers, and its GRPO groups must divide evenly across actor workers. Use ``cluster.component_placement.env`` to place workers on specific GPUs or robot nodes (see :doc:`hetero`). Reordering ``envs`` or changing env counts shifts worker assignments, so recheck placement after either change.
 
-Workers on one node can host different simulators in separate Python environments. With three environments and two workers each, give ``env`` six ranks (for example ``env: 1-6``), give each environment the same ``total_num_envs``, and set ``python_interpreter_path`` on every environment:
+Workers on one node can host different simulators in separate Python environments. Declare each Python environment under top-level ``sandboxes`` with ``type: venv`` and reference it from each environment's ``sandbox`` field (or install environments into a shared ``--dir`` root with ``rlinf env install``; see :doc:`env_server`):
 
 .. code-block:: yaml
+
+   sandboxes:
+     libero:
+       type: venv
+       python: /opt/venv/libero/bin/python
 
    env:
      train:
        envs:
          libero:
            total_num_envs: 2
-           python_interpreter_path: /opt/venv/libero/bin/python
+           sandbox: libero
 
-Set ``python_interpreter_path`` on every environment under ``env.train.envs``, or omit it on all of them to use the node's default Python. The same rule applies to ``env.eval.envs`` when validation or evaluation is enabled. Because train and eval on the same env rank share one process, both must set the same ``python_interpreter_path`` (or neither sets one). Each interpreter needs ``rlinf``, Ray, and its simulator installed, and all virtual environments should use the same Ray version to avoid worker startup errors.
+Each env worker stays in the training virtual environment and spawns the simulator inside the configured sandbox interpreter. Simulator virtual environments do not need Ray, and train and eval entries can select sandboxes independently or omit ``sandbox`` to run in the worker's own Python environment.
 
 On its workers, an env configuration behaves as if it ran alone: seeds and reset
 states are split among its own workers, and an ``override_cfgs`` list has one
@@ -204,7 +209,7 @@ Prerequisites:
 
 2. Set your local paths in ``examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml`` (or pass them as Hydra CLI overrides on launch):
 
-   - ``env.train.envs.<name>.python_interpreter_path``: Python binaries for ``libero``, ``robodojo``, and ``robolab``. Use absolute paths (or repo-relative paths on single-node runs) and set ``env.eval.envs.<name>.python_interpreter_path`` to the same paths when validation is enabled.
+   - ``sandboxes.<name>.python``: Python binaries for LIBERO, RoboDojo, and RoboLab (referenced by each environment's ``sandbox`` field under train and eval). Use absolute paths (or repo-relative paths on single-node runs).
    - ``actor.model.model_path``: path to the shared OpenPI π₀.₅ checkpoint (``rollout.model.model_path`` inherits it).
    - ``actor.model.envs.<name>.norm_stats_path``: normalization stats for each simulator. Point RoboDojo and RoboLab at their own ``norm_stats.json`` before full training so their states and actions use the right scale.
 

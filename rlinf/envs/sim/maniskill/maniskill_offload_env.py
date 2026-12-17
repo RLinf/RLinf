@@ -12,17 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import io
-import traceback
-from typing import Optional
+from typing import Any
 
 import torch
-import torch.multiprocessing as mp
 
+from rlinf.envs.sandbox.process import ProcessEnvGroup
 from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 from rlinf.envs.sim.maniskill.utils import (
     get_batch_rng_state,
-    recursive_to_own,
     set_batch_rng_state,
 )
 from rlinf.envs.utils import recursive_to_device
@@ -37,6 +36,9 @@ class EnvOffloadMixin:
 
 
 class _ManiskillEnvCore(ManiskillEnv, EnvOffloadMixin):
+    def set_attr(self, name: str, value: Any) -> None:
+        setattr(self, name, value)
+
     def get_state(self) -> bytes:
         env_state = self.env.get_state()
         rng_state = {
@@ -115,7 +117,7 @@ class _ManiskillEnvCore(ManiskillEnv, EnvOffloadMixin):
         return buffer.getvalue()
 
     def load_state(self, state_buffer: bytes):
-        """Load simulator state from bytes buffer"""
+        """Load simulator state from bytes buffer."""
 
         buffer = io.BytesIO(state_buffer)
         state = torch.load(buffer, map_location="cpu", weights_only=False)
@@ -170,102 +172,15 @@ class _ManiskillEnvCore(ManiskillEnv, EnvOffloadMixin):
             self.returns = state["returns"].to(self.device)
 
 
-def _maniskill_worker_main(
-    cfg,
-    num_envs,
-    seed_offset,
-    total_num_processes,
-    worker_info,
-    command_queue,
-    result_queue,
-    state_buffer: Optional[bytes],
-):
-    from rlinf.utils.omega_resolver import omegaconf_register
-
-    omegaconf_register()
-
-    try:
-        env = _ManiskillEnvCore(
-            cfg, num_envs, seed_offset, total_num_processes, worker_info
-        )
-        if state_buffer:
-            env.load_state(state_buffer)
-
-        result_queue.put({"status": "ready"})
-
-        while True:
-            command = command_queue.get()
-            method_name = command.get("method")
-
-            if method_name == "shutdown":
-                break
-
-            try:
-                args = recursive_to_own(command.get("args", []))
-                kwargs = recursive_to_own(command.get("kwargs", {}))
-
-                if method_name == "__setattr__":
-                    attr_name, attr_value = args
-                    setattr(env, attr_name, attr_value)
-                    result_queue.put({"status": "success", "data": None})
-                    continue
-
-                if not hasattr(env, method_name):
-                    result_queue.put(
-                        {
-                            "status": "error",
-                            "error": f"Method '{method_name}' not found",
-                        }
-                    )
-                    continue
-
-                method = getattr(env, method_name)
-                if not callable(method):
-                    result_queue.put(
-                        {
-                            "status": "error",
-                            "error": f"Method '{method_name}' is not callable",
-                        }
-                    )
-                    continue
-
-                result = method(*args, **kwargs)
-                result_queue.put(
-                    {"status": "success", "data": recursive_to_own(result)}
-                )
-            except Exception as err:
-                result_queue.put(
-                    {
-                        "status": "error",
-                        "error": str(err),
-                        "traceback": traceback.format_exc(),
-                    }
-                )
-    except Exception as err:
-        result_queue.put(
-            {
-                "status": "error",
-                "error": str(err),
-                "traceback": traceback.format_exc(),
-            }
-        )
-    finally:
-        command_queue.close()
-        result_queue.close()
-
-
 class ManiskillOffloadEnv(EnvOffloadMixin):
-    """Proxy environment that runs ManiSkill core env in a spawned process.
-
-    This class does not implement env APIs like `reset` or `chunk_step` directly.
-    Missing method calls are resolved by `__getattr__`, which forwards them to the
-    worker process via `_rpc(method_name, ...)`.
+    """Proxy environment running ManiSkill in a respawnable :class:`ProcessEnvGroup`.
 
     Lifecycle:
-    - `offload()`: optionally snapshots state (`get_state`) and shuts down worker.
-    - `onload()`: starts worker again and restores from `state_buffer` if available.
-    - `_rpc(...)`: auto-calls `onload()` when process is offloaded, so calls like
-      `env.reset()` continue to work after offload.
+    - ``offload()`` snapshots state via ``get_state()`` and exits the worker
+      process to release 100% GPU memory.
+    - ``onload()`` respawns the worker and restores state via ``load_state()``,
+      or runs an initial reset when ``auto_reset`` is enabled without saved state.
+    - Any env method call auto-onloads if the worker is currently offloaded.
     """
 
     _LOCAL_ATTRS = {
@@ -275,14 +190,9 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         "total_num_processes",
         "worker_info",
         "rpc_timeout_s",
-        "context",
-        "process",
-        "command_queue",
-        "result_queue",
-        "state_buffer",
-        "_has_valid_state_buffer",
+        "_group",
     }
-    # Proxy lifecycle methods must resolve locally, not via worker RPC.
+    # Proxy lifecycle methods resolve locally instead of forwarding to the worker.
     _PROXY_METHODS = {
         "offload",
         "onload",
@@ -311,138 +221,94 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
         self.rpc_timeout_s = rpc_timeout_s
-        self.context: Optional[mp.context.BaseContext] = None
-        self.process: Optional[mp.Process] = None
-        self.command_queue: Optional[mp.Queue] = None
-        self.result_queue: Optional[mp.Queue] = None
-        self.state_buffer: Optional[bytes] = None
-        self._has_valid_state_buffer = False
-        self.onload()
-
-    def start_env(self):
-        if self.process is not None and self.process.is_alive():
-            return
-
-        self.context = mp.get_context("spawn")
-        self.command_queue = self.context.Queue()
-        self.result_queue = self.context.Queue()
-        self.process = self.context.Process(
-            target=_maniskill_worker_main,
-            args=(
-                self.cfg,
-                self.num_envs,
-                self.seed_offset,
-                self.total_num_processes,
-                self.worker_info,
-                self.command_queue,
-                self.result_queue,
-                self.state_buffer,
-            ),
+        self._group: ProcessEnvGroup[_ManiskillEnvCore] = ProcessEnvGroup(
+            [
+                functools.partial(
+                    _ManiskillEnvCore,
+                    cfg,
+                    num_envs,
+                    seed_offset,
+                    total_num_processes,
+                    worker_info,
+                )
+            ],
+            offload="process_respawn",
+            rpc_timeout_s=float(rpc_timeout_s),
+            daemon=False,
         )
-        self.process.start()
-        try:
-            result = self.result_queue.get(timeout=self.rpc_timeout_s)
-        except Exception as err:
-            self._force_shutdown()
-            raise RuntimeError(
-                f"Maniskill offload init timeout/failure: {err}"
-            ) from err
-        if result.get("status") != "ready":
-            self._force_shutdown()
-            raise RuntimeError(f"Maniskill offload init failed: {result}")
+        self._bootstrap_if_needed(restored=False)
 
-    def onload(self, force: bool = False):
-        if not force and self.process is not None and self.process.is_alive():
-            return
-        self.start_env()
-        # If no valid serialized state is available, bootstrap with one reset so
-        # auto-reset environments can step after onload. Evaluation requests
-        # a separate full reset when it needs to rebuild the scene.
-        if (not self._has_valid_state_buffer) and getattr(
-            self.cfg, "auto_reset", False
-        ):
+    def _bootstrap_if_needed(self, *, restored: bool) -> None:
+        # If no serialized state was restored, bootstrap with one reset so
+        # auto-reset environments can step immediately after onload.
+        if (not restored) and self.cfg.get("auto_reset", False):
             options = (
                 {"reconfigure": False}
                 if self.cfg.get("_reconfigure_on_full_reset", False)
                 else None
             )
-            self._rpc("reset", kwargs={"options": options})
+            self._group[0].reset(options=options)
+
+    def _worker(self):
+        if self._group.is_offloaded:
+            self.onload()
+        return self._group[0]
+
+    def start_env(self):
+        if self._group.is_offloaded:
+            self._group.onload()
+
+    def onload(self, force: bool = False):
+        if not force and not self._group.is_offloaded:
+            return
+        restored = self._group.onload(force=force)
+        self._bootstrap_if_needed(restored=restored)
 
     def offload(self, keep_state: bool = True):
-        if self.process is None or not self.process.is_alive():
+        if self._group.is_offloaded or self._group.is_closed:
             return
-
         if keep_state:
             try:
-                self.state_buffer = self._rpc("get_state")
-                self._has_valid_state_buffer = True
+                self._group.offload(keep_state=True)
+                return
             except Exception:
-                self.state_buffer = None
-                self._has_valid_state_buffer = False
-        else:
-            self.state_buffer = None
-            self._has_valid_state_buffer = False
-
-        try:
-            self.command_queue.put({"method": "shutdown"})
-        finally:
-            self._force_shutdown()
+                # Pre-reset ManiSkill scenes may not be serializable yet; still
+                # release GPU memory by dropping the worker without state.
+                pass
+        self._group.offload(keep_state=False)
 
     def stop_env(self):
         self.offload(keep_state=True)
 
     def close(self):
-        if self.process is not None and self.process.is_alive():
-            try:
-                self._rpc("close", timeout_s=30)
-            except Exception:
-                pass
-        self.offload(keep_state=False)
+        self._group.close()
 
     def get_state(self) -> bytes:
-        return self._rpc("get_state")
+        return self._worker().get_state()
 
     def load_state(self, state: bytes):
-        self._rpc("load_state", args=[state])
-
-    def _rpc(self, method_name, args=None, kwargs=None, timeout_s=None):
-        if self.process is None or not self.process.is_alive():
-            self.onload()
-        payload = {
-            "method": method_name,
-            "args": recursive_to_own(args or []),
-            "kwargs": recursive_to_own(kwargs or {}),
-        }
-        self.command_queue.put(payload)
-        result = self.result_queue.get(timeout=timeout_s or self.rpc_timeout_s)
-        result = recursive_to_own(result)
-        if result.get("status") == "error":
-            trace = result.get("traceback")
-            if trace:
-                raise RuntimeError(f"{result.get('error')}\n{trace}")
-            raise RuntimeError(result.get("error", "Unknown offload RPC error"))
-        return result.get("data")
+        self._worker().load_state(state)
 
     def reset(self, *args, **kwargs):
-        return self._rpc("reset", args=args, kwargs=kwargs)
+        return self._worker().reset(*args, **kwargs)
 
     def step(self, *args, **kwargs):
-        return self._rpc("step", args=args, kwargs=kwargs)
+        return self._worker().step(*args, **kwargs)
 
     def chunk_step(self, chunk_actions):
-        return self._rpc("chunk_step", args=[chunk_actions])
+        return self._worker().chunk_step(chunk_actions)
 
     def update_reset_state_ids(self):
-        return self._rpc("update_reset_state_ids")
+        return self._worker().update_reset_state_ids()
 
     def capture_image(self, infos=None):
-        return self._rpc("capture_image", args=[infos])
+        return self._worker().capture_image(infos)
 
     def render(self, info, rew=None):
-        return self._rpc("render", args=[info, rew])
+        return self._worker().render(info, rew)
 
     def sample_action_space(self):
-        return self._rpc("sample_action_space")
+        return self._worker().sample_action_space()
 
     def get_wrapper_attr(self, name: str):
         """Resolve attributes for gymnasium wrapper compatibility.
@@ -458,30 +324,11 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         return self.__getattr__(name)
 
     async def wait_delay(self):
-        """No-op: delays are sampled by ``InsertDelay`` wrappers, never here.
-
-        Defined locally so existence probes like ``get_env_attr`` resolve to a
-        real method instead of an RPC proxy for a method the worker process
-        does not have.
-        """
+        """No-op: delays are sampled by ``InsertDelay`` wrappers, never here."""
 
     def insert_delay_metrics(self):
         """Report no recorded delays; samples live in ``InsertDelay`` wrappers."""
         return torch.tensor([], dtype=torch.float32)
-
-    def _force_shutdown(self):
-        if self.command_queue is not None:
-            self.command_queue.close()
-        if self.result_queue is not None:
-            self.result_queue.close()
-        if self.process is not None:
-            self.process.join(timeout=5)
-            if self.process.is_alive():
-                self.process.terminate()
-                self.process.join()
-        self.process = None
-        self.command_queue = None
-        self.result_queue = None
 
     def __getattr__(self, name):
         if name.startswith("_"):
@@ -490,7 +337,7 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
             )
 
         def method_proxy(*args, **kwargs):
-            return self._rpc(name, args=args, kwargs=kwargs)
+            return getattr(self._worker(), name)(*args, **kwargs)
 
         return method_proxy
 
@@ -503,4 +350,4 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
             raise AttributeError(
                 f"Cannot set private attribute '{name}' on offloaded environment"
             )
-        self._rpc("__setattr__", args=[name, value])
+        self._worker().set_attr(name, value)

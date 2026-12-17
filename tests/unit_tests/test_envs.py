@@ -22,14 +22,16 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.config import (
+    resolve_embodied_env_defaults,
     resolve_env_mode_cfg,
     validate_embodied_cfg,
     validate_env_policy_fields,
+    validate_env_sandbox_cfg,
     validate_env_training_cfg,
     validate_eval_env_cfg,
 )
 from rlinf.data.schema.embodied_types import PolicyInput
-from rlinf.envs.layout import EnvLayout, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.utils.metric_utils import compute_evaluate_metrics
 from rlinf.workers.env.env_worker import EnvWorker
@@ -67,18 +69,10 @@ def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
     assert assignment.scoped(metrics) == metrics
 
 
-def test_hetero_env_assigns_rank_blocks_and_interpreters():
+def test_hetero_env_assigns_rank_blocks_and_sandboxes():
     mode_cfg = _hetero_mode(
-        libero=_env(
-            "libero",
-            4,
-            python_interpreter_path="/opt/venv/libero/bin/python",
-        ),
-        robodojo=_env(
-            "robodojo",
-            2,
-            python_interpreter_path="/opt/venv/robodojo/bin/python",
-        ),
+        libero=_env("libero", 4, sandbox="libero"),
+        robodojo=_env("robodojo", 2, sandbox="robodojo"),
     )
     layout = EnvLayout(mode_cfg, world_size=3, path="env.train")
 
@@ -89,96 +83,146 @@ def test_hetero_env_assigns_rank_blocks_and_interpreters():
         ("libero", 1, 2),
         ("robodojo", 0, 1),
     ]
-    assert layout.python_interpreter_path(0) == "/opt/venv/libero/bin/python"
-    assert layout.python_interpreter_path(2) == "/opt/venv/robodojo/bin/python"
-    assert layout.python_interpreter_path(1) == layout.python_interpreter_path(0)
-
-
-def test_one_rank_keeps_a_single_interpreter_across_train_and_eval():
-    env = {
-        "envs": {
-            "libero": _env(
-                "libero",
-                1,
-                python_interpreter_path="/opt/venv/libero/bin/python",
-            ),
-            "robodojo": _env(
-                "robodojo",
-                1,
-                python_interpreter_path="/opt/venv/robodojo/bin/python",
-            ),
-        }
-    }
     cfg = OmegaConf.create(
         {
-            "runner": {"only_eval": False, "val_check_interval": 1},
-            "env": {"train": env, "eval": env},
-        }
-    )
-
-    assert resolve_env_worker_interpreter(cfg, 1, 2) == "/opt/venv/robodojo/bin/python"
-    assert EnvWorker.python_interpreter_for_rank(0, 2, cfg) == (
-        "/opt/venv/libero/bin/python"
-    )
-
-    cfg.env.eval.envs.robodojo.python_interpreter_path = "/opt/venv/other/bin/python"
-    with pytest.raises(ValueError, match="two interpreters"):
-        resolve_env_worker_interpreter(cfg, 1, 2)
-
-    # Setting python_interpreter_path on only a subset of envs fails fast.
-    partial_cfg = OmegaConf.create(
-        {
-            "runner": {"only_eval": False, "val_check_interval": -1},
-            "env": {
-                "train": {
-                    "envs": {
-                        "libero": _env(
-                            "libero",
-                            1,
-                            python_interpreter_path="/opt/venv/libero/bin/python",
-                        ),
-                        "robodojo": _env("robodojo", 1),
-                    }
-                }
+            "sandboxes": {
+                "libero": {"type": "venv", "python": "/opt/venv/libero/bin/python"},
+                "robodojo": {"type": "venv", "python": "/opt/venv/robodojo/bin/python"},
             },
+            "env": {"train": mode_cfg},
         }
     )
-    with pytest.raises(ValueError, match="Set it on every env, or on none"):
-        resolve_env_worker_interpreter(partial_cfg, 0, 2)
+    validate_env_sandbox_cfg(cfg)
 
-    # Setting python_interpreter_path on train but omitting it on eval fails fast.
-    one_sided_cfg = OmegaConf.create(
-        {
-            "runner": {"only_eval": False, "val_check_interval": 1},
-            "env": {
-                "train": env,
-                "eval": {
-                    "envs": {
-                        "libero": _env("libero", 1),
-                        "robodojo": _env("robodojo", 1),
-                    }
-                },
-            },
-        }
-    )
-    with pytest.raises(ValueError, match="only one of them sets"):
-        resolve_env_worker_interpreter(one_sided_cfg, 0, 2)
 
-    # task_type="embodied_eval" resolves env.eval even when only_eval=False and val_check_interval=-1.
-    eval_task_cfg = OmegaConf.create(
-        {
-            "runner": {
-                "task_type": "embodied_eval",
-                "only_eval": False,
-                "val_check_interval": -1,
-            },
-            "env": {"eval": env},
-        }
+def test_removed_env_python_interpreter_path_fails_fast():
+    homogeneous_cfg = OmegaConf.create(
+        _env("libero", 2, python_interpreter_path="/opt/venv/libero/bin/python")
     )
-    assert (
-        resolve_env_worker_interpreter(eval_task_cfg, 1, 2)
-        == "/opt/venv/robodojo/bin/python"
+    with pytest.raises(ValueError, match="python_interpreter_path has been removed"):
+        EnvLayout(homogeneous_cfg, world_size=1, path="env.train")
+
+    hetero_cfg = _hetero_mode(
+        libero=_env(
+            "libero",
+            2,
+            python_interpreter_path="/opt/venv/libero/bin/python",
+        ),
+        robodojo=_env("robodojo", 2),
     )
+    with pytest.raises(ValueError, match="python_interpreter_path has been removed"):
+        EnvLayout(hetero_cfg, world_size=2, path="env.train")
+
+    full_cfg = OmegaConf.create({"env": {"train": homogeneous_cfg}})
+    with pytest.raises(ValueError, match="sandboxes:"):
+        validate_env_sandbox_cfg(full_cfg)
+
+
+def test_unified_env_registry_builtins_aliases_actions_and_hooks():
+    from pathlib import Path
+
+    import yaml
+
+    from rlinf.envs import EnvRegistry, SupportedEnvType, get_env_cls, register_env
+    from rlinf.envs.action_utils import prepare_actions
+
+    # Every SupportedEnvType member is registered lazily in EnvRegistry.
+    for member in SupportedEnvType:
+        manifest = EnvRegistry.get(member.value)
+        assert manifest.name == member.value
+        assert manifest.mode == "vector"
+        assert manifest.loader is not None or manifest.class_resolver is not None
+
+    # Retired aliases resolve with DeprecationWarning.
+    with pytest.warns(DeprecationWarning, match="realworld"):
+        real_manifest = EnvRegistry.get("realworld")
+    assert real_manifest.name == "real"
+    assert real_manifest.physical is True
+
+    with pytest.warns(DeprecationWarning, match="wan_wm"):
+        wm_manifest = EnvRegistry.get("wan_wm")
+    assert wm_manifest.name == "world_model"
+
+    assert EnvRegistry.get("robodojo").supports_offload is False
+    assert EnvRegistry.get("robolab").supports_offload is False
+    assert EnvRegistry.get("robotwin").skip_intermediate_renders_default is True
+    assert EnvRegistry.get("libero").skip_intermediate_renders_default is False
+    assert EnvRegistry.get("behavior").skip_intermediate_renders_default is False
+
+    # Config hooks derive defaults cleanly for dict configs (from_yaml path).
+    ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
+    resolve_embodied_env_defaults(
+        "maniskill",
+        ms_dict,
+        {"actor": {"model": {"policy_setup": "widowx_bridge"}}},
+        mode="eval",
+    )
+    assert ms_dict["_reconfigure_on_full_reset"] is True
+    assert "widowx" not in ms_dict["init_params"]["control_mode"]
+    assert "pd_joint_pos" in ms_dict["init_params"]["control_mode"]
+
+    with pytest.raises(ValueError, match="r1pro_behavior"):
+        resolve_embodied_env_defaults(
+            "behavior", {"base_config_name": "wrong_robot"}, {}, mode="train"
+        )
+
+    # prepare_actions dispatches through EnvRegistry for built-ins and custom envs.
+    raw = np.array([[[0.1, 0.2, 0.3, 0.0, 0.0, 0.0, 0.8]]], dtype=np.float32)
+    libero_act = prepare_actions(
+        raw.copy(), "libero", "openvla", num_action_chunks=1, action_dim=7
+    )
+    assert libero_act[0, 0, -1] == pytest.approx(-1.0)
+
+    robolab_act = prepare_actions(
+        raw.copy(), "robolab", "openpi", num_action_chunks=1, action_dim=7
+    )
+    assert robolab_act[0, 0, -1] == pytest.approx(1.0)
+
+    wm_act = prepare_actions(
+        raw.copy(),
+        "world_model",
+        "openvla",
+        num_action_chunks=1,
+        action_dim=7,
+        wm_env_type="libero",
+    )
+    assert wm_act[0, 0, -1] == pytest.approx(-1.0)
+
+    @register_env(
+        "unit_registry_action_env",
+        mode="vector",
+        action_preparer=lambda *, raw_chunk_actions, **_: raw_chunk_actions * 2.0,
+        override=True,
+    )
+    class _DummyRegisteredEnv:
+        pass
+
+    try:
+        assert get_env_cls("unit_registry_action_env") is _DummyRegisteredEnv
+        doubled = prepare_actions(
+            raw.copy(),
+            "unit_registry_action_env",
+            "openpi",
+            num_action_chunks=1,
+            action_dim=7,
+        )
+        np.testing.assert_allclose(doubled, raw * 2.0)
+    finally:
+        EnvRegistry.unregister("unit_registry_action_env")
+
+    # Migrated multi-env config declares sandboxes without env-level python_interpreter_path.
+    repo_root = Path(__file__).resolve().parents[2]
+    hetero_yaml = yaml.safe_load(
+        (
+            repo_root
+            / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
+        ).read_text(encoding="utf-8")
+    )
+    assert set(hetero_yaml["sandboxes"]) == {"libero", "robodojo", "robolab"}
+    for split in ("train", "eval"):
+        for env_name, block in hetero_yaml["env"][split]["envs"].items():
+            assert "python_interpreter_path" not in block
+            assert block["sandbox"] == env_name
 
 
 def test_listed_envs_get_contiguous_worker_blocks_sized_by_their_share():
