@@ -1140,13 +1140,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         kl_clip_stats = pop_kl_clip_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
-        if kl_clip_stats:
-            mean_metric_dict.update(kl_clip_stats)
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
         if kl_clip_stats:
-            finalize_kl_clip_metrics(mean_metric_dict)
+            reduced_kl_stats = all_reduce_dict(
+                kl_clip_stats, op=torch.distributed.ReduceOp.SUM
+            )
+            finalize_kl_clip_metrics(reduced_kl_stats)
+            mean_metric_dict.update(reduced_kl_stats)
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM

@@ -1237,6 +1237,9 @@ def test_kl_clip_worker_rollout_and_actor_multi_epoch_flow():
     rollout_worker._accelerator_type = None
     rollout_worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
     rollout_worker.algorithm_cfg = OmegaConf.create({})
+    rollout_worker.prefix_runtime = None
+    rollout_worker.rlt_feature_model = None
+    rollout_worker.value_only_bootstrap = False
 
     _, train_res = rollout_worker.predict({}, mode="train")
     assert seen_rollout_kwargs[-1]["return_transition_stats"] is True
@@ -1247,6 +1250,10 @@ def test_kl_clip_worker_rollout_and_actor_multi_epoch_flow():
     _, eval_res = rollout_worker.predict({}, mode="eval")
     assert "return_transition_stats" not in seen_rollout_kwargs[-1]
     assert BEHAVIOR_TRANSITION_MEAN not in eval_res["forward_inputs"]
+
+    bootstrap_res = rollout_worker._predict_bootstrap({})
+    assert "return_transition_stats" not in seen_rollout_kwargs[-1]
+    assert BEHAVIOR_TRANSITION_MEAN not in bootstrap_res["forward_inputs"]
 
     # 2. Actor train_micro_batch works across repeated epochs without mutating forward_inputs.
     seen_actor_inputs: list[dict] = []

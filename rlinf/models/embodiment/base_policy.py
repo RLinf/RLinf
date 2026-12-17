@@ -58,7 +58,6 @@ class BasePolicy(ABC):
         - prepare_dagger_sft_batch
         - prepare_for_inference
         - prepare_nft_reference_model
-        - validate_transition_stats_support
 
     Per-env I/O for heterogeneous runs:
         Models that configure per-env I/O under ``model.envs.<name>`` register a
@@ -127,17 +126,6 @@ class BasePolicy(ABC):
 
     def prepare_nft_reference_model(self) -> None:
         """Release state unused by NFT forward on a cached reference model."""
-
-    def validate_transition_stats_support(self) -> None:
-        """Validate support for returning the selected transition's Gaussian stats.
-
-        When requested by ``return_transition_stats``, the training rollout and
-        actor forward return ``transition_stats`` with FP32 ``mean`` and ``std``
-        tensors shaped ``[batch, action_chunk, action_dim]``.
-        """
-        raise NotImplementedError(
-            f"{type(self).__name__} does not support transition statistics."
-        )
 
     @abstractmethod
     def default_forward(self, **kwargs): ...

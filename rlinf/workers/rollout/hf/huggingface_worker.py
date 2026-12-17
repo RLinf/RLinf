@@ -77,6 +77,7 @@ class MultiStepRolloutWorker(Worker):
     # Class-level defaults for unit tests built with ``object.__new__``.
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
+    _collect_transition_stats: bool = False
 
     def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
@@ -640,6 +641,8 @@ class MultiStepRolloutWorker(Worker):
         mode: Literal["train", "eval"] = "train",
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
+        *,
+        collect_transition_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Act on one batch of observations.
 
@@ -684,7 +687,11 @@ class MultiStepRolloutWorker(Worker):
         if policy_kwargs:
             kwargs = {**kwargs, **policy_kwargs}
 
-        collect_stats = mode == "train" and self._collect_transition_stats
+        collect_stats = (
+            mode == "train"
+            and self._collect_transition_stats
+            and collect_transition_stats
+        )
         if collect_stats:
             kwargs = {**kwargs, "return_transition_stats": True}
 
@@ -762,6 +769,8 @@ class MultiStepRolloutWorker(Worker):
         stage_id: int = 0,
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
+        *,
+        collect_transition_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         if self.prefix_runtime is not None:
             if mode == "train" and self.prefix_runtime.gate is not None:
@@ -806,6 +815,7 @@ class MultiStepRolloutWorker(Worker):
             mode=mode,
             policy_kwargs=policy_kwargs,
             dagger_beta=dagger_beta,
+            collect_transition_stats=collect_transition_stats,
         )
 
     def _build_policy_output(
@@ -943,7 +953,9 @@ class MultiStepRolloutWorker(Worker):
         ):
             return {"prev_values": self.hf_model.predict_value_batch(env_obs)}
         _, result = self._predict_rollout_actions(
-            PolicyInput(obs=env_obs), policy_kwargs=policy_kwargs
+            PolicyInput(obs=env_obs),
+            policy_kwargs=policy_kwargs,
+            collect_transition_stats=False,
         )
         return result
 

@@ -10818,7 +10818,7 @@ def test_pi0_rl_validate_transition_stats_rejects_unsupported(
     ):
         require_transition_stats(object())
     with pytest.raises(
-        NotImplementedError, match="_DummyPolicy does not support transition statistics"
+        NotImplementedError, match="KL clipping requires transition statistics"
     ):
         require_transition_stats(_DummyPolicy())
 
