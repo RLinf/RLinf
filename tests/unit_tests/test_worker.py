@@ -45,6 +45,7 @@ import rlinf.scheduler.hardware.accelerators.nvidia_gpu as nv_module
 from rlinf.scheduler import (
     AcceleratorType,
     Cluster,
+    ConnectionManager,
     NodePlacementStrategy,
     PackedPlacementStrategy,
     Tracer,
@@ -52,16 +53,20 @@ from rlinf.scheduler import (
     WorkerAddress,
 )
 from rlinf.scheduler.cluster.utils import DistributedRayLogCollector
-from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 from rlinf.scheduler.hardware import AcceleratorUtil
 from rlinf.scheduler.hardware.accelerators.iluvatar_gpu import IluvatarGPUManager
 from rlinf.scheduler.hardware.accelerators.intel_gpu import IntelGPUManager
 from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
-from rlinf.scheduler.manager.coll_manager import CollectiveManager
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.manager import Manager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
-from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCMDType
+from rlinf.scheduler.transport import TransportError
+from rlinf.scheduler.worker.worker import (
+    WorkerCMD,
+    WorkerCMDResponse,
+    WorkerCMDType,
+    _TrackedRLock,
+)
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 
 MAX_NON_NV_ACCELERATORS = 2
@@ -256,7 +261,7 @@ class TestManagerNamespace:
             with mock.patch.dict(
                 os.environ, {"CLUSTER_NAMESPACE": "env-namespace"}, clear=False
             ):
-                CollectiveManager()
+                ConnectionManager()
                 assert Cluster.NAMESPACE == "env-namespace"
 
 
@@ -383,15 +388,16 @@ class TestWorkerGroup:
     def test_worker_group_pickle_excludes_runtime_locks(self):
         worker_group = DistributedTestWorker.create_group()
         worker_group._inflight_results["call"] = mock.Mock()
-        worker_group._recovering_ranks.add(1)
+        worker_group._active_recovery_ranks.add(1)
         worker_group._pending_recovery_ranks.add(2)
 
         restored = pickle.loads(pickle.dumps(worker_group))
 
         assert restored.worker_cls_name == worker_group.worker_cls_name
         assert restored.worker_group_name == worker_group.worker_group_name
+        assert restored._is_owner is False
         assert restored._inflight_results == {}
-        assert restored._recovering_ranks == set()
+        assert restored._active_recovery_ranks == set()
         assert restored._pending_recovery_ranks == set()
 
     def test_shutdown_worker_waits_for_actor_death(self):
@@ -399,12 +405,15 @@ class TestWorkerGroup:
         worker_group._worker_group_name = "shutdown_wait_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-ok"
-        worker_info = types.SimpleNamespace(rank=1, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=1, worker=worker, unique_id="test_uid", generation=1
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="test_uid"
+            unique_id="test_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = ("req-shutdown-1", 2)
 
         with (
             mock.patch("ray.get", return_value=None),
@@ -412,7 +421,7 @@ class TestWorkerGroup:
             mock.patch.object(
                 Worker, "check_worker_alive", side_effect=[True, True, False]
             ) as alive_mock,
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+            mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
             mock.patch("time.sleep", return_value=None),
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -423,19 +432,29 @@ class TestWorkerGroup:
 
         kill_mock.assert_called_once_with(worker)
         alive_mock.assert_called_with("shutdown_wait_group:1")
-        unregister_mock.assert_called_once_with(1, unique_id="test_uid")
+        mock_wm.unregister_worker.assert_called_once_with(
+            WorkerAddress("shutdown_wait_group", 1),
+            unique_id="test_uid",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
+        wait_cmd_mock.assert_called_once_with("req-shutdown-1", 2, timeout_s=5.0)
 
     def test_shutdown_worker_kills_actor_when_shutdown_rpc_times_out(self):
         worker_group = object.__new__(WorkerGroup)
         worker_group._worker_group_name = "shutdown_timeout_group"
         worker = mock.Mock()
         worker._shutdown.remote.return_value = "shutdown-hanging"
-        worker_info = types.SimpleNamespace(rank=0, worker=worker)
+        worker_info = WorkerGroup.WorkerRank(
+            rank=0, worker=worker, unique_id="timeout_uid", generation=2
+        )
 
         mock_wm = mock.Mock()
         mock_wm.get_worker_info.return_value = types.SimpleNamespace(
-            unique_id="timeout_uid"
+            unique_id="timeout_uid", alive=False
         )
+        mock_wm.unregister_worker.return_value = None
 
         with (
             mock.patch(
@@ -443,7 +462,6 @@ class TestWorkerGroup:
             ) as get_mock,
             mock.patch("ray.kill") as kill_mock,
             mock.patch.object(Worker, "check_worker_alive", return_value=False),
-            mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
             mock.patch(
                 "rlinf.scheduler.manager.WorkerManager.get_proxy",
                 return_value=mock_wm,
@@ -455,7 +473,15 @@ class TestWorkerGroup:
             "shutdown-hanging", timeout=WorkerGroup.SHUTDOWN_RPC_TIMEOUT_S
         )
         kill_mock.assert_called_once_with(worker)
-        unregister_mock.assert_called_once_with(0, unique_id="timeout_uid")
+        # Pre-kill unregister returned None, so post-kill safety unregister also runs.
+        assert mock_wm.unregister_worker.call_count == 2
+        mock_wm.unregister_worker.assert_called_with(
+            WorkerAddress("shutdown_timeout_group", 0),
+            unique_id="timeout_uid",
+            generation=2,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        )
 
     def test_worker_group_communication_after_scale_transitions(self, cluster: Cluster):
         """Verify point-to-point communication survives scale transitions."""
@@ -517,8 +543,8 @@ class TestWorkerGroup:
         assert recv_result["received"]["message"] == "hello after scale_up"
 
     def test_worker_group_http_server(self, cluster: Cluster):
-        """Verify WorkerGroup can expose registered worker methods over HTTP."""
-        pytest.importorskip("flask")
+        """Verify WorkerGroup can expose registered worker methods over HTTP and upgraded transport."""
+        from rlinf.scheduler import SyncHTTPClient
 
         if torch.cuda.is_available() and cluster.num_accelerators >= 2:
             placement = PackedPlacementStrategy(0, 1)
@@ -533,6 +559,7 @@ class TestWorkerGroup:
 
         server_info = worker_group.start_http_server()
         url = server_info.url
+        base_url = f"http://{server_info.host}:{server_info.port}"
         assert server_info.host == cluster.get_node_ip(0)
         assert server_info.url == (
             f"http://{cluster.get_node_ip(0)}:{server_info.port}{server_info.path}"
@@ -565,6 +592,21 @@ class TestWorkerGroup:
                 public_payload = json.loads(response.read().decode("utf-8"))
             assert public_payload["results"][0]["rank"] == 0
             assert public_payload["results"][0]["result"]["value"] == "blocked"
+
+            # RLinf HTTPClient auto-upgrades and passes torch.Tensor payloads zero-pickle.
+            with SyncHTTPClient(base_url) as client:
+                health = client.get("/healthz")
+                assert health["status"] == "ok"
+                assert "http_echo" in health["registered_functions"]
+                tensor_arg = torch.arange(16, dtype=torch.float32)
+                upgraded = client.post(
+                    server_info.path,
+                    {"function": "http_echo", "ranks": [0], "args": [tensor_arg]},
+                )
+                assert client.transport == "connection"
+                assert torch.equal(
+                    upgraded["results"][0]["result"]["value"], tensor_arg
+                )
         finally:
             worker_group.stop_http_server()
 
@@ -630,6 +672,32 @@ class TestWorkerGroup:
         assert responses[0].success is True
         assert responses[0].rank == 1
         assert responses[0].result["value"] == "hello-cross-group"
+
+    def test_isolated_multigpu_worker_http_resolves_local_rank(self, cluster: Cluster):
+        """Isolated multi-GPU Ray workers resolve cuda:0 (local_rank), not physical local_accelerator_rank."""
+        if not (torch.cuda.is_available() and cluster.num_accelerators >= 2):
+            pytest.skip("Requires at least 2 GPUs")
+
+        placement = PackedPlacementStrategy(0, 1)
+        group = _IsolatedHttpDeviceWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=placement,
+            name="w12_iso_http_group",
+        )
+        srv_name = f"w12_iso_srv_{os.getpid()}"
+        try:
+            srv_info = group.execute_on(1).start_http_probe_server(srv_name).wait()[0]
+            assert srv_info["local_accelerator_rank"] == 1
+            assert srv_info["local_rank"] == 0
+            assert srv_info["resolved"] == "cuda:0"
+
+            cli_info = group.execute_on(0).run_http_probe_client(srv_name).wait()[0]
+            assert cli_info["local_rank"] == 0
+            assert cli_info["resolved"] == "cuda:0"
+            assert cli_info["reply"]["dev"] == "cuda:0"
+            assert cli_info["reply"]["sum"] == pytest.approx(3072.0)
+        finally:
+            group.execute_on(1).stop_http_probe_server().wait()
 
 
 class TestLoadUserExtensions:
@@ -698,7 +766,10 @@ class TestWorkerShutdown:
         worker._worker_name = worker._worker_address.get_name()
         worker._unique_id = "test_uid_shutdown"
         worker._worker_manager = mock.Mock()
-        worker._collective = None
+        worker._rendezvous = None
+        worker._http_servers = {}
+        worker._registered_http_servers = {}
+        worker._http_clients = {}
         worker._stop_cmd_dispatcher = mock.Mock()
         worker.log_warning = mock.Mock()
 
@@ -875,6 +946,9 @@ class TestCallWorkerFunc:
         worker._group_name = "caller_group"
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_group_ranks.side_effect = [[], [], [1]]
+        worker._worker_manager.get_worker_info.return_value = types.SimpleNamespace(
+            unique_id="target_uid", generation=1, alive=True
+        )
 
         with mock.patch.object(
             Worker,
@@ -929,7 +1003,9 @@ class TestCollectiveRaceGuards:
 
     def test_on_concerned_worker_death_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
+        worker._death_handler_lock = threading.Lock()
+        worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
         worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
@@ -938,13 +1014,15 @@ class TestCollectiveRaceGuards:
             alive=False
         )
         dead_worker_address = WorkerAddress("peer_group", 1)
-        group = mock.Mock()
-        group._worker_addresses = [dead_worker_address]
-        group._group_info = None  # No group_info so guard is bypassed
-        worker._collective = mock.Mock()
-        worker._collective._name_group_map = {"cg-peer": group}
+        conn = mock.Mock()
+        conn._worker_addresses = [dead_worker_address]
+        conn._spec = None  # No spec so guard is bypassed
+        conn.get_child_sub_groups.return_value = []
+        worker._rendezvous = mock.Mock()
+        worker._rendezvous._name_conn_map = {"cg-peer": conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
 
-        mock_coll_manager = mock.Mock()
+        mock_conn_manager = mock.Mock()
 
         finished = threading.Event()
 
@@ -955,8 +1033,8 @@ class TestCollectiveRaceGuards:
                 finished.set()
 
         with mock.patch(
-            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-            return_value=mock_coll_manager,
+            "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+            return_value=mock_conn_manager,
         ):
             worker._comm_lock.acquire()
             try:
@@ -970,11 +1048,11 @@ class TestCollectiveRaceGuards:
 
             thread.join(timeout=1)
         assert finished.is_set()
-        worker._collective.reset_local_group.assert_called_once_with(
+        worker._rendezvous.reset_local_connection.assert_called_once_with(
             "cg-peer", peer_dead=True
         )
         # No unique_id provided, so unconditional unregister is called.
-        mock_coll_manager.unregister_collective_group.assert_called_once_with("cg-peer")
+        mock_conn_manager.unregister_connection.assert_called_once_with("cg-peer")
 
     def test_worker_manager_repeated_unregister_same_actor_is_noop(self):
         with mock.patch.object(
@@ -1045,20 +1123,23 @@ class TestCollectiveRaceGuards:
 
     def test_on_concerned_worker_death_ignores_stale_group_incarnation(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
+        worker._death_handler_lock = threading.Lock()
+        worker._pending_death_peers = {}
         worker._handled_dead_unique_ids = {}
         worker.log_debug = mock.Mock()
         worker.log_info = mock.Mock()
         dead_worker_address = WorkerAddress("peer_group", 1)
-        replacement_worker_info = types.SimpleNamespace(
+        replacement_peer = types.SimpleNamespace(
             address=dead_worker_address,
             unique_id="new_unique_id",
         )
-        group = mock.Mock()
-        group._worker_addresses = [dead_worker_address]
-        group._group_info = types.SimpleNamespace(workers=[replacement_worker_info])
-        worker._collective = mock.Mock()
-        worker._collective._name_group_map = {"cg-peer": group}
+        conn = mock.Mock()
+        conn._worker_addresses = [dead_worker_address]
+        conn._spec = types.SimpleNamespace(peers=[replacement_peer])
+        worker._rendezvous = mock.Mock()
+        worker._rendezvous._name_conn_map = {"cg-peer": conn}
+        worker._rendezvous.snapshot_local_connections.return_value = [("cg-peer", conn)]
 
         result = worker.on_concerned_worker_death(
             dead_worker_address, dead_unique_id="old_unique_id"
@@ -1068,20 +1149,14 @@ class TestCollectiveRaceGuards:
             "dead_worker_address": dead_worker_address.get_name(),
             "removed_groups": [],
         }
-        worker._collective.reset_local_group.assert_not_called()
+        worker._rendezvous.reset_local_connection.assert_not_called()
 
     def test_unregister_worker_cascades_to_non_actor_children(self):
         """Unregistering a parent worker cascades death to non-Ray-actor child workers."""
         from rlinf.scheduler.hardware import AcceleratorType
         from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 
-        wm = object.__new__(WorkerManager)
-        wm._root_workers = []
-        wm._concerned_worker_map = {}
-        wm._pending_death_notifications = {}
-        wm._worker_lifecycle_locks = {}
-        wm._known_dead_workers = set()
-        wm._liveness_lock = threading.RLock()
+        wm = WorkerManager(start_liveness_thread=False)
 
         def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
             return WorkerInfo(
@@ -1116,12 +1191,21 @@ class TestCollectiveRaceGuards:
 
         dispatched: list[dict] = []
 
-        def fake_dispatch(function_name, worker_addresses, kwargs, no_return=False):
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
             dispatched.append(
                 {
                     "function_name": function_name,
                     "worker_addresses": worker_addresses,
                     "kwargs": kwargs,
+                    "target_unique_ids": target_unique_ids,
+                    "target_generations": target_generations,
                 }
             )
 
@@ -1143,7 +1227,79 @@ class TestCollectiveRaceGuards:
         assert dispatched[0]["kwargs"] == {
             "dead_worker_address": child_addr,
             "dead_unique_id": "c-uid",
+            "dead_generation": 1,
         }
+        assert dispatched[0]["target_unique_ids"] == {watcher_addr: "a-uid"}
+        assert dispatched[0]["target_generations"] == {watcher_addr: 1}
+
+    def test_unregister_worker_twice_without_identity_notifies_once(self):
+        """Calling unregister_worker twice without unique_id/generation notifies watchers once."""
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        wm = WorkerManager(start_liveness_thread=False)
+
+        def _make_info(addr: WorkerAddress, actor_name: str, uid: str) -> WorkerInfo:
+            return WorkerInfo(
+                address=addr,
+                actor_name=actor_name,
+                rank=addr.rank,
+                group_world_size=1,
+                cluster_node_rank=0,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+                accelerator_model="",
+                accelerator_rank=-1,
+                node_ip="127.0.0.1",
+                node_port=10000,
+                available_accelerators=[],
+                hardware_infos=[],
+                unique_id=uid,
+                alive=True,
+            )
+
+        target_addr = WorkerAddress("RolloutGroup", 0)
+        watcher_addr = WorkerAddress("ActorGroup", 0)
+        wm.register_worker(
+            target_addr, _make_info(target_addr, "RolloutGroup:0", "r-uid")
+        )
+        wm.register_worker(
+            watcher_addr, _make_info(watcher_addr, "ActorGroup:0", "a-uid")
+        )
+        wm.register_concerned_workers(watcher_addr, [target_addr])
+
+        dispatched: list[dict] = []
+
+        def fake_dispatch(
+            function_name,
+            worker_addresses,
+            kwargs,
+            no_return=False,
+            target_unique_ids=None,
+            target_generations=None,
+        ):
+            dispatched.append(
+                {
+                    "function_name": function_name,
+                    "worker_addresses": worker_addresses,
+                    "kwargs": kwargs,
+                }
+            )
+
+        with (
+            mock.patch.object(wm, "_is_worker_actor_alive", return_value=True),
+            mock.patch.object(Worker, "dispatch_worker_cmd", side_effect=fake_dispatch),
+            mock.patch(
+                "rlinf.scheduler.manager.command_manager.CommandManager.get_proxy",
+                return_value=mock.MagicMock(),
+            ),
+        ):
+            wm.unregister_worker(target_addr)
+            wm.unregister_worker(target_addr)
+
+        assert not wm.get_worker_info(target_addr).alive
+        assert len(dispatched) == 1
+        assert dispatched[0]["function_name"] == "on_concerned_worker_death"
+        assert dispatched[0]["worker_addresses"] == [watcher_addr]
 
     def test_worker_address_normalizes_sequence_ranks(self):
         """Tuple and list rank paths compare equal and share map lookups."""
@@ -1162,11 +1318,13 @@ class TestCollectiveRaceGuards:
         empty_b = WorkerAddress("GroupB")
         assert empty_a.rank_path is not empty_b.rank_path
 
-    def test_run_collective_op_with_retry_waits_for_comm_lock(self):
+    def test_run_connection_op_with_retry_waits_for_comm_lock(self):
         worker = object.__new__(Worker)
-        worker._comm_lock = threading.RLock()
-        worker._collective = mock.Mock()
-        worker._collective._get_group_name.return_value = "cg-peer"
+        worker._comm_lock = _TrackedRLock()
+        worker._death_handler_lock = threading.Lock()
+        worker._pending_death_peers = {}
+        worker._worker_manager = None
+        worker._worker_address = WorkerAddress("self_group", 0)
         worker.log_warning = mock.Mock()
 
         worker_addresses = [
@@ -1181,14 +1339,14 @@ class TestCollectiveRaceGuards:
             nonlocal call_count
             call_count += 1
             if call_count == 1:
-                raise MCProcessGroupError("boom")
+                raise TransportError("boom")
             return "ok"
 
         result_holder = {}
 
         def run_retry():
             try:
-                result_holder["result"] = worker._run_collective_op_with_retry(
+                result_holder["result"] = worker._run_connection_op_with_retry(
                     worker_addresses, flaky_operation
                 )
             finally:
@@ -2458,6 +2616,43 @@ def test_clear_stub_import_preserves_real_flash_attn_module():
     assert sys.modules["flash_attn"] is real_flash_attn
 
 
+def test_patcher_apply_skips_non_module_sys_modules_entries(monkeypatch):
+    from typing import Optional
+
+    target_mod = types.ModuleType("_rlinf_test_patch_target")
+    replacement_mod = types.ModuleType("_rlinf_test_patch_replacement")
+    consumer_mod = types.ModuleType("_rlinf_test_patch_consumer")
+
+    def original_fn():
+        return "original"
+
+    def patched_fn():
+        return "patched"
+
+    target_mod.fn = original_fn
+    replacement_mod.fn = patched_fn
+    consumer_mod.fn = original_fn
+
+    monkeypatch.setitem(sys.modules, target_mod.__name__, target_mod)
+    monkeypatch.setitem(sys.modules, replacement_mod.__name__, replacement_mod)
+    monkeypatch.setitem(sys.modules, consumer_mod.__name__, consumer_mod)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_bool_entry", False)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_none_entry", None)
+    monkeypatch.setitem(sys.modules, "_rlinf_test_special_form_entry", Optional)
+
+    Patcher.add_patch(
+        f"{target_mod.__name__}.fn",
+        f"{replacement_mod.__name__}.fn",
+    )
+    Patcher.apply()
+
+    assert target_mod.fn is patched_fn
+    assert consumer_mod.fn is patched_fn
+    assert sys.modules["_rlinf_test_bool_entry"] is False
+    assert sys.modules["_rlinf_test_none_entry"] is None
+    assert sys.modules["_rlinf_test_special_form_entry"] is Optional
+
+
 def test_shutdown_workers_parallel_uses_batched_liveness_check():
     """_shutdown_workers shuts down multiple ranks concurrently with batched checks."""
     worker_group = object.__new__(WorkerGroup)
@@ -2468,15 +2663,12 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
     w1 = mock.Mock()
     w1._shutdown.remote.return_value = "ref-1"
     workers = [
-        types.SimpleNamespace(rank=0, worker=w0),
-        types.SimpleNamespace(rank=1, worker=w1),
+        WorkerGroup.WorkerRank(worker=w0, rank=0, unique_id="uid-0", generation=1),
+        WorkerGroup.WorkerRank(worker=w1, rank=1, unique_id="uid-1", generation=1),
     ]
 
     mock_wm = mock.Mock()
-    mock_wm.get_worker_info.side_effect = [
-        types.SimpleNamespace(unique_id="uid-0"),
-        types.SimpleNamespace(unique_id="uid-1"),
-    ]
+    mock_wm.unregister_worker.return_value = ("req-id", 0)
 
     with (
         mock.patch("ray.wait", return_value=(["ref-0", "ref-1"], [])) as wait_mock,
@@ -2498,7 +2690,7 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
                 set(),
             ],
         ) as list_alive_mock,
-        mock.patch.object(WorkerGroup, "_unregister_worker") as unregister_mock,
+        mock.patch.object(Worker, "wait_for_cmd_responses") as wait_cmd_mock,
         mock.patch("time.sleep", return_value=None),
         mock.patch(
             "rlinf.scheduler.manager.WorkerManager.get_proxy",
@@ -2514,10 +2706,23 @@ def test_shutdown_workers_parallel_uses_batched_liveness_check():
         mock.call("parallel_shutdown_group:0", namespace=Cluster.NAMESPACE),
         mock.call("parallel_shutdown_group:1", namespace=Cluster.NAMESPACE),
     ]
-    assert unregister_mock.call_args_list == [
-        mock.call(0, unique_id="uid-0"),
-        mock.call(1, unique_id="uid-1"),
+    assert mock_wm.unregister_worker.call_args_list == [
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 0),
+            unique_id="uid-0",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
+        mock.call(
+            WorkerAddress("parallel_shutdown_group", 1),
+            unique_id="uid-1",
+            generation=1,
+            return_notify_request=True,
+            clear_auto_recovery=True,
+        ),
     ]
+    assert wait_cmd_mock.call_count == 2
 
 
 def test_worker_list_alive_worker_names_filters_namespace_and_state():
@@ -2548,8 +2753,12 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     wm._root_workers = []
     wm._concerned_worker_map = {}
     wm._pending_death_notifications = {}
+    wm._slot_generations = {}
+    wm._fenced_generations = {}
     wm._worker_lifecycle_locks = {}
     wm._known_dead_workers = set()
+    wm._slot_generations = {}
+    wm._fenced_generations = {}
     wm._liveness_lock = threading.RLock()
     wm._liveness_stop_event = threading.Event()
 
@@ -2574,20 +2783,14 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     alive_addr = WorkerAddress("BatchGroup", 0)
     dead_addr = WorkerAddress("BatchGroup", 1)
     restarting_addr = WorkerAddress("BatchGroup", 2)
-    revived_addr = WorkerAddress("BatchGroup", 3)
 
     wm.register_worker(alive_addr, _make_info(alive_addr, "BatchGroup:0", "u0"))
     wm.register_worker(dead_addr, _make_info(dead_addr, "BatchGroup:1", "u1"))
     wm.register_worker(
         restarting_addr, _make_info(restarting_addr, "BatchGroup:2", "u2")
     )
-    revived_info = _make_info(revived_addr, "BatchGroup:3", "u3")
-    wm.register_worker(revived_addr, revived_info)
-    revived_info.alive = False
-    wm._known_dead_workers.add(revived_addr)
 
     unregistered: list[tuple[WorkerAddress, str | None]] = []
-    revived_calls: list[tuple[WorkerAddress, str | None]] = []
 
     def _stop_after_one_tick(_timeout: float) -> bool:
         wm._liveness_stop_event.set()
@@ -2604,7 +2807,7 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
         mock.patch.object(
             Worker,
             "list_alive_worker_names",
-            return_value={"BatchGroup:0", "BatchGroup:3"},
+            return_value={"BatchGroup:0"},
         ) as batch_mock,
         mock.patch(
             "ray.util.state.list_actors", side_effect=_confirm_list_actors
@@ -2613,13 +2816,6 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
             wm,
             "unregister_worker",
             side_effect=lambda addr, unique_id=None: unregistered.append(
-                (addr, unique_id)
-            ),
-        ),
-        mock.patch.object(
-            wm,
-            "_revive_worker",
-            side_effect=lambda addr, unique_id=None: revived_calls.append(
                 (addr, unique_id)
             ),
         ),
@@ -2633,7 +2829,6 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
     # Alive BatchGroup:0 was NOT individually queried; only missing candidates were confirmed.
     assert confirm_mock.call_count == 2
     assert unregistered == [(dead_addr, "u1")]
-    assert revived_calls == [(revived_addr, "u3")]
 
     # When dashboard/State API is unavailable (list_alive_worker_names -> None),
     # WorkerManager must fall back directly to GCS lookup without retrying list_actors.
@@ -2653,14 +2848,13 @@ def test_worker_manager_liveness_loop_batches_and_confirms_deaths():
                 (addr, unique_id)
             ),
         ),
-        mock.patch.object(wm, "_revive_worker"),
         mock.patch.object(
             wm._liveness_stop_event, "wait", side_effect=_stop_after_one_tick
         ),
     ):
         wm._run_liveness_check_loop()
 
-    assert gcs_mock.call_count == 4
+    assert gcs_mock.call_count == 3
     assert unregistered == [(dead_addr, "u1")]
 
 
@@ -2728,3 +2922,295 @@ def test_ascend_lazy_rotary_patch_defers_transformers_import(monkeypatch, tmp_pa
             if name == "transformers" or name.startswith("transformers."):
                 sys.modules.pop(name, None)
         sys.modules.update(saved_modules)
+
+
+def test_dynamic_scheduler_worker_module_and_state_isolation():
+    """Dynamic scheduler lives under rlinf.workers and keeps per-instance state."""
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    from rlinf.workers.dynamic_scheduler import (
+        ComponentManager,
+        RolloutScalingScheduler,
+        SchedulerWorker,
+    )
+    from rlinf.workers.dynamic_scheduler.utils import (
+        DynamicSchedulerState,
+        get_valid_dp_sizes,
+    )
+
+    assert issubclass(SchedulerWorker, Worker)
+    assert RolloutScalingScheduler is not None
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("rlinf.scheduler.dynamic_scheduler")
+
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"group_size": 2, "n_minibatches": 2},
+            "data": {"rollout_batch_size": 8},
+            "rollout": {"max_running_requests": 4},
+        }
+    )
+    assert get_valid_dp_sizes(cfg, total_gpus=8, model_parallel_size_with_cp=2) == [
+        1,
+        2,
+        4,
+    ]
+
+    placement = SimpleNamespace(
+        _components=["rollout", "actor", "inference"],
+        rollout_num_model_instances=2,
+        rollout_world_size=4,
+        actor_dp_size=1,
+        actor_world_size=2,
+        inference_dp_size=1,
+        inference_world_size=2,
+    )
+    kwargs = {
+        "config": cfg,
+        "component_placement": placement,
+        "use_pre_process_policy": True,
+        "use_wait_before_last_iter_policy": True,
+        "channel_factory": lambda name: name,
+        "_logger": logging.getLogger("test_dynamic_scheduler"),
+    }
+
+    with pytest.raises(ValueError, match="Expected component_role"):
+        ComponentManager.create("unknown", **kwargs)
+
+    managers_a = {
+        role: ComponentManager.create(role, **kwargs)
+        for role in ("rollout", "actor", "inference")
+    }
+    managers_b = {
+        role: ComponentManager.create(role, **kwargs)
+        for role in ("rollout", "actor", "inference")
+    }
+
+    with pytest.raises(RuntimeError, match="DynamicSchedulerState"):
+        managers_a["actor"]._get_scheduler_state()
+
+    state_a = DynamicSchedulerState(cfg, total_gpus=8, component_managers=managers_a)
+    state_b = DynamicSchedulerState(cfg, total_gpus=8, component_managers=managers_b)
+    for m in managers_a.values():
+        m.bind_scheduler_state(state_a)
+    for m in managers_b.values():
+        m.bind_scheduler_state(state_b)
+
+    state_a.update("rollout", released_gpu_num=2, incremental_gpu_num=0)
+    assert managers_a["actor"]._get_scheduler_state().available_gpu_num == 2
+    assert managers_b["actor"]._get_scheduler_state().available_gpu_num == 0
+
+
+def test_online_rollout_and_router_workers_http_server_routes():
+    """ServerRolloutWorker and OnlineRouterWorker serve JSON, SSE, and upgraded HTTPClient."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import aiohttp
+
+    from rlinf.scheduler import HTTPClient, HTTPServer
+    from rlinf.workers.rollout.server.online_router_worker import OnlineRouterWorker
+    from rlinf.workers.rollout.server.server_rollout_worker import (
+        ServerRolloutWorker,
+        TrainingDataStorage,
+    )
+
+    async def _run():
+        # 1. ServerRolloutWorker /api/training/submit over HTTPServer
+        rollout_w = ServerRolloutWorker.__new__(ServerRolloutWorker)
+        rollout_w._server_host = "127.0.0.1"
+        rollout_w._server_port = 0
+        rollout_w._http_server_name = "tracking_rollout"
+        rollout_w._http_server = None
+        rollout_w._server_started = False
+        rollout_w._data_source = asyncio.Queue()
+        rollout_w._storage = TrainingDataStorage({"enabled": False})
+        rollout_w._track_data_enable = True
+        rollout_w._http_servers = {}
+        rollout_w.log_info = lambda _msg: None
+        rollout_w.log_debug = lambda _msg: None
+
+        def _make_local_server(
+            name, *, host="127.0.0.1", port=0, register=False, **_kw
+        ):
+            del register
+            srv = HTTPServer(host=host, port=port)
+            rollout_w._http_servers[name] = srv
+            return srv
+
+        async def _close_local_server(name):
+            srv = rollout_w._http_servers.pop(name, None)
+            if srv is not None:
+                await srv.close()
+
+        rollout_w.create_http_server = _make_local_server
+        rollout_w.close_http_server = _close_local_server
+        rollout_w._setup_routes()
+        await rollout_w.server_start()
+        try:
+            url = f"http://127.0.0.1:{rollout_w._server_port}"
+            async with HTTPClient(url, transport="auto") as client:
+                reply = await client.post(
+                    "/api/training/submit",
+                    {"prompt": "hi", "completion": "world", "accepted": 1.0},
+                )
+                assert client.transport == "connection"
+                assert reply["status"] == "submitted"
+                assert reply["queue_position"] == 1
+            queued = await rollout_w._data_source.get()
+            assert queued["prompt"] == "hi"
+        finally:
+            await rollout_w.server_stop()
+
+        # 2. OnlineRouterWorker /v1/completions (JSON + SSE + 422 validation)
+        router_w = OnlineRouterWorker.__new__(OnlineRouterWorker)
+        router_w._server_host = "127.0.0.1"
+        router_w._server_port = 0
+        router_w._http_server_name = "online_router"
+        router_w._http_server = None
+        router_w._server_started = False
+        router_w._rollout_instance_num = 1
+        router_w._rollout_entry_ranks = [0]
+        router_w._sampling_params = {"temperature": 0.7}
+        router_w._sync_in_progress = False
+        router_w._old_requests_complete = asyncio.Event()
+        router_w._new_requests_blocked = asyncio.Event()
+        router_w._new_requests_blocked.set()
+        router_w._active_requests = {}
+        router_w._http_servers = {}
+        router_w.log_info = lambda _msg: None
+
+        class _FakeGenHandle:
+            async def async_wait(self):
+                return [
+                    [
+                        {
+                            "text": "def f(): pass",
+                            "meta_info": {"finish_reason": {"type": "stop"}},
+                        }
+                    ]
+                ]
+
+        router_w.rollout_worker = SimpleNamespace(
+            execute_on=lambda _rank: SimpleNamespace(
+                async_generate=lambda **_kw: _FakeGenHandle()
+            )
+        )
+
+        def _make_router_server(
+            name, *, host="127.0.0.1", port=0, register=False, **_kw
+        ):
+            del register
+            srv = HTTPServer(host=host, port=port)
+            router_w._http_servers[name] = srv
+            return srv
+
+        async def _close_router_server(name):
+            srv = router_w._http_servers.pop(name, None)
+            if srv is not None:
+                await srv.close()
+
+        router_w.create_http_server = _make_router_server
+        router_w.close_http_server = _close_router_server
+        router_w._setup_routes()
+        await router_w.server_start()
+        try:
+            url = f"http://127.0.0.1:{router_w._server_port}"
+            async with aiohttp.ClientSession() as raw:
+                async with raw.post(
+                    f"{url}/v1/completions", json={"prompt": "code", "stream": False}
+                ) as resp:
+                    assert resp.status == 200
+                    body = await resp.json()
+                    assert body["choices"][0]["text"] == "def f(): pass"
+
+                async with raw.post(
+                    f"{url}/v1/completions", json={"prompt": "code", "stream": True}
+                ) as resp:
+                    assert resp.status == 200
+                    assert "text/event-stream" in resp.content_type
+                    sse_text = await resp.text()
+                    assert "def f(): pass" in sse_text
+                    assert "data: [DONE]" in sse_text
+
+                async with raw.post(f"{url}/v1/completions", json={}) as resp:
+                    assert resp.status == 422
+        finally:
+            await router_w.server_stop()
+
+    asyncio.run(_run())
+
+
+class _IsolatedHttpDeviceWorker(Worker):
+    """Worker verifying HTTP device resolution under isolated multi-GPU placement."""
+
+    def __init__(self):
+        super().__init__()
+        self._srv = None
+
+    def start_http_probe_server(self, name: str) -> dict:
+        import asyncio
+
+        assert self.torch_platform is not None
+        assert self.torch_platform.is_initialized() is False
+        resolved = self._resolve_http_local_device()
+        self._srv = self.create_http_server(name, register=True)
+
+        async def _echo_gpu(payload: dict) -> dict:
+            t = payload["t"]
+            return {"dev": str(t.device), "sum": float(t.sum().item())}
+
+        self._srv.post("/echo_gpu", _echo_gpu)
+        self._srv_loop = asyncio.new_event_loop()
+        self._srv_thread = threading.Thread(
+            target=self._srv_loop.run_forever, daemon=True
+        )
+        self._srv_thread.start()
+        asyncio.run_coroutine_threadsafe(self._srv.start(), self._srv_loop).result(
+            timeout=15
+        )
+        return {
+            "rank": self._rank,
+            "local_rank": self._local_rank,
+            "local_accelerator_rank": self._local_accelerator_rank,
+            "resolved": str(resolved),
+            "url": self._srv.url,
+        }
+
+    def run_http_probe_client(self, name: str) -> dict:
+        import asyncio
+
+        assert self.torch_platform is not None
+        assert self.torch_platform.is_initialized() is False
+        resolved = self._resolve_http_local_device()
+
+        async def _call() -> dict:
+            cli = self.connect_http_server(name, transport="connection", timeout_s=20.0)
+            try:
+                t = torch.full((1024,), 3.0, device=resolved)
+                return await cli.post("/echo_gpu", {"t": t})
+            finally:
+                await cli.close()
+
+        reply = asyncio.run(_call())
+        return {
+            "rank": self._rank,
+            "local_rank": self._local_rank,
+            "local_accelerator_rank": self._local_accelerator_rank,
+            "resolved": str(resolved),
+            "reply": reply,
+        }
+
+    def stop_http_probe_server(self) -> None:
+        import asyncio
+
+        if self._srv is not None:
+            asyncio.run_coroutine_threadsafe(self._srv.close(), self._srv_loop).result(
+                timeout=15
+            )
+            self._srv_loop.call_soon_threadsafe(self._srv_loop.stop)
+            self._srv_thread.join(timeout=5)
+            self._srv_loop.close()
+            self._srv = None
