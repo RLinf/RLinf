@@ -126,6 +126,12 @@ runner
      - How often to launch a validation rollout (``-1`` to disable).
    * - ``runner.save_interval``
      - Checkpoint frequency in trainer steps.
+   * - ``runner.enable_per_step_save``
+     - Boolean, default ``false``. Save a temporary checkpoint on each step between periodic saves (requires ``runner.task_type: reasoning``).
+   * - ``runner.max_ckpt_to_keep``
+     - Integer or ``null``. Maximum number of complete periodic checkpoints to keep. ``null`` and non-positive integers keep all checkpoints.
+   * - ``runner.resume_dir``
+     - Path to a complete step directory, or ``auto`` (Reasoning, Agent, and SuperMimic) to load the latest complete step. Leave unset to start from scratch. See :doc:`resume`.
    * - ``runner.seq_length``
      - Total sequence length (prompt + generated response) fed into models.
 

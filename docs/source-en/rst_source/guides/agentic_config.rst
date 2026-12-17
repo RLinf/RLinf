@@ -569,9 +569,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - Backend communication timeout.
    * - ``actor.megatron.ckpt_format``
-     - Checkpoint format (e.g., ``torch``).
+     - Checkpoint format: defaults to ``torch_dist`` when ``use_dist_ckpt`` is ``true`` and ``torch`` otherwise. If set explicitly, it must match ``use_dist_ckpt``.
    * - ``actor.megatron.use_dist_ckpt``
      - Use distributed (sharded) checkpointing.
+   * - ``actor.megatron.async_save``
+     - Boolean, default ``false``. Write checkpoints in the background (requires ``runner.task_type: reasoning`` and ``use_dist_ckpt: true``). See :doc:`resume`.
+   * - ``actor.megatron.async_strategy``
+     - Async queue strategy. RLinf supports only ``mcore`` (default).
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - Boolean, default ``false``. Distribute checkpoint writes across data-parallel ranks.
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - With fully parallel saves enabled, the data-parallel group (``dp``) shares the writes by default. Set ``ep_dp`` to use the expert data-parallel group on Megatron-Core 0.17 or later.
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - Controls how Megatron handles key mismatches when loading distributed checkpoints. The default ``assume_ok_unexpected`` skips the upfront key check. Use ``raise_all`` to fail on missing or extra keys.
+   * - ``actor.megatron.save_hf_ckpt``
+     - Boolean, default ``true``. Export Hugging Face weights with Megatron-Bridge on periodic saves.
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - Backend used for TP bootstrap (e.g., ``nccl``).
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -618,6 +630,14 @@ Used when ``actor.training_backend`` is ``fsdp``.
      - Description
    * - ``actor.fsdp_config.strategy``
      - FSDP strategy: ``fsdp`` or ``fsdp2`` (case-insensitive).
+   * - ``actor.fsdp_config.async_save``
+     - Boolean, default ``false``. Write actor DCP checkpoints in the background (requires ``runner.task_type: reasoning``; falls back to synchronous saves when EMA is enabled). See :doc:`resume`.
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - Boolean, default ``true``. Use pinned CPU memory for async checkpoint staging buffers.
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - Integer >= 1, default ``1``. Number of writer threads per rank for asynchronous DCP saves.
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - Boolean, default ``true``. Export full model weights on periodic saves.
    * - ``actor.fsdp_config.sharding_strategy``
      - Sharding strategy: ``full_shard``, ``shard_grad_op``, ``hybrid_shard``, or
        ``no_shard``.

@@ -20,6 +20,7 @@ import os
 import socket
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from threading import Event
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ from rlinf.hybrid_engines.fsdp.mixed_precision import (
     build_mixed_precision,
     get_mixed_precision_wrap_policy,
 )
+from rlinf.hybrid_engines.fsdp.strategy.checkpoint import FSDPCheckpointTask
 from rlinf.hybrid_engines.fsdp.utils import (
     apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
@@ -2840,6 +2842,115 @@ def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("async_save", "false"),
+        ("async_save_pinned_memory", 1),
+        ("async_save_thread_count", True),
+        ("async_save_thread_count", 0),
+    ],
+)
+def test_fsdp_rejects_invalid_async_checkpoint_options(option, value):
+    cfg = OmegaConf.create({"fsdp_config": {"mixed_precision": {}, option: value}})
+    with pytest.raises(ValueError, match=option):
+        validate_fsdp_cfg(cfg)
+
+
+@pytest.mark.parametrize("temporary", [False, True])
+def test_async_checkpoint_restores_state_at_submission(
+    tmp_path, single_rank_env, monkeypatch, temporary
+):
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import fully_shard
+
+    from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+    dist.init_process_group("gloo")
+    cfg = validate_fsdp_cfg(
+        OmegaConf.create(
+            {
+                "model": {"precision": "fp32"},
+                "fsdp_config": {
+                    "strategy": "fsdp2",
+                    "mixed_precision": {},
+                    "async_save": True,
+                },
+            }
+        )
+    )
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    manager = FSDPModelManager(cfg, world_size=1, rank=0)
+    # Keep accelerator RNG state out of the CPU checkpoint on GPU runners.
+    monkeypatch.setattr(Worker, "torch_platform", None)
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
+    model = manager.model = nn.Linear(2, 1, bias=False)
+    fully_shard(model, mesh=init_device_mesh("cpu", (1,)))
+    optimizer = manager.optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    scheduler = manager.lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1)
+    model.weight.grad = torch.ones_like(model.weight)
+    optimizer.step()
+    scheduler.step()
+    expected_weight = model.weight.full_tensor().detach().clone()
+    expected_optimizer = copy.deepcopy(optimizer.state_dict())
+    expected_scheduler = copy.deepcopy(scheduler.state_dict())
+    expected_rng = torch.get_rng_state()
+
+    # Hold disk I/O until the next update has modified the live tensors.
+    write_allowed = Event()
+    save = dcp.save
+
+    def delayed_save(*args, **kwargs):
+        assert write_allowed.wait(timeout=30)
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(dcp, "save", delayed_save)
+    try:
+        assert manager.save_checkpoint(str(tmp_path), step=1, is_temporary=temporary)
+        assert not manager.poll_checkpoint()
+        full_weights = tmp_path / "model_state_dict" / "full_weights.pt"
+        if temporary:
+            assert not full_weights.exists()
+        else:
+            exported = torch.load(full_weights, weights_only=True)
+            torch.testing.assert_close(exported["weight"], expected_weight)
+        model.weight.grad.fill_(torch.rand(()).item())
+        optimizer.step()
+        scheduler.step()
+        assert not torch.equal(model.weight.full_tensor(), expected_weight)
+    finally:
+        write_allowed.set()
+        manager.close_checkpoint()
+
+    manager.load_checkpoint(str(tmp_path))
+    torch.testing.assert_close(
+        model.weight.full_tensor(), expected_weight, rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        optimizer.state_dict(), expected_optimizer, rtol=0, atol=0
+    )
+    assert scheduler.state_dict() == expected_scheduler
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+def test_async_checkpoint_write_failure_reaches_every_waiter():
+    def fail_write():
+        raise OSError("disk full")
+
+    task = FSDPCheckpointTask()
+    task.start()
+    task.submit(fail_write)
+    try:
+        for finish in (task.wait, task.poll, task.close):
+            with pytest.raises(OSError, match="disk full"):
+                finish()
+    finally:
+        task.abort()
+
+
 def _make_ema_model_manager(
     model: torch.nn.Module,
     *,
@@ -2851,6 +2962,7 @@ def _make_ema_model_manager(
 
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
     from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
 
     cfg = OmegaConf.create(
         {
@@ -2871,45 +2983,33 @@ def _make_ema_model_manager(
     mgr.optimizer = torch.optim.SGD(
         [p for p in model.parameters() if p.requires_grad], lr=0.1
     )
-    mgr.lr_scheduler = MagicMock()
+    mgr.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(mgr.optimizer, lambda _: 1.0)
     mgr.grad_scaler = torch.amp.GradScaler(enabled=False)
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 0
     mgr.is_weight_offloaded = False
     mgr.is_optimizer_offloaded = False
     mgr.ema = FSDPEMA.from_config(model, cfg.optim, logger=mgr._logger)
+    mgr._checkpoint_task = FSDPCheckpointTask()
 
-    strategy = MagicMock()
-    strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
-    )
-    strategy.offload_optimizer.side_effect = lambda opt: None
-    strategy.onload_optimizer.side_effect = lambda opt, device: None
-    strategy.get_model_state_dict.side_effect = (
-        lambda m, cpu_offload, full_state_dict: {
-            k: v.detach().cpu().clone() for k, v in m.state_dict().items()
-        }
-    )
-    strategy.save_npu_weight.side_effect = lambda obj, path: torch.save(obj, path)
-
-    def _fake_save_checkpoint(
-        m, opt, sched, save_path, save_full_model_weights=True, **kwargs
-    ):
-        if save_full_model_weights:
-            sd_dir = os.path.join(save_path, "model_state_dict")
-            os.makedirs(sd_dir, exist_ok=True)
-            torch.save(m.state_dict(), os.path.join(sd_dir, "full_weights.pt"))
-
-    strategy.save_checkpoint.side_effect = _fake_save_checkpoint
-    strategy.load_checkpoint.side_effect = lambda *args, **kwargs: None
+    strategy = FSDP2Strategy(cfg, world_size=1)
+    strategy.clip_grad_norm_ = MagicMock()
+    strategy.offload_param_and_grad = MagicMock()
+    strategy.onload_param_and_grad = MagicMock()
+    strategy.load_checkpoint = MagicMock()
     mgr._strategy = strategy
     return mgr
 
 
-def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
+def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch, single_rank_env):
+    from unittest.mock import MagicMock
+
     from rlinf.hybrid_engines.fsdp.ema import FSDPEMA
 
+    dist.init_process_group("gloo")
+    monkeypatch.setattr(
+        "rlinf.hybrid_engines.fsdp.strategy.base.clear_memory", lambda: None
+    )
     torch.manual_seed(0)
     model = torch.nn.Sequential(torch.nn.Linear(4, 3), torch.nn.Linear(3, 2))
     model[1].bias.requires_grad_(False)
@@ -2942,7 +3042,8 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # while preserving raw weights in raw_full_weights.pt.
     ckpt_dir = tmp_path / "ckpt_step_1"
     mgr.is_weight_offloaded = True
-    mgr.save_checkpoint(str(ckpt_dir))
+    mgr._cfg.fsdp_config.async_save = True
+    assert mgr.save_checkpoint(str(ckpt_dir)) is False
 
     assert mgr.is_weight_offloaded is True
     torch.testing.assert_close(model[0].weight, live_w0)
@@ -2958,8 +3059,11 @@ def test_fsdp_ema_update_offload_and_checkpoint(tmp_path, monkeypatch):
     # NPU path delegates full_weights save to strategy.save_npu_weight.
     npu_ckpt = tmp_path / "ckpt_npu"
     monkeypatch.setattr(Worker, "torch_device_type", "npu")
+    npu_save = MagicMock(side_effect=torch.save)
+    monkeypatch.setattr(type(mgr._strategy), "save_npu_weight", npu_save)
     mgr.save_checkpoint(str(npu_ckpt))
-    assert mgr._strategy.save_npu_weight.called
+    full_path = npu_ckpt / "model_state_dict" / "full_weights.pt"
+    assert [call.args[1] for call in npu_save.call_args_list] == [str(full_path)] * 2
 
     # load_checkpoint restores exact EMA weights without mutating live weights.
     with torch.no_grad():
@@ -7148,6 +7252,7 @@ def test_fsdp_model_manager_load_checkpoint_preserves_streamed_adamw(monkeypatch
     mgr.is_optimizer_offloaded = False
     mgr.model = torch.nn.Module()
     mgr.optimizer = opt
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.lr_scheduler = MagicMock()
     mgr.ema = None
 
@@ -7226,6 +7331,7 @@ def test_fsdp_model_manager_streamed_adamw_ema_and_critic_warmup():
     mgr.store_requires_grad_param_name = []
     mgr.optimizer_steps = 0
     mgr.critic_warmup_steps = 1
+    mgr._checkpoint_task = FSDPCheckpointTask()
     mgr.ema = MagicMock()
     mgr._strategy = MagicMock()
     mgr._strategy.clip_grad_norm_.return_value = 0.5

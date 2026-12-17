@@ -560,9 +560,21 @@ actor
    * - ``actor.megatron.distributed_timeout_minutes``
      - 后端通信超时。
    * - ``actor.megatron.ckpt_format``
-     - 检查点格式（例如 ``torch``）。
+     - checkpoint 格式：``use_dist_ckpt`` 为 ``true`` 时默认为 ``torch_dist``，否则为 ``torch``；显式指定时必须与 ``use_dist_ckpt`` 一致。
    * - ``actor.megatron.use_dist_ckpt``
      - 使用分布式（分片）检查点。
+   * - ``actor.megatron.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 checkpoint（需 ``runner.task_type: reasoning`` 且 ``use_dist_ckpt: true``）。详见 :doc:`resume`。
+   * - ``actor.megatron.async_strategy``
+     - 异步保存队列策略，仅支持 ``mcore``\ （默认）。
+   * - ``actor.megatron.ckpt_fully_parallel_save``
+     - 布尔值，默认 ``false``。在数据并行 rank 间并行保存分布式 checkpoint。
+   * - ``actor.megatron.ckpt_fully_parallel_save_process_group``
+     - 开启全并行保存后，默认由数据并行组（``dp``）分担写盘任务。Megatron-Core 0.17 及以上版本支持改用专家数据并行组（``ep_dp``）。
+   * - ``actor.megatron.dist_ckpt_strictness``
+     - 加载分布式 checkpoint 时，默认值 ``assume_ok_unexpected`` 会跳过对 key 的预检查。设为 ``raise_all`` 后，缺少或多出 key 都会报错。
+   * - ``actor.megatron.save_hf_ckpt``
+     - 布尔值，默认 ``true``。使用 Megatron-Bridge 定期保存时同时导出 Hugging Face 权重。
    * - ``actor.megatron.tp_comm_bootstrap_backend``
      - 用于 TP 引导的后端（例如 ``nccl``）。
    * - ``actor.megatron.tp_comm_overlap_cfg``
@@ -609,6 +621,14 @@ actor
      - 说明
    * - ``actor.fsdp_config.strategy``
      - FSDP 策略：``fsdp`` 或 ``fsdp2``\ （不区分大小写）。
+   * - ``actor.fsdp_config.async_save``
+     - 布尔值，默认 ``false``。后台异步写入 actor 的 DCP checkpoint（需 ``runner.task_type: reasoning``；开启 EMA 时自动回退为同步保存）。详见 :doc:`resume`。
+   * - ``actor.fsdp_config.async_save_pinned_memory``
+     - 布尔值，默认 ``true``。为异步保存缓冲区使用固定（pinned）CPU 内存。
+   * - ``actor.fsdp_config.async_save_thread_count``
+     - 整数（>= 1），默认 ``1``。每个 rank 异步写入 DCP 时的写盘线程数。
+   * - ``actor.fsdp_config.save_full_model_weights``
+     - 布尔值，默认 ``true``。定期保存时导出完整模型权重。
    * - ``actor.fsdp_config.sharding_strategy``
      - 分片策略：``full_shard``、``shard_grad_op``、``hybrid_shard`` 或 ``no_shard``。
    * - ``actor.fsdp_config.cpu_offload``
