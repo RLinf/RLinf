@@ -2409,9 +2409,9 @@ class Connection:
                 require_contiguous=self._require_contiguous,
             )
             if async_op:
-                # Snapshot mutable non-tensor bulk buffers synchronously before
-                # handing presplit to the async worker thread so caller edits
-                # or resizes never race with wire transmission.
+                # Snapshot non-bytes bulk buffers synchronously before handing
+                # presplit to the async worker thread so it holds only
+                # self-owning immutable bytes with no live buffer exports.
                 self._wire_codec._freeze_mutable_chunks(presplit[0], presplit[3])
             has_accel_payload = bool(presplit[2])
 
@@ -2470,12 +2470,6 @@ class Connection:
             send_event.record()
 
         if async_op:
-            if presplit is not None:
-                send_work.add_done_callback(
-                    lambda _fut, _c=presplit[0], _o=presplit[3]: (
-                        self._wire_codec._release_chunks(_c, _o)
-                    )
-                )
             send_work._accel_device_index = self._capture_caller_accel_device(
                 object if isinstance(object, torch.Tensor) else None
             )
@@ -2807,7 +2801,6 @@ class Connection:
                     channel_id=comm_id % Connection.POOL_SIZE,
                     sync_ack=self._require_delivery_ack,
                 )
-                self._wire_codec._release_chunks(skeleton_chunks, owners)
                 return
             skeleton = self._wire_codec._coalesce_chunks_bytes(skeleton_chunks)
         finally:
@@ -2858,7 +2851,6 @@ class Connection:
                         )
                     if accel_tensors:
                         self._send_accel_tensors(accel_tensors, comm_id)
-                self._wire_codec._release_chunks(skeleton_chunks, owners)
             except (EOFError, ConnectionError, OSError, TransportError):
                 raise
             except Exception as exc:

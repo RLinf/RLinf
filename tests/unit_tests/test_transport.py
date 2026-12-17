@@ -4696,8 +4696,8 @@ def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_re
     assert not errs, f"Transport peer errors: {errs!r}"
     assert got_final == [small_blob]
 
-    # 2. Connection._atomic_send with caller-supplied presplit preserves owners on
-    #    retryable TransportError and clears owners only after a successful send.
+    # 2. Connection._atomic_send never mutates caller-supplied presplit (neither on
+    #    retryable TransportError nor on completion); caller retains ownership.
     codec = BinaryFrameCodec()
     presplit = codec.split_payload_chunks({"blob": b"K" * (128 * 1024)})
     assert len(presplit[3]) == 1
@@ -4731,6 +4731,8 @@ def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_re
     assert len(presplit[3]) == 1  # owners intact for retry
     conn._atomic_send(work=None, object=None, comm_id=0, presplit=presplit)
     assert flaky.calls == 2
+    assert len(presplit[0]) == 3 and len(presplit[3]) == 1
+    codec._release_chunks(presplit[0], presplit[3])
     assert len(presplit[0]) == 0 and len(presplit[3]) == 0
 
 
@@ -4984,6 +4986,70 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         got3 = c1.recv()
         w3.wait()
         assert got3["b"] == exp_b3 and torch.equal(got3["t"], torch.arange(8))
+
+        # Async read-only memoryview cases (F4):
+        # (a) memoryview(bytearray).toreadonly() mutated after send returns,
+        # (b) memoryview(bytes) released immediately after send returns,
+        # (c) read-only cast("H") SHM view released & pool closed before recv/wait.
+        ba_ro = bytearray(b"A" * 300_000)
+        mv_ba_ro = memoryview(ba_ro).toreadonly()
+        mv_bytes_ro = memoryview(b"B" * 100_000)
+        shm_pool = SHMBufferPool.create(size_bytes=400_000)
+        try:
+            shm_pool._shm.buf[:300_000] = b"C" * 300_000
+            mv_shm_ro = shm_pool._shm.buf[:300_000].cast("H").toreadonly()
+            w_ro = c0.send(
+                {"ba_ro": mv_ba_ro, "bytes_ro": mv_bytes_ro, "shm_ro": mv_shm_ro},
+                async_op=True,
+            )
+            mv_ba_ro.release()
+            ba_ro[:] = b"Z" * 300_000
+            ba_ro.append(1)
+            mv_bytes_ro.release()
+            mv_shm_ro.release()
+            shm_pool.close()
+        finally:
+            shm_pool.close()
+        got_ro = c1.recv()
+        w_ro.wait()
+        assert got_ro["ba_ro"] == b"A" * 300_000
+        assert got_ro["bytes_ro"] == b"B" * 100_000
+        assert got_ro["shm_ro"] == b"C" * 300_000
+
+        # Detaching an in-flight async send on close(drain_timeout=...) must not
+        # mutate presplit[0] underneath the detached worker thread (F5).
+        entered_send = _threading.Event()
+        release_send = _threading.Event()
+        observed_lens: list[tuple[int, int]] = []
+        tr = c0._transport
+        assert tr is not None
+        orig_send_chunks = tr.send_bytes_chunks
+
+        def _blocking_send_chunks(chunks, **kwargs) -> None:
+            before = len(chunks)
+            entered_send.set()
+            release_send.wait(timeout=5.0)
+            after = len(chunks)
+            observed_lens.append((before, after))
+            orig_send_chunks(chunks, **kwargs)
+
+        tr.send_bytes_chunks = _blocking_send_chunks  # type: ignore[method-assign]
+        try:
+            w_detach = c0.send({"blob": b"X" * 100_000}, async_op=True)
+            assert entered_send.wait(timeout=5.0)
+            c0.close(drain_timeout=0.05)
+            assert w_detach.done()
+            release_send.set()
+            # Give the detached thread a moment to observe `chunks` after close().
+            import time as _time
+
+            deadline = _time.monotonic() + 2.0
+            while not observed_lens and _time.monotonic() < deadline:
+                _time.sleep(0.01)
+            assert observed_lens and observed_lens[0][0] == observed_lens[0][1] == 3
+        finally:
+            release_send.set()
+            tr.send_bytes_chunks = orig_send_chunks  # type: ignore[method-assign]
     finally:
         c0.close()
         c1.close()

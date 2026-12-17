@@ -1733,28 +1733,20 @@ class BinaryFrameCodec:
         chunks: list[bytes | bytearray | memoryview],
         owners: list[Any],
     ) -> None:
-        """Snapshot mutable bulk chunks to immutable ``bytes`` for async sends."""
-        released_ids: set[int] = set()
+        """Snapshot non-``bytes`` bulk chunks to immutable ``bytes`` for async sends."""
         for idx, chunk in enumerate(chunks):
             if isinstance(chunk, bytearray):
                 chunks[idx] = bytes(chunk)
-            elif isinstance(chunk, memoryview) and not chunk.readonly:
+            elif isinstance(chunk, memoryview):
                 chunks[idx] = chunk.tobytes()
-                released_ids.add(id(chunk))
-        if not released_ids:
-            return
-        kept_owners: list[Any] = []
         for item in owners:
             if (
                 isinstance(item, tuple)
                 and len(item) == 2
                 and isinstance(item[1], memoryview)
-                and id(item[1]) in released_ids
             ):
                 item[1].release()
-                continue
-            kept_owners.append(item)
-        owners[:] = kept_owners
+        owners.clear()
 
     # ------------------------------------------------------------------
     # RLF1 single-stream frame API (HTTP / WebSocket / control headers)
