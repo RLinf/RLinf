@@ -5,10 +5,10 @@
 #
 # Placement (1 node, 8xB300):
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
-#   - rollout (1x SGLang 0.5.22 TP2 + 3-step frozen NEXTN MTP): GPUs 4-5
+#   - rollout (3x SGLang 0.5.22 TP1 + 3-step frozen NEXTN MTP): GPUs 4, 5, 6
 #   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node
 #   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 16 x Cohort-8 = 128
-#     Isaac Sim envs across GPUs 6-7 via zero-Ray cross-venv SubprocessCohortClient
+#     Isaac Sim envs on GPU 7 (~181/275 GiB) via zero-Ray SubprocessCohortClient
 #
 # Isolated venv / resident server options:
 #   - Set `envs.robodojo.python_interpreter_path` to `.venv-robodojo/bin/python`
@@ -36,8 +36,8 @@ cluster:
   num_nodes: 1
   component_placement:
     actor: 0-3
-    rollout: 4-5
-    reward: 4-5
+    rollout: 4-6
+    reward: 4-6
 
 runner:
   experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
@@ -53,7 +53,7 @@ rollout_buffer:
   max_buffered_groups: 64
 
 session_server:
-  num_servers: 1
+  num_servers: 3
   payload_shards: 2
   max_pending_payload_bytes: 42949672960
 
@@ -68,7 +68,7 @@ envs:
     node_ranks: null
     num_slots: 256
     lease_ttl_s: 600.0
-    mix_weight: 0.5
+    mix_weight: 0.35
     task_suite_name: libero_all
     camera_height: 512
     camera_width: 512
@@ -78,7 +78,7 @@ envs:
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
-    egl_device_ids: [4, 5]
+    egl_device_ids: [4, 5, 6]
     python_interpreter_path: null
 
   robodojo:
@@ -90,9 +90,9 @@ envs:
     # GRPO cohort level inside RoboDojoGroupCohortPool.
     num_slots: 512
     lease_ttl_s: 2400.0
-    startup_timeout_s: 900.0
+    startup_timeout_s: 1200.0
     request_timeout_s: 1800.0
-    mix_weight: 0.5
+    mix_weight: 0.65
     tasks:
       - general_pickup
       - stack_bowls
@@ -104,14 +104,14 @@ envs:
       - organize_table
     seeds_path: null
     num_layouts_per_task: 50
-    gpu_ids: [6, 7]
-    cohorts_per_gpu: 8
+    gpu_ids: [7]
+    cohorts_per_gpu: 16
     cohort_size: 8
     # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
     assets_path: null
     source_root: null
     python_interpreter_path: null
-    png_compress_level: 1
+    png_compress_level: 0
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
@@ -128,13 +128,13 @@ envs:
       max_episode_steps: 400
 
 rollout:
-  tensor_parallel_size: 2
-  gpu_memory_utilization: 0.75
-  max_running_requests: 128
-  cuda_graph_max_bs: 128
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.78
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
   sglang:
-    max_mamba_cache_size: 768
-    torch_compile_max_bs: 128
+    max_mamba_cache_size: 512
+    torch_compile_max_bs: 64
   model:
     embodiment: "mixed"
 
@@ -145,6 +145,8 @@ actor:
     lr: 5.0e-7
     clip_grad: 0.5
   fsdp_config:
-    # 3-camera RoboDojo trajectories can reach ~68K tokens (170+ images); keep
-    # extra GPU headroom below 275 GiB (baseline peaked at 251 GiB at 150 GiB).
+    # Trade spare B300 VRAM + 3.2 TB free host RAM for ~40% less backward recompute
+    # while keeping peak GPU memory safely below 275 GiB on 3-camera RoboDojo seqs.
+    gradient_checkpointing_ratio: 0.6
     activation_cpu_offload_gpu_limit_gb: 120.0
+    activation_cpu_offload_pinned_pool_gb: 256.0
