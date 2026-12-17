@@ -35,14 +35,21 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
-from rlinf.algorithms.kl_clip import KLClip, finalize_kl_clip_metrics, transition_kl
+from rlinf.algorithms.kl_clip import (
+    BEHAVIOR_TRANSITION_MEAN,
+    BEHAVIOR_TRANSITION_STD,
+    compute_kl_clip_ratio,
+    finalize_kl_clip_metrics,
+    pop_kl_clip_stats,
+    transition_kl,
+)
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
     apply_importance_sampling_correction,
     compute_entropy_loss,
     safe_normalize,
 )
-from rlinf.config import _validate_kl_clip, validate_cfg
+from rlinf.config import SupportedModel, _validate_kl_clip_cfg, validate_cfg
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
@@ -873,7 +880,6 @@ def test_kl_clip_metrics_track_effective_clips():
         {"mean": torch.zeros_like(mean), "std": std},
         {"mean": mean, "std": std},
     )
-    kl_clip = KLClip(target_kl=0.05, device=logprobs.device)
     loss, metrics = policy_loss(
         task_type="embodied",
         loss_type="actor",
@@ -887,11 +893,12 @@ def test_kl_clip_metrics_track_effective_clips():
         loss_mask_ratio=torch.ones(6, 1),
         clip_ratio_low=0.2,
         clip_ratio_high=0.2,
-        ppo_conditional_kl=kl,
-        kl_clip=kl_clip,
+        conditional_kl=kl,
+        kl_clip_target=0.05,
     )
     loss.backward()
-    metrics.update(kl_clip.totals())
+    stats = pop_kl_clip_stats(metrics)
+    metrics.update(stats)
     finalize_kl_clip_metrics(metrics)
 
     assert loss.item() == pytest.approx((-1.1 - 1.05 + 1.15 + 0.9 - 1.1) / 6)
@@ -899,8 +906,8 @@ def test_kl_clip_metrics_track_effective_clips():
         logprobs.grad.flatten(), torch.tensor([0, -1.05, 0, 1.15, 0, 0]) / 6
     )
     assert metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
-    assert metrics["actor/kl_clip/tight_frac"] == 1.0
-    assert metrics["actor/kl_clip/extra_frac"] == pytest.approx(2 / 5)
+    assert metrics["actor/kl_clip_tightened_fraction"] == 1.0
+    assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(2 / 5)
 
 
 def _kl_clip_cfg(**overrides):
@@ -909,14 +916,26 @@ def _kl_clip_cfg(**overrides):
             "runner": {
                 "task_type": "embodied",
                 "use_training_pipeline": False,
-                "async_mode": False,
                 "only_eval": False,
                 "per_worker_log": False,
                 "logger": {"log_path": "/tmp", "experiment_name": "test"},
             },
             "cluster": {"num_nodes": 1},
-            "actor": {"training_backend": "fsdp"},
-            "rollout": {"rollout_backend": "huggingface"},
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openpi",
+                    "num_steps": 5,
+                    "openpi": {
+                        "noise_method": "flow_sde",
+                        "noise_level": 0.5,
+                        "joint_logprob": False,
+                        "is_nft": False,
+                        "num_steps": 5,
+                    },
+                },
+            },
+            "rollout": {"rollout_backend": "huggingface", "model": {}},
             "algorithm": {
                 "kl_clip_target": 0.05,
                 "loss_type": "actor_critic",
@@ -927,42 +946,101 @@ def _kl_clip_cfg(**overrides):
         }
     )
     for key, value in overrides.items():
-        OmegaConf.update(cfg, key, value)
+        OmegaConf.update(cfg, key, value, merge=False)
     return cfg
 
 
 @pytest.mark.parametrize("loss_type", ["actor", "actor_critic"])
-def test_validate_kl_clip_accepts_sync_fsdp_embodied_configs(loss_type):
-    cfg = _kl_clip_cfg(**{"algorithm.loss_type": loss_type})
-    _validate_kl_clip(cfg, cfg.algorithm.kl_clip_target)
+@pytest.mark.parametrize("rollout_backend", ["huggingface", None])
+def test_validate_kl_clip_accepts_sync_fsdp_embodied_configs(
+    loss_type, rollout_backend
+):
+    cfg = _kl_clip_cfg(
+        **{
+            "algorithm.loss_type": loss_type,
+            "rollout.rollout_backend": rollout_backend,
+        }
+    )
+    _validate_kl_clip_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
 
 
 @pytest.mark.parametrize(
     "target_kl", [True, False, 0, -0.05, float("inf"), float("nan"), "0.05"]
 )
 def test_validate_kl_clip_rejects_invalid_targets(target_kl):
-    cfg = _kl_clip_cfg()
+    cfg = _kl_clip_cfg(**{"algorithm.kl_clip_target": target_kl})
     with pytest.raises(ValueError, match="finite positive algorithm.kl_clip_target"):
-        _validate_kl_clip(cfg, target_kl)
+        _validate_kl_clip_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    ("overrides", "model_type", "pattern"),
     [
-        {"algorithm.recompute_logprobs": True},
-        {"algorithm.logprob_type": "token_level"},
-        {"algorithm.reward_type": "action_level"},
-        {"runner.use_training_pipeline": True},
-        {"runner.async_mode": True},
-        {"actor.training_backend": "megatron"},
-        {"rollout.rollout_backend": "sglang"},
-        {"algorithm.loss_type": "embodied_refl"},
+        (
+            {"algorithm.recompute_logprobs": True},
+            SupportedModel.OPENPI,
+            "recompute_logprobs",
+        ),
+        (
+            {"algorithm.logprob_type": "token_level"},
+            SupportedModel.OPENPI,
+            "logprob_type",
+        ),
+        (
+            {"algorithm.reward_type": "action_level"},
+            SupportedModel.OPENPI,
+            "reward_type",
+        ),
+        (
+            {"runner.use_training_pipeline": True},
+            SupportedModel.OPENPI,
+            "use_training_pipeline",
+        ),
+        (
+            {"actor.training_backend": "megatron"},
+            SupportedModel.OPENPI,
+            "training_backend",
+        ),
+        (
+            {"rollout.rollout_backend": "sglang"},
+            SupportedModel.OPENPI,
+            "rollout_backend",
+        ),
+        (
+            {"algorithm.loss_type": "embodied_refl"},
+            SupportedModel.OPENPI,
+            "supports_kl_clip",
+        ),
+        ({}, SupportedModel.OPENVLA, "currently only supports openpi"),
+        (
+            {"actor.model.openpi.noise_method": "flow_ode"},
+            SupportedModel.OPENPI,
+            "noise_method",
+        ),
+        ({"actor.model.openpi.noise_level": 0.0}, SupportedModel.OPENPI, "noise_level"),
+        (
+            {"actor.model.openpi.joint_logprob": True},
+            SupportedModel.OPENPI,
+            "joint_logprob",
+        ),
+        ({"actor.model.openpi.is_nft": True}, SupportedModel.OPENPI, "is_nft"),
+        ({"actor.model.openpi.num_steps": 0}, SupportedModel.OPENPI, "num_steps"),
+        (
+            {"rollout.model": {"openpi": {"noise_level": 0.2}}},
+            SupportedModel.OPENPI,
+            "matching actor and rollout openpi.noise_level",
+        ),
+        (
+            {"rollout.model": {"openpi": {"num_steps": 3}}},
+            SupportedModel.OPENPI,
+            "matching actor and rollout denoise num_steps",
+        ),
     ],
 )
-def test_validate_kl_clip_rejects_unsupported_configs(overrides):
+def test_validate_kl_clip_rejects_unsupported_configs(overrides, model_type, pattern):
     cfg = _kl_clip_cfg(**overrides)
-    with pytest.raises(ValueError, match="synchronous FSDP PPO or GRPO"):
-        _validate_kl_clip(cfg, cfg.algorithm.kl_clip_target)
+    with pytest.raises(ValueError, match=pattern):
+        _validate_kl_clip_cfg(cfg, model_type, only_eval=False)
 
 
 @pytest.mark.parametrize(
@@ -971,7 +1049,7 @@ def test_validate_kl_clip_rejects_unsupported_configs(overrides):
 def test_validate_cfg_kl_clip_rejects_non_embodied_tasks(monkeypatch, task_type):
     monkeypatch.setattr("rlinf.config.Cluster", lambda *args, **kwargs: None)
     cfg = _kl_clip_cfg(**{"runner.task_type": task_type})
-    with pytest.raises(ValueError, match="synchronous FSDP PPO or GRPO"):
+    with pytest.raises(ValueError, match="runner.task_type='embodied'"):
         validate_cfg(cfg)
 
 
@@ -1000,21 +1078,24 @@ def test_kl_clip_transition_kl_handles_std_and_deterministic_branches():
 
 
 def test_kl_clip_boundary_scaling_and_empty_mask():
-    kl_clip = KLClip(target_kl=0.05, device=torch.device("cpu"))
     ratio = torch.tensor([1.5, 0.5, 1.5])
-    # kl <= target_kl keeps full bounds; kl > 16 * target_kl hits the 0.25 floor
+    # kl <= target_kl keeps full bounds; kl > 16 * target_kl hits MIN_CLIP_SCALE (0.25)
     kl = torch.tensor([0.02, 0.05, 1.0])
     loss_mask = torch.tensor([True, True, True])
 
-    clipped, masked_kl, tightened = kl_clip.clip_ratio(
-        ratio, clip_low=0.2, clip_high=0.4, kl=kl, loss_mask=loss_mask
+    clipped, sample_kl, scale, _ = compute_kl_clip_ratio(
+        ratio,
+        clip_low=0.2,
+        clip_high=0.4,
+        conditional_kl=kl,
+        loss_mask=loss_mask,
+        target_kl=0.05,
     )
 
-    torch.testing.assert_close(masked_kl, kl)
-    torch.testing.assert_close(tightened, torch.tensor([False, False, True]))
+    torch.testing.assert_close(sample_kl, kl)
+    torch.testing.assert_close(scale < 1.0, torch.tensor([False, False, True]))
     torch.testing.assert_close(clipped, torch.tensor([1.4, 0.8, 1.1]))
 
-    empty_kl_clip = KLClip(target_kl=0.05, device=torch.device("cpu"))
     logprobs = torch.zeros(2, 1, 1, requires_grad=True)
     loss, metrics = policy_loss(
         task_type="embodied",
@@ -1029,15 +1110,234 @@ def test_kl_clip_boundary_scaling_and_empty_mask():
         loss_mask_ratio=torch.ones(2, 1),
         clip_ratio_low=0.2,
         clip_ratio_high=0.2,
-        ppo_conditional_kl=torch.tensor([0.2, 0.2]),
-        kl_clip=empty_kl_clip,
+        conditional_kl=torch.tensor([0.2, 0.2]),
+        kl_clip_target=0.05,
     )
     assert loss.item() == 0.0
-    metrics.update(empty_kl_clip.totals())
+    metrics.update(pop_kl_clip_stats(metrics))
     finalize_kl_clip_metrics(metrics)
     assert metrics["actor/conditional_kl_mean"] == 0.0
-    assert metrics["actor/kl_clip/tight_frac"] == 0.0
-    assert metrics["actor/kl_clip/extra_frac"] == 0.0
+    assert metrics["actor/kl_clip_tightened_fraction"] == 0.0
+    assert metrics["actor/kl_clip_extra_fraction"] == 0.0
+
+
+def test_kl_clip_edge_cases_nan_inf_dual_clip_and_contract():
+    # 1. Valid-row NaN and +inf KL must not poison gradients or conditional_kl_mean.
+    ratios = torch.tensor([1.15, 1.15, 1.15])
+    logprobs = ratios.log().reshape(-1, 1, 1).requires_grad_()
+    kl = torch.tensor([0.2, float("nan"), float("inf")])
+    loss, metrics = policy_loss(
+        task_type="embodied",
+        loss_type="actor",
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=1,
+        logprobs=logprobs,
+        old_logprobs=torch.zeros_like(logprobs),
+        advantages=torch.ones(3, 1),
+        loss_mask=torch.ones(3, 1, dtype=torch.bool),
+        loss_mask_ratio=torch.ones(3, 1),
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        conditional_kl=kl,
+        kl_clip_target=0.05,
+    )
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(logprobs.grad).all()
+    # Row 0 (kl=0.2 -> scale=0.5 -> clipped at 1.1), Row 1 (NaN -> scale=1.0 -> unclipped 1.15),
+    # Row 2 (+inf -> scale=0.25 -> clipped at 1.05).
+    assert loss.item() == pytest.approx((-1.1 - 1.15 - 1.05) / 3)
+    metrics.update(pop_kl_clip_stats(metrics))
+    finalize_kl_clip_metrics(metrics)
+    assert metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert metrics["actor/kl_clip_tightened_fraction"] == pytest.approx(2 / 3)
+    assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(2 / 3)
+
+    # 2. Dual-clipped negative-advantage rows are excluded from kl_clip_extra_fraction.
+    dual_ratios = torch.tensor([4.0, 0.85])
+    dual_lp = dual_ratios.log().reshape(-1, 1, 1)
+    _, dual_metrics = policy_loss(
+        task_type="embodied",
+        loss_type="actor",
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=1,
+        logprobs=dual_lp,
+        old_logprobs=torch.zeros_like(dual_lp),
+        advantages=torch.tensor([[-1.0], [-1.0]]),
+        loss_mask=torch.ones(2, 1, dtype=torch.bool),
+        loss_mask_ratio=torch.ones(2, 1),
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        clip_ratio_c=3.0,
+        conditional_kl=torch.tensor([0.2, 0.2]),
+        kl_clip_target=0.05,
+    )
+    dual_metrics.update(pop_kl_clip_stats(dual_metrics))
+    finalize_kl_clip_metrics(dual_metrics)
+    assert dual_metrics["actor/dual_clip_fraction"] == pytest.approx(0.5)
+    assert dual_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 3. Missing conditional_kl or mismatched shape fails fast.
+    with pytest.raises(ValueError, match="conditional_kl is required"):
+        policy_loss(
+            task_type="embodied",
+            loss_type="actor",
+            logprob_type="chunk_level",
+            reward_type="chunk_level",
+            single_action_dim=1,
+            logprobs=dual_lp,
+            old_logprobs=torch.zeros_like(dual_lp),
+            advantages=torch.ones(2, 1),
+            loss_mask=torch.ones(2, 1, dtype=torch.bool),
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            kl_clip_target=0.05,
+        )
+    with pytest.raises(ValueError, match="Expected conditional_kl shape"):
+        compute_kl_clip_ratio(
+            torch.ones(2, 1),
+            clip_low=0.2,
+            clip_high=0.2,
+            conditional_kl=torch.ones(3),
+            loss_mask=torch.ones(2, 1, dtype=torch.bool),
+            target_kl=0.05,
+        )
+
+
+def test_kl_clip_worker_rollout_and_actor_multi_epoch_flow():
+    from contextlib import nullcontext
+
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    # 1. Rollout worker requests transition_stats in train mode and skips them in eval mode.
+    seen_rollout_kwargs: list[dict] = []
+
+    class _FakeRolloutPolicy:
+        def predict_action_batch(self, env_obs, **kwargs):
+            seen_rollout_kwargs.append(kwargs)
+            res = {"forward_inputs": {"chains": torch.zeros(2, 2, 1)}}
+            if kwargs.get("return_transition_stats"):
+                res["transition_stats"] = {
+                    "mean": torch.full((2, 1, 1), 0.25),
+                    "std": torch.ones(2, 1, 1),
+                }
+            return torch.zeros(2, 1, 1), res
+
+    rollout_worker = MultiStepRolloutWorker.__new__(MultiStepRolloutWorker)
+    rollout_worker.hf_model = _FakeRolloutPolicy()
+    rollout_worker.expert_model = None
+    rollout_worker.enable_dagger = False
+    rollout_worker._train_sampling_params = {}
+    rollout_worker._eval_sampling_params = {}
+    rollout_worker._collect_transition_stats = True
+    rollout_worker._timer_metrics = {}
+    rollout_worker._accelerator_type = None
+    rollout_worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+    rollout_worker.algorithm_cfg = OmegaConf.create({})
+
+    _, train_res = rollout_worker.predict({}, mode="train")
+    assert seen_rollout_kwargs[-1]["return_transition_stats"] is True
+    assert "transition_stats" not in train_res
+    assert BEHAVIOR_TRANSITION_MEAN in train_res["forward_inputs"]
+    assert BEHAVIOR_TRANSITION_STD in train_res["forward_inputs"]
+
+    _, eval_res = rollout_worker.predict({}, mode="eval")
+    assert "return_transition_stats" not in seen_rollout_kwargs[-1]
+    assert BEHAVIOR_TRANSITION_MEAN not in eval_res["forward_inputs"]
+
+    # 2. Actor train_micro_batch works across repeated epochs without mutating forward_inputs.
+    seen_actor_inputs: list[dict] = []
+
+    class _FakeActorModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, forward_inputs, return_transition_stats=False, **kwargs):
+            seen_actor_inputs.append(
+                {
+                    "keys": set(forward_inputs.keys()),
+                    "return_transition_stats": return_transition_stats,
+                }
+            )
+            ratios = torch.tensor([1.15, 1.05]).reshape(2, 1, 1)
+            logprobs = ratios.log() * self.scale
+            out = {"logprobs": logprobs}
+            if return_transition_stats:
+                out["transition_stats"] = {
+                    "mean": torch.full((2, 1, 1), 0.25 + 0.4**0.5),
+                    "std": torch.ones(2, 1, 1),
+                }
+            return out
+
+    class _NoopScaler:
+        def scale(self, loss):
+            return loss
+
+    actor_worker = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor_worker.model = _FakeActorModel()
+    actor_worker.device = torch.device("cpu")
+    actor_worker.gradient_accumulation = 1
+    actor_worker.amp_context = nullcontext()
+    actor_worker.grad_scaler = _NoopScaler()
+    actor_worker.enable_sft_co_train = False
+    actor_worker.optimizer_steps = 0
+    actor_worker.critic_warmup_steps = 0
+    actor_worker._kl_clip_target = 0.05
+    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
+    actor_worker.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "openpi", "action_dim": 1}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "actor",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "entropy_bonus": 0.0,
+                "importance_sampling_fix": False,
+                "kl_clip_target": 0.05,
+            },
+        }
+    )
+
+    micro_batch = {
+        "advantages": torch.ones(2, 1),
+        "prev_logprobs": torch.zeros(2, 1, 1),
+        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
+        "loss_mask_ratio": torch.ones(2, 1),
+        "forward_inputs": dict(train_res["forward_inputs"]),
+    }
+    metrics: dict[str, list[float]] = {}
+    for _ in range(2):
+        actor_worker.train_micro_batch(
+            micro_batch=micro_batch, metrics=metrics, is_last=True
+        )
+
+    # Caller's forward_inputs still has behavior transition keys for subsequent epochs,
+    # while the model itself never received them.
+    assert BEHAVIOR_TRANSITION_MEAN in micro_batch["forward_inputs"]
+    assert BEHAVIOR_TRANSITION_STD in micro_batch["forward_inputs"]
+    assert len(seen_actor_inputs) == 2
+    assert all(call["return_transition_stats"] for call in seen_actor_inputs)
+    assert all(
+        BEHAVIOR_TRANSITION_MEAN not in call["keys"]
+        and BEHAVIOR_TRANSITION_STD not in call["keys"]
+        for call in seen_actor_inputs
+    )
+
+    stats = pop_kl_clip_stats(metrics)
+    mean_metrics = {key: sum(val) / len(val) for key, val in metrics.items()}
+    mean_metrics.update(stats)
+    finalize_kl_clip_metrics(mean_metrics)
+    assert mean_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert mean_metrics["actor/kl_clip_tightened_fraction"] == 1.0
+    assert mean_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
 
 
 def _load_checkpoint_utils():

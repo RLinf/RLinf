@@ -10787,18 +10787,18 @@ def test_pi0_rl_transition_stats_replay_and_step_mismatch(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "rl_overrides",
+    ("rl_overrides", "pattern"),
     [
-        {"noise_method": "flow_ode"},
-        {"joint_logprob": True},
-        {"is_nft": True},
-        {"noise_level": 0.0},
-        {"noise_level": float("inf")},
-        {"num_steps": 0},
+        ({"noise_method": "flow_ode"}, "noise_method='flow_sde'"),
+        ({"joint_logprob": True}, "joint_logprob=False"),
+        ({"is_nft": True}, "is_nft=False"),
+        ({"noise_level": 0.0}, "finite positive noise_level"),
+        ({"noise_level": float("inf")}, "finite positive noise_level"),
+        ({"num_steps": 0}, "num_steps >= 1"),
     ],
 )
 def test_pi0_rl_validate_transition_stats_rejects_unsupported(
-    monkeypatch, rl_overrides
+    monkeypatch, rl_overrides, pattern
 ):
     from rlinf.algorithms.kl_clip import require_transition_stats
     from rlinf.models.embodiment.base_policy import BasePolicy
@@ -10811,9 +10811,7 @@ def test_pi0_rl_validate_transition_stats_rejects_unsupported(
             return None
 
     model, _ = _tiny_pi0_rl(monkeypatch, **rl_overrides)
-    with pytest.raises(
-        ValueError, match="OpenPI transition statistics require Flow-SDE"
-    ):
+    with pytest.raises(ValueError, match=pattern):
         require_transition_stats(model)
     with pytest.raises(
         NotImplementedError, match="KL clipping requires transition statistics"

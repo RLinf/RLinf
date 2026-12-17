@@ -161,19 +161,28 @@ class Pi0RL(EnvIO, Pi0):
     def set_global_step(self, global_step: int) -> None:
         self.global_step = int(global_step)
 
-    def validate_transition_stats(self) -> None:
+    def validate_transition_stats_support(self) -> None:
         """Require one stochastic Flow-SDE transition per action chunk."""
         cfg = self.rl_cfg
-        if (
-            cfg.noise_method != "flow_sde"
-            or cfg.joint_logprob
-            or cfg.is_nft
-            or not (math.isfinite(cfg.noise_level) and cfg.noise_level > 0)
-            or self.num_steps < 1
-        ):
+        if cfg.noise_method != "flow_sde":
             raise ValueError(
-                "OpenPI transition statistics require Flow-SDE with positive finite "
-                "noise, at least one denoise step, and disabled joint logprobs and NFT."
+                "OpenPI transition statistics require noise_method='flow_sde', "
+                f"got {cfg.noise_method!r}."
+            )
+        if not (math.isfinite(cfg.noise_level) and cfg.noise_level > 0):
+            raise ValueError(
+                "OpenPI transition statistics require a finite positive noise_level, "
+                f"got {cfg.noise_level!r}."
+            )
+        if cfg.joint_logprob:
+            raise ValueError(
+                "OpenPI transition statistics require joint_logprob=False."
+            )
+        if cfg.is_nft:
+            raise ValueError("OpenPI transition statistics require is_nft=False.")
+        if self.num_steps < 1:
+            raise ValueError(
+                f"OpenPI transition statistics require num_steps >= 1, got {self.num_steps!r}."
             )
 
     def _build_prefix_cache_for_actor(self, observation: Observation):

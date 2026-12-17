@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 import torch
 
-from rlinf.algorithms.kl_clip import KLClip
+from rlinf.algorithms.kl_clip import compute_kl_clip_ratio, compute_kl_clip_stats
 from rlinf.algorithms.registry import register_policy_loss
 from rlinf.algorithms.utils import (
     apply_importance_sampling_correction,
@@ -207,8 +207,8 @@ def compute_ppo_actor_loss(
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
-    ppo_conditional_kl: Optional[torch.Tensor] = None,
-    kl_clip: Optional[KLClip] = None,
+    conditional_kl: Optional[torch.Tensor] = None,
+    kl_clip_target: Optional[float] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -233,8 +233,8 @@ def compute_ppo_actor_loss(
         importance_sampling_fix (Optional[bool], optional): Whether to apply
             rollout-to-actor importance-sampling correction. When omitted (``None``),
             enabled whenever ``rollout_logprobs`` is provided.
-        ppo_conditional_kl: Conditional KL for each ratio entry, when available.
-        kl_clip: Adaptive clip and metric accumulator for the rollout update.
+        conditional_kl: Conditional KL for each ratio entry, when available.
+        kl_clip_target: Target KL threshold for adaptive ratio clipping.
 
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
@@ -250,7 +250,7 @@ def compute_ppo_actor_loss(
         fast_path_zero_loss_mask
         and not log_logprob_diagnostics
         and not apply_importance_sampling
-        and kl_clip is None
+        and kl_clip_target is None
         and loss_mask is not None
         and not loss_mask.any()
     ):
@@ -355,11 +355,19 @@ def compute_ppo_actor_loss(
 
     clip_min = 1.0 - clip_ratio_low
     clip_max = 1.0 + clip_ratio_high
-    if kl_clip is None:
+    kl_clip_stats: dict[str, torch.Tensor] = {}
+    if kl_clip_target is None:
         clipped_ratio = ratio.clamp(clip_min, clip_max)
     else:
-        clipped_ratio, sample_kl, tightened = kl_clip.clip_ratio(
-            ratio, clip_ratio_low, clip_ratio_high, ppo_conditional_kl, loss_mask
+        if conditional_kl is None:
+            raise ValueError("conditional_kl is required when kl_clip_target is set.")
+        clipped_ratio, sample_kl, kl_scale, kl_valid_mask = compute_kl_clip_ratio(
+            ratio,
+            clip_ratio_low,
+            clip_ratio_high,
+            conditional_kl,
+            loss_mask,
+            kl_clip_target,
         )
     policy_loss1 = -advantages * ratio
     policy_loss2 = -advantages * clipped_ratio
@@ -382,12 +390,14 @@ def compute_ppo_actor_loss(
     )
 
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()
-    if kl_clip is not None:
+    if kl_clip_target is not None:
         with torch.no_grad():
             standard_ratio = ratio.clamp(clip_min, clip_max)
             standard_clip = policy_loss1 < -advantages * standard_ratio
-            extra_clipped = clip_mask & ~standard_clip & ~dual_clip_mask & loss_mask
-            kl_clip.record(sample_kl, loss_mask, tightened, extra_clipped)
+            extra_clipped = clip_mask & ~standard_clip & ~dual_clip_mask & kl_valid_mask
+            kl_clip_stats = compute_kl_clip_stats(
+                sample_kl, kl_scale, kl_valid_mask, extra_clipped
+            )
 
     dual_cliped_ratio = torch.where(dual_clip_mask, ratio, 0)
 
@@ -478,6 +488,7 @@ def compute_ppo_actor_loss(
                 }
             )
     metrics_data.update(importance_sampling_metrics)
+    metrics_data.update(kl_clip_stats)
     return policy_loss, metrics_data
 
 
@@ -574,7 +585,10 @@ def compute_decoupled_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dic
 
 
 @register_policy_loss(
-    "actor_critic", requires_value_head=True, supports_importance_sampling_fix=True
+    "actor_critic",
+    requires_value_head=True,
+    supports_importance_sampling_fix=True,
+    supports_kl_clip=True,
 )
 def compute_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """
@@ -683,7 +697,9 @@ def compute_opd_actor_loss(
     return policy_loss, metrics_data
 
 
-@register_policy_loss("actor", supports_importance_sampling_fix=True)
+@register_policy_loss(
+    "actor", supports_importance_sampling_fix=True, supports_kl_clip=True
+)
 def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Compute actor loss for Group Relative Policy Optimization (GRPO).

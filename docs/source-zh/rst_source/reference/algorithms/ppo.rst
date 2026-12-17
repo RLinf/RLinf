@@ -123,11 +123,11 @@ Rollout 与 Actor 的重要性采样修正
 
 OpenPI 在同时满足以下条件时支持 ``algorithm.kl_clip_target``：
 
-- 使用同步、非流水线的具身 PPO 或 GRPO（``runner.task_type: embodied``、``runner.use_training_pipeline: false``、``runner.async_mode: false``），actor 后端为 ``fsdp``，rollout 后端为 ``huggingface``。
+- 使用同步、非流水线的具身 PPO 或 GRPO（``runner.task_type: embodied``、``runner.use_training_pipeline: false``），actor 后端为 ``fsdp``，rollout 后端为 ``huggingface``。
 - ``algorithm.loss_type`` 为 ``actor`` 或 ``actor_critic``。
 - ``algorithm.logprob_type`` 与 ``algorithm.reward_type`` 均为 ``chunk_level``。
 - ``algorithm.recompute_logprobs`` 为 ``false``，使概率比直接以 rollout 返回的 logprob 为基准。
-- OpenPI policy 使用 Flow-SDE（``noise_method: flow_sde``，``noise_level`` 为有限正数），关闭 ``joint_logprob`` 与 ``is_nft``，且 rollout 与 actor 的去噪步数一致。
+- OpenPI policy 使用 Flow-SDE（``actor.model.openpi.noise_method: flow_sde``，``actor.model.openpi.noise_level`` 为有限正数），关闭 ``actor.model.openpi.joint_logprob`` 与 ``actor.model.openpi.is_nft``，且 rollout 与 actor 的 ``noise_level`` 和去噪步数一致。
 
 在训练 YAML 中设置有限的正数作为 KL 目标；省略该配置项或设为 ``null`` 时关闭：
 
@@ -138,11 +138,11 @@ OpenPI 在同时满足以下条件时支持 ``algorithm.kl_clip_target``：
 
 每次 rollout 更新会按全部有效动作块统计以下指标：
 
-- ``train/actor/conditional_kl_mean``：有效动作块的平均条件 KL。
-- ``train/actor/kl_clip/tight_frac``：有效动作块中 clip 范围收紧的比例。
-- ``train/actor/kl_clip/extra_frac``：有效动作块中仅因 clip 范围收紧而触发 PPO clip 的比例。
+- ``actor/conditional_kl_mean``：有效动作块的平均条件 KL。
+- ``actor/kl_clip_tightened_fraction``：有效动作块中 clip 范围收紧的比例。
+- ``actor/kl_clip_extra_fraction``：有效动作块中仅因 clip 范围收紧而触发 PPO clip 的比例。
 
-该选项只收紧概率比的 clip 范围，不会提前终止更新，也不会改变配置的更新轮数。
+``algorithm.kl_clip_target`` 只收紧概率比的 clip 范围，不会提前终止更新，也不会改变配置的更新轮数。
 
 3.2. LLM 推理任务
 ~~~~~~~~~~~~~~~~~
