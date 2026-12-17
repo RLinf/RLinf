@@ -894,8 +894,9 @@ configure_amd_agentic() {
     # Metadata only: importing transformer_engine before torch aborts on ROCm.
     # The torch checked is the metadata beside the package `import torch`
     # loads; an RLinf venv also holds a seeded copy of it.
-    local image_probe image_torch
-    if ! image_probe=$(python - <<'EOF' 2>/dev/null
+    local image_probe image_torch image_prefix engine engine_ver image_engine_ver
+    engine=$(effective_engine)
+    if ! image_probe=$(python - "$engine" <<'EOF' 2>/dev/null
 import importlib.metadata as metadata
 import importlib.util
 import os
@@ -905,23 +906,24 @@ spec = importlib.util.find_spec("torch")
 if spec is None or not spec.submodule_search_locations:
     sys.exit(1)
 site = os.path.realpath(os.path.dirname(spec.submodule_search_locations[0]))
-torch = next(iter(metadata.distributions(name="torch", path=[site])), None)
-try:
-    metadata.distribution("transformer_engine_rocm_torch")
-except metadata.PackageNotFoundError:
+def image_dist(name):
+    return next(iter(metadata.distributions(name=name, path=[site])), None)
+
+torch = image_dist("torch")
+if torch is None or "+rocm" not in torch.version or not image_dist("transformer_engine_rocm_torch"):
     sys.exit(1)
-if torch is None or "+rocm" not in torch.version:
-    sys.exit(1)
-print(f"{torch.version}\t{site}")
+engine = image_dist(sys.argv[1])
+print(f"{torch.version}\t{site}\t{os.path.realpath(sys.prefix)}\t{engine.version if engine else ''}")
 EOF
     ); then
         echo "[install.sh] agentic on AMD reuses the ROCm torch and Transformer Engine (transformer_engine_rocm_torch) of a ROCm Megatron image such as rocm/primus; $(command -v python) lacks them." >&2
         exit 1
     fi
-    IFS=$'\t' read -r image_torch PLATFORM_IMAGE_SITE <<< "$image_probe"
-    # A --venv holding the image's torch would be recreated over it.
-    if [[ "$PLATFORM_IMAGE_SITE/" == "$(realpath -m "$VENV_DIR")/"* ]]; then
-        echo "[install.sh] amd: --venv ${VENV_DIR} contains the image's torch (${PLATFORM_IMAGE_SITE}); pick a separate directory." >&2
+    IFS=$'\t' read -r image_torch PLATFORM_IMAGE_SITE image_prefix image_engine_ver <<< "$image_probe"
+    local target
+    target=$(realpath -m "$VENV_DIR")
+    if [[ "$target" == / || "$PLATFORM_IMAGE_SITE/" == "$target/"* || "$image_prefix/" == "$target/"* ]]; then
+        echo "[install.sh] amd: --venv ${VENV_DIR} contains the image interpreter or torch; pick a separate directory." >&2
         exit 1
     fi
     if [ -n "$TORCH_VERSION" ] && [ "$TORCH_VERSION" != "${image_torch%%+*}" ]; then
@@ -938,24 +940,20 @@ EOF
     fi
     # Only the mcore 0.18 stack runs on the image, so an engine version that
     # needs another stack is refused rather than given the wrong one.
-    local engine engine_ver image_engine_ver
-    engine=$(effective_engine)
+    if [ -n "$image_engine_ver" ]; then
+        if [ "$engine" = "sglang" ]; then
+            SGLANG_VERSION=${SGLANG_VERSION:-$image_engine_ver}
+        else
+            VLLM_VERSION=${VLLM_VERSION:-$image_engine_ver}
+        fi
+    fi
     engine_ver=$(effective_engine_version)
-    if ! engine_uses_mcore018_stack || [[ ! -f "$SCRIPT_DIR/agentic/${engine}_${engine_ver}_cu12.txt" && ! -f "$SCRIPT_DIR/agentic/${engine}_${engine_ver}_cu13.txt" ]]; then
+    local manifest="$SCRIPT_DIR/agentic/${engine}_${engine_ver}"
+    if ! engine_uses_mcore018_stack || [[ ! -f "${manifest}_cu12.txt" && ! -f "${manifest}_cu13.txt" ]]; then
         echo "[install.sh] amd: ${engine} ${engine_ver} is not a supported agentic engine version on the image's mcore 0.18 stack." >&2
         exit 1
     fi
-    image_engine_ver=$(python - "$engine" <<'EOF'
-import importlib.metadata as metadata
-import sys
-
-try:
-    print(metadata.version(sys.argv[1]))
-except metadata.PackageNotFoundError:
-    pass
-EOF
-)
-    if [[ -n "${SGLANG_VERSION:-}${VLLM_VERSION:-}" && -n "$image_engine_ver" && "${image_engine_ver%%+*}" != "$engine_ver" ]]; then
+    if [[ -n "$image_engine_ver" && "$image_engine_ver" != "$engine_ver" ]]; then
         echo "[install.sh] amd: the image has ${engine} ${image_engine_ver}, not the requested ${engine_ver}." >&2
         exit 1
     fi
