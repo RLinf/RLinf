@@ -79,17 +79,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def _await_or_interrupt(awaitable: Any) -> Any:
-    """Await an env coroutine, mapping cooperative-stop KeyboardInterrupt to HTTP 499."""
-    try:
-        return await awaitable
-    except KeyboardInterrupt as exc:
-        raise RPCError(
-            STOPPED_HTTP_STATUS,
-            str(exc) or "Environment operation interrupted by cooperative stop.",
-        ) from None
-
-
 @dataclass
 class _SlotState:
     """One isolated execution slot with dedicated thread affinity for simulators."""
@@ -771,6 +760,17 @@ class EnvServer:
         self._warm_refill_task = loop.create_task(self._fill_warm_pool(self._warm_size))
 
     @staticmethod
+    async def _await_or_interrupt(awaitable: Any) -> Any:
+        """Await an env coroutine, mapping cooperative-stop KeyboardInterrupt to HTTP 499."""
+        try:
+            return await awaitable
+        except KeyboardInterrupt as exc:
+            raise RPCError(
+                STOPPED_HTTP_STATUS,
+                str(exc) or "Environment operation interrupted by cooperative stop.",
+            ) from None
+
+    @staticmethod
     async def _invoke_slot_hook(
         slot: _SlotState,
         env_obj: Any,
@@ -784,12 +784,12 @@ class EnvServer:
         if not callable(fn):
             return None
         if inspect.iscoroutinefunction(fn):
-            return await _await_or_interrupt(fn(*args, **kwargs))
+            return await EnvServer._await_or_interrupt(fn(*args, **kwargs))
         if out_of_band:
             return await asyncio.to_thread(fn, *args, **kwargs)
         result = await slot.run_sync(fn, *args, **kwargs)
         if inspect.isawaitable(result):
-            return await _await_or_interrupt(result)
+            return await EnvServer._await_or_interrupt(result)
         return result
 
     async def _close_uncommitted_runtime(
@@ -1177,7 +1177,7 @@ class EnvServer:
             if inspect.iscoroutinefunction(reset_fn):
                 if is_start is not None:
                     slot.env.is_start = bool(is_start)
-                res = await _await_or_interrupt(reset_fn(**call_kw))
+                res = await self._await_or_interrupt(reset_fn(**call_kw))
             else:
 
                 def _do_reset() -> Any:
@@ -1209,7 +1209,7 @@ class EnvServer:
     async def _call_slot_step(self, slot: _SlotState, action: Any) -> Any:
         if slot.env is not None:
             if inspect.iscoroutinefunction(slot.env.step):
-                res = await _await_or_interrupt(slot.env.step(action))
+                res = await self._await_or_interrupt(slot.env.step(action))
             else:
                 res = await slot.run_sync(slot.env.step, action)
             slot.step_count += 1
@@ -1610,7 +1610,7 @@ class EnvServer:
                 f"Environment {type(slot.env).__name__} does not implement chunk_step().",
             )
         if inspect.iscoroutinefunction(chunk_fn):
-            result = await _await_or_interrupt(chunk_fn(actions))
+            result = await self._await_or_interrupt(chunk_fn(actions))
         else:
             result = await slot.run_sync(chunk_fn, actions)
         slot.step_count += 1
@@ -1720,7 +1720,7 @@ class EnvServer:
             )
         effective_sample = sample if sample is not None else slot.last_options
         if inspect.iscoroutinefunction(eval_fn):
-            raw = await _await_or_interrupt(
+            raw = await self._await_or_interrupt(
                 eval_fn(effective_sample) if effective_sample is not None else eval_fn()
             )
         else:
@@ -1946,11 +1946,11 @@ class EnvServer:
                 f"Method {method_name!r} not found on slot {slot.slot_id}.",
             )
         if inspect.iscoroutinefunction(fn):
-            result = await _await_or_interrupt(fn(*args, **kwargs))
+            result = await self._await_or_interrupt(fn(*args, **kwargs))
         else:
             result = await slot.run_sync(fn, *args, **kwargs)
             if inspect.isawaitable(result):
-                result = await _await_or_interrupt(result)
+                result = await self._await_or_interrupt(result)
         return {"result": result}
 
     def _select_controlled_slots_locked(

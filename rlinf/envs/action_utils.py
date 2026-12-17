@@ -210,6 +210,7 @@ def prepare_actions_for_robocasa(
     model_type=None,
     env_cfg=None,
     action_space=None,
+    policy=None,
 ) -> np.ndarray:
     """
     Prepare actions for RoboCasa-style mobile-manipulation environments.
@@ -218,11 +219,11 @@ def prepare_actions_for_robocasa(
     The legacy RoboCasa path uses the named action-space mapping from
     ``rlinf.envs.sim.robocasa.utils``.
     """
-    action_space_cfg = {}
+    action_space_cfg: dict = {}
     if env_cfg is not None:
-        action_space_cfg = getattr(env_cfg, "action_space", {})
-        if hasattr(action_space_cfg, "items"):
-            action_space_cfg = dict(action_space_cfg.items())
+        raw_action_space = getattr(env_cfg, "action_space", None)
+        if isinstance(raw_action_space, Mapping):
+            action_space_cfg = dict(raw_action_space.items())
 
     if action_space_cfg:
         env_action_dim = action_space_cfg.get("env_action_dim", action_dim)
@@ -290,7 +291,8 @@ def prepare_actions_for_robocasa(
         dtype=valid_chunk_actions.dtype,
     )
 
-    all_action_ids = get_action_ids(get_action_space(action_space))
+    resolved_action_space = action_space if action_space is not None else policy
+    all_action_ids = get_action_ids(get_action_space(resolved_action_space))
     assert len(all_action_ids) == action_dim, (
         f"Mismatch between action_space ids length ({len(all_action_ids)}) and provided action_dim ({action_dim})."
     )
@@ -398,32 +400,12 @@ def prepare_actions_for_simple(raw_chunk_actions) -> np.ndarray:
     return np.ascontiguousarray(chunk_actions)
 
 
-def _prep_maniskill(
-    *,
+def prepare_actions_for_world_model(
     raw_chunk_actions,
-    num_action_chunks,
-    action_dim,
-    action_scale,
-    policy,
-    **_,
-):
-    return prepare_actions_for_maniskill(
-        raw_chunk_actions=raw_chunk_actions,
-        num_action_chunks=num_action_chunks,
-        action_dim=action_dim,
-        action_scale=action_scale,
-        policy=policy,
-    )
-
-
-def _prep_libero(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_libero(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_world_model(*, raw_chunk_actions, model_type, wm_env_type=None, **_):
+    model_type,
+    wm_env_type=None,
+) -> np.ndarray:
+    """Prepare actions for world-model environments according to ``wm_env_type``."""
     if wm_env_type == "libero":
         return prepare_actions_for_libero(
             raw_chunk_actions=raw_chunk_actions,
@@ -436,93 +418,12 @@ def _prep_world_model(*, raw_chunk_actions, model_type, wm_env_type=None, **_):
     raise NotImplementedError(f"Env type {wm_env_type} not implemented")
 
 
-def _prep_metaworld(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_metaworld(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_calvin(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_calvin(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_isaaclab(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_isaaclab(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_robocasa(*, raw_chunk_actions, action_dim, policy, **_):
-    return prepare_actions_for_robocasa(
-        raw_chunk_actions=raw_chunk_actions,
-        action_dim=action_dim,
-        action_space=policy,
-    )
-
-
-def _prep_robocasa365(*, raw_chunk_actions, action_dim, model_type, env_cfg, **_):
-    return prepare_actions_for_robocasa(
-        raw_chunk_actions=raw_chunk_actions,
-        action_dim=action_dim,
-        model_type=model_type,
-        env_cfg=env_cfg,
-    )
-
-
-def _prep_genesis(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_genesis(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_frankasim(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_mujoco(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_d4rl(*, raw_chunk_actions, action_dim, model_type, **_):
-    return prepare_actions_for_d4rl(
-        raw_chunk_actions=raw_chunk_actions,
-        action_dim=action_dim,
-        model_type=model_type,
-    )
-
-
-def _prep_roboverse(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_roboverse(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_polaris(*, raw_chunk_actions, model_type, **_):
-    return prepare_actions_for_polaris(
-        raw_chunk_actions=raw_chunk_actions,
-        model_type=model_type,
-    )
-
-
-def _prep_dexjoco(*, raw_chunk_actions, **_):
-    return prepare_actions_for_dexjoco(raw_chunk_actions=raw_chunk_actions)
-
-
-def _prep_robolab(*, raw_chunk_actions, model_type, **_):
+def prepare_actions_for_robolab(raw_chunk_actions, model_type) -> np.ndarray:
+    """Binarize RoboLab gripper actions for OpenPI policies."""
     chunk_actions = np.asarray(raw_chunk_actions, dtype=np.float32).copy()
     if _is_openpi_family(model_type):
         chunk_actions[..., -1] = (chunk_actions[..., -1] > 0.5).astype(np.float32)
     return chunk_actions
-
-
-def _prep_simple(*, raw_chunk_actions, **_):
-    return prepare_actions_for_simple(raw_chunk_actions)
 
 
 def prepare_actions(
@@ -568,11 +469,10 @@ def prepare_actions(
         "action_dim": action_dim,
         "action_scale": action_scale,
         "policy": policy,
+        "wm_env_type": wm_env_type,
         "env_cfg": env_cfg,
     }
     params = inspect.signature(preparer).parameters
-    if "wm_env_type" in params or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-    ):
-        kwargs["wm_env_type"] = wm_env_type
-    return preparer(**kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return preparer(**kwargs)
+    return preparer(**{k: v for k, v in kwargs.items() if k in params})

@@ -26,42 +26,6 @@ if TYPE_CHECKING:
     from .sandbox.process.group import ProcessEnvGroup
 
 
-def _batch_values(values: list[Any]) -> Any:
-    """Stack homogeneous arrays, tensors, or nested mappings; keep lists otherwise."""
-    if not values:
-        return []
-    first = values[0]
-
-    if isinstance(first, Mapping) and all(
-        isinstance(v, Mapping) and v.keys() == first.keys() for v in values[1:]
-    ):
-        return {k: _batch_values([v[k] for v in values]) for k in first}
-
-    if "torch" in sys.modules:
-        torch = sys.modules["torch"]
-        if isinstance(first, torch.Tensor) and all(
-            isinstance(v, torch.Tensor) and v.shape == first.shape for v in values[1:]
-        ):
-            return torch.stack(values, dim=0)
-
-    if "numpy" in sys.modules:
-        np = sys.modules["numpy"]
-        if isinstance(first, np.ndarray) and all(
-            isinstance(v, np.ndarray) and v.shape == first.shape for v in values[1:]
-        ):
-            return np.stack(values, axis=0)
-
-    return values
-
-
-def _normalize_env_ids(env_ids: Any, num_envs: int) -> list[int]:
-    if env_ids is None:
-        return list(range(num_envs))
-    if isinstance(env_ids, numbers.Integral) and not isinstance(env_ids, bool):
-        return [int(env_ids)]
-    return [int(i) for i in env_ids]
-
-
 class VectorEnv(ABC):
     """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
 
@@ -147,6 +111,45 @@ class BatchVectorEnv(VectorEnv):
         )
         self.num_envs = len(self.group)
 
+    @staticmethod
+    def _batch_values(values: list[Any]) -> Any:
+        """Stack homogeneous arrays, tensors, or nested mappings; keep lists otherwise."""
+        if not values:
+            return []
+        first = values[0]
+
+        if isinstance(first, Mapping) and all(
+            isinstance(v, Mapping) and v.keys() == first.keys() for v in values[1:]
+        ):
+            return {
+                k: BatchVectorEnv._batch_values([v[k] for v in values]) for k in first
+            }
+
+        if "torch" in sys.modules:
+            torch = sys.modules["torch"]
+            if isinstance(first, torch.Tensor) and all(
+                isinstance(v, torch.Tensor) and v.shape == first.shape
+                for v in values[1:]
+            ):
+                return torch.stack(values, dim=0)
+
+        if "numpy" in sys.modules:
+            np = sys.modules["numpy"]
+            if isinstance(first, np.ndarray) and all(
+                isinstance(v, np.ndarray) and v.shape == first.shape for v in values[1:]
+            ):
+                return np.stack(values, axis=0)
+
+        return values
+
+    @staticmethod
+    def _normalize_env_ids(env_ids: Any, num_envs: int) -> list[int]:
+        if env_ids is None:
+            return list(range(num_envs))
+        if isinstance(env_ids, numbers.Integral) and not isinstance(env_ids, bool):
+            return [int(env_ids)]
+        return [int(i) for i in env_ids]
+
     def reset(
         self,
         *,
@@ -157,7 +160,7 @@ class BatchVectorEnv(VectorEnv):
         """Reset all (or ``env_ids``) instances in parallel and return batched ``(obs, info)``."""
         from .sandbox.process.group import per_env
 
-        target_ids = _normalize_env_ids(env_ids, self.num_envs)
+        target_ids = self._normalize_env_ids(env_ids, self.num_envs)
         kwargs: dict[str, Any] = {}
         if seed is not None:
             if isinstance(seed, bool):
@@ -197,7 +200,7 @@ class BatchVectorEnv(VectorEnv):
                 obs_items.append(item)
                 info_items.append({})
 
-        return _batch_values(obs_items), {"per_env": info_items}
+        return self._batch_values(obs_items), {"per_env": info_items}
 
     def step(
         self, actions: Any
@@ -217,7 +220,7 @@ class BatchVectorEnv(VectorEnv):
         truncateds = [bool(r[3]) for r in results]
         info_items = [r[4] for r in results]
         return (
-            _batch_values(obs_items),
+            self._batch_values(obs_items),
             rewards,
             terminateds,
             truncateds,

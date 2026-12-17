@@ -37,28 +37,28 @@ if not getattr(metaworld, "_has_registered_mw_envs", False):
     metaworld._has_registered_mw_envs = True
 
 
-def _make_metaworld_env(env_name: str) -> gym.Env:
-    env = gym.make(
-        "Meta-World/MT1",
-        env_name=env_name,
-        render_mode="rgb_array",
-        camera_id=2,
-        disable_env_checker=True,
-    )
-    # Set camera position to align with sft
-    env.env.env.env.env.env.env.model.cam_pos[2] = [0.75, 0.075, 0.7]
-    return env
-
-
 class _MetaWorldWorkerEnv:
     """Single MetaWorld instance hosted inside a :class:`ProcessEnvGroup` worker."""
 
+    @staticmethod
+    def create_env(env_name: str) -> gym.Env:
+        env = gym.make(
+            "Meta-World/MT1",
+            env_name=env_name,
+            render_mode="rgb_array",
+            camera_id=2,
+            disable_env_checker=True,
+        )
+        # Set camera position to align with sft
+        env.env.env.env.env.env.env.model.cam_pos[2] = [0.75, 0.075, 0.7]
+        return env
+
     def __init__(self, env_name: str) -> None:
-        self.env = _make_metaworld_env(env_name)
+        self.env = self.create_env(env_name)
 
     def reconfigure(self, env_name: str) -> None:
         self.env.close()
-        self.env = _make_metaworld_env(env_name)
+        self.env = self.create_env(env_name)
 
     def reset(self, **kwargs: Any) -> Any:
         return self.env.reset(**kwargs)
@@ -132,7 +132,7 @@ class MetaWorldEnv(gym.Env):
     def get_env_fns(self):
         env_fn_params = self.get_env_fn_params()
         return [
-            functools.partial(_make_metaworld_env, param["env_name"])
+            functools.partial(_MetaWorldWorkerEnv.create_env, param["env_name"])
             for param in env_fn_params
         ]
 

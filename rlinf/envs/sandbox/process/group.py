@@ -26,22 +26,11 @@ import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, ClassVar, Generic, Literal, TypeVar
 
 EnvT = TypeVar("EnvT")
 OffloadMode = Literal["none", "process_respawn"]
 StartMethod = Literal["spawn", "fork", "forkserver"]
-
-_BUILTIN_ERRORS: dict[str, type[Exception]] = {
-    "AttributeError": AttributeError,
-    "FileNotFoundError": FileNotFoundError,
-    "IndexError": IndexError,
-    "KeyError": KeyError,
-    "NotImplementedError": NotImplementedError,
-    "RuntimeError": RuntimeError,
-    "TypeError": TypeError,
-    "ValueError": ValueError,
-}
 
 
 class _CloudpickleBox:
@@ -49,6 +38,20 @@ class _CloudpickleBox:
 
     def __init__(self, obj: Any) -> None:
         self._obj = obj
+
+    @staticmethod
+    def box(value: Any) -> Any:
+        """Wrap non-class callables so ``spawn`` workers can unpickle closures."""
+        if callable(value) and not isinstance(value, type):
+            return _CloudpickleBox(value)
+        return value
+
+    @staticmethod
+    def unbox(value: Any) -> Any:
+        """Unwrap a :class:`_CloudpickleBox`, returning plain values unchanged."""
+        if isinstance(value, _CloudpickleBox):
+            return value.unwrap()
+        return value
 
     def __getstate__(self) -> tuple[bool, Any]:
         try:
@@ -71,6 +74,18 @@ class _PerEnvArg:
 
     values: list[Any]
 
+    @classmethod
+    def wrap(cls, values: Iterable[Any]) -> _PerEnvArg:
+        """Validate and wrap an ordered sequence for 1-to-1 worker scattering."""
+        if isinstance(values, (str, bytes, bytearray)):
+            raise TypeError(
+                "per_env() expects a sequence of per-worker items, not a bare "
+                f"{type(values).__name__}."
+            )
+        if isinstance(values, cls):
+            return values
+        return cls(list(values))
+
 
 def per_env(values: Iterable[Any]) -> _PerEnvArg:
     """Mark an argument sequence to be scattered one item per targeted worker.
@@ -83,165 +98,157 @@ def per_env(values: Iterable[Any]) -> _PerEnvArg:
         A marker recognized by :class:`ProcessEnvGroup`, its ``.on(ids)`` subset
         view, and ``group[i]`` single-worker proxies.
     """
-    if isinstance(values, (str, bytes, bytearray)):
-        raise TypeError(
-            "per_env() expects a sequence of per-worker items, not a bare "
-            f"{type(values).__name__}."
-        )
-    if isinstance(values, _PerEnvArg):
-        return values
-    return _PerEnvArg(list(values))
+    return _PerEnvArg.wrap(values)
 
 
-def _box_if_callable(value: Any) -> Any:
-    if callable(value) and not isinstance(value, type):
-        return _CloudpickleBox(value)
-    return value
+class _ProcessWorker:
+    """Child-side RPC worker loop executing method calls on one environment instance."""
 
+    def __init__(
+        self,
+        child_conn: Any,
+        env_fn_box: _CloudpickleBox,
+        *,
+        detach_tensors: bool,
+    ) -> None:
+        self._conn = child_conn
+        self._env_fn_box = env_fn_box
+        self._detach_tensors = detach_tensors
+        self._env: Any = None
+        self._closed = False
 
-def _unbox_if_needed(value: Any) -> Any:
-    if isinstance(value, _CloudpickleBox):
-        return value.unwrap()
-    return value
+    @staticmethod
+    def run(
+        child_conn: Any,
+        env_fn_box: _CloudpickleBox,
+        detach_tensors: bool,
+    ) -> None:
+        """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
+        _ProcessWorker(child_conn, env_fn_box, detach_tensors=detach_tensors).serve()
 
-
-def _detach_owned_tensors(obj: Any) -> Any:
-    """Clone shared or accelerator tensors so values remain valid after a child exits."""
-    if "torch" not in sys.modules:
+    @staticmethod
+    def detach_owned_tensors(obj: Any) -> Any:
+        """Clone shared or accelerator tensors so values remain valid after a child exits."""
+        if "torch" not in sys.modules:
+            return obj
+        torch = sys.modules["torch"]
+        if isinstance(obj, torch.Tensor):
+            if obj.is_shared() or obj.device.type != "cpu":
+                return obj.clone()
+            return obj
+        if isinstance(obj, list):
+            return [_ProcessWorker.detach_owned_tensors(item) for item in obj]
+        if isinstance(obj, tuple):
+            return tuple(_ProcessWorker.detach_owned_tensors(item) for item in obj)
+        if isinstance(obj, dict):
+            return {k: _ProcessWorker.detach_owned_tensors(v) for k, v in obj.items()}
         return obj
-    torch = sys.modules["torch"]
-    if isinstance(obj, torch.Tensor):
-        if obj.is_shared() or obj.device.type != "cpu":
-            return obj.clone()
-        return obj
-    if isinstance(obj, list):
-        return [_detach_owned_tensors(item) for item in obj]
-    if isinstance(obj, tuple):
-        return tuple(_detach_owned_tensors(item) for item in obj)
-    if isinstance(obj, dict):
-        return {k: _detach_owned_tensors(v) for k, v in obj.items()}
-    return obj
 
+    @staticmethod
+    def close_env(env: Any, *, suppress_errors: bool = False) -> None:
+        """Close a hosted environment instance if it defines a callable ``close()``."""
+        close_fn = getattr(env, "close", None)
+        if not callable(close_fn):
+            return
+        if suppress_errors:
+            with contextlib.suppress(Exception):
+                close_fn()
+        else:
+            close_fn()
 
-def _get_mp_context(start_method: str):
-    if "torch" in sys.modules:
-        import torch.multiprocessing as torch_mp
+    def serve(self) -> None:
+        """Construct the hosted env and serve pipe RPC requests until close or EOF."""
+        # Register custom RLinf OmegaConf resolvers in spawned children when available.
+        try:
+            from rlinf.utils.omega_resolver import omegaconf_register
+        except ImportError:
+            pass
+        else:
+            omegaconf_register()
 
-        return torch_mp.get_context(start_method)
-    return _stdlib_mp.get_context(start_method)
+        try:
+            # Phase 1: construct the environment instance and signal readiness.
+            self._env = self._env_fn_box.unwrap()()
+            self._conn.send(("ready", None))
 
-
-def _build_remote_error(
-    worker_idx: int,
-    method_name: str,
-    exc_type_name: str,
-    message: str,
-    remote_tb: str,
-) -> Exception:
-    exc_cls = _BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
-    detail = (
-        f"ProcessEnvGroup worker {worker_idx} raised {exc_type_name} in "
-        f"{method_name}(): {message}\n{remote_tb}"
-    )
-    return exc_cls(detail)
-
-
-def _worker_main(
-    child_conn: Any,
-    env_fn_box: _CloudpickleBox,
-    detach_tensors: bool,
-) -> None:
-    """Worker process event loop executing typed method calls on one env instance."""
-    # Register custom RLinf OmegaConf resolvers in spawned children when available.
-    try:
-        from rlinf.utils.omega_resolver import omegaconf_register
-    except ImportError:
-        pass
-    else:
-        omegaconf_register()
-
-    env: Any = None
-    closed = False
-    try:
-        # Phase 1: construct the environment instance and signal readiness.
-        env = env_fn_box.unwrap()()
-        child_conn.send(("ready", None))
-
-        # Phase 2: serve request-reply RPC messages until explicit close or EOF.
-        while True:
-            try:
-                op, payload = child_conn.recv()
-            except EOFError:
-                break
-
-            if op == "close":
+            # Phase 2: serve request-reply RPC messages until explicit close or EOF.
+            while True:
                 try:
-                    close_fn = getattr(env, "close", None)
-                    if callable(close_fn):
-                        close_fn()
-                    closed = True
-                    child_conn.send(("ok", None))
-                except Exception as exc:
-                    closed = True
-                    child_conn.send(
+                    op, payload = self._conn.recv()
+                except EOFError:
+                    break
+
+                if op == "close":
+                    self._handle_close()
+                    break
+
+                if op != "call":
+                    self._conn.send(
                         (
                             "error",
-                            (type(exc).__name__, str(exc), traceback.format_exc()),
+                            ("RuntimeError", f"Unknown worker op {op!r}.", ""),
                         )
                     )
-                break
+                    continue
 
-            if op != "call":
-                child_conn.send(
+                self._handle_call(payload)
+        except KeyboardInterrupt:
+            pass
+        except Exception as exc:
+            with contextlib.suppress(Exception):
+                self._conn.send(
                     (
-                        "error",
-                        ("RuntimeError", f"Unknown worker op {op!r}.", ""),
-                    )
-                )
-                continue
-
-            method_name, raw_args, raw_kwargs = payload
-            try:
-                args = tuple(_unbox_if_needed(a) for a in raw_args)
-                kwargs = {k: _unbox_if_needed(v) for k, v in raw_kwargs.items()}
-                if detach_tensors:
-                    args = _detach_owned_tensors(args)
-                    kwargs = _detach_owned_tensors(kwargs)
-
-                target = getattr(env, method_name)
-                if not callable(target):
-                    raise TypeError(
-                        f"Attribute {method_name!r} on {type(env).__name__} is not callable."
-                    )
-                result = target(*args, **kwargs)
-                if detach_tensors:
-                    result = _detach_owned_tensors(result)
-                child_conn.send(("ok", result))
-            except Exception as exc:
-                child_conn.send(
-                    (
-                        "error",
+                        "fatal",
                         (type(exc).__name__, str(exc), traceback.format_exc()),
                     )
                 )
-    except KeyboardInterrupt:
-        pass
-    except Exception as exc:
-        with contextlib.suppress(Exception):
-            child_conn.send(
+        finally:
+            if self._env is not None and not self._closed:
+                self.close_env(self._env, suppress_errors=True)
+            with contextlib.suppress(Exception):
+                self._conn.close()
+
+    def _handle_close(self) -> None:
+        try:
+            self.close_env(self._env)
+            self._closed = True
+            self._conn.send(("ok", None))
+        except Exception as exc:
+            self._closed = True
+            self._conn.send(
                 (
-                    "fatal",
+                    "error",
                     (type(exc).__name__, str(exc), traceback.format_exc()),
                 )
             )
-    finally:
-        if env is not None and not closed:
-            close_fn = getattr(env, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
-        with contextlib.suppress(Exception):
-            child_conn.close()
+
+    def _handle_call(
+        self, payload: tuple[str, tuple[Any, ...], dict[str, Any]]
+    ) -> None:
+        method_name, raw_args, raw_kwargs = payload
+        try:
+            args = tuple(_CloudpickleBox.unbox(a) for a in raw_args)
+            kwargs = {k: _CloudpickleBox.unbox(v) for k, v in raw_kwargs.items()}
+            if self._detach_tensors:
+                args = self.detach_owned_tensors(args)
+                kwargs = self.detach_owned_tensors(kwargs)
+
+            target = getattr(self._env, method_name)
+            if not callable(target):
+                raise TypeError(
+                    f"Attribute {method_name!r} on {type(self._env).__name__} is not callable."
+                )
+            result = target(*args, **kwargs)
+            if self._detach_tensors:
+                result = self.detach_owned_tensors(result)
+            self._conn.send(("ok", result))
+        except Exception as exc:
+            self._conn.send(
+                (
+                    "error",
+                    (type(exc).__name__, str(exc), traceback.format_exc()),
+                )
+            )
 
 
 class _WorkerProxy(Generic[EnvT]):
@@ -291,14 +298,6 @@ class _WorkerDisconnectedError(RuntimeError):
     """Internal signal that a worker pipe broke or process exited mid-RPC."""
 
 
-def _reap_exitcode(proc: Any) -> int | None:
-    """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
-    if proc.exitcode is None:
-        with contextlib.suppress(Exception):
-            proc.join(timeout=0.05)
-    return proc.exitcode
-
-
 class ProcessEnvGroup(Generic[EnvT]):
     """Typed parallel worker group replacing per-simulator ``venv.py`` loops.
 
@@ -312,6 +311,49 @@ class ProcessEnvGroup(Generic[EnvT]):
       worker processes to release 100% GPU/native memory, and respawns + restores
       via ``load_state(bytes)`` on :meth:`onload` or the next method call.
     """
+
+    _BUILTIN_ERRORS: ClassVar[dict[str, type[Exception]]] = {
+        "AttributeError": AttributeError,
+        "FileNotFoundError": FileNotFoundError,
+        "IndexError": IndexError,
+        "KeyError": KeyError,
+        "NotImplementedError": NotImplementedError,
+        "RuntimeError": RuntimeError,
+        "TypeError": TypeError,
+        "ValueError": ValueError,
+    }
+
+    @staticmethod
+    def _get_mp_context(start_method: str) -> Any:
+        if "torch" in sys.modules:
+            import torch.multiprocessing as torch_mp
+
+            return torch_mp.get_context(start_method)
+        return _stdlib_mp.get_context(start_method)
+
+    @classmethod
+    def _build_remote_error(
+        cls,
+        worker_idx: int,
+        method_name: str,
+        exc_type_name: str,
+        message: str,
+        remote_tb: str,
+    ) -> Exception:
+        exc_cls = cls._BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
+        detail = (
+            f"ProcessEnvGroup worker {worker_idx} raised {exc_type_name} in "
+            f"{method_name}(): {message}\n{remote_tb}"
+        )
+        return exc_cls(detail)
+
+    @staticmethod
+    def _reap_exitcode(proc: Any) -> int | None:
+        """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
+        if proc.exitcode is None:
+            with contextlib.suppress(Exception):
+                proc.join(timeout=0.05)
+        return proc.exitcode
 
     def __init__(
         self,
@@ -441,15 +483,12 @@ class ProcessEnvGroup(Generic[EnvT]):
                     envs.append(fn())
             except BaseException:
                 for env in envs:
-                    close_fn = getattr(env, "close", None)
-                    if callable(close_fn):
-                        with contextlib.suppress(Exception):
-                            close_fn()
+                    _ProcessWorker.close_env(env, suppress_errors=True)
                 raise
             self._local_envs = envs
             return
 
-        ctx = _get_mp_context(self._start_method)
+        ctx = self._get_mp_context(self._start_method)
         detach = self._offload == "process_respawn"
         conns: list[Any] = []
         procs: list[Any] = []
@@ -458,7 +497,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             for idx, fn in enumerate(self._env_fns):
                 parent_conn, child_conn = ctx.Pipe(duplex=True)
                 proc = ctx.Process(
-                    target=_worker_main,
+                    target=_ProcessWorker.run,
                     name=f"ProcessEnvGroup-{idx}",
                     args=(child_conn, _CloudpickleBox(fn), detach),
                     daemon=self._daemon,
@@ -507,7 +546,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                         ConnectionResetError,
                         OSError,
                     ) as exc:
-                        exitcode = _reap_exitcode(proc)
+                        exitcode = self._reap_exitcode(proc)
                         raise _WorkerDisconnectedError(
                             f"ProcessEnvGroup worker {idx} terminated unexpectedly during "
                             f"__init__() (exitcode={exitcode})."
@@ -516,7 +555,9 @@ class ProcessEnvGroup(Generic[EnvT]):
                         continue
                     if status == "fatal":
                         exc_name, msg, tb = payload
-                        raise _build_remote_error(idx, "__init__", exc_name, msg, tb)
+                        raise self._build_remote_error(
+                            idx, "__init__", exc_name, msg, tb
+                        )
                     raise RuntimeError(
                         f"ProcessEnvGroup worker {idx} sent unexpected startup status {status!r}."
                     )
@@ -575,7 +616,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             w_args_list: list[Any] = []
             for arg in args:
                 val = arg.values[slot_pos] if isinstance(arg, _PerEnvArg) else arg
-                w_args_list.append(_box_if_callable(val) if box_callables else val)
+                w_args_list.append(_CloudpickleBox.box(val) if box_callables else val)
             w_kwargs: dict[str, Any] = {}
             for key, raw_val in kwargs.items():
                 val = (
@@ -583,7 +624,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                     if isinstance(raw_val, _PerEnvArg)
                     else raw_val
                 )
-                w_kwargs[key] = _box_if_callable(val) if box_callables else val
+                w_kwargs[key] = _CloudpickleBox.box(val) if box_callables else val
             per_worker.append((tuple(w_args_list), w_kwargs))
         return per_worker
 
@@ -654,15 +695,17 @@ class ProcessEnvGroup(Generic[EnvT]):
             for idx, (w_args, w_kwargs) in zip(target_ids, calls):
                 payload = (
                     method_name,
-                    _detach_owned_tensors(w_args) if detach else w_args,
-                    _detach_owned_tensors(w_kwargs) if detach else w_kwargs,
+                    _ProcessWorker.detach_owned_tensors(w_args) if detach else w_args,
+                    _ProcessWorker.detach_owned_tensors(w_kwargs)
+                    if detach
+                    else w_kwargs,
                 )
                 try:
                     send_started = True
                     self._conns[idx].send(("call", payload))
                     sent.append(idx)
                 except (BrokenPipeError, EOFError, OSError) as exc:
-                    exitcode = _reap_exitcode(self._procs[idx])
+                    exitcode = self._reap_exitcode(self._procs[idx])
                     send_error = _WorkerDisconnectedError(
                         f"ProcessEnvGroup worker {idx} closed pipe while sending "
                         f"{method_name}() (exitcode={exitcode})."
@@ -718,7 +761,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                             ConnectionResetError,
                             OSError,
                         ) as exc:
-                            exitcode = _reap_exitcode(proc)
+                            exitcode = self._reap_exitcode(proc)
                             err = _WorkerDisconnectedError(
                                 f"ProcessEnvGroup worker {idx} terminated unexpectedly "
                                 f"during {method_name}() (exitcode={exitcode})."
@@ -737,18 +780,20 @@ class ProcessEnvGroup(Generic[EnvT]):
 
                         if tag == "ok":
                             results[pos] = (
-                                _detach_owned_tensors(payload) if detach else payload
+                                _ProcessWorker.detach_owned_tensors(payload)
+                                if detach
+                                else payload
                             )
                         elif tag == "error":
                             exc_name, msg, tb = payload
-                            err = _build_remote_error(
+                            err = self._build_remote_error(
                                 idx, method_name, exc_name, msg, tb
                             )
                             if first_error is None:
                                 first_error = err
                         elif tag == "fatal":
                             exc_name, msg, tb = payload
-                            err = _build_remote_error(
+                            err = self._build_remote_error(
                                 idx, method_name, exc_name, msg, tb
                             )
                             if first_error is None:
@@ -852,10 +897,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             envs = self._local_envs
             self._local_envs = []
             for env in envs:
-                close_fn = getattr(env, "close", None)
-                if callable(close_fn):
-                    with contextlib.suppress(Exception):
-                        close_fn()
+                _ProcessWorker.close_env(env, suppress_errors=True)
             return
 
         conns = self._conns

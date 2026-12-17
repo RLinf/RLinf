@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from .builtins import BUILTIN_ENV_MANIFESTS
-from .env import load_env_extension_modules
+from .env import EnvExtensionLoader
 from .install.manifest import EnvManifest, EnvMode, ResourceSpec
 
 logger = logging.getLogger(__name__)
@@ -104,7 +104,7 @@ class EnvRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        load_env_extension_modules(logger)
+        EnvExtensionLoader.load(logger)
 
     @staticmethod
     def _read_dir_entry(name: str, env_dir: str | Path | None) -> dict[str, Any] | None:

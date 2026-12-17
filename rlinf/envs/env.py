@@ -29,8 +29,57 @@ from enum import Enum
 from typing import Any, ClassVar
 
 _logger = logging.getLogger(__name__)
-_LOCAL_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
-_LOCAL_EXT_LOCK = threading.RLock()
+
+
+class EnvExtensionLoader:
+    """Process-local loader for ``RLINF_EXT_MODULE`` without requiring ``torch`` or ``ray``."""
+
+    _LOADED_MODULES: ClassVar[weakref.WeakSet[types.ModuleType]] = weakref.WeakSet()
+    _LOCK: ClassVar[threading.RLock] = threading.RLock()
+
+    @classmethod
+    def load(cls, log: logging.Logger | None = None) -> None:
+        """Load ``RLINF_EXT_MODULE`` once per process.
+
+        Delegates to ``rlinf.scheduler.cluster.utils.load_user_extension_module``
+        when importable so ``register()`` runs at most once per process across
+        worker init, config validation, :class:`EnvRegistry`, and
+        :class:`SandboxRegistry`.
+        """
+        ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+        if not ext_spec:
+            return
+
+        active_log = log or _logger
+        try:
+            from rlinf.scheduler.cluster.utils import load_user_extension_module
+        except ImportError:
+            load_user_extension_module = None
+
+        if load_user_extension_module is not None:
+            load_user_extension_module(logger=active_log)
+            return
+
+        module_names = [m.strip() for m in ext_spec.split(",") if m.strip()]
+        with cls._LOCK:
+            for mod_name in module_names:
+                mod: types.ModuleType | None = None
+                try:
+                    mod = importlib.import_module(mod_name)
+                    if mod in cls._LOADED_MODULES:
+                        continue
+                    cls._LOADED_MODULES.add(mod)
+                    register_fn = getattr(mod, "register", None)
+                    if callable(register_fn):
+                        register_fn()
+                except ImportError as exc:
+                    active_log.warning(
+                        "Failed to import extension module %r: %s", mod_name, exc
+                    )
+                except Exception:
+                    if mod is not None:
+                        cls._LOADED_MODULES.discard(mod)
+                    raise
 
 
 class EnvPhase(str, Enum):
@@ -58,49 +107,6 @@ class ShardConfig:
             raise ValueError(
                 f"Expected total_num_processes > 0, got {self.total_num_processes}."
             )
-
-
-def load_env_extension_modules(log: logging.Logger | None = None) -> None:
-    """Load ``RLINF_EXT_MODULE`` once per process without requiring ``torch`` or ``ray``.
-
-    When ``rlinf.scheduler.cluster.utils`` is importable, delegates to its shared
-    loader so ``register()`` runs at most once per process across worker init,
-    config validation, :class:`EnvRegistry`, and :class:`SandboxRegistry`.
-    """
-    ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-    if not ext_spec:
-        return
-
-    active_log = log or _logger
-    try:
-        from rlinf.scheduler.cluster.utils import load_user_extension_module
-    except ImportError:
-        load_user_extension_module = None
-
-    if load_user_extension_module is not None:
-        load_user_extension_module(logger=active_log)
-        return
-
-    module_names = [m.strip() for m in ext_spec.split(",") if m.strip()]
-    with _LOCAL_EXT_LOCK:
-        for mod_name in module_names:
-            mod: types.ModuleType | None = None
-            try:
-                mod = importlib.import_module(mod_name)
-                if mod in _LOCAL_EXT_MODULES:
-                    continue
-                _LOCAL_EXT_MODULES.add(mod)
-                register_fn = getattr(mod, "register", None)
-                if callable(register_fn):
-                    register_fn()
-            except ImportError as exc:
-                active_log.warning(
-                    "Failed to import extension module %r: %s", mod_name, exc
-                )
-            except Exception:
-                if mod is not None:
-                    _LOCAL_EXT_MODULES.discard(mod)
-                raise
 
 
 @dataclass(frozen=True)

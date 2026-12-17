@@ -3800,7 +3800,7 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     import inspect
 
     from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, ProcessSandbox, per_env
-    from rlinf.envs.sandbox.process.group import _detach_owned_tensors
+    from rlinf.envs.sandbox.process.group import _ProcessWorker
 
     # F2: ProcessSandbox reports supports_pause=False and EnvServer pause/resume works.
     assert ProcessSandbox.probe().supports_pause is False
@@ -3842,15 +3842,15 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
 
     asyncio.run(_check_custom_manifest())
 
-    # F8: _detach_owned_tensors clones shared CPU and non-CPU (accelerator/meta) tensors.
+    # F8: _ProcessWorker.detach_owned_tensors clones shared CPU and non-CPU tensors.
     plain_cpu = torch.arange(3, dtype=torch.float32)
-    assert _detach_owned_tensors(plain_cpu) is plain_cpu
+    assert _ProcessWorker.detach_owned_tensors(plain_cpu) is plain_cpu
     shared_cpu = torch.arange(3, dtype=torch.float32).share_memory_()
-    detached_shared = _detach_owned_tensors(shared_cpu)
+    detached_shared = _ProcessWorker.detach_owned_tensors(shared_cpu)
     assert not detached_shared.is_shared()
     torch.testing.assert_close(detached_shared, shared_cpu)
     meta_t = torch.empty(3, device="meta")
-    detached_meta = _detach_owned_tensors(meta_t)
+    detached_meta = _ProcessWorker.detach_owned_tensors(meta_t)
     assert detached_meta is not meta_t and detached_meta.device.type == "meta"
 
     # F9: BatchVectorEnv accepts numpy integral seeds, rejects bool, has no _last_obs.

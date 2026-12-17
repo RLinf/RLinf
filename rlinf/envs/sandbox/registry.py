@@ -22,7 +22,7 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
-from ..env import load_env_extension_modules
+from ..env import EnvExtensionLoader
 from ..install.manifest import EnvManifest
 from .base import Sandbox, SandboxCapabilities
 
@@ -90,7 +90,7 @@ class SandboxRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        load_env_extension_modules(logger)
+        EnvExtensionLoader.load(logger)
 
     @classmethod
     def get(cls, name: str) -> type[Sandbox]:

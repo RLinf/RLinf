@@ -192,6 +192,33 @@ class EnvManifest:
             self.config_hook, field_name="EnvManifest.config_hook"
         )
 
+    @classmethod
+    def embodied(
+        cls,
+        name: str,
+        *,
+        loader: str | Callable[..., Any] | None = None,
+        class_resolver: str | Callable[[Any], Any] | None = None,
+        action_preparer: str | Callable[..., Any] | None = None,
+        config_hook: str | Callable[..., None] | None = None,
+        supports_offload: bool = True,
+        skip_intermediate_renders_default: bool | None = None,
+        physical: bool = False,
+    ) -> EnvManifest:
+        """Build a manifest for a vectorized embodied simulator or real-world env."""
+        return cls(
+            name=name,
+            mode="vector",
+            sandbox="venv",
+            loader=loader,
+            class_resolver=class_resolver,
+            action_preparer=action_preparer,
+            config_hook=config_hook,
+            supports_offload=supports_offload,
+            skip_intermediate_renders_default=skip_intermediate_renders_default,
+            physical=physical,
+        )
+
     @staticmethod
     def _resolve_callable_ref(
         ref: str | Callable[..., Any] | None, *, field_name: str
@@ -202,9 +229,11 @@ class EnvManifest:
             raise ValueError(
                 f"Expected {field_name} as 'module.path:attr', got {ref!r}."
             )
-        module_name, attr_name = ref.split(":", 1)
-        module = importlib.import_module(module_name)
-        return getattr(module, attr_name)
+        module_name, attr_path = ref.split(":", 1)
+        obj: Any = importlib.import_module(module_name)
+        for part in attr_path.split("."):
+            obj = getattr(obj, part)
+        return obj
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize declarative fields to a JSON/YAML-compatible dict."""

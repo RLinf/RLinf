@@ -401,6 +401,11 @@ class Sandbox(ABC):
         """Whether this instance has started."""
         return self._started
 
+    @property
+    def is_alive(self) -> bool:
+        """Whether this instance is currently running."""
+        return self._alive
+
     def _require_alive(self) -> None:
         if not self._alive:
             raise RuntimeError(
@@ -597,6 +602,17 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         super().__init__(**kwargs)
         self._runtime_env: dict[str, str] = {}
         self._owns_workdir: bool = False
+
+    async def start(
+        self: _SandboxSelfT,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> _SandboxSelfT:
+        """Initialize the local workspace directory and mark the sandbox running."""
+        self._require_unstarted()
+        resolved = self._resolve_lease(manifest, lease)
+        self._init_local_workspace(resolved)
+        return self
 
     def _init_local_workspace(self, lease: LeaseSpec) -> Path:
         workdir = self.create_workspace(

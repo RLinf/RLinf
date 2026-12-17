@@ -76,33 +76,14 @@ def _repoint_libero_config(libero_module: ModuleType) -> None:
 
 logger = get_logger()
 
-LIBERO_CAMERA_OBS_NAMES = ("agentview_image", "robot0_eye_in_hand_image")
-
-
-def _update_subgoal_progress(env: Any) -> dict[str, float | int | bool]:
-    """Advance the ordered goals once per control step."""
-    core = env.env
-    core._check_success(inc=True)
-    completed = len(core._satisfied_subgoals)
-    total = core.get_goal_sequence_len()
-    return {
-        "strict_success": completed >= total and bool(core._check_success()),
-        "subgoals_completed": completed,
-        "subgoals_total": total,
-        "subgoal_progress": completed / total,
-        "overshot": bool(core._overshot),
-    }
-
-
-def _unwrap_robosuite_env(env: Any) -> Any:
-    rob = getattr(env, "env", env)
-    while hasattr(rob, "env"):
-        rob = rob.env
-    return rob
-
 
 class _LiberoWorkerEnv:
     """Single LIBERO simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    CAMERA_OBS_NAMES: tuple[str, ...] = (
+        "agentview_image",
+        "robot0_eye_in_hand_image",
+    )
 
     def __init__(
         self,
@@ -115,11 +96,33 @@ class _LiberoWorkerEnv:
         # Reset settling steps must not advance LIBERO-Mem subgoals.
         self._track_subgoals = False
 
+    @staticmethod
+    def _update_subgoal_progress(env: Any) -> dict[str, float | int | bool]:
+        """Advance the ordered goals once per control step."""
+        core = env.env
+        core._check_success(inc=True)
+        completed = len(core._satisfied_subgoals)
+        total = core.get_goal_sequence_len()
+        return {
+            "strict_success": completed >= total and bool(core._check_success()),
+            "subgoals_completed": completed,
+            "subgoals_total": total,
+            "subgoal_progress": completed / total,
+            "overshot": bool(core._overshot),
+        }
+
+    @staticmethod
+    def _unwrap_robosuite(env: Any) -> Any:
+        rob = getattr(env, "env", env)
+        while hasattr(rob, "env"):
+            rob = rob.env
+        return rob
+
     def step(self, action: Any) -> tuple[Any, Any, Any, dict[str, Any]]:
         env_return = self.env.step(action)
         if self.is_libero_mem and self._track_subgoals:
             obs, reward, _done, info = env_return
-            progress = _update_subgoal_progress(self.env)
+            progress = self._update_subgoal_progress(self.env)
             return (
                 obs,
                 reward,
@@ -168,7 +171,7 @@ class _LiberoWorkerEnv:
     ) -> dict[str, Any]:
         from robosuite.utils import camera_utils
 
-        sim = _unwrap_robosuite_env(self.env).sim
+        sim = self._unwrap_robosuite(self.env).sim
         h, w = int(height), int(width)
         K = camera_utils.get_camera_intrinsic_matrix(sim, camera_name, h, w)
         E = camera_utils.get_camera_extrinsic_matrix(sim, camera_name)
@@ -192,7 +195,7 @@ class _LiberoWorkerEnv:
         width: int = 1024,
         depth: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-        sim = _unwrap_robosuite_env(self.env).sim
+        sim = self._unwrap_robosuite(self.env).sim
         return sim.render(
             width=int(width),
             height=int(height),
@@ -201,10 +204,10 @@ class _LiberoWorkerEnv:
         )
 
     def set_camera_rendering(self, enabled: bool) -> None:
-        observables = getattr(_unwrap_robosuite_env(self.env), "_observables", None)
+        observables = getattr(self._unwrap_robosuite(self.env), "_observables", None)
         if observables is None:
             return
-        for name in LIBERO_CAMERA_OBS_NAMES:
+        for name in self.CAMERA_OBS_NAMES:
             if name in observables:
                 observables[name]._enabled = enabled
 
