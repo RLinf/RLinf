@@ -88,6 +88,10 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
      - LAFAN1 参考动作；GenCoord 与 MaxCoord；站立推力恢复
      - ``supermimic/supermimic_lafan1_eval.yaml``、``supermimic/supermimic_push_recovery.yaml``
      - :doc:`SuperMimic <../examples/embodied/supermimic>`
+   * - mjlab（Microduck）
+     - ``Mjlab-Velocity-Flat-MicroDuck`` 及 Microduck 系列任务
+     - ``mjlab/mjlab_microduck_ppo_mlp_eval.yaml``
+     - :doc:`mjlab（Microduck） <../examples/embodied/mjlab_microduck>`
    * - :doc:`真机评测 <guides/realworld>`
      - ``realworld_franka_sft_env``、``realworld_bin_relocation``、双臂 Franka
      - ``realworld/realworld_pnp_eval.yaml``、``realworld/realworld_eval.yaml``、``realworld/realworld_pnp_eval_dreamzero.yaml``
@@ -155,6 +159,8 @@ SGLang 服务评测指南
         - LIBERO 评测配置（Spatial、Object、Goal、10、Mem、RTC、ApxInf、SGLang）与自定义初始状态。
       * - ``evaluations/maniskill/``
         - ManiSkill 分布外（OOD）泛化评测配置。
+      * - ``evaluations/mjlab/``
+        - mjlab Microduck 运动任务评测配置。
       * - ``evaluations/polaris/``
         - PolaRiS 桌面操作评测配置。
       * - ``evaluations/realworld/``

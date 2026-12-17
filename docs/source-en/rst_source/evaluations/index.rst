@@ -88,6 +88,10 @@ The matrix below covers benchmarks with ready-to-run configs under ``evaluations
      - LAFAN1 reference motion; GenCoord and MaxCoord; standing push recovery
      - ``supermimic/supermimic_lafan1_eval.yaml``, ``supermimic/supermimic_push_recovery.yaml``
      - :doc:`SuperMimic <../examples/embodied/supermimic>`
+   * - mjlab (Microduck)
+     - ``Mjlab-Velocity-Flat-MicroDuck`` and Microduck tasks
+     - ``mjlab/mjlab_microduck_ppo_mlp_eval.yaml``
+     - :doc:`mjlab (Microduck) <../examples/embodied/mjlab_microduck>`
    * - :doc:`RealWorld <guides/realworld>`
      - ``realworld_franka_sft_env``, ``realworld_bin_relocation``, Dual Franka
      - ``realworld/realworld_pnp_eval.yaml``, ``realworld/realworld_eval.yaml``, ``realworld/realworld_pnp_eval_dreamzero.yaml``
@@ -155,6 +159,8 @@ The evaluation runner coordinates env workers and rollout workers over channels 
         - LIBERO evaluation configs (Spatial, Object, Goal, 10, Mem, RTC, ApxInf, SGLang) and custom init states.
       * - ``evaluations/maniskill/``
         - ManiSkill out-of-distribution (OOD) evaluation configs.
+      * - ``evaluations/mjlab/``
+        - mjlab Microduck locomotion evaluation configs.
       * - ``evaluations/polaris/``
         - PolaRiS tabletop manipulation evaluation configs.
       * - ``evaluations/realworld/``

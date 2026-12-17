@@ -530,6 +530,7 @@ jobs:
               - 'toolkits/cosmos3/**'
               - 'toolkits/supermimic/**'
               - 'toolkits/rlt/**'
+              - 'toolkits/mjlab/**'
               - 'toolkits/__init__.py'
 
             # -------------------- Agent / Reasoning Sub-filters --------------------
