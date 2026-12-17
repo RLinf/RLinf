@@ -126,7 +126,7 @@ class SlabCodec:
             dsts[0].copy_(srcs[0])
             return
         try:
-            torch._foreach_copy_(dsts, srcs)
+            torch._foreach_copy_(dsts, srcs)  # pyright: ignore[reportPrivateImportUsage]
         except RuntimeError:
             for dst, src in zip(dsts, srcs):
                 dst.copy_(src)

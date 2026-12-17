@@ -221,7 +221,7 @@ class LZ4CompressionConfig(TensorCompressionConfig):
     acceleration: int = 1
     """LZ4 fast-compression acceleration. Higher trades ratio for speed."""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate the LZ4 parameters."""
         super().__post_init__()
         if type(self.acceleration) is not int:
@@ -392,7 +392,7 @@ class ZstdCompressionConfig(TensorCompressionConfig):
     max_inflight: int = 4
     """Reusable Zstd contexts per Worker, shared by compression and decompression."""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate the Zstd parameters."""
         super().__post_init__()
         if type(self.level) is not int:

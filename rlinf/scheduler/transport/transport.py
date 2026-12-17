@@ -21,6 +21,7 @@ import itertools
 import logging
 import os
 import pickle
+import socket
 import struct
 import threading
 from collections.abc import Callable, Iterator
@@ -34,11 +35,19 @@ from ..hardware import AcceleratorType, AcceleratorUtil, DeviceIpcRuntime
 from ..trace import emit_scheduler_trace
 from .accel_plane import AccelPlane
 from .codec import BinaryFrameCodec
-from .cpu_plane import CPUTensorChannel, CPUTensorGroup, SocketStreamIO
+from .cpu_plane import (
+    CPUTensorChannel,
+    CPUTensorGroup,
+    SocketDistWork,
+    SocketStreamIO,
+    _AbortFlag,
+)
 from .errors import TransportError
 from .slab import DeviceIpcSlabSession, SlabCodec
 
 if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Store, Work
+
     from ..connection.spec import ConnectionOptions, ConnectionSpec
 
 
@@ -115,7 +124,7 @@ class Transport:
         )
         self._cpu_plane: CPUTensorGroup | None = None
         self._accel_plane: AccelPlane | None = None
-        self._store: dist.Store | None = None
+        self._store: Store | None = None
         self._aborted = False
         self._closed = False
         self._abort_reason: str | None = None
@@ -246,12 +255,12 @@ class Transport:
     def init(
         self,
         *,
-        store: dist.Store,
+        store: Store,
         timeout: timedelta,
         handshake_timeout: timedelta | None = None,
         pg_group_name: str | None = None,
         options: ConnectionOptions | None = None,
-        abort_event: threading.Event | None = None,
+        abort_event: _AbortFlag | None = None,
     ) -> None:
         """Initialize the CPU plane immediately and arm lazy accelerator CCL init."""
         with self._abort_lock:
@@ -282,14 +291,14 @@ class Transport:
                 else None
             )
             local_ip = SocketStreamIO.resolve_local_ip(advertised_ip)
-            cpu_store = dist.PrefixStore(f"rlinf_cpu_{effective_name}", store)
+            cpu_store = dist.PrefixStore(  # pyright: ignore[reportPrivateImportUsage]
+                f"rlinf_cpu_{effective_name}", store
+            )
 
             # Combine local abort_event and optional caller abort_event so either
             # unblocks CPUTensorGroup eager connect immediately.
             class _CombinedAbortEvent:
-                def __init__(
-                    self, a: threading.Event, b: threading.Event | None
-                ) -> None:
+                def __init__(self, a: threading.Event, b: _AbortFlag | None) -> None:
                     self._a = a
                     self._b = b
 
@@ -298,7 +307,7 @@ class Transport:
                         self._b is not None and self._b.is_set()
                     )
 
-            combined_abort: Any = (
+            combined_abort: _AbortFlag = (
                 self._abort_event
                 if abort_event is None
                 else _CombinedAbortEvent(self._abort_event, abort_event)
@@ -328,6 +337,7 @@ class Transport:
                 options=options or self._spec.options,
                 logger=self._logger,
             )
+            reason = ""
             with self._abort_lock:
                 if (
                     self._aborted
@@ -357,17 +367,25 @@ class Transport:
             with self._abort_lock:
                 self._init_in_progress = False
 
-    def _validate_channel(self, channel_id: int) -> None:
+    def _validate_channel(self, channel_id: int) -> CPUTensorGroup:
         if self._aborted:
             raise TransportError(
                 f"Transport {self._group_name} was aborted: {self._abort_reason}"
             )
-        if not self._is_initialized or self._cpu_plane is None:
+        cpu_plane = self._cpu_plane
+        if not self._is_initialized or cpu_plane is None:
             raise TransportError(f"Transport {self._group_name} is not initialized.")
         if channel_id < 0 or channel_id >= self._num_channels:
             raise ValueError(
                 f"Invalid channel_id {channel_id}; expected [0, {self._num_channels - 1}]."
             )
+        return cpu_plane
+
+    def _require_accel_plane(self) -> AccelPlane:
+        accel_plane = self._accel_plane
+        if accel_plane is None:
+            raise TransportError(f"Transport {self._group_name} is not initialized.")
+        return accel_plane
 
     def sync_and_check_abort(self, device: torch.device) -> None:
         """Synchronize the accelerator stream once and raise if aborted out-of-band.
@@ -401,9 +419,9 @@ class Transport:
         sync_ack: bool = False,
     ) -> None:
         """Send a variable-length byte frame to the peer on ``channel_id``."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         try:
-            self._cpu_plane.send_channels[channel_id].send_bytes(
+            cpu_plane.send_channels[channel_id].send_bytes(
                 data, dst_rank=self._peer_rank, sync_ack=sync_ack
             )
         except Exception as exc:
@@ -418,9 +436,9 @@ class Transport:
 
     def recv_bytes(self, channel_id: int = 0) -> bytearray:
         """Receive a variable-length byte frame from the peer on ``channel_id``."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         try:
-            result = self._cpu_plane.recv_channels[channel_id].recv_bytes(
+            result = cpu_plane.recv_channels[channel_id].recv_bytes(
                 src_rank=self._peer_rank
             )
         except Exception as exc:
@@ -436,9 +454,9 @@ class Transport:
 
     def recv_reply_bytes(self, channel_id: int = 0) -> bytearray:
         """Receive a reverse reply frame on the outgoing ``send_channels[channel_id]`` socket."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         try:
-            result = self._cpu_plane.send_channels[channel_id].recv_reply_bytes(
+            result = cpu_plane.send_channels[channel_id].recv_reply_bytes(
                 dst_rank=self._peer_rank
             )
         except Exception as exc:
@@ -458,9 +476,9 @@ class Transport:
         channel_id: int = 0,
     ) -> None:
         """Send a reverse reply frame on the incoming ``recv_channels[channel_id]`` socket."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         try:
-            self._cpu_plane.recv_channels[channel_id].send_reply_bytes(
+            cpu_plane.recv_channels[channel_id].send_reply_bytes(
                 data, src_rank=self._peer_rank
             )
         except Exception as exc:
@@ -473,7 +491,7 @@ class Transport:
                 f"Transport {self._group_name} was aborted during send_reply_bytes: {self._abort_reason}"
             )
 
-    def get_ready_send_socket(self, channel_id: int) -> Any | None:
+    def get_ready_send_socket(self, channel_id: int) -> socket.socket | None:
         """Return an already-connected outgoing socket for ``channel_id``, if any."""
         if self._cpu_plane is None:
             return None
@@ -492,8 +510,8 @@ class Transport:
     def register_recv_socket_callback(
         self,
         channel_id: int,
-        callback: Callable[[Any | None], None],
-    ) -> tuple[Any | None, bool]:
+        callback: Callable[[socket.socket | None], None],
+    ) -> tuple[socket.socket | None, bool]:
         """Return ``(sock, closed)`` if ready, else register ``callback`` for ``channel_id``."""
         if self._cpu_plane is None:
             return None, True
@@ -504,7 +522,7 @@ class Transport:
     def unregister_recv_socket_callback(
         self,
         channel_id: int,
-        callback: Callable[[Any | None], None],
+        callback: Callable[[socket.socket | None], None],
     ) -> None:
         """Unregister a previously registered incoming-socket callback."""
         if self._cpu_plane is None:
@@ -520,13 +538,16 @@ class Transport:
         channel_id: int,
         async_op: bool = False,
         sync_ack: bool = False,
-    ) -> Any:
+    ) -> Work | SocketDistWork | None:
         """Send ``tensor`` over the CPU or accelerator plane."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         is_accel = device != self.CPU
         if is_accel and not self._no_accel_ccl:
+            accel_plane = self._require_accel_plane()
             try:
-                work = self._accel_plane.send(tensor, channel_id, async_op=async_op)
+                work: Work | SocketDistWork | None = accel_plane.send(
+                    tensor, channel_id, async_op=async_op
+                )
             except Exception as exc:
                 self.abort(reason=f"accel send failed: {exc}")
                 raise TransportError(
@@ -544,7 +565,7 @@ class Transport:
             else tensor
         )
         try:
-            work = self._cpu_plane.send_channels[channel_id].broadcast(
+            work = cpu_plane.send_channels[channel_id].broadcast(
                 wire_tensor,
                 src=self._rank,
                 async_op=async_op,
@@ -567,18 +588,21 @@ class Transport:
         device: str,
         channel_id: int,
         async_op: bool = False,
-    ) -> tuple[Any, torch.Tensor]:
+    ) -> tuple[Work | SocketDistWork | None, torch.Tensor]:
         """Receive into ``tensor`` over the CPU or accelerator plane.
 
         Returns ``(raw_work_or_None, staged_buffer)``. When ``self._no_accel_ccl``
         and ``device != "cpu"``, ``staged_buffer`` is a pinned host buffer that
         must be copied back into ``tensor`` once the transfer completes.
         """
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         is_accel = device != self.CPU
         if is_accel and not self._no_accel_ccl:
+            accel_plane = self._require_accel_plane()
             try:
-                work = self._accel_plane.recv(tensor, channel_id, async_op=async_op)
+                work: Work | SocketDistWork | None = accel_plane.recv(
+                    tensor, channel_id, async_op=async_op
+                )
             except Exception as exc:
                 self.abort(reason=f"accel recv failed: {exc}")
                 raise TransportError(
@@ -596,7 +620,7 @@ class Transport:
             else tensor
         )
         try:
-            work = self._cpu_plane.recv_channels[channel_id].broadcast(
+            work = cpu_plane.recv_channels[channel_id].broadcast(
                 recv_tensor,
                 src=self._peer_rank,
                 async_op=async_op,
@@ -622,13 +646,14 @@ class Transport:
         src: int,
         async_op: bool = False,
         sync_ack: bool = False,
-    ) -> tuple[Any, torch.Tensor]:
+    ) -> tuple[Work | SocketDistWork | None, torch.Tensor]:
         """Broadcast ``tensor`` from ``src`` over the CPU or accelerator plane."""
-        self._validate_channel(channel_id)
+        cpu_plane = self._validate_channel(channel_id)
         is_accel = device != self.CPU
         if is_accel and not self._no_accel_ccl:
+            accel_plane = self._require_accel_plane()
             try:
-                work = self._accel_plane.broadcast(
+                work: Work | SocketDistWork | None = accel_plane.broadcast(
                     tensor, channel_id, src=src, async_op=async_op
                 )
             except Exception as exc:
@@ -651,7 +676,7 @@ class Transport:
                     tensor.shape, tensor.dtype, tensor.device.type
                 )
         try:
-            work = self._cpu_plane.collective_channels[channel_id].broadcast(
+            work = cpu_plane.collective_channels[channel_id].broadcast(
                 broadcast_tensor,
                 src=src,
                 async_op=async_op,
@@ -771,7 +796,7 @@ class Transport:
         chunk_bytes = self._cpu_plane.shm_stream_chunk_bytes
         src_dev = src_u8.device
         if src_dev.type == "cpu":
-            raw_mv = memoryview(src_u8.numpy()).cast("B")
+            raw_mv = src_u8.numpy().data.cast("B")
             chan.send_stream(
                 nbytes,
                 (
@@ -790,7 +815,7 @@ class Transport:
         tx_bufs = self._get_pinned_bounce_buffers(
             lane, channel_id, num_slots, min(nbytes, chunk_bytes), src_dev.type
         )
-        tx_mvs = [memoryview(buf.numpy()).cast("B") for buf in tx_bufs]
+        tx_mvs = [buf.numpy().data.cast("B") for buf in tx_bufs]
         tx_events = [AccelPlane.create_event(src_dev) for _ in range(num_slots)]
         recorded_slots: set[int] = set()
 
@@ -872,7 +897,7 @@ class Transport:
 
         dst_dev = dst.device
         if dst_dev.type == "cpu":
-            dst_mv = memoryview(dst_owner.numpy()).cast("B")
+            dst_mv = dst_owner.numpy().data.cast("B")
             cursor = [0]
 
             def _get_cpu_buf(_idx: int, take: int) -> memoryview:
@@ -898,7 +923,7 @@ class Transport:
         rx_bufs = self._get_pinned_bounce_buffers(
             lane, channel_id, num_slots, min(nbytes, chunk_bytes), dst_dev.type
         )
-        rx_mvs = [memoryview(buf.numpy()).cast("B") for buf in rx_bufs]
+        rx_mvs = [buf.numpy().data.cast("B") for buf in rx_bufs]
         rx_events = [AccelPlane.create_event(dst_dev) for _ in range(num_slots)]
         recorded_slots: set[int] = set()
 
@@ -1250,11 +1275,11 @@ class Transport:
                         tensor, chan, dst_rank, lane, channel_id, sync_ack=sync_ack
                     )
             elif not self._no_accel_ccl:
-                assert self._accel_plane is not None
+                accel_plane = self._require_accel_plane()
                 if collective:
-                    self._accel_plane.broadcast(tensor, channel_id, src=src_rank)
+                    accel_plane.broadcast(tensor, channel_id, src=src_rank)
                 else:
-                    self._accel_plane.send(tensor, channel_id)
+                    accel_plane.send(tensor, channel_id)
             elif collective and self._world_size > 2:
                 self.broadcast(
                     tensor,
@@ -1310,11 +1335,11 @@ class Transport:
                         dst, chan, peer_src, lane, channel_id
                     )
             elif not self._no_accel_ccl:
-                assert self._accel_plane is not None
+                accel_plane = self._require_accel_plane()
                 if collective:
-                    self._accel_plane.broadcast(dst, channel_id, src=src_rank)
+                    accel_plane.broadcast(dst, channel_id, src=src_rank)
                 else:
-                    self._accel_plane.recv(dst, channel_id)
+                    accel_plane.recv(dst, channel_id)
             elif collective and self._world_size > 2:
                 self.broadcast(dst, dst.device.type, channel_id, src=src_rank)
             else:

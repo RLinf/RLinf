@@ -40,12 +40,37 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    overload,
+)
 
 import torch
 from torch.futures import Future
 
 from .shm import SHMBufferPool, SHMTensorRef
+
+if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Store
+
+_T = TypeVar("_T")
+
+
+class _AbortFlag(Protocol):
+    def is_set(self) -> bool: ...
+
+
+class _PeerEndpoint(TypedDict):
+    host_id: str
+    ip: str
+    port: int
+    uds: str | None
 
 
 class SocketStreamIO:
@@ -187,7 +212,7 @@ class SocketStreamIO:
 class SocketDistWork:
     """``dist.Work``-compatible async handle backed by a ``torch.futures.Future``."""
 
-    def __init__(self, future: Future) -> None:
+    def __init__(self, future: Future[Any]) -> None:
         """Wrap ``future`` so ``AsyncCollWork`` and ``.wait()`` work seamlessly."""
         self._future = future
 
@@ -197,7 +222,7 @@ class SocketDistWork:
         self._future.wait()
         return True
 
-    def get_future(self) -> Future:
+    def get_future(self) -> Future[Any]:
         """Return the underlying ``torch.futures.Future``."""
         return self._future
 
@@ -228,14 +253,20 @@ class CPUTensorChannel:
         self.group_name = name
         self._queue_lock = threading.Lock()
         self._exec_lock = threading.Lock()
-        self._queue: queue.Queue[tuple[Any, Future] | None] | None = None
+        self._queue: (
+            queue.Queue[tuple[Callable[[], None], Future[Any]] | None] | None
+        ) = None
         self._worker_thread: threading.Thread | None = None
-        self._last_future: Future | None = None
+        self._last_future: Future[Any] | None = None
         self._closed = False
 
-    def _ensure_worker(self) -> queue.Queue[tuple[Any, Future] | None]:
+    def _ensure_worker(
+        self,
+    ) -> queue.Queue[tuple[Callable[[], None], Future[Any]] | None]:
         if self._queue is None:
-            q: queue.Queue[tuple[Any, Future] | None] = queue.Queue()
+            q: queue.Queue[tuple[Callable[[], None], Future[Any]] | None] = (
+                queue.Queue()
+            )
             self._queue = q
             self._worker_thread = threading.Thread(
                 target=self._run_worker,
@@ -248,7 +279,7 @@ class CPUTensorChannel:
 
     @staticmethod
     def _run_worker(
-        q: queue.Queue[tuple[Any, Future] | None],
+        q: queue.Queue[tuple[Callable[[], None], Future[Any]] | None],
         exec_lock: threading.Lock,
     ) -> None:
         while True:
@@ -264,7 +295,7 @@ class CPUTensorChannel:
             else:
                 fut.set_result(None)
 
-    def _run_sync(self, fn: Any) -> Any:
+    def _run_sync(self, fn: Callable[[], _T]) -> _T:
         with self._queue_lock:
             prev = self._last_future
         if prev is not None and not prev.done():
@@ -273,8 +304,8 @@ class CPUTensorChannel:
         with self._exec_lock:
             return fn()
 
-    def _submit_async(self, fn: Any) -> SocketDistWork:
-        fut: Future = Future()
+    def _submit_async(self, fn: Callable[[], None]) -> SocketDistWork:
+        fut: Future[Any] = Future()
         with self._queue_lock:
             if self._closed:
                 raise RuntimeError(f"CPUTensorChannel {self.group_name} is closed.")
@@ -282,6 +313,36 @@ class CPUTensorChannel:
             self._last_future = fut
             q.put((fn, fut))
         return SocketDistWork(fut)
+
+    @overload
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src: int,
+        async_op: Literal[True],
+        sync_ack: bool = False,
+    ) -> SocketDistWork: ...
+
+    @overload
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src: int,
+        async_op: Literal[False] = False,
+        sync_ack: bool = False,
+    ) -> None: ...
+
+    @overload
+    def broadcast(
+        self,
+        tensor: torch.Tensor,
+        *,
+        src: int,
+        async_op: bool,
+        sync_ack: bool = False,
+    ) -> SocketDistWork | None: ...
 
     def broadcast(
         self,
@@ -480,7 +541,7 @@ class CPUTensorGroup:
         base = tensor.detach().resolve_conj().resolve_neg()
         contig = base if base.is_contiguous() else base.contiguous()
         u8 = contig.reshape(-1).view(torch.uint8)
-        return u8, memoryview(u8.numpy()).cast("B")
+        return u8, u8.numpy().data.cast("B")
 
     @staticmethod
     def _cleanup_resources(
@@ -519,7 +580,7 @@ class CPUTensorGroup:
     def __init__(
         self,
         *,
-        store: Any,
+        store: Store | None,
         rank: int,
         world_size: int,
         num_channels: int,
@@ -531,7 +592,7 @@ class CPUTensorGroup:
         shm_threshold_bytes: int = DEFAULT_SHM_THRESHOLD_BYTES,
         shm_pool_bytes: int = DEFAULT_SHM_POOL_BYTES,
         shm_stream_chunk_bytes: int = DEFAULT_SHM_STREAM_CHUNK_BYTES,
-        abort_event: threading.Event | None = None,
+        abort_event: _AbortFlag | None = None,
     ) -> None:
         """Initialize the CPU tensor group and exchange rank endpoints via ``store``."""
         self.rank = rank
@@ -573,13 +634,17 @@ class CPUTensorGroup:
         self._listen_socks: list[socket.socket] = []
         self._accept_threads: list[threading.Thread] = []
         self._uds_path_box: list[str | None] = [None]
-        self._peer_endpoints: dict[int, dict[str, Any]] = {}
-        self._store: Any = store
+        self._peer_endpoints: dict[int, _PeerEndpoint] = {}
+        self._store: Store | None = store
         self.send_channels: list[CPUTensorChannel] = []
         self.recv_channels: list[CPUTensorChannel] = []
         self.collective_channels: list[CPUTensorChannel] = []
 
         if world_size > 1:
+            if store is None:
+                raise ValueError(
+                    f"CPUTensorGroup {group_name} requires a Store when world_size={world_size} > 1."
+                )
             try:
                 self._start_listeners(local_ip)
                 self._exchange_endpoints(store)
@@ -682,7 +747,8 @@ class CPUTensorGroup:
         logger: logging.Logger | None = None,
     ) -> CPUTensorGroup:
         """Create a :class:`CPUTensorGroup` via ``torch.distributed.rendezvous``."""
-        from torch.distributed.distributed_c10d import PrefixStore, rendezvous
+        from torch._C._distributed_c10d import PrefixStore
+        from torch.distributed.rendezvous import rendezvous
 
         if world_size <= 1:
             return cls(
@@ -960,7 +1026,7 @@ class CPUTensorGroup:
             )
             t.start()
 
-    def _wait_store_key(self, store: Any, key: str, deadline: float) -> bytes:
+    def _wait_store_key(self, store: Store, key: str, deadline: float) -> bytes:
         """Poll ``store.check([key])`` with abort checks before calling ``store.get``."""
         while True:
             if self._closed or (
@@ -978,7 +1044,7 @@ class CPUTensorGroup:
                 )
             time.sleep(min(0.02, remaining))
 
-    def _exchange_endpoints(self, store: Any) -> None:
+    def _exchange_endpoints(self, store: Store) -> None:
         my_key = f"cpu_ep/{self.group_name}/{self.rank}"
         my_val = json.dumps(
             {
@@ -1816,7 +1882,7 @@ class CPUTensorGroup:
                 dst_owner = tensor.detach().reshape(-1).view(torch.uint8)
             else:
                 dst_owner = torch.empty(nbytes, dtype=torch.uint8)
-            dst_mv = memoryview(dst_owner.numpy()).cast("B")
+            dst_mv = dst_owner.numpy().data.cast("B")
 
             if mode == self._MODE_SHM_STREAM:
                 self._recv_shm_stream_into_view(sock, pool_name_len, nbytes, dst_mv)

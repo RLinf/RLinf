@@ -27,9 +27,9 @@ import logging
 import os
 import threading
 import warnings
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Protocol, TypedDict
 
 import torch
 import torch.distributed as dist
@@ -41,7 +41,59 @@ from ..hardware import AcceleratorType, AcceleratorUtil
 from .codec import BinaryFrameCodec
 
 if TYPE_CHECKING:
+    from contextlib import AbstractContextManager
+
+    from torch._C._distributed_c10d import Backend as C10dBackend
+    from torch._C._distributed_c10d import ProcessGroup, Store, Work
+    from torch.distributed.distributed_c10d import Backend
+
     from ..connection.spec import ConnectionOptions
+
+
+class _AccelEvent(Protocol):
+    """Minimal stream event protocol shared across accelerator runtimes."""
+
+    def record(self, stream: Any = None) -> None: ...
+    def synchronize(self) -> None: ...
+
+
+class _AccelStream(Protocol):
+    """Minimal stream protocol shared across accelerator runtimes."""
+
+    def synchronize(self) -> None: ...
+
+
+class EmptyIpcTensorHandle(TypedDict):
+    """Structured IPC descriptor for an empty (0-element) accelerator tensor."""
+
+    empty: Literal[True]
+    dtype: str
+    size: list[int]
+
+
+class CudaIpcTensorHandle(TypedDict):
+    """Structured CUDA/ROCm IPC tensor descriptor serialized without pickle."""
+
+    empty: Literal[False]
+    dtype: str
+    size: list[int]
+    stride: list[int]
+    offset: int
+    storage_device: int
+    storage_handle: bytes
+    storage_size_bytes: int
+    storage_offset_bytes: int
+    ref_counter_handle: bytes
+    ref_counter_offset: int
+    event_handle: bytes
+    event_sync_required: bool
+
+
+IpcTensorHandle = (
+    CudaIpcTensorHandle
+    | EmptyIpcTensorHandle
+    | tuple[Callable[..., torch.Tensor], tuple[Any, ...]]
+)
 
 
 class AccelPlane:
@@ -51,10 +103,8 @@ class AccelPlane:
     # call_guard<gil_scoped_release>, racing pybind registration without the GIL.
     _C10D_FACTORY_INIT_RELEASES_GIL: ClassVar[bool] = TorchVersion(
         torch.__version__
-    ) < (2, 7)
-    _base_pg_options: ClassVar[
-        dict[tuple[str, timedelta], dist.ProcessGroup.Options]
-    ] = {}
+    ) < TorchVersion("2.7")
+    _base_pg_options: ClassVar[dict[tuple[str, timedelta], Any]] = {}
     _base_pg_options_lock: ClassVar[threading.Lock] = threading.Lock()
     _host_ccl_cache: ClassVar[tuple[AcceleratorType, str | None] | None] = None
     _host_ccl_lock: ClassVar[threading.Lock] = threading.Lock()
@@ -160,7 +210,7 @@ class AccelPlane:
         platform = cls.torch_platform_for(dev_type)
         if platform is None:
             return 0
-        count_fn = getattr(platform, "device_count", None)
+        count_fn: Callable[[], int] | None = getattr(platform, "device_count", None)
         if callable(count_fn):
             try:
                 return int(count_fn())
@@ -267,7 +317,9 @@ class AccelPlane:
                 if device.index is not None
                 else int(platform.current_device())
             )
-            mem_info_fn = getattr(platform, "mem_get_info", None)
+            mem_info_fn: Callable[[int], tuple[int, int]] | None = getattr(
+                platform, "mem_get_info", None
+            )
             if callable(mem_info_fn):
                 free_b, total_b = mem_info_fn(idx)
                 return int(free_b), int(total_b)
@@ -314,13 +366,13 @@ class AccelPlane:
             accel.current_stream(device).synchronize()
 
     @classmethod
-    def create_event(cls, device: torch.device) -> Any | None:
+    def create_event(cls, device: torch.device) -> _AccelEvent | None:
         """Return a new accelerator stream event for ``device``, or ``None`` if unsupported."""
         if device.type == "cpu":
             return None
         mod = cls.torch_platform_for(device.type)
         if mod is not None:
-            event_cls = getattr(mod, "Event", None)
+            event_cls: Callable[[], _AccelEvent] | None = getattr(mod, "Event", None)
             if callable(event_cls):
                 return event_cls()
         accel = getattr(torch, "accelerator", None)
@@ -338,8 +390,12 @@ class AccelPlane:
             yield
             return
         mod = cls.torch_platform_for(device.type)
-        stream_cls = getattr(mod, "Stream", None) if mod is not None else None
-        stream_ctx = getattr(mod, "stream", None) if mod is not None else None
+        stream_cls: Callable[..., _AccelStream] | None = (
+            getattr(mod, "Stream", None) if mod is not None else None
+        )
+        stream_ctx: Callable[[_AccelStream], AbstractContextManager[Any]] | None = (
+            getattr(mod, "stream", None) if mod is not None else None
+        )
         if not callable(stream_cls) or not callable(stream_ctx):
             yield
             return
@@ -400,7 +456,7 @@ class AccelPlane:
         return pinned
 
     @staticmethod
-    def pack_ipc_tensor(tensor: torch.Tensor) -> Any:
+    def pack_ipc_tensor(tensor: torch.Tensor) -> IpcTensorHandle:
         """Export an accelerator tensor IPC handle (structured dict on CUDA/ROCm)."""
         if tensor.device.type == "cpu":
             raise TypeError(
@@ -415,7 +471,10 @@ class AccelPlane:
             }
         # Resolve reduce_tensor dynamically so backends that patch it on lazy
         # import (e.g. torch_npu) export their native IPC reducer.
-        rebuild_fn, args = _mp_reductions.reduce_tensor(t)
+        reduced: tuple[Callable[..., torch.Tensor], tuple[Any, ...]] = (
+            _mp_reductions.reduce_tensor(t)
+        )
+        rebuild_fn, args = reduced
         if rebuild_fn is not rebuild_cuda_tensor:
             # Non-CUDA/ROCm vendor reducer (e.g. rebuild_npu_tensor): return
             # the compact (fn, args) handle tuple for metadata exchange.
@@ -526,7 +585,7 @@ class AccelPlane:
     @contextlib.contextmanager
     def open_ipc_tensor(
         cls,
-        handle: Any,
+        handle: IpcTensorHandle,
         target_device: torch.device | str | int,
     ) -> Iterator[torch.Tensor]:
         """Yield a temporary view over a remote IPC tensor and drop it on exit.
@@ -538,12 +597,10 @@ class AccelPlane:
         cls.set_current_device(dev)
 
         # Path 1: Structured CUDA/ROCm dict handle.
-        if isinstance(handle, dict) and (
-            "storage_handle" in handle or handle.get("empty") is True
-        ):
+        if isinstance(handle, dict):
             dtype = BinaryFrameCodec.wire_name_to_dtype(str(handle["dtype"]))
             shape = tuple(int(d) for d in handle["size"])
-            if handle.get("empty"):
+            if handle["empty"] is True:
                 yield torch.empty(shape, dtype=dtype, device=dev)
                 return
             local_device_idx = cls._resolve_local_device_idx(dev)
@@ -588,14 +645,14 @@ class AccelPlane:
     @classmethod
     def unpack_ipc_tensor(
         cls,
-        handle: Any,
+        handle: IpcTensorHandle,
         target_device: torch.device | str | int,
         *,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Reconstruct and clone an accelerator tensor from :meth:`pack_ipc_tensor`."""
         dev = cls._resolve_ipc_device(target_device)
-        if isinstance(handle, dict) and handle.get("empty") is True:
+        if isinstance(handle, dict) and handle["empty"]:
             dtype = BinaryFrameCodec.wire_name_to_dtype(str(handle["dtype"]))
             shape = tuple(int(d) for d in handle["size"])
             return (
@@ -625,7 +682,7 @@ class AccelPlane:
         group_name: str,
         accel_type: AcceleratorType,
         ccl_backend: str | None,
-        store: dist.Store | None,
+        store: Store | None,
         timeout: timedelta,
         handshake_timeout: timedelta | None = None,
         options: ConnectionOptions | None = None,
@@ -650,16 +707,16 @@ class AccelPlane:
         self._closed = False
         self._aborted = False
 
-        self._send_groups: list[dist.ProcessGroup | None] = [
+        self._send_groups: list[ProcessGroup | None] = [
             None for _ in range(num_channels)
         ]
-        self._recv_groups: list[dist.ProcessGroup | None] = [
+        self._recv_groups: list[ProcessGroup | None] = [
             None for _ in range(num_channels)
         ]
-        self._collective_groups: list[dist.ProcessGroup | None] = [
+        self._collective_groups: list[ProcessGroup | None] = [
             None for _ in range(num_channels)
         ]
-        self._created_groups: list[dist.ProcessGroup] = []
+        self._created_groups: list[ProcessGroup] = []
 
     @property
     def enabled(self) -> bool:
@@ -710,24 +767,26 @@ class AccelPlane:
                     store.set_timeout(self._handshake_timeout)
 
             base_name = f"{self._group_name}{self._ccl_backend}_send_0"
-            base_store = dist.PrefixStore(base_name, store)
-            send_groups: list[dist.ProcessGroup | None] = [
+            base_store = dist.PrefixStore(  # pyright: ignore[reportPrivateImportUsage]
+                base_name, store
+            )
+            send_groups: list[ProcessGroup | None] = [
                 None for _ in range(self._num_channels)
             ]
-            recv_groups: list[dist.ProcessGroup | None] = [
+            recv_groups: list[ProcessGroup | None] = [
                 None for _ in range(self._num_channels)
             ]
-            coll_groups: list[dist.ProcessGroup | None] = [
+            coll_groups: list[ProcessGroup | None] = [
                 None for _ in range(self._num_channels)
             ]
-            created: list[dist.ProcessGroup] = []
+            created: list[ProcessGroup] = []
             device_type = (
                 AcceleratorUtil.get_device_type(self._accel_type)
                 if self._accel_type != AcceleratorType.NO_ACCEL
                 else None
             )
 
-            def _register_created(pg: dist.ProcessGroup) -> None:
+            def _register_created(pg: ProcessGroup) -> None:
                 created.append(pg)
                 with self._state_lock:
                     self._created_groups.append(pg)
@@ -816,7 +875,7 @@ class AccelPlane:
         tensor: torch.Tensor,
         channel_id: int,
         async_op: bool = False,
-    ) -> dist.Work | None:
+    ) -> Work | None:
         """Send an accelerator tensor over CCL channel ``channel_id``."""
         self.ensure_initialized()
         with self._state_lock:
@@ -837,7 +896,7 @@ class AccelPlane:
         tensor: torch.Tensor,
         channel_id: int,
         async_op: bool = False,
-    ) -> dist.Work | None:
+    ) -> Work | None:
         """Receive an accelerator tensor over CCL channel ``channel_id``."""
         self.ensure_initialized()
         with self._state_lock:
@@ -859,7 +918,7 @@ class AccelPlane:
         channel_id: int,
         src: int,
         async_op: bool = False,
-    ) -> dist.Work | None:
+    ) -> Work | None:
         """Broadcast an accelerator tensor from ``src`` over CCL channel ``channel_id``."""
         self.ensure_initialized()
         with self._state_lock:
@@ -880,9 +939,9 @@ class AccelPlane:
         tensor: torch.Tensor,
         *,
         src: int,
-        group: dist.ProcessGroup | None,
+        group: ProcessGroup | None,
         async_op: bool = False,
-    ) -> dist.Work | None:
+    ) -> Work | None:
         if group is None:
             raise ValueError("CCL ProcessGroup must be initialized before broadcast.")
         if self._closed or self._aborted:
@@ -915,7 +974,10 @@ class AccelPlane:
             return None
         except Exception as error:
             try:
-                pg_name = dist._get_process_group_name(group) or self._group_name
+                pg_name = (
+                    dist._get_process_group_name(group)  # pyright: ignore[reportPrivateImportUsage]
+                    or self._group_name
+                )
             except Exception:
                 pg_name = self._group_name
             self._logger.error(
@@ -988,7 +1050,7 @@ class AccelPlane:
 
     @classmethod
     def _force_unregister_process_group(
-        cls, pg: dist.ProcessGroup, device_type: str | None
+        cls, pg: ProcessGroup, device_type: str | None
     ) -> None:
         """Abort the accelerator backend locally and remove ``pg`` from c10d registries."""
         with contextlib.suppress(Exception):
@@ -1001,7 +1063,7 @@ class AccelPlane:
         cls._unregister_c10d_entries(pg)
 
     @staticmethod
-    def _unregister_c10d_entries(pg: dist.ProcessGroup) -> None:
+    def _unregister_c10d_entries(pg: ProcessGroup) -> None:
         """Remove ``pg`` from ``torch.distributed.distributed_c10d._world`` tables."""
         with contextlib.suppress(Exception):
             from torch.distributed.distributed_c10d import _world
@@ -1020,9 +1082,7 @@ class AccelPlane:
                         with contextlib.suppress(ValueError, KeyError):
                             tag_set.remove(pg)
             with contextlib.suppress(Exception):
-                from torch.distributed.distributed_c10d import (
-                    _unregister_process_group,
-                )
+                from torch._C._distributed_c10d import _unregister_process_group
 
                 _unregister_process_group(pg.group_name)
 
@@ -1034,19 +1094,19 @@ class AccelPlane:
         timeout: timedelta | None = None,
         world_size: int = -1,
         rank: int = -1,
-        store: dist.Store | None = None,
+        store: Store | None = None,
         group_name: str | None = None,
         pg_options: Any = None,
         device_id: torch.device | None = None,
-    ) -> dist.ProcessGroup:
+    ) -> ProcessGroup:
         """Create a standalone ``ProcessGroup`` without touching the global default PG."""
+        from torch._C._distributed_c10d import PrefixStore
         from torch.distributed.distributed_c10d import (
             Backend,
-            PrefixStore,
             _world,
             default_pg_timeout,
-            rendezvous,
         )
+        from torch.distributed.rendezvous import rendezvous
 
         assert (store is None) or (init_method is None), (
             "Cannot specify both init_method and store."
@@ -1057,17 +1117,20 @@ class AccelPlane:
         elif init_method is None:
             init_method = "env://"
 
-        resolved_backend = Backend(backend) if backend else Backend("undefined")
+        resolved_backend: Backend = (
+            Backend(backend) if backend else Backend("undefined")
+        )  # pyright: ignore[reportAssignmentType]
         if timeout is None:
             timeout = default_pg_timeout
 
         if store is None:
+            assert init_method is not None
             rendezvous_iterator = rendezvous(
                 init_method, rank, world_size, timeout=timeout
             )
             store, rank, world_size = next(rendezvous_iterator)
             store.set_timeout(timeout)
-            store = PrefixStore(group_name, store)
+            store = PrefixStore(group_name or "", store)
 
         pg, _ = cls._new_process_group_helper(
             None,
@@ -1087,12 +1150,12 @@ class AccelPlane:
     @classmethod
     def split_process_group(
         cls,
-        base_group: dist.ProcessGroup,
+        base_group: ProcessGroup,
         timeout: timedelta | None = None,
         backend: str | None = None,
         pg_options: Any = None,
         group_name: str | None = None,
-    ) -> dist.ProcessGroup:
+    ) -> ProcessGroup:
         """Split a standalone ``base_group`` into a new ``ProcessGroup``."""
         from torch.distributed.distributed_c10d import (
             Backend,
@@ -1107,7 +1170,9 @@ class AccelPlane:
         global_rank = base_group.rank()
         global_world_size = base_group.size()
 
-        resolved_backend = Backend(backend) if backend else Backend(default_backend)
+        resolved_backend: Any = (
+            Backend(backend) if backend else Backend(default_backend)
+        )
         if timeout is None:
             timeout = _get_default_timeout(resolved_backend)
         _check_valid_timeout(timeout)
@@ -1148,19 +1213,25 @@ class AccelPlane:
     @classmethod
     def _new_process_group_helper(
         cls,
-        base_group,
-        group_size,
-        group_rank,
-        global_ranks_in_group,
-        backend,
-        store,
-        group_name,
-        pg_options=None,
-        timeout=None,
-        pg_tag=None,
-        device_id=None,
-        group_desc=None,
-    ):
+        base_group: ProcessGroup | None,
+        group_size: int,
+        group_rank: int,
+        global_ranks_in_group: list[int],
+        backend: Backend,
+        store: Store,
+        group_name: str | None,
+        pg_options: Any = None,
+        timeout: timedelta | None = None,
+        pg_tag: str | None = None,
+        device_id: torch.device | None = None,
+        group_desc: str | None = None,
+    ) -> tuple[Any, Store | None]:
+        from torch._C._distributed_c10d import (
+            PrefixStore,
+            ProcessGroup,
+            _DistributedBackendOptions,
+            _register_process_group,
+        )
         from torch.distributed.distributed_c10d import (
             _GLOO_AVAILABLE,
             _MPI_AVAILABLE,
@@ -1170,14 +1241,11 @@ class AccelPlane:
             BackendConfig,
             DebugLevel,
             GroupMember,
-            PrefixStore,
-            ProcessGroup,
+            GroupName,
             _check_valid_timeout,
             _create_process_group_wrapper,
-            _DistributedBackendOptions,
             _find_pg_by_ranks_and_tag,
             _process_group_color,
-            _register_process_group,
             _world,
             get_debug_level,
             is_mpi_available,
@@ -1186,11 +1254,14 @@ class AccelPlane:
             logger,
         )
 
+        ProcessGroupGloo: Any = None
+        _ProcessGroupWrapper: Any = None
+        ProcessGroupNCCL: Any = None
+        ProcessGroupUCC: Any = None
+        ProcessGroupMPI: Any = None
         if _GLOO_AVAILABLE:
-            from torch.distributed.distributed_c10d import (
-                ProcessGroupGloo,
-                _ProcessGroupWrapper,
-            )
+            from torch._C._distributed_c10d import _ProcessGroupWrapper
+            from torch.distributed.distributed_c10d import ProcessGroupGloo
         if _NCCL_AVAILABLE:
             from torch.distributed.distributed_c10d import ProcessGroupNCCL
         if _UCC_AVAILABLE:
@@ -1209,8 +1280,12 @@ class AccelPlane:
                 "init_process_group device_id must be an indexed cuda device, e.g. cuda:0"
             )
         _check_valid_timeout(timeout)
+        assert timeout is not None
+        assert group_name is not None, (
+            "Expected non-None group_name when registering stateless process group."
+        )
 
-        if pg_tag not in [None, ""]:
+        if pg_tag:
             existing_group = _find_pg_by_ranks_and_tag(pg_tag, global_ranks_in_group)
             if existing_group:
                 _, prefix_store = _world.pg_map[existing_group]
@@ -1223,7 +1298,7 @@ class AccelPlane:
             len(global_ranks_in_group) == base_group.size()
             or base_group.bound_device_id
         ):
-            split_from = None
+            split_from: Any = None
             if base_group.bound_device_id:
                 split_from = base_group._get_backend(base_group.bound_device_id)
             try:
@@ -1232,12 +1307,17 @@ class AccelPlane:
                 pass
             if not split_from or not split_from.supports_splitting:
                 split_from = None
-            while _GLOO_AVAILABLE and isinstance(split_from, _ProcessGroupWrapper):
+            while (
+                _GLOO_AVAILABLE
+                and split_from is not None
+                and isinstance(split_from, _ProcessGroupWrapper)
+            ):
                 split_from = split_from.wrapped_pg
         else:
             split_from = None
 
         if not is_default_group:
+            assert base_group is not None
             global_rank = base_group.rank()
             if global_rank not in global_ranks_in_group:
                 if split_from:
@@ -1251,7 +1331,7 @@ class AccelPlane:
         if device_id:
             pg.bound_device_id = device_id
         backend_config = BackendConfig(backend)
-        backend_class: torch._C._distributed_c10d.Backend
+        backend_class: C10dBackend
         for device, backend_str in backend_config.get_device_backend_map().items():
             backend_prefix_store = PrefixStore(f"{device}/", prefix_store)
 
@@ -1289,7 +1369,7 @@ class AccelPlane:
                 else:
                     pg_options = ProcessGroupNCCL.Options()
                     pg_options.is_high_priority_stream = False
-                pg_options._timeout = timeout
+                pg_options._timeout = timeout  # pyright: ignore[reportAttributeAccessIssue]
                 if split_from:
                     pg_options.split_from = split_from
                     pg_options.split_color = _process_group_color(global_ranks_in_group)
@@ -1321,7 +1401,7 @@ class AccelPlane:
                     dist_backend_opts.store = backend_prefix_store
                     dist_backend_opts.group_rank = group_rank
                     dist_backend_opts.group_size = group_size
-                    dist_backend_opts.timeout = timeout
+                    dist_backend_opts.timeout = timeout  # pyright: ignore[reportAttributeAccessIssue]
                     dist_backend_opts.group_id = group_name
                     dist_backend_opts.global_ranks_in_group = global_ranks_in_group
                     backend_class = creator_fn(dist_backend_opts, pg_options)
@@ -1337,8 +1417,8 @@ class AccelPlane:
                 )
                 backend_class._set_sequence_number_for_group()
 
-            if issubclass(type(backend_class), ProcessGroup):
-                pg = backend_class  # type: ignore[assignment]
+            if isinstance(backend_class, ProcessGroup):
+                pg = backend_class
                 break
 
             if (
@@ -1369,13 +1449,11 @@ class AccelPlane:
 
             pg._register_backend(torch.device(device), backend_type, backend_class)
 
-        assert group_name is not None, (
-            "Expected non-None group_name when registering stateless process group."
-        )
         assert group_desc is not None, (
             "Expected non-None group_desc when registering stateless process group."
         )
-        pg._set_group_name(group_name)
+        pg_name = GroupName(group_name)
+        pg._set_group_name(pg_name)
         pg._set_group_desc(group_desc)
 
         if device_id and pg._get_backend(device_id).supports_splitting:
@@ -1383,8 +1461,8 @@ class AccelPlane:
             eager_backend.eager_connect_single_device(device_id)
 
         _world.pg_map[pg] = (backend, prefix_store)
-        _world.pg_names[pg] = group_name
-        _register_process_group(group_name, pg)
+        _world.pg_names[pg] = pg_name
+        _register_process_group(pg_name, pg)
 
         _world.pg_backend_config[pg] = str(backend_config)
         if pg_tag in [None, ""]:
@@ -1400,36 +1478,37 @@ class AccelPlane:
     @classmethod
     def _create_process_group_base(
         cls,
-        store: dist.Store,
+        store: Store,
         rank: int,
         size: int,
         backend: str,
         timeout: timedelta,
-    ) -> dist.ProcessGroup:
-        if not hasattr(dist.ProcessGroup, "Options"):
+    ) -> ProcessGroup:
+        options_cls = getattr(dist.ProcessGroup, "Options", None)
+        if options_cls is None:
             return dist.ProcessGroup(store, rank, size)
         with cls._base_pg_options_lock:
             options = cls._base_pg_options.get((backend, timeout))
             if options is None:
-                options = dist.ProcessGroup.Options(backend=backend)
+                options = options_cls(backend=backend)
                 options._timeout = timeout
                 cls._base_pg_options[(backend, timeout)] = options
-        return dist.ProcessGroup(store, rank, size, options)
+        return dist.ProcessGroup(store, rank, size, options)  # pyright: ignore[reportCallIssue]
 
     @classmethod
     def _create_gloo_backend(
         cls,
-        store: dist.Store,
+        store: Store,
         rank: int,
         size: int,
         timeout: timedelta,
-    ) -> Any:
+    ) -> C10dBackend:
         from torch.distributed.distributed_c10d import ProcessGroupGloo
 
         if not cls._C10D_FACTORY_INIT_RELEASES_GIL:
             return ProcessGroupGloo(store, rank, size, timeout=timeout)
 
-        options = ProcessGroupGloo._Options()
+        options = ProcessGroupGloo._Options()  # pyright: ignore[reportAttributeAccessIssue]
         options._timeout = timeout
         ifname = os.environ.get("GLOO_SOCKET_IFNAME", "")
         if len(ifname) > 1:

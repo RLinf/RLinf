@@ -27,17 +27,17 @@ import itertools
 import logging
 import math
 import select
+import socket
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from functools import partial
 from queue import Empty, Queue
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional, overload
 
 import torch
-import torch.distributed as dist
 
 from ..hardware import AcceleratorType
 from ..trace import emit_scheduler_trace
@@ -57,10 +57,13 @@ from .async_work import (
     AsyncWorkRetryInterrupted,
     PeerCommunicationError,
 )
-from .spec import ConnectionOptions, ConnectionSpec
+from .spec import ConnectionOptions, ConnectionSpec, PeerSpec
 
 if TYPE_CHECKING:
-    from ..worker import WorkerAddress
+    from torch._C._distributed_c10d import Store
+
+    from ..transport.cpu_plane import _AbortFlag
+    from ..worker import Worker, WorkerAddress
     from .rendezvous import ClusterRendezvous
 
 
@@ -81,7 +84,7 @@ class ConnectionWorkQueue:
     SEND: int = 0
     RECV: int = 1
     BROADCAST: int = 2
-    _SHUTDOWN_SENTINEL: Any = object()
+    _SHUTDOWN_SENTINEL: object = object()
     WorkQueueItem = tuple[AsyncFuncWork, int, Optional[Any]]
 
     def __init__(
@@ -96,7 +99,9 @@ class ConnectionWorkQueue:
         self._accel_streams: dict[int, Any] = {}
         self._has_accelerator = has_accelerator
         self._torch_platform = torch_platform
-        self._work_queue: Queue[tuple[Any, int, Any]] = Queue()
+        self._work_queue: Queue[tuple[AsyncFuncWork | object, int, Optional[Any]]] = (
+            Queue()
+        )
         self._work_done = True
         self._closed = False
         self._shutting_down = False
@@ -219,12 +224,13 @@ class ConnectionWorkQueue:
                 self._requeue_items = []
                 while True:
                     try:
-                        item = self._work_queue.get_nowait()
-                        if (
-                            item[0] is not ConnectionWorkQueue._SHUTDOWN_SENTINEL
-                            and not item[0].done()
-                        ):
-                            self._requeue_items.append(item)
+                        raw_work, item_comm_id, item_event = (
+                            self._work_queue.get_nowait()
+                        )
+                        if isinstance(raw_work, AsyncFuncWork) and not raw_work.done():
+                            self._requeue_items.append(
+                                (raw_work, item_comm_id, item_event)
+                            )
                     except Empty:
                         break
                 if self._requeue_items:
@@ -287,12 +293,9 @@ class ConnectionWorkQueue:
             self._shutting_down = True
             while True:
                 try:
-                    item = self._work_queue.get_nowait()
-                    if (
-                        item[0] is not ConnectionWorkQueue._SHUTDOWN_SENTINEL
-                        and not item[0].done()
-                    ):
-                        self._requeue_items.append(item)
+                    raw_work, item_comm_id, item_event = self._work_queue.get_nowait()
+                    if isinstance(raw_work, AsyncFuncWork) and not raw_work.done():
+                        self._requeue_items.append((raw_work, item_comm_id, item_event))
                 except Empty:
                     break
             self._work_queue.put((ConnectionWorkQueue._SHUTDOWN_SENTINEL, -1, None))
@@ -310,36 +313,41 @@ class ConnectionWorkQueue:
         try:
             while True:
                 work: Optional[AsyncFuncWork] = None
+                raw_work: Any = None
                 comm_id: int = -1
                 event: Optional[Any] = None
                 with self._idle_cond:
                     if self._shutting_down:
                         return
                     try:
-                        work, comm_id, event = self._work_queue.get(block=False)
+                        raw_work, comm_id, event = self._work_queue.get(block=False)
                     except Empty:
                         self._work_done = True
                         self._idle_cond.notify_all()
                         work = None
                     else:
-                        if work is ConnectionWorkQueue._SHUTDOWN_SENTINEL:
+                        if not isinstance(raw_work, AsyncFuncWork):
                             return
-                        if work.done():
-                            work = None
+                        if raw_work.done():
+                            raw_work = None
                             continue
+                        work = raw_work
+                        raw_work = None
                         self._active_item = (work, comm_id, event)
 
                 if work is None:
-                    work, comm_id, event = self._work_queue.get()
-                    if work is ConnectionWorkQueue._SHUTDOWN_SENTINEL:
+                    raw_work, comm_id, event = self._work_queue.get()
+                    if not isinstance(raw_work, AsyncFuncWork):
                         return
                     with self._lock:
-                        if work.done():
-                            work = None
+                        if raw_work.done():
+                            raw_work = None
                             continue
                         if self._shutting_down:
-                            self._requeue_items.append((work, comm_id, event))
+                            self._requeue_items.append((raw_work, comm_id, event))
                             return
+                        work = raw_work
+                        raw_work = None
                         self._active_item = (work, comm_id, event)
 
                 try:
@@ -416,7 +424,7 @@ class Connection:
         spec: Optional[ConnectionSpec],
         *,
         rank: int = -1,
-        store: Optional[dist.Store] = None,
+        store: Optional[Store] = None,
         timeout: Optional[timedelta] = None,
         handshake_timeout: Optional[timedelta] = None,
         options: Optional[ConnectionOptions] = None,
@@ -430,10 +438,10 @@ class Connection:
         rendezvous: Optional[ClusterRendezvous] = None,
         worker_addresses: Optional[list[WorkerAddress]] = None,
         cur_worker_address: Optional[WorkerAddress] = None,
-        worker: Optional[Any] = None,
+        worker: Optional[Worker] = None,
         sub_connection_factory: Optional[Callable[..., Connection]] = None,
         start_work_queues: bool = True,
-        abort_event: Optional[threading.Event] = None,
+        abort_event: Optional[_AbortFlag] = None,
     ) -> None:
         """Initialize a :class:`Connection`.
 
@@ -550,7 +558,7 @@ class Connection:
         name: str,
         worker_addresses: list[WorkerAddress],
         cur_worker_address: WorkerAddress,
-        worker: Any,
+        worker: Worker,
         sub_connection_factory: Callable[..., Connection],
         start_work_queues: bool = True,
     ) -> Connection:
@@ -600,7 +608,7 @@ class Connection:
         return AccelPlane.torch_platform_for(dev_type) if dev_type else None
 
     def _accel_device_type(self) -> str:
-        if self._worker is not None:
+        if self._worker is not None and self._worker.torch_device_type is not None:
             return self._worker.torch_device_type
         if self._local_device is not None and self._local_device.type != "cpu":
             return self._local_device.type
@@ -738,7 +746,7 @@ class Connection:
         self,
         work: Optional[AsyncFuncWork],
         pinned_transports: Optional[dict[int, Any]] = None,
-    ):
+    ) -> Iterator[None]:
         """Bind ``work`` (and optional inherited transport pins) to this thread."""
         prev_work = _ACTIVE_WORK_CTX.work
         prev_pinned = _ACTIVE_WORK_CTX.pinned_transports
@@ -971,6 +979,9 @@ class Connection:
                     need_spec = True
                     need_transport = True
 
+            spec: Optional[ConnectionSpec] = None
+            transport: Optional[Transport] = None
+            init_rank = self._rank
             if need_spec:
                 if self._rendezvous is None:
                     raise RuntimeError(
@@ -1046,7 +1057,8 @@ class Connection:
                 if self._is_transport_ready_locked():
                     _ACTIVE_WORK_CTX.pinned_transports[id(self)] = self._transport
                     return
-            if self._rendezvous is None:
+            rendezvous = self._rendezvous
+            if rendezvous is None:
                 raise RuntimeError(
                     f"Standalone Connection {self._name!r} must be initialized with a dist.Store."
                 )
@@ -1056,32 +1068,30 @@ class Connection:
                 store,
                 master_port,
                 rank0_published_master_port,
-            ) = self._rendezvous.prepare_rendezvous(
+            ) = rendezvous.prepare_rendezvous(
                 spec=spec,
                 rank=init_rank,
                 worker_addresses=self._worker_addresses,
                 on_stale_reset=self._clear_local_state,
                 abort_event=self._aborted_event,
             )
-            connect_timeout = self._rendezvous.connect_timeout
+            connect_timeout = rendezvous.connect_timeout
             init_name = spec.name
             init_pg_name = f"{init_name}@e{barrier_epoch}"
 
             try:
-                store = self._rendezvous.connect_store(
+                store = rendezvous.connect_store(
                     spec=spec,
                     store=store,
                     master_port=master_port,
                     connect_timeout=connect_timeout,
                     abort_event=self._aborted_event,
-                    on_wait_slice=lambda: (
-                        self._rendezvous.raise_if_rendezvous_should_abort(
-                            spec,
-                            barrier_epoch,
-                            self._worker_addresses,
-                            self._clear_local_state,
-                            abort_event=self._aborted_event,
-                        )
+                    on_wait_slice=lambda: rendezvous.raise_if_rendezvous_should_abort(
+                        spec,
+                        barrier_epoch,
+                        self._worker_addresses,
+                        self._clear_local_state,
+                        abort_event=self._aborted_event,
                     ),
                 )
                 transport.init(
@@ -1106,7 +1116,7 @@ class Connection:
                 ) from error
             finally:
                 if rank0_published_master_port:
-                    self._rendezvous.reset_master_port(
+                    rendezvous.reset_master_port(
                         init_name, expected_port=master_port, epoch=barrier_epoch
                     )
 
@@ -1931,7 +1941,7 @@ class Connection:
         work.add_done_callback(_record)
 
     @contextmanager
-    def _track_payload_time(self, work: Optional[AsyncFuncWork]):
+    def _track_payload_time(self, work: Optional[AsyncFuncWork]) -> Iterator[None]:
         if work is None:
             yield
             return
@@ -2251,8 +2261,16 @@ class Connection:
 
         if not leases:
             return cpu_tensors, None, []
+        if config.codec == "lz4":
+            wire_codec: Literal["lz4", "zstd"] = "lz4"
+        elif config.codec == "zstd":
+            wire_codec = "zstd"
+        else:
+            raise ValueError(
+                f"Expected tensor compression codec in ('lz4', 'zstd'), got {config.codec!r}."
+            )
         meta = TensorCompressionWireMetadata(
-            codec=config.codec,
+            codec=wire_codec,
             compressed_numel=tuple(compressed_numel),
         )
         return wire_tensors, meta, leases
@@ -2281,7 +2299,7 @@ class Connection:
         if raw_nbytes == 0:
             return torch.empty(shape, dtype=dtype, device="cpu")
         u8_slice = wire_tensor[:compressed_bytes]
-        mv = memoryview(u8_slice.numpy()).cast("B")
+        mv = u8_slice.numpy().data.cast("B")
         dst_u8 = self._wire_codec._decompress_to_u8_tensor(
             mv, u8_slice, codec_name, raw_nbytes
         )
@@ -2346,6 +2364,33 @@ class Connection:
                 "All tensors must be contiguous when using P2P communication. "
                 "Call .contiguous() before sending."
             )
+
+    @overload
+    def send(
+        self,
+        object: Any,
+        async_op: Literal[True],
+        options: Optional[ConnectionOptions] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> AsyncFuncWork: ...
+
+    @overload
+    def send(
+        self,
+        object: Any,
+        async_op: Literal[False] = False,
+        options: Optional[ConnectionOptions] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> None: ...
+
+    @overload
+    def send(
+        self,
+        object: Any,
+        async_op: bool,
+        options: Optional[ConnectionOptions] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> Optional[AsyncFuncWork]: ...
 
     def send(
         self,
@@ -2482,8 +2527,8 @@ class Connection:
         )
 
     def register_next_recv_socket_callback(
-        self, callback: Callable[[Any | None], None]
-    ) -> tuple[Any | None, bool, int]:
+        self, callback: Callable[[socket.socket | None], None]
+    ) -> tuple[socket.socket | None, bool, int]:
         """Return ``(sock, closed, channel_id)`` if ready, else register ``callback``."""
         channel_id = self._next_recv_comm_id % Connection.POOL_SIZE
         if self._transport is None:
@@ -2494,12 +2539,33 @@ class Connection:
         return sock, closed, channel_id
 
     def unregister_recv_socket_callback(
-        self, channel_id: int, callback: Callable[[Any | None], None]
+        self, channel_id: int, callback: Callable[[socket.socket | None], None]
     ) -> None:
         """Unregister a pending callback from :meth:`register_next_recv_socket_callback`."""
         if self._transport is None:
             return
         self._transport.unregister_recv_socket_callback(channel_id, callback)
+
+    @overload
+    def recv(
+        self,
+        async_op: Literal[True],
+        options: Optional[ConnectionOptions] = None,
+    ) -> AsyncFuncWork: ...
+
+    @overload
+    def recv(
+        self,
+        async_op: Literal[False] = False,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Any: ...
+
+    @overload
+    def recv(
+        self,
+        async_op: bool,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Any: ...
 
     def recv(
         self,
@@ -2539,6 +2605,30 @@ class Connection:
         self._wait_for_sync_queue_idle("_recv_work_queues", "recv", recv_comm_id)
         recv_work(None)
         return recv_work.wait()
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: Literal[True],
+        options: Optional[ConnectionOptions] = None,
+    ) -> AsyncFuncWork: ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: Literal[False] = False,
+        options: Optional[ConnectionOptions] = None,
+    ) -> None: ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: bool,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Optional[AsyncFuncWork]: ...
 
     def send_tensor(
         self,
@@ -2593,6 +2683,30 @@ class Connection:
         send_work(None)
         send_work.wait()
         return None
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: Literal[True],
+        options: Optional[ConnectionOptions] = None,
+    ) -> AsyncFuncWork: ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: Literal[False] = False,
+        options: Optional[ConnectionOptions] = None,
+    ) -> None: ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        async_op: bool,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Optional[AsyncFuncWork]: ...
 
     def recv_tensor(
         self,
@@ -3338,6 +3452,33 @@ class Connection:
     # N-rank broadcast (preserving hybrid IPC + ring broadcast + mixed containers)
     # ------------------------------------------------------------------
 
+    @overload
+    def broadcast(
+        self,
+        object: Any,
+        src_addr: WorkerAddress,
+        async_op: Literal[True],
+        options: Optional[ConnectionOptions] = None,
+    ) -> AsyncFuncWork: ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Any,
+        src_addr: WorkerAddress,
+        async_op: Literal[False] = False,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Any: ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Any,
+        src_addr: WorkerAddress,
+        async_op: bool,
+        options: Optional[ConnectionOptions] = None,
+    ) -> Any: ...
+
     def broadcast(
         self,
         object: Any,
@@ -3410,6 +3551,7 @@ class Connection:
 
     def _broadcast_meta_object(self, obj: Any, comm_id: int, src_rank: int) -> Any:
         size_tensor = torch.empty(1, dtype=torch.long, device="cpu")
+        raw_tensor: Optional[torch.Tensor] = None
         if self._rank == src_rank:
             raw = self._encode_meta(obj)
             raw_tensor = torch.frombuffer(
@@ -3425,11 +3567,11 @@ class Connection:
             sync_ack=self._require_delivery_ack,
         )
         nbytes = int(size_tensor.item())
-        payload_tensor = (
-            raw_tensor
-            if self._rank == src_rank
-            else torch.empty(nbytes, dtype=torch.uint8, device="cpu")
-        )
+        if self._rank == src_rank:
+            assert raw_tensor is not None
+            payload_tensor = raw_tensor
+        else:
+            payload_tensor = torch.empty(nbytes, dtype=torch.uint8, device="cpu")
         self._broadcast_raw(
             payload_tensor,
             self.CPU,
@@ -3439,7 +3581,7 @@ class Connection:
         )
         if self._rank == src_rank:
             return obj
-        return self._decode_meta(memoryview(payload_tensor.numpy()).cast("B"))
+        return self._decode_meta(payload_tensor.numpy().data.cast("B"))
 
     def _atomic_broadcast(
         self,
@@ -3591,11 +3733,17 @@ class Connection:
             self._resolve_recv_accel_device() if has_accel else torch.device("cpu")
         )
 
+        if self._rank == src_rank:
+            assert tensors is not None, (
+                f"Broadcast source rank {src_rank} expected tensor list, got None."
+            )
+
         if self._should_use_ring_broadcast(src_rank, options, has_accel):
-            ring_tensors = (
-                tensors
-                if self._rank == src_rank
-                else [
+            if self._rank == src_rank:
+                assert tensors is not None
+                ring_tensors = tensors
+            else:
+                ring_tensors = [
                     torch.empty(
                         shape,
                         dtype=dtype,
@@ -3603,7 +3751,6 @@ class Connection:
                     )
                     for (shape, dtype), is_cpu in zip(tensor_specs, cpu_tensor_mask)
                 ]
-            )
             with self._track_payload_time(work):
                 return self._ring_broadcast_tensor_list(
                     ring_tensors,
@@ -3613,17 +3760,17 @@ class Connection:
                 )
 
         if not has_accel:
-            broadcast_tensors = (
-                tensors
-                if self._rank == src_rank
-                else [
+            if self._rank == src_rank:
+                assert tensors is not None
+                cpu_broadcast_tensors = tensors
+            else:
+                cpu_broadcast_tensors = [
                     torch.empty(shape, dtype=dtype, device="cpu")
                     for shape, dtype in tensor_specs
                 ]
-            )
             with self._track_payload_time(work):
-                last_idx = len(broadcast_tensors) - 1
-                for idx, tensor in enumerate(broadcast_tensors):
+                last_idx = len(cpu_broadcast_tensors) - 1
+                for idx, tensor in enumerate(cpu_broadcast_tensors):
                     self._broadcast_raw(
                         tensor,
                         self.CPU,
@@ -3631,7 +3778,7 @@ class Connection:
                         src_rank,
                         sync_ack=self._require_delivery_ack and idx == last_idx,
                     )
-            return broadcast_tensors
+            return cpu_broadcast_tensors
 
         definitely_same, uncertain, diff_dev = self._classify_broadcast_ranks(src_rank)
         diff_dev_groups = self._group_ranks_by_device(diff_dev)
@@ -3643,10 +3790,12 @@ class Connection:
             or self._rank in uncertain
             or self._rank in diff_dev_ipc_recv
         )
-        broadcast_tensors = (
-            tensors
-            if self._rank == src_rank
-            else [
+        broadcast_slots: list[Optional[torch.Tensor]]
+        if self._rank == src_rank:
+            assert tensors is not None
+            broadcast_slots = list(tensors)
+        else:
+            broadcast_slots = [
                 None
                 if (not is_cpu and skip_accel_prealloc)
                 else torch.empty(
@@ -3656,12 +3805,13 @@ class Connection:
                 )
                 for (shape, dtype), is_cpu in zip(tensor_specs, cpu_tensor_mask)
             ]
-        )
 
         sub_conn_to_sync: Optional[tuple[Connection, list[torch.Tensor]]] = None
         with self._track_payload_time(work):
-            accel_tensors = [
-                t for t, is_cpu in zip(broadcast_tensors, cpu_tensor_mask) if not is_cpu
+            accel_tensors: list[torch.Tensor] = [
+                t
+                for t, is_cpu in zip(broadcast_slots, cpu_tensor_mask)
+                if not is_cpu and t is not None
             ]
             accel_specs = [
                 tspec
@@ -3690,14 +3840,16 @@ class Connection:
                 cpu_indices = [i for i, is_cpu in enumerate(cpu_tensor_mask) if is_cpu]
                 last_cpu_idx = cpu_indices[-1] if cpu_indices else -1
                 for idx in cpu_indices:
+                    cpu_tensor = broadcast_slots[idx]
+                    assert cpu_tensor is not None
                     self._broadcast_raw(
-                        broadcast_tensors[idx],
+                        cpu_tensor,
                         self.CPU,
                         comm_id,
                         src_rank,
                         sync_ack=self._require_delivery_ack and idx == last_cpu_idx,
                     )
-                return broadcast_tensors
+                return self._finalize_broadcast_slots(broadcast_slots)
 
             if spec.world_size == 2 and (definitely_same or uncertain):
                 if definitely_same:
@@ -3721,7 +3873,7 @@ class Connection:
                             slab_bytes=slab_bytes,
                         )
                         self._fill_accel_slots(
-                            broadcast_tensors, cpu_tensor_mask, received
+                            broadcast_slots, cpu_tensor_mask, received
                         )
                 else:
                     received = self._broadcast_accel_list_uncertain_2rank(
@@ -3734,7 +3886,7 @@ class Connection:
                     )
                     if self._rank != src_rank:
                         self._fill_accel_slots(
-                            broadcast_tensors, cpu_tensor_mask, received
+                            broadcast_slots, cpu_tensor_mask, received
                         )
             elif self._rank == src_rank:
                 # Pre-initialize all sub-connections on the caller thread before
@@ -3870,7 +4022,7 @@ class Connection:
                     same_device_ipc=True,
                     slab_bytes=slab_bytes,
                 )
-                self._fill_accel_slots(broadcast_tensors, cpu_tensor_mask, received)
+                self._fill_accel_slots(broadcast_slots, cpu_tensor_mask, received)
             elif self._rank in uncertain:
                 sub = self._get_or_create_sub_connection(src_rank, self._rank)
                 sub._ensure_initialized(options=options)
@@ -3880,7 +4032,7 @@ class Connection:
                     next(sub._recv_comm_id_iter),
                     slab_bytes=slab_bytes,
                 )
-                self._fill_accel_slots(broadcast_tensors, cpu_tensor_mask, received)
+                self._fill_accel_slots(broadcast_slots, cpu_tensor_mask, received)
             elif self._rank in diff_dev_repr:
                 sub, sub_src = self._get_or_create_diff_dev_sub_connection(
                     src_rank, diff_dev_repr
@@ -3923,12 +4075,13 @@ class Connection:
                     same_device_ipc=True,
                     slab_bytes=slab_bytes,
                 )
-                self._fill_accel_slots(broadcast_tensors, cpu_tensor_mask, received)
+                self._fill_accel_slots(broadcast_slots, cpu_tensor_mask, received)
 
             cpu_indices = [i for i, is_cpu in enumerate(cpu_tensor_mask) if is_cpu]
             last_cpu_idx = cpu_indices[-1] if cpu_indices else -1
-            for idx, tensor in enumerate(broadcast_tensors):
+            for idx, tensor in enumerate(broadcast_slots):
                 if cpu_tensor_mask[idx]:
+                    assert tensor is not None
                     self._broadcast_raw(
                         tensor,
                         self.CPU,
@@ -3940,11 +4093,11 @@ class Connection:
         if sub_conn_to_sync is not None:
             sub_conn_to_sync[0]._sync_accel_devices(sub_conn_to_sync[1])
 
-        return broadcast_tensors
+        return self._finalize_broadcast_slots(broadcast_slots)
 
     def _broadcast_accel_list_uncertain_2rank(
         self,
-        accel_tensors: list[Any],
+        accel_tensors: list[torch.Tensor],
         accel_specs: list[tuple[tuple[int, ...], torch.dtype]],
         recv_accel_dev: torch.device,
         comm_id: int,
@@ -4023,7 +4176,7 @@ class Connection:
 
     @staticmethod
     def _fill_accel_slots(
-        broadcast_tensors: list[Any],
+        broadcast_tensors: list[Optional[torch.Tensor]],
         cpu_tensor_mask: list[bool],
         received: list[torch.Tensor],
     ) -> None:
@@ -4033,11 +4186,25 @@ class Connection:
                 broadcast_tensors[i] = next(it)
 
     @staticmethod
-    def _peer_node_and_devs(peer: Any) -> tuple[Any, tuple[int, ...]]:
+    def _finalize_broadcast_slots(
+        slots: list[Optional[torch.Tensor]],
+    ) -> list[torch.Tensor]:
+        result: list[torch.Tensor] = []
+        for idx, tensor in enumerate(slots):
+            assert tensor is not None, (
+                f"Expected populated broadcast tensor at slot {idx}, got None."
+            )
+            result.append(tensor)
+        return result
+
+    @staticmethod
+    def _peer_node_and_devs(peer: PeerSpec) -> tuple[int | str | None, tuple[int, ...]]:
         w = peer.worker_info
         if w is not None:
             return w.cluster_node_rank, tuple(w.available_accelerators)
-        node_key = peer.node_rank if peer.node_rank is not None else peer.host_id
+        node_key: int | str | None = (
+            peer.node_rank if peer.node_rank is not None else peer.host_id
+        )
         return node_key, tuple(peer.global_accelerator_ids)
 
     def _classify_broadcast_ranks(
@@ -4093,6 +4260,10 @@ class Connection:
             )
         src_addr = spec.peers[src_rank].address
         dst_addr = spec.peers[dst_rank].address
+        if src_addr is None or dst_addr is None:
+            raise TransportError(
+                f"Connection {self._name!r} peer address missing for sub-connection ({src_rank}, {dst_rank})."
+            )
         sub_addrs = sorted([src_addr, dst_addr])
         lo, hi = (src_rank, dst_rank) if src_rank <= dst_rank else (dst_rank, src_rank)
         sub_name = f"bcast-sub-{self._name}-{lo}-{hi}"
@@ -4123,7 +4294,12 @@ class Connection:
             )
         src_addr = spec.peers[src_rank].address
         diff_addrs = [spec.peers[r].address for r in diff_dev_repr_ranks]
-        sub_addrs = sorted([src_addr, *diff_addrs])
+        if src_addr is None or any(addr is None for addr in diff_addrs):
+            raise TransportError(
+                f"Connection {self._name!r} peer address missing for diff-device broadcast sub-connection."
+            )
+        resolved_diff_addrs = [addr for addr in diff_addrs if addr is not None]
+        sub_addrs = sorted([src_addr, *resolved_diff_addrs])
         sub_src = sub_addrs.index(src_addr)
         if sorted(self._worker_addresses) == sub_addrs:
             return self, sub_src

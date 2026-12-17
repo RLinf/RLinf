@@ -27,6 +27,7 @@ import threading
 import uuid
 from dataclasses import dataclass
 from multiprocessing import shared_memory
+from types import TracebackType
 from typing import Any, ClassVar, Protocol
 
 import torch
@@ -49,7 +50,7 @@ class _SharedMemoryHandle(Protocol):
     def size(self) -> int: ...
 
     @property
-    def buf(self) -> memoryview: ...
+    def buf(self) -> memoryview | None: ...
 
     def close(self) -> None: ...
 
@@ -68,6 +69,8 @@ class _UntrackedSharedMemory:
     def __init__(self, name: str) -> None:
         if not name:
             raise ValueError("Expected non-empty shared memory segment name.")
+        if _posixshmem is None:
+            raise RuntimeError("POSIX shared memory (_posixshmem) is unavailable.")
         norm_name = name.lstrip("/")
         fd = _posixshmem.shm_open(f"/{norm_name}", os.O_RDWR, mode=0o600)
         try:
@@ -260,10 +263,10 @@ class SHMBufferPool:
         """Return the segment size in bytes."""
         return self._size
 
-    def _require_open(self) -> _SharedMemoryHandle:
-        if self._shm is None:
+    def _require_open(self) -> tuple[_SharedMemoryHandle, memoryview]:
+        if self._shm is None or self._shm.buf is None:
             raise RuntimeError(f"SHMBufferPool {self._name!r} is already closed.")
-        return self._shm
+        return self._shm, self._shm.buf
 
     def _alloc(self, aligned_size: int) -> int:
         for idx, (start, length) in enumerate(self._free_blocks):
@@ -306,7 +309,7 @@ class SHMBufferPool:
             raise RuntimeError(
                 f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
             )
-        shm = self._require_open()
+        self._require_open()
         nbytes = len(mv)
         shape_tuple = tuple(int(d) for d in shape)
         if nbytes == 0:
@@ -319,10 +322,10 @@ class SHMBufferPool:
             )
         aligned_size = self._align_up(nbytes)
         with self._lock:
-            shm = self._require_open()
+            _, buf = self._require_open()
             offset = self._alloc(aligned_size)
             try:
-                shm.buf[offset : offset + nbytes] = mv
+                buf[offset : offset + nbytes] = mv
             except BaseException:
                 self._free_locked(offset)
                 raise
@@ -376,9 +379,9 @@ class SHMBufferPool:
             )
         dtype = BinaryFrameCodec.wire_name_to_dtype(ref.dtype)
         with self._lock:
-            shm = self._require_open()
+            _, buf = self._require_open()
             tensor = BinaryFrameCodec.tensor_from_buffer(
-                shm.buf,
+                buf,
                 dtype=dtype,
                 shape=ref.shape,
                 offset=ref.offset,
@@ -406,8 +409,8 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return
         with self._lock:
-            shm = self._require_open()
-            dst[: ref.nbytes] = shm.buf[ref.offset : ref.offset + ref.nbytes]
+            _, buf = self._require_open()
+            dst[: ref.nbytes] = buf[ref.offset : ref.offset + ref.nbytes]
 
     def release(self, ref: SHMTensorRef) -> None:
         """Release a previously allocated slot back to the pool and coalesce.
@@ -473,7 +476,12 @@ class SHMBufferPool:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close (and unlink if owner) when leaving a context manager."""
         del exc_type, exc, tb
         self.close()
