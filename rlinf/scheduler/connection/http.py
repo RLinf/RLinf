@@ -988,7 +988,7 @@ class HTTPServer:
                 if req_id is not None:
                     reply["__id__"] = req_id
                 try:
-                    encoded = bytes(self._codec.encode(reply))
+                    encoded = self._codec.encode(reply)
                 except Exception as exc:
                     err_reply: dict[str, Any] = {
                         "__err__": f"Failed to encode reply: {exc}",
@@ -996,7 +996,7 @@ class HTTPServer:
                     }
                     if req_id is not None:
                         err_reply["__id__"] = req_id
-                    encoded = bytes(self._codec.encode(err_reply))
+                    encoded = self._codec.encode(err_reply)
                 async with ws_send_lock:
                     if ws_broken or ws.closed or self._closed:
                         return

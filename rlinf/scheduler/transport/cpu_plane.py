@@ -405,7 +405,13 @@ class CPUTensorChannel:
     ) -> Any:
         """Receive a variable-length frame and decode directly from its buffer."""
         if self._group.world_size <= 1:
-            return decoder(memoryview(b""))
+            empty_mv = memoryview(b"")
+            try:
+                return decoder(empty_mv)
+            except BaseException as exc:
+                raise _DecoderError(exc) from exc
+            finally:
+                empty_mv.release()
 
         def _op() -> Any:
             return self._group._recv_bytes_decode_from_peer(
@@ -1418,8 +1424,12 @@ class CPUTensorGroup:
             if mode == self._MODE_SHM:
                 name_buf = bytearray(pool_name_len)
                 SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-                pool_name = name_buf.decode("utf-8")
-                pool = self._get_peer_shm_pool(pool_name)
+                try:
+                    pool_name = name_buf.decode("utf-8")
+                    pool = self._get_peer_shm_pool(pool_name)
+                except BaseException:
+                    self._evict_incoming_socket(key, sock)
+                    raise
                 ref = SHMTensorRef(
                     pool_name=pool_name,
                     offset=shm_offset,
@@ -1435,6 +1445,7 @@ class CPUTensorGroup:
                 except BaseException:
                     with contextlib.suppress(OSError):
                         SocketStreamIO.send_chunks(sock, [b"\x01"])
+                    self._evict_incoming_socket(key, sock)
                     raise
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
                 return result

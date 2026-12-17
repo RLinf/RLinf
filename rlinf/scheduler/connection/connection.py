@@ -2042,7 +2042,7 @@ class Connection:
                 chunks, channel_id=channel_id, sync_ack=sync_ack
             )
         finally:
-            owners.clear()
+            self._strict_meta_codec._release_chunks(chunks, owners)
 
     def _recv_meta_bytes(self, comm_id: int) -> Any:
         transport = self._get_ready_transport()
@@ -2074,7 +2074,7 @@ class Connection:
 
     def _encode_meta_chunks(
         self, obj: Any
-    ) -> tuple[list[bytes | memoryview], list[Any]]:
+    ) -> tuple[list[bytes | bytearray | memoryview], list[Any]]:
         try:
             chunks, _total_bytes, owners = self._strict_meta_codec.encode_chunks(obj)
             return chunks, owners
@@ -2389,7 +2389,7 @@ class Connection:
         #    desynchronizing send/recv sequence numbers.
         presplit: Optional[
             tuple[
-                list[bytes | memoryview],
+                list[bytes | bytearray | memoryview],
                 list[torch.Tensor],
                 list[torch.Tensor],
                 list[Any],
@@ -2408,6 +2408,11 @@ class Connection:
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
                 require_contiguous=self._require_contiguous,
             )
+            if async_op:
+                # Snapshot mutable non-tensor bulk buffers synchronously before
+                # handing presplit to the async worker thread so caller edits
+                # or resizes never race with wire transmission.
+                self._wire_codec._freeze_mutable_chunks(presplit[0], presplit[3])
             has_accel_payload = bool(presplit[2])
 
         send_comm_id = next(self._send_comm_id_iter)
@@ -2514,7 +2519,7 @@ class Connection:
             )
             return True
         finally:
-            owners.clear()
+            self._wire_codec._release_chunks(skeleton_chunks, owners)
 
     def peek_next_recv_inline_ready(self, *, max_bytes: int = 32768) -> bool:
         """Return ``True`` when the next incoming frame is a buffered small tensor-free skeleton."""
@@ -2698,7 +2703,7 @@ class Connection:
         piggyback_payload: Optional[Any] = None,
         presplit: Optional[
             tuple[
-                list[bytes | memoryview],
+                list[bytes | bytearray | memoryview],
                 list[torch.Tensor],
                 list[torch.Tensor],
                 list[Any],
@@ -2788,12 +2793,12 @@ class Connection:
                     channel_id=comm_id % Connection.POOL_SIZE,
                     sync_ack=self._require_delivery_ack,
                 )
-                owners.clear()
+                self._wire_codec._release_chunks(skeleton_chunks, owners)
                 return
             skeleton = self._wire_codec._coalesce_chunks_bytes(skeleton_chunks)
         finally:
             if owns_presplit:
-                owners.clear()
+                self._wire_codec._release_chunks(skeleton_chunks, owners)
         # Path 3: Dual-plane transfer — send one TAG_STRUCTURED header (skeleton
         # + shapes/dtypes + optional compression metadata), stream CPU tensors
         # on the CPU plane, then route accelerator tensors on the accel plane.
@@ -2839,6 +2844,7 @@ class Connection:
                         )
                     if accel_tensors:
                         self._send_accel_tensors(accel_tensors, comm_id)
+                self._wire_codec._release_chunks(skeleton_chunks, owners)
             except (EOFError, ConnectionError, OSError, TransportError):
                 raise
             except Exception as exc:
