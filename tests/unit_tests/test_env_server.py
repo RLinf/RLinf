@@ -4141,6 +4141,12 @@ class _SlowFastProcessEnv:
     def crash(self) -> None:
         os._exit(9)
 
+    def slow_or_crash(self, delay: float, do_crash: bool) -> str:
+        if do_crash:
+            os._exit(9)
+        time.sleep(delay)
+        return "DONE"
+
     def get_state(self) -> bytes:
         return b"ok"
 
@@ -4156,6 +4162,17 @@ class _InterruptOnPickle:
 
     def __reduce__(self):
         raise KeyboardInterrupt("simulated interrupt during scatter")
+
+
+def _raise_on_unpickle() -> Any:
+    raise RuntimeError("corrupt worker payload")
+
+
+class _BadUnpickle:
+    """Pickles cleanly on parent, then raises during child pipe recv() unpickling."""
+
+    def __reduce__(self):
+        return (_raise_on_unpickle, ())
 
 
 class _FailOnceLoadEnv:
@@ -4269,8 +4286,8 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         assert group.onload() is False
         assert group.bump("FRESH") == [(0, 1, "FRESH"), (1, 1, "FRESH")]
 
-    # Round-3 F2: Worker crash reaps exitcode, terminates surviving workers, and
-    # faults the group to prevent split-brain mutations.
+    # Round-3 F2 + Round-4 F2: Worker crash reaps exitcode, terminates surviving
+    # workers, and faults both RPC calls and onload().
     with ProcessEnvGroup(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         offload="process_respawn",
@@ -4280,9 +4297,42 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         assert group._procs == []
         with pytest.raises(RuntimeError, match="disconnected"):
             group.bump("AFTER_CRASH")
+        with pytest.raises(RuntimeError, match="disconnected"):
+            group.onload()
         group.offload(keep_state=False)
         assert group.onload() is False
         assert group.bump("RECOVERED") == [(0, 1, "RECOVERED"), (1, 1, "RECOVERED")]
+
+    # Round-4 F1: Worker recv() unpickling failure emits explicit "fatal" tag,
+    # raises the error, tears down surviving siblings, and faults the group.
+    with ProcessEnvGroup(
+        [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
+        offload="process_respawn",
+    ) as group:
+        with pytest.raises(RuntimeError, match="corrupt worker payload"):
+            group.bump(per_env([_BadUnpickle(), "ok"]))
+        assert group._procs == []
+        with pytest.raises(RuntimeError, match="failed fatally"):
+            group.bump("AFTER_FATAL")
+        group.offload(keep_state=False)
+        assert group.onload() is False
+        assert group.bump("FRESH") == [(0, 1, "FRESH"), (1, 1, "FRESH")]
+
+    # Round-4 F3 + F4: Phase-2 wait detects worker 1 crash fast even while worker 0
+    # is slow, and offload='none' fault message omits offload(keep_state=False).
+    with ProcessEnvGroup(
+        [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
+        offload="none",
+    ) as group:
+        t0 = time.monotonic()
+        with pytest.raises(RuntimeError, match="exitcode=9"):
+            group.slow_or_crash(per_env([10.0, 0.0]), per_env([False, True]))
+        assert time.monotonic() - t0 < 5.0
+        assert group._procs == []
+        with pytest.raises(RuntimeError) as exc_info:
+            group.fast()
+        assert "close() it." in str(exc_info.value)
+        assert "offload(keep_state=False)" not in str(exc_info.value)
 
 
 def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_from_yaml_hook(

@@ -180,12 +180,12 @@ def _worker_main(
                     if callable(close_fn):
                         close_fn()
                     closed = True
-                    child_conn.send((True, None))
+                    child_conn.send(("ok", None))
                 except Exception as exc:
                     closed = True
                     child_conn.send(
                         (
-                            False,
+                            "error",
                             (type(exc).__name__, str(exc), traceback.format_exc()),
                         )
                     )
@@ -194,7 +194,7 @@ def _worker_main(
             if op != "call":
                 child_conn.send(
                     (
-                        False,
+                        "error",
                         ("RuntimeError", f"Unknown worker op {op!r}.", ""),
                     )
                 )
@@ -216,11 +216,11 @@ def _worker_main(
                 result = target(*args, **kwargs)
                 if detach_tensors:
                     result = _detach_owned_tensors(result)
-                child_conn.send((True, result))
+                child_conn.send(("ok", result))
             except Exception as exc:
                 child_conn.send(
                     (
-                        False,
+                        "error",
                         (type(exc).__name__, str(exc), traceback.format_exc()),
                     )
                 )
@@ -230,7 +230,7 @@ def _worker_main(
         with contextlib.suppress(Exception):
             child_conn.send(
                 (
-                    "error",
+                    "fatal",
                     (type(exc).__name__, str(exc), traceback.format_exc()),
                 )
             )
@@ -501,7 +501,12 @@ class ProcessEnvGroup(Generic[EnvT]):
                     idx, proc = pending.pop(conn)
                     try:
                         status, payload = conn.recv()
-                    except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
+                    except (
+                        EOFError,
+                        BrokenPipeError,
+                        ConnectionResetError,
+                        OSError,
+                    ) as exc:
                         exitcode = _reap_exitcode(proc)
                         raise _WorkerDisconnectedError(
                             f"ProcessEnvGroup worker {idx} terminated unexpectedly during "
@@ -509,7 +514,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                         ) from exc
                     if status == "ready":
                         continue
-                    if status == "error":
+                    if status == "fatal":
                         exc_name, msg, tb = payload
                         raise _build_remote_error(idx, "__init__", exc_name, msg, tb)
                     raise RuntimeError(
@@ -525,28 +530,22 @@ class ProcessEnvGroup(Generic[EnvT]):
                 self._shutdown_workers(graceful=False)
             raise
 
-    @staticmethod
-    def _recv_with_deadline(
-        conn: Any,
-        proc: Any,
-        worker_idx: int,
-        method_name: str,
-        deadline: float | None,
-    ) -> Any:
-        if deadline is not None:
-            remaining = max(0.0, deadline - time.monotonic())
-            if not conn.poll(remaining):
-                raise TimeoutError(
-                    f"ProcessEnvGroup worker {worker_idx} timed out waiting for {method_name}()."
-                )
-        try:
-            return conn.recv()
-        except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            exitcode = _reap_exitcode(proc)
-            raise _WorkerDisconnectedError(
-                f"ProcessEnvGroup worker {worker_idx} terminated unexpectedly during "
-                f"{method_name}() (exitcode={exitcode})."
-            ) from exc
+    def _fault_message(self, method_name: str) -> str:
+        recovery = (
+            "close() it or reset via offload(keep_state=False) and onload()."
+            if self._offload == "process_respawn"
+            else "close() it."
+        )
+        return (
+            f"Cannot call {method_name}() on ProcessEnvGroup after "
+            f"{self._faulted_reason}; {recovery}"
+        )
+
+    def _fault(self, reason: str) -> None:
+        # Record fault state before teardown so even a second interrupt during
+        # worker join leaves the group explicitly faulted rather than empty.
+        self._faulted_reason = reason
+        self._shutdown_workers(graceful=False)
 
     @staticmethod
     def _prepare_worker_call(
@@ -600,11 +599,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                 f"Cannot call {method_name}() on a closed ProcessEnvGroup."
             )
         if self._faulted_reason is not None:
-            raise RuntimeError(
-                f"Cannot call {method_name}() on ProcessEnvGroup after "
-                f"{self._faulted_reason}; close() it or reset via "
-                "offload(keep_state=False) and onload()."
-            )
+            raise RuntimeError(self._fault_message(method_name))
         calls = self._prepare_worker_call(
             target_ids, args, kwargs, box_callables=not self._in_process
         )
@@ -683,57 +678,103 @@ class ProcessEnvGroup(Generic[EnvT]):
 
             first_error = send_error
 
-            # Phase 2 (gather): drain every worker that received a request unless
-            # Phase 1 already hit a fatal transport fault.
-            if fault_reason is None:
+            # Phase 2 (gather): wait across all targeted pipes simultaneously so a
+            # fatal crash/disconnect on any worker fails fast, while non-fatal remote
+            # Python exceptions still drain every sibling reply to keep pipes aligned.
+            if fault_reason is None and sent:
                 deadline = (
                     time.monotonic() + self._rpc_timeout_s
                     if self._rpc_timeout_s is not None
                     else None
                 )
-                for idx in sent:
-                    try:
-                        ok, payload = self._recv_with_deadline(
-                            self._conns[idx],
-                            self._procs[idx],
-                            idx,
-                            method_name,
-                            deadline,
-                        )
-                    except TimeoutError as exc:
+                results = [None] * len(sent)
+                pending: dict[Any, tuple[int, int, Any]] = {
+                    self._conns[idx]: (pos, idx, self._procs[idx])
+                    for pos, idx in enumerate(sent)
+                }
+                while pending and fault_reason is None:
+                    timeout = (
+                        max(0.0, deadline - time.monotonic())
+                        if deadline is not None
+                        else None
+                    )
+                    ready = _mp_conn.wait(list(pending.keys()), timeout=timeout)
+                    if not ready:
+                        first_idx = min(idx for _, idx, _ in pending.values())
                         if first_error is None:
-                            first_error = exc
+                            first_error = TimeoutError(
+                                f"ProcessEnvGroup worker {first_idx} timed out waiting "
+                                f"for {method_name}()."
+                            )
                         fault_reason = f"timed out waiting for {method_name}()"
                         break
-                    except _WorkerDisconnectedError as exc:
-                        if first_error is None:
-                            first_error = exc
-                        fault_reason = (
-                            f"worker {idx} disconnected during {method_name}()"
-                        )
-                        break
-                    except Exception as exc:
-                        if first_error is None:
-                            first_error = exc
-                        continue
-                    if not ok:
-                        exc_name, msg, tb = payload
-                        err = _build_remote_error(idx, method_name, exc_name, msg, tb)
-                        if first_error is None:
-                            first_error = err
-                        continue
-                    results.append(
-                        _detach_owned_tensors(payload) if detach else payload
-                    )
+                    for conn in ready:
+                        pos, idx, proc = pending.pop(conn)
+                        try:
+                            tag, payload = conn.recv()
+                        except (
+                            EOFError,
+                            BrokenPipeError,
+                            ConnectionResetError,
+                            OSError,
+                        ) as exc:
+                            exitcode = _reap_exitcode(proc)
+                            err = _WorkerDisconnectedError(
+                                f"ProcessEnvGroup worker {idx} terminated unexpectedly "
+                                f"during {method_name}() (exitcode={exitcode})."
+                            )
+                            err.__cause__ = exc
+                            if first_error is None:
+                                first_error = err
+                            fault_reason = (
+                                f"worker {idx} disconnected during {method_name}()"
+                            )
+                            break
+                        except Exception as exc:
+                            if first_error is None:
+                                first_error = exc
+                            continue
+
+                        if tag == "ok":
+                            results[pos] = (
+                                _detach_owned_tensors(payload) if detach else payload
+                            )
+                        elif tag == "error":
+                            exc_name, msg, tb = payload
+                            err = _build_remote_error(
+                                idx, method_name, exc_name, msg, tb
+                            )
+                            if first_error is None:
+                                first_error = err
+                        elif tag == "fatal":
+                            exc_name, msg, tb = payload
+                            err = _build_remote_error(
+                                idx, method_name, exc_name, msg, tb
+                            )
+                            if first_error is None:
+                                first_error = err
+                            fault_reason = (
+                                f"worker {idx} failed fatally during {method_name}()"
+                            )
+                            break
+                        else:
+                            err = RuntimeError(
+                                f"ProcessEnvGroup worker {idx} sent unexpected reply "
+                                f"tag {tag!r} during {method_name}()."
+                            )
+                            if first_error is None:
+                                first_error = err
+                            fault_reason = (
+                                f"worker {idx} protocol error during {method_name}()"
+                            )
+                            break
         except BaseException:
             if send_started:
-                self._shutdown_workers(graceful=False)
-                self._faulted_reason = f"interrupted during {method_name}()"
+                self._fault(f"interrupted during {method_name}()")
             raise
 
         if fault_reason is not None:
-            self._shutdown_workers(graceful=False)
-            self._faulted_reason = fault_reason
+            self._fault(fault_reason)
 
         if first_error is not None:
             raise first_error
@@ -784,6 +825,8 @@ class ProcessEnvGroup(Generic[EnvT]):
         """
         if self._closed:
             raise RuntimeError("Cannot call onload() on a closed ProcessEnvGroup.")
+        if self._faulted_reason is not None:
+            raise RuntimeError(self._fault_message("onload"))
         if not self._offloaded:
             return False
 
@@ -795,10 +838,10 @@ class ProcessEnvGroup(Generic[EnvT]):
             try:
                 self._invoke(all_ids, "load_state", (per_env(states),), {})
             except BaseException:
-                self._shutdown_workers(graceful=False)
                 self._faulted_reason = None
                 self._saved_states = states
                 self._offloaded = True
+                self._shutdown_workers(graceful=False)
                 raise
             self._saved_states = None
             return True
