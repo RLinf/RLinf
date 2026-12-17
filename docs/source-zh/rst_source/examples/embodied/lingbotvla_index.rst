@@ -8,7 +8,7 @@ LingbotVLA
 
    RoboTwin 上的 LingbotVLA。
 
-选择要在 RoboTwin 2.0 上训练的 LingbotVLA 版本。两个版本的底座模型不同，需要安装到不同的环境中。
+选择要在 RoboTwin 2.0 上训练的 LingbotVLA 版本。两个版本的底座模型不同，需要安装到不同的环境中。如需从 LingbotVLA 2.0 Foundation Base 起步做全参数监督微调，请参阅 :doc:`LingbotVLA 2.0 监督微调 <sft_lingbotvlav2>`。
 
 .. grid:: 1 2 2 2
    :gutter: 3
@@ -23,7 +23,7 @@ LingbotVLA
       :link: lingbotvlav2
       :link-type: doc
 
-      基于 Qwen3-VL、带混合专家（MoE）动作专家的模型：在 RoboTwin ``click_bell`` 上进行 PPO 训练。
+      基于 Qwen3-VL、带混合专家（MoE）动作专家的模型：在 RoboTwin ``click_bell`` 上训练 PPO。
 
 .. toctree::
    :hidden:

@@ -28,7 +28,7 @@ from tqdm import tqdm
 
 from rlinf.data.schema.embodied_types import RTCActionResponse, RTCRequest
 from rlinf.envs import SupportedEnvType
-from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler import Channel, ComponentPlacement, Worker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 
 
@@ -40,8 +40,8 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
     carries data sent to the env worker (RTC action responses).
     """
 
-    def __init__(self, cfg: DictConfig):
-        super().__init__(cfg)
+    def __init__(self, cfg: DictConfig, placement: ComponentPlacement | None = None):
+        super().__init__(cfg, placement)
         self._rtc_eval_model_actions: torch.Tensor | None = None
         rtc_cfg = self.cfg.runner.get("rtc", {})
         self.inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
@@ -101,9 +101,16 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
             )
 
         if rtc_request.request_type == "replan":
+            from rlinf.envs import EnvRegistry
+
+            eval_env_dir = (
+                self.cfg.env.eval.get("dir") or self.cfg.env.get("dir") or ".rlinf"
+            )
+            resolved_eval_env = EnvRegistry.resolve_supported_env_type(
+                self.cfg.env.eval.env_type, env_dir=eval_env_dir
+            )
             if (
-                SupportedEnvType(self.cfg.env.eval.env_type)
-                is not SupportedEnvType.REAL
+                resolved_eval_env is not SupportedEnvType.REAL
                 and self.eval_chunk_pause_seconds > 0
             ):
                 delay_steps = max(
@@ -114,8 +121,7 @@ class RTCMultiStepRolloutWorker(MultiStepRolloutWorker):
                 if elapsed < target_time:
                     time.sleep(target_time - elapsed)
             elif (
-                SupportedEnvType(self.cfg.env.eval.env_type) is SupportedEnvType.REAL
-                and self.inject_delay_ms > 0
+                resolved_eval_env is SupportedEnvType.REAL and self.inject_delay_ms > 0
             ):
                 target_time = self.inject_delay_ms / 1000.0
                 elapsed = time.time() - start_time

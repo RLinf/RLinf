@@ -52,6 +52,7 @@ from rlinf.scheduler import (
     Channel,
     Cluster,
     CommMapper,
+    ComponentPlacement,
     Worker,
     split_channel_message,
 )
@@ -72,7 +73,7 @@ class MultiStepRolloutWorker(Worker):
     _model_env_names: frozenset[str] = frozenset()
     _evaluate_task: asyncio.Task | None = None
 
-    def __init__(self, cfg: DictConfig):
+    def __init__(self, cfg: DictConfig, placement: Optional[ComponentPlacement] = None):
         Worker.__init__(self)
 
         self.cfg = cfg
@@ -93,7 +94,11 @@ class MultiStepRolloutWorker(Worker):
         self.num_pipeline_stages = cfg.rollout.pipeline_stage_num
         self.enable_offload = self.cfg.rollout.get("enable_offload", False)
 
-        self.placement = HybridComponentPlacement(cfg, Cluster())
+        self.placement = (
+            placement
+            if placement is not None
+            else HybridComponentPlacement(cfg, Cluster())
+        )
 
         rollout_world_size = self.placement.get_world_size("rollout")
         self.actor_weight_src_rank = 0
@@ -235,6 +240,16 @@ class MultiStepRolloutWorker(Worker):
         if self.cfg.runner.get("ckpt_path", None):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             self.hf_model.load_state_dict(model_dict)
+
+        if isinstance(self.hf_model, BasePolicy):
+            self.hf_model.prepare_for_inference(
+                torch.device(f"{self.torch_device_type}:{self.device}")
+            )
+
+        if self.cfg.rollout.get("match_actor_precision", False):
+            from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+            apply_mixed_precision(self.hf_model, self.cfg.actor)
 
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
@@ -422,7 +437,7 @@ class MultiStepRolloutWorker(Worker):
             merge_batches,
         )
 
-        world_size = get_group_world_size(self._manager_proxy, group_name)
+        world_size = get_group_world_size(self._worker_manager, group_name)
         plan = decoupled_build_recv_plan(
             src_group_name=group_name,
             dst_group_name=self.worker_address.root_group_name,
@@ -521,8 +536,7 @@ class MultiStepRolloutWorker(Worker):
 
             AsyncRouteWork wrapping the async channel put operations.
         """
-        from rlinf.scheduler import build_send_key, split_batch
-        from rlinf.scheduler.collective import AsyncRouteWork
+        from rlinf.scheduler import AsyncRouteWork, build_send_key, split_batch
 
         assert tag in self.batch_router, (
             f"{tag=} need to be already in the batch_router"
@@ -642,9 +656,11 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.GR00T_N1D7,
             SupportedModel.ABOT_M0,
             SupportedModel.DREAMZERO,
+            SupportedModel.OPENWAM,
             SupportedModel.CNN_POLICY,
             SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,
+            SupportedModel.COSMOS3,
             SupportedModel.PSI0,
             SupportedModel.LINGBOTVLAV2,
         ]:

@@ -82,7 +82,7 @@ algorithm
     entropy_bonus: 0.0
     clip_ratio_low: 0.2
     clip_ratio_high: 0.28
-    clip_ratio_c: 3.0
+    clip_ratio_c: null
     value_clip: 0.2
     huber_delta: 10.0
 
@@ -123,7 +123,7 @@ algorithm
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 重要性比值的 PPO 上/下裁剪界（非对称裁剪）。
    * - ``algorithm.clip_ratio_c``
-     - 悲观 PPO 界的 dual-clip 常数。
+     - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值，如 ``3.0``，即可启用）。
    * - ``algorithm.value_clip``
      - 价值函数裁剪阈值（PPO 价值损失）。
    * - ``algorithm.huber_delta``
@@ -219,6 +219,7 @@ rollout
     enable_offload: True
     pipeline_stage_num: 1
     rollout_queue_size: 0
+    match_actor_precision: False
 
     model:
       model_path: "/path/to/hf_model"
@@ -254,6 +255,8 @@ rollout
        一次聚合多少个 Env 分片。``0`` 使用默认值
        ``ceil(env_world_size // rollout_world_size)``；更小的值减少等待时间，更大的值
        提升推理批利用率。详见 :doc:`env_decoupled_mode`。
+   * - ``rollout.match_actor_precision``
+     - 将 OpenPI actor 的 FSDP1 混合精度配置镜像到未分片的 Hugging Face rollout 模型，让 rollout 和 actor 训练的计算精度一致（仅训练阶段支持，默认 ``False``）。前置条件和 OpenPI 配置示例见 :ref:`对齐 rollout 与 actor 的 FSDP 混合精度 <openpi-rollout-precision>`。
    * - ``rollout.model.model_path``
      - rollout 使用的模型检查点路径（可与 Actor 相同）。
    * - ``rollout.model.precision``

@@ -15,6 +15,7 @@ cluster:
 
 
 runner:
+  type: agent/wideseek_r1
   task_type: reasoning_eval
   logger:
     log_path: ${runner.output_dir}/${runner.experiment_name}
