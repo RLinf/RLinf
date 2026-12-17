@@ -248,6 +248,10 @@ def _robodojo_system_prompt(
             "`left_wrist` / `right_wrist`, descend to grasp height, `set_gripper` to `close`, "
             "check `gripper_status[arm] == 'holding_object'`, lift up (`+10` cm), move above "
             "destination, lower, and `set_gripper` to `open`.",
+            "- Remember the initial Turn 0 poses of `left_arm` and `right_arm`. Unless the task "
+            "asks to pick up and hold an object in the air (e.g. 'Pick up ... by 10 cm'), after "
+            "finishing all placements/actions, open both grippers and use `move_to` to return both "
+            "arms to their initial Turn 0 `(x, y, z, roll, pitch, yaw)` poses.",
         ]
     )
     return (
@@ -268,6 +272,9 @@ def _robodojo_system_prompt(
         "- After each motion, `feedback` reports `outcome` (`reached`/`stopped`/`timeout`), "
         "`actual_delta_cm` per arm, `gripper_status` (`open`/`closed_empty`/`holding_object`) per arm, "
         "and `budget_left_pct`.\n"
+        "- Most multi-step tasks require releasing all objects, fully opening both grippers, and "
+        "returning both arms close to their initial Turn 0 poses (within ~15 cm and ~20 deg) before "
+        "success is triggered (except lift-and-hold tasks that finish while holding the target).\n"
         "- The episode ends automatically as soon as the task succeeds.\n\n"
         "## TOOLS (choose exactly ONE per turn)\n"
         + "\n".join(tool_lines)

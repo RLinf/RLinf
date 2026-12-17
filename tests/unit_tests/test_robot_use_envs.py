@@ -1056,7 +1056,7 @@ def test_robodojo_pool_p0_fixes_registry_key_and_env_server_integration():
             await pool.close_session(sid)
 
         await asyncio.gather(_drive_slot(0), _drive_slot(1))
-        assert workers[0].reset_calls == [[30, 30], [30, 30], [10, 10]]
+        assert workers[0].reset_calls == [[30, 30], [10, 10], [20, 20]]
         assert pool.get_stats()["unstable_retries"] == 2
         assert pool.get_stats()["completed_queries"] == 1
 
@@ -1356,3 +1356,237 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     # When select.poll is unavailable and select.select raises ValueError, fall back cleanly.
     monkeypatch.delattr(select_mod, "poll", raising=False)
     assert conn.try_send_inline({"hello": "world"}) is False
+
+
+def test_cohort_pool_concurrency_retry_and_cancel_group_zero_fixes():
+    """Regression suite for P0/P1 cohort pool & EnvServer fixes:
+    1. Cohort handle is NOT returned to idle queue while step_macro is in flight.
+    2. close_session fails pending step futures with RuntimeError (never CancelledError).
+    3. UnStableError retry 1 uses attempt=1 (fresh seed, not initial_seeds again).
+    4. cancel_group(0) cancels integer group_id=0 and rejects late /reset with 409.
+    5. Cancelling one caller awaiting cold pool boot does not abort boot for siblings.
+    """
+    import threading
+
+    from rlinf.envs import EnvClient, EnvServer
+    from rlinf.envs.robot_use.robodojo.cohort_pool import RoboDojoGroupCohortPool
+    from rlinf.envs.robot_use.robodojo.env import RoboDojoRobotUseEnv
+    from rlinf.scheduler.connection.http import RPCError
+
+    step_entered = threading.Event()
+    allow_step_exit = threading.Event()
+    seen_reset_seeds: list[list[int]] = []
+
+    class _ControlledWorker:
+        def __init__(self, cohort_size: int):
+            self.cohort_size = cohort_size
+            self.fail_first_reset = True
+
+        def reset_macro(self, seeds):
+            seen_reset_seeds.append(list(seeds))
+            if self.fail_first_reset:
+                self.fail_first_reset = False
+                raise RuntimeError("UnStableError: initial seed unstable")
+            return [
+                {
+                    "instruction": "stack bowls",
+                    "state": {
+                        "left_arm": {"x": 30.0, "y": 15.0, "z": 20.0},
+                        "right_arm": {"x": 30.0, "y": -15.0, "z": 20.0},
+                    },
+                    "image_data": ["a", "b", "c"],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": None,
+                    "native_steps": 0,
+                    "budget_left_pct": 100,
+                }
+                for _ in range(self.cohort_size)
+            ]
+
+        def step_macro(self, actions):
+            step_entered.set()
+            assert allow_step_exit.wait(timeout=5.0)
+            return [
+                {
+                    "state": {},
+                    "image_data": ["a", "b", "c"],
+                    "done": False,
+                    "reward": 0.0,
+                    "success": False,
+                    "outcome": "reached",
+                    "native_steps": 5,
+                    "budget_left_pct": 95,
+                }
+                for _ in range(len(actions))
+            ]
+
+        def close(self, clear_cache: bool = False):
+            del clear_cache
+
+    async def _run():
+        # 1-3: Deferred cohort release during in-flight step + fresh retry seed + RuntimeError on close.
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            num_layouts_per_task=10,
+            actor_factory=lambda task, gpu, size, cfg: _ControlledWorker(size),
+        )
+        await pool.start()
+        try:
+            await asyncio.gather(
+                pool.open_session(
+                    "s0",
+                    {
+                        "group_id": "gA",
+                        "group_size": 2,
+                        "task_name": "stack_bowls",
+                        "layout_id": 3,
+                    },
+                ),
+                pool.open_session(
+                    "s1",
+                    {
+                        "group_id": "gA",
+                        "group_size": 2,
+                        "task_name": "stack_bowls",
+                        "layout_id": 3,
+                    },
+                ),
+            )
+            # Retry 1 must advance seed from 3 -> 4 (NOT repeat [3, 3]!).
+            assert seen_reset_seeds == [[3, 3], [4, 4]]
+
+            # Submit step on both slots -> enters slow step_macro in thread.
+            step0 = asyncio.create_task(
+                pool.step_session("s0", {"tool": "move_to", "arm": "left", "x": 35.0})
+            )
+            step1 = asyncio.create_task(
+                pool.step_session("s1", {"tool": "move_to", "arm": "left", "x": 35.0})
+            )
+            while not step_entered.is_set():
+                await asyncio.sleep(0.01)
+
+            # Close BOTH sessions while step_macro is still executing in thread.
+            await pool.close_session("s0")
+            await pool.close_session("s1")
+            # Cohort MUST NOT be back in the idle queue yet!
+            assert pool._idle_by_task["stack_bowls"].qsize() == 0
+
+            # Let step_macro finish -> cohort is returned cleanly afterward.
+            allow_step_exit.set()
+            await asyncio.gather(step0, step1)
+            for _ in range(50):
+                if pool._idle_by_task["stack_bowls"].qsize() == 1:
+                    break
+                await asyncio.sleep(0.01)
+            assert pool._idle_by_task["stack_bowls"].qsize() == 1
+
+            # Waiting step future must fail with RuntimeError (not CancelledError) when closed.
+            await asyncio.gather(
+                pool.open_session(
+                    "t0",
+                    {
+                        "group_id": "gB",
+                        "group_size": 2,
+                        "task_name": "stack_bowls",
+                        "layout_id": 1,
+                    },
+                ),
+                pool.open_session(
+                    "t1",
+                    {
+                        "group_id": "gB",
+                        "group_size": 2,
+                        "task_name": "stack_bowls",
+                        "layout_id": 1,
+                    },
+                ),
+            )
+            waiting_step = asyncio.create_task(
+                pool.step_session("t0", {"tool": "move_to", "arm": "left", "x": 35.0})
+            )
+            await asyncio.sleep(0.02)
+            await pool.close_session("t0")
+            with pytest.raises(RuntimeError):
+                await waiting_step
+            await pool.close_session("t1")
+        finally:
+            await pool.astop()
+
+        # 4: EnvServer cancel_group(0) works for integer group_id=0 and rejects late /reset with 409.
+        class _DummyEnv:
+            async def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            async def step(self, action):
+                return {"action": action}, 0.0, True, False, {}
+
+            async def close(self):
+                return None
+
+        srv = EnvServer(_DummyEnv, num_slots=4, lease_ttl_s=30.0)
+        await srv.start()
+        c0 = EnvClient(srv.url, timeout_s=5.0, heartbeat_interval_s=0.0)
+        c1 = EnvClient(srv.url, timeout_s=5.0, heartbeat_interval_s=0.0)
+        try:
+            await c0.reset(group_id=0)
+            cancelled = await c0.cancel_group(0)
+            assert cancelled == 1
+            with pytest.raises(RPCError) as late_exc:
+                await c1.reset(group_id=0)
+            assert late_exc.value.status == 409
+        finally:
+            await c0.close()
+            await c1.close()
+            await srv.close()
+
+        # 5: Cancelling one caller awaiting cold pool start does not cancel boot for sibling.
+        spawn_count = 0
+
+        class _SlowStartPool(RoboDojoGroupCohortPool):
+            async def start(self) -> None:
+                nonlocal spawn_count
+                spawn_count += 1
+                await asyncio.sleep(0.15)
+                await super().start()
+
+        slow_pool = _SlowStartPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            actor_factory=lambda task, gpu, size, cfg: _ControlledWorker(size),
+        )
+        env_a = RoboDojoRobotUseEnv(
+            {"tasks": ["stack_bowls"], "cohorts_per_gpu": 1, "cohort_size": 2},
+            pool=slow_pool,
+        )
+        env_b = RoboDojoRobotUseEnv(
+            {"tasks": ["stack_bowls"], "cohorts_per_gpu": 1, "cohort_size": 2},
+            pool=slow_pool,
+        )
+        # Share the same start task holder as EnvServer slots do.
+        from rlinf.envs.robot_use.robodojo.env import _SharedPoolEntry
+
+        shared = _SharedPoolEntry(pool=slow_pool, refcount=2)
+        env_a._shared_entry = shared
+        env_b._shared_entry = shared
+        try:
+            t_a = asyncio.create_task(env_a._ensure_pool_started())
+            t_b = asyncio.create_task(env_b._ensure_pool_started())
+            await asyncio.sleep(0.03)
+            t_a.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t_a
+            await t_b
+            assert slow_pool._started is True
+            assert spawn_count == 1
+        finally:
+            await slow_pool.astop()
+
+    asyncio.run(_run())

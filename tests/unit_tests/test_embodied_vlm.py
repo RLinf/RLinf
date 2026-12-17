@@ -887,3 +887,177 @@ def test_open_episode_timeout_cancels_group_and_cancelled_409_does_not_retry():
         assert retry_events == ["close", "reset", "close"]
 
     asyncio.run(_run())
+
+
+def test_vlm_agent_loop_discards_rpc_and_transport_5xx_and_tracks_exact_tokens():
+    """RPCError/TransportError 5xx from HTTPClient must convert to GroupDiscarded,
+    4xx must still propagate, exact prompt_tokens must bound remaining_budget,
+    extra_fields_train must tag is_robodojo, and RoboDojo prompt must instruct
+    returning both arms to their Turn 0 poses.
+    """
+    import asyncio
+    import base64
+
+    from rlinf.agents.embodied.protocol import chat_template_kwargs, system_prompt
+    from rlinf.scheduler.connection.http import RPCError
+    from rlinf.scheduler.transport.errors import TransportError
+    from rlinf.workers.agent.agent_loop import GroupDiscarded, SessionBinding
+
+    rd_prompt = system_prompt("Stack the three bowls together.", embodiment="robodojo")
+    assert "Turn 0" in rd_prompt and "return both arms" in rd_prompt
+
+    png_a = base64.b64encode(b"\x89PNG\r\n\x1a\nframe-A").decode("ascii")
+
+    class _DummyTokenizer:
+        eos_token_id = 2
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            prefix = [99] if add_special_tokens else []
+            return prefix + [ord(ch) for ch in text[:4]]
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            del ids, skip_special_tokens
+            return '```json\n{"tool": "move_to", "arm": "left", "x": 30.0}\n```'
+
+    class _DummyProcessor:
+        tokenizer = _DummyTokenizer()
+
+        def apply_chat_template(self, messages, **_kwargs):
+            return f"PROMPT({len(messages)})"
+
+    def _make_agent(gen_fn, *, embodiment: str = "robodojo", max_seq_length: int = 200):
+        is_rd = embodiment == "robodojo"
+        cams = ("head", "left_wrist", "right_wrist") if is_rd else LIBERO_CAMERAS
+        imgs = [png_a] * len(cams)
+
+        class _EmbDummyTokenizer(_DummyTokenizer):
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                del ids, skip_special_tokens
+                if is_rd:
+                    return '```json\n{"tool": "move_to", "arm": "left", "x": 30.0}\n```'
+                return '```json\n{"tool": "move_to", "x": 30.0}\n```'
+
+        class _EmbDummyProcessor(_DummyProcessor):
+            tokenizer = _EmbDummyTokenizer()
+
+        agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+        agent._cameras = cams
+        agent._reasoning_effort = "medium"
+        agent._template_kwargs = chat_template_kwargs("medium")
+        agent._response_budget = 1000
+        agent._max_seq_length = max_seq_length
+        agent._max_turns = 4
+        agent._max_turn_new_tokens = 128
+        agent._tokens_per_image_estimate = 16
+        agent._processor = _EmbDummyProcessor()
+        agent.tokenizer = _EmbDummyTokenizer()
+        agent.log_warning = lambda _msg: None
+
+        class _NoopClient:
+            async def step(self, action):
+                del action
+                return (
+                    {"state": {}, "image_data": imgs, "feedback": {}},
+                    1.0,
+                    True,
+                    False,
+                    {"done": True, "success": True},
+                )
+
+            async def release(self):
+                pass
+
+            async def close(self):
+                pass
+
+        class _FakeRouter:
+            async def open_episode(self, env_name, spec, *, group_id, group_size):
+                del env_name, spec, group_size
+                return EmbodiedEpisodeSession(
+                    env_name=embodiment,
+                    embodiment=embodiment,
+                    client=_NoopClient(),
+                    initial_obs={
+                        "instruction": "stack bowls",
+                        "state": {},
+                        "image_data": imgs,
+                        "cameras": list(cams),
+                    },
+                    initial_info={"embodiment": embodiment, "cameras": list(cams)},
+                    group_id=group_id,
+                )
+
+        class _Proxy:
+            async def generate_multimodal(self, *args, **kwargs):
+                return await gen_fn(*args, **kwargs)
+
+        agent._env_router = _FakeRouter()
+        agent.session_proxy = _Proxy()
+        return agent
+
+    async def _run():
+        binding = SessionBinding(group_id=1, traj_index=0, session_id="s-0")
+
+        # 1. RPCError 503 -> GroupDiscarded
+        async def _rpc_503(*_a, **_kw):
+            raise RPCError(503, "MediaStoreCapacityError")
+
+        with pytest.raises(GroupDiscarded) as exc_503:
+            await _make_agent(_rpc_503).run_session_trajectory(
+                binding, [], {"env_name": "robodojo"}
+            )
+        assert "generate_http_503" in str(exc_503.value)
+
+        # 2. TransportError (no status) -> GroupDiscarded
+        async def _transport_err(*_a, **_kw):
+            raise TransportError("connection reset by peer")
+
+        with pytest.raises(GroupDiscarded) as exc_tr:
+            await _make_agent(_transport_err).run_session_trajectory(
+                binding, [], {"env_name": "robodojo"}
+            )
+        assert "TransportError" in str(exc_tr.value)
+
+        # 3. RPCError 400 -> propagates (not masked as transient)
+        async def _rpc_400(*_a, **_kw):
+            raise RPCError(400, "bad request")
+
+        with pytest.raises(RPCError):
+            await _make_agent(_rpc_400).run_session_trajectory(
+                binding, [], {"env_name": "robodojo"}
+            )
+
+        # 4. Exact prompt_tokens caps budget against max_seq_length & emits is_robodojo=1.0
+        seen_max_new: list[int] = []
+
+        async def _gen_near_limit(*_a, **kwargs):
+            seen_max_new.append(kwargs["sampling_params"]["max_new_tokens"])
+            return {
+                "output_ids": [10, 11, 2],
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": 197,
+            }
+
+        _, close_fields, reward = await _make_agent(
+            _gen_near_limit, embodiment="robodojo", max_seq_length=200
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        # prompt_tokens (197) + output_ids (3) == 200 == max_seq_length -> stops on Turn 0!
+        assert len(seen_max_new) == 1
+        assert reward == 0.0
+        assert close_fields["extra_fields_train"]["is_robodojo"] == [1.0]
+
+        # 5. Normal completion under budget emits reward=1.0 and is_robodojo=0.0 for libero
+        async def _gen_ok(*_a, **_kw):
+            return {
+                "output_ids": [10, 11, 2],
+                "finish_reason": {"type": "stop"},
+                "prompt_tokens": 50,
+            }
+
+        _, close_fields_lib, reward_lib = await _make_agent(
+            _gen_ok, embodiment="libero", max_seq_length=200
+        ).run_session_trajectory(binding, [], {"env_name": "libero"})
+        assert reward_lib == 1.0
+        assert close_fields_lib["extra_fields_train"]["is_robodojo"] == [0.0]
+
+    asyncio.run(_run())

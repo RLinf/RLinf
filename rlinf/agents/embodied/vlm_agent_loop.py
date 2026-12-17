@@ -40,6 +40,8 @@ from rlinf.agents.embodied.protocol import (
     system_prompt,
 )
 from rlinf.data.multimodal_episode import render_incremental_user_delta
+from rlinf.scheduler.connection.http import RPCError
+from rlinf.scheduler.transport.errors import TransportError
 from rlinf.utils.http_client import HTTPStatusError
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
@@ -116,6 +118,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     _length_penalty_alpha: float = 0.0
     _length_target_tokens: int = 12000
     _length_cap_tokens: int = 60000
+    _max_seq_length: Optional[int] = None
 
     def __init__(
         self,
@@ -158,6 +161,16 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         )
         self._tokens_per_image_estimate = int(
             agentloop_cfg.get("tokens_per_image_estimate", 256)
+        )
+        raw_seq_length = (
+            cfg.get("runner", {}).get("seq_length", None)
+            if cfg.get("runner", None) is not None
+            else None
+        )
+        self._max_seq_length: Optional[int] = (
+            int(raw_seq_length)
+            if raw_seq_length is not None and int(raw_seq_length) > 0
+            else None
         )
 
         embodied_cfg = (
@@ -417,6 +430,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             budget_left_pct: Optional[int] = obs.get("budget_left_pct", 100)
             tool_reply_payload: Optional[dict[str, Any]] = None
             remaining_budget = self._response_budget
+            turn0_prompt_tokens: Optional[int] = None
             last_ended_with_eos = False
             turn_index = 0
             done = bool(obs.get("done", False))
@@ -443,19 +457,24 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     delta_text, turn_index=turn_index
                 )
                 num_turn_images = len(image_data) if image_data else 0
+                obs_tokens_est = (
+                    len(delta_input_ids)
+                    + num_turn_images * self._tokens_per_image_estimate
+                )
                 if turn_index > 0:
-                    obs_tokens = (
-                        len(delta_input_ids)
-                        + num_turn_images * self._tokens_per_image_estimate
-                    )
-                    if obs_tokens >= remaining_budget:
+                    if obs_tokens_est >= remaining_budget:
                         break
-                    remaining_budget -= obs_tokens
+                    remaining_budget -= obs_tokens_est
 
                 if remaining_budget <= 0:
                     break
 
                 turn_max_new_tokens = remaining_budget
+                if turn_index == 0 and self._max_seq_length is not None:
+                    seq_headroom = self._max_seq_length - obs_tokens_est
+                    if seq_headroom <= 0:
+                        break
+                    turn_max_new_tokens = min(turn_max_new_tokens, seq_headroom)
                 if self._max_turn_new_tokens is not None:
                     turn_max_new_tokens = min(
                         turn_max_new_tokens, self._max_turn_new_tokens
@@ -475,6 +494,32 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     )
                 except SessionDiscardedError as exc:
                     raise GroupDiscarded(exc.reason) from exc
+                except RPCError as exc:
+                    if exc.status >= 500:
+                        self.log_warning(
+                            f"Discarding group {binding.group_id} "
+                            f"(traj {binding.traj_index}, turn {turn_index}) after "
+                            f"transient generate RPC HTTP {exc.status}: "
+                            f"{str(exc)[:200]}"
+                        )
+                        raise GroupDiscarded(f"generate_http_{exc.status}") from exc
+                    raise
+                except TransportError as exc:
+                    status = getattr(exc, "status", None)
+                    if status is None or status >= 500:
+                        self.log_warning(
+                            f"Discarding group {binding.group_id} "
+                            f"(traj {binding.traj_index}, turn {turn_index}) after "
+                            f"transient generate transport error (status={status}): "
+                            f"{str(exc)[:200]}"
+                        )
+                        reason = (
+                            f"generate_http_{status}"
+                            if status is not None
+                            else f"generate_transport_error_{type(exc).__name__}"
+                        )
+                        raise GroupDiscarded(reason) from exc
+                    raise
                 except HTTPStatusError as exc:
                     if exc.status >= 500:
                         self.log_warning(
@@ -499,9 +544,33 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 finish_reason = gen_resp.get("finish_reason") or {}
                 kept_lens[turn_index] = len(output_ids)
                 remaining_budget -= len(output_ids)
-                last_ended_with_eos = (
-                    eos_id is not None and bool(output_ids) and output_ids[-1] == eos_id
-                )
+                raw_prompt_tokens = gen_resp.get("prompt_tokens")
+                if (
+                    isinstance(raw_prompt_tokens, (int, float))
+                    and raw_prompt_tokens > 0
+                ):
+                    exact_prompt_tokens = int(raw_prompt_tokens)
+                    if turn0_prompt_tokens is None:
+                        turn0_prompt_tokens = exact_prompt_tokens
+                    exact_total_tokens = exact_prompt_tokens + len(output_ids)
+                    exact_since_turn0 = (
+                        exact_prompt_tokens - turn0_prompt_tokens
+                    ) + len(output_ids)
+                    exact_remaining = self._response_budget - exact_since_turn0
+                    if self._max_seq_length is not None:
+                        exact_remaining = min(
+                            exact_remaining,
+                            self._max_seq_length - exact_total_tokens,
+                        )
+                    remaining_budget = exact_remaining
+                if isinstance(eos_id, (list, tuple, set)):
+                    last_ended_with_eos = bool(output_ids) and output_ids[-1] in eos_id
+                else:
+                    last_ended_with_eos = (
+                        eos_id is not None
+                        and bool(output_ids)
+                        and output_ids[-1] == eos_id
+                    )
 
                 if remaining_budget <= 0 or finish_reason.get("type") == "length":
                     is_end[turn_index] = False
@@ -641,11 +710,15 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
         gen_tokens = sum(int(v) for v in kept_lens.values())
         close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}
+        is_robodojo = (
+            1.0 if str(episode_embodiment).strip().lower() == "robodojo" else 0.0
+        )
         extra_fields_train: dict[str, list[float]] = {
             "episode_success": [1.0 if episode_success else 0.0],
             "gen_tokens": [float(gen_tokens)],
             "query_turns": [float(query_turns)],
             "format_errors": [float(format_errors)],
+            "is_robodojo": [is_robodojo],
         }
         if episode_success:
             reward = compute_length_penalized_success_reward(

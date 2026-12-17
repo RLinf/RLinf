@@ -41,6 +41,7 @@ cluster:
 
 runner:
   experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
+  max_ckpt_to_keep: -1
   logger:
     experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
 
@@ -50,12 +51,16 @@ data:
 
 rollout_buffer:
   max_inflight_groups: 40
-  max_buffered_groups: 64
+  # Keep >= rollout_batch_size (32) + max_inflight_groups (40) + headroom so
+  # inflight RoboDojo groups never trigger buffer_full admission stalls below 32.
+  max_buffered_groups: 88
 
 session_server:
   num_servers: 3
   payload_shards: 2
   max_pending_payload_bytes: 42949672960
+  # 32 GiB per SessionServer (3.2 TB host RAM) to hold 3-cam RoboDojo turns without 503s.
+  max_media_store_bytes: 34359738368
 
 agentloop:
   env_request_timeout_s: 1800.0
@@ -78,7 +83,8 @@ envs:
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
-    egl_device_ids: [4, 5, 6]
+    # LIBERO renders via MUJOCO_GL=osmesa on CPU so rollout GPUs 4-6 stay dedicated to SGLang.
+    egl_device_ids: null
     python_interpreter_path: null
 
   robodojo:
@@ -111,21 +117,25 @@ envs:
     assets_path: null
     source_root: null
     python_interpreter_path: null
-    png_compress_level: 0
+    # Fast level-1 zlib across 8 worker threads cuts 3-cam PNG payload/spill by 5-8x.
+    png_compress_level: 1
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
     # Keep random=False for identical-initial-state GRPO across cohort slots.
+    # Use layout_set=1 for training so layout_set=0 stays clean for benchmark eval.
     eager_reset: False
     task_config:
       env_cfg_type: "arx_x5"
+      layout_set: 1
       headless: True
       random: False
       use_fabric: True
       slim_physx: True
       use_batched_ik: True
       lazy_planner: True
-      max_episode_steps: 400
+      # null = use each task's native step_lim (200..1400) so multi-object tasks aren't truncated.
+      max_episode_steps: null
 
 rollout:
   tensor_parallel_size: 1
