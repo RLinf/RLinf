@@ -52,6 +52,7 @@ import sys
 import threading
 import time
 from collections import defaultdict
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Optional
 
@@ -102,9 +103,9 @@ from rlinf.scheduler import (  # noqa: E402
     Channel,
     Cluster,
     NodePlacementStrategy,
+    PeerCommunicationError,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY  # noqa: E402
-from rlinf.scheduler.collective import PeerCommunicationError  # noqa: E402
 from rlinf.utils.http_client import no_proxy_env  # noqa: E402
 from rlinf.workers.agent.agent_loop import (  # noqa: E402
     AgentLoopOutput,
@@ -1120,7 +1121,7 @@ class TestHttpSessionProxyRetry:
             self._error = error
             self._response = response
 
-        async def async_post(self, path, body, timeout_s=None):
+        async def post(self, path, body=None, *, timeout_s=None):
             self.calls += 1
             if self.calls <= self._failures:
                 raise self._error
@@ -2592,16 +2593,11 @@ class TestStartupFailure:
                 exited = asyncio.Event()
                 if mode == "http":
 
-                    class _FakeHttpServer:
-                        should_exit = False
-
-                    fake_http = _FakeHttpServer()
-                    srv._http_server = fake_http
-
                     async def _fake_http_loop():
-                        while not fake_http.should_exit:
-                            await asyncio.sleep(0.01)
-                        exited.set()
+                        try:
+                            await asyncio.Event().wait()
+                        finally:
+                            exited.set()
 
                     srv._http_server_task = asyncio.create_task(_fake_http_loop())
                 else:
@@ -2625,14 +2621,26 @@ class TestStartupFailure:
             asyncio.run(scenario())
 
     def test_http_startup_failure_clears_http_server_task(self):
-        """If HTTP readiness fails in _start_http_server(), the failed task is
-        cleaned up so stop() does not re-raise and serve() is not wedged."""
+        """If HTTP startup fails in _start_http_server(), state is cleaned up
+        so stop() does not re-raise and serve() is not wedged."""
+        closed = False
+
+        class _BoomHttpServer:
+            port = 0
+
+            async def start(self):
+                raise OSError("address already in use")
+
+            async def close(self):
+                nonlocal closed
+                closed = True
+
         server = SessionServerWorker.__new__(SessionServerWorker)
         server._server_index = 0
         server.task_type = "agentic"
         server._host = "127.0.0.1"
         server._port = 1
-        server._http_server = SimpleNamespace(started=False)
+        server._http_server = _BoomHttpServer()
         server._http_server_task = None
         server._channel_server_task = None
         server._stopping = False
@@ -2640,16 +2648,13 @@ class TestStartupFailure:
         server._serve_error = None
         server._fatal_error = None
 
-        async def _boom_serve():
-            raise SystemExit(1)
-
-        server._http_server.serve = _boom_serve
-
         async def scenario():
-            with pytest.raises(RuntimeError, match="stopped serving before accepting"):
+            with pytest.raises(RuntimeError, match="failed to start"):
                 await server._start_http_server()
+            assert server._http_server is None
             assert server._http_server_task is None
             assert isinstance(server._serve_error, RuntimeError)
+            assert closed is True
 
         asyncio.run(scenario())
 
@@ -3298,6 +3303,7 @@ from rlinf.workers.rollout.session_server import (
     SessionServerGroup,
     SessionServerWorker,
 )
+from rlinf.workers.rollout.session_server.http_server import build_http_server
 from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
@@ -3306,6 +3312,7 @@ from rlinf.workers.rollout.session_server.payload import (
 assert SessionServerWorker.create_group.__name__ == "create_group"
 assert AgenticEntry.__name__ == "AgenticEntry"
 assert SessionDiscardedError("x").reason == "x"
+assert build_http_server.__name__ == "build_http_server"
 """
     proc = subprocess.run(
         [sys.executable, "-c", code],
@@ -3786,12 +3793,14 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         runner = runner_cls.__new__(runner_cls)
         runner._session_stopped = False
+        runner._env_stopped = False
         runner._session_serve_handles = []
         runner.logger = SimpleNamespace(warning=lambda msg: None)
         runner.env = SimpleNamespace(
             close_session_proxy=lambda: (
                 events.append("env.close_session_proxy") or _Done()
-            )
+            ),
+            shutdown=lambda: events.append("env.shutdown"),
         )
         runner.session_server = SimpleNamespace(
             stop=lambda: events.append("session_server.stop") or _Fail()
@@ -3818,6 +3827,7 @@ def test_session_server_and_runners_isolate_teardown_errors():
 
         assert "session_router.stop" in events
         assert "rollout.stop" in events
+        assert "env.shutdown" in events
         assert "metric_logger.finish" in events
 
 
@@ -4803,6 +4813,9 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             events.append(("env.close_session_proxy",))
             return _Done()
 
+        def shutdown(self):
+            events.append(("env.shutdown",))
+
     logged: list[dict] = []
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
     runner.cfg = OmegaConf.create({"runner": {"only_eval": False}})
@@ -4817,6 +4830,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner._rollout_data_worker = runner.session_server
     runner._session_rollout_offload = True
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._log_stopped = False
     runner._session_serve_handles = []
     runner.env = _Env()
@@ -4921,6 +4935,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
         ("session_server.stop",),
         ("session_router.stop",),
         ("rollout.stop",),
+        ("env.shutdown",),
         ("log.finish",),
         ("log_queue.put", None),
         ("log.finish",),
@@ -5027,6 +5042,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         worker_group_name="Env",
         init_worker=lambda: _Done(),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: early_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="rollout init boom"):
         runner.init_workers()
@@ -5034,6 +5050,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5044,6 +5061,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.session_req_channel = object()
     eval_runner.session_resp_channel = object()
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(finish=lambda: None)
@@ -5068,6 +5086,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     eval_runner.env = SimpleNamespace(
         init_worker=lambda: _Fail("env init boom"),
         close_session_proxy=_forbid_close_proxy,
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     with pytest.raises(RuntimeError, match="env init boom"):
         eval_runner.init_workers()
@@ -5076,6 +5095,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert eval_runner._session_stopped is True
 
@@ -5120,6 +5140,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
     # and tears down session server, router, rollout, and log worker once.
     teardown_events: list[str] = []
     runner._session_stopped = False
+    runner._env_stopped = False
     runner._session_serve_handles = []
     runner.rollout = SimpleNamespace(
         worker_group_name="Rollout",
@@ -5152,6 +5173,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         close_session_proxy=lambda: (
             teardown_events.append("env.close_session_proxy") or _Done()
         ),
+        shutdown=lambda: teardown_events.append("env.shutdown"),
     )
     runner.actor = SimpleNamespace(
         worker_group_name="Actor",
@@ -5165,6 +5187,7 @@ def test_embodied_runner_skips_unused_env_rollout_channels_for_session_server(
         "serve.wait",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
     ]
     assert runner._session_stopped is True
     assert runner._log_stopped is True
@@ -5199,6 +5222,95 @@ def test_http_server_has_no_embodied_pickle_routes_and_embodied_rejects_http():
     worker._embodied_entry = object()
     with pytest.raises(ValueError, match="transport='channel'"):
         asyncio.run(worker.serve())
+
+
+def test_session_http_server_and_proxy_auto_upgrade_and_410():
+    """SessionServer HTTPServer serves plain JSON and auto-upgrades HttpSessionProxy."""
+    from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpResponse
+    from rlinf.workers.rollout.session_server.http_server import build_http_server
+    from rlinf.workers.rollout.session_server.proxy import SessionDiscardedError
+
+    class _StubEntry:
+        def __init__(self):
+            self.calls: list[tuple[str, Any]] = []
+
+        async def create_session(self, body):
+            self.calls.append(("create", body))
+            return AgenticHttpResponse(200, {"session_id": "sess-42"})
+
+        async def generate(self, sid, body):
+            self.calls.append(("generate", (sid, body)))
+            if sid == "gone":
+                return AgenticHttpResponse(410, {"error": "group discarded"})
+            return AgenticHttpResponse(
+                200, {"output_ids": [10, 11], "logprobs": [-0.1, -0.2]}
+            )
+
+        async def chat_completions(self, sid, body):
+            return AgenticHttpResponse(200, {"id": f"chat-{sid}", "choices": []})
+
+        async def close_session(self, sid, body):
+            self.calls.append(("close", (sid, body)))
+            return AgenticHttpResponse(200, {"status": "closed"})
+
+        async def reward(self, sid, body):
+            self.calls.append(("reward", (sid, body)))
+            return AgenticHttpResponse(200, {"group_complete": True})
+
+        async def abort(self, group_id, body):
+            self.calls.append(("abort", (group_id, body)))
+            return AgenticHttpResponse(200, {"status": "aborted"})
+
+    async def _run():
+        entry = _StubEntry()
+        server = build_http_server(
+            entry,
+            server_index=3,
+            host="127.0.0.1",
+            port=0,
+            keep_alive_s=60,
+        )
+        await server.start()
+        proxy = HttpSessionProxy(
+            [
+                SessionEndpointSpec(
+                    rank=0,
+                    node_rank=0,
+                    transport="http",
+                    http_url=server.url,
+                )
+            ]
+        )
+        try:
+            # Plain external HTTP JSON works on the same server.
+            async with aiohttp.ClientSession() as raw_client:
+                async with raw_client.get(f"{server.url}/health") as resp:
+                    assert resp.status == 200
+                    health = await resp.json()
+                    assert health == {"status": "healthy", "server_index": 3}
+
+            # HttpSessionProxy auto-upgrades to Connection across templated paths.
+            sid = await proxy.create_session(
+                group_id=7, traj_index=0, group_size=2, task_name="demo"
+            )
+            assert sid == "sess-42"
+            assert proxy._clients[0].transport == "connection"
+
+            gen = await proxy.generate(group_id=7, session_id=sid, input_ids=[1, 2, 3])
+            assert gen["output_ids"] == [10, 11]
+
+            with pytest.raises(SessionDiscardedError, match="group discarded"):
+                await proxy.generate(group_id=7, session_id="gone", input_ids=[1])
+
+            await proxy.close(group_id=7, session_id=sid, kept_lens={0: 2})
+            assert await proxy.reward(group_id=7, session_id=sid, reward=1.0) is True
+            await proxy.abort(group_id=7, reason="timeout")
+            assert ("abort", (7, {"reason": "timeout"})) in entry.calls
+        finally:
+            await proxy.aclose()
+            await server.close()
+
+    asyncio.run(_run())
 
 
 def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
@@ -5356,6 +5468,7 @@ def test_channel_session_proxy_bounded_keys_stale_reply_and_resp_put_failure():
         worker._stopping = False
         worker._fatal_error = None
         worker._http_server = None
+        worker._http_server_task = None
         worker._channel_server_task = None
         worker._resp_channel = failing_resp
         worker._embodied_entry = SimpleNamespace(
@@ -5503,12 +5616,14 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
     eval_runner.env = SimpleNamespace(
         close_session_proxy=lambda: (
             eval_events.append("env.close_session_proxy") or _Done()
-        )
+        ),
+        shutdown=lambda: eval_events.append("env.shutdown"),
     )
     eval_runner.session_server = _rec("session_server.stop")
     eval_runner.session_router = _rec("session_router.stop")
     eval_runner.rollout = _rec("rollout.stop")
     eval_runner._session_stopped = False
+    eval_runner._env_stopped = False
     eval_runner._session_serve_handles = []
     eval_runner.logger = SimpleNamespace(warning=lambda msg: None)
     eval_runner.metric_logger = SimpleNamespace(
@@ -5542,6 +5657,7 @@ def test_embodied_session_server_stop_drains_inflight_and_eval_runner_shutdown()
         "session_server.stop",
         "session_router.stop",
         "rollout.stop",
+        "env.shutdown",
         "log.finish",
         "log.finish",
     ]
@@ -5726,10 +5842,16 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
             await worker.serve(actor_channel=_MemoryChannel())
         assert worker._payload_writer is None
 
-        fake_http = SimpleNamespace(should_exit=False)
-        worker._http_server = fake_http
+        closed_http = False
+
+        class _StubHttpServer:
+            async def close(self):
+                nonlocal closed_http
+                closed_http = True
+
+        worker._http_server = _StubHttpServer()
         await worker.stop()
-        assert fake_http.should_exit is True
+        assert closed_http is True
         assert worker._http_server is None
 
         # Retryable 503 releases the response context before sleeping.
@@ -6605,6 +6727,13 @@ def test_session_server_topk_logprobs_extraction_and_config():
         None,
     )
     assert extract_topk_logprobs({}, [], topk=2) == (None, [], [])
+    assert extract_topk_logprobs({"output_token_logprobs": []}, [], 2) == ([], [], [])
+    with pytest.raises(ValueError, match="got 1, expected 0"):
+        extract_topk_logprobs({"output_token_logprobs": [(-0.1, 99)]}, [], 0)
+    with pytest.raises(ValueError, match="output_token_logprobs.*dict"):
+        extract_topk_logprobs({"output_token_logprobs": {}}, [], 0)
+    with pytest.raises(ValueError, match="output_token_logprobs"):
+        extract_topk_logprobs(meta_tuple, [9, 7], topk=2)
 
     # Missing, short, or malformed entries raise ValueError.
     with pytest.raises(ValueError, match="output_top_logprobs"):
@@ -6615,6 +6744,15 @@ def test_session_server_topk_logprobs_extraction_and_config():
         extract_topk_logprobs(
             {"output_top_logprobs": [[(None, 7), (-1.0, 2)]]}, [7], topk=2
         )
+
+    for invalid in (float("nan"), float("inf"), float("-inf"), 0.2, -1e100):
+        with pytest.raises(ValueError, match="output_top_logprobs"):
+            extract_topk_logprobs({"output_top_logprobs": [[(invalid, 7)]]}, [7], 1)
+    with pytest.raises(ValueError, match="output_top_logprobs"):
+        extract_topk_logprobs({"output_top_logprobs": [[(-0.2, 7)]]}, [], 1)
+    # Masked top-K alternatives can legitimately have zero probability.
+    masked = {"output_top_logprobs": [[(-0.1, 7), (float("-inf"), 8)]]}
+    assert extract_topk_logprobs(masked, [7], 2)[2] == [[-0.1, float("-inf")]]
 
     # Byte accounting includes topk_ids and topk_logprobs.
     base_part = PayloadPart(
@@ -7091,6 +7229,8 @@ class TestMultimodalSessionServer:
         detokenize: bool = True,
         verify_assembly: bool = False,
         max_media_store_bytes: Optional[int] = 8 * 1024**3,
+        model=None,
+        reports=None,
     ):
         cfg = OmegaConf.create(
             {
@@ -7100,6 +7240,7 @@ class TestMultimodalSessionServer:
                     "return_logprobs": True,
                     "detokenize": detokenize,
                     "router": {"max_idle_secs": 600.0},
+                    "model": model,
                 },
                 "session_server": {
                     "per_task": {},
@@ -7158,7 +7299,8 @@ class TestMultimodalSessionServer:
 
         class _FakeChannel:
             def put(self, item, async_op=True):
-                del item, async_op
+                if reports is not None:
+                    reports.append(item)
 
                 class _Work:
                     async def async_wait(self):
@@ -7565,6 +7707,104 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_cap_and_detok())
 
+    def test_visual_placeholder_ids_from_hub_cache(self, tmp_path, monkeypatch):
+        from huggingface_hub import constants
+
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
+        )
+
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        repo = tmp_path / "models--rlinf--tiny-qwen"
+        revision = "a" * 40
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(revision)
+        config = repo / "snapshots" / revision / "config.json"
+        config.parent.mkdir(parents=True)
+        model = "rlinf/tiny-qwen"
+        assert not _visual_placeholder_ids(model)
+        config.write_text(json.dumps({"image_token_id": 77, "video_token_id": 78}))
+        assert _visual_placeholder_ids(model) == {77, 78}
+        config.write_text("{")
+        with pytest.raises(json.JSONDecodeError):
+            _visual_placeholder_ids(model)
+
+    def test_visual_placeholder_ids_without_checkpoint(self, tmp_path):
+        from rlinf.workers.rollout.session_server.agentic_entry import (
+            _visual_placeholder_ids,
+        )
+
+        assert not _visual_placeholder_ids(None)
+        assert not _visual_placeholder_ids(str(tmp_path / "missing"))
+        (tmp_path / "config.json").write_text('{"image_token_id": null}')
+        assert not _visual_placeholder_ids(str(tmp_path))
+
+    @pytest.mark.parametrize("bad_turn", [0, 1])
+    def test_generated_image_pad_discards_only_its_group(self, tmp_path, bad_turn):
+        from rlinf.data.schema.reasoning_results import DiscardedGroup
+
+        (tmp_path / "config.json").write_text(json.dumps({"image_token_id": 77}))
+        reports = []
+
+        class Router:
+            token = 11
+
+            async def async_post(self, path, body, **kwargs):
+                return {
+                    "output_ids": [self.token],
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": [(-0.1, self.token)],
+                    },
+                }
+
+        router = Router()
+        entry, parts = self._make_entry(
+            router_client=router,
+            model={"model_type": "qwen2_5_vl", "model_path": str(tmp_path)},
+            detokenize=False,
+            reports=reports,
+        )
+        image = {"text": "image", "input_ids": [77], "image_data": [_mm_b64(_MM_PNG_A)]}
+        followup = {"text": "again", "input_ids": [13]}
+
+        async def run():
+            async def open_session(group_id):
+                resp = await entry.create_session(
+                    {
+                        "group_id": group_id,
+                        "traj_index": 0,
+                        "group_size": 1,
+                        "task_name": "t",
+                    }
+                )
+                return resp.content["session_id"]
+
+            sid = await open_session(1)
+            if bad_turn:
+                assert (await entry.generate(sid, image)).status_code == 200
+            router.token = 77
+            failed = await entry.generate(sid, followup if bad_turn else image)
+            assert failed.status_code == 410
+            assert "77" in failed.content["error"]
+            assert len(parts) == bad_turn
+            assert entry.multimodal_storage_bytes() == (0, 0)
+            assert (await entry.generate(sid, followup)).status_code == 410
+            assert len(reports) == 1 and isinstance(reports[0], DiscardedGroup)
+            assert reports[0].group_id == 1
+
+            router.token = 11
+            assert (
+                await entry.generate(await open_session(2), image)
+            ).status_code == 200
+            assert parts[-1].output_ids == [11]
+            # A plain token-ID request has no image features to overwrite.
+            router.token = 77
+            text = await entry.generate(await open_session(3), {"input_ids": [1]})
+            assert text.status_code == 200
+
+        asyncio.run(run())
+
     def test_void_keeps_inflight_sibling_media_and_logprob_mismatch_fails_fast(self):
         release_turn = asyncio.Event()
         entered_forward = asyncio.Event()
@@ -7618,7 +7858,9 @@ class TestMultimodalSessionServer:
 
         asyncio.run(_run_void())
 
-        class _MissingLogprobsRouter:
+        class _InvalidLogprobsRouter:
+            scores = [(-0.1, 11)]
+
             async def async_post(self, path, body, headers=None, timeout_s=None):
                 del path, body, headers, timeout_s
                 return {
@@ -7627,12 +7869,13 @@ class TestMultimodalSessionServer:
                     "meta_info": {
                         "finish_reason": {"type": "stop"},
                         "weight_version": 2,
-                        "output_token_logprobs": [(-0.1, 11)],
+                        "output_token_logprobs": self.scores,
                     },
                 }
 
-        entry2, _ = self._make_entry(
-            router_client=_MissingLogprobsRouter(), group_size=1, use_media_urls=False
+        router = _InvalidLogprobsRouter()
+        entry2, parts = self._make_entry(
+            router_client=router, group_size=1, use_media_urls=False
         )
 
         async def _run_bad_lp():
@@ -7644,14 +7887,80 @@ class TestMultimodalSessionServer:
             resp = await entry2.generate(sid, {"text": "U0"})
             assert resp.status_code == 500
             assert "output_token_logprobs" in resp.content["error"]
+            assert "got 1, expected 2" in resp.content["error"]
+            router.scores = [(0.0, 12), (-0.3, 11)]
+            resp = await entry2.generate(sid, {"text": "U0"})
+            assert resp.status_code == 500
+            assert "output_token_logprobs" in resp.content["error"]
+            assert not parts
+            router.scores = [(0.0, 11), (-0.3, 12)]
+            assert (await entry2.generate(sid, {"text": "U0"})).status_code == 200
+            assert parts[0].logprobs == [0.0, -0.3]
 
         asyncio.run(_run_bad_lp())
 
+    @pytest.mark.parametrize(
+        "output_ids, scores, prompt_tokens",
+        [
+            ([11], [(float("nan"), 11)], 1),
+            ([11], [{"logprob": float("inf"), "token_id": 11}], 1),
+            ([11], [float("-inf")], 1),
+            ([11], [(0.2, 11)], 1),
+            ([11], [(-1e100, 11)], 1),
+            ([11], [(False, 11)], 1),
+            ([11], [(-0.1, 11.0)], 1),
+            (["11"], [(-0.1, "11")], 1),
+            ([], [(-0.1, 11)], 1),
+            ([11], [-0.1], "bad"),
+            ([11], [-0.1], -1),
+        ],
+    )
+    def test_invalid_sample_does_not_commit_image_turn(
+        self, output_ids, scores, prompt_tokens
+    ):
+        replies = iter([(output_ids, scores, prompt_tokens), ([11], [(-0.1, 11)], "1")])
+
+        class Router:
+            async def async_post(self, path, body, **kwargs):
+                assert body["input_ids"] == [7]
+                ids, logprobs, count = next(replies)
+                return {
+                    "output_ids": ids,
+                    "meta_info": {
+                        "weight_version": 1,
+                        "output_token_logprobs": logprobs,
+                        "prompt_tokens": count,
+                    },
+                }
+
+        async def run():
+            entry, parts = self._make_entry(router_client=Router(), detokenize=False)
+            session = await entry.create_session(
+                {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+            sid = session.content["session_id"]
+            request = {
+                "text": "A",
+                "input_ids": [7],
+                "image_data": [_mm_b64(_MM_PNG_A)],
+            }
+            assert (await entry.generate(sid, request)).status_code == 500
+            assert not parts
+            assert entry.multimodal_storage_bytes() == (0, 0)
+
+            assert (await entry.generate(sid, request)).status_code == 200
+            assert len(parts) == 1 and parts[0].turn_index == 0
+            assert parts[0].prompt_tokens == 1
+
+        asyncio.run(run())
+
     def test_fastapi_media_route_and_proxy_generate_multimodal(self):
-        pytest.importorskip("fastapi")
-        from fastapi.testclient import TestClient
+        import aiohttp
 
         from rlinf.workers.rollout.session_server.http_server import build_http_server
+        from rlinf.workers.rollout.session_server.media_store import (
+            decode_and_hash_images,
+        )
         from rlinf.workers.rollout.session_server.proxy import (
             HttpSessionProxy,
             SessionEndpointSpec,
@@ -7670,10 +7979,6 @@ class TestMultimodalSessionServer:
                     },
                 }
 
-        from rlinf.workers.rollout.session_server.media_store import (
-            decode_and_hash_images,
-        )
-
         entry, _ = self._make_entry(router_client=_DummyRouter(), group_size=1)
         dig = _mm_sha256(_MM_PNG_A)
         entry._media_store.commit_prepared(
@@ -7684,51 +7989,65 @@ class TestMultimodalSessionServer:
         server = build_http_server(
             entry, server_index=0, host="127.0.0.1", port=0, keep_alive_s=5
         )
-        with TestClient(server.config.app) as client:
-            ok = client.get(f"/media/{dig}")
-            assert ok.status_code == 200
-            assert ok.content == _MM_PNG_A
-            assert ok.headers["content-type"].startswith("image/png")
-            assert ok.headers["connection"] == "close"
-            assert client.get(f"/media/{'0' * 64}").status_code == 404
 
-        # HttpSessionProxy.generate_multimodal posts expected JSON payload.
         sent = []
-        proxy = HttpSessionProxy(
-            [
-                SessionEndpointSpec(
-                    rank=0,
-                    node_rank=0,
-                    transport="http",
-                    http_url="http://127.0.0.1:8030",
+        orig_generate = entry.generate
+
+        async def _capture_generate(sid, body):
+            sent.append((f"/sessions/{sid}/generate", dict(body)))
+            return entry._json_response({"output_ids": [7], "text": "ok"})
+
+        entry.generate = _capture_generate
+
+        async def _run() -> None:
+            async with server:
+                async with aiohttp.ClientSession() as client:
+                    async with client.get(f"{server.url}/media/{dig}") as ok:
+                        assert ok.status == 200
+                        assert await ok.read() == _MM_PNG_A
+                        assert ok.headers["content-type"].startswith("image/png")
+                        assert ok.headers["connection"].lower() == "close"
+                    async with client.get(f"{server.url}/media/{'0' * 64}") as miss:
+                        assert miss.status == 404
+
+                proxy = HttpSessionProxy(
+                    [
+                        SessionEndpointSpec(
+                            rank=0,
+                            node_rank=0,
+                            transport="http",
+                            http_url=server.url,
+                        )
+                    ]
                 )
-            ]
-        )
+                try:
+                    res = await proxy.generate_multimodal(
+                        1,
+                        "sid-1",
+                        text="prompt",
+                        image_data=[_mm_b64(_MM_PNG_A)],
+                        input_ids=[1, 2],
+                        sampling_params={"max_new_tokens": 4},
+                    )
+                    assert res["logprobs"] is None
+                    assert sent == [
+                        (
+                            "/sessions/sid-1/generate",
+                            {
+                                "text": "prompt",
+                                "image_data": [_mm_b64(_MM_PNG_A)],
+                                "sampling_params": {"max_new_tokens": 4},
+                                "input_ids": [1, 2],
+                            },
+                        )
+                    ]
+                finally:
+                    await proxy.aclose()
 
-        class _FakeHttpClient:
-            async def async_post(self, path, body, timeout_s=None):
-                sent.append((path, dict(body), timeout_s))
-                return {"output_ids": [7], "text": "ok"}
-
-        proxy._clients[0] = _FakeHttpClient()
-        res = asyncio.run(
-            proxy.generate_multimodal(
-                1,
-                "sid-1",
-                text="prompt",
-                image_data=[_mm_b64(_MM_PNG_A)],
-                input_ids=[1, 2],
-                sampling_params={"max_new_tokens": 4},
-            )
-        )
-        assert res["logprobs"] is None
-        assert sent[0][0] == "/sessions/sid-1/generate"
-        assert sent[0][1] == {
-            "text": "prompt",
-            "image_data": [_mm_b64(_MM_PNG_A)],
-            "sampling_params": {"max_new_tokens": 4},
-            "input_ids": [1, 2],
-        }
+        try:
+            asyncio.run(_run())
+        finally:
+            entry.generate = orig_generate
 
     def test_assemble_group_payload_multimodal_trajectory(self):
         class _FakeProcessor:
@@ -8044,6 +8363,7 @@ class TestMultimodalSessionServer:
 
         class _ExpandingProcessor:
             image_token_id = img_tok
+            image_processor = SimpleNamespace(merge_size=2)
 
             def __init__(self, *, drift_char: str | None = None):
                 self._drift_char = drift_char
@@ -8080,7 +8400,7 @@ class TestMultimodalSessionServer:
                         (len(images), 3), dtype=torch.float32
                     )
                     out["image_grid_thw"] = torch.tensor(
-                        [[1, 2, 2]] * len(images), dtype=torch.long
+                        [[1, 2, 6]] * len(images), dtype=torch.long
                     )
                 return out
 
@@ -8152,6 +8472,8 @@ class TestMultimodalSessionServer:
         ]
         assert res.prompt_lengths == [5]
         assert res.response_lengths == [5]
+        assert res.response_mask == [[False] * 5 + [True, True, False, False, True]]
+        assert res.rollout_logprobs == [[-0.1, -0.2, 0.0, 0.0, -0.3]]
         assert res.multi_modal_inputs[0]["mm_token_type_ids"].tolist() == [
             0,
             1,
@@ -8196,6 +8518,71 @@ class TestMultimodalSessionServer:
         assert not factory_called
         assert res_no_img.input_ids == [[10, 20, 30, 40]]
         assert res_no_img.multi_modal_inputs is None
+
+        def assemble_image_turn(turn, processor):
+            return assemble_group_payload(
+                GroupPayload(group_id=11, parts=[turn, _finalize(11, {0: 2})]),
+                return_logprobs=True,
+                processor=processor,
+            )
+
+        for width in (0, 2, 3):
+            bad_turn = replace(t0, input_ids=[ord("A"), *([img_tok] * width), ord("B")])
+            with pytest.raises(ValueError, match="placeholder"):
+                assemble_image_turn(bad_turn, _ExpandingProcessor())
+
+        # Keep the total token count unchanged but put the middle text in the wrong place.
+        class _WrongImageWidths(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["image_grid_thw"] = torch.tensor([[1, 2, 4], [1, 2, 8]])
+                return result
+
+        two_images = replace(
+            t0,
+            input_ids=[ord("A"), img_tok, ord("B"), img_tok, ord("C")],
+            delta_text="A@B@C",
+            image_data=[img0, img0],
+            prompt_tokens=9,
+        )
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(two_images, _WrongImageWidths())
+
+        bad_grid = _ExpandingProcessor()
+        bad_grid.image_processor = SimpleNamespace(merge_size=1)
+        with pytest.raises(ValueError, match="image_grid_thw"):
+            assemble_image_turn(t0, bad_grid)
+
+        class _ShiftedImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                result["mm_token_type_ids"] = result["mm_token_type_ids"].roll(
+                    1, dims=1
+                )
+                return result
+
+        with pytest.raises(ValueError, match="mm_token_type_ids"):
+            assemble_image_turn(t0, _ShiftedImageTypes())
+
+        # A missing image mask must not be filled with text zeros across turns.
+        class _MissingImageTypes(_ExpandingProcessor):
+            def __call__(self, **kwargs):
+                result = super().__call__(**kwargs)
+                if kwargs["text"] == ["B@A"]:
+                    del result["mm_token_type_ids"]
+                return result
+
+        missing = replace(t0, input_ids=[ord("B"), img_tok, ord("A")], delta_text="B@A")
+        for first, second in ((t0, missing), (missing, t0)):
+            parts = [first, replace(second, turn_index=1, prompt_tokens=12)]
+            with pytest.raises(ValueError, match="mm_token_type_ids"):
+                assemble_group_payload(
+                    GroupPayload(
+                        group_id=11, parts=[*parts, _finalize(11, {0: 2, 1: 2})]
+                    ),
+                    return_logprobs=True,
+                    processor=_MissingImageTypes(),
+                )
 
         # 3. Equal-length text tokenization drift on an image turn fails fast even
         # when total expanded length still matches prompt_tokens.
