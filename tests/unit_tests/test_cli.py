@@ -1354,6 +1354,139 @@ def test_all_ci_workflow_install_commands_resolve_cleanly():
     assert checked >= 89
 
 
+ROCM_TORCH = "2.12.0+rocm7.15.0a20260720"
+
+
+def _add_dist(site: Path, name: str, version: str, package: str | None = None):
+    dist_info = site / f"{name}-{version}.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
+    )
+    if package:
+        (site / package).mkdir()
+        (site / package / "__init__.py").write_text("", encoding="utf-8")
+
+
+def _amd_megatron_image(root: Path, torch=ROCM_TORCH, engine=None, later_torch=None):
+    """A venv laid out like rocm/primus' /opt/venv, with metadata-only packages.
+
+    ``later_torch`` installs a second torch, with the ROCm TE, in a directory
+    that a .pth file appends after the venv's own site-packages.
+    """
+    venv.create(root, with_pip=False, symlinks=True)
+    site = Path(
+        subprocess.run(
+            [
+                str(root / "bin" / "python"),
+                "-c",
+                "import sysconfig; print(sysconfig.get_paths()['purelib'])",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    )
+    _add_dist(site, "torch", torch, package="torch")
+    te_site = site
+    if later_torch:
+        te_site = root / "later-site"
+        _add_dist(te_site, "torch", later_torch, package="torch")
+        (site / "later.pth").write_text(f"{te_site}\n", encoding="utf-8")
+    _add_dist(te_site, "transformer_engine_rocm_torch", "2.15.0.dev0")
+    if engine:
+        _add_dist(site, *engine)
+    return site
+
+
+def _amd_agentic_env(image: Path) -> dict[str, str]:
+    env = {
+        k: v for k, v in os.environ.items() if k not in ("VIRTUAL_ENV", "PYTHONPATH")
+    }
+    env["PATH"] = f"{image / 'bin'}{os.pathsep}{env['PATH']}"
+    return env
+
+
+@pytest.mark.parametrize(
+    "image_kwargs, args",
+    [
+        ({}, []),
+        ({}, ["--sglang", "0.5.22"]),
+        ({}, ["--engine", "vllm", "--vllm", "0.23.0"]),
+        (
+            {"engine": ("sglang", "0.5.22")},
+            ["--sglang", "0.5.22", "--torch", "2.12.0", "--rocm", "7.15"],
+        ),
+        ({"torch": ROCM_TORCH, "later_torch": "2.12.0+cpu"}, []),
+    ],
+)
+def test_install_amd_agentic_reuses_image_on_mcore018(tmp_path, image_kwargs, args):
+    image = tmp_path / "image"
+    site = _amd_megatron_image(image, **image_kwargs)
+    script = (
+        'source "$1"; shift; parse_args "$@"; validate_engine; '
+        "apply_agentic_torch_default; configure_platform; "
+        'engine_uses_mcore018_stack && echo "MCORE018=1"; '
+        'echo "SITE=$PLATFORM_IMAGE_SITE TORCH=$TORCH_VERSION"'
+    )
+    proc = subprocess.run(
+        ["bash", "-c", script, "_", str(REPO_ROOT / "requirements/install.sh")]
+        + ["agentic", "--platform", "amd", "--venv", str(tmp_path / "venv"), *args],
+        cwd=tmp_path,
+        env=_amd_agentic_env(image),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "MCORE018=1" in proc.stdout
+    assert f"SITE={os.path.realpath(site)} TORCH=2.12.0" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "image_kwargs, args, error",
+    [
+        ({}, ["--sglang", "0.5.4"], "not a supported agentic engine version"),
+        ({}, ["--sglang", "99.99.99"], "not a supported agentic engine version"),
+        (
+            {},
+            ["--engine", "vllm", "--vllm", "0.8.5"],
+            "not a supported agentic engine version",
+        ),
+        (
+            {"engine": ("sglang", "0.5.12.post1")},
+            ["--sglang", "0.5.22"],
+            "the image has sglang 0.5.12.post1, not the requested 0.5.22",
+        ),
+        ({}, ["--torch", "2.8.0"], "--torch 2.8.0 conflicts"),
+        ({}, ["--rocm", "6.3"], "--rocm 6.3 does not match"),
+        ({}, ["--rocm", "bad"], "--rocm bad does not match"),
+        ({"torch": "2.12.0+cpu", "later_torch": ROCM_TORCH}, [], "lacks them"),
+        ({}, ["--venv", "IMAGE"], "contains the image's torch"),
+    ],
+)
+def test_install_amd_agentic_refuses_before_creating_venv(
+    tmp_path, image_kwargs, args, error
+):
+    image = tmp_path / "image"
+    _amd_megatron_image(image, **image_kwargs)
+    venv_dir = tmp_path / "venv"
+    args = [str(image) if a == "IMAGE" else a for a in args]
+    proc = subprocess.run(
+        ["bash", str(REPO_ROOT / "requirements/install.sh")]
+        + ["agentic", "--platform", "amd", "--venv", str(venv_dir), *args],
+        cwd=tmp_path,
+        env=_amd_agentic_env(image),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert error in proc.stderr
+    assert not venv_dir.exists()
+    assert (image / "bin" / "python").exists()
+
+
 def test_resolve_new_main_recipes_and_eval_aliases():
     for mode, target, expected_runner, expected_script in (
         (

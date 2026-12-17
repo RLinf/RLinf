@@ -892,17 +892,71 @@ configure_amd() {
 # TE the way the vendor platforms reuse theirs.
 configure_amd_agentic() {
     # Metadata only: importing transformer_engine before torch aborts on ROCm.
-    if ! python - <<'EOF' 2>/dev/null
+    # The torch checked is the metadata beside the package `import torch`
+    # loads; an RLinf venv also holds a seeded copy of it.
+    local image_probe image_torch
+    if ! image_probe=$(python - <<'EOF' 2>/dev/null
+import importlib.metadata as metadata
+import importlib.util
+import os
+import sys
+
+spec = importlib.util.find_spec("torch")
+if spec is None or not spec.submodule_search_locations:
+    sys.exit(1)
+site = os.path.realpath(os.path.dirname(spec.submodule_search_locations[0]))
+torch = next(iter(metadata.distributions(name="torch", path=[site])), None)
+try:
+    metadata.distribution("transformer_engine_rocm_torch")
+except metadata.PackageNotFoundError:
+    sys.exit(1)
+if torch is None or "+rocm" not in torch.version:
+    sys.exit(1)
+print(f"{torch.version}\t{site}")
+EOF
+    ); then
+        echo "[install.sh] agentic on AMD reuses the ROCm torch and Transformer Engine (transformer_engine_rocm_torch) of a ROCm Megatron image such as rocm/primus; $(command -v python) lacks them." >&2
+        exit 1
+    fi
+    IFS=$'\t' read -r image_torch PLATFORM_IMAGE_SITE <<< "$image_probe"
+    # A --venv holding the image's torch would be recreated over it.
+    if [[ "$PLATFORM_IMAGE_SITE/" == "$(realpath -m "$VENV_DIR")/"* ]]; then
+        echo "[install.sh] amd: --venv ${VENV_DIR} contains the image's torch (${PLATFORM_IMAGE_SITE}); pick a separate directory." >&2
+        exit 1
+    fi
+    if [ -n "$TORCH_VERSION" ] && [ "$TORCH_VERSION" != "${image_torch%%+*}" ]; then
+        echo "[install.sh] amd: --torch ${TORCH_VERSION} conflicts with the image's torch ${image_torch}, which the venv reuses." >&2
+        exit 1
+    fi
+    if [ -n "$ROCM_VERSION" ]; then
+        local image_rocm=""
+        [[ "$image_torch" =~ \+rocm([0-9]+\.[0-9]+(\.[0-9]+)?) ]] && image_rocm="${BASH_REMATCH[1]}"
+        if [[ ! "$ROCM_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || [[ "${image_rocm}." != "${ROCM_VERSION}."* ]]; then
+            echo "[install.sh] amd: --rocm ${ROCM_VERSION} does not match the image's torch ${image_torch}." >&2
+            exit 1
+        fi
+    fi
+    # Only the mcore 0.18 stack runs on the image, so an engine version that
+    # needs another stack is refused rather than given the wrong one.
+    local engine engine_ver image_engine_ver
+    engine=$(effective_engine)
+    engine_ver=$(effective_engine_version)
+    if ! engine_uses_mcore018_stack || [[ ! -f "$SCRIPT_DIR/agentic/${engine}_${engine_ver}_cu12.txt" && ! -f "$SCRIPT_DIR/agentic/${engine}_${engine_ver}_cu13.txt" ]]; then
+        echo "[install.sh] amd: ${engine} ${engine_ver} is not a supported agentic engine version on the image's mcore 0.18 stack." >&2
+        exit 1
+    fi
+    image_engine_ver=$(python - "$engine" <<'EOF'
 import importlib.metadata as metadata
 import sys
 
-versions = {(d.metadata["Name"] or "").lower().replace("_", "-"): d.version for d in metadata.distributions()}
-rocm_torch = "+rocm" in versions.get("torch", "")
-rocm_te_torch = "transformer-engine-rocm-torch" in versions
-sys.exit(0 if rocm_torch and rocm_te_torch else 1)
+try:
+    print(metadata.version(sys.argv[1]))
+except metadata.PackageNotFoundError:
+    pass
 EOF
-    then
-        echo "[install.sh] agentic on AMD reuses the ROCm torch and Transformer Engine (transformer_engine_rocm_torch) of a ROCm Megatron image such as rocm/primus; $(command -v python) lacks them." >&2
+)
+    if [[ -n "${SGLANG_VERSION:-}${VLLM_VERSION:-}" && -n "$image_engine_ver" && "${image_engine_ver%%+*}" != "$engine_ver" ]]; then
+        echo "[install.sh] amd: the image has ${engine} ${image_engine_ver}, not the requested ${engine_ver}." >&2
         exit 1
     fi
     local image_python_mm
@@ -911,6 +965,7 @@ EOF
         echo "[install.sh] amd: --python ${PYTHON_VERSION} does not match the image's Python ${image_python_mm}, whose torch and Transformer Engine the venv reuses." >&2
         exit 1
     fi
+    TORCH_VERSION="${image_torch%%+*}"
     configure_vendor_torch_platform "amd" "run inside a ROCm Megatron image such as rocm/primus."
     # With a backend set, `uv pip install` swaps the image's torch for that
     # backend's build (torch+cpu) whenever a package depends on torch.
@@ -925,9 +980,6 @@ EOF
         rocm rocm-sdk-core rocm-sdk-libraries rocm-bootstrap
         transformer_engine transformer_engine_rocm_torch transformer_engine_rocm7
     )
-    # Where torch itself lives: run from an activated RLinf venv, purelib is
-    # that venv, which only links the image.
-    PLATFORM_IMAGE_SITE=$(python -c "import importlib.util, os; print(os.path.dirname(importlib.util.find_spec('torch').submodule_search_locations[0]))")
     PLATFORM_VENV_HOOK=link_image_site_packages
     PLATFORM_AGENTIC_FROM_IMAGE=1
 }
@@ -937,10 +989,8 @@ EOF
 link_image_site_packages() {
     local venv_site
     venv_site=$(python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])")
-    if [ "$venv_site" != "$PLATFORM_IMAGE_SITE" ]; then
-        echo "$PLATFORM_IMAGE_SITE" > "$venv_site/_rlinf_image_site.pth"
-        echo "[install.sh] amd: linked the image's site-packages ${PLATFORM_IMAGE_SITE} into $VENV_DIR."
-    fi
+    echo "$PLATFORM_IMAGE_SITE" > "$venv_site/_rlinf_image_site.pth"
+    echo "[install.sh] amd: linked the image's site-packages ${PLATFORM_IMAGE_SITE} into $VENV_DIR."
     seed_vendor_torch_metadata
 }
 

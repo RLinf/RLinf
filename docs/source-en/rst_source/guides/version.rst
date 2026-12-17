@@ -37,14 +37,28 @@ only (driver 580+), so pass ``--sglang 0.5.22`` explicitly on CUDA 13 hosts.
 The CUDA line follows the torch wheel rather than the driver, so a torch
 version with no cu13 build stays on cu12 even on a CUDA 13 host.
 
+ROCm Megatron images
+--------------------
+
+With ``agentic --platform amd``, the image supplies PyTorch, Transformer
+Engine and any rollout engine. To switch engine versions, switch images.
+
+For Megatron Bridge 0.5.0, use an image with Python 3.12 and keep the
+default ``transformers`` version (5.8.1).
+
+In ``rocm/primus:v26.5``, import
+``torch`` before ``transformer_engine`` in your training script and set
+``provider.attention_backend = AttnBackend.fused`` on the Megatron Bridge model provider.
+
 One venv per engine
 -------------------
 
-A venv holds exactly one engine.  SGLang and vLLM pin the same kernel libraries
-(``nvidia-cutlass-dsl``, ``flashinfer-python``, ``tilelang``,
-``tokenspeed-mla``) to different versions, and sometimes a different torch, so
-sharing a venv means whichever is installed second downgrades the other's
-kernels -- silently, until a kernel actually runs.  ``--engine`` selects the
+On CUDA, install one engine per venv. SGLang and vLLM require different
+versions of the same kernel libraries and sometimes of PyTorch. In a shared
+venv, installing one engine can downgrade the other's dependencies without
+an error until a kernel runs.
+
+``--engine`` selects the
 engine; install twice with different ``--venv`` to get both:
 
 .. code-block:: bash
