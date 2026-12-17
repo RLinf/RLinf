@@ -3586,6 +3586,43 @@ def _load_real_data_collector(monkeypatch):
     return module
 
 
+def test_real_data_collection_loads_extensions_before_cluster_setup(monkeypatch):
+    from rlinf.robotics.discovery import RobotConfig
+    from rlinf.scheduler import ClusterConfig
+    from rlinf.scheduler.hardware import NodeHardwareConfig
+
+    module = _load_real_data_collector(monkeypatch)
+    monkeypatch.setattr(
+        NodeHardwareConfig,
+        "_hardware_config_registry",
+        NodeHardwareConfig._hardware_config_registry.copy(),
+    )
+    extension = ModuleType("collection_robot_extension")
+
+    def register():
+        NodeHardwareConfig.register_hardware_config("ExternalArm")(RobotConfig)
+
+    extension.register = register
+    monkeypatch.setitem(sys.modules, extension.__name__, extension)
+    monkeypatch.setenv("RLINF_EXT_MODULE", extension.__name__)
+
+    hardware = {"type": "ExternalArm", "configs": [{"node_rank": 0}]}
+    group = {"label": "arm", "node_ranks": 0, "hardware": hardware}
+    cluster = {"num_nodes": 1, "component_placement": {}, "node_groups": [group]}
+
+    class ClusterParsed(Exception):
+        """Stop before launching Ray or opening hardware."""
+
+    def parse_cluster(*, cluster_cfg):
+        config = ClusterConfig.from_dict_cfg(cluster_cfg)
+        assert config.get_node_hw_configs_by_rank(0) == [RobotConfig(node_rank=0)]
+        raise ClusterParsed
+
+    monkeypatch.setattr(module, "Cluster", parse_cluster)
+    with pytest.raises(ClusterParsed):
+        module.main(OmegaConf.create({"cluster": cluster}))
+
+
 def test_replay_collector_skips_start_preview_and_aborted_transitions(
     monkeypatch, tmp_path
 ):
