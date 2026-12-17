@@ -230,6 +230,7 @@ rollout
     enable_offload: True
     pipeline_stage_num: 1
     rollout_queue_size: 0
+    match_actor_precision: False
 
     model:
       model_path: "/path/to/hf_model"
@@ -266,6 +267,12 @@ OpenPI, GR00T, etc.) do not use ``rollout.sampling_params``.
        ``ceil(env_world_size // rollout_world_size)``; a smaller value reduces
        waiting time, a larger value improves inference batch utilization. See
        :doc:`env_decoupled_mode`.
+   * - ``rollout.match_actor_precision``
+     - Mirror the OpenPI actor's FSDP1 mixed-precision policies onto the
+       unsharded Hugging Face rollout model so rollout numerics match actor
+       training (training only, default ``False``). See :ref:`Align rollout
+       and actor FSDP mixed precision <openpi-rollout-precision>` for
+       prerequisites and the OpenPI overlay.
    * - ``rollout.model.model_path``
      - Model checkpoint path used by rollout (may match the actor).
    * - ``rollout.model.precision``
