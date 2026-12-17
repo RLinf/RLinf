@@ -34,9 +34,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
 
+from rlinf.utils.attention import resolve_flash_attention_varlen
+
 from . import lora
 from .flash_attention import (
-    FlashAttentionMetadata,
+    FlashAttentionPlan,
     flash_attention,
 )
 from .lora import FeedForward as LoRAFeedForward
@@ -219,10 +221,17 @@ class Attention(nn.Module):
         self,
         configs: Sequence[Config],
         pytorch_numerics: bool = False,
+        attn_implementation: str = "eager",
     ):
         super().__init__()
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
+        self.attn_implementation = attn_implementation
+        self._flash_attention_varlen = (
+            None
+            if attn_implementation == "eager"
+            else resolve_flash_attention_varlen(attn_implementation)
+        )
         self.num_heads = configs[0].num_heads
         self.num_kv_heads = configs[0].num_kv_heads
         self.head_dim = configs[0].head_dim
@@ -293,10 +302,8 @@ class Attention(nn.Module):
         self,
         xs: list[torch.Tensor | None],
         positions: torch.Tensor,
-        attn_mask: torch.Tensor | None,
+        attn_mask: torch.Tensor | FlashAttentionPlan,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
-        *,
-        flash_attention_metadata: FlashAttentionMetadata | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Multi-expert attention forward.
 
@@ -306,13 +313,16 @@ class Attention(nn.Module):
         Args:
             xs: list of inputs, one per expert (or None)
             positions: (B, T) positional indices covering full concatenated sequence
-            attn_mask: Dense ``(B, 1, T, S)`` visibility mask for eager attention.
-            flash_attention_metadata: Packed sequence layout for fused attention.
+            attn_mask: Dense ``(B, 1, T, S)`` visibility mask or ``FlashAttentionPlan``.
             kv_cache: optional (k, v) cache tuple
 
         Returns:
             (outputs, new_kv_cache)
         """
+        if attn_mask is None:
+            raise ValueError(
+                "attn_mask must be a visibility mask tensor or FlashAttentionPlan"
+            )
         dtype = next(x.dtype for x in xs if x is not None)
 
         q_parts, k_parts, v_parts = [], [], []
@@ -355,60 +365,75 @@ class Attention(nn.Module):
 
         new_kv_cache = (k, v)
 
-        if flash_attention_metadata is None and attn_mask.dim() == 4:
-            attn_mask = attn_mask[:, 0:1, :, :]
-
         K = self.num_kv_heads
         G = self.num_heads // K
 
-        if flash_attention_metadata is not None:
-            q_s = q * (self.head_dim**-0.5)
-            encoded = flash_attention(q_s, k, v, flash_attention_metadata)
-        elif self.pytorch_numerics:
-            query = q.transpose(1, 2)
-            key = k.transpose(1, 2).repeat_interleave(self.num_query_groups, dim=1)
-            value = v.transpose(1, 2).repeat_interleave(self.num_query_groups, dim=1)
-            logits = torch.matmul(query, key.transpose(-1, -2)) * self.head_dim**-0.5
-            additive_mask = torch.where(attn_mask, 0.0, -2.3819763e38)
-            probs = F.softmax(logits + additive_mask, dim=-1, dtype=torch.float32).to(
-                dtype
-            )
-            encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
-        elif sdpa_attention_enabled():
-            # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
-            # query group. Selected per accelerator via Worker.accelerator_type so
-            # rollout and training use the same attention backend.
-            q_r = q.transpose(1, 2) * (self.head_dim**-0.5)
-            k_r = k.transpose(1, 2).repeat_interleave(G, dim=1)
-            v_r = v.transpose(1, 2).repeat_interleave(G, dim=1)
-            keep = attn_mask.bool()
-            has_keys = keep.any(dim=-1, keepdim=True)
-            # The eager finite-mask path produces uniform attention for a
-            # fully masked query. Zero its query and allow all keys to retain
-            # that behavior, including zero query/key gradients for the row.
-            q_r = q_r.masked_fill(~has_keys, 0)
-            keep = keep | ~has_keys
-            encoded = F.scaled_dot_product_attention(
-                q_r, k_r, v_r, attn_mask=keep, scale=1.0
-            )
-            encoded = encoded.transpose(1, 2).reshape(
-                q.shape[0], q.shape[1], K * G, self.head_dim
+        if isinstance(attn_mask, FlashAttentionPlan):
+            if self._flash_attention_varlen is None:
+                raise ValueError(
+                    "FlashAttentionPlan requires attn_implementation="
+                    "'flash_attention_2' or 'flash_attention_3'"
+                )
+            encoded = flash_attention(
+                q,
+                k,
+                v,
+                attn_mask,
+                kernel=self._flash_attention_varlen,
+                softmax_scale=self.head_dim**-0.5,
             )
         else:
-            q_s = q * (self.head_dim**-0.5)
-            q_r = q_s.reshape(q.shape[0], q.shape[1], K, G, self.head_dim)
-            k_r = k.reshape(k.shape[0], k.shape[1], K, self.head_dim)
-            v_r = v.reshape(v.shape[0], v.shape[1], K, self.head_dim)
-            logits = torch.einsum("BTKGH,BSKH->BKGTS", q_r.float(), k_r.float())
-            big_neg = -2.3819763e38
-            mask_for_logits = attn_mask[:, :, None, :, :].expand_as(logits).bool()
-            masked_logits = torch.where(
-                mask_for_logits,
-                logits,
-                torch.tensor(big_neg, dtype=logits.dtype, device=logits.device),
-            )
-            probs = F.softmax(masked_logits, dim=-1).to(dtype)
-            encoded = torch.einsum("BKGTS,BSKH->BTKGH", probs, v_r.to(dtype))
+            if attn_mask.dim() == 4:
+                attn_mask = attn_mask[:, 0:1, :, :]
+            if self.pytorch_numerics:
+                query = q.transpose(1, 2)
+                key = k.transpose(1, 2).repeat_interleave(self.num_query_groups, dim=1)
+                value = v.transpose(1, 2).repeat_interleave(
+                    self.num_query_groups, dim=1
+                )
+                logits = (
+                    torch.matmul(query, key.transpose(-1, -2)) * self.head_dim**-0.5
+                )
+                additive_mask = torch.where(attn_mask, 0.0, -2.3819763e38)
+                probs = F.softmax(
+                    logits + additive_mask, dim=-1, dtype=torch.float32
+                ).to(dtype)
+                encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
+            elif sdpa_attention_enabled():
+                # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
+                # query group. Selected per accelerator via Worker.accelerator_type so
+                # rollout and training use the same attention backend.
+                q_r = q.transpose(1, 2) * (self.head_dim**-0.5)
+                k_r = k.transpose(1, 2).repeat_interleave(G, dim=1)
+                v_r = v.transpose(1, 2).repeat_interleave(G, dim=1)
+                keep = attn_mask.bool()
+                has_keys = keep.any(dim=-1, keepdim=True)
+                # The eager finite-mask path produces uniform attention for a
+                # fully masked query. Zero its query and allow all keys to retain
+                # that behavior, including zero query/key gradients for the row.
+                q_r = q_r.masked_fill(~has_keys, 0)
+                keep = keep | ~has_keys
+                encoded = F.scaled_dot_product_attention(
+                    q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                )
+                encoded = encoded.transpose(1, 2).reshape(
+                    q.shape[0], q.shape[1], K * G, self.head_dim
+                )
+            else:
+                q_s = q * (self.head_dim**-0.5)
+                q_r = q_s.reshape(q.shape[0], q.shape[1], K, G, self.head_dim)
+                k_r = k.reshape(k.shape[0], k.shape[1], K, self.head_dim)
+                v_r = v.reshape(v.shape[0], v.shape[1], K, self.head_dim)
+                logits = torch.einsum("BTKGH,BSKH->BKGTS", q_r.float(), k_r.float())
+                big_neg = -2.3819763e38
+                mask_for_logits = attn_mask[:, :, None, :, :].expand_as(logits).bool()
+                masked_logits = torch.where(
+                    mask_for_logits,
+                    logits,
+                    torch.tensor(big_neg, dtype=logits.dtype, device=logits.device),
+                )
+                probs = F.softmax(masked_logits, dim=-1).to(dtype)
+                encoded = torch.einsum("BKGTS,BSKH->BTKGH", probs, v_r.to(dtype))
         encoded = encoded.reshape(
             encoded.shape[0], encoded.shape[1], self.num_heads, self.head_dim
         )
@@ -472,6 +497,7 @@ class Block(nn.Module):
         pytorch_numerics: bool = False,
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
+        attn_implementation: str = "eager",
     ):
         super().__init__()
         self.configs = configs
@@ -481,7 +507,11 @@ class Block(nn.Module):
             adarms = [adarms] * len(configs)
         self.adarms = list(adarms)
 
-        self.attn = Attention(configs, pytorch_numerics=pytorch_numerics)
+        self.attn = Attention(
+            configs,
+            pytorch_numerics=pytorch_numerics,
+            attn_implementation=attn_implementation,
+        )
         self.pre_attention_norms = nn.ModuleList(
             [RMSNorm(c.width, adaptive=adarms[i]) for i, c in enumerate(configs)]
         )
@@ -513,11 +543,10 @@ class Block(nn.Module):
         xs: list[torch.Tensor | None],
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
         positions: torch.Tensor,
-        attn_mask: torch.Tensor | None,
+        attn_mask: torch.Tensor | FlashAttentionPlan,
         adarms_cond: list[torch.Tensor | None],
         skip_prefix_ffn: bool = False,
         prefix_requires_grad: bool = True,
-        flash_attention_metadata: FlashAttentionMetadata | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Forward pass.
 
@@ -525,7 +554,7 @@ class Block(nn.Module):
             xs: per-expert inputs
             kv_cache: optional KV cache
             positions: (B, T) position indices
-            attn_mask: attention mask
+            attn_mask: dense attention mask or ``FlashAttentionPlan``
             adarms_cond: per-expert adaptive RMS norm conditioning (None = regular)
             skip_prefix_ffn: Skip expert-0 outputs after attention.
             prefix_requires_grad: Track gradients through the expert-0 FFN.
@@ -551,7 +580,6 @@ class Block(nn.Module):
             positions,
             attn_mask,
             kv_cache,
-            flash_attention_metadata=flash_attention_metadata,
         )
         post_attn = [self.dropout(p) if p is not None else None for p in post_attn]
 
@@ -603,6 +631,7 @@ class Module(nn.Module):
         adarms: Sequence[bool] | bool = False,
         dropout: float = 0.0,
         use_gradient_checkpointing: bool = True,
+        attn_implementation: str = "eager",
     ):
         super().__init__()
         self.configs = configs
@@ -623,6 +652,7 @@ class Module(nn.Module):
                     adarms=self.adarms,
                     pytorch_numerics=pytorch_numerics,
                     dropout=dropout,
+                    attn_implementation=attn_implementation,
                 )
                 for _ in range(configs[0].depth)
             ]
@@ -645,21 +675,19 @@ class Module(nn.Module):
         self,
         embedded: Sequence[torch.Tensor | None],
         positions: torch.Tensor,
-        mask: torch.Tensor | None,
+        attn_mask: torch.Tensor | FlashAttentionPlan,
         adarms_cond: Sequence[torch.Tensor | None] | None = None,
         *,
         kv_cache: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_prefix: bool = True,
         prefix_requires_grad: bool = True,
-        flash_attention_metadata: FlashAttentionMetadata | None = None,
     ) -> tuple[list[torch.Tensor | None], tuple[torch.Tensor, torch.Tensor]]:
         """Full transformer forward pass.
 
         Args:
             embedded: list of embedded tokens, one per expert (or None)
             positions: (B, T) position indices
-            mask: Dense ``(B, T, S)`` visibility mask for eager attention.
-            flash_attention_metadata: Packed sequence layout shared across layers.
+            attn_mask: Dense ``(B, T, S)`` visibility mask or ``FlashAttentionPlan``.
             adarms_cond: per-expert adaptive conditioning (or None)
             kv_cache: optional KV cache for inference
             return_prefix: Compute expert-0 outputs through the final FFN and norm.
@@ -671,12 +699,12 @@ class Module(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        if (mask is None) == (flash_attention_metadata is None):
+        if attn_mask is None:
             raise ValueError(
-                "Provide either a visibility mask or FlashAttention metadata"
+                "attn_mask must be a visibility mask tensor or FlashAttentionPlan"
             )
-        if mask is not None:
-            mask = mask.unsqueeze(1)
+        if isinstance(attn_mask, torch.Tensor):
+            attn_mask = attn_mask.unsqueeze(1)
 
         xs = list(embedded)
 
@@ -707,11 +735,10 @@ class Module(nn.Module):
                     xs,
                     layer_kv,
                     positions,
-                    mask,
+                    attn_mask,
                     adarms_cond,
                     skip_prefix_ffn,
                     layer_prefix_grad,
-                    flash_attention_metadata,
                     use_reentrant=self.gradient_checkpointing_use_reentrant,
                 )
             else:
@@ -719,11 +746,10 @@ class Module(nn.Module):
                     xs,
                     layer_kv,
                     positions,
-                    mask,
+                    attn_mask,
                     adarms_cond,
                     skip_prefix_ffn,
                     layer_prefix_grad,
-                    flash_attention_metadata,
                 )
             new_layer_kv_caches.append(new_kv)
 

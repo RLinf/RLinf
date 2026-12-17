@@ -17,32 +17,30 @@
 from __future__ import annotations
 
 import dataclasses
+from typing import Callable
 
 import torch
 
-from rlinf.utils.flash_attention import flash_attention_varlen
+
+@dataclasses.dataclass(frozen=True)
+class _VarlenSlice:
+    query_indices: torch.Tensor | None
+    key_indices: torch.Tensor | None
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    max_seqlen_q: int
+    max_seqlen_k: int
+    query_slice: slice | None = None
 
 
 @dataclasses.dataclass(frozen=True)
-class _Block:
-    query_indices: torch.Tensor
-    key_indices: torch.Tensor
-    query_cu_seqlens: torch.Tensor
-    key_cu_seqlens: torch.Tensor
-    max_query_length: int
-    max_key_length: int
-
-
-@dataclasses.dataclass(frozen=True)
-class FlashAttentionMetadata:
+class FlashAttentionPlan:
     """Per-forward packing shared by all Gemma layers."""
 
-    blocks: tuple[_Block, ...]
-    valid_queries: torch.Tensor
+    slices: tuple[_VarlenSlice, ...]
     has_invalid_queries: bool
-    # One block covers every query in its original order.
-    full_query: bool
-    backend: str = "flash_attention_2"
+    # One slice covers every query in its original order.
+    queries_contiguous: bool
 
 
 def _cu_seqlens(valid: torch.Tensor) -> torch.Tensor:
@@ -52,79 +50,82 @@ def _cu_seqlens(valid: torch.Tensor) -> torch.Tensor:
 
 def prepare_flash_attention(
     prefix_mask: torch.Tensor,
-    suffix_length: int,
+    suffix_len: int,
     *,
-    cached: bool = False,
-    backend: str = "flash_attention_2",
-) -> FlashAttentionMetadata:
+    use_prefix_cache: bool = False,
+) -> FlashAttentionPlan:
     """Pack Pi0.5 attention directly from token validity and suffix length.
 
     Args:
         prefix_mask: Boolean prefix token validity with shape ``[batch, prefix]``.
-        suffix_length: Number of suffix tokens, all of which are valid.
-        cached: Query only the suffix against a previously computed prefix cache.
-        backend: Explicit FlashAttention-2 or FlashAttention-3 implementation.
+        suffix_len: Number of suffix tokens, all of which are valid.
+        use_prefix_cache: Query only the suffix against a cached prefix.
 
     Returns:
         Packing indices and cumulative lengths reused across layers.
     """
     if prefix_mask.dtype != torch.bool or prefix_mask.ndim != 2:
         raise ValueError("FlashAttention expects a boolean [batch, prefix] mask")
-    batch, prefix_length = prefix_mask.shape
-    key_length = prefix_length + suffix_length
-    if suffix_length < 0 or key_length == 0 or (cached and suffix_length == 0):
+    batch, prefix_len = prefix_mask.shape
+    key_len = prefix_len + suffix_len
+    if suffix_len < 0 or key_len == 0 or (use_prefix_cache and suffix_len == 0):
         raise ValueError("FlashAttention requires nonempty query and key sequences")
 
-    suffix_mask = prefix_mask.new_ones((batch, suffix_length))
-    valid_keys = torch.cat([prefix_mask, suffix_mask], dim=1)
     prefix_cu_seqlens = _cu_seqlens(prefix_mask)
-    suffix_cu_seqlens = (
-        torch.arange(batch + 1, dtype=torch.int32, device=prefix_mask.device)
-        * suffix_length
-    )
-    blocks = []
-    if not cached and prefix_length:
+    slices: list[_VarlenSlice] = []
+    has_invalid_queries = False
+
+    if not use_prefix_cache and prefix_len:
         rows, columns = prefix_mask.nonzero(as_tuple=True)
-        prefix_indices = rows * key_length + columns
-        blocks.append(
-            _Block(
+        all_prefix_valid = rows.numel() == batch * prefix_len
+        has_invalid_queries = not all_prefix_valid
+        prefix_indices = (
+            None if suffix_len == 0 and all_prefix_valid else rows * key_len + columns
+        )
+        slices.append(
+            _VarlenSlice(
                 query_indices=prefix_indices,
                 key_indices=prefix_indices,
-                query_cu_seqlens=prefix_cu_seqlens,
-                key_cu_seqlens=prefix_cu_seqlens,
-                max_query_length=prefix_length,
-                max_key_length=prefix_length,
+                cu_seqlens_q=prefix_cu_seqlens,
+                cu_seqlens_k=prefix_cu_seqlens,
+                max_seqlen_q=prefix_len,
+                max_seqlen_k=prefix_len,
             )
         )
-    if suffix_length:
-        if cached:
-            suffix_indices = torch.arange(
-                batch * suffix_length, device=prefix_mask.device
+
+    if suffix_len:
+        suffix_cu_seqlens = (
+            torch.arange(batch + 1, dtype=torch.int32, device=prefix_mask.device)
+            * suffix_len
+        )
+        key_indices = None
+        if prefix_len and (use_prefix_cache or has_invalid_queries):
+            valid_keys = torch.cat(
+                [prefix_mask, prefix_mask.new_ones((batch, suffix_len))], dim=1
             )
-        else:
-            suffix_indices = (
-                torch.arange(batch, device=prefix_mask.device)[:, None] * key_length
-                + prefix_length
-                + torch.arange(suffix_length, device=prefix_mask.device)
-            ).flatten()
-        blocks.append(
-            _Block(
-                query_indices=suffix_indices,
-                key_indices=valid_keys.flatten().nonzero(as_tuple=True)[0],
-                query_cu_seqlens=suffix_cu_seqlens,
-                key_cu_seqlens=prefix_cu_seqlens + suffix_cu_seqlens,
-                max_query_length=suffix_length,
-                max_key_length=key_length,
+            key_indices = valid_keys.flatten().nonzero(as_tuple=True)[0]
+            if key_indices.numel() == batch * key_len:
+                key_indices = None
+        query_slice = (
+            slice(prefix_len, None) if not use_prefix_cache and prefix_len else None
+        )
+        slices.append(
+            _VarlenSlice(
+                query_indices=None,
+                key_indices=key_indices,
+                cu_seqlens_q=suffix_cu_seqlens,
+                cu_seqlens_k=prefix_cu_seqlens + suffix_cu_seqlens,
+                max_seqlen_q=suffix_len,
+                max_seqlen_k=key_len,
+                query_slice=query_slice,
             )
         )
-    valid_queries = suffix_mask if cached else valid_keys
-    query_count = sum(block.query_indices.numel() for block in blocks)
-    return FlashAttentionMetadata(
-        tuple(blocks),
-        valid_queries,
-        query_count != valid_queries.numel(),
-        len(blocks) == 1 and query_count == valid_queries.numel(),
-        backend,
+
+    queries_contiguous = len(slices) == 1 and not has_invalid_queries
+    return FlashAttentionPlan(
+        slices=tuple(slices),
+        has_invalid_queries=has_invalid_queries,
+        queries_contiguous=queries_contiguous,
     )
 
 
@@ -132,12 +133,14 @@ def flash_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    metadata: FlashAttentionMetadata,
+    plan: FlashAttentionPlan,
+    *,
+    kernel: Callable[..., torch.Tensor],
+    softmax_scale: float | None = None,
 ) -> torch.Tensor:
-    """Attend with pre-scaled queries while preserving masked-query semantics.
+    """Attend with FlashAttention while preserving masked-query semantics.
 
-    Q/K/V use ``[batch, tokens, heads, head_dim]`` layout. Queries have already
-    been scaled in their original dtype, matching the eager reference.
+    Q/K/V use ``[batch, tokens, heads, head_dim]`` layout.
     """
     if query.device.type != "cuda" or query.dtype not in (
         torch.float16,
@@ -147,43 +150,70 @@ def flash_attention(
     if key.dtype != query.dtype or value.dtype != query.dtype:
         raise ValueError("FlashAttention requires matching Q/K/V dtypes")
 
-    batch, query_length, heads, head_dim = query.shape
-    key_length, kv_heads = key.shape[1:3]
+    batch, query_len, heads, head_dim = query.shape
+    kv_heads = key.shape[2]
     flat_query = query.reshape(-1, heads, head_dim)
     flat_key = key.reshape(-1, kv_heads, head_dim)
     flat_value = value.reshape(-1, kv_heads, head_dim)
-    if not any(block.query_indices.numel() for block in metadata.blocks):
-        # Eager still materializes zero Q/K gradients for a fully masked batch.
+
+    if plan.queries_contiguous:
+        s = plan.slices[0]
+        packed = kernel(
+            flat_query,
+            flat_key if s.key_indices is None else flat_key[s.key_indices],
+            flat_value if s.key_indices is None else flat_value[s.key_indices],
+            s.cu_seqlens_q,
+            s.cu_seqlens_k,
+            s.max_seqlen_q,
+            s.max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=False,
+        )
+        return packed.reshape(batch, query_len, heads, head_dim)
+
+    has_valid_queries = any(
+        s.query_indices is None or s.query_indices.numel() > 0 for s in plan.slices
+    )
+    if plan.has_invalid_queries:
+        # Finite masked logits in eager attention produce uniform values, not zeros.
+        uniform = value.mean(dim=1)
+        if not has_valid_queries:
+            # Eager still materializes zero Q/K gradients for a fully masked batch.
+            uniform = uniform + flat_query[:0].sum() + flat_key[:0].sum()
         output = (
-            torch.zeros_like(flat_query) + flat_query[:0].sum() + flat_key[:0].sum()
+            uniform[:, None, :, None, :]
+            .expand(batch, query_len, kv_heads, heads // kv_heads, head_dim)
+            .clone(memory_format=torch.contiguous_format)
+            .view(batch, query_len, heads, head_dim)
         )
     else:
-        output = None if metadata.full_query else torch.zeros_like(flat_query)
-    for block in metadata.blocks:
-        if block.query_indices.numel() == 0:
-            continue
-        packed = flash_attention_varlen(
-            flat_query if metadata.full_query else flat_query[block.query_indices],
-            flat_key[block.key_indices],
-            flat_value[block.key_indices],
-            block.query_cu_seqlens,
-            block.key_cu_seqlens,
-            block.max_query_length,
-            block.max_key_length,
-            backend=metadata.backend,
-            softmax_scale=1.0,
-        )
-        if metadata.full_query:
-            return packed.reshape(batch, query_length, heads, head_dim)
-        output.index_copy_(0, block.query_indices, packed)
-    output = output.reshape(batch, query_length, heads, head_dim)
-    if not metadata.has_invalid_queries:
+        output = torch.empty_like(query)
+
+    if not has_valid_queries:
         return output
 
-    # Finite masked logits in eager attention produce uniform values, not zeros.
-    weights = value.new_full((batch, key_length), 1.0 / key_length)
-    uniform = torch.einsum("bs,bskd->bkd", weights, value)
-    uniform = uniform.repeat_interleave(heads // kv_heads, dim=1)
-    return torch.where(
-        metadata.valid_queries[:, :, None, None], output, uniform[:, None]
-    )
+    flat_output = output.view(-1, heads, head_dim)
+    for s in plan.slices:
+        if s.query_indices is not None and s.query_indices.numel() == 0:
+            continue
+        packed_q = (
+            flat_query[s.query_indices]
+            if s.query_indices is not None
+            else query[:, s.query_slice].reshape(-1, heads, head_dim)
+        )
+        packed = kernel(
+            packed_q,
+            flat_key if s.key_indices is None else flat_key[s.key_indices],
+            flat_value if s.key_indices is None else flat_value[s.key_indices],
+            s.cu_seqlens_q,
+            s.cu_seqlens_k,
+            s.max_seqlen_q,
+            s.max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=False,
+        )
+        if s.query_indices is not None:
+            flat_output.index_copy_(0, s.query_indices, packed)
+        else:
+            output[:, s.query_slice] = packed.view(batch, -1, heads, head_dim)
+    return output

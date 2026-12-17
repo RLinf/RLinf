@@ -56,30 +56,35 @@ from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
-@pytest.mark.parametrize("backend", ["flash_attention_2", "flash_attention_3"])
-def test_flash_attention_varlen_dispatch(monkeypatch, backend):
-    from rlinf.utils.flash_attention import flash_attention_varlen
+@pytest.mark.parametrize(
+    "attn_implementation", ["flash_attention_2", "flash_attention_3"]
+)
+def test_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
+    from rlinf.utils.attention import flash_attention_varlen
 
     query = torch.randn(3, 2, 4)
     key = torch.randn(5, 1, 4)
     value = torch.randn_like(key)
-    query_lengths = torch.tensor([0, 1, 3], dtype=torch.int32)
-    key_lengths = torch.tensor([0, 2, 5], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 1, 3], dtype=torch.int32)
+    cu_seqlens_k = torch.tensor([0, 2, 5], dtype=torch.int32)
     calls = []
 
     def kernel(q, k, v, cu_q, cu_k, max_q, max_k, **kwargs):
         assert q is query and k is key and v is value
-        assert cu_q is query_lengths and cu_k is key_lengths
+        assert cu_q is cu_seqlens_q and cu_k is cu_seqlens_k
         assert (max_q, max_k) == (2, 3)
         calls.append(kwargs)
         return query
 
-    if backend == "flash_attention_2":
+    if attn_implementation == "flash_attention_2":
         package = ModuleType("flash_attn")
         package.flash_attn_varlen_func = kernel
         monkeypatch.setitem(sys.modules, "flash_attn", package)
         expected = {"dropout_p": 0.0}
     else:
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.version, "hip", None)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
         package = ModuleType("flash_attn_3")
         interface = ModuleType("flash_attn_3.flash_attn_interface")
         interface.flash_attn_varlen_func = kernel
@@ -92,11 +97,11 @@ def test_flash_attention_varlen_dispatch(monkeypatch, backend):
         query,
         key,
         value,
-        query_lengths,
-        key_lengths,
+        cu_seqlens_q,
+        cu_seqlens_k,
         2,
         3,
-        backend=backend,
+        attn_implementation=attn_implementation,
         softmax_scale=0.5,
         causal=True,
     )
@@ -104,22 +109,27 @@ def test_flash_attention_varlen_dispatch(monkeypatch, backend):
     assert calls == [{**expected, "softmax_scale": 0.5, "causal": True}]
 
 
-def test_flash_attention_varlen_rejects_unknown_backend():
-    from rlinf.utils.flash_attention import flash_attention_varlen
+def test_resolve_flash_attention_varlen_validation(monkeypatch):
+    from rlinf.utils.attention import resolve_flash_attention_varlen
 
-    query = torch.ones(2, 1, 4)
-    lengths = torch.tensor([0, 2], dtype=torch.int32)
-    with pytest.raises(ValueError, match="Unsupported FlashAttention backend"):
-        flash_attention_varlen(
-            query,
-            query,
-            query,
-            lengths,
-            lengths,
-            2,
-            2,
-            backend="unknown",
-        )
+    with pytest.raises(ValueError, match="Unsupported FlashAttention implementation"):
+        resolve_flash_attention_varlen("unknown")
+
+    monkeypatch.setitem(sys.modules, "flash_attn", None)
+    with pytest.raises(ImportError, match="flash-attn"):
+        resolve_flash_attention_varlen("flash_attention_2")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
+    with pytest.raises(RuntimeError, match="Hopper"):
+        resolve_flash_attention_varlen("flash_attention_3")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setitem(sys.modules, "flash_attn_3", None)
+    monkeypatch.setitem(sys.modules, "flash_attn_3.flash_attn_interface", None)
+    with pytest.raises(ImportError, match="flash_attn_3"):
+        resolve_flash_attention_varlen("flash_attention_3")
 
 
 @pytest.mark.parametrize("left_pad", [False, True])

@@ -33,7 +33,7 @@ import torch.nn.functional as F
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet, siglip
 from rlinf.models.embodiment.openpi.modules.flash_attention import (
-    FlashAttentionMetadata,
+    FlashAttentionPlan,
     prepare_flash_attention,
 )
 from rlinf.models.embodiment.openpi.modules.utils import _str_to_dtype
@@ -45,9 +45,8 @@ from rlinf.models.embodiment.openpi.rlt_config import OpenPiPytorchRLTConfig
 class AttentionInputs:
     """Visibility and positions prepared by the policy for its transformer."""
 
-    mask: torch.Tensor | None
+    attn_mask: torch.Tensor | FlashAttentionPlan
     positions: torch.Tensor
-    flash_attention_metadata: FlashAttentionMetadata | None = None
 
 
 def make_attn_mask(
@@ -138,6 +137,7 @@ class Pi0(model.BaseModel):
             adarms=adarms,
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
+            attn_implementation=config.attn_implementation,
         )
 
         # SigLIP vision encoder
@@ -418,8 +418,7 @@ class Pi0(model.BaseModel):
         prefix_out, suffix_out = self.llm(
             [prefix_tokens, suffix_tokens],
             positions=attention.positions,
-            mask=attention.mask,
-            flash_attention_metadata=attention.flash_attention_metadata,
+            attn_mask=attention.attn_mask,
             adarms_cond=[None, adarms_cond],
             return_prefix=False,
         )[0]
@@ -448,8 +447,7 @@ class Pi0(model.BaseModel):
         outputs, kv_cache = self.llm(
             [prefix_tokens, None],
             positions=attention.positions,
-            mask=attention.mask,
-            flash_attention_metadata=attention.flash_attention_metadata,
+            attn_mask=attention.attn_mask,
         )
         return outputs[0], prefix_mask, kv_cache
 
@@ -458,39 +456,58 @@ class Pi0(model.BaseModel):
         prefix_mask: torch.Tensor,
         *,
         suffix_len: int = 0,
-        cached: bool = False,
+        use_prefix_cache: bool = False,
     ) -> AttentionInputs:
         """Define prefix/suffix visibility once for eager and fused attention."""
-        suffix_mask = prefix_mask.new_ones((prefix_mask.shape[0], suffix_len))
-        valid = torch.cat([prefix_mask, suffix_mask], dim=-1)
-        positions = valid.int().cumsum(dim=-1) - 1
-        mask = None
-        metadata = None
-        if self._config.attention_backend != "eager":
-            metadata = prepare_flash_attention(
+        if use_prefix_cache:
+            positions = prefix_mask.sum(dim=-1, keepdim=True) + torch.arange(
+                suffix_len, device=prefix_mask.device
+            )
+        elif suffix_len == 0:
+            positions = prefix_mask.int().cumsum(dim=-1) - 1
+        else:
+            valid = torch.cat(
+                [prefix_mask, prefix_mask.new_ones((prefix_mask.shape[0], suffix_len))],
+                dim=-1,
+            )
+            positions = valid.int().cumsum(dim=-1) - 1
+
+        if self._config.attn_implementation != "eager":
+            attn_mask: torch.Tensor | FlashAttentionPlan = prepare_flash_attention(
                 prefix_mask,
                 suffix_len,
-                cached=cached,
-                backend=self._config.attention_backend,
+                use_prefix_cache=use_prefix_cache,
             )
         else:
+            if suffix_len == 0:
+                valid = prefix_mask
+            elif use_prefix_cache:
+                valid = torch.cat(
+                    [
+                        prefix_mask,
+                        prefix_mask.new_ones((prefix_mask.shape[0], suffix_len)),
+                    ],
+                    dim=-1,
+                )
             ar_mask = prefix_mask.new_zeros(valid.shape[-1])
             if suffix_len:
                 start = prefix_mask.shape[-1]
                 ar_mask[start : start + (1 if self.pi05 else 2)] = True
-            mask = make_attn_mask(
-                valid, ar_mask, query_start=prefix_mask.shape[-1] if cached else 0
+            attn_mask = make_attn_mask(
+                valid,
+                ar_mask,
+                query_start=prefix_mask.shape[-1] if use_prefix_cache else 0,
             )
-        if cached:
-            positions = positions[:, prefix_mask.shape[-1] :]
-        return AttentionInputs(mask, positions, metadata)
+        return AttentionInputs(attn_mask, positions)
 
     def prepare_suffix_attention(
-        self, prefix_mask: torch.Tensor, action_length: int
+        self, prefix_mask: torch.Tensor, action_len: int
     ) -> AttentionInputs:
         """Prepare attention once for all denoising steps of a prefix cache."""
         return self.prepare_attention(
-            prefix_mask, suffix_len=action_length + int(not self.pi05), cached=True
+            prefix_mask,
+            suffix_len=action_len + int(not self.pi05),
+            use_prefix_cache=True,
         )
 
     def run_suffix(
@@ -511,13 +528,12 @@ class Pi0(model.BaseModel):
         suffix_tokens, adarms_cond = self.embed_suffix(observation, x_t, t_tensor)
         if attention is None:
             attention = self.prepare_attention(
-                prefix_mask, suffix_len=suffix_tokens.shape[1], cached=True
+                prefix_mask, suffix_len=suffix_tokens.shape[1], use_prefix_cache=True
             )
         outputs, _ = self.llm(
             [None, suffix_tokens],
             positions=attention.positions,
-            mask=attention.mask,
-            flash_attention_metadata=attention.flash_attention_metadata,
+            attn_mask=attention.attn_mask,
             kv_cache=kv_cache,
             adarms_cond=[None, adarms_cond],
         )
@@ -873,8 +889,7 @@ class Pi0(model.BaseModel):
         prefix_out, suffix_out = self.llm(
             [prefix_tokens, suffix_tokens],
             positions=attention.positions,
-            mask=attention.mask,
-            flash_attention_metadata=attention.flash_attention_metadata,
+            attn_mask=attention.attn_mask,
             adarms_cond=[None, adarms_cond],
             prefix_requires_grad=False,
         )[0]

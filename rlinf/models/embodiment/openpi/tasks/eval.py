@@ -46,6 +46,12 @@ class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0):
         rtc_guidance_mode: str = "approx",
         rtc_guidance_clip: float = 5.0,
     ):
+        if eval_batch_size is not None and eval_batch_size < 1:
+            raise ValueError(f"eval_batch_size must be positive, got {eval_batch_size}")
+        if rtc_enabled and (eval_batch_size is not None or eval_seed is not None):
+            raise ValueError("eval_batch_size/eval_seed require RTC to be disabled")
+        if sample_compile and config.attn_implementation != "eager":
+            raise ValueError("sample_compile=True requires attn_implementation='eager'")
         super().__init__(
             config,
             num_steps=num_steps,
@@ -55,10 +61,6 @@ class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0):
             state_indices=state_indices,
             rlt_cfg=rlt_cfg,
         )
-        if eval_batch_size is not None and eval_batch_size < 1:
-            raise ValueError(f"eval_batch_size must be positive, got {eval_batch_size}")
-        if rtc_enabled and (eval_batch_size is not None or eval_seed is not None):
-            raise ValueError("eval_batch_size/eval_seed require RTC to be disabled")
         self.eval_batch_size = eval_batch_size
         self.eval_seed = eval_seed
         self._eval_rng = None
