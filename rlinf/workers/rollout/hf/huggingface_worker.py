@@ -810,13 +810,14 @@ class MultiStepRolloutWorker(Worker):
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
             )
-        return self.predict(
-            request.obs,
-            mode=mode,
-            policy_kwargs=policy_kwargs,
-            dagger_beta=dagger_beta,
-            collect_transition_stats=collect_transition_stats,
-        )
+        predict_kwargs: dict[str, Any] = {
+            "mode": mode,
+            "policy_kwargs": policy_kwargs,
+            "dagger_beta": dagger_beta,
+        }
+        if self._collect_transition_stats and not collect_transition_stats:
+            predict_kwargs["collect_transition_stats"] = False
+        return self.predict(request.obs, **predict_kwargs)
 
     def _build_policy_output(
         self, actions: torch.Tensor, result: dict[str, Any]

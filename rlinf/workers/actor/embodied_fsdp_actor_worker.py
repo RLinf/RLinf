@@ -108,6 +108,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     updates, and broadcasts updated parameters to rollout workers.
     """
 
+    # Class-level default for unit tests built with ``object.__new__``.
+    _kl_clip_target: float | None = None
+
     def __init__(self, cfg: DictConfig):
         Worker.__init__(self)
         super().__init__(cfg.actor, self._world_size, self._rank)

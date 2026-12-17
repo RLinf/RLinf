@@ -1035,6 +1035,14 @@ def test_validate_kl_clip_rejects_invalid_targets(target_kl):
             SupportedModel.OPENPI,
             "matching actor and rollout denoise num_steps",
         ),
+        (
+            {
+                "actor.model.openpi.num_steps": "${..num_steps}",
+                "rollout.model": {"num_steps": 10},
+            },
+            SupportedModel.OPENPI,
+            "matching actor and rollout denoise num_steps",
+        ),
     ],
 )
 def test_validate_kl_clip_rejects_unsupported_configs(overrides, model_type, pattern):
@@ -1179,7 +1187,42 @@ def test_kl_clip_edge_cases_nan_inf_dual_clip_and_contract():
     assert dual_metrics["actor/dual_clip_fraction"] == pytest.approx(0.5)
     assert dual_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
 
-    # 3. Missing conditional_kl or mismatched shape fails fast.
+    # 3. actor_critic with critic_warmup still emits clean KL clip metrics and finite loss.
+    ac_lp = torch.tensor([1.15, 1.05]).log().reshape(-1, 1, 1).requires_grad_()
+    ac_vals = torch.tensor([[0.5], [0.2]], requires_grad=True)
+    ac_loss, ac_metrics = policy_loss(
+        task_type="embodied",
+        loss_type="actor_critic",
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=1,
+        logprobs=ac_lp,
+        old_logprobs=torch.zeros_like(ac_lp),
+        advantages=torch.ones(2, 1),
+        values=ac_vals,
+        prev_values=torch.zeros(2, 1),
+        returns=torch.ones(2, 1),
+        value_clip=0.2,
+        huber_delta=10.0,
+        loss_mask=torch.ones(2, 1, dtype=torch.bool),
+        loss_mask_ratio=torch.ones(2, 1),
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+        critic_warmup=True,
+        conditional_kl=torch.tensor([0.2, 0.2]),
+        kl_clip_target=0.05,
+    )
+    ac_loss.backward()
+    assert torch.isfinite(ac_loss)
+    assert ac_lp.grad is None or torch.all(ac_lp.grad == 0)
+    assert ac_vals.grad is not None and torch.isfinite(ac_vals.grad).all()
+    ac_metrics.update(pop_kl_clip_stats(ac_metrics))
+    finalize_kl_clip_metrics(ac_metrics)
+    assert ac_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert ac_metrics["actor/kl_clip_tightened_fraction"] == 1.0
+    assert ac_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 4. Missing conditional_kl or mismatched shape fails fast.
     with pytest.raises(ValueError, match="conditional_kl is required"):
         policy_loss(
             task_type="embodied",

@@ -1937,22 +1937,17 @@ def _validate_kl_clip_cfg(
 
     actor_model_cfg = actor.get("model")
     rollout_model_override = rollout.get("model")
-    actor_model_dict = (
-        OmegaConf.to_container(actor_model_cfg, resolve=True)
-        if OmegaConf.is_config(actor_model_cfg)
-        else (dict(actor_model_cfg) if actor_model_cfg else {})
-    ) or {}
-    rollout_model_dict = (
-        OmegaConf.to_container(rollout_model_override, resolve=True)
-        if OmegaConf.is_config(rollout_model_override)
-        else (dict(rollout_model_override) if rollout_model_override else {})
-    ) or {}
-    merged_rollout_model_cfg = OmegaConf.merge(
-        OmegaConf.create(actor_model_dict),
-        OmegaConf.create(rollout_model_dict),
-    )
+    if actor_model_cfg is None:
+        actor_model_cfg = OmegaConf.create({})
+    elif not OmegaConf.is_config(actor_model_cfg):
+        actor_model_cfg = OmegaConf.create(actor_model_cfg)
+    if rollout_model_override is None:
+        rollout_model_override = OmegaConf.create({})
+    elif not OmegaConf.is_config(rollout_model_override):
+        rollout_model_override = OmegaConf.create(rollout_model_override)
+    merged_rollout_model_cfg = OmegaConf.merge(actor_model_cfg, rollout_model_override)
     for role, model_cfg in (
-        ("actor", OmegaConf.create(actor_model_dict)),
+        ("actor", actor_model_cfg),
         ("rollout", merged_rollout_model_cfg),
     ):
         noise_method, noise_level, joint_logprob, is_nft, num_steps = (
@@ -1983,7 +1978,7 @@ def _validate_kl_clip_cfg(
                 f"algorithm.kl_clip_target requires {role} num_steps >= 1, got {num_steps!r}."
             )
 
-    actor_fields = _resolve_openpi_kl_clip_fields(OmegaConf.create(actor_model_dict))
+    actor_fields = _resolve_openpi_kl_clip_fields(actor_model_cfg)
     rollout_fields = _resolve_openpi_kl_clip_fields(merged_rollout_model_cfg)
     if float(actor_fields[1]) != float(rollout_fields[1]):
         raise ValueError(
@@ -5041,9 +5036,8 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     if (
         not only_eval
         and cfg.runner.task_type != "embodied"
-        and (kl_clip_target := algorithm_cfg.get("kl_clip_target")) is not None
+        and algorithm_cfg.get("kl_clip_target") is not None
     ):
-        _validate_kl_clip_target_value(kl_clip_target)
         raise ValueError(
             "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
             f"got {cfg.runner.task_type!r}."
