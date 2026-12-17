@@ -469,6 +469,9 @@ class MegatronModelManager:
                     )
                 )
 
+    def _validate_mbridge_provider(self, provider) -> None:
+        pass
+
     def setup_mbridge_model_and_optimizer(self):
         # Init megatron bridge
         from megatron.bridge import AutoBridge
@@ -585,6 +588,7 @@ class MegatronModelManager:
 
         provider.finalize()
         self.provider = provider
+        self._validate_mbridge_provider(provider)
         ddp_config = DistributedDataParallelConfig(
             use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
             overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),

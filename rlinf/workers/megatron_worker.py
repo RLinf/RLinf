@@ -1519,14 +1519,14 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
-    def setup_mbridge_model_and_optimizer(self):
-        super().setup_mbridge_model_and_optimizer()
+    def _validate_mbridge_provider(self, provider) -> None:
+        super()._validate_mbridge_provider(provider)
         if (
-            hasattr(self.provider, "vision_config")
+            hasattr(provider, "vision_config")
             and self._cfg.optim.get("overlap_grad_reduce", False)
             and (
-                not self.provider.freeze_vision_model
-                or not self.provider.freeze_vision_projection
+                not provider.freeze_vision_model
+                or not provider.freeze_vision_projection
             )
         ):
             raise ValueError(
