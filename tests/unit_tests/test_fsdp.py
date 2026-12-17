@@ -2800,8 +2800,8 @@ def _make_ema_model_manager(
 
     strategy = MagicMock()
     strategy.offload_param_and_grad.side_effect = lambda m, offload_grad=False: None
-    strategy.onload_param_and_grad.side_effect = (
-        lambda m, device, onload_grad=False: None
+    strategy.onload_param_and_grad.side_effect = lambda m, device, onload_grad=False: (
+        None
     )
     strategy.offload_optimizer.side_effect = lambda opt: None
     strategy.onload_optimizer.side_effect = lambda opt, device: None
@@ -5364,6 +5364,82 @@ def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
         _fsdp2_muon_dcp_worker,
         args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
         nprocs=1,
+        join=True,
+    )
+
+
+def _muon_megabatch_and_3d_local_worker(rank, world_size, rendezvous):
+    from datetime import timedelta
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+
+    from rlinf.hybrid_engines.fsdp.muon import Muon
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{rendezvous}",
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        mesh = init_device_mesh("cpu", (world_size,))
+        gen = torch.Generator().manual_seed(42)
+
+        # >32 same-shape 2D tensors (exercises mega-batch chunking), uneven 2D
+        # Shard(0) and Shard(1) tensors, plus an uneven 3D MoE Shard(0) tensor.
+        specs = (
+            [((12, 8), Shard(0))] * 35
+            + [((17, 6), Shard(0)), ((17, 6), Shard(0))]
+            + [((6, 17), Shard(1)), ((6, 17), Shard(1))]
+            + [((5, 6, 8), Shard(0))]
+        )
+        ref_params = []
+        dist_params = []
+        for shape, placement in specs:
+            full_w = torch.randn(shape, dtype=torch.float32, generator=gen)
+            ref_params.append(torch.nn.Parameter(full_w.clone()))
+            dt = DTensor.from_local(
+                full_w.clone(),
+                device_mesh=mesh,
+                placements=(Replicate(),),
+                run_check=False,
+            ).redistribute(device_mesh=mesh, placements=(placement,))
+            dist_params.append(torch.nn.Parameter(dt))
+
+        opt_ref = Muon(ref_params, lr=1e-2, weight_decay=0.01, momentum=0.95)
+        opt_dist = Muon(dist_params, lr=1e-2, weight_decay=0.01, momentum=0.95)
+
+        for step_idx in range(3):
+            grad_gen = torch.Generator().manual_seed(200 + step_idx)
+            for ref_p, dist_p, (_, placement) in zip(
+                ref_params, dist_params, specs, strict=True
+            ):
+                full_g = torch.randn(ref_p.shape, dtype=ref_p.dtype, generator=grad_gen)
+                ref_p.grad = full_g.clone()
+                dist_p.grad = DTensor.from_local(
+                    full_g.clone(),
+                    device_mesh=mesh,
+                    placements=(Replicate(),),
+                    run_check=False,
+                ).redistribute(device_mesh=mesh, placements=(placement,))
+            opt_ref.step()
+            opt_dist.step()
+
+        for ref_p, dist_p in zip(ref_params, dist_params, strict=True):
+            torch.testing.assert_close(
+                dist_p.full_tensor(), ref_p.detach(), atol=1e-5, rtol=1e-5
+            )
+    finally:
+        dist.destroy_process_group()
+
+
+def test_fsdp2_muon_megabatch_2d_and_local_3d_match_reference(tmp_path):
+    torch.multiprocessing.spawn(
+        _muon_megabatch_and_3d_local_worker,
+        args=(2, str(tmp_path / "r_megabatch")),
+        nprocs=2,
         join=True,
     )
 
@@ -8131,8 +8207,8 @@ def test_selective_gradient_checkpointing_ratios_and_safety():
             for layer in self.layers:
                 layer.gradient_checkpointing = True
                 layer._gradient_checkpointing_func = (
-                    lambda fn, *args, ur=use_reentrant: (
-                        torch_ckpt.checkpoint(fn, *args, use_reentrant=ur)
+                    lambda fn, *args, ur=use_reentrant: torch_ckpt.checkpoint(
+                        fn, *args, use_reentrant=ur
                     )
                 )
 

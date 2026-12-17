@@ -166,14 +166,34 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
             ),
             **training_config["model"],
             **train_cfg,
-            "train_expert_only": bool(train_cfg.get("train_expert_only", False)),
+            "train_expert_only": bool(
+                OmegaConf.select(
+                    config,
+                    "train_expert_only",
+                    default=train_cfg.get("train_expert_only", False),
+                )
+            ),
             "freeze_vision_encoder": bool(
-                train_cfg.get("freeze_vision_encoder", False)
+                OmegaConf.select(
+                    config,
+                    "freeze_vision_encoder",
+                    default=train_cfg.get("freeze_vision_encoder", False),
+                )
             ),
         }
+        enable_expert_lr_multiplier = OmegaConf.select(
+            config, "enable_expert_lr_multiplier", default=None
+        )
+        if enable_expert_lr_multiplier is not None:
+            checkpoint_meta["use_moe_expert_lr"] = bool(enable_expert_lr_multiplier)
         self.lr_multipliers: dict[str, float] = build_moe_lr_multipliers(
             checkpoint_meta
         )
+        vision_lr_multiplier = float(
+            OmegaConf.select(config, "vision_lr_multiplier", default=1.0)
+        )
+        if vision_lr_multiplier <= 0:
+            raise ValueError("Expected vision_lr_multiplier > 0.")
         self._moe_load_balance_cfg: dict[str, Any] | None = (
             {
                 "coeff": float(checkpoint_meta.get("bias_update_speed", 0.0)),
@@ -197,6 +217,12 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
             enable_alignment_heads=self.enable_alignment_heads,
             pre_load_dtype=torch_dtype,
         )
+        if vision_lr_multiplier != 1.0:
+            vision_module = self.vla_model.model.qwenvl_with_expert.qwenvl.visual
+            for name, module in self.named_modules():
+                if module is vision_module:
+                    self.lr_multipliers[f"{name}."] = vision_lr_multiplier
+                    break
         get_logger().info(
             "LingBot-VLA V2 SFT loaded: trainable=%d total=%d horizon=%d latent_dim=%d",
             sum(p.numel() for p in self.parameters() if p.requires_grad),
@@ -273,7 +299,9 @@ class LingbotVLAV2SftModel(nn.Module, BasePolicy):
             data = self.sft_teachers.add_targets(data, device, device.type)
         data = tree_map(
             lambda x: (
-                x.to(device=device).contiguous() if isinstance(x, torch.Tensor) else x
+                x.contiguous().to(device=device, non_blocking=True)
+                if isinstance(x, torch.Tensor)
+                else x
             ),
             data,
         )

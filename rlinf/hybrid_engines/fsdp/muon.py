@@ -17,6 +17,8 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 import torch
+import torch.distributed as dist
+import torch.nn.functional as F
 from torch.optim import Optimizer
 
 from rlinf.hybrid_engines.fsdp import DTensor, Replicate
@@ -26,6 +28,11 @@ from rlinf.hybrid_engines.fsdp.optim import (
     group_params_by_lr,
 )
 
+try:
+    from torch.distributed.tensor import Shard
+except ImportError:
+    from torch.distributed._tensor import Shard  # type: ignore[no-redef]
+
 DEFAULT_MUON_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "embed",
     "lm_head",
@@ -33,6 +40,45 @@ DEFAULT_MUON_EXCLUDE_PATTERNS: tuple[str, ...] = (
     "bias",
 )
 _SUPPORTED_ADJUST_LR_FNS: tuple[str, ...] = ("match_rms_adamw", "original")
+_MEGABATCH_MAX_GROUP_SIZE: int = 32
+
+
+def _can_orthogonalize_locally(param: DTensor) -> bool:
+    """Return True if each local shard holds complete trailing ``[-2, -1]`` matrices."""
+    for placement in param.placements:
+        if isinstance(placement, Replicate):
+            continue
+        if isinstance(placement, Shard) and placement.dim < param.ndim - 2:
+            continue
+        return False
+    return True
+
+
+def _single_shard_2d_info(
+    param: DTensor,
+) -> tuple[dist.ProcessGroup, int, int, int] | None:
+    """Return ``(pg, world_size, local_rank, shard_dim)`` for 1-axis sharded 2D DTensors."""
+    if param.ndim != 2 or not dist.is_initialized():
+        return None
+    shard_info: tuple[dist.ProcessGroup, int, int, int] | None = None
+    for mesh_dim, placement in enumerate(param.placements):
+        if isinstance(placement, Replicate):
+            continue
+        if isinstance(placement, Shard):
+            if shard_info is not None:
+                return None
+            ws = param.device_mesh.size(mesh_dim)
+            if ws <= 1:
+                continue
+            shard_info = (
+                param.device_mesh.get_group(mesh_dim),
+                ws,
+                param.device_mesh.get_local_rank(mesh_dim),
+                placement.dim,
+            )
+            continue
+        return None
+    return shard_info
 
 
 def zeropower_via_newtonschulz5(
@@ -151,6 +197,18 @@ class Muon(Optimizer):
             eps = group["eps"]
             adjust_lr_fn = group["adjust_lr_fn"]
 
+            megabatch_buckets: dict[
+                tuple[int, int, int, int, tuple[int, int], torch.dtype],
+                tuple[
+                    dist.ProcessGroup,
+                    int,
+                    int,
+                    int,
+                    list[DTensor],
+                    list[torch.Tensor],
+                ],
+            ] = {}
+
             for param in group["params"]:
                 grad = param.grad
                 if grad is None:
@@ -167,14 +225,73 @@ class Muon(Optimizer):
                     state["momentum_buffer"] = torch.zeros_like(param)
 
                 buf = state["momentum_buffer"]
-                grad_buf = grad if grad.dtype == buf.dtype else grad.to(buf.dtype)
-                buf.lerp_(grad_buf, 1.0 - momentum)
-                if lr == 0.0:
-                    # Skip full-tensor all-gather and Newton-Schulz when lr is
-                    # zero (including warmup_optimizer_state initialization).
-                    continue
 
-                update = grad_buf.lerp(buf, momentum) if nesterov else buf
+                if (
+                    isinstance(param, DTensor)
+                    and isinstance(buf, DTensor)
+                    and isinstance(grad, DTensor)
+                    and grad.device_mesh == buf.device_mesh
+                    and grad.placements == buf.placements
+                ):
+                    buf_local = buf.to_local()
+                    grad_local = grad.to_local()
+                    if grad_local.dtype != buf_local.dtype:
+                        grad_local = grad_local.to(buf_local.dtype)
+                    buf_local.lerp_(grad_local, 1.0 - momentum)
+                    if lr == 0.0:
+                        continue
+
+                    update_local = (
+                        grad_local.lerp(buf_local, momentum) if nesterov else buf_local
+                    )
+                    if _can_orthogonalize_locally(param):
+                        local_param = param.to_local()
+                        if local_param.numel() > 0:
+                            scale = adjust_muon_lr_scale(param.shape, adjust_lr_fn)
+                            local_ortho = zeropower_via_newtonschulz5(
+                                update_local, steps=ns_steps, eps=eps
+                            )
+                            if weight_decay != 0.0:
+                                local_param.mul_(1.0 - lr * weight_decay)
+                            local_param.add_(
+                                local_ortho.to(local_param.dtype), alpha=-lr * scale
+                            )
+                        continue
+
+                    shard_2d = _single_shard_2d_info(param)
+                    if shard_2d is not None:
+                        pg, ws, rk, shard_dim = shard_2d
+                        key = (
+                            id(pg),
+                            ws,
+                            rk,
+                            shard_dim,
+                            (int(param.shape[0]), int(param.shape[1])),
+                            update_local.dtype,
+                        )
+                        bucket = megabatch_buckets.get(key)
+                        if bucket is None:
+                            bucket = (pg, ws, rk, shard_dim, [], [])
+                            megabatch_buckets[key] = bucket
+                        bucket[4].append(param)
+                        bucket[5].append(update_local)
+                        continue
+
+                    update = DTensor.from_local(
+                        update_local,
+                        device_mesh=param.device_mesh,
+                        placements=param.placements,
+                        run_check=False,
+                    )
+                else:
+                    grad_buf = grad if grad.dtype == buf.dtype else grad.to(buf.dtype)
+                    buf.lerp_(grad_buf, 1.0 - momentum)
+                    if lr == 0.0:
+                        # Skip full-tensor all-gather and Newton-Schulz when lr is
+                        # zero (including warmup_optimizer_state initialization).
+                        continue
+                    update = grad_buf.lerp(buf, momentum) if nesterov else buf
+
                 scale = adjust_muon_lr_scale(param.shape, adjust_lr_fn)
 
                 if isinstance(param, DTensor):
@@ -204,7 +321,112 @@ class Muon(Optimizer):
                         param.mul_(1.0 - lr * weight_decay)
                     param.add_(ortho.to(param.dtype), alpha=-lr * scale)
 
+            for (
+                pg,
+                ws,
+                rk,
+                shard_dim,
+                bucket_params,
+                bucket_updates,
+            ) in megabatch_buckets.values():
+                self._step_megabatch_2d(
+                    params=bucket_params,
+                    local_updates=bucket_updates,
+                    pg=pg,
+                    world_size=ws,
+                    rank=rk,
+                    shard_dim=shard_dim,
+                    lr=lr,
+                    weight_decay=weight_decay,
+                    ns_steps=ns_steps,
+                    eps=eps,
+                    adjust_lr_fn=adjust_lr_fn,
+                )
+
         return loss
+
+    @staticmethod
+    def _step_megabatch_2d(
+        *,
+        params: list[DTensor],
+        local_updates: list[torch.Tensor],
+        pg: dist.ProcessGroup,
+        world_size: int,
+        rank: int,
+        shard_dim: int,
+        lr: float,
+        weight_decay: float,
+        ns_steps: int,
+        eps: float,
+        adjust_lr_fn: str,
+    ) -> None:
+        """All-gather and orthogonalize same-shape 2D sharded DTensors in batches."""
+        global_shape = params[0].shape
+        scale = adjust_muon_lr_scale(global_shape, adjust_lr_fn)
+        global_dim = int(global_shape[shard_dim])
+        chunk_len = (global_dim + world_size - 1) // world_size
+        shard_start = min(global_dim, rank * chunk_len)
+
+        for start_idx in range(0, len(params), _MEGABATCH_MAX_GROUP_SIZE):
+            sub_params = params[start_idx : start_idx + _MEGABATCH_MAX_GROUP_SIZE]
+            sub_updates = local_updates[
+                start_idx : start_idx + _MEGABATCH_MAX_GROUP_SIZE
+            ]
+            orig_len = sub_updates[0].size(shard_dim)
+            pad_len = chunk_len - orig_len
+
+            if shard_dim == 0:
+                stacked_local = torch.stack(sub_updates, dim=1)  # [orig_len, N, K]
+                if pad_len > 0:
+                    stacked_local = F.pad(stacked_local, (0, 0, 0, 0, 0, pad_len))
+                stacked_local = stacked_local.contiguous()
+                gathered = torch.empty(
+                    (world_size * chunk_len, len(sub_params), stacked_local.size(2)),
+                    dtype=stacked_local.dtype,
+                    device=stacked_local.device,
+                )
+                dist.all_gather_into_tensor(gathered, stacked_local, group=pg)
+                del stacked_local
+                stacked_full = gathered[:global_dim].permute(1, 0, 2).contiguous()
+                del gathered
+                ortho_full = zeropower_via_newtonschulz5(
+                    stacked_full, steps=ns_steps, eps=eps
+                )
+                del stacked_full
+                local_ortho_batch = ortho_full[
+                    :, shard_start : shard_start + orig_len, :
+                ]
+            else:
+                stacked_local = torch.stack(sub_updates, dim=0)  # [N, M, orig_len]
+                if pad_len > 0:
+                    stacked_local = F.pad(stacked_local, (0, pad_len))
+                stacked_local = stacked_local.contiguous()
+                gather_list = [
+                    torch.empty_like(stacked_local) for _ in range(world_size)
+                ]
+                dist.all_gather(gather_list, stacked_local, group=pg)
+                del stacked_local
+                stacked_full = torch.cat(gather_list, dim=2)[
+                    :, :, :global_dim
+                ].contiguous()
+                del gather_list
+                ortho_full = zeropower_via_newtonschulz5(
+                    stacked_full, steps=ns_steps, eps=eps
+                )
+                del stacked_full
+                local_ortho_batch = ortho_full[
+                    :, :, shard_start : shard_start + orig_len
+                ]
+
+            for idx, param in enumerate(sub_params):
+                local_param = param.to_local()
+                if local_param.numel() == 0:
+                    continue
+                if weight_decay != 0.0:
+                    local_param.mul_(1.0 - lr * weight_decay)
+                local_param.add_(
+                    local_ortho_batch[idx].to(local_param.dtype), alpha=-lr * scale
+                )
 
 
 def build_muon(

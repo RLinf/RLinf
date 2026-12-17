@@ -790,9 +790,11 @@ jobs:
               - *shared
               - 'examples/embodiment/config/model/lingbotvlav2.yaml'
               - 'examples/sft/config/model/lingbotvlav2.yaml'
+              - 'examples/sft/config/realworld_r2_sft_lingbotvlav2.yaml'
               - 'examples/sft/config/robotwin_sft_lingbotvlav2.yaml'
               - 'evaluations/robotwin/robotwin_click_bell_lingbotvlav2*eval.yaml'
               - 'rlinf/models/embodiment/lingbotvlav2/**'
+              - 'toolkits/lerobot/compute_lingbotvlav2_norm_stats.py'
               - 'toolkits/lerobot/convert_robotwin_to_lerobot.py'
               - 'cli/**'
               - 'rlinf/workers/actor/fsdp_prefix_off_policy_worker.py'
