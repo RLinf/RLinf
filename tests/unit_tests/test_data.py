@@ -4014,6 +4014,13 @@ def test_lerobot_v3_archive_metadata_can_resume(tmp_path):
         "num_episodes": 2,
         "num_frames": 3,
     }
+    # The second episode is too short for a two-frame clip even in the same file.
+    assert (
+        RollingLeRobotDataset.archived_shard_info(shard, video_window_size=2)[
+            "num_frames"
+        ]
+        == 1
+    )
     _, episodes = RollingLeRobotDataset._load_archived_shard_episodes(shard)
     assert [[frame["task"] for frame in episode] for episode in episodes] == [
         ["pick", "pick"],

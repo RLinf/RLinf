@@ -399,12 +399,16 @@ class RollingLeRobotDataset(Dataset):
         if self.require_all_intervene:
             if self.intervene_flag_key in episode.column_names:
                 flags = _hf_column_to_numpy_bool_1d(episode, self.intervene_flag_key)
-                # Padded actions at the episode boundary need no expert label.
-                width = max(1, self.chunk_size)
-                flags = np.pad(flags, (0, width - 1), constant_values=True)
-                chunks = np.lib.stride_tricks.sliding_window_view(flags, width)
-                offsets = np.flatnonzero(chunks[:count].all(axis=1))
-                self._valid_physical_indices.extend((physical_start + offsets).tolist())
+                deltas = np.arange(max(1, int(self.chunk_size)), dtype=np.int64)
+                offsets = np.arange(count, dtype=np.int64)[:, None]
+                raw = offsets + deltas[None, :]
+                in_episode = raw < len(episode)
+                step_ok = np.ones_like(in_episode, dtype=np.bool_)
+                step_ok[in_episode] = flags[raw[in_episode]]
+                valid_offsets = np.nonzero(step_ok.all(axis=1))[0]
+                self._valid_physical_indices.extend(
+                    (physical_start + valid_offsets).tolist()
+                )
                 return
             logger.warning(
                 "[RollingLeRobotDataset] require_all_intervene=True but "

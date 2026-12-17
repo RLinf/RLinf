@@ -214,7 +214,7 @@ DAgger 工作原理
 
       按 :doc:`sft_cosmos3` 准备 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge 基座权重、tokenizer 和 Wan2.2 VAE。选取两份 LIBERO SFT 权重，用 ``ckpt_path`` 初始化学生模型，用 ``expert_ckpt_path`` 加载专家模型。专家模型负责重新标注学生采集的轨迹。
 
-      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中填写下列路径。学生和专家共用同一个 DCP 目录。为在线采集的 LeRobot 数据指定一个可写目录。
+      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中填写下列路径。学生和专家默认共用同一个 DCP 目录。为在线采集的 LeRobot 数据指定一个可写目录。
 
       .. code-block:: yaml
 
@@ -227,9 +227,6 @@ DAgger 工作原理
              tokenizer_path: /path/to/Cosmos3-Edge
              wan_vae_path: /path/to/Wan2.2_VAE.pth
              action_stats_path: null
-         rollout:
-           expert_model:
-             model_path: /path/to/Cosmos3-Edge-DCP
          algorithm:
            dagger:
              online_lerobot:

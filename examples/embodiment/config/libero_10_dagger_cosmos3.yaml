@@ -71,10 +71,8 @@ env:
     rollout_epoch: 1
     total_num_envs: 16
     reward_coef: ${algorithm.reward_coef}
-    max_episode_steps: 512
     # Cover the episode horizon with complete ten-action chunks.
     max_steps_per_rollout_epoch: 520
-    group_size: 1
     auto_reset: true
     seed: 42
     video_cfg:
@@ -85,9 +83,7 @@ env:
     total_num_envs: 256
     auto_reset: true
     ignore_terminations: true
-    max_episode_steps: 512
     max_steps_per_rollout_epoch: 520
-    group_size: 1
     is_eval: true
     video_cfg:
       save_video: false
@@ -100,12 +96,10 @@ rollout:
   pipeline_stage_num: 1
   collect_prev_infos: false
   model:
-    precision: ${actor.model.precision}
     load_to_device: true
     ema_enabled: false
   expert_model:
-    model_path: /path/to/Cosmos3-Edge-DCP
-    precision: ${actor.model.precision}
+    model_path: ${actor.model.model_path}
     load_to_device: true
     ema_enabled: false
 
@@ -141,16 +135,12 @@ actor:
 
   fsdp_config:
     strategy: "fsdp2"
-    sharding_strategy: "full_shard"
     use_orig_params: true
-    gradient_checkpointing: False
-    reshard_after_forward: true
     # Sync each micro-batch because the EMA network skips the FSDP2 forward pass.
     enable_gradient_accumulation: false
     mixed_precision:
       param_dtype: ${actor.model.precision}
       reduce_dtype: fp32
-      buffer_dtype: null
       cast_forward_inputs: false
 
 reward:

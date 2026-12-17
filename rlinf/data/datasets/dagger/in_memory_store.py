@@ -92,7 +92,8 @@ class InMemoryArrowStore:
     # Schema inference
     # ------------------------------------------------------------------
 
-    def _infer_hf_features(self, frame: dict) -> tuple[Any, set[str]]:
+    @staticmethod
+    def _infer_hf_features(frame: dict) -> tuple[Any, set[str]]:
         """Derive a HuggingFace ``Features`` schema from a raw frame dict.
 
         Returns the schema and the set of keys that hold image arrays
@@ -116,8 +117,7 @@ class InMemoryArrowStore:
             if not isinstance(val, np.ndarray):
                 continue
             if val.dtype == np.uint8 and val.ndim == 3:
-                if not self._keep_uint8_images:
-                    data_features[key] = hf_datasets.Image()
+                data_features[key] = hf_datasets.Image()
                 image_keys.add(key)
             elif val.shape == (1,):
                 dtype_str = (
@@ -165,6 +165,9 @@ class InMemoryArrowStore:
         image_keys = self._image_keys
         if hf_features is None:
             hf_features, image_keys = self._infer_hf_features(ep_frames[0])
+            if self._keep_uint8_images:
+                for key in image_keys:
+                    del hf_features[key]
 
         ep_idx = len(self._ep_from) if episode_index is None else int(episode_index)
         base = self._total_frames if base is None else int(base)

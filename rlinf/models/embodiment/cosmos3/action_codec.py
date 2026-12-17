@@ -287,7 +287,7 @@ class Cosmos3ActionCodec:
                 images = torch.stack([torch.as_tensor(image) for image in images])
             frames = torch.as_tensor(images).detach()
             if frames.ndim == 5:
-                frames = frames.flatten(0, 1)
+                frames = frames[:, 0]
             if frames.shape[-1] == 3:
                 frames = frames.permute(0, 3, 1, 2)
             if (

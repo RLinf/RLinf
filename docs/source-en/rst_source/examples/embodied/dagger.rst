@@ -227,8 +227,8 @@ Setup and Run
       relabel the student's rollouts.
 
       In ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml``, set the
-      paths below. Use the same DCP directory for the student and expert and a
-      writable directory for online LeRobot episodes.
+      paths below. The student and expert share the DCP directory by default.
+      Choose a writable directory for online LeRobot episodes.
 
       .. code-block:: yaml
 
@@ -241,9 +241,6 @@ Setup and Run
              tokenizer_path: /path/to/Cosmos3-Edge
              wan_vae_path: /path/to/Wan2.2_VAE.pth
              action_stats_path: null
-         rollout:
-           expert_model:
-             model_path: /path/to/Cosmos3-Edge-DCP
          algorithm:
            dagger:
              online_lerobot:

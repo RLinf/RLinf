@@ -4578,26 +4578,20 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
             "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
         }
     )
-    worker._rank = 0
-    worker._logger = logging.getLogger(__name__)
-    worker._stacklevel = 1
-    worker.enable_online_lerobot = True
-    worker.model = torch.nn.Linear(1, 1)
-    worker.setup_dagger_components()
+    worker._build_lerobot_dataset()
     assert type(worker.dataset) is RollingLeRobotDataset
     assert worker.dataset.chunk_size == 10
 
     worker.cfg.algorithm.dagger.online_lerobot.video_window_size = (
         "${actor.model.num_frames}"
     )
-    worker.setup_dagger_components()
+    worker._build_lerobot_dataset()
     assert worker.dataset.chunk_size == 16
     assert worker.dataset.video_window_size == 17
     assert worker.cfg.actor.model.num_action_chunks == 10
 
     worker.cfg.actor.model.sft_objective = "action_only"
-    worker.setup_dagger_components()
-    assert type(worker.dataset) is RollingLeRobotDataset
+    worker._build_lerobot_dataset()
     assert worker.dataset.chunk_size == 16
     assert worker.dataset.video_window_size is None
 
@@ -4652,6 +4646,8 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     actions[..., 0] = 0.2
     actions[..., 4] = 0.1
     actions[..., 6] = 1
+    padding = torch.zeros(1, 16, dtype=torch.bool)
+    padding[:, 14:] = True
     batch = model.prepare_lerobot_sft_batch(
         {
             "task": ["open the drawer"],
@@ -4659,13 +4655,14 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
             "vision_images": video,
             **({"vision_wrist_images": video} if dual_view else {}),
             "actions": actions,
-            "actions_is_pad": torch.zeros(1, 16, dtype=torch.bool),
+            "actions_is_pad": padding,
         }
     )
     assert batch["mode"] == ["policy"]
     assert batch["video"][0][0].shape[1] == 17
     assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
-    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == [14, 15]
+    assert not batch["action"][0][0][14:].any()
 
     def sample(inputs, **kwargs):
         assert inputs["mode"] == batch["mode"]
@@ -4684,7 +4681,7 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     obs = {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
     if dual_view:
         obs["wrist_images"] = video[:, 0]
-    predicted, info = model.predict_action_batch(obs)
+    predicted, info = model.predict_action_batch(obs, mode="train")
     torch.testing.assert_close(predicted, actions[:, :10])
     assert info["forward_inputs"]["model_action"].shape == (
         1,
@@ -10509,6 +10506,15 @@ def test_cosmos3_action_codec_validation_and_1d_array():
     }
     with pytest.raises(ValueError, match="matching shapes"):
         Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
+
+    # Ordinary inference uses the first frame of each camera for each environment.
+    frames = np.arange(4, dtype=np.uint8).reshape(2, 2, 1, 1, 1)
+    main = np.tile(frames, (1, 1, 8, 8, 3))
+    obs = {"main_images": main, "wrist_images": main + 10}
+    images = Cosmos3ActionCodec.prepare_images(obs, 2, 16, 8)
+    np.testing.assert_array_equal(
+        images, np.concatenate([main[:, 0], main[:, 0] + 10], axis=2)
+    )
 
 
 def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):

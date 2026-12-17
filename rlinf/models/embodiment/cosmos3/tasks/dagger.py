@@ -42,15 +42,8 @@ def prepare_lerobot_sft_batch(
     actions = pad_action_to_max_dim(normalized, int(omni.config.max_action_dim))
     actions = actions.masked_fill(pad.unsqueeze(-1), 0)
 
-    pad_cpu = pad.cpu()
-    data = _prepare_observations(batch, codec, omni, raw10, pad_cpu)
+    data = _prepare_observations(batch, codec, omni, raw10, pad.cpu())
     data["action"] = [[sample.contiguous()] for sample in actions]
-    data["sequence_plan"] = [
-        replace(
-            plan, condition_frame_indexes_action=torch.where(sample_pad)[0].tolist()
-        )
-        for plan, sample_pad in zip(data["sequence_plan"], pad_cpu, strict=True)
-    ]
     return data
 
 
@@ -92,10 +85,13 @@ def _prepare_observations(
         main, wrist = batch["image"], batch.get("wrist_image")
         frame_count = 1
     else:
-        main, wrist = batch["vision_images"], batch.get("vision_wrist_images")
+        main = batch["vision_images"].flatten(0, 1)
+        wrist = batch.get("vision_wrist_images")
+        if wrist is not None:
+            wrist = wrist.flatten(0, 1)
         frame_count = horizon + 1
 
-    batch_size = len(main)
+    batch_size = len(raw_actions)
     video = codec.camera_frames(main, wrist, image_size=int(cfg.get("image_size", 256)))
     height, width = video.shape[-2:]
     resolution = cfg.get("resolution")
@@ -165,7 +161,10 @@ def _prepare_observations(
             [row[row != -1].to(dtype=torch.long).contiguous()] for row in tokens
         ],
         "image_size": torch.stack([resized["image_size"]] * batch_size),
-        "sequence_plan": [plan] * batch_size,
+        "sequence_plan": [
+            replace(plan, condition_frame_indexes_action=torch.where(pad)[0].tolist())
+            for pad in action_padding
+        ],
         "mode": [codec.action_mode] * batch_size,
         "raw_action_dim": [torch.tensor(10, dtype=torch.long)] * batch_size,
         "conditioning_fps": [fps_tensor] * batch_size,

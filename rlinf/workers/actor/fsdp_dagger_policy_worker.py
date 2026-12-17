@@ -577,7 +577,6 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
             self.lr_scheduler.step()
             if self._policy is not None:
                 self._policy.on_optimizer_step(self.lr_scheduler.last_epoch)
-        self.optimizer.zero_grad(set_to_none=True)
 
         with self._lerobot_loader_lock:
             self._data_epoch += 1
@@ -788,8 +787,5 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                 load_base_path, f"dagger_components/replay_buffer/rank_{self._rank}"
             )
             self.replay_buffer.load_checkpoint(buffer_load_path)
-        else:
-            self.update_step = self.lr_scheduler.last_epoch
-            self.optimizer_steps = self.update_step
-            if self._policy is not None:
-                self._policy.on_optimizer_step(self.update_step, restored=True)
+        elif self._policy is not None:
+            self._policy.on_optimizer_step(self.lr_scheduler.last_epoch, restored=True)

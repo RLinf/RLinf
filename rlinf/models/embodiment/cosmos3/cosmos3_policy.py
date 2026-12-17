@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 
 from rlinf.models.embodiment.cosmos3.action_codec import (
@@ -38,7 +40,7 @@ class Cosmos3Policy:
     def _observations(self, env_obs: dict) -> tuple[torch.Tensor, torch.Tensor]:
         return self._codec().encode_observations(env_obs)
 
-    def _env_actions(self, action_list: list[torch.Tensor]) -> torch.Tensor:
+    def _env_actions(self, action_list: Iterable[torch.Tensor]) -> torch.Tensor:
         import numpy as np
 
         codec = self._codec()
@@ -48,30 +50,21 @@ class Cosmos3Policy:
         return torch.from_numpy(np.stack(chunks)).float().contiguous()
 
     @torch.no_grad()
-    def predict_action_batch(
-        self,
-        env_obs: dict,
-        mode: str = "eval",
-        *,
-        seed: int | list[int] | None = None,
-        num_steps: int | None = None,
-        guidance: float | None = None,
-        **kwargs,
-    ):
+    def predict_action_batch(self, env_obs: dict, mode: str = "eval", **kwargs):
         """Adapt observations, sample actions, and return environment chunks."""
         images, prompts = self._observations(env_obs)
         n = images.shape[0]
-        if mode == "eval" or self._codec().is_dagger:
+        is_dagger = self._codec().is_dagger
+        if mode == "eval" or (is_dagger and mode == "train"):
             action_list = self.generate_eval_actions(
                 images,
                 prompts,
-                seed=seed,
-                num_steps=num_steps,
-                guidance=guidance,
+                seed=kwargs.get("seed"),
+                num_steps=kwargs.get("num_steps"),
+                guidance=kwargs.get("guidance"),
                 has_wrist=env_obs.get("wrist_images") is not None,
             )
-            actions = self._env_actions(action_list)
-            if self._codec().is_dagger:
+            if is_dagger:
                 from cosmos_framework.data.generator.action.action_processing import (
                     pad_action_to_max_dim,
                 )
@@ -84,7 +77,7 @@ class Cosmos3Policy:
                 model_actions = pad_action_to_max_dim(
                     normalized, int(self.omni.config.max_action_dim)
                 )
-                actions = actions.to(self.device)
+                actions = self._env_actions(normalized.cpu()).to(self.device)
                 return actions, {
                     "prev_logprobs": None,
                     "prev_values": None,
@@ -94,6 +87,7 @@ class Cosmos3Policy:
                     },
                     "model_actions": model_actions,
                 }
+            actions = self._env_actions(action_list)
             flat = actions.reshape(n, -1)
             return actions, {
                 "prev_logprobs": torch.zeros_like(flat),
