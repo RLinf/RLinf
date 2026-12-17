@@ -20,13 +20,11 @@ import time
 import uuid
 from typing import Any, Optional
 
-import uvicorn
-from fastapi import FastAPI
-from fastapi.responses import StreamingResponse
+from aiohttp import web
 from omegaconf.dictconfig import DictConfig
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import RPCError, Worker
 from rlinf.utils.placement import ComponentPlacement
 from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
@@ -56,7 +54,7 @@ class CompleteResponse(BaseModel):
 
 
 class OnlineRouterWorker(Worker):
-    """Online router worker with FastAPI server for handling complete and completionTrack requests."""
+    """Online router worker exposing OpenAI completion routes over :class:`HTTPServer`."""
 
     def __init__(self, cfg: DictConfig, placement: ComponentPlacement):
         Worker.__init__(self)
@@ -94,42 +92,48 @@ class OnlineRouterWorker(Worker):
         # Request tracking
         self._active_requests: dict[str, asyncio.Future] = {}
 
-        # Setup FastAPI routes
+        self._http_server_name = "online_router"
+        self._http_server = None
+        self._server_started = False
         self._setup_routes()
-        self._server_task = None
 
     def _setup_routes(self):
-        """Setup FastAPI routes."""
-        app = FastAPI(title="OnlineRouterWorker", version="1.0.0")
-        app.add_api_route("/v1/completions", self._handle_complete, methods=["POST"])
-
-        # Init the HTTP server
-        self._server = uvicorn.Server(
-            uvicorn.Config(
-                app, host=self._server_host, port=self._server_port, log_level="info"
-            )
+        """Register HTTP routes on the worker's :class:`HTTPServer`."""
+        server = self.create_http_server(
+            self._http_server_name,
+            host=self._server_host,
+            port=self._server_port,
+            register=True,
         )
 
-    def server_start(self):
+        @server.post("/v1/completions")
+        async def handle_complete(payload: Any):
+            try:
+                request = CompleteRequest.model_validate(payload or {})
+            except ValidationError as exc:
+                raise RPCError(422, str(exc)) from exc
+            return await self._handle_complete(request)
+
+        self._http_server = server
+
+    async def server_start(self):
         """Start service."""
-        assert self._server_task is None
-
-        # Start server in background task
-        self._server_task = asyncio.create_task(self._server.serve())
-
+        if self._server_started:
+            raise RuntimeError("OnlineRouterWorker HTTP server is already running.")
+        if self._http_server is None:
+            self._setup_routes()
+        await self._http_server.start()
+        self._server_port = self._http_server.port
+        self._server_started = True
         self.log_info(f"service started on {self._server_host}:{self._server_port}")
 
     async def server_stop(self):
         """Stop service."""
-        assert self._server_task is not None
-
-        # Stop the HTTP server
-        self._server.should_exit = True
-
-        # Wait the HTTP server to stop
-        await self._server_task
-
-        self._server_task = None
+        if not self._server_started and self._http_server is None:
+            return
+        await self.close_http_server(self._http_server_name)
+        self._http_server = None
+        self._server_started = False
         self.log_info("service stopped")
 
     async def _handle_complete(self, request: CompleteRequest):
@@ -152,6 +156,7 @@ class OnlineRouterWorker(Worker):
             # Forward request to rollout worker
             sglang_instance_id = random.randint(0, self._rollout_instance_num - 1)
             entry_rank = self._rollout_entry_ranks[sglang_instance_id]
+            sampling_params = self._sampling_params
             if request.stop is not None:
                 sampling_params = copy.deepcopy(self._sampling_params)
                 sampling_params["stop"] = request.stop
@@ -179,31 +184,26 @@ class OnlineRouterWorker(Worker):
                     created=int(start_time),
                     model="test-model",
                     object="text_completion",
-                )
+                ).model_dump()
             else:
-
-                def generate_stream():
-                    # Send final chunk with finish_reason
-                    final_data = {
-                        "id": request_id,
-                        "object": "text_completion.chunk",
-                        "created": int(start_time),
-                        "model": "test-model",
-                        "choices": [
-                            {
-                                "text": generate_result["text"],
-                                "index": 0,
-                                "logprobs": None,
-                                "finish_reason": "stop",
-                            }
-                        ],
-                    }
-                    yield f"data: {json.dumps(final_data)}\n\n"
-                    yield "data: [DONE]\n\n"
-
-                response = StreamingResponse(
-                    generate_stream(),
-                    media_type="text/event-stream",
+                final_data = {
+                    "id": request_id,
+                    "object": "text_completion.chunk",
+                    "created": int(start_time),
+                    "model": "test-model",
+                    "choices": [
+                        {
+                            "text": generate_result["text"],
+                            "index": 0,
+                            "logprobs": None,
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+                sse_body = f"data: {json.dumps(final_data)}\n\ndata: [DONE]\n\n"
+                response = web.Response(
+                    text=sse_body,
+                    content_type="text/event-stream",
                     headers={
                         "Cache-Control": "no-cache",
                         "Connection": "keep-alive",
