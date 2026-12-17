@@ -4089,8 +4089,9 @@ install_maniskill_libero_env() {
 
 install_mujoco_warp_env() {
     # Pin the verified CUDA 12-compatible stack so driverless Docker builds do
-    # not resolve warp-lang>=1.17, whose wheels require a CUDA 13 driver.
-    uv pip install "mujoco-warp==3.17.0" "warp-lang==1.16.0"
+    # not resolve warp-lang>=1.17 (whose wheels require a CUDA 13 driver) or
+    # mujoco>=4.2 (which removes MjModel.nefm0dof expected by mujoco-warp 3.17).
+    uv pip install "mujoco==3.17.0" "mujoco-warp==3.17.0" "warp-lang==1.16.0"
 }
 
 install_d4rl_env() {
