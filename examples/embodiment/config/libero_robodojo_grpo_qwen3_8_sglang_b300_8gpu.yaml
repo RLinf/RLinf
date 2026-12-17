@@ -68,7 +68,7 @@ envs:
     node_ranks: null
     num_slots: 256
     lease_ttl_s: 600.0
-    mix_weight: 0.35
+    mix_weight: 0.45
     task_suite_name: libero_all
     camera_height: 512
     camera_width: 512
@@ -92,7 +92,7 @@ envs:
     lease_ttl_s: 2400.0
     startup_timeout_s: 1200.0
     request_timeout_s: 1800.0
-    mix_weight: 0.65
+    mix_weight: 0.55
     tasks:
       - general_pickup
       - stack_bowls
@@ -129,11 +129,11 @@ envs:
 
 rollout:
   tensor_parallel_size: 1
-  gpu_memory_utilization: 0.78
+  gpu_memory_utilization: 0.85
   max_running_requests: 64
   cuda_graph_max_bs: 64
   sglang:
-    max_mamba_cache_size: 512
+    max_mamba_cache_size: 256
     torch_compile_max_bs: 64
   model:
     embodiment: "mixed"
