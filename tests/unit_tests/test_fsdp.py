@@ -2013,6 +2013,87 @@ def test_envs_with_model_env_profiles_stay_in_separate_pools_even_with_same_shap
         assert seen == {"env_a": 1.0, "env_b": 2.0}
 
 
+def _check_dagger_lerobot_ranks(rank, root):
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from rlinf.data.datasets.dagger import RollingLeRobotDataset
+    from rlinf.workers.actor import fsdp_dagger_policy_worker as dagger
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    Worker.torch_platform = torch.cpu
+    actor = _embodied_actor(
+        _embodied_env(1),
+        rank=rank,
+        world_size=2,
+        actor_cls=AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+    actor._logger = logging.getLogger(__name__)
+    actor._stacklevel = 1
+    actor._lerobot_recv_error = actor._lerobot_loader = None
+    actor.enable_online_lerobot = True
+    actor.dataset = RollingLeRobotDataset(root_dir=root, in_memory_mode=True)
+    actor._lerobot_resume_done = True
+    actor._lerobot_resume_error = actor._lerobot_resume_thread = None
+    actor._lerobot_archive_error = OSError("write failed") if rank == 1 else None
+    actor.device = "cpu"
+    actor.is_weight_offloaded = actor.is_optimizer_offloaded = False
+    actor._accelerator_type = None
+    actor._timer_metrics = {}
+    actor._pending_archive_lock = threading.RLock()
+    actor._pending_archive_episodes = []
+    dist.init_process_group(
+        "gloo", init_method=f"file://{root}/group", rank=rank, world_size=2
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(dagger, "time", SimpleNamespace(monotonic=lambda: 100.0))
+            for timestamps, expected_age in (
+                ((None, None), -1),
+                ((None, 94.0), 6),
+                ((98.0, 94.0), 4),
+            ):
+                actor._last_lerobot_episode_time = timestamps[rank]
+                metrics = actor.process_train_metrics(
+                    {"dagger/actor_loss": [2 * rank, 2 * rank + 2]}
+                )
+                assert metrics["dagger/actor_loss"] == 2
+                assert (
+                    metrics["lerobot_dataset/recv/last_episode_age_s"] == expected_age
+                )
+                assert metrics["lerobot_dataset/archive/errors"] == 1
+        with pytest.raises(RuntimeError, match="archive or resume failed") as error:
+            actor._skip_lerobot_training()
+        assert error.value.__cause__ is actor._lerobot_archive_error
+        with pytest.raises(RuntimeError, match="archive or resume failed") as error:
+            actor.save_checkpoint(str(root / "ckpt"), step=1)
+        assert error.value.__cause__ is actor._lerobot_archive_error
+        assert not (root / "ckpt").exists()
+        actor._lerobot_archive_error = None
+        if rank == 1:
+
+            def disconnect():
+                raise ConnectionError("channel disconnected")
+
+            asyncio.run(
+                actor.recv_rollout_trajectories(SimpleNamespace(get_nowait=disconnect))
+            )
+            actor._recv_lerobot_thread.join(timeout=5)
+        with pytest.raises(RuntimeError, match="LeRobot") as error:
+            actor._skip_lerobot_training()
+        if rank == 1:
+            assert isinstance(error.value.__cause__, ConnectionError)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
+    torch.multiprocessing.spawn(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
+
+
 def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
     from rlinf.algorithms.utils import preprocess_loss_inputs
 
@@ -8658,7 +8739,8 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
     assert captured_kwargs[-1]["kwargs"] == {"use_cache": False}
 
 
-def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
+@pytest.mark.parametrize("image_device", [None, "cuda"])
+def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
     """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
     and lazily loads it once when a multimodal GroupDelivery arrives."""
     import base64
@@ -8675,7 +8757,10 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
         def __call__(
             self, *, text, images=None, return_tensors="pt", padding=True, **kw
         ):
-            del return_tensors, padding, kw
+            if image_device is None:
+                assert "images_kwargs" not in kw
+            else:
+                assert kw["images_kwargs"] == {"device": image_device}
             toks = [ord(ch) for ch in text[0]]
             out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
             if images:
@@ -8768,6 +8853,9 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch):
                 ),
             ],
         )
+
+    if image_device is not None:
+        actor.cfg.data.image_processor_device = image_device
 
     # 1. Token-ID GroupDelivery does NOT trigger AutoProcessor loading.
     actor._payload_channels = [
@@ -9197,9 +9285,9 @@ def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
-def test_ma_fsdp_multimodal_mixed_missing_mm_token_type_ids_raises(dynamic):
-    """On models whose get_rope_index requires mm_token_type_ids, a mixed batch
-    with a visual row lacking mm_token_type_ids fails with a clear ValueError."""
+@pytest.mark.parametrize("with_types", [(False,), (False, False), (False, True)])
+def test_ma_fsdp_multimodal_missing_mm_token_type_ids_raises(dynamic, with_types):
+    """Reject missing visual token types even when no row supplies them."""
 
     class _InnerWithMmTypes(torch.nn.Module):
         def get_rope_index(
@@ -9221,7 +9309,7 @@ def test_ma_fsdp_multimodal_mixed_missing_mm_token_type_ids_raises(dynamic):
             self.model = _InnerWithMmTypes()
 
         def forward(self, *args, **kwargs):
-            raise AssertionError("forward should not be reached on invalid mixed batch")
+            raise AssertionError("forward should not be reached on invalid visual rows")
 
     actor = _multi_turn_actor(dynamic)
     actor.model = _ModelRequiringMmTypes()
@@ -9232,23 +9320,19 @@ def test_ma_fsdp_multimodal_mixed_missing_mm_token_type_ids_raises(dynamic):
     pix = torch.randn(16, 96)
     grid = torch.tensor([[1, 4, 4]], dtype=torch.long)
 
-    mixed_batch = {
-        "input_ids": [img_ids, img_ids],
-        "position_ids": [
-            torch.arange(img_ids.numel(), dtype=torch.long),
-            torch.arange(img_ids.numel(), dtype=torch.long),
-        ],
-        "multi_modal_inputs": [
-            {"pixel_values": pix, "image_grid_thw": grid},
-            {
-                "pixel_values": pix,
-                "image_grid_thw": grid,
-                "mm_token_type_ids": mm_types,
-            },
-        ],
+    rows = []
+    for include_types in with_types:
+        row = {"pixel_values": pix, "image_grid_thw": grid}
+        if include_types:
+            row["mm_token_type_ids"] = mm_types
+        rows.append(row)
+    batch = {
+        "input_ids": [img_ids] * len(rows),
+        "position_ids": [torch.arange(img_ids.numel())] * len(rows),
+        "multi_modal_inputs": rows,
     }
     with pytest.raises(ValueError, match="mm_token_type_ids"):
-        actor.forward_batch(mixed_batch)
+        actor.forward_batch(batch)
 
 
 def test_ma_fsdp_padded_dummy_visual_ignores_masked_padding_logits():

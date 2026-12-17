@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import json
 import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from omegaconf import DictConfig
@@ -86,12 +88,39 @@ _SESSION_BUSY = (
 _REPORTED_HISTORY_LIMIT = 4096
 
 
+def _visual_placeholder_ids(model_path: Optional[str]) -> frozenset[int]:
+    """Read visual feature IDs from a local checkpoint or an offline Hub cache."""
+    if not model_path:
+        return frozenset()
+    config = Path(model_path) / "config.json"
+    if not config.is_file():
+        if config.is_absolute() or Path(model_path).is_dir():
+            return frozenset()
+        from huggingface_hub import try_to_load_from_cache
+        from huggingface_hub.errors import HFValidationError
+
+        try:
+            cached = try_to_load_from_cache(model_path, "config.json")
+        except HFValidationError:
+            return frozenset()
+        if not isinstance(cached, str):
+            return frozenset()
+        config = Path(cached)
+
+    metadata = json.loads(config.read_text())
+    return frozenset(
+        token_id
+        for key in ("image_token_id", "video_token_id")
+        if type(token_id := metadata.get(key)) is int and token_id >= 0
+    )
+
+
 @dataclass(frozen=True)
 class AgenticHttpResponse:
     """Pure-Python HTTP response returned by :class:`AgenticEntry`.
 
-    ``http_server.py`` converts this into a FastAPI ``JSONResponse`` or
-    ``Response``, keeping :class:`AgenticEntry` free of FastAPI imports.
+    ``http_server.py`` converts this into an ``aiohttp.web`` response or
+    structured payload for :class:`HTTPServer`.
     """
 
     status_code: int
@@ -237,6 +266,10 @@ class AgenticEntry:
         self._return_logprob = bool(cfg.rollout.return_logprobs)
         self._topk_log_probs = int(session_server_cfg.get("topk_log_probs", 0))
         self._detokenize = bool(cfg.rollout.get("detokenize", True))
+        model = cfg.rollout.get("model")
+        self._visual_placeholder_ids = _visual_placeholder_ids(
+            model.get("model_path") if model else None
+        )
         self._discard_record_ttl_s = float(cfg.rollout.router.max_idle_secs)
         self._verify_assembly = bool(session_server_cfg.verify_assembly)
         self._use_media_urls = bool(session_server_cfg.get("use_media_urls", True))
@@ -848,6 +881,8 @@ class AgenticEntry:
                     "the engine aborted this generation; the turn failed and "
                     "no payload was written",
                 )
+            if any(type(token) is not int or token < 0 for token in output_ids):
+                return None, (500, "engine output_ids must be non-negative integers")
             weight_version = meta_info.get("weight_version")
             if weight_version == "default":
                 return None, (
@@ -874,41 +909,35 @@ class AgenticEntry:
                 )
                 return None, (410, f"group {session.group_id} was discarded")
 
+            # HF counts every image/video pad as a feature slot, even in replies.
+            if is_text_mode and self._visual_placeholder_ids:
+                unexpected = self._visual_placeholder_ids.intersection(output_ids)
+                if unexpected:
+                    reason = (
+                        f"group {session.group_id} trajectory {session.traj_index} "
+                        f"turn {len(session.turns)} generated visual placeholder "
+                        f"IDs {sorted(unexpected)}"
+                    )
+                    await self._void_group(session.group_id, reason)
+                    return None, (410, reason)
+
             logprobs = None
             topk_ids = None
             topk_logprobs = None
-            if need_topk:
+            if need_topk or self._return_logprob:
                 try:
                     token_lps, topk_ids, topk_logprobs = extract_topk_logprobs(
                         meta_info, output_ids, topk_num
                     )
                 except ValueError as exc:
-                    return None, (500, f"invalid engine top-K logprobs: {exc}")
+                    return None, (500, f"invalid engine logprobs: {exc}")
                 if self._return_logprob:
                     if len(output_ids) == 0 and token_lps is None:
                         logprobs = []
-                    elif token_lps is None or len(token_lps) != len(output_ids):
-                        return None, (
-                            500,
-                            "engine omitted or mismatched output_token_logprobs "
-                            f"(got {None if token_lps is None else len(token_lps)}, "
-                            f"expected {len(output_ids)})",
-                        )
+                    elif token_lps is None:
+                        return None, (500, "engine omitted output_token_logprobs")
                     else:
                         logprobs = token_lps
-            elif self._return_logprob:
-                token_logprobs = meta_info.get("output_token_logprobs")
-                if len(output_ids) == 0 and token_logprobs is None:
-                    logprobs = []
-                elif token_logprobs is None or len(token_logprobs) != len(output_ids):
-                    return None, (
-                        500,
-                        "engine omitted or mismatched output_token_logprobs "
-                        f"(got {None if token_logprobs is None else len(token_logprobs)}, "
-                        f"expected {len(output_ids)})",
-                    )
-                else:
-                    logprobs = [float(item[0]) for item in token_logprobs]
 
             output_text = result.get("text")
             if is_text_mode and not use_tito_ids and output_text is None:
@@ -918,10 +947,16 @@ class AgenticEntry:
                     "mode; enable rollout.detokenize=True or pass input_ids "
                     "for TITO mode",
                 )
-            raw_prompt_tokens = meta_info.get("prompt_tokens")
-            prompt_tokens = (
-                int(raw_prompt_tokens) if raw_prompt_tokens is not None else None
-            )
+            prompt_tokens = meta_info.get("prompt_tokens")
+            if isinstance(prompt_tokens, str) and prompt_tokens.isdecimal():
+                prompt_tokens = int(prompt_tokens)
+            if prompt_tokens is not None and (
+                type(prompt_tokens) is not int or prompt_tokens < 0
+            ):
+                return None, (
+                    500,
+                    "engine prompt_tokens must be a non-negative integer",
+                )
             turn.output_len = len(output_ids)
             part = PayloadPart(
                 group_id=session.group_id,
@@ -990,7 +1025,7 @@ class AgenticEntry:
                     "finish_reason": dict(finish_reason),
                     "weight_version": weight_version,
                     "cached_tokens": meta_info.get("cached_tokens", 0),
-                    "prompt_tokens": meta_info.get("prompt_tokens", 0),
+                    "prompt_tokens": prompt_tokens or 0,
                     "logprobs": logprobs if self._verify_assembly else None,
                 },
                 None,
