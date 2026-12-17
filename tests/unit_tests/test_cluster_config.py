@@ -1279,6 +1279,7 @@ def test_process_that_built_a_cluster_keeps_its_exit_code():
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGSEGV"), reason="POSIX SIGSEGV required")
+@pytest.mark.parametrize("backend_module", ["torch_npu", "torch.corex"])
 @pytest.mark.parametrize(
     ("assertion_expr", "expected_rc", "expected_marker"),
     [
@@ -1286,16 +1287,20 @@ def test_process_that_built_a_cluster_keeps_its_exit_code():
         ("False", 1, "1 failed"),
     ],
 )
-def test_npu_ray_pytest_teardown_preserves_status_and_summary(
-    tmp_path: Path, assertion_expr: str, expected_rc: int, expected_marker: str
+def test_vendor_torch_ray_pytest_teardown_preserves_status_and_summary(
+    tmp_path: Path,
+    backend_module: str,
+    assertion_expr: str,
+    expected_rc: int,
+    expected_marker: str,
 ):
     (tmp_path / "conftest.py").symlink_to(
         Path(__file__).resolve().with_name("conftest.py")
     )
-    test_file = tmp_path / "test_npu_teardown.py"
+    test_file = tmp_path / "test_vendor_teardown.py"
     test_file.write_text(
         "import atexit, os, signal, sys, types\n"
-        "sys.modules['torch_npu'] = types.ModuleType('torch_npu')\n"
+        f"sys.modules[{backend_module!r}] = types.ModuleType({backend_module!r})\n"
         "sys.modules['ray._raylet'] = types.ModuleType('ray._raylet')\n"
         "atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))\n"
         f"def test_case():\n    assert {assertion_expr}\n",
