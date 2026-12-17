@@ -4988,6 +4988,91 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         c0.close()
         c1.close()
 
+    # Failed sync/async sends on closed Connections still release presplit buffer exports.
+    a_fail = array.array("i", [1] * 25_000)
+    try:
+        c0.send({"arr": a_fail}, async_op=False)
+        raise AssertionError("expected send failure on closed Connection")
+    except Exception:
+        a_fail.append(2)
+
+    with SHMBufferPool.create(size_bytes=400_000) as pool:
+        mv_ro = pool._shm.buf[:300_000].cast("H").toreadonly()
+        w_fail = c0.send({"mv": mv_ro}, async_op=True)
+        try:
+            w_fail.wait()
+            raise AssertionError("expected async send failure on closed Connection")
+        except Exception:
+            mv_ro.release()
+            pool.close()
+
+    # Standalone (start_work_queues=False) failed sync send also releases presplit exports.
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port_sa = s.getsockname()[1]
+    spec_sa = ConnectionSpec(
+        name=f"test_buf_fail_sa_{port_sa}",
+        master_addr="127.0.0.1",
+        master_port=port_sa,
+        peers=spec.peers,
+    )
+    st_sa0 = _dist.TCPStore(
+        "127.0.0.1",
+        port_sa,
+        2,
+        is_master=True,
+        timeout=_timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    st_sa1 = _dist.TCPStore(
+        "127.0.0.1",
+        port_sa,
+        2,
+        is_master=False,
+        timeout=_timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    sa_conns: list[Any] = [None, None]
+    ts0 = _threading.Thread(
+        target=lambda: sa_conns.__setitem__(
+            0, Connection(spec_sa, rank=0, store=st_sa0, start_work_queues=False)
+        )
+    )
+    ts1 = _threading.Thread(
+        target=lambda: sa_conns.__setitem__(
+            1, Connection(spec_sa, rank=1, store=st_sa1, start_work_queues=False)
+        )
+    )
+    ts0.start()
+    ts1.start()
+    ts0.join(timeout=15)
+    ts1.join(timeout=15)
+    sa_conns[0].close()
+    sa_conns[1].close()
+    a_sa = array.array("i", [1] * 25_000)
+    try:
+        sa_conns[0].send({"arr": a_sa}, async_op=False)
+        raise AssertionError("expected standalone send failure on closed Connection")
+    except Exception:
+        a_sa.append(2)
+
+    # Cyclic containers raise RecursionError instead of hanging in _stage_device_tensors.
+    cyc: list[Any] = []
+    cyc.append(cyc)
+    with pytest.raises(RecursionError):
+        codec.encode(cyc)
+
+    # Decoding uncompressed tensors from contiguous uint8 slices with non-zero storage_offset.
+    t_payload = {"kkkk": torch.arange(8, dtype=torch.float32)}
+    t_raw = codec.encode(t_payload)
+    backing = torch.zeros(len(t_raw) + 8, dtype=torch.uint8)
+    for off in range(8):
+        sl = backing[off : off + len(t_raw)]
+        sl.copy_(torch.frombuffer(bytearray(t_raw), dtype=torch.uint8))
+        assert sl.storage_offset() == off
+        dec = codec.decode(sl)
+        assert torch.equal(dec["kkkk"], t_payload["kkkk"])
+
     # 4. world_size=1 recv_bytes_decode isolates decoder ValueError without aborting Transport.
     with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))

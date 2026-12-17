@@ -916,7 +916,7 @@ class _FrameBlobSource(_BlobSource):
         if codec_name == "none":
             if self._raw_tensor is not None:
                 raw_slice = self._raw_tensor[abs_offset : abs_offset + raw_nbytes]
-                if abs_offset % dtype.itemsize != 0:
+                if raw_slice.storage_offset() % dtype.itemsize != 0:
                     raw_slice = raw_slice.clone()
                 return raw_slice.view(dtype).reshape(valid_shape)
             writable_buf, base = self._ensure_writable_payload()
@@ -1572,6 +1572,69 @@ class BinaryFrameCodec:
                     )
         return self._native_codecs[codec_name]
 
+    @classmethod
+    def _collect_device_tensors(
+        cls,
+        obj: Any,
+        torch_mod: Any,
+        fast_scalars: frozenset[type],
+        device_tensors: dict[int, torch.Tensor],
+    ) -> None:
+        """Recursively collect unique non-empty non-CPU tensors without closure cycles."""
+        _type = type
+        t = _type(obj)
+        if t in fast_scalars:
+            return
+        if t is list:
+            n = len(obj)
+            if n == 0:
+                return
+            if (
+                n == 2
+                and _type(obj[0]) in fast_scalars
+                and _type(obj[1]) in fast_scalars
+            ):
+                return
+            if n > 4 and set(map(_type, obj)) <= fast_scalars:
+                return
+            for v in obj:
+                cls._collect_device_tensors(v, torch_mod, fast_scalars, device_tensors)
+            return
+        if t is dict:
+            if not obj or set(map(_type, obj.values())) <= fast_scalars:
+                return
+            for v in obj.values():
+                cls._collect_device_tensors(v, torch_mod, fast_scalars, device_tensors)
+            return
+        if isinstance(obj, torch_mod.Tensor):
+            if obj.device.type != "cpu" and obj.numel() > 0:
+                device_tensors.setdefault(id(obj), obj)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                cls._collect_device_tensors(v, torch_mod, fast_scalars, device_tensors)
+        elif isinstance(obj, (list, tuple, set)):
+            for v in obj:
+                cls._collect_device_tensors(v, torch_mod, fast_scalars, device_tensors)
+        elif not isinstance(obj, type):
+            field_names = cls._wire_struct_fields(obj)
+            if field_names is not None:
+                seen_fields: set[str] = set()
+                for field_name in field_names:
+                    if hasattr(obj, field_name):
+                        seen_fields.add(field_name)
+                        cls._collect_device_tensors(
+                            getattr(obj, field_name),
+                            torch_mod,
+                            fast_scalars,
+                            device_tensors,
+                        )
+                if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
+                    for k, v in obj.__dict__.items():
+                        if k not in seen_fields:
+                            cls._collect_device_tensors(
+                                v, torch_mod, fast_scalars, device_tensors
+                            )
+
     def _stage_device_tensors(
         self,
         payload: Any,
@@ -1581,58 +1644,14 @@ class BinaryFrameCodec:
             return {}, []
         torch_mod = _torch
         fast_scalars = self._FAST_SCALARS_WITH_BYTES
-        _type = type
-        if _type(payload) in fast_scalars:
+        if type(payload) in fast_scalars:
             return {}, []
         device_tensors: dict[int, torch.Tensor] = {}
 
-        # 1. Collect all unique non-empty non-CPU tensors iteratively (no
-        #    self-referencing closure cycle pinning GPU tensors until GC).
-        stack: list[Any] = [payload]
-        while stack:
-            obj = stack.pop()
-            t = _type(obj)
-            if t in fast_scalars:
-                continue
-            if t is list:
-                n = len(obj)
-                if n == 0:
-                    continue
-                if (
-                    n == 2
-                    and _type(obj[0]) in fast_scalars
-                    and _type(obj[1]) in fast_scalars
-                ):
-                    continue
-                if n > 4 and set(map(_type, obj)) <= fast_scalars:
-                    continue
-                stack.extend(obj)
-                continue
-            if t is dict:
-                if not obj or set(map(_type, obj.values())) <= fast_scalars:
-                    continue
-                stack.extend(obj.values())
-                continue
-            if isinstance(obj, torch_mod.Tensor):
-                if obj.device.type != "cpu" and obj.numel() > 0:
-                    device_tensors.setdefault(id(obj), obj)
-            elif isinstance(obj, dict):
-                stack.extend(obj.values())
-            elif isinstance(obj, (list, tuple, set)):
-                stack.extend(obj)
-            elif not isinstance(obj, type):
-                field_names = self._wire_struct_fields(obj)
-                if field_names is not None:
-                    seen_fields: set[str] = set()
-                    for field_name in field_names:
-                        if hasattr(obj, field_name):
-                            seen_fields.add(field_name)
-                            stack.append(getattr(obj, field_name))
-                    if dataclasses.is_dataclass(obj) and hasattr(obj, "__dict__"):
-                        for k, v in obj.__dict__.items():
-                            if k not in seen_fields:
-                                stack.append(v)
-
+        # 1. Collect all unique non-empty non-CPU tensors recursively via a
+        #    stateless classmethod (no closure cycle and native RecursionError
+        #    protection on cyclic containers).
+        self._collect_device_tensors(payload, torch_mod, fast_scalars, device_tensors)
         if not device_tensors:
             return {}, []
 

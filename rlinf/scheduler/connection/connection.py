@@ -2421,19 +2421,23 @@ class Connection:
         # 2. Standalone / HTTP 2-rank path (no background work queues):
         #    execute synchronously on the caller's thread.
         if not self._start_work_queues:
-            if async_op:
-                raise ValueError(
-                    f"Connection {self._name!r} was created with start_work_queues=False "
-                    "and does not support async_op=True."
+            try:
+                if async_op:
+                    raise ValueError(
+                        f"Connection {self._name!r} was created with start_work_queues=False "
+                        "and does not support async_op=True."
+                    )
+                self._atomic_send(
+                    None,
+                    object=object,
+                    comm_id=send_comm_id,
+                    options=options,
+                    piggyback_payload=piggyback_payload,
+                    presplit=presplit,
                 )
-            self._atomic_send(
-                None,
-                object=object,
-                comm_id=send_comm_id,
-                options=options,
-                piggyback_payload=piggyback_payload,
-                presplit=presplit,
-            )
+            finally:
+                if presplit is not None:
+                    self._wire_codec._release_chunks(presplit[0], presplit[3])
             return None
 
         # 3. Cluster work-queue path: map comm_id to a striped channel queue,
@@ -2466,6 +2470,12 @@ class Connection:
             send_event.record()
 
         if async_op:
+            if presplit is not None:
+                send_work.add_done_callback(
+                    lambda _fut, _c=presplit[0], _o=presplit[3]: (
+                        self._wire_codec._release_chunks(_c, _o)
+                    )
+                )
             send_work._accel_device_index = self._capture_caller_accel_device(
                 object if isinstance(object, torch.Tensor) else None
             )
@@ -2473,9 +2483,13 @@ class Connection:
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
             return send_work
-        self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
-        send_work(None)
-        send_work.wait()
+        try:
+            self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
+            send_work(None)
+            send_work.wait()
+        finally:
+            if presplit is not None:
+                self._wire_codec._release_chunks(presplit[0], presplit[3])
         return None
 
     def try_send_inline(self, obj: Any, *, max_bytes: int = 32768) -> bool:
