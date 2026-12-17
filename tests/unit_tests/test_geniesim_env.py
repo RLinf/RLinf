@@ -23,7 +23,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
 
-from rlinf.envs import get_env_cls
+from rlinf.envs import EnvRegistry
 from rlinf.envs.action_utils import prepare_actions
 from rlinf.envs.sim.geniesim import geniesim_env
 from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv, wrap_geniesim_observation
@@ -266,7 +266,7 @@ def simulator(monkeypatch):
 
 
 def test_registration_and_observation_action_contract():
-    assert get_env_cls("geniesim") is GenieSimEnv
+    assert EnvRegistry.get("geniesim").resolve_env_cls() is GenieSimEnv
     raw = _VecEnv(_Client())
     raw.init({"num_envs": 2})
     obs = wrap_geniesim_observation(raw._observation())

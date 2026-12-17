@@ -5099,7 +5099,7 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
             "env": {
                 "train": {
                     "smooth_intervene": True,
-                    "env_type": "realworld",
+                    "env_type": "real",
                     "use_pico": True,
                     "use_spacemouse": False,
                 }

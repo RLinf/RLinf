@@ -16,7 +16,6 @@ from typing import Any
 
 import torch
 
-from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout
 from rlinf.models.embodiment.prefix_features import PREFIX_OBS_KEYS
 from rlinf.utils.nested_dict_process import copy_dict_tensor
@@ -45,13 +44,7 @@ def use_simulator_transition_replay(cfg: Any) -> bool:
 
 
 def _is_maniskill_rlt(env_cfg: Any) -> bool:
-    try:
-        return (
-            SupportedEnvType(env_cfg.get("env_type", ""))
-            == SupportedEnvType.MANISKILL_RLT
-        )
-    except ValueError:
-        return False
+    return env_cfg.get("env_type", "") == "maniskill_rlt"
 
 
 def use_maniskill_rlt_env(cfg: Any) -> bool:

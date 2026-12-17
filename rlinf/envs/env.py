@@ -161,7 +161,3 @@ class Env(ABC):
 
     def close(self) -> None:
         """Release any resources owned by this environment instance."""
-
-
-# Re-exported here so existing imports from ``rlinf.envs.env`` remain valid.
-from .vector_env import VectorEnv  # noqa: E402, F401

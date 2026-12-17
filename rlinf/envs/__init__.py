@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import importlib
-from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from rlinf.utils.robosuite_compat import install_robosuite_egl_device_shim
@@ -67,74 +66,6 @@ if TYPE_CHECKING:
         ToolSchema,
     )
     from .vector_env import BatchVectorEnv, VectorEnv
-
-
-class SupportedEnvType(Enum):
-    """Built-in embodied environment type names (compatibility facade over :class:`EnvRegistry`)."""
-
-    MANISKILL = "maniskill"
-    MANISKILL_RLT = "maniskill_rlt"
-    LIBERO = "libero"
-    ROBOTWIN = "robotwin"
-    ROBODOJO = "robodojo"
-    ISAACLAB = "isaaclab"
-    METAWORLD = "metaworld"
-    BEHAVIOR = "behavior"
-    CALVIN = "calvin"
-    ROBOCASA = "robocasa"
-    ROBOCASA365 = "robocasa365"
-    REAL = "real"
-    FRANKASIM = "frankasim"
-    HABITAT = "habitat"
-    WORLD_MODEL = "world_model"
-    GENESIS = "genesis"
-    EMBODICHAIN = "embodichain"
-    ROBOVERSE = "roboverse"
-    GENIESIM = "geniesim"
-    D4RL = "d4rl"
-    MUJOCO_WARP = "mujoco_warp"
-    DIFFUSION = "diffusion"
-    POLARIS = "polaris"
-    DEXJOCO = "dexjoco"
-    ROBOLAB = "robolab"
-    SIMPLE = "simple"
-    G1_MIMIC = "g1_mimic"
-
-    @classmethod
-    def _missing_(cls, value: object) -> SupportedEnvType | None:
-        """Accept retired environment spellings mapped by :func:`resolve_env_alias`."""
-        from .builtins import resolve_env_alias
-
-        canonical = resolve_env_alias(value)
-        if canonical != value:
-            for member in cls:
-                if member.value == canonical:
-                    return member
-        return None
-
-
-def get_env_cls(
-    env_type: str | SupportedEnvType, env_cfg: Any = None, *, env_dir: Any = None
-):
-    """Resolve the environment class or factory registered under ``env_type``.
-
-    Args:
-        env_type: Registered environment name (e.g., ``"maniskill"``, ``"libero"``).
-        env_cfg: Optional environment configuration passed to config-aware resolvers.
-        env_dir: Optional isolated install directory holding ``registry.json``.
-
-    Returns:
-        Environment class or factory corresponding to ``env_type``.
-    """
-    from .registry import EnvRegistry
-
-    try:
-        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
-    except KeyError as exc:
-        raise ValueError(
-            f"{env_type!r} is not a registered environment in EnvRegistry."
-        ) from exc
-    return manifest.resolve_env_cls(env_cfg)
 
 
 _LAZY_EXPORTS: dict[str, str] = {
@@ -217,14 +148,12 @@ __all__ = [
     "SandboxCapabilities",
     "SandboxRegistry",
     "ShardConfig",
-    "SupportedEnvType",
     "SyncEnvClient",
     "ToolResult",
     "ToolSchema",
     "VectorEnv",
     "VenvSandbox",
     "VerifyReport",
-    "get_env_cls",
     "per_env",
     "register_env",
 ]

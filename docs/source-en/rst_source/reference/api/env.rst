@@ -11,15 +11,18 @@ EnvWorker
    :members:
    :member-order: bysource
 
-Environment Factory
--------------------
+Environment Registry
+--------------------
 
-.. autoclass:: rlinf.envs.SupportedEnvType
+.. autoclass:: rlinf.envs.registry.EnvRegistry
    :members:
-   :undoc-members:
    :member-order: bysource
 
-.. autofunction:: rlinf.envs.get_env_cls
+.. autoclass:: rlinf.envs.install.manifest.EnvManifest
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.registry.register_env
 
 RealWorldEnv
 ------------

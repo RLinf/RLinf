@@ -197,8 +197,6 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
     _PROXY_METHODS = {
         "offload",
         "onload",
-        "start_env",
-        "stop_env",
         "close",
         "get_state",
         "load_state",
@@ -257,10 +255,6 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
             self.onload()
         return self._group[0]
 
-    def start_env(self):
-        if self._group.is_offloaded:
-            self._has_valid_state = self._group.onload()
-
     def onload(self, force: bool = False):
         if not force and not self._group.is_offloaded:
             return
@@ -282,9 +276,6 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
                 pass
         self._has_valid_state = False
         self._group.offload(keep_state=False)
-
-    def stop_env(self):
-        self.offload(keep_state=True)
 
     def close(self):
         self._group.close()

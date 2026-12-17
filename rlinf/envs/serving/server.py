@@ -51,7 +51,7 @@ from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..env import EnvPhase, EvalResult, ShardConfig, VectorEnv
+from ..env import EnvPhase, EvalResult, ShardConfig
 from ..install.manifest import EnvManifest
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -61,6 +61,7 @@ from ..sandbox import (
     SandboxRegistry,
     VenvSandbox,
 )
+from ..vector_env import VectorEnv
 from .inspector import (
     STOPPED_HTTP_STATUS,
     _EnvInspector,
@@ -670,15 +671,6 @@ class EnvServer:
 
     def _resolve_factory(self) -> Callable[..., Any] | None:
         if self._env_factory is not None:
-            return self._env_factory
-        if (
-            self._manifest.mode == "vector"
-            and EnvRegistry.is_builtin_manifest(self._manifest)
-            and not EnvRegistry.has_registered_override(self._manifest.name)
-        ):
-            from .. import get_env_cls
-
-            self._env_factory = get_env_cls(self._manifest.name, self._env_cfg)
             return self._env_factory
         if (
             self._manifest.class_resolver is not None

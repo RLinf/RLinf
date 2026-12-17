@@ -962,11 +962,14 @@ def test_sandboxes_yaml_parsing_and_validation():
 
 
 def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeypatch):
-    import rlinf.envs as envs_module
     from rlinf.envs.layout import EnvLayout
     from rlinf.workers.env.env_worker import EnvWorker
 
-    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+    monkeypatch.setitem(
+        EnvRegistry._MANIFESTS,
+        "maniskill",
+        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+    )
 
     # 1. Auto-launched EnvServer with server-side InsertDelay wrapper + async wait_delay.
     train_cfg = OmegaConf.create(
@@ -1297,7 +1300,6 @@ def test_batched_reset_step_release_resize_and_multi_shard_failover():
 
 
 def test_cooperative_stop_unblocks_eval_and_close_slot_and_worker_helpers(monkeypatch):
-    import rlinf.envs as envs_module
     from rlinf.envs.layout import EnvLayout
     from rlinf.workers.env.env_worker import EnvWorker
 
@@ -1338,7 +1340,11 @@ def test_cooperative_stop_unblocks_eval_and_close_slot_and_worker_helpers(monkey
             asyncio.run(w.close_eval_envs())
 
     # 2. _maybe_wait_env_delay() works cleanly on ws-stream and http-frame transports (no cross-loop error).
-    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+    monkeypatch.setitem(
+        EnvRegistry._MANIFESTS,
+        "maniskill",
+        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+    )
     for transport in ("ws-stream", "http-frame"):
         train_cfg = OmegaConf.create(
             {
@@ -2300,10 +2306,9 @@ def test_build_subprocess_env_activates_venv_and_cli_serve_delegation(
     assert "--venv" in err_missing.getvalue()
 
 
-def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_none(
+def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_cls_none(
     tmp_path: Path,
 ):
-    from rlinf.envs import get_env_cls
     from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.envs.serving.process import _atomic_write_json
     from rlinf.robotics.discovery.registry import RobotInfo
@@ -2410,9 +2415,9 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_get_env_cls_
     with pytest.raises(RuntimeError, match="RobotInfo"):
         _EnvInspector.serialize_worker_info(robot_wi)
 
-    # 3. get_env_cls("maniskill", None) never raises AttributeError (F7).
+    # 3. EnvRegistry.get("maniskill").resolve_env_cls(None) never raises AttributeError (F7).
     try:
-        cls = get_env_cls("maniskill", None)
+        cls = EnvRegistry.get("maniskill").resolve_env_cls(None)
         assert cls.__name__ == "ManiskillEnv"
     except ImportError:
         pass
@@ -3261,7 +3266,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
 
 
 def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
-    import rlinf.envs as envs_module
     from rlinf.envs.layout import EnvLayout
     from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.workers.env.env_worker import EnvWorker
@@ -3303,7 +3307,11 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
     asyncio.run(_run_timeout_checks())
 
     # EnvWorker local launch disables the 120s request cutoff to match direct calls.
-    monkeypatch.setattr(envs_module, "get_env_cls", lambda _t, _c=None: VectorSimEnv)
+    monkeypatch.setitem(
+        EnvRegistry._MANIFESTS,
+        "maniskill",
+        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+    )
     train_cfg = OmegaConf.create(
         {
             "env_type": "maniskill",
@@ -3823,9 +3831,7 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     assert "force" not in inspect.signature(BatchVectorEnv.onload).parameters
 
     # F7: EnvServer.from_manifest honors a custom manifest reusing a built-in name.
-    assert EnvRegistry.is_builtin_manifest(EnvRegistry.get("libero")) is True
     custom_manifest = EnvManifest(name="libero", mode="vector", loader=VectorSimEnv)
-    assert EnvRegistry.is_builtin_manifest(custom_manifest) is False
 
     async def _check_custom_manifest():
         async with EnvServer.from_manifest(custom_manifest, num_envs=2) as srv:

@@ -16,37 +16,9 @@
 
 from __future__ import annotations
 
-import warnings
-from enum import Enum
 from typing import Any
 
 from .install.manifest import EnvManifest, ResourceSpec
-
-
-def resolve_env_alias(name: object, *, warn: bool = True) -> str:
-    """Resolve retired environment spellings to canonical registry names."""
-    raw = name.value if isinstance(name, Enum) else str(name)
-    if raw == "realworld":
-        if warn:
-            warnings.warn(
-                "env_type 'realworld' is retired. Use 'real'.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-        return "real"
-
-    from rlinf.envs.sim.world_model.registry import get_backend_name
-
-    backend = get_backend_name(raw)
-    if backend is not None:
-        if warn:
-            warnings.warn(
-                f"env_type {raw!r} is retired. Use 'world_model' with backend: {backend}.",
-                DeprecationWarning,
-                stacklevel=3,
-            )
-        return "world_model"
-    return raw
 
 
 def _resolve_maniskill_cls(env_cfg: Any = None) -> type[Any]:

@@ -35,7 +35,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from .builtins import BUILTIN_ENV_MANIFESTS, resolve_env_alias
+from .builtins import BUILTIN_ENV_MANIFESTS
 from .env import load_env_extension_modules
 from .install.manifest import EnvManifest, EnvMode, ResourceSpec
 
@@ -85,25 +85,6 @@ class EnvRegistry:
             cls._MANIFESTS.pop(name, None)
 
     @classmethod
-    def is_builtin(cls, name: object) -> bool:
-        """Return whether ``name`` resolves to a built-in manifest."""
-        return resolve_env_alias(name, warn=False) in cls._BUILTINS
-
-    @classmethod
-    def is_builtin_manifest(cls, manifest: EnvManifest) -> bool:
-        """Return whether ``manifest`` equals the unmodified built-in manifest for its name."""
-        canonical = resolve_env_alias(manifest.name, warn=False)
-        builtin = cls._BUILTINS.get(canonical)
-        return builtin is not None and manifest == builtin
-
-    @classmethod
-    def has_registered_override(cls, name: object) -> bool:
-        """Return whether ``name`` has an explicit in-process registration."""
-        canonical = resolve_env_alias(name, warn=False)
-        with cls._LOCK:
-            return canonical in cls._MANIFESTS
-
-    @classmethod
     def load_external(cls) -> None:
         """Load ``rlinf.envs`` entry points and ``RLINF_EXT_MODULE`` once per process."""
         with cls._LOCK:
@@ -141,8 +122,7 @@ class EnvRegistry:
         cls, name: str, *, env_dir: str | Path | None = None
     ) -> str | None:
         """Return the sandbox type recorded when ``name`` was installed in ``env_dir``."""
-        canonical = resolve_env_alias(name, warn=False)
-        entry = cls._read_dir_entry(canonical, env_dir)
+        entry = cls._read_dir_entry(str(name), env_dir)
         if entry is None:
             return None
         installed_sb = entry.get("sandbox")
@@ -165,9 +145,9 @@ class EnvRegistry:
             and not raw.get("loader")
             and not raw.get("class_resolver")
         ):
-            # Installed built-in slots may only record install metadata (e.g.
-            # deps/sandbox/python) or pre-Phase-2 manifests; inherit omitted
-            # built-in runtime hooks unless explicitly overridden in the entry.
+            # Installed slots for built-in environments may only store install
+            # metadata (e.g. deps/sandbox/python); inherit omitted built-in
+            # runtime hooks unless explicitly overridden in the entry.
             overrides: dict[str, Any] = {}
             for field_name in (
                 "mode",
@@ -191,7 +171,7 @@ class EnvRegistry:
     @classmethod
     def get(
         cls,
-        name: object,
+        name: str,
         *,
         env_dir: str | Path | None = None,
     ) -> EnvManifest:
@@ -206,7 +186,7 @@ class EnvRegistry:
             KeyError: If no environment matches ``name``.
         """
         cls.load_external()
-        canonical = resolve_env_alias(name)
+        canonical = str(name)
         with cls._LOCK:
             registered = cls._MANIFESTS.get(canonical)
         if registered is not None:

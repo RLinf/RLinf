@@ -118,30 +118,31 @@ def test_removed_env_python_interpreter_path_fails_fast():
         validate_env_sandbox_cfg(full_cfg)
 
 
-def test_unified_env_registry_builtins_aliases_actions_and_hooks():
+def test_unified_env_registry_builtins_actions_and_hooks():
     from pathlib import Path
 
     import yaml
 
-    from rlinf.envs import EnvRegistry, SupportedEnvType, get_env_cls, register_env
+    from rlinf.envs import EnvRegistry, register_env
     from rlinf.envs.action_utils import prepare_actions
+    from rlinf.envs.builtins import BUILTIN_ENV_MANIFESTS
 
-    # Every SupportedEnvType member is registered lazily in EnvRegistry.
-    for member in SupportedEnvType:
-        manifest = EnvRegistry.get(member.value)
-        assert manifest.name == member.value
-        assert manifest.mode == "vector"
-        assert manifest.loader is not None or manifest.class_resolver is not None
+    # Every built-in manifest resolves lazily through EnvRegistry.
+    assert len(BUILTIN_ENV_MANIFESTS) >= 29
+    for name, expected in BUILTIN_ENV_MANIFESTS.items():
+        manifest = EnvRegistry.get(name)
+        assert manifest == expected
+        if manifest.mode == "vector":
+            assert manifest.loader is not None or manifest.class_resolver is not None
 
-    # Retired aliases resolve with DeprecationWarning.
-    with pytest.warns(DeprecationWarning, match="realworld"):
-        real_manifest = EnvRegistry.get("realworld")
+    # Canonical names resolve cleanly; retired aliases are rejected.
+    real_manifest = EnvRegistry.get("real")
     assert real_manifest.name == "real"
     assert real_manifest.physical is True
-
-    with pytest.warns(DeprecationWarning, match="wan_wm"):
-        wm_manifest = EnvRegistry.get("wan_wm")
-    assert wm_manifest.name == "world_model"
+    with pytest.raises(KeyError):
+        EnvRegistry.get("realworld")
+    with pytest.raises(KeyError):
+        EnvRegistry.get("wan_wm")
 
     assert EnvRegistry.get("robodojo").supports_offload is False
     assert EnvRegistry.get("robolab").supports_offload is False
@@ -198,7 +199,10 @@ def test_unified_env_registry_builtins_aliases_actions_and_hooks():
         pass
 
     try:
-        assert get_env_cls("unit_registry_action_env") is _DummyRegisteredEnv
+        assert (
+            EnvRegistry.get("unit_registry_action_env").resolve_env_cls()
+            is _DummyRegisteredEnv
+        )
         doubled = prepare_actions(
             raw.copy(),
             "unit_registry_action_env",
@@ -362,13 +366,22 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
 
     requested = []
 
-    def get_env_cls(env_type, env_cfg):
-        requested.append(env_type)
-        return Simulator
+    def _make_resolver(name):
+        def _resolve(_env_cfg):
+            requested.append(name)
+            return Simulator
+
+        return _resolve
 
     import rlinf.envs as envs_module
+    from rlinf.envs import EnvManifest, EnvRegistry
 
-    monkeypatch.setattr(envs_module, "get_env_cls", get_env_cls)
+    for name in ("libero", "maniskill"):
+        monkeypatch.setitem(
+            EnvRegistry._MANIFESTS,
+            name,
+            EnvManifest(name=name, mode="vector", class_resolver=_make_resolver(name)),
+        )
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
         maniskill=_env(
