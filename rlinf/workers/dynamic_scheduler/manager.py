@@ -17,21 +17,21 @@ import math
 import time
 from abc import ABC, abstractmethod
 from logging import Logger
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Optional
 
 from omegaconf import DictConfig
 
 from rlinf.scheduler import Channel
-from rlinf.scheduler.dynamic_scheduler.utils import (
+from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.workers.dynamic_scheduler.utils import (
+    DynamicSchedulerState,
     RolloutAction,
     RolloutReport,
     RolloutScheduleInfo,
-    get_global_scheduer_state,
     get_scheduler_channel,
     get_scheduler_request_queue,
     get_scheduler_response_queue,
 )
-from rlinf.utils.placement import ModelParallelComponentPlacement
 
 if TYPE_CHECKING:
     from rlinf.data.schema.reasoning_requests import SeqGroupInfo
@@ -93,8 +93,36 @@ class ComponentManager(ABC):
         )
         # Note. mode_parallel_size here represents the number of GPUs, the quantity required for a single instance
         self.model_parallel_size = self.init_gpu_num // self.init_instance_num
+        self.scheduler_state: Optional[DynamicSchedulerState] = None
 
         self.reset()
+
+    def bind_scheduler_state(self, scheduler_state: DynamicSchedulerState) -> None:
+        """Bind the owning scheduler's resource state to this component manager."""
+        self.scheduler_state = scheduler_state
+
+    def _get_scheduler_state(self) -> DynamicSchedulerState:
+        if self.scheduler_state is None:
+            raise RuntimeError(
+                f"ComponentManager for {self.component_role!r} expected a bound "
+                "DynamicSchedulerState, got None."
+            )
+        return self.scheduler_state
+
+    @classmethod
+    def create(cls, component_role: str, **kwargs) -> "ComponentManager":
+        """Create the component manager subclass matching ``component_role``."""
+        managers: dict[str, type[ComponentManager]] = {
+            "rollout": RolloutManager,
+            "actor": ActorManager,
+            "inference": InferenceManager,
+        }
+        manager_cls = managers.get(component_role)
+        if manager_cls is None:
+            raise ValueError(
+                f"Expected component_role in {sorted(managers)}, got {component_role!r}."
+            )
+        return manager_cls(**kwargs)
 
     def create_channels(self, channel_num: int):
         """Create channels and queues for communication, and each channel is for a single instance.
@@ -669,7 +697,7 @@ class RolloutManager(ComponentManager):
         if released_instance_num_max == 0:
             return 0
 
-        scheduler_state = get_global_scheduer_state()
+        scheduler_state = self._get_scheduler_state()
         actor_model_parallel_size = scheduler_state.get_component_model_parallel_size(
             "actor"
         )
@@ -774,7 +802,7 @@ class InferenceManager(ComponentManager):
             return released_instance_num * self.model_parallel_size
 
         # Wait for finish
-        scheduler_state = get_global_scheduer_state()
+        scheduler_state = self._get_scheduler_state()
         rollout_current_instance_num = scheduler_state.get_component_instance_num(
             "rollout"
         )
@@ -818,8 +846,6 @@ class ActorManager(ComponentManager):
             _logger=_logger,
         )
         self.create_channels(1)
-
-        assert hasattr(self, "current_instance_num")
 
     async def pre_process_impl(self):
         """Pre-process implementation of actor.
@@ -913,7 +939,7 @@ class ActorManager(ComponentManager):
         Returns:
             incremental_gpu_num (int): The number of incremental GPU resources of actor.
         """
-        scheduler_state = get_global_scheduer_state()
+        scheduler_state = self._get_scheduler_state()
         available_gpu_num = scheduler_state.available_gpu_num
         actor_valid_dp_sizes = scheduler_state.actor_valid_dp_sizes
 
@@ -935,19 +961,6 @@ class ActorManager(ComponentManager):
             int: The number of released GPU resources.
         """
         return 0
-
-
-def create_component_manager(
-    component_role: str, component_manager_kwargs
-) -> ComponentManager:
-    """Create component manager."""
-    if component_role == "rollout":
-        return RolloutManager(**component_manager_kwargs)
-    elif component_role == "actor":
-        return ActorManager(**component_manager_kwargs)
-    elif component_role == "inference":
-        return InferenceManager(**component_manager_kwargs)
-    raise ValueError(f"can't find ComponentManager subclass for {component_role}")
 
 
 class RolloutScalingScheduler:

@@ -75,12 +75,23 @@ class RTCEnvWorker(EnvWorker):
             f"{list(self.cfg.env.eval.envs)}."
         )
 
+        from rlinf.envs import EnvRegistry
+
         env_type = self.eval_assignment.cfg.env_type
+        env_dir = (
+            self.eval_assignment.cfg.get("dir", None)
+            or self.cfg.env.eval.get("dir", None)
+            or self.cfg.env.get("dir", None)
+            or ".rlinf"
+        )
         chunk_pause_seconds = float(rtc_cfg.get("chunk_pause_seconds", 0.0))
         inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
 
-        if SupportedEnvType(env_type) is SupportedEnvType.REAL:
+        if (
+            EnvRegistry.resolve_supported_env_type(env_type, env_dir=env_dir)
+            is SupportedEnvType.REAL
+        ):
             assert chunk_pause_seconds == 0.0, (
                 f"RTC real-world evaluation: chunk_pause_seconds must be 0.0 "
                 f"(real robot has real execution time), got {chunk_pause_seconds}."
@@ -222,6 +233,13 @@ class RTCEnvWorker(EnvWorker):
             action_dim=self.model_cfg.action_dim,
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
+            env_cfg=self.eval_assignment.cfg,
+            env_dir=(
+                self.eval_assignment.cfg.get("dir", None)
+                or self.cfg.env.eval.get("dir", None)
+                or self.cfg.env.get("dir", None)
+                or ".rlinf"
+            ),
         )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 

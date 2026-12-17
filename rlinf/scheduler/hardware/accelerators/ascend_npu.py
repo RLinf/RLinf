@@ -21,16 +21,15 @@ import os
 import sys
 import threading
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Optional
-
-from ray._private.accelerators.npu import NPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_profiling_config(AcceleratorType.NPU)
@@ -264,6 +263,29 @@ def install_npu_fused_rotary_lazy() -> bool:
     return True
 
 
+@cache
+def _probe_npu_tensor_ipc() -> bool:
+    """Return whether the active torch_npu + CANN runtime exports native NPU IPC handles."""
+    try:
+        import torch
+        import torch.multiprocessing.reductions as mp_reductions
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return False
+    if not hasattr(torch.UntypedStorage, "_share_npu_"):
+        return False
+    if not torch.npu.is_available():
+        return False
+    try:
+        probe = torch.empty((1,), dtype=torch.uint8, device="npu")
+        rebuild_fn, _ = mp_reductions.reduce_tensor(probe)
+        # Native NPU IPC returns a handle rebuilder (e.g. rebuild_npu_tensor);
+        # torch._utils.* rebuilders fall back to pickling the full tensor bytes.
+        return getattr(rebuild_fn, "__module__", "") != "torch._utils"
+    except Exception:
+        return False
+
+
 @AcceleratorManager.register_manager(AcceleratorType.NPU)
 class AscendNPUManager(AcceleratorManager):
     """Utility Class for Ascend NPU."""
@@ -271,7 +293,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of Ascend NPU devices on the node."""
-        return NPUAcceleratorManager.get_current_node_num_accelerators()
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
+
+            return NPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return 0
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -281,7 +315,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the Ascend NPU."""
-        return NPUAcceleratorManager.get_current_node_accelerator_type()
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
+
+            return NPUAcceleratorManager.get_current_node_accelerator_type()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return None
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.get_device_name(0)
+            return None
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
@@ -325,6 +371,11 @@ class AscendNPUManager(AcceleratorManager):
         return "hccl"
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether native NPU tensor IPC handles are supported."""
+        return _probe_npu_tensor_ipc()
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -341,7 +392,7 @@ class AscendNPUManager(AcceleratorManager):
 
         # torch.cuda.ipc_collect() exists for inter-process CUDA tensor cleanup;
         # torch_npu doesn't expose it (NPU has no equivalent IPC mechanism).
-        # Scheduler call sites (collective_group, utils.utils) invoke
+        # Scheduler call sites (AccelPlane, utils.utils) invoke
         # `Worker.torch_platform.ipc_collect()` unconditionally, so attach a
         # no-op when missing instead of guarding every call site.
         if not hasattr(torch.npu, "ipc_collect"):
@@ -360,6 +411,6 @@ class AscendNPUManager(AcceleratorManager):
         install_npu_fused_rotary_lazy()
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         return None
