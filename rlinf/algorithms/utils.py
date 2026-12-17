@@ -83,7 +83,7 @@ def apply_importance_sampling_correction(
         raise ValueError(f"Expected a positive importance_sampling_clip, got {clip}.")
 
     log_ratio = recomputed_logprobs - rollout_logprobs
-    importance_weight = log_ratio.exp()
+    importance_weight = torch.clamp(log_ratio, min=-20.0, max=20.0).exp()
     corrected_advantages = (
         advantages * torch.clamp(importance_weight, max=clip).detach()
     )
@@ -405,6 +405,8 @@ def build_dynamic_advantage_kwargs(
     }
     if "advantage_mode" in algorithm_cfg:
         kwargs["advantage_mode"] = algorithm_cfg["advantage_mode"]
+    if algorithm_cfg.get("grpo_normalize_std", None) is not None:
+        kwargs["grpo_normalize_std"] = bool(algorithm_cfg["grpo_normalize_std"])
     if "gae_lambda" in algorithm_cfg:
         kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
     if "prompt_lengths" in batch:
@@ -579,6 +581,8 @@ def build_policy_loss_kwargs(
     clip_ratio_c: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
     importance_sampling_clip: Optional[float] = None,
+    importance_sampling_mask_low: Optional[float] = None,
+    importance_sampling_mask_high: Optional[float] = None,
     fast_path_zero_loss_mask: bool = True,
     **extra_kwargs: Any,
 ) -> dict[str, Any]:
@@ -606,6 +610,14 @@ def build_policy_loss_kwargs(
         )
     if importance_sampling_clip is None:
         importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+    if importance_sampling_mask_low is None:
+        importance_sampling_mask_low = algorithm_cfg.get(
+            "importance_sampling_mask_low", None
+        )
+    if importance_sampling_mask_high is None:
+        importance_sampling_mask_high = algorithm_cfg.get(
+            "importance_sampling_mask_high", None
+        )
 
     log_logprob_diagnostics = bool(
         extra_kwargs.pop(
@@ -631,6 +643,8 @@ def build_policy_loss_kwargs(
         "clip_log_ratio_max": algorithm_cfg.get("clip_log_ratio_max", None),
         "importance_sampling_fix": importance_sampling_fix,
         "importance_sampling_clip": importance_sampling_clip,
+        "importance_sampling_mask_low": importance_sampling_mask_low,
+        "importance_sampling_mask_high": importance_sampling_mask_high,
         "fast_path_zero_loss_mask": fast_path_zero_loss_mask,
         "log_logprob_diagnostics": log_logprob_diagnostics,
         "algorithm_cfg": algorithm_cfg,

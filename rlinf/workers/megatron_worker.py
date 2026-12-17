@@ -151,6 +151,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
         self.max_tokens_per_mbs = self.cfg.runner.max_tokens_per_mbs
+        self.logprob_max_tokens_per_mbs = self.cfg.runner.get(
+            "logprob_max_tokens_per_mbs", None
+        )
         self.offload_optimizer = self.role_cfg.offload_optimizer
         self.offload_weight = self.role_cfg.offload_weight
         self.offload_grad = self.role_cfg.offload_grad
@@ -531,6 +534,11 @@ class MegatronWorker(MegatronModelManager, Worker):
             else:
                 metrics_data[k] = average_losses_across_data_parallel_group([v])
 
+    def _max_tokens_per_mbs(self, forward_only: bool) -> int:
+        if forward_only and self.logprob_max_tokens_per_mbs is not None:
+            return self.logprob_max_tokens_per_mbs
+        return self.max_tokens_per_mbs
+
     def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
         """Run the forward and backward pass on the model.
 
@@ -546,7 +554,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=self._max_tokens_per_mbs(forward_only),
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                 )
             )
@@ -1608,6 +1616,24 @@ class DynamicMegatronBatchMixin:
         )
         return batch, results
 
+    def _dummy_row_len(self) -> int:
+        """Minimum padded dummy-row length compatible with CP and sequence parallelism."""
+        tp = (
+            parallel_state.get_tensor_model_parallel_world_size()
+            if torch.distributed.is_initialized()
+            else 1
+        )
+        cp = (
+            parallel_state.get_context_parallel_world_size()
+            if torch.distributed.is_initialized()
+            else 1
+        )
+        if cp > 1:
+            return max(1, tp * cp * 2)
+        if self.transformer_config.sequence_parallel:
+            return max(1, tp)
+        return 1
+
     def _pad_ragged_rows(self, batch: DynamicActorBatch) -> DynamicActorBatch:
         """Align every column with the minibatch and microbatch schedule."""
         return pad_actor_batch_rows(
@@ -1615,6 +1641,7 @@ class DynamicMegatronBatchMixin:
             self.num_train_steps * self.role_cfg.micro_batch_size,
             parallel_state.get_data_parallel_group(),
             self.torch_platform.current_device(),
+            min_row_len=self._dummy_row_len(),
         )
 
     def _get_num_microbatches(
@@ -1649,6 +1676,7 @@ class DynamicMegatronBatchMixin:
                 divisor,
                 parallel_state.get_data_parallel_group(),
                 self.torch_platform.current_device(),
+                min_row_len=self._dummy_row_len(),
             )
         if self.enable_dynamic_batch_size:
             alignment = parallel_state.get_tensor_model_parallel_world_size() * (
@@ -1656,12 +1684,13 @@ class DynamicMegatronBatchMixin:
                 if parallel_state.get_context_parallel_world_size() > 1
                 else 1
             )
+            max_tokens_per_mbs = self._max_tokens_per_mbs(forward_only)
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=max_tokens_per_mbs,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                     seq_len_effective=(
                         (

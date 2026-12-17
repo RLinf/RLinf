@@ -205,7 +205,9 @@ class MegatronActor(MegatronWorker):
             padding_seqlen = None
             if self.variable_seq_lengths is False:
                 if self.enable_dynamic_batch_size:
-                    padding_seqlen = self.max_tokens_per_mbs
+                    padding_seqlen = self._max_tokens_per_mbs(
+                        forward_only=not self.return_loss
+                    )
                 else:
                     padding_seqlen = self.encoder_seq_length
 

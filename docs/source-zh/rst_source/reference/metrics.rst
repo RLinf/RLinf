@@ -10,7 +10,7 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
 ``train/``
 ----------
 
-每次 actor 更新时记录的 policy 与价值函数优化统计量（on-policy PPO / GRPO）。
+每次 actor 更新时记录的 policy 与价值函数优化统计量（PPO / GRPO，含 off-policy 重要性采样修正）。
 
 .. list-table::
    :header-rows: 1
@@ -22,6 +22,9 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/approx_kl``
      - 新旧 policy 之间的近似 KL 散度。
      - 超过 ``0.05``–``0.1`` 说明单步更新过大，应调小学习率或裁剪阈值。
+   * - ``train/actor/behav_approx_kl``
+     - rollout 行为 policy 与 actor 重算旧 policy 之间的近似 KL 散度（开启 ``algorithm.importance_sampling_fix`` 时记录；Async PPO 下的含义见下方 *Async PPO 样本陈旧度*）。
+     - 持续偏高说明异步滞后过大或 rollout 与 actor 数值差异明显。
    * - ``train/actor/clip_fraction``
      - 概率比触发裁剪的样本比例。
      - 持续高于 ``0.3`` 说明每轮 policy 变化过快。
@@ -43,6 +46,15 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/grad_norm``
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。
+   * - ``train/actor/importance_sampling_clip_fraction``
+     - 重要性权重（``p_actor / p_rollout``）触及 ``algorithm.importance_sampling_clip`` 上限的有效 token 比例。
+     - 比例持续升高提示 rollout 滞后加剧或推理与训练数值偏差扩大。
+   * - ``train/actor/importance_sampling_masked_fraction``
+     - 被 ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high`` 区间过滤掉的有效 token 比例。
+     - 过高会缩小有效更新样本量，应检查 rollout 滞后或放宽过滤区间。
+   * - ``train/actor/importance_sampling_weight``
+     - 未过滤有效 token 上的重要性权重（``p_actor / p_rollout``）均值（开启 ``algorithm.importance_sampling_fix`` 时记录）。
+     - 正常应接近 ``1.0``；持续偏离说明 rollout 与 actor 分布存在系统性偏移。
    * - ``train/actor/kl_stop/first_kl``
      - 开启 ``algorithm.kl_stop.enabled`` 后，本轮第一次 optimizer step 后在 probe batch 上的平均条件 KL。
      - 第一步就超过 ``algorithm.kl_stop.target_kl`` 说明单步更新过大，应调小 actor 学习率或放宽 ``target_kl``。
@@ -67,6 +79,9 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
    * - ``train/actor/policy_loss``
      - PPO / GRPO policy 梯度损失。
      - 数值本身可能震荡，应结合奖励与 ``env/success_once`` 判断收敛。
+   * - ``train/actor/recomputed_logprob_abs_diff``
+     - rollout 对数概率与 actor 重算对数概率之间的平均绝对差（开启 ``algorithm.importance_sampling_fix`` 时记录）。
+     - 突然跳升提示权重同步滞后、分词不一致或推理与训练精度差异。
    * - ``train/critic/value_loss``
      - 价值函数的 Huber 损失。
      - 训练前期应稳步下降；持续居高或发散会拖累优势估计。

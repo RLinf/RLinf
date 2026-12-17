@@ -14,6 +14,7 @@ runner
   runner:
     enable_dynamic_batch_size: False
     max_tokens_per_mbs: 2048
+    logprob_max_tokens_per_mbs: null
 
 .. list-table::
    :header-rows: 1
@@ -25,6 +26,8 @@ runner
      - 开启按序列长度动态打包微批（支持 Megatron actor/critic 与 FSDP actor）。
    * - ``runner.max_tokens_per_mbs``
      - 开启动态批后，单个微批允许打包的最大 token 数。
+   * - ``runner.logprob_max_tokens_per_mbs``
+     - 仅前向重算对数概率时的单微批最大 token 数（仅 Megatron 后端；无需保存反传激活，可高于 ``runner.max_tokens_per_mbs``，``null`` 时沿用后者）。
 
 .. dropdown:: Loss 权重选择与配置约束
 
@@ -47,6 +50,12 @@ algorithm
 
     recompute_logprobs: True
     shuffle_rollout: False
+    grpo_normalize_std: True
+
+    importance_sampling_fix: False
+    importance_sampling_clip: null
+    importance_sampling_mask_low: null
+    importance_sampling_mask_high: null
 
     clip_ratio_low: null
     clip_ratio_high: null
@@ -71,6 +80,14 @@ algorithm
      - 在训练引擎中重新计算对数概率，而非信任 rollout 引擎的取值。
    * - ``algorithm.shuffle_rollout``
      - 在优化步之前对 rollout 样本进行打乱。
+   * - ``algorithm.grpo_normalize_std``
+     - 在 ``adv_type: grpo_dynamic`` 下是否除以组内标准差（默认 ``True``；设为 ``False`` 即 Dr.GRPO，仅减组均值）。
+   * - ``algorithm.importance_sampling_fix``
+     - 用截断后的重要性权重（``p_actor / p_rollout``）修正 off-policy 或 rollout 与训练的数值偏差（需同时开启 ``recompute_logprobs`` 并设置正数 ``importance_sampling_clip``；会自动开启 ``rollout.return_logprobs``）。
+   * - ``algorithm.importance_sampling_clip``
+     - 开启 ``algorithm.importance_sampling_fix`` 时，重要性权重（``p_actor / p_rollout``）的截断上限。
+   * - ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high``
+     - 可选的重要性权重上下界；超出区间的 token 从 Policy Loss 分子置零，同时保留原始分母。
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 非对称 PPO 裁剪界；``null`` 时回退到 ``ratio_clip_eps``\ （见 :doc:`basic_config`）。
    * - ``algorithm.sampling_params.max_new_tokens``
@@ -81,6 +98,14 @@ algorithm
 共享的损失/优势相关键（``loss_type``、``adv_type``、``kl_beta``、
 ``ratio_clip_eps``、``group_size``、``sampling_params.temperature`` 等）在
 :doc:`basic_config` 中说明。
+
+.. dropdown:: Off-Policy 修正与多 Minibatch 切分
+
+   异步训练或 rollout 与训练引擎存在数值差异时，采样分布会偏离 actor 当前权重。同时启用 ``importance_sampling_fix`` 与 ``recompute_logprobs`` 后，actor 会先原地重算旧 policy 对数概率，再按截断后的重要性权重和可选双边区间稳定更新。
+
+   - **后端支持**：在动态变长多轮 rollout 场景（``agentloop.is_dynamic_rollout_batch: True``）下，``algorithm.importance_sampling_fix: True`` 仅支持 Megatron actor（``actor.training_backend: megatron``）。
+   - **按组切分 minibatch**：``algorithm.n_minibatches > 1`` 且各 DP rank 上组数不少于 ``n_minibatches`` 时，Megatron 会把同一 GRPO 组及同一轨迹拆分出的多段样本保留在同一个 minibatch 内，并保持各轨迹权重一致。
+   - **监控指标**：可在 :doc:`../reference/metrics` 查看 ``train/actor/importance_sampling_*``、``train/actor/behav_approx_kl`` 与 ``train/actor/recomputed_logprob_abs_diff`` 的排障说明。
 
 rollout
 ---------------

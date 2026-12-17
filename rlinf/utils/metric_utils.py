@@ -429,6 +429,7 @@ TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
         "actor/behav_approx_kl",
         "actor/importance_sampling_weight",
         "actor/importance_sampling_clip_fraction",
+        "actor/importance_sampling_masked_fraction",
         "actor/recomputed_logprob_abs_diff",
         "actor/rollout_train_kl",
         "actor/logprob_delta_mean",

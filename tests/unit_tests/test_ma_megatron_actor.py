@@ -5332,3 +5332,748 @@ def test_mbridge_vlm_rejects_overlap_grad_reduce_when_vision_unfrozen(monkeypatc
             "fake_sched",
         )
     assert provide_calls == 3
+
+
+class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
+    """Tests for 3-policy TIS, IcePop [0.2, 5.0], Dr.GRPO, group minibatches, and LR override."""
+
+    def test_three_policy_tis_icepop_exact_parity_with_rua_r1_formula(self):
+        """Loss, metrics, and gradients match rua-r1 3-policy TIS + IcePop + pre-filter denom."""
+        from rlinf.algorithms.losses import compute_ppo_actor_loss
+        from rlinf.utils.utils import (
+            MicrobatchLossContext,
+            get_packed_row_sum_agg_func,
+            seq_mean_token_mean,
+        )
+
+        # Row 0 has 4 valid tokens spanning:
+        #   t0: w = exp(-2.5) ~ 0.082 < 0.2   -> IcePop low-masked
+        #   t1: w = exp(0.2)  ~ 1.221 in band -> unclipped
+        #   t2: w = exp(1.1)  ~ 3.004 in band -> TIS-clipped to 2.0
+        #   t3: w = exp(2.2)  ~ 9.025 > 5.0   -> IcePop high-masked
+        # Row 1 has 2 valid tokens both inside [0.2, 5.0] + 2 pad tokens.
+        # Tests both MB0 (curr == recomp) and MB1 (curr != recomp).
+        rollout_lp = torch.tensor(
+            [[-1.0, -1.0, -1.0, -1.0], [-0.8, -1.2, 0.0, 0.0]], dtype=torch.float32
+        )
+        recomp_lp = torch.tensor(
+            [[-3.5, -0.8, 0.1, 1.2], [-0.6, -1.5, 0.0, 0.0]], dtype=torch.float32
+        )
+        curr_lp_base = torch.tensor(
+            [[-3.4, -0.7, 0.25, 1.3], [-0.5, -1.65, 0.0, 0.0]], dtype=torch.float32
+        )
+        raw_mask = torch.tensor(
+            [[True, True, True, True], [True, True, False, False]], dtype=torch.bool
+        )
+        advantages = torch.tensor(
+            [[0.6, 0.6, 0.6, 0.6], [-0.4, -0.4, 0.0, 0.0]], dtype=torch.float32
+        )
+        loss_scales = torch.tensor(
+            [[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]], dtype=torch.float32
+        )
+
+        # 1. Exact rua-r1 reference formula (per-row mean with pre-filter raw_mask denom).
+        curr_ref = curr_lp_base.clone().detach().requires_grad_(True)
+        log_w = torch.clamp(recomp_lp - rollout_lp, min=-20.0, max=20.0)
+        w_unclipped = torch.where(raw_mask, log_w.exp(), torch.zeros_like(log_w))
+        in_band = (w_unclipped >= 0.2) & (w_unclipped <= 5.0)
+        eff_mask = raw_mask & in_band
+        w_tis = torch.clamp(w_unclipped, max=2.0).detach()
+        adv_ref = advantages * loss_scales * w_tis
+        ratio_ref = torch.where(eff_mask, (curr_ref - recomp_lp).exp(), 0.0)
+        clipped_ref = torch.clamp(ratio_ref, 0.8, 1.2)
+        pl_ref = torch.max(-adv_ref * ratio_ref, -adv_ref * clipped_ref)
+        pl_ref = torch.where(eff_mask, pl_ref, 0.0)
+        # Per-row pre-filter denom mean, then mean across rows (matches mbs=1 / packed_row_sum).
+        row_denoms = raw_mask.float().sum(dim=-1).clamp_min(1.0)
+        ref_loss = (pl_ref.sum(dim=-1) / row_denoms).mean()
+        ref_loss.backward()
+
+        # 2. RL-3 compute_ppo_actor_loss under MicrobatchLossContext(packed_row_sum).
+        curr_new = curr_lp_base.clone().detach().requires_grad_(True)
+        ctx = MicrobatchLossContext(
+            agg_func=get_packed_row_sum_agg_func(seq_mean_token_mean),
+            mode="packed_row_sum",
+            num_microbatches=1,
+            num_rows=2,
+        )
+        loss_new, metrics = compute_ppo_actor_loss(
+            logprobs=curr_new,
+            old_logprobs=recomp_lp,
+            rollout_logprobs=rollout_lp,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            advantages=advantages * loss_scales,
+            loss_mask=raw_mask,
+            loss_agg_func=ctx.agg_func,
+            importance_sampling_fix=True,
+            importance_sampling_clip=2.0,
+            importance_sampling_mask_low=0.2,
+            importance_sampling_mask_high=5.0,
+        )
+        scaled_loss = ctx.scale_loss_and_metrics(loss_new, metrics, raw_mask)
+        scaled_loss.backward()
+
+        torch.testing.assert_close(scaled_loss, ref_loss, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(curr_new.grad, curr_ref.grad, atol=1e-6, rtol=1e-6)
+        # IcePop-masked tokens (row 0, t0 & t3) must receive EXACT zero gradient!
+        assert curr_new.grad[0, 0].item() == 0.0
+        assert curr_new.grad[0, 3].item() == 0.0
+        # 2 of 6 valid tokens were masked out -> masked_fraction == 2/6.
+        assert metrics[
+            "actor/importance_sampling_masked_fraction"
+        ].item() == pytest.approx(2.0 / 6.0, abs=1e-6)
+        # 2 of 6 valid tokens had w > 2.0 (t2 and t3) -> clip_fraction == 2/6.
+        assert metrics[
+            "actor/importance_sampling_clip_fraction"
+        ].item() == pytest.approx(2.0 / 6.0, abs=1e-6)
+        # Dynamic batching invariance: splitting into 2 microbatches of 1 row each
+        # must yield identical gradient to the single 2-row packed microbatch.
+        grad_split = torch.zeros_like(curr_lp_base)
+        for row_idx in range(2):
+            c_row = (
+                curr_lp_base[row_idx : row_idx + 1]
+                .clone()
+                .detach()
+                .requires_grad_(True)
+            )
+            ctx_row = MicrobatchLossContext(
+                agg_func=get_packed_row_sum_agg_func(seq_mean_token_mean),
+                mode="packed_row_sum",
+                num_microbatches=2,
+                num_rows=2,
+            )
+            l_row, m_row = compute_ppo_actor_loss(
+                logprobs=c_row,
+                old_logprobs=recomp_lp[row_idx : row_idx + 1],
+                rollout_logprobs=rollout_lp[row_idx : row_idx + 1],
+                clip_ratio_low=0.2,
+                clip_ratio_high=0.2,
+                advantages=(advantages * loss_scales)[row_idx : row_idx + 1],
+                loss_mask=raw_mask[row_idx : row_idx + 1],
+                loss_agg_func=ctx_row.agg_func,
+                importance_sampling_fix=True,
+                importance_sampling_clip=2.0,
+                importance_sampling_mask_low=0.2,
+                importance_sampling_mask_high=5.0,
+            )
+            # Megatron divides accumulated gradients across microbatches by num_microbatches.
+            (
+                ctx_row.scale_loss_and_metrics(
+                    l_row, m_row, raw_mask[row_idx : row_idx + 1]
+                )
+                / 2.0
+            ).backward()
+            grad_split[row_idx] = c_row.grad[0]
+        torch.testing.assert_close(grad_split, curr_ref.grad, atol=1e-6, rtol=1e-6)
+
+    def test_importance_sampling_clamps_extreme_log_ratios_without_nan(self):
+        from rlinf.algorithms.utils import apply_importance_sampling_correction
+
+        adv = torch.tensor([1.0, -1.0, 0.5], dtype=torch.float32)
+        recomp = torch.tensor([100.0, -100.0, 0.0], dtype=torch.float32)
+        rollout = torch.tensor([0.0, 0.0, 0.0], dtype=torch.float32)
+        corrected, weights, log_ratio = apply_importance_sampling_correction(
+            adv, recomp, rollout, clip=2.0
+        )
+        assert torch.isfinite(corrected).all()
+        assert torch.isfinite(weights).all()
+        assert corrected[0].item() == pytest.approx(2.0)
+        assert abs(corrected[1].item()) < 1e-6
+        assert log_ratio[0].item() == pytest.approx(100.0)
+
+    def test_dr_grpo_skips_std_normalization_in_dynamic_advantages(self):
+        from rlinf.algorithms.advantages import compute_grpo_dynamic_advantages
+        from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+
+        rewards = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32)
+        loss_mask = [torch.tensor([False, True, True]) for _ in range(4)]
+        idx_to_traj = [0, 1, 2, 3]
+
+        adv_dr, _ = compute_grpo_dynamic_advantages(
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=4,
+            idx_to_traj=idx_to_traj,
+            advantage_mode="trajectory",
+            grpo_normalize_std=False,
+        )
+        # Mean = 0.25 -> Dr.GRPO advantages = [+0.75, -0.25, -0.25, -0.25].
+        assert adv_dr[0][1].item() == pytest.approx(0.75)
+        assert adv_dr[1][1].item() == pytest.approx(-0.25)
+
+        adv_std, _ = compute_grpo_dynamic_advantages(
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=4,
+            idx_to_traj=idx_to_traj,
+            advantage_mode="trajectory",
+            grpo_normalize_std=True,
+        )
+        assert adv_std[0][1].item() == pytest.approx(
+            0.75 / (rewards.std().item() + 1e-6)
+        )
+
+        kw = build_dynamic_advantage_kwargs(
+            {
+                "rewards": rewards,
+                "response_mask": loss_mask,
+                "idx_to_traj": idx_to_traj,
+                "rollout_logprobs": [torch.zeros(3) for _ in range(4)],
+            },
+            {
+                "adv_type": "grpo_dynamic",
+                "group_size": 4,
+                "advantage_mode": "trajectory",
+                "grpo_normalize_std": False,
+            },
+            task_type="reasoning",
+        )
+        assert kw["grpo_normalize_std"] is False
+
+    def test_group_minibatches_align_scale_and_cp_safe_dummy_rows(self):
+        from rlinf.algorithms.loss_scales import (
+            agent_scale,
+            align_finalized_minibatch_scale,
+            group_scale,
+            turn_scale,
+        )
+        from rlinf.data.schema.actor_batch import partition_group_minibatches
+
+        # 2 GRPO groups (group_size=2 -> 4 logical trajectories).
+        # Group 0 has a compaction split (traj 0 split into 2 rows) -> 3 rows.
+        # Group 1 has 2 single-row trajectories -> 2 rows.
+        idx_to_traj = [0, 0, 1, 2, 3]
+        batch = {
+            "input_ids": [torch.ones(6, dtype=torch.long) for _ in range(5)],
+            "attention_mask": [torch.ones(6, dtype=torch.bool) for _ in range(5)],
+            "position_ids": [torch.arange(6) for _ in range(5)],
+            "response_mask": [
+                torch.tensor([False, False, True, True, False, False]),
+                torch.tensor([False, False, True, True, True, True]),
+                torch.tensor(
+                    [False, False, False, False, False, False]
+                ),  # zero-mask guard
+                torch.tensor([False, False, True, True, False, False]),
+                torch.tensor([False, False, True, True, False, False]),
+            ],
+            "advantages": [
+                torch.full((6,), v, dtype=torch.float32)
+                for v in (0.5, 0.5, -0.5, 0.25, -0.25)
+            ],
+            "loss_scales": [torch.ones(6, dtype=torch.float32) for _ in range(5)],
+            "idx_to_traj": list(idx_to_traj),
+            "extra:idx_to_sub_traj": torch.zeros(5, dtype=torch.long),
+            "multi_modal_inputs": [None] * 5,
+        }
+        ctx = {
+            "folding_scale": [],
+            "actor_global_batch_size": 2,
+            "data_parallel_world_size": 1,
+        }
+        group_scale(ctx, batch)
+        agent_scale(ctx, batch)
+        turn_scale(ctx, batch)
+        # Zero-mask trajectory (row 2) must not produce NaN.
+        assert all(torch.isfinite(row).all() for row in batch["loss_scales"])
+
+        mbs_tight, traj_counts_tight = partition_group_minibatches(
+            batch,
+            idx_to_traj=idx_to_traj,
+            group_size=2,
+            num_splits=2,
+            shuffle=False,
+            micro_batch_size=1,
+            dp_group=None,
+            min_row_len=16,
+            return_traj_counts=True,
+        )
+        # Per-minibatch padding does not over-pad lighter minibatches to heavier ones.
+        assert [len(mb["input_ids"]) for mb in mbs_tight] == [3, 2]
+        assert traj_counts_tight == [2, 2]
+
+        # With micro_batch_size=2, bucket 0 (3 rows) pads to 4 with a dummy row of length 16.
+        mbs, traj_counts = partition_group_minibatches(
+            batch,
+            idx_to_traj=idx_to_traj,
+            group_size=2,
+            num_splits=2,
+            shuffle=False,
+            micro_batch_size=2,
+            dp_group=None,
+            min_row_len=16,  # simulates TP=4, CP=2 -> tp*cp*2=16
+            return_traj_counts=True,
+        )
+        assert len(mbs) == 2
+        assert traj_counts == [2, 2]
+        assert [len(mb["input_ids"]) for mb in mbs] == [4, 2]
+        assert len(mbs[0]["input_ids"][-1]) == 16
+        assert mbs[0]["attention_mask"][-1].all()
+        assert not mbs[0]["response_mask"][-1].any()
+        # Group 0's two rows for traj 0 stayed together in the 3 real rows of minibatch 0.
+        assert sum(1 for t in mbs[0]["idx_to_traj"][:3] if t == 0) == 2
+
+        pre_align_ls = [[row.clone() for row in mb["loss_scales"]] for mb in mbs]
+        aligned = [
+            align_finalized_minibatch_scale(
+                mb,
+                real_local_trajs=cnt,
+                scale_context=ctx,
+                dp_group=None,
+                device="cpu",
+            )
+            for mb, cnt in zip(mbs, traj_counts, strict=True)
+        ]
+        # loss_scales stay invariant to n_minibatches so kl_loss is unaffected.
+        for mb, expected_ls in zip(aligned, pre_align_ls, strict=True):
+            for actual_row, expected_row in zip(
+                mb["loss_scales"], expected_ls, strict=True
+            ):
+                torch.testing.assert_close(actual_row, expected_row)
+
+        # Effective per-trajectory policy contribution after Megatron's /M_k is EXACTLY
+        # raw_adv / G_k (= raw_adv / 2), invariant to dummy padding (M_0=4, M_1=2) and splits:
+        # traj 0 (raw_adv=0.5, split 2+4 tokens across rows 0 & 1): (adv*ls sum) / 4 == 0.5 / 2.
+        eff_traj0 = (
+            aligned[0]["advantages"][0][2].item()
+            * aligned[0]["loss_scales"][0][2].item()
+            + aligned[0]["advantages"][1][2].item()
+            * aligned[0]["loss_scales"][1][2].item()
+        ) / 4.0
+        eff_traj2 = (
+            aligned[1]["advantages"][0][2].item()
+            * aligned[1]["loss_scales"][0][2].item()
+        ) / 2.0
+        assert eff_traj0 == pytest.approx(0.5 / 2.0, abs=1e-6)
+        assert eff_traj2 == pytest.approx(0.25 / 2.0, abs=1e-6)
+
+        # Single-split path with return_traj_counts=False must return a list cleanly.
+        single_split = partition_group_minibatches(
+            batch,
+            idx_to_traj=idx_to_traj,
+            group_size=2,
+            num_splits=1,
+            shuffle=False,
+            micro_batch_size=1,
+            dp_group=None,
+            return_traj_counts=False,
+        )
+        assert isinstance(single_split, list) and len(single_split) == 1
+
+        # Partial groups (e.g. a group split across DP ranks under load balance)
+        # must count actual distinct trajectories instead of group_count * group_size.
+        partial_idx = [
+            0,
+            0,
+            4,
+        ]  # group 0 has 1 traj (2 rows), group 2 has 1 traj (1 row)
+        partial_batch = {
+            "input_ids": [torch.ones(4, dtype=torch.long) for _ in range(3)],
+            "attention_mask": [torch.ones(4, dtype=torch.bool) for _ in range(3)],
+            "response_mask": [torch.ones(4, dtype=torch.bool) for _ in range(3)],
+        }
+        _, partial_counts = partition_group_minibatches(
+            partial_batch,
+            idx_to_traj=partial_idx,
+            group_size=4,
+            num_splits=2,
+            shuffle=False,
+            micro_batch_size=1,
+            dp_group=None,
+            return_traj_counts=True,
+        )
+        assert partial_counts == [1, 1]
+
+        from rlinf.utils.metric_utils import TOKEN_WEIGHTED_METRIC_KEYS
+
+        assert "actor/importance_sampling_masked_fraction" in TOKEN_WEIGHTED_METRIC_KEYS
+
+    def test_sync_overridden_lr_scheduler_param_groups(self):
+        pytest.importorskip("megatron.core")
+        from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+            sync_overridden_lr_scheduler_param_groups,
+        )
+
+        stepped: list[int] = []
+        synced_hdo: list[bool] = []
+        pg_main = {"lr": 0.0, "min_lr": 0.0, "max_lr": 5e-6, "lr_mult": 1.0}
+        pg_scaled = {"lr": 0.0, "min_lr": 0.0, "max_lr": 1e-5, "lr_mult": 0.5}
+        sub_opt = SimpleNamespace(param_groups=[pg_scaled])
+        outer_opt = SimpleNamespace(
+            param_groups=[pg_main],
+            sub_optimizers=[sub_opt],
+            _sync_hdo_param_groups_to_sub_optimizers=lambda: synced_hdo.append(True),
+        )
+        sched = SimpleNamespace(
+            min_lr=1e-6,
+            max_lr=2e-6,
+            step=lambda increment=0: stepped.append(increment),
+        )
+
+        sync_overridden_lr_scheduler_param_groups(outer_opt, sched)
+
+        assert pg_main["min_lr"] == pytest.approx(1e-6)
+        assert pg_main["max_lr"] == pytest.approx(2e-6)
+        assert pg_scaled["min_lr"] == pytest.approx(0.5e-6)
+        assert pg_scaled["max_lr"] == pytest.approx(1.0e-6)
+        assert stepped == [0]
+        assert synced_hdo == [True]
+
+    @pytest.mark.parametrize(
+        ("optim_overrides", "expected_grads", "expected_params"),
+        [
+            ({}, False, False),
+            ({"optimizer_enable_pin": False}, False, False),
+            ({"optimizer_enable_pin": True}, True, True),
+            (
+                {
+                    "optimizer_enable_pin": True,
+                    "pin_cpu_grads": None,
+                    "pin_cpu_params": None,
+                },
+                True,
+                True,
+            ),
+            ({"optimizer_enable_pin": False, "pin_cpu_params": True}, False, True),
+        ],
+    )
+    def test_validate_megatron_cfg_propagates_optimizer_enable_pin(
+        self, monkeypatch, optim_overrides, expected_grads, expected_params
+    ):
+        import importlib.util
+        import sys
+
+        from rlinf.config import validate_megatron_cfg
+
+        if importlib.util.find_spec("megatron") is None:
+            monkeypatch.setitem(
+                sys.modules,
+                "rlinf.hybrid_engines.megatron.megatron_model_manager",
+                SimpleNamespace(HAVE_FUSCO=False),
+            )
+
+        cfg = OmegaConf.create(
+            {
+                "model": {
+                    "model_type": "qwen3_5",
+                    "precision": "bf16",
+                    "activation": "swiglu",
+                    "normalization": "rmsnorm",
+                },
+                "megatron": {"mbridge": True, "use_hf_ckpt": True},
+                "optim": dict(optim_overrides),
+                "lr_sched": {},
+            }
+        )
+        validate_megatron_cfg(cfg)
+        assert cfg.optim.pin_cpu_grads is expected_grads
+        assert cfg.optim.pin_cpu_params is expected_params
+
+    def test_set_megatron_args_resolves_precision_aware_dtype_strings(self):
+        pytest.importorskip("megatron.core")
+        import rlinf.utils.omega_resolver  # noqa: F401
+        from rlinf.utils.initialize import set_megatron_args
+
+        cfg = OmegaConf.create(
+            {
+                "model": {"precision": "bf16"},
+                "optim": {
+                    "main_params_dtype": "fp32",
+                    "main_grads_dtype": "bf16",
+                    "exp_avg_dtype": "bf16",
+                    "exp_avg_sq_dtype": "fp16",
+                },
+                "lr_sched": {},
+                "megatron": {},
+            }
+        )
+        args = set_megatron_args(cfg)
+        assert args.main_params_dtype == torch.float32
+        assert args.main_grads_dtype == torch.bfloat16
+        assert args.exp_avg_dtype == torch.bfloat16
+        assert args.exp_avg_sq_dtype == torch.float16
+
+    def test_async_agent_runner_allows_megatron_dynamic_recompute(self, monkeypatch):
+        from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+        placement = SimpleNamespace(is_disaggregated=True)
+        # Non-dynamic or FSDP recompute_logprobs stays rejected.
+        for backend, dynamic in (("fsdp", True), ("megatron", False)):
+            cfg = OmegaConf.create(
+                {
+                    "actor": {"training_backend": backend},
+                    "agentloop": {"is_dynamic_rollout_batch": dynamic},
+                    "algorithm": {"recompute_logprobs": True},
+                }
+            )
+            with pytest.raises(AssertionError, match="recompute_logprobs"):
+                AsyncAgentRunner(
+                    cfg,
+                    placement,
+                    train_dataset=None,
+                    val_dataset=None,
+                    rollout=None,
+                    inference=None,
+                    actor=None,
+                    reward=None,
+                    agent_loop=None,
+                    rollout_buffer=object(),
+                )
+
+        # Megatron dynamic rollout batch passes the recompute_logprobs guard.
+        called = []
+
+        def _fake_parent_init(self, *a, **kw):
+            called.append(True)
+            self.component_placement = SimpleNamespace(rollout_num_model_instances=1)
+            self.global_steps = 0
+
+        monkeypatch.setattr(
+            "rlinf.runners.async_agent_runner.AgentRunner.__init__",
+            _fake_parent_init,
+        )
+        monkeypatch.setattr(
+            "rlinf.runners.async_agent_runner.Channel.create",
+            lambda name, **kw: name,
+        )
+        cfg_ok = OmegaConf.create(
+            {
+                "actor": {"training_backend": "megatron"},
+                "agentloop": {"is_dynamic_rollout_batch": True},
+                "algorithm": {"recompute_logprobs": True},
+                "rollout": {"pause_mode": "in_place"},
+            }
+        )
+        AsyncAgentRunner(
+            cfg_ok,
+            placement,
+            train_dataset=None,
+            val_dataset=None,
+            rollout=None,
+            inference=None,
+            actor=None,
+            reward=None,
+            agent_loop=None,
+            rollout_buffer=object(),
+        )
+        assert called == [True]
+
+    def test_megatron_worker_forward_only_logprob_cap_and_inplace_recompute(
+        self, monkeypatch
+    ):
+        pytest.importorskip("megatron.core")
+        from contextlib import nullcontext
+
+        from rlinf.workers import megatron_worker as mw_mod
+        from rlinf.workers.actor import ma_megatron_actor_worker as ma_mod
+
+        # 1. _max_tokens_per_mbs selects logprob_max_tokens_per_mbs only for forward_only=True.
+        worker = object.__new__(mw_mod.MegatronWorker)
+        worker.max_tokens_per_mbs = 8192
+        worker.logprob_max_tokens_per_mbs = 32768
+        assert worker._max_tokens_per_mbs(True) == 32768
+        assert worker._max_tokens_per_mbs(False) == 8192
+        worker.logprob_max_tokens_per_mbs = None
+        assert worker._max_tokens_per_mbs(True) == 8192
+
+        # 2. MAMegatronActor.run_training performs in-place weights-only recompute
+        # (including ref_logprobs when kl_beta > 0) before training_step.
+        actor = object.__new__(ma_mod.MAMegatronActor)
+        actor.cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "data": {"rollout_batch_size": 2},
+                "actor": {"seed": 7, "micro_batch_size": 1},
+                "algorithm": {
+                    "recompute_logprobs": True,
+                    "group_size": 2,
+                    "n_minibatches": 2,
+                    "normalize_advantages": False,
+                    "shuffle_rollout": False,
+                    "loss_agg_func": "token-mean",
+                    "kl_beta": 0.01,
+                    "adv_type": "grpo_dynamic",
+                },
+            }
+        )
+        actor.role_cfg = actor.cfg.actor
+        actor.is_running = True
+        actor.device_lock = nullcontext()
+        actor.kl_beta = 0.01
+        actor.pack_traj = False
+        actor.num_train_steps = 2
+        actor.use_profiler = False
+        actor.loss_scale_fns = []
+        actor._train_step_counter = 0
+        actor.model = [object()]
+        actor.ref_policy_state_dict = {"w": torch.ones(1)}
+        actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
+
+        events: list[str] = []
+        raw_batch = {
+            "input_ids": [torch.tensor([1, 2, 3, 4]) for _ in range(4)],
+            "attention_mask": [torch.ones(4, dtype=torch.bool) for _ in range(4)],
+            "position_ids": [torch.arange(4) for _ in range(4)],
+            "response_mask": [
+                torch.tensor([False, False, True, True]) for _ in range(4)
+            ],
+            "rewards": torch.tensor([1.0, 0.0, 1.0, 0.0]),
+            "rollout_logprobs": [torch.full((4,), -0.5) for _ in range(4)],
+            "idx_to_traj": [0, 1, 2, 3],
+        }
+        actor.get_step_batch = lambda _ch: (dict(raw_batch), [])
+        actor.onload_model_weights_and_grad = lambda load_grad=True: events.append(
+            f"onload:{load_grad}"
+        )
+        actor.worker_timer = lambda name: nullcontext()
+        infer_calls = []
+
+        def _fake_infer(infer_batch):
+            infer_calls.append(sorted(infer_batch.keys()))
+            val = -0.25 if len(infer_calls) == 1 else -0.75
+            return [torch.full((4,), val) for _ in range(4)]
+
+        actor.inference_step = _fake_infer
+        actor._uses_critic_model = lambda: False
+        actor.compute_advantages_and_returns = lambda b: (
+            b.update({"advantages": [torch.ones(4) for _ in range(4)]}) or b
+        )
+        actor.get_rollout_metrics_group = lambda _b: None
+        actor._compute_rollout_metrics = lambda _b, _g: {}
+        actor._load_weight_and_optimizer = lambda: events.append("load_opt")
+        actor._training_setup = lambda: events.append("train_setup")
+        actor._dummy_row_len = lambda: 4
+        actor._gather_weights_among_dp = lambda: events.append("gather")
+        trained_batches = []
+        actor.training_step = lambda gb: (
+            trained_batches.append(gb) or {"actor/loss": 0.0}
+        )
+
+        monkeypatch.setattr(
+            ma_mod,
+            "cpu_weight_swap",
+            lambda _m, _sd: (events.append("ref_swap") or nullcontext()),
+        )
+        monkeypatch.setattr(ma_mod, "clear_memory", lambda: None)
+        monkeypatch.setattr(
+            ma_mod, "compute_dp_staleness_metrics", lambda *a, **kw: None
+        )
+        monkeypatch.setattr(
+            ma_mod.parallel_state, "get_data_parallel_world_size", lambda: 1
+        )
+        monkeypatch.setattr(
+            ma_mod.parallel_state, "get_data_parallel_group", lambda: None
+        )
+        monkeypatch.setattr(ma_mod.parallel_state, "get_data_parallel_rank", lambda: 0)
+        monkeypatch.setattr(ma_mod.torch.distributed, "get_rank", lambda: 0)
+        monkeypatch.setattr(ma_mod, "configure_batch_sizes", lambda **kw: None)
+        monkeypatch.setattr(ma_mod, "get_num_microbatches", lambda: 2)
+
+        _, train_metrics = actor.run_training(input_channel=None)
+        assert len(train_metrics) == 2
+        assert len(infer_calls) == 2
+        assert events[:4] == ["onload:False", "ref_swap", "load_opt", "train_setup"]
+        assert all(
+            "recomputed_logprobs" in gb and "ref_logprobs" in gb
+            for gb in trained_batches
+        )
+
+    def test_align_finalized_minibatch_scale_cancels_pack_traj_loss_scale(self):
+        from rlinf.algorithms.loss_scales import (
+            align_finalized_minibatch_scale,
+            group_scale,
+        )
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+        # 4 unpacked turns belonging to 2 trajectories (group_size=2) folded to 2 rows.
+        scale_context = {
+            "folding_scale": [],
+            "actor_global_batch_size": 2,
+            "data_parallel_world_size": 1,
+        }
+        batch = {
+            "input_ids": [
+                torch.tensor([1, 2, 3]),
+                torch.tensor([1, 2, 3, 4, 5]),
+                torch.tensor([6, 7, 8]),
+                torch.tensor([6, 7, 8, 9, 10]),
+            ],
+            "attention_mask": [
+                torch.ones(3, dtype=torch.bool),
+                torch.ones(5, dtype=torch.bool),
+                torch.ones(3, dtype=torch.bool),
+                torch.ones(5, dtype=torch.bool),
+            ],
+            "response_mask": [
+                torch.tensor([False, False, True]),
+                torch.tensor([False, False, False, True, True]),
+                torch.tensor([False, False, True]),
+                torch.tensor([False, False, False, True, True]),
+            ],
+            "prompt_lengths": torch.tensor([2, 3, 2, 3]),
+            "response_lengths": torch.tensor([1, 2, 1, 2]),
+            "rewards": torch.tensor([1.0, 1.0, 0.0, 0.0]),
+            "advantages": [
+                torch.ones(3),
+                torch.ones(5),
+                torch.ones(3),
+                torch.ones(5),
+            ],
+            "loss_scales": [
+                torch.tensor([0.0, 0.0, 1.0]),
+                torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0]),
+                torch.tensor([0.0, 0.0, 1.0]),
+                torch.tensor([0.0, 0.0, 0.0, 1.0, 1.0]),
+            ],
+            "idx_to_traj": [0, 0, 1, 1],
+        }
+        batch = group_scale(scale_context, batch)
+        packed = DynamicRolloutResult.pack_traj_batch(scale_context, batch)
+        assert len(packed["input_ids"]) == 2
+        assert scale_context["applied_loss_scale"] == pytest.approx(0.5)
+
+        # Minibatch padded to M_k = 4 rows (2 real trajectories, D = 1 -> gamma_k = 4 / 2 = 2).
+        padded = {
+            "input_ids": packed["input_ids"] + [torch.zeros(1, dtype=torch.long)] * 2,
+            "advantages": packed["advantages"] + [torch.zeros(1)] * 2,
+            "loss_scales": packed["loss_scales"] + [torch.zeros(1)] * 2,
+        }
+        aligned = align_finalized_minibatch_scale(
+            padded,
+            real_local_trajs=2,
+            scale_context=scale_context,
+            dp_group=None,
+            device="cpu",
+        )
+        # Combined advantages * loss_scales on packed response tokens must equal gamma_k = 2.0
+        # so dividing by D * M_k = 4 yields exact 1 / G_k = 1 / 2 per trajectory.
+        for row_idx in range(2):
+            prod = aligned["advantages"][row_idx] * aligned["loss_scales"][row_idx]
+            active = prod[prod > 0]
+            assert active.numel() > 0
+            # Verify applied_adv_scale * applied_loss_scale cancelled cleanly to gamma_k.
+            expected_before_pack_ratio = packed["loss_scales"][row_idx] / 0.5
+            torch.testing.assert_close(prod, expected_before_pack_ratio * 2.0)
+
+    def test_icepop_mask_bounds_reject_non_finite_values(self):
+        from rlinf.algorithms.losses import compute_ppo_actor_loss
+
+        lp = torch.tensor([[-1.0, -1.0]])
+        adv = torch.tensor([[1.0, 1.0]])
+        mask = torch.ones((1, 2), dtype=torch.bool)
+        for bad in (float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="positive and finite"):
+                compute_ppo_actor_loss(
+                    logprobs=lp,
+                    old_logprobs=lp,
+                    advantages=adv,
+                    loss_mask=mask,
+                    clip_ratio_low=0.2,
+                    clip_ratio_high=0.2,
+                    loss_agg_func=lambda vals, m: (vals * m).sum()
+                    / m.sum().clamp(min=1),
+                    rollout_logprobs=lp,
+                    importance_sampling_fix=True,
+                    importance_sampling_clip=2.0,
+                    importance_sampling_mask_high=bad,
+                )

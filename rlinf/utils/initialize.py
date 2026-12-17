@@ -143,6 +143,24 @@ def set_megatron_args(cfg):
         args.fp16 = precision_dtype == torch.float16
         args.bf16 = precision_dtype == torch.bfloat16
 
+    _dtype_specs = {
+        torch.float16: "${torch.dtype:float16}",
+        torch.bfloat16: "${torch.dtype:bfloat16}",
+        torch.float32: "${torch.dtype:float32}",
+    }
+    with open_dict(args):
+        for _dtype_key in (
+            "main_params_dtype",
+            "main_grads_dtype",
+            "exp_avg_dtype",
+            "exp_avg_sq_dtype",
+        ):
+            _raw_dtype = args.get(_dtype_key, None)
+            if isinstance(_raw_dtype, str):
+                _parsed = torch_dtype_from_precision(_raw_dtype)
+                if _parsed is not None:
+                    args[_dtype_key] = _dtype_specs[_parsed]
+
     args.vocab_file = None
 
     args.iteration = 0

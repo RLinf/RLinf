@@ -15,6 +15,7 @@ Sequence lengths vary widely in reasoning and multi-turn agent training, so fixe
   runner:
     enable_dynamic_batch_size: False
     max_tokens_per_mbs: 2048
+    logprob_max_tokens_per_mbs: null
 
 .. list-table::
    :header-rows: 1
@@ -26,6 +27,8 @@ Sequence lengths vary widely in reasoning and multi-turn agent training, so fixe
      - Pack variable-length sequences dynamically into micro-batches (supported by Megatron actors/critics and FSDP actors).
    * - ``runner.max_tokens_per_mbs``
      - Maximum number of tokens packed into one micro-batch when dynamic batching is enabled.
+   * - ``runner.logprob_max_tokens_per_mbs``
+     - Max tokens per micro-batch during forward-only log-probability recomputation (Megatron only; can exceed ``runner.max_tokens_per_mbs`` because no backward activations are stored; ``null`` reuses it).
 
 .. dropdown:: Choosing Loss Weighting and Allowed Config Combinations
 
@@ -48,6 +51,12 @@ algorithm
 
     recompute_logprobs: True
     shuffle_rollout: False
+    grpo_normalize_std: True
+
+    importance_sampling_fix: False
+    importance_sampling_clip: null
+    importance_sampling_mask_low: null
+    importance_sampling_mask_high: null
 
     clip_ratio_low: null
     clip_ratio_high: null
@@ -74,6 +83,14 @@ algorithm
        engine's values.
    * - ``algorithm.shuffle_rollout``
      - Shuffle rollout samples before the optimization step.
+   * - ``algorithm.grpo_normalize_std``
+     - Divide group-centered rewards by group standard deviation under ``adv_type: grpo_dynamic`` (default ``True``; ``False`` matches Dr.GRPO).
+   * - ``algorithm.importance_sampling_fix``
+     - Reweight advantages by clipped ``p_actor / p_rollout`` ratios to correct off-policy or rollout-training drift (requires ``recompute_logprobs: True`` and positive ``importance_sampling_clip``; automatically enables ``rollout.return_logprobs``).
+   * - ``algorithm.importance_sampling_clip``
+     - Upper clip bound on ``p_actor / p_rollout`` when ``algorithm.importance_sampling_fix`` is ``True``.
+   * - ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high``
+     - Optional lower and upper bounds on importance weights; out-of-range tokens are zeroed out in the policy loss numerator while keeping the original denominator.
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Asymmetric PPO clip bounds; ``null`` falls back to ``ratio_clip_eps``
        (see :doc:`basic_config`).
@@ -86,6 +103,14 @@ algorithm
 Shared loss/advantage keys (``loss_type``, ``adv_type``, ``kl_beta``,
 ``ratio_clip_eps``, ``group_size``, ``sampling_params.temperature``, …) are
 documented in :doc:`basic_config`.
+
+.. dropdown:: Off-Policy Correction and Minibatch Grouping
+
+   When rollout weights lag behind the actor or differ numerically from the training engine, sampled trajectories can drift from the current actor policy. Enabling ``importance_sampling_fix`` with ``recompute_logprobs: True`` recomputes old-policy log-probs in place and stabilizes updates with clipped importance weights and optional two-sided token filtering.
+
+   - **Backend support**: Under dynamic multi-turn rollout batches (``agentloop.is_dynamic_rollout_batch: True``), ``algorithm.importance_sampling_fix: True`` supports Megatron actors (``actor.training_backend: megatron``) only.
+   - **Group-preserving minibatches**: When ``algorithm.n_minibatches > 1`` and each DP rank holds at least ``n_minibatches`` groups, Megatron keeps each GRPO group (and multi-turn segments of the same trajectory) inside the same minibatch with equal trajectory weighting across DP ranks.
+   - **Monitoring**: Track importance weights, clip/mask fractions, and log-prob drift in :doc:`../reference/metrics` (under ``train/actor/importance_sampling_*``, ``train/actor/behav_approx_kl``, and ``train/actor/recomputed_logprob_abs_diff``).
 
 rollout
 ---------------

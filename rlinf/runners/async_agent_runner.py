@@ -19,6 +19,7 @@ import time
 import typing
 from typing import Optional, Union
 
+from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -95,9 +96,18 @@ class AsyncAgentRunner(AgentRunner):
             "step by the synchronous runner and are not supported here; "
             "group filtering runs in the RolloutBufferWorker instead."
         )
-        assert not cfg.algorithm.recompute_logprobs, (
-            "AsyncAgentRunner: recompute_logprobs requires the actor to "
-            "double as the inference engine, which is not supported here."
+        allow_inplace_recompute = (
+            OmegaConf.select(cfg, "actor.training_backend", default=None) == "megatron"
+            and bool(
+                OmegaConf.select(
+                    cfg, "agentloop.is_dynamic_rollout_batch", default=False
+                )
+            )
+            and inference is None
+        )
+        assert not cfg.algorithm.recompute_logprobs or allow_inplace_recompute, (
+            "AsyncAgentRunner: recompute_logprobs is only supported with "
+            "in-place Megatron dynamic-rollout-batch actor recomputation."
         )
         super().__init__(
             cfg,
