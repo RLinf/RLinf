@@ -417,7 +417,7 @@ FSDP1 and FSDP2 differ in policy fields and parameter constraints:
      - Requires ``use_orig_params: true``.
      - Supported natively.
    * - Root input casting
-     - Set global ``cast_root_forward_inputs: false`` to keep FP32 model inputs uncast (for example, Pi05 actions and timesteps).
+     - Set both global ``cast_forward_inputs: false`` and ``cast_root_forward_inputs: false`` to keep FP32 model inputs uncast (for example, Pi05 actions and timesteps).
      - Set global ``cast_forward_inputs: false`` instead; ``cast_root_forward_inputs`` is rejected.
    * - Buffers
      - ``buffer_dtype`` sets floating-point compute precision. Full and sharded checkpoints restore original buffer dtypes, whereas ``LOCAL_STATE_DICT`` and ``summon_full_params()`` do not.
@@ -451,10 +451,10 @@ Pair ``no_shard`` with ``FP32MasterAdamW`` (``actor.optim.use_fp32_master_params
 
 You can also set ``keep_low_precision_grads: true`` on specific entries in ``mixed_precision_policies``. ``FP32MasterAdamW`` preserves parameter groups and optimizer settings, casts gradients to FP32 during updates, maintains FP32 optimizer states, and keeps an FP32 master copy for BF16/FP16 original parameters. With native ``AdamW``, leave ``keep_low_precision_grads: false``.
 
-Mirroring Policies onto Unsharded Models
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Mirroring Policies onto Unsharded Models (FSDP1)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Unsharded rollout replicas and off-policy NFT reference models do not run inside FSDP wrappers, so they need the actor's exact wrapper parameter dtypes, buffer dtypes, and input-cast pre-hooks before weight synchronization. Build the unsharded model with the actor's original parameter dtypes and call ``apply_mixed_precision(model, actor_cfg)`` in ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` before syncing weights.
+Unsharded rollout replicas and off-policy NFT reference models do not run inside FSDP1 wrappers, so they need the FSDP1 actor's exact wrapper parameter dtypes, buffer dtypes, and input-cast pre-hooks before weight synchronization. Build the unsharded model with the actor's original parameter dtypes and call ``apply_mixed_precision(model, actor_cfg)`` in ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` before syncing weights.
 
 Because rollout workers call policy task methods rather than ``model.forward``, root input casting cannot run on the unsharded model; global ``mixed_precision.cast_forward_inputs`` and ``mixed_precision.cast_root_forward_inputs`` must stay ``false`` whenever a root ``param_dtype`` is set.
 

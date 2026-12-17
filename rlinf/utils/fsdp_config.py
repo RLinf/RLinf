@@ -193,6 +193,22 @@ def _parse_wrapper_config(
     return tuple(specs)
 
 
+def normalize_fsdp_strategy(fsdp_cfg: Mapping[str, Any] | None) -> str:
+    """Return the normalized FSDP strategy name from ``fsdp_config``."""
+    return str((fsdp_cfg or {}).get("strategy", "fsdp")).lower()
+
+
+def has_root_forward_input_cast(mp_cfg: Mapping[str, Any] | None) -> bool:
+    """Return whether root FSDP1 mixed precision enables forward input casting."""
+    cfg = mp_cfg or {}
+    if torch_dtype_from_precision(cfg.get("param_dtype", None)) is None:
+        return False
+    return (
+        cfg.get("cast_root_forward_inputs", True) is not False
+        or cfg.get("cast_forward_inputs", True) is not False
+    )
+
+
 def validate_fsdp_wrapper_config(config: DictConfig) -> None:
     """Validate wrapper definitions and policy references before loading a model."""
     _parse_wrapper_config(config)

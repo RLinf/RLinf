@@ -39,8 +39,13 @@ from rlinf.utils.fsdp_config import (
     build_global_fsdp2_mixed_precision,
 )
 from rlinf.utils.fsdp_config import build_mixed_precision as build_mixed_precision
+from rlinf.utils.fsdp_config import (
+    has_root_forward_input_cast as has_root_forward_input_cast,
+)
+from rlinf.utils.fsdp_config import (
+    normalize_fsdp_strategy as normalize_fsdp_strategy,
+)
 from rlinf.utils.logging import get_logger
-from rlinf.utils.precision import torch_dtype_from_precision
 
 AutoWrapPolicy = Callable[..., bool]
 
@@ -74,7 +79,7 @@ class _WrapConstraints:
             raise ValueError(f"{owner_label} requires uniform original parameter dtype")
         if (
             self.check_mixed_requires_grad
-            and len({param.requires_grad for param in params}) != 1
+            and len({param.requires_grad for param in params}) > 1
         ):
             raise ValueError(
                 f"{owner_label}: mixed requires_grad needs use_orig_params=true"
@@ -590,22 +595,6 @@ def plan_fsdp2(
         units=units,
         root_mp_policy=root_mp_policy,
         ignored_params=ignored_params,
-    )
-
-
-def normalize_fsdp_strategy(fsdp_cfg: Mapping | None) -> str:
-    """Return the normalized FSDP strategy name from ``fsdp_config``."""
-    return str((fsdp_cfg or {}).get("strategy", "fsdp")).lower()
-
-
-def has_root_forward_input_cast(mp_cfg: Mapping | None) -> bool:
-    """Return whether root FSDP1 mixed precision enables forward input casting."""
-    cfg = mp_cfg or {}
-    if torch_dtype_from_precision(cfg.get("param_dtype", None)) is None:
-        return False
-    return (
-        cfg.get("cast_root_forward_inputs", True) is not False
-        or cfg.get("cast_forward_inputs", True) is not False
     )
 
 

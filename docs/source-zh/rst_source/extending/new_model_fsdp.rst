@@ -417,7 +417,7 @@ FSDP1 与 FSDP2 在 policy 字段和参数约束上的差异如下：
      - 需开启 ``use_orig_params: true``。
      - 原生支持，无需额外配置。
    * - 根模块 forward 输入 cast
-     - 将全局 ``cast_root_forward_inputs`` 设为 ``false``，可保留 FP32 原始输入（如 Pi05 的 action 与 timestep）。
+     - 同时设置全局 ``cast_forward_inputs: false`` 和 ``cast_root_forward_inputs: false``，以保留 FP32 原始输入（如 Pi05 的 action 与 timestep）。
      - 将全局 ``cast_forward_inputs`` 设为 ``false`` 即可；配置 ``cast_root_forward_inputs`` 会报错。
    * - Buffer 精度
      - ``buffer_dtype`` 控制浮点 buffer 的计算精度。完整和 shard checkpoint 会还原原始 buffer dtype，``LOCAL_STATE_DICT`` 与 ``summon_full_params()`` 不会还原。
@@ -451,10 +451,10 @@ FSDP1 与 FSDP2 在 policy 字段和参数约束上的差异如下：
 
 也可以只在 ``mixed_precision_policies`` 的特定条目里开启 ``keep_low_precision_grads``。``FP32MasterAdamW`` 会保留原有参数分组与 optimizer 超参，更新时将梯度 cast 为 FP32 并维护 FP32 optimizer state，同时为 BF16/FP16 原始参数保存一份 FP32 master weights。使用原生 ``AdamW`` 时，保持 ``keep_low_precision_grads: false`` 即可。
 
-将混合精度镜像到未分片模型
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+将混合精度镜像到未分片模型（FSDP1）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-未分片的 rollout 副本和 off-policy NFT reference model 不在 FSDP wrapper 内运行，需要在权重同步前复现 actor 各 wrapper 的参数 dtype、buffer dtype 和输入 cast pre-hook。先按 actor 的原始参数 dtype 构建模型，再在权重同步前调用 ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` 中的 ``apply_mixed_precision(model, actor_cfg)``。
+未分片的 rollout 副本和 off-policy NFT reference model 不在 FSDP1 wrapper 内运行，需要在权重同步前复现 FSDP1 actor 各 wrapper 的参数 dtype、buffer dtype 和输入 cast pre-hook。先按 actor 的原始参数 dtype 构建模型，再在权重同步前调用 ``rlinf/hybrid_engines/fsdp/mixed_precision.py`` 中的 ``apply_mixed_precision(model, actor_cfg)``。
 
 由于 rollout 直接调用 policy 的任务方法而不是 ``model.forward``，未分片模型没法拦截根模块的输入 cast；因此配置了全局 ``param_dtype`` 时，必须关闭全局 ``mixed_precision.cast_forward_inputs`` 和 ``mixed_precision.cast_root_forward_inputs``。
 

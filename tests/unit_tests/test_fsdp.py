@@ -625,6 +625,44 @@ def test_openpi_sharded_training_requires_fsdp1(sharding):
         validate_fsdp_cfg(actor)
 
 
+def test_openpi_fsdp2_low_precision_checks_output_dtype_not_buffer_dtype():
+    # Inherited template buffer_dtype is ignored under FSDP2 and must not
+    # false-positive as a low-precision OpenPI policy.
+    inherited_buffer_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": "no_shard",
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "buffer_dtype": "bf16",
+                },
+            },
+        }
+    )
+    validate_fsdp_cfg(inherited_buffer_cfg)
+
+    # Low-precision output_dtype under FSDP2 must require mixed_precision_rules.
+    low_output_cfg = OmegaConf.create(
+        {
+            "model": {"model_type": "openpi"},
+            "fsdp_config": {
+                "strategy": "fsdp2",
+                "sharding_strategy": "no_shard",
+                "mixed_precision": {
+                    "param_dtype": None,
+                    "reduce_dtype": None,
+                    "output_dtype": "bf16",
+                },
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="mixed_precision_rules"):
+        validate_fsdp_cfg(low_output_cfg)
+
+
 @pytest.mark.parametrize(
     ("selector", "targets"),
     [
@@ -1556,7 +1594,6 @@ def test_actual_fsdp2_per_wrapper_mixed_precision_train_step(
                 "fp32_no_cast": {
                     "param_dtype": "fp32",
                     "reduce_dtype": "fp32",
-                    "output_dtype": "bf16",
                     "cast_forward_inputs": False,
                 },
                 "bf16_to_fp32": {
@@ -1608,9 +1645,10 @@ def test_actual_fsdp2_per_wrapper_mixed_precision_train_step(
     assert sharded.sub.second.seen == (torch.float32, torch.float32)
     assert sharded.comb.first.seen == (torch.float32, torch.float32)
     assert sharded.comb.second.seen == (torch.float32, torch.float32)
-    # cast_forward_inputs=False preserves incoming bf16 input even though weights are fp32.
+    # cast_forward_inputs=False preserves incoming bf16 input even though weights are fp32,
+    # while leaving output_dtype unset returns fp32 to cast_only.
     assert sharded.keep_in.seen == (torch.bfloat16, torch.float32)
-    # Parameterless wrapper still runs pre/post forward casts (bf16 input -> fp32 output).
+    # Parameterless wrapper runs both pre/post forward casts (fp32 -> bf16 input, bf16 -> fp32 output).
     assert sharded.cast_only.seen_input == torch.bfloat16
     assert out.dtype == torch.float32
 

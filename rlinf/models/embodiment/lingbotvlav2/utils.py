@@ -295,13 +295,23 @@ def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
             "LingBot-VLA V2 SFT does not support actor.fsdp_config.grad_scaler.enabled=true."
         )
     mp_cfg = fsdp_cfg.get("mixed_precision") or {}
-    for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype"):
+    for mp_key in ("param_dtype", "reduce_dtype", "buffer_dtype", "output_dtype"):
         if mp_cfg.get(mp_key) is not None:
             raise ValueError(
                 "LingBot-VLA V2 SFT manages mixed precision in "
                 "training_config_path; keep "
                 f"actor.fsdp_config.mixed_precision.{mp_key}=null, "
                 f"got {mp_cfg.get(mp_key)!r}."
+            )
+    for wrapper_key in (
+        "wrappers",
+        "mixed_precision_policies",
+        "mixed_precision_rules",
+    ):
+        if fsdp_cfg.get(wrapper_key):
+            raise ValueError(
+                "LingBot-VLA V2 SFT applies FSDP2 via its native apply_fsdp2 hook "
+                f"and does not support actor.fsdp_config.{wrapper_key}."
             )
     with open_dict(cfg.actor.model):
         cfg.actor.model.is_sft = True

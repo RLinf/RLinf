@@ -35,6 +35,8 @@ from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import (
     build_global_fsdp2_mixed_precision,
     build_mixed_precision,
+    has_root_forward_input_cast,
+    normalize_fsdp_strategy,
     validate_fsdp_wrapper_config,
 )
 from rlinf.utils.placement import (
@@ -784,7 +786,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
     def validate_amp_cfg(config: DictConfig) -> DictConfig:
         """Validate AMP configuration and ensure mutual exclusivity with FSDP mixed_precision."""
 
-        is_fsdp2 = str(config.get("strategy", "fsdp")).lower() == "fsdp2"
+        is_fsdp2 = normalize_fsdp_strategy(config) == "fsdp2"
         param_dtype = torch_dtype_from_precision(config.mixed_precision.param_dtype)
         reduce_dtype = torch_dtype_from_precision(config.mixed_precision.reduce_dtype)
         buffer_dtype = (
@@ -937,7 +939,7 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         mixed_precision_config.buffer_dtype = mixed_precision_config.get(
             "buffer_dtype", None
         )
-        strategy = str(cfg.fsdp_config.strategy).lower()
+        strategy = normalize_fsdp_strategy(cfg.fsdp_config)
         if strategy == "fsdp2":
             build_global_fsdp2_mixed_precision(mixed_precision_config)
         elif strategy == "fsdp":
@@ -946,10 +948,15 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         validate_fsdp_wrapper_config(cfg.fsdp_config)
 
         if model_type is not None and str(model_type) == SupportedModel.OPENPI.value:
+            mp_fields = (
+                ("param_dtype", "reduce_dtype", "output_dtype")
+                if strategy == "fsdp2"
+                else ("param_dtype", "reduce_dtype", "buffer_dtype")
+            )
             low_precision = any(
-                torch_dtype_from_precision(mixed_precision_config[field])
+                torch_dtype_from_precision(mixed_precision_config.get(field, None))
                 not in (None, torch.float32)
-                for field in ("param_dtype", "reduce_dtype", "buffer_dtype")
+                for field in mp_fields
             )
             if low_precision and not cfg.fsdp_config.get("mixed_precision_rules"):
                 raise ValueError(
@@ -1917,11 +1924,6 @@ def _validate_rollout_precision_cfg(
         raise ValueError(
             "rollout.match_actor_precision=True requires actor.training_backend='fsdp'."
         )
-
-    from rlinf.hybrid_engines.fsdp.mixed_precision import (
-        has_root_forward_input_cast,
-        normalize_fsdp_strategy,
-    )
 
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
     strategy = normalize_fsdp_strategy(fsdp_cfg)
