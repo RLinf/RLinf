@@ -4798,9 +4798,9 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     assert "pixel_values" not in text_mm_inputs
     assert text_mm_inputs["input_ids"].shape == (1, 8)
 
-    # Image + video microbatch preserves video tensors alongside image tensors.
+    # Video-only microbatch under CP > 1 succeeds, while mixed image+video fails fast.
     vid_rows = [torch.tensor([1, 98, 97, 97, 2]), torch.tensor([3, 98, 99, 4])]
-    vid_inputs = build_ragged_model_inputs(
+    vid_only_inputs = build_ragged_model_inputs(
         {
             "input_ids": vid_rows,
             "multi_modal_inputs": [
@@ -4811,20 +4811,44 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
                         [0, 0, 2, 2, 0], dtype=torch.uint8
                     ),
                 },
-                {
-                    "pixel_values": torch.ones(1, 4),
-                    "image_grid_thw": torch.tensor([[1, 2, 2]]),
-                    "mm_token_type_ids": torch.tensor([0, 0, 1, 0], dtype=torch.uint8),
-                },
+                None,
             ],
         },
         fake_vlm,
-        vid_rows,
+        [vid_rows[0], torch.tensor([3, 4, 5])],
     )
+    assert vid_only_inputs["pixel_values_videos"].shape == (2, 4)
+    assert vid_only_inputs["video_grid_thw"].tolist() == [[2, 2, 2]]
+
+    mixed_img_vid_batch = {
+        "input_ids": vid_rows,
+        "multi_modal_inputs": [
+            {
+                "pixel_values_videos": torch.full((2, 4), 2.0),
+                "video_grid_thw": torch.tensor([[2, 2, 2]]),
+                "mm_token_type_ids": torch.tensor([0, 0, 2, 2, 0], dtype=torch.uint8),
+            },
+            {
+                "pixel_values": torch.ones(1, 4),
+                "image_grid_thw": torch.tensor([[1, 2, 2]]),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 0], dtype=torch.uint8),
+            },
+        ],
+    }
+    with pytest.raises(
+        ValueError,
+        match="Mixed image and video inputs in the same microbatch are not supported with context_parallel_size > 1",
+    ):
+        build_ragged_model_inputs(mixed_img_vid_batch, fake_vlm, vid_rows)
+
+    # Under CP=1, mixed image + video microbatch succeeds and preserves both grids.
+    _parallel_groups(monkeypatch, tp=2, cp=1, rank=0)
+    vid_inputs = build_ragged_model_inputs(mixed_img_vid_batch, fake_vlm, vid_rows)
     assert vid_inputs["pixel_values"].shape == (1, 4)
     assert vid_inputs["image_grid_thw"].tolist() == [[1, 2, 2]]
     assert vid_inputs["pixel_values_videos"].shape == (2, 4)
     assert vid_inputs["video_grid_thw"].tolist() == [[2, 2, 2]]
+    _parallel_groups(monkeypatch, tp=2, cp=2, rank=0)
 
     # Model with vision_start_token_id=None validates image tokens without TypeError.
     no_start_vlm = _FakeBridgeVLM.__new__(_FakeBridgeVLM)
@@ -4985,13 +5009,17 @@ def test_patch_mcore_cpu_offload_checkpoint_load():
         HybridDeviceOptimizer._update_fp32_params_by_new_state(hdo_stub)
         torch.testing.assert_close(inner_copy, torch.full((4,), 3.5))
 
-        # DistributedOptimizer skips step, copies master_param from param, and syncs inner.
-        model_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
-        main_param = torch.zeros(4, dtype=torch.float32)
+        # DistributedOptimizer skips step, copies master_param from param, and syncs inner
+        # even when main_param / master_param are requires_grad=True native-fp32 views.
+        model_param = torch.nn.Parameter(torch.zeros(4, dtype=torch.float32))
+        backing = torch.zeros(8, dtype=torch.float32, requires_grad=True)
+        with torch.no_grad():
+            main_param = backing[2:6]
+            master_param = backing[2:6]
+        assert main_param.requires_grad and torch.is_grad_enabled()
         inner_main = torch.zeros(4, dtype=torch.float32)
         exp_avg = torch.zeros(4, dtype=torch.float32)
         exp_avg_sq = torch.zeros(4, dtype=torch.float32)
-        master_param = torch.zeros(4, dtype=torch.float32)
         step_tensor = torch.tensor(7.0)
         dist_opt_stub = SimpleNamespace(
             ddp_config=SimpleNamespace(use_custom_fsdp=False),
@@ -5128,3 +5156,122 @@ def test_ensure_onloaded_and_then_offload_respects_config():
         ("offload_w", False, True),
         ("offload_opt",),
     ]
+
+
+def test_offload_megatron_optimizer_skips_ddp_aliased_master_param(monkeypatch):
+    """Native-fp32 master_param aliasing DDP param_data is skipped on optimizer offload/onload."""
+    pytest.importorskip("megatron.core")
+    from megatron.core.distributed import DistributedDataParallel as DDP
+
+    from rlinf.hybrid_engines.megatron import megatron_model_manager as mmm_mod
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+
+    class _FakeDDP(DDP):
+        pass
+
+    ddp_chunk = _FakeDDP.__new__(_FakeDDP)
+    ddp_buf = torch.arange(16, dtype=torch.float32)
+    ddp_chunk.buffers = [SimpleNamespace(param_data=ddp_buf)]
+    ddp_chunk.expert_parallel_buffers = []
+
+    aliased_master = ddp_buf[4:12]
+    standalone_master = torch.full((4,), 5.0, dtype=torch.float32)
+    exp_avg = torch.full((4,), 1.0, dtype=torch.float32)
+
+    # Simulate offload_model_weights_and_grad() freeing DDP param_data storage first.
+    ddp_buf.untyped_storage().resize_(0)
+    assert aliased_master.untyped_storage().size() == 0
+
+    mgr = MegatronModelManager.__new__(MegatronModelManager)
+    mgr.model = [ddp_chunk]
+    mgr.is_optimizer_offloaded = False
+    mgr.offload_megatron_copy_params = lambda opt: None
+    mgr.load_megatron_copy_params = lambda opt: None
+    mgr.optimizer = SimpleNamespace(
+        optimizer=SimpleNamespace(
+            state={
+                "p_fp32": {"master_param": aliased_master, "exp_avg": exp_avg},
+                "p_bf16": {"master_param": standalone_master},
+            }
+        )
+    )
+    monkeypatch.setattr(mmm_mod, "clear_memory", lambda: None)
+
+    storage_ids = mgr._ddp_param_storage_ids()
+    assert aliased_master.untyped_storage()._cdata in storage_ids
+    assert standalone_master.untyped_storage()._cdata not in storage_ids
+
+    # Offload skips aliased_master (even with 0-byte storage) and preserves its alias.
+    mgr.offload_megatron_optimizer()
+    assert mgr.is_optimizer_offloaded is True
+    assert not hasattr(aliased_master, "cpu_data")
+    assert aliased_master.untyped_storage()._cdata == ddp_buf.untyped_storage()._cdata
+
+    # Restore DDP storage and onload optimizer: aliased_master keeps DDP storage intact.
+    ddp_buf.untyped_storage().resize_(16 * 4)
+    ddp_buf.copy_(torch.arange(16, dtype=torch.float32))
+    monkeypatch.setattr(
+        mmm_mod.Worker.torch_platform, "current_device", lambda: torch.device("cpu")
+    )
+    mgr.onload_megatron_optimizer()
+    assert mgr.is_optimizer_offloaded is False
+    assert aliased_master.untyped_storage()._cdata == ddp_buf.untyped_storage()._cdata
+    torch.testing.assert_close(aliased_master, torch.arange(4, 12, dtype=torch.float32))
+
+
+def test_mbridge_vlm_rejects_overlap_grad_reduce_when_vision_unfrozen(monkeypatch):
+    """Megatron-Bridge VLM setup fails fast when overlap_grad_reduce=True with unfrozen vision."""
+    pytest.importorskip("megatron.bridge")
+    from dataclasses import dataclass, field
+
+    from megatron.bridge import AutoBridge
+
+    from rlinf.hybrid_engines.megatron import megatron_model_manager as mmm_mod
+    from rlinf.hybrid_engines.megatron.megatron_model_manager import (
+        MegatronModelManager,
+    )
+
+    @dataclass
+    class _FakeVLMProvider:
+        vision_config: SimpleNamespace = field(default_factory=SimpleNamespace)
+        mrope_section: list[int] = field(default_factory=lambda: [16, 24, 24])
+        position_embedding_type: str = "mrope"
+        freeze_language_model: bool = False
+        freeze_vision_model: bool = False
+        freeze_vision_projection: bool = False
+
+        def finalize(self):
+            return None
+
+    fake_bridge = SimpleNamespace(
+        to_megatron_provider=lambda load_weights=True: _FakeVLMProvider()
+    )
+    monkeypatch.setattr(
+        AutoBridge,
+        "from_hf_pretrained",
+        classmethod(lambda cls, path, trust_remote_code=True: fake_bridge),
+    )
+    monkeypatch.setattr(mmm_mod, "resolve_attn_implementation", lambda: "sdpa")
+
+    for freeze_vm, freeze_vp in ((False, False), (True, False), (False, True)):
+        mgr = MegatronModelManager.__new__(MegatronModelManager)
+        mgr._rank = 1
+        mgr.transformer_config = SimpleNamespace()
+        mgr._cfg = OmegaConf.create(
+            {
+                "megatron": {"load": "/tmp/fake-vlm"},
+                "model": {
+                    "model_type": "qwen3_vl",
+                    "freeze_vision_model": freeze_vm,
+                    "freeze_vision_projection": freeze_vp,
+                },
+                "optim": {
+                    "use_distributed_optimizer": True,
+                    "overlap_grad_reduce": True,
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="overlap_grad_reduce=True"):
+            mgr.setup_mbridge_model_and_optimizer()

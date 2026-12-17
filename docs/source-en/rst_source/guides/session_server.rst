@@ -117,7 +117,7 @@ Weight sync and control calls still go straight from each rollout worker to its 
 Send Images from a Custom Agent
 -------------------------------
 
-With an FSDP or Megatron-Bridge VLM actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
+With an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
 
 For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
 
@@ -340,7 +340,7 @@ Configuration and Limits
       * - Runner & backend
         - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
       * - Multimodal actor
-        - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge VLM actors; non-Bridge Megatron models fail fast on multimodal microbatches.
+        - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters

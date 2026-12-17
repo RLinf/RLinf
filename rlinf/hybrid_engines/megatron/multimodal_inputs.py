@@ -93,6 +93,7 @@ def ragged_multimodal_inputs(
     Returns:
         Dict of keyword arguments ready for ``MegatronModelManager.custom_forward``.
     """
+    from megatron.core import parallel_state
     from megatron.training.training import unwrap_model
 
     from rlinf.hybrid_engines.megatron import utils as megatron_utils
@@ -107,6 +108,16 @@ def ragged_multimodal_inputs(
     payloads = batch.get("multi_modal_inputs") or []
     _validate_no_literal_visual_tokens(rows, payloads, unwrapped)
     media = collate_vision_tensors(payloads, rows[0].device, require_paired_grids=True)
+    if (
+        "image_grid_thw" in media
+        and "video_grid_thw" in media
+        and parallel_state.get_context_parallel_world_size() > 1
+    ):
+        raise ValueError(
+            "Mixed image and video inputs in the same microbatch are not "
+            "supported with context_parallel_size > 1 on Megatron-Bridge "
+            "Qwen3VLModel."
+        )
     input_ids, attention_mask, position_ids, packed_params = (
         megatron_utils.prepare_ragged_model_inputs(rows, unwrapped)
     )
