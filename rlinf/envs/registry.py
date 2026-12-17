@@ -90,6 +90,13 @@ class EnvRegistry:
         return resolve_env_alias(name, warn=False) in cls._BUILTINS
 
     @classmethod
+    def is_builtin_manifest(cls, manifest: EnvManifest) -> bool:
+        """Return whether ``manifest`` equals the unmodified built-in manifest for its name."""
+        canonical = resolve_env_alias(manifest.name, warn=False)
+        builtin = cls._BUILTINS.get(canonical)
+        return builtin is not None and manifest == builtin
+
+    @classmethod
     def has_registered_override(cls, name: object) -> bool:
         """Return whether ``name`` has an explicit in-process registration."""
         canonical = resolve_env_alias(name, warn=False)

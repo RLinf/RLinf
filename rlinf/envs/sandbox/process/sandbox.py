@@ -75,7 +75,7 @@ class ProcessSandbox(LocalWorkspaceSandbox):
             isolation="none",
             supports_snapshot=False,
             supports_fork=True,
-            supports_pause=True,
+            supports_pause=False,
             supports_gpu=True,
             supports_vectorized=True,
             available=True,

@@ -191,6 +191,7 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         "worker_info",
         "rpc_timeout_s",
         "_group",
+        "_has_valid_state",
     }
     # Proxy lifecycle methods resolve locally instead of forwarding to the worker.
     _PROXY_METHODS = {
@@ -221,6 +222,7 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
         self.rpc_timeout_s = rpc_timeout_s
+        self._has_valid_state = False
         self._group: ProcessEnvGroup[_ManiskillEnvCore] = ProcessEnvGroup(
             [
                 functools.partial(
@@ -236,18 +238,19 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
             rpc_timeout_s=float(rpc_timeout_s),
             daemon=False,
         )
-        self._bootstrap_if_needed(restored=False)
+        self._bootstrap_if_needed()
 
-    def _bootstrap_if_needed(self, *, restored: bool) -> None:
+    def _bootstrap_if_needed(self) -> None:
         # If no serialized state was restored, bootstrap with one reset so
         # auto-reset environments can step immediately after onload.
-        if (not restored) and self.cfg.get("auto_reset", False):
+        if (not self._has_valid_state) and self.cfg.get("auto_reset", False):
             options = (
                 {"reconfigure": False}
                 if self.cfg.get("_reconfigure_on_full_reset", False)
                 else None
             )
             self._group[0].reset(options=options)
+            self._has_valid_state = True
 
     def _worker(self):
         if self._group.is_offloaded:
@@ -256,13 +259,14 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
 
     def start_env(self):
         if self._group.is_offloaded:
-            self._group.onload()
+            self._has_valid_state = self._group.onload()
 
     def onload(self, force: bool = False):
         if not force and not self._group.is_offloaded:
             return
-        restored = self._group.onload(force=force)
-        self._bootstrap_if_needed(restored=restored)
+        if self._group.is_offloaded:
+            self._has_valid_state = self._group.onload()
+        self._bootstrap_if_needed()
 
     def offload(self, keep_state: bool = True):
         if self._group.is_offloaded or self._group.is_closed:
@@ -270,11 +274,13 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
         if keep_state:
             try:
                 self._group.offload(keep_state=True)
+                self._has_valid_state = True
                 return
             except Exception:
                 # Pre-reset ManiSkill scenes may not be serializable yet; still
                 # release GPU memory by dropping the worker without state.
                 pass
+        self._has_valid_state = False
         self._group.offload(keep_state=False)
 
     def stop_env(self):
@@ -288,9 +294,12 @@ class ManiskillOffloadEnv(EnvOffloadMixin):
 
     def load_state(self, state: bytes):
         self._worker().load_state(state)
+        self._has_valid_state = True
 
     def reset(self, *args, **kwargs):
-        return self._worker().reset(*args, **kwargs)
+        result = self._worker().reset(*args, **kwargs)
+        self._has_valid_state = True
+        return result
 
     def step(self, *args, **kwargs):
         return self._worker().step(*args, **kwargs)

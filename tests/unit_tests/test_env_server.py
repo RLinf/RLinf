@@ -3742,3 +3742,379 @@ assert "ray" not in sys.modules, "ray must stay unloaded after BatchVectorEnv ru
     assert proc.returncode == 0, (
         f"Standalone check failed:\n{proc.stdout}\n{proc.stderr}"
     )
+
+
+class _FakeManiskillCore:
+    """Minimal stateful worker core for ManiskillOffloadEnv lifecycle tests."""
+
+    def __init__(
+        self,
+        cfg: Any,
+        num_envs: int,
+        seed_offset: int,
+        total_num_processes: int,
+        worker_info: Any,
+    ) -> None:
+        del cfg, num_envs, seed_offset, total_num_processes, worker_info
+        self.reset_count = 0
+        self.step_count = 0
+
+    def reset(
+        self, options: dict[str, Any] | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        del options
+        self.reset_count += 1
+        self.step_count = 0
+        return self.reset_count, {}
+
+    def step(self, action: Any = 1) -> tuple[int, float, bool, bool, dict[str, Any]]:
+        self.step_count += int(action)
+        return self.step_count, 0.0, False, False, {}
+
+    def counts(self) -> tuple[int, int]:
+        return self.reset_count, self.step_count
+
+    def get_state(self) -> bytes:
+        return json.dumps(
+            {"reset_count": self.reset_count, "step_count": self.step_count}
+        ).encode()
+
+    def load_state(self, state: bytes) -> None:
+        data = json.loads(state.decode())
+        self.reset_count = int(data["reset_count"])
+        self.step_count = int(data["step_count"])
+
+    def close(self) -> None:
+        return None
+
+
+def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
+    import inspect
+
+    from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, ProcessSandbox, per_env
+    from rlinf.envs.sandbox.process.group import _detach_owned_tensors
+
+    # F2: ProcessSandbox reports supports_pause=False and EnvServer pause/resume works.
+    assert ProcessSandbox.probe().supports_pause is False
+
+    async def _check_pause_resume():
+        async with EnvServer(CounterEnv, num_envs=1, sandbox=ProcessSandbox()) as srv:
+            async with srv.client() as client:
+                obs, _ = await client.reset(seed=5)
+                assert obs == {"pos": 5}
+                await client.pause()
+                await client.resume()
+                obs2, *_ = await client.step(2)
+                assert obs2 == {"pos": 7}
+
+    asyncio.run(_check_pause_resume())
+
+    # F3: Scatter serialization failure on worker > 0 still drains earlier workers.
+    with ProcessEnvGroup(
+        [functools.partial(_StatefulProcessEnv, i) for i in range(2)]
+    ) as group:
+        with pytest.raises(TypeError):
+            group.add_pair(0, per_env([10, threading.Lock()]))
+        # Worker 0 received 10 and was drained; worker 1 was never sent the lock.
+        assert group.add_pair(0, per_env([1, 2])) == [11, 12]
+
+    # F5: onload() exposes no dead `force` knob on ProcessEnvGroup or BatchVectorEnv.
+    assert "force" not in inspect.signature(ProcessEnvGroup.onload).parameters
+    assert "force" not in inspect.signature(BatchVectorEnv.onload).parameters
+
+    # F7: EnvServer.from_manifest honors a custom manifest reusing a built-in name.
+    assert EnvRegistry.is_builtin_manifest(EnvRegistry.get("libero")) is True
+    custom_manifest = EnvManifest(name="libero", mode="vector", loader=VectorSimEnv)
+    assert EnvRegistry.is_builtin_manifest(custom_manifest) is False
+
+    async def _check_custom_manifest():
+        async with EnvServer.from_manifest(custom_manifest, num_envs=2) as srv:
+            assert srv._resolve_factory() is VectorSimEnv
+            async with srv.client() as client:
+                obs, _ = await client.reset(seed=9)
+                torch.testing.assert_close(obs["states"], torch.full((2, 4), 9.0))
+
+    asyncio.run(_check_custom_manifest())
+
+    # F8: _detach_owned_tensors clones shared CPU and non-CPU (accelerator/meta) tensors.
+    plain_cpu = torch.arange(3, dtype=torch.float32)
+    assert _detach_owned_tensors(plain_cpu) is plain_cpu
+    shared_cpu = torch.arange(3, dtype=torch.float32).share_memory_()
+    detached_shared = _detach_owned_tensors(shared_cpu)
+    assert not detached_shared.is_shared()
+    torch.testing.assert_close(detached_shared, shared_cpu)
+    meta_t = torch.empty(3, device="meta")
+    detached_meta = _detach_owned_tensors(meta_t)
+    assert detached_meta is not meta_t and detached_meta.device.type == "meta"
+
+    # F9: BatchVectorEnv accepts numpy integral seeds, rejects bool, has no _last_obs.
+    with BatchVectorEnv(
+        [functools.partial(_StatefulProcessEnv, i) for i in range(2)],
+        in_process=True,
+    ) as vec:
+        assert not hasattr(vec, "_last_obs")
+        obs, _ = vec.reset(seed=np.int64(42))
+        np.testing.assert_array_equal(
+            obs["vec"], np.array([[42, 0], [43, 1]], dtype=np.float32)
+        )
+        with pytest.raises(TypeError, match="seed"):
+            vec.reset(seed=True)
+
+
+def test_phase2_review_regressions_sim_closures_and_d4rl_seed(tmp_path: Path):
+    import cloudpickle
+
+    from rlinf.envs.sim.isaaclab.tasks.stack_cube import IsaaclabStackCubeEnv
+    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+    # F1: RobocasaEnv.get_env_fns() does not capture self and imports robocasa in child.
+    rc = object.__new__(RobocasaEnv)
+    rc.num_envs = 1
+    rc.task_ids = np.array([0], dtype=np.int32)
+    rc.task_names = ["PnPCounterToCab"]
+    rc.env_seeds = [123]
+    rc.cfg = OmegaConf.create(
+        {
+            "image_space": "2views",
+            "init_params": {"camera_widths": 64, "camera_heights": 64},
+            "robot_name": "PandaOmron",
+        }
+    )
+    rc._poison_lock = threading.Lock()
+    rc_fns = rc.get_env_fns()
+    # Fails with TypeError if env_fn accidentally closes over `self`.
+    assert cloudpickle.dumps(rc_fns[0])
+
+    # Run rc_fns[0] inside a fresh spawned child with stub robocasa + robosuite packages
+    # to confirm `import robocasa` executes before `robosuite.make`.
+    stub_dir = tmp_path / "stub_pkgs"
+    (stub_dir / "robocasa").mkdir(parents=True)
+    (stub_dir / "robosuite").mkdir(parents=True)
+    (stub_dir / "robocasa" / "__init__.py").write_text(
+        "IMPORTED = True\n", encoding="utf-8"
+    )
+    (stub_dir / "robosuite" / "__init__.py").write_text(
+        textwrap.dedent(
+            """
+            import sys
+
+            def make(**kwargs):
+                assert "robocasa" in sys.modules, "robocasa must be imported before robosuite.make"
+                return kwargs
+            """
+        ),
+        encoding="utf-8",
+    )
+    (stub_dir / "robosuite" / "controllers.py").write_text(
+        "def load_composite_controller_config(controller=None, robot=None):\n"
+        "    return {'controller': controller, 'robot': robot}\n",
+        encoding="utf-8",
+    )
+    payload_path = tmp_path / "rc_fn.pkl"
+    payload_path.write_bytes(cloudpickle.dumps(rc_fns[0]))
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import cloudpickle, pathlib; "
+                f"fn = cloudpickle.loads(pathlib.Path({str(payload_path)!r}).read_bytes()); "
+                "res = fn(); "
+                "assert res['env_name'] == 'PnPCounterToCab' "
+                "and res['camera_names'] == ['robot0_agentview_left', 'robot0_eye_in_hand']"
+            ),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": f"{stub_dir}{os.pathsep}{REPO_ROOT}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Robocasa child check failed:\n{proc.stderr}"
+
+    # StackCube _make_env_function() must not capture self either.
+    sc = object.__new__(IsaaclabStackCubeEnv)
+    sc.isaaclab_env_id = "Isaac-Stack-Cube-Franka-IK-Rel-v0"
+    sc.seed = 7
+    sc.cfg = OmegaConf.create(
+        {
+            "init_params": {
+                "num_envs": 2,
+                "wrist_cam": {"height": 64, "width": 64},
+                "table_cam": {"height": 64, "width": 64},
+            }
+        }
+    )
+    sc._poison_lock = threading.Lock()
+    sc_fn = sc._make_env_function()
+    assert cloudpickle.dumps(sc_fn)
+
+    # F6: CalvinEnv.get_env_fns() must not capture self (tested in isolated subprocess
+    # with stub calvin packages so dummy CI runners stay untouched).
+    calvin_stub = tmp_path / "calvin_stubs"
+    (calvin_stub / "calvin_env").mkdir(parents=True)
+    (calvin_stub / "calvin_agent" / "evaluation").mkdir(parents=True)
+    (calvin_stub / "calvin_env" / "__init__.py").write_text("", encoding="utf-8")
+    (calvin_stub / "calvin_agent" / "__init__.py").write_text("", encoding="utf-8")
+    (calvin_stub / "calvin_agent" / "evaluation" / "__init__.py").write_text(
+        "", encoding="utf-8"
+    )
+    (calvin_stub / "calvin_agent" / "evaluation" / "utils.py").write_text(
+        "def get_env_state_for_initial_condition(*a, **kw):\n    return None, None\n"
+        "def temp_seed(*a, **kw):\n    return None\n",
+        encoding="utf-8",
+    )
+    (calvin_stub / "calvin_agent" / "evaluation" / "multistep_sequences.py").write_text(
+        "def flatten(*a, **kw):\n    return []\n"
+        "def get_sequences_for_state2(*a, **kw):\n    return []\n",
+        encoding="utf-8",
+    )
+    calvin_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                """
+                import threading, cloudpickle
+                from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv
+
+                env = object.__new__(CalvinEnv)
+                env.seed_offset = 3
+                env.num_envs = 1
+                env.get_env_fn_params = lambda: [{"show_gui": False}]
+                env._poison_lock = threading.Lock()
+                fns = env.get_env_fns()
+                assert cloudpickle.dumps(fns[0])
+                """
+            ),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": f"{calvin_stub}{os.pathsep}{REPO_ROOT}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert calvin_proc.returncode == 0, (
+        f"Calvin closure check failed:\n{calvin_proc.stderr}"
+    )
+
+    # F4: _D4RLWorkerEnv delivers seeds to both **kwargs wrappers (Gymnasium/TimeLimit)
+    # and legacy .seed() + 0-arg reset() Gym envs.
+    d4rl_stub = tmp_path / "d4rl_stubs"
+    d4rl_stub.mkdir(parents=True)
+    (d4rl_stub / "d4rl.py").write_text("", encoding="utf-8")
+    (d4rl_stub / "gym.py").write_text(
+        textwrap.dedent(
+            """
+            import numpy as np
+
+            class Env:
+                pass
+
+            class _WrappedGymnasiumEnv:
+                def __init__(self):
+                    self.last_seed = None
+                def reset(self, **kwargs):
+                    self.last_seed = kwargs.get("seed")
+                    return np.array([self.last_seed or -1], dtype=np.float32), {}
+                def close(self):
+                    return None
+
+            class _LegacyGymEnv:
+                def __init__(self):
+                    self.last_seed = None
+                def seed(self, s):
+                    self.last_seed = s
+                def reset(self):
+                    return np.array([self.last_seed or -1], dtype=np.float32)
+                def close(self):
+                    return None
+
+            def make(name, **kwargs):
+                if name == "wrapped":
+                    return _WrappedGymnasiumEnv()
+                return _LegacyGymEnv()
+            """
+        ),
+        encoding="utf-8",
+    )
+    d4rl_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent(
+                """
+                import functools
+                import numpy as np
+                from rlinf.envs.sandbox.process import ProcessEnvGroup
+                from rlinf.envs.sim.d4rl.d4rl_env import _D4RLWorkerEnv
+
+                with ProcessEnvGroup(
+                    [
+                        functools.partial(_D4RLWorkerEnv, "wrapped", None),
+                        functools.partial(_D4RLWorkerEnv, "legacy", None),
+                    ],
+                    in_process=True,
+                ) as g:
+                    out = g.reset(seed=77)
+                    assert np.allclose(out[0], [77.0]), f"wrapped seed lost: {out[0]}"
+                    assert np.allclose(out[1], [77.0]), f"legacy seed lost: {out[1]}"
+                """
+            ),
+        ],
+        env={
+            **os.environ,
+            "PYTHONPATH": f"{d4rl_stub}{os.pathsep}{REPO_ROOT}",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert d4rl_proc.returncode == 0, f"D4RL seed check failed:\n{d4rl_proc.stderr}"
+
+
+def test_maniskill_offload_env_preserves_state_across_forced_onload(monkeypatch):
+    pytest.importorskip("mani_skill")
+    from rlinf.envs.sim.maniskill import maniskill_offload_env as mod
+
+    monkeypatch.setattr(mod, "_ManiskillEnvCore", _FakeManiskillCore)
+    cfg = OmegaConf.create({"auto_reset": True})
+    env = mod.ManiskillOffloadEnv(
+        cfg=cfg,
+        num_envs=2,
+        seed_offset=0,
+        total_num_processes=1,
+        worker_info=None,
+    )
+    try:
+        # __init__ bootstraps once for auto_reset=True.
+        assert env.counts() == (1, 0)
+        env.step(5)
+        assert env.counts() == (1, 5)
+
+        # Forced onload while already running with valid state must NOT reset.
+        env.onload(force=True)
+        assert env.counts() == (1, 5)
+
+        # Offload with state + onload restores exact state without resetting.
+        env.offload(keep_state=True)
+        env.onload()
+        assert env.counts() == (1, 5)
+
+        # Forced onload after a state-restoring onload must NOT clobber state.
+        env.onload(force=True)
+        assert env.counts() == (1, 5)
+
+        # Offload without state drops state; onload bootstraps once, then stays intact.
+        env.offload(keep_state=False)
+        env.onload()
+        assert env.counts() == (1, 0)
+        env.step(3)
+        env.onload(force=True)
+        assert env.counts() == (1, 3)
+    finally:
+        env.close()

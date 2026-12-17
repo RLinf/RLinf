@@ -146,7 +146,6 @@ class BatchVectorEnv(VectorEnv):
             daemon=daemon,
         )
         self.num_envs = len(self.group)
-        self._last_obs: list[Any] | None = None
 
     def reset(
         self,
@@ -161,8 +160,12 @@ class BatchVectorEnv(VectorEnv):
         target_ids = _normalize_env_ids(env_ids, self.num_envs)
         kwargs: dict[str, Any] = {}
         if seed is not None:
-            if isinstance(seed, int):
-                kwargs["seed"] = per_env([seed + idx for idx in target_ids])
+            if isinstance(seed, bool):
+                raise TypeError(
+                    f"Expected seed to be an integer or sequence of integers, got {seed!r}."
+                )
+            if isinstance(seed, numbers.Integral):
+                kwargs["seed"] = per_env([int(seed) + idx for idx in target_ids])
             else:
                 seed_list = list(seed)
                 if len(seed_list) != len(target_ids):
@@ -194,16 +197,6 @@ class BatchVectorEnv(VectorEnv):
                 obs_items.append(item)
                 info_items.append({})
 
-        if len(target_ids) == self.num_envs and target_ids == list(
-            range(self.num_envs)
-        ):
-            self._last_obs = list(obs_items)
-        else:
-            if self._last_obs is None:
-                self._last_obs = [None] * self.num_envs
-            for pos, slot_id in enumerate(target_ids):
-                self._last_obs[slot_id] = obs_items[pos]
-
         return _batch_values(obs_items), {"per_env": info_items}
 
     def step(
@@ -223,7 +216,6 @@ class BatchVectorEnv(VectorEnv):
         terminateds = [bool(r[2]) for r in results]
         truncateds = [bool(r[3]) for r in results]
         info_items = [r[4] for r in results]
-        self._last_obs = list(obs_items)
         return (
             _batch_values(obs_items),
             rewards,
@@ -276,9 +268,9 @@ class BatchVectorEnv(VectorEnv):
         """Offload worker processes when configured with ``offload='process_respawn'``."""
         self.group.offload(keep_state=keep_state)
 
-    def onload(self, *, force: bool = False) -> bool:
+    def onload(self) -> bool:
         """Respawn worker processes and restore saved states if available."""
-        return self.group.onload(force=force)
+        return self.group.onload()
 
     def close(self) -> None:
         """Close all underlying environment instances and worker processes."""

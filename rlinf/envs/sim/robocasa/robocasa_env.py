@@ -138,6 +138,7 @@ class RobocasaEnv(gym.Env):
             env_seed = self.env_seeds[env_id]
 
             # Convert OmegaConf configs to standard Python types
+            camera_names = list(self.camera_names)
             camera_widths = self.cfg.init_params.camera_widths
             camera_heights = self.cfg.init_params.camera_heights
             robot_name = self.cfg.robot_name
@@ -145,11 +146,13 @@ class RobocasaEnv(gym.Env):
             def env_fn(
                 task=task_name,
                 seed=env_seed,
+                cameras=camera_names,
                 width=camera_widths,
                 height=camera_heights,
                 robot=robot_name,
             ):
                 """Factory function to create a robosuite environment in subprocess."""
+                import robocasa  # noqa: F401 Robocasa must be imported to register envs
                 import robosuite
                 from robosuite.controllers import load_composite_controller_config
 
@@ -162,7 +165,7 @@ class RobocasaEnv(gym.Env):
                     env_name=task,
                     robots=robot,
                     controller_configs=controller_config,
-                    camera_names=self.camera_names,
+                    camera_names=cameras,
                     camera_widths=width,
                     camera_heights=height,
                     has_renderer=False,

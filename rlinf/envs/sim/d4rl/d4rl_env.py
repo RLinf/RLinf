@@ -14,7 +14,6 @@
 
 import copy
 import functools
-import inspect
 import time
 from typing import Any, Optional, Union
 
@@ -40,22 +39,31 @@ class _D4RLWorkerEnv:
                 self.env = gym.make(task_name)
         else:
             self.env = gym.make(task_name)
-        self._reset_accepts_seed = (
-            "seed" in inspect.signature(self.env.reset).parameters
-        )
+        self._reset_accepts_seed = True
 
     def seed(self, seed: int) -> Any:
         seed_fn = getattr(self.env, "seed", None)
         if callable(seed_fn):
             return seed_fn(seed)
         if self._reset_accepts_seed:
-            self.env.reset(seed=seed)
+            try:
+                self.env.reset(seed=seed)
+            except TypeError:
+                self._reset_accepts_seed = False
         return None
 
     def reset(self, seed: int | None = None) -> np.ndarray:
         if seed is not None:
             if self._reset_accepts_seed:
-                reset_out = self.env.reset(seed=seed)
+                try:
+                    reset_out = self.env.reset(seed=seed)
+                except TypeError:
+                    seed_fn = getattr(self.env, "seed", None)
+                    if not callable(seed_fn):
+                        raise
+                    self._reset_accepts_seed = False
+                    seed_fn(seed)
+                    reset_out = self.env.reset()
             else:
                 seed_fn = getattr(self.env, "seed", None)
                 if callable(seed_fn):

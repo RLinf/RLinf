@@ -108,11 +108,12 @@ class CalvinEnv(gym.Env):
 
     def get_env_fns(self):
         env_fn_params = self.get_env_fn_params()
+        egl_device = str(self.seed_offset)
         env_fns = []
         for env_fn_param in env_fn_params:
 
-            def env_fn(params=env_fn_param):
-                os.environ["EGL_VISIBLE_DEVICES"] = str(self.seed_offset)
+            def env_fn(params=env_fn_param, egl_id=egl_device):
+                os.environ["EGL_VISIBLE_DEVICES"] = egl_id
                 env = make_env(**params)
                 return env
 

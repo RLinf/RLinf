@@ -708,9 +708,8 @@ class Worker(metaclass=WorkerMeta):
     ) -> str | None:
         """Return the interpreter for one worker, or ``None`` for the node's.
 
-        Env workers override this so each rank can start in the virtualenv of
-        the simulator it hosts. The value becomes that Ray actor's
-        ``py_executable``.
+        Subclasses may override this hook to select a custom ``py_executable``
+        per Ray actor rank.
         """
         del rank, world_size, args, kwargs
         return None

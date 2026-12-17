@@ -669,7 +669,7 @@ class EnvServer:
             return self._env_factory
         if (
             self._manifest.mode == "vector"
-            and EnvRegistry.is_builtin(self._manifest.name)
+            and EnvRegistry.is_builtin_manifest(self._manifest)
             and not EnvRegistry.has_registered_override(self._manifest.name)
         ):
             from .. import get_env_cls

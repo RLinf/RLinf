@@ -105,12 +105,12 @@ def _unbox_if_needed(value: Any) -> Any:
 
 
 def _detach_owned_tensors(obj: Any) -> Any:
-    """Clone shared or CUDA tensors so values remain valid after a child exits."""
+    """Clone shared or accelerator tensors so values remain valid after a child exits."""
     if "torch" not in sys.modules:
         return obj
     torch = sys.modules["torch"]
     if isinstance(obj, torch.Tensor):
-        if obj.is_shared() or obj.is_cuda:
+        if obj.is_shared() or obj.device.type != "cpu":
             return obj.clone()
         return obj
     if isinstance(obj, list):
@@ -629,6 +629,11 @@ class ProcessEnvGroup(Generic[EnvT]):
                 )
                 send_error.__cause__ = exc
                 break
+            except Exception as exc:
+                # Preserve serialization errors (e.g. TypeError / PicklingError)
+                # while still draining replies from earlier workers in Phase 2.
+                send_error = exc
+                break
 
         # Phase 2 (gather): drain every worker that received a request so pipes stay aligned.
         deadline = (
@@ -685,7 +690,7 @@ class ProcessEnvGroup(Generic[EnvT]):
         self._saved_states = saved_states
         self._offloaded = True
 
-    def onload(self, *, force: bool = False) -> bool:
+    def onload(self) -> bool:
         """Respawn offloaded workers and restore buffered states if present.
 
         Returns:
@@ -695,8 +700,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         if self._closed:
             raise RuntimeError("Cannot call onload() on a closed ProcessEnvGroup.")
         if not self._offloaded:
-            if not force:
-                return False
             return False
 
         self._spawn_all()
