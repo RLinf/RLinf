@@ -152,10 +152,13 @@ def flash_attention(
     flat_query = query.reshape(-1, heads, head_dim)
     flat_key = key.reshape(-1, kv_heads, head_dim)
     flat_value = value.reshape(-1, kv_heads, head_dim)
-    output = None if metadata.full_query else torch.zeros_like(flat_query)
     if not any(block.query_indices.numel() for block in metadata.blocks):
         # Eager still materializes zero Q/K gradients for a fully masked batch.
-        output = flat_query * 0 + flat_key.sum(dtype=torch.float32).to(query.dtype) * 0
+        output = (
+            torch.zeros_like(flat_query) + flat_query[:0].sum() + flat_key[:0].sum()
+        )
+    else:
+        output = None if metadata.full_query else torch.zeros_like(flat_query)
     for block in metadata.blocks:
         if block.query_indices.numel() == 0:
             continue

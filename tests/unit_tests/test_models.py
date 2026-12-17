@@ -1884,19 +1884,16 @@ def _require_flash_attention(backend: str):
         if required:
             pytest.fail(f"{backend} coverage requires a CUDA GPU")
         pytest.skip("FlashAttention numerical coverage requires a CUDA GPU")
+    if backend == "flash_attention_3" and torch.cuda.get_device_capability()[0] != 9:
+        if required:
+            pytest.fail("FA3 coverage requires a Hopper GPU")
+        pytest.skip("FA3 coverage requires a Hopper GPU")
     module = (
         "flash_attn"
         if backend == "flash_attention_2"
         else "flash_attn_3.flash_attn_interface"
     )
-    flash_attn = (
-        importlib.import_module(module) if required else pytest.importorskip(module)
-    )
-    if required and backend == "flash_attention_3":
-        assert torch.cuda.get_device_capability()[0] == 9, (
-            "FA3 coverage requires Hopper"
-        )
-    return flash_attn
+    return importlib.import_module(module) if required else pytest.importorskip(module)
 
 
 @pytest.mark.parametrize("mode", ["joint", "prefix", "masked_prefix", "cached_suffix"])
