@@ -160,6 +160,8 @@ class EmbodiedEpisodeSession:
                 "native_steps": int(info_d.get("native_steps", 0)),
                 "remaining_native_budget": info_d.get("remaining_native_budget"),
                 "env_end_reason": info_d.get("env_end_reason"),
+                "progress_score": float(info_d.get("progress_score", 0.0)),
+                "task_score": float(info_d.get("task_score", 0.0)),
             }
         if isinstance(raw, Mapping):
             return dict(raw)

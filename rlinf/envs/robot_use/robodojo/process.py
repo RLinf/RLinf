@@ -390,6 +390,43 @@ class RoboDojoCohortProcess:
                 pass
         return list(self._slot_states)
 
+    def _read_progress_scores(self) -> list[float]:
+        """Read normalized ``[0.0, 1.0]`` milestone progress scores from RewardManager.
+
+        Reads the already-evaluated staged progress state (``_score_for_env`` /
+        ``get_score``) without mutating RewardManager or invoking extra PhysX
+        queries. Tasks without ``get_score()`` stages (e.g. ``general_pickup``)
+        naturally return ``0.0``.
+        """
+        scores = [0.0] * self._num_envs
+        native = getattr(self.cohort, "_backend", None)
+        env = getattr(native, "env", None) if native is not None else None
+        rm = getattr(env, "reward_manager", None) if env is not None else None
+        if rm is None:
+            return scores
+        if hasattr(rm, "_score_for_env"):
+            for i in range(self._num_envs):
+                try:
+                    raw = float(rm._score_for_env(i, 1.0))
+                except Exception:
+                    raw = 0.0
+                if np.isfinite(raw):
+                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
+            return scores
+        if hasattr(rm, "get_score"):
+            try:
+                raw_list = rm.get_score()
+            except Exception:
+                return scores
+            for i in range(min(self._num_envs, len(raw_list))):
+                try:
+                    raw = float(raw_list[i])
+                except (TypeError, ValueError):
+                    raw = 0.0
+                if np.isfinite(raw):
+                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
+        return scores
+
     def _capture_sensor_cache(self, results: list[dict[str, Any]]) -> None:
         """Cache clean RGB frames and depth/calibration per live slot inside this actor."""
         native = getattr(self.cohort, "_backend", None)
@@ -559,6 +596,7 @@ class RoboDojoCohortProcess:
 
         results = self.cohort.step_macro(macro_actions)
         self._capture_sensor_cache(results)
+        progress_scores = self._read_progress_scores()
 
         for slot_idx, item in enumerate(results):
             if actions[slot_idx] is None:
@@ -581,6 +619,9 @@ class RoboDojoCohortProcess:
             item["remaining_native_budget"] = self._slot_remaining_budget[slot_idx]
             item["budget_left_pct"] = budget_left_pct
             item["cameras"] = list(self._slot_cameras[slot_idx])
+            p_score = float(progress_scores[slot_idx])
+            item["progress_score"] = p_score
+            item["task_score"] = float(p_score * 100.0)
             item["feedback"] = build_robodojo_feedback(
                 outcome=str(item.get("outcome") or "stopped"),
                 prev_state=prev_states[slot_idx],

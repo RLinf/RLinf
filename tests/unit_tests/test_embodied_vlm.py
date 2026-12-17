@@ -1061,3 +1061,292 @@ def test_vlm_agent_loop_discards_rpc_and_transport_5xx_and_tracks_exact_tokens()
         assert close_fields_lib["extra_fields_train"]["is_robodojo"] == [0.0]
 
     asyncio.run(_run())
+
+
+def test_robodojo_staged_dense_progress_reward_and_strict_dominance():
+    """RoboDojoCohortProcess reads RewardManager milestone progress cleanly,
+    EmbodiedEpisodeSession forwards progress_score, and EmbodiedVLMAgentLoopWorker
+    shapes incomplete trajectories strictly below full-success length-penalized reward
+    while keeping binary episode_success unpolluted.
+    """
+    import asyncio
+    import base64
+    from types import SimpleNamespace
+
+    from rlinf.agents.embodied.env_client import EmbodiedEpisodeSession
+    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
+    from rlinf.envs.robot_use.robodojo.process import RoboDojoCohortProcess
+    from rlinf.workers.agent.agent_loop import SessionBinding
+
+    # 1. RoboDojoCohortProcess._read_progress_scores reads ungated _score_for_env.
+    proc = RoboDojoCohortProcess.__new__(RoboDojoCohortProcess)
+    proc._num_envs = 3
+
+    class _FakeRewardManager:
+        def _score_for_env(self, idx: int, reward_val: float) -> float:
+            assert reward_val == 1.0
+            return [0.0, 40.0, 100.0][idx]
+
+    proc.cohort = SimpleNamespace(
+        _backend=SimpleNamespace(
+            env=SimpleNamespace(reward_manager=_FakeRewardManager())
+        )
+    )
+    assert proc._read_progress_scores() == pytest.approx([0.0, 0.4, 1.0])
+
+    # Fallback to get_score() when _score_for_env is absent.
+    proc.cohort = SimpleNamespace(
+        _backend=SimpleNamespace(
+            env=SimpleNamespace(
+                reward_manager=SimpleNamespace(get_score=lambda: [10.0, 25.0, 120.0])
+            )
+        )
+    )
+    assert proc._read_progress_scores() == pytest.approx([0.1, 0.25, 1.0])
+
+    # 2. EmbodiedEpisodeSession.step forwards progress_score and task_score.
+    async def _run():
+        class _StepClient:
+            async def step(self, action):
+                del action
+                return (
+                    {"state": {}, "image_data": []},
+                    0.0,
+                    False,
+                    True,
+                    {
+                        "done": True,
+                        "success": False,
+                        "outcome": "stopped",
+                        "native_steps": 10,
+                        "progress_score": 0.4,
+                        "task_score": 40.0,
+                    },
+                )
+
+            async def release(self):
+                return None
+
+            async def close(self):
+                return None
+
+        sess = EmbodiedEpisodeSession(
+            env_name="robodojo",
+            embodiment="robodojo",
+            client=_StepClient(),
+            initial_obs={},
+            initial_info={},
+            group_id=1,
+        )
+        step_res = await sess.step(
+            {"tool": "set_gripper", "arm": "both", "state": "open"}
+        )
+        assert step_res["progress_score"] == pytest.approx(0.4)
+        assert step_res["task_score"] == pytest.approx(40.0)
+        assert step_res["success"] is False
+        assert step_res["reward"] == 0.0
+        await sess.close()
+
+        # 3. EmbodiedVLMAgentLoopWorker shaping across partial / full / format-error / budget-cut cases.
+        img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+        binding = SessionBinding(
+            group_id=11,
+            traj_index=0,
+            session_id="s-dense",
+        )
+
+        def _make_worker(step_seq: list[dict], gen_seq: list[dict]):
+            steps = list(step_seq)
+            gens = list(gen_seq)
+
+            class _FakeEp:
+                embodiment = "robodojo"
+                initial_obs = {
+                    "instruction": "stack bowls",
+                    "state": {
+                        "left": {"x": 0.0, "y": 0.0, "z": 0.0, "gripper_open": 1.0},
+                        "right": {"x": 0.0, "y": 0.0, "z": 0.0, "gripper_open": 1.0},
+                    },
+                    "image_data": [img_b64, img_b64, img_b64],
+                    "cameras": ["head", "left_wrist", "right_wrist"],
+                    "budget_left_pct": 100,
+                }
+
+                async def step(self, _cmd):
+                    return steps.pop(0)
+
+                async def close(self):
+                    return None
+
+            class _FakeRouter:
+                async def open_episode(self, *_a, **_kw):
+                    return _FakeEp()
+
+            class _FakeProxy:
+                async def generate_multimodal(self, *_a, **_kw):
+                    return gens.pop(0)
+
+            class _FakeTokenizer:
+                eos_token_id = 2
+
+                def decode(self, ids, skip_special_tokens=False):
+                    del skip_special_tokens
+                    if ids == [99]:
+                        return "not valid json"
+                    return '```json\n{"tool": "set_gripper", "arm": "both", "state": "open"}\n```'
+
+            w = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
+            w.session_proxy = _FakeProxy()
+            w._env_router = _FakeRouter()
+            w._env_tool_options = {}
+            w._embodiment = "robodojo"
+            w._cameras = ROBODOJO_CAMERAS
+            w._group_size = 8
+            w._response_budget = 100000
+            w._max_turns = 10
+            w._max_turn_new_tokens = 100
+            w._tokens_per_image_estimate = 16
+            w._max_seq_length = 100000
+            w._length_penalty_alpha = 0.15
+            w._length_target_tokens = 12000
+            w._length_cap_tokens = 60000
+            w._dense_reward_weight = 0.50
+            w._max_format_errors_per_episode = 0
+            w.tokenizer = _FakeTokenizer()
+            w._render_turn_delta = lambda **_kw: "delta"
+            w._encode_turn_delta = lambda *_a, **_kw: [1, 2, 3]
+            w.log_warning = lambda *_a, **_kw: None
+            return w
+
+        # 3a. Partial progress (2/4 bottles = 0.25 -> 0.125), binary success stays 0.0.
+        _, cf_partial, r_partial = await _make_worker(
+            step_seq=[
+                {
+                    "done": True,
+                    "success": False,
+                    "reward": 0.0,
+                    "progress_score": 0.25,
+                    "state": {},
+                    "image_data": [img_b64, img_b64, img_b64],
+                }
+            ],
+            gen_seq=[
+                {
+                    "output_ids": [1, 2],
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 50,
+                }
+            ],
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        assert r_partial == pytest.approx(0.125)
+        assert cf_partial["extra_fields_train"]["episode_success"] == [0.0]
+        assert cf_partial["extra_fields_train"]["progress_score"] == pytest.approx(
+            [0.25]
+        )
+
+        # 3b. 100% object milestones WITHOUT return-to-origin (progress=1.0, success=False)
+        # gives 0.50, strictly below worst-case length-penalized full success (0.85).
+        _, cf_no_origin, r_no_origin = await _make_worker(
+            step_seq=[
+                {
+                    "done": True,
+                    "success": False,
+                    "reward": 0.0,
+                    "progress_score": 1.0,
+                    "state": {},
+                    "image_data": [img_b64, img_b64, img_b64],
+                }
+            ],
+            gen_seq=[
+                {
+                    "output_ids": [1, 2],
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 50,
+                }
+            ],
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        assert r_no_origin == pytest.approx(0.50)
+        assert cf_no_origin["extra_fields_train"]["episode_success"] == [0.0]
+
+        # 3c. Full success at cap_tokens (60000) gets 0.85 > 0.50 (strict dominance).
+        _, cf_full, r_full = await _make_worker(
+            step_seq=[
+                {
+                    "done": True,
+                    "success": True,
+                    "reward": 1.0,
+                    "progress_score": 1.0,
+                    "state": {},
+                    "image_data": [img_b64, img_b64, img_b64],
+                }
+            ],
+            gen_seq=[
+                {
+                    "output_ids": [1] * 60000,
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 50,
+                }
+            ],
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        assert r_full == pytest.approx(0.85)
+        assert r_full > r_no_origin
+        assert cf_full["extra_fields_train"]["episode_success"] == [1.0]
+        assert cf_full["extra_fields_train"]["progress_score"] == [1.0]
+
+        # 3d. Token budget cut after partial step retains best_progress_score.
+        _, cf_cut, r_cut = await _make_worker(
+            step_seq=[
+                {
+                    "done": False,
+                    "success": False,
+                    "reward": 0.0,
+                    "progress_score": 0.40,
+                    "state": {},
+                    "image_data": [img_b64, img_b64, img_b64],
+                }
+            ],
+            gen_seq=[
+                {
+                    "output_ids": [1, 2],
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 50,
+                },
+                {
+                    "output_ids": [1, 2],
+                    "finish_reason": {"type": "length"},
+                    "prompt_tokens": 200,
+                },
+            ],
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        assert r_cut == pytest.approx(0.20)
+        assert cf_cut["extra_fields_train"]["episode_success"] == [0.0]
+
+        # 3e. Format error termination resets progress credit to 0.0.
+        _, cf_fmt, r_fmt = await _make_worker(
+            step_seq=[
+                {
+                    "done": False,
+                    "success": False,
+                    "reward": 0.0,
+                    "progress_score": 0.40,
+                    "state": {},
+                    "image_data": [img_b64, img_b64, img_b64],
+                }
+            ],
+            gen_seq=[
+                {
+                    "output_ids": [1, 2],
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 50,
+                },
+                {
+                    "output_ids": [99],
+                    "finish_reason": {"type": "stop"},
+                    "prompt_tokens": 200,
+                },
+            ],
+        ).run_session_trajectory(binding, [], {"env_name": "robodojo"})
+        assert r_fmt == 0.0
+        assert cf_fmt["extra_fields_train"]["progress_score"] == [0.0]
+
+    asyncio.run(_run())

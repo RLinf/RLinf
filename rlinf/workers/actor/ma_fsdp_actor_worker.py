@@ -1024,11 +1024,19 @@ class MAFSDPActor(FSDPActor):
                 if "extra:gen_tokens" in batch
                 else None
             )
+            prog_t = (
+                batch["extra:progress_score"]
+                .reshape(-1)
+                .to(device=dev, dtype=torch.float64)
+                if "extra:progress_score" in batch
+                else None
+            )
             emb_stats = torch.tensor(
                 [
                     float(rd_mask.sum().item()),
                     float(succ_t[rd_mask].sum().item()) if succ_t is not None else 0.0,
                     float(tok_t[rd_mask].sum().item()) if tok_t is not None else 0.0,
+                    float(prog_t[rd_mask].sum().item()) if prog_t is not None else 0.0,
                     float(lib_mask.sum().item()),
                     float(succ_t[lib_mask].sum().item()) if succ_t is not None else 0.0,
                     float(tok_t[lib_mask].sum().item()) if tok_t is not None else 0.0,
@@ -1042,7 +1050,9 @@ class MAFSDPActor(FSDPActor):
                     op=torch.distributed.ReduceOp.SUM,
                     group=rollout_metrics_compute_data_group,
                 )
-            rd_n, rd_succ, rd_tok, lib_n, lib_succ, lib_tok = emb_stats.tolist()
+            rd_n, rd_succ, rd_tok, rd_prog, lib_n, lib_succ, lib_tok = (
+                emb_stats.tolist()
+            )
             rollout_metrics["robodojo/traj_count"] = float(rd_n)
             rollout_metrics["libero/traj_count"] = float(lib_n)
             if rd_n > 0:
@@ -1050,6 +1060,8 @@ class MAFSDPActor(FSDPActor):
                     rollout_metrics["robodojo/episode_success"] = float(rd_succ / rd_n)
                 if tok_t is not None:
                     rollout_metrics["robodojo/gen_tokens"] = float(rd_tok / rd_n)
+                if prog_t is not None:
+                    rollout_metrics["robodojo/progress_score"] = float(rd_prog / rd_n)
             if lib_n > 0:
                 if succ_t is not None:
                     rollout_metrics["libero/episode_success"] = float(lib_succ / lib_n)

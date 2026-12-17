@@ -313,6 +313,8 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             "remaining_native_budget": res.get("remaining_native_budget"),
             "budget_left_pct": res.get("budget_left_pct"),
             "env_end_reason": res.get("env_end_reason"),
+            "progress_score": float(res.get("progress_score", 0.0)),
+            "task_score": float(res.get("task_score", 0.0)),
             "timing": res.get("timing"),
         }
         return obs, reward, terminated, truncated, info

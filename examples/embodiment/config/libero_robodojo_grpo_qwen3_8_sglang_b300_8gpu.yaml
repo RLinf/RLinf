@@ -79,6 +79,10 @@ session_server:
 
 agentloop:
   env_request_timeout_s: 3600.0
+  # Scale RoboDojo staged milestone scores (get_score() in [0, 100]) strictly into
+  # [0.0, 0.50] for incomplete episodes so partial multi-object progress yields
+  # GRPO contrast while full run_reward() success ([0.85, 1.00]) strictly dominates.
+  dense_reward_weight: 0.50
 
 envs:
   libero:

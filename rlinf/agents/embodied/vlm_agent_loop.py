@@ -118,6 +118,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
     _length_penalty_alpha: float = 0.0
     _length_target_tokens: int = 12000
     _length_cap_tokens: int = 60000
+    _dense_reward_weight: float = 0.0
     _max_seq_length: Optional[int] = None
 
     def __init__(
@@ -249,6 +250,20 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 embodied_cfg.get("length_cap_tokens", 60000),
             )
         )
+        self._dense_reward_weight = float(agentloop_cfg.get("dense_reward_weight", 0.0))
+        if self._dense_reward_weight < 0.0:
+            raise ValueError(
+                f"agentloop.dense_reward_weight must be >= 0, got "
+                f"{self._dense_reward_weight}"
+            )
+        max_dense_weight = 1.0 - self._length_penalty_alpha
+        if self._dense_reward_weight >= max_dense_weight:
+            raise ValueError(
+                f"agentloop.dense_reward_weight ({self._dense_reward_weight}) "
+                f"must be strictly less than 1 - length_penalty_alpha "
+                f"({max_dense_weight:.3f}) so partial progress never outscores "
+                "a full episode success."
+            )
         self._processor: Any = None
 
     def _processor_or_load(self) -> Any:
@@ -390,6 +405,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         is_end: dict[int, bool] = {}
         reward = 0.0
         episode_success = False
+        best_progress_score = 0.0
         query_turns = 0
         consec_queries = 0
         format_errors = 0
@@ -595,6 +611,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     format_errors += 1
                     if format_errors > self._max_format_errors_per_episode:
                         is_end[turn_index] = True
+                        best_progress_score = 0.0
                         reward = 0.0
                         break
                     is_end[turn_index] = False
@@ -686,6 +703,12 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 episode_success = bool(
                     step_result.get("success", float(step_result["reward"]) > 0.0)
                 )
+                step_progress = step_result.get("progress_score")
+                if step_progress is not None:
+                    best_progress_score = max(
+                        best_progress_score,
+                        min(max(float(step_progress), 0.0), 1.0),
+                    )
                 reward = float(step_result["reward"])
                 is_end[turn_index] = done
                 turn_index += 1
@@ -715,6 +738,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         )
         extra_fields_train: dict[str, list[float]] = {
             "episode_success": [1.0 if episode_success else 0.0],
+            "progress_score": [1.0 if episode_success else float(best_progress_score)],
             "gen_tokens": [float(gen_tokens)],
             "query_turns": [float(query_turns)],
             "format_errors": [float(format_errors)],
@@ -727,6 +751,8 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                 target_tokens=self._length_target_tokens,
                 cap_tokens=self._length_cap_tokens,
             )
+        elif self._dense_reward_weight > 0.0 and best_progress_score > 0.0:
+            reward = float(best_progress_score * self._dense_reward_weight)
         else:
             reward = 0.0
         close_fields["extra_fields_train"] = extra_fields_train
