@@ -198,11 +198,6 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         raise ValueError(
             f"Expected Cosmos3 task sft, nft, eval or dagger, got {task!r}"
         )
-    objective = cfg.get("sft_objective", "joint")
-    if objective not in ("joint", "action_only"):
-        raise ValueError(
-            f"Expected Cosmos3 sft_objective joint or action_only, got {objective!r}"
-        )
     action_mode = cfg.get("action_mode", "policy")
     if action_mode != "policy":
         raise ValueError(f"Expected Cosmos3 action_mode policy, got {action_mode!r}")
@@ -219,11 +214,6 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     cosmos_root = cosmos_framework_root()
     with contextlib.chdir(cosmos_root):
         cosmos3_cfg = build_cosmos3_config(cfg)
-        if task == "dagger" and objective == "action_only":
-            # Action-only supervision conditions on a single clean image.
-            flow = cosmos3_cfg.model.config.rectified_flow_training_config
-            flow.normalize_loss_by_active = True
-            flow.loss_scale = flow.image_loss_scale = 0.0
 
         # Disable cosmos internal FSDP/CP/CFGP at any world size; RLinf FSDP owns
         # fully_shard. enable_inference_mode avoids degrees=1 re-enabling cosmos

@@ -111,7 +111,6 @@ actor:
     tokenizer_path: /path/to/Cosmos3-Edge
     wan_vae_path: /path/to/Wan2.2_VAE.pth
     action_stats_path: null
-    sft_objective: joint
     num_action_chunks: 10
     resolution: null
     guidance: 1.0

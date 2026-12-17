@@ -81,15 +81,11 @@ def _prepare_observations(
     cfg = codec.model_cfg
     horizon = codec.action_horizon
     fps = int(cfg.get("fps", 20))
-    if cfg.get("sft_objective", "joint") == "action_only":
-        main, wrist = batch["image"], batch.get("wrist_image")
-        frame_count = 1
-    else:
-        main = batch["vision_images"].flatten(0, 1)
-        wrist = batch.get("vision_wrist_images")
-        if wrist is not None:
-            wrist = wrist.flatten(0, 1)
-        frame_count = horizon + 1
+    main = batch["vision_images"].flatten(0, 1)
+    wrist = batch.get("vision_wrist_images")
+    if wrist is not None:
+        wrist = wrist.flatten(0, 1)
+    frame_count = horizon + 1
 
     batch_size = len(raw_actions)
     video = codec.camera_frames(main, wrist, image_size=int(cfg.get("image_size", 256)))
@@ -144,13 +140,8 @@ def _prepare_observations(
         if dropout_rate > 0 and random.random() < dropout_rate:
             caption = ""
         captions.append(caption)
-    if frame_count > 1:
-        # Future frames match the expert labels only when the expert acted throughout.
-        joint = batch["expert_executed"].all(dim=1).tolist()
-        videos = [
-            video if use_joint else video[:, :1].contiguous()
-            for video, use_joint in zip(videos, joint, strict=True)
-        ]
+    # Future frames match the expert labels only when the expert acted throughout.
+    joint = batch["expert_executed"].all(dim=1).tolist()
     plan = build_sequence_plan_from_mode(
         mode=codec.action_mode, video_length=frame_count, action_length=horizon
     )
@@ -163,7 +154,10 @@ def _prepare_observations(
     )
     tokens = tokens[:, :_MAX_NUM_TOKENS]
     return {
-        omni.input_video_key: [[video] for video in videos],
+        omni.input_video_key: [
+            [video if use_joint else video[:, :1].contiguous()]
+            for video, use_joint in zip(videos, joint, strict=True)
+        ],
         "text_token_ids": [
             [row[row != -1].to(dtype=torch.long).contiguous()] for row in tokens
         ],

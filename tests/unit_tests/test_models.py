@@ -4592,16 +4592,10 @@ def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
     assert worker.dataset.action_sequence_keys == ["actions", "expert_executed"]
     assert worker.cfg.actor.model.num_action_chunks == 10
 
-    worker.cfg.actor.model.sft_objective = "action_only"
-    worker._build_lerobot_dataset()
-    assert worker.dataset.chunk_size == 16
-    assert worker.dataset.video_window_size is None
-    assert worker.dataset.action_sequence_keys == ["actions"]
-
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("task", "dager"), ("sft_objective", "jiont"), ("action_mode", "wam")],
+    [("task", "dager"), ("action_mode", "wam")],
 )
 def test_cosmos3_rejects_invalid_modes(key, value):
     from rlinf.models.embodiment.cosmos3 import get_model as get_cosmos3_model
@@ -4654,7 +4648,6 @@ def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
     batch = model.prepare_lerobot_sft_batch(
         {
             "task": ["open the drawer"],
-            "image": video[:, 0],
             "vision_images": video,
             **({"vision_wrist_images": video} if dual_view else {}),
             "actions": actions,

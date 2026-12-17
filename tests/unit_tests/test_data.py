@@ -2905,7 +2905,7 @@ def test_online_lerobot_complete_video_windows(tmp_path, keep_uint8_images):
     assert dataset[0]["expert_executed"].tolist() == [True, True]
     assert dataset[1]["expert_executed"].tolist() == [True, False]
 
-    # Action-only training can resume from archives with either schema.
+    # Datasets without video windows do not request execution flags.
     plain = RollingLeRobotDataset(root_dir=tmp_path, in_memory_mode=True, chunk_size=2)
     plain.append_episode_to_memory(tmp_path / "id_2", frames)
     assert "expert_executed" not in plain[0]

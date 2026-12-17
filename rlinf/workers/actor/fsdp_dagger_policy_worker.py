@@ -85,12 +85,9 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
         chunk_size = self.cfg.actor.model.num_action_chunks
         action_sequence_keys = ["actions"]
         if video_window is not None:
-            # A video with T frames has T-1 actions, even for action-only supervision.
+            # A video with T frames has T-1 actions.
             chunk_size = video_window - 1
-            if self.cfg.actor.model.get("sft_objective") == "action_only":
-                video_window = None
-            else:
-                action_sequence_keys.append("expert_executed")
+            action_sequence_keys.append("expert_executed")
         self.dataset = RollingLeRobotDataset(
             root_dir=online_lerobot_cfg.data_path,
             chunk_size=chunk_size,
