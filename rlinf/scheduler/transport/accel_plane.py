@@ -22,11 +22,12 @@ teardown.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import threading
 import warnings
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -437,6 +438,64 @@ class AccelPlane:
         return torch.device(target_device)
 
     @classmethod
+    def _resolve_local_device_idx(cls, dev: torch.device) -> int:
+        if dev.index is not None:
+            return int(dev.index)
+        if dev.type != "cpu":
+            cur_dev = cls.current_device(init_if_needed=True)
+            if cur_dev is not None and cur_dev.index is not None:
+                return int(cur_dev.index)
+        return 0
+
+    @staticmethod
+    def _remap_vendor_ipc_args(
+        rebuild_fn: Any,
+        args: Sequence[Any],
+        target_device: torch.device,
+        local_device_idx: int,
+    ) -> tuple[Any, ...]:
+        """Remap a vendor IPC reducer's ``storage_device`` / ``device`` arg to ``local_device_idx``."""
+        if target_device.type == "cpu":
+            return tuple(args)
+        try:
+            params = list(inspect.signature(rebuild_fn).parameters.values())
+        except (TypeError, ValueError):
+            return tuple(args)
+
+        positional_names = [
+            p.name
+            for p in params
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+        device_arg_pos: int | None = None
+        for candidate in ("storage_device", "device"):
+            if candidate in positional_names:
+                pos = positional_names.index(candidate)
+                if pos < len(args):
+                    device_arg_pos = pos
+                    break
+        if device_arg_pos is None:
+            return tuple(args)
+
+        remapped = list(args)
+        orig = remapped[device_arg_pos]
+        if isinstance(orig, bool):
+            return tuple(args)
+        if isinstance(orig, int):
+            remapped[device_arg_pos] = local_device_idx
+        elif isinstance(orig, torch.device):
+            remapped[device_arg_pos] = torch.device(
+                target_device.type, local_device_idx
+            )
+        elif isinstance(orig, str):
+            remapped[device_arg_pos] = f"{target_device.type}:{local_device_idx}"
+        return tuple(remapped)
+
+    @classmethod
     @contextlib.contextmanager
     def open_ipc_tensor(
         cls,
@@ -460,15 +519,7 @@ class AccelPlane:
             if handle.get("empty"):
                 yield torch.empty(shape, dtype=dtype, device=dev)
                 return
-            if dev.index is not None:
-                local_device_idx = dev.index
-            else:
-                cur_dev = cls.current_device(init_if_needed=True)
-                local_device_idx = (
-                    cur_dev.index
-                    if cur_dev is not None and cur_dev.index is not None
-                    else 0
-                )
+            local_device_idx = cls._resolve_local_device_idx(dev)
             remote_tensor = rebuild_cuda_tensor(
                 torch.Tensor,
                 torch.Size(shape),
@@ -492,9 +543,16 @@ class AccelPlane:
                 del remote_tensor
             return
 
-        # Path 2: Vendor reducer tuple (rebuild_fn, args).
+        # Path 2: Vendor reducer tuple (rebuild_fn, args) such as rebuild_npu_tensor.
+        # Remap the sender's storage_device / device argument to this process's
+        # local device index so differing *_VISIBLE_DEVICES offsets import onto
+        # the receiver's matching accelerator index.
         remote_tensor_func, remote_tensor_args = handle
-        remote_tensor = remote_tensor_func(*remote_tensor_args)
+        local_device_idx = cls._resolve_local_device_idx(dev)
+        remapped_args = cls._remap_vendor_ipc_args(
+            remote_tensor_func, remote_tensor_args, dev, local_device_idx
+        )
+        remote_tensor = remote_tensor_func(*remapped_args)
         try:
             yield remote_tensor
         finally:

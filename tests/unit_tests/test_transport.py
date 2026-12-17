@@ -4940,3 +4940,63 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
     _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+
+    # 3. Vendor IPC reducer tuple (e.g. torch_npu rebuild_npu_tensor) remaps sender's
+    #    storage_device / device argument to receiver's local device index.
+    from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+    seen_devices: list[Any] = []
+
+    def _fake_rebuild_npu_int(
+        tensor_cls,
+        tensor_size,
+        tensor_stride,
+        tensor_offset,
+        storage_cls,
+        dtype,
+        storage_device,
+        storage_handle,
+    ):
+        del (
+            tensor_cls,
+            tensor_stride,
+            tensor_offset,
+            storage_cls,
+            storage_handle,
+        )
+        seen_devices.append(storage_device)
+        return torch.ones(tensor_size, dtype=dtype)
+
+    def _fake_rebuild_vendor_dev(tensor_size, dtype, device, handle):
+        del handle
+        seen_devices.append(device)
+        return torch.full(tensor_size, 2.0, dtype=dtype)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(AccelPlane, "set_current_device", classmethod(lambda cls, _d: None))
+        with AccelPlane.open_ipc_tensor(
+            (
+                _fake_rebuild_npu_int,
+                (torch.Tensor, (4,), (1,), 0, object, torch.float32, 0, b"handle"),
+            ),
+            torch.device("privateuseone:2"),
+        ) as t_int:
+            assert torch.equal(t_int, torch.ones(4, dtype=torch.float32))
+        with AccelPlane.open_ipc_tensor(
+            (
+                _fake_rebuild_vendor_dev,
+                ((3,), torch.float32, torch.device("privateuseone:0"), b"h2"),
+            ),
+            torch.device("privateuseone:3"),
+        ) as t_dev:
+            assert torch.equal(t_dev, torch.full((3,), 2.0, dtype=torch.float32))
+        with AccelPlane.open_ipc_tensor(
+            (
+                _fake_rebuild_vendor_dev,
+                ((2,), torch.float32, "privateuseone:0", b"h3"),
+            ),
+            torch.device("privateuseone:1"),
+        ) as t_str:
+            assert torch.equal(t_str, torch.full((2,), 2.0, dtype=torch.float32))
+
+    assert seen_devices == [2, torch.device("privateuseone:3"), "privateuseone:1"]
