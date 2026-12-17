@@ -17,7 +17,7 @@ max_episode_steps: 900
 
 is_eval: False
 
-assets_path: ${oc.env:ROBOTWIN_ASSETS_PATH}
+assets_path: "/path/to/robotwin_assets"
 seeds_path: null
 
 video_cfg:

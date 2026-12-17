@@ -7714,14 +7714,80 @@ def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
     OmegaConf.resolve(cfg)
 
     assert cfg.actor.model.lingbotvlav2.attention_implementation == "eager"
-    assert cfg.actor.model.model_path == ""
-    assert cfg.actor.model.tokenizer_path == ""
-    assert cfg.actor.model.lingbotvlav2.training_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.robot_config_path == ""
-    assert cfg.actor.model.lingbotvlav2.stats_path == ""
+    assert (
+        cfg.actor.model.model_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt"
+    )
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert (
+        cfg.actor.model.lingbotvlav2.training_config_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.robot_config_path
+        == "/path/to/lingbot-vla-v2/configs/robot_configs/robotwin.yaml"
+    )
+    assert (
+        cfg.actor.model.lingbotvlav2.stats_path
+        == "/path/to/lingbot-vla-v2/assets/norm_stats/robotwin.json"
+    )
     rollout_model_cfg = OmegaConf.merge(cfg.actor.model, cfg.rollout.model)
     assert rollout_model_cfg.model_path == cfg.actor.model.model_path
     assert rollout_model_cfg.lingbotvlav2.attention_implementation == "eager"
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "robotwin_click_bell_grpo_lingbotvlav2",
+        "robotwin_hanging_mug_grpo_lingbotvlav2",
+    ],
+)
+def test_lingbotvlav2_grpo_configs_compose_with_static_paths(
+    monkeypatch, config_name
+):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_actor_fsdp,
+        validate_batch_shape,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    for name in (
+        "ROBOTWIN_ASSETS_PATH",
+        "LINGBOT_VLA_V2_PATH",
+        "LINGBOT_VLA_V2_ROBOTWIN_ROOT",
+        "QWEN3VL_PATH",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name=config_name)
+    OmegaConf.resolve(cfg)
+
+    assert cfg.rollout.rollout_backend == "huggingface"
+    assert cfg.rollout.model.model_path == cfg.actor.model.model_path
+    assert (
+        cfg.actor.model.model_path
+        == "/path/to/lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt"
+    )
+    assert cfg.actor.model.tokenizer_path == "/path/to/Qwen3-VL-4B-Instruct"
+    assert cfg.env.train.assets_path == "/path/to/robotwin_assets"
+    assert cfg.env.eval.assets_path == "/path/to/robotwin_assets"
+    validate_actor_fsdp(cfg.actor)
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, 4, "env.train"),
+        rollout_world_size=4,
+        actor_world_size=4,
+        stage_num=cfg.rollout.pipeline_stage_num,
+    )
 
 
 def test_lingbotvlav2_standalone_eval_uses_shared_attention(monkeypatch, tmp_path):
