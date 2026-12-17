@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Entry script for disaggregated async embodied VLM-as-Policy training.
+"""Entry script for disaggregated async multi-env Robot-Use VLM-as-Policy training.
 
 Launches the unified RLinf agentic stack for multimodal embodied policies:
 - ``SGLangWorker`` (server backend) + ``SGLangRouterWorker``
 - ``SessionServerWorker`` (stateless ``/media/<digest>`` cache + incremental payload)
-- ``EmbodiedVLMAgentLoopWorker`` + stateful ``EmbodiedEnvToolWorker``
+- One ``EnvServer`` per configured simulator in ``envs:`` (``robot_use_libero``,
+  ``robot_use_robodojo``, or any registered ``Env``; supports cross-venv
+  subprocesses, sandboxes, multi-node Ray shards, and external ``rlinf env serve``
+  endpoints)
+- ``EmbodiedVLMAgentLoopWorker`` driving ``EnvClient`` directly over HTTP transport
 - ``RolloutBufferWorker`` (admission, DAPO equal-reward rejection, staleness)
 - ``MAFSDPActor`` (FSDP2 + chunked FP32 LM head + ``reinforce``)
 - ``AsyncAgentRunner``
@@ -30,9 +34,11 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from rlinf.agents.embodied import (
-    EmbodiedEnvToolWorker,
     EmbodiedTaskDataset,
     EmbodiedVLMAgentLoopWorker,
+    close_embodied_env_servers,
+    launch_embodied_env_servers,
+    resolve_embodied_envs_cfg,
 )
 from rlinf.config import validate_cfg
 from rlinf.runners.async_agent_runner import AsyncAgentRunner
@@ -40,7 +46,6 @@ from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
-from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.rollout.utils import (
     get_rollout_backend_worker,
     launch_session_server,
@@ -79,83 +84,77 @@ def main(cfg) -> None:
         dict.fromkeys(placement.cluster_node_rank for placement in rollout_placements)
     )
 
-    # Embodied VLM AgentLoop workers on rollout nodes.
-    agentloop_placement_strategy = NodePlacementStrategy(
-        [placement.cluster_node_rank for placement in rollout_placements]
+    # Launch (or connect to) unified EnvServer(s) for all configured environments.
+    envs_cfg = resolve_embodied_envs_cfg(cfg)
+    env_endpoints, env_server_manager = launch_embodied_env_servers(
+        cfg, cluster, rollout_node_ranks
     )
-    agentloop_group = EmbodiedVLMAgentLoopWorker.create_group(
-        cfg, component_placement
-    ).launch(
-        cluster,
-        name=cfg.agentloop.group_name,
-        placement_strategy=agentloop_placement_strategy,
-    )
+    try:
+        OmegaConf.update(cfg, "agentloop.env_endpoints", env_endpoints, force_add=True)
 
-    # Launch the unified multi-rank SessionServerGroup and router.
-    session_server, session_router = launch_session_server(
-        cfg, cluster, rollout_placement_strategy
-    )
-
-    # Disaggregated FSDP2 multi-agent actor.
-    actor_placement_strategy = component_placement.get_strategy("actor")
-    actor_group = MAFSDPActor.create_group(cfg, component_placement).launch(
-        cluster,
-        name=cfg.actor.group_name,
-        placement_strategy=actor_placement_strategy,
-    )
-
-    # Embodied episode task dataset for RolloutBuffer.
-    min_dataset_size = int(cfg.data.rollout_batch_size) * int(
-        cfg.algorithm.get("max_num_gen_batches", 1)
-    )
-    train_ds = EmbodiedTaskDataset(
-        task_suite_name=str(cfg.data.get("task_suite_name", "libero_gso")),
-        embodiment=str(cfg.rollout.model.get("embodiment", "libero")),
-        task_id_filter=cfg.data.get("task_id_filter", None),
-        specific_reset_id=cfg.data.get("specific_reset_id", None),
-        min_size=min_dataset_size,
-    )
-
-    # Stateful simulator tool workers placed across rollout nodes.
-    env_tool_placement = NodePlacementStrategy(rollout_node_ranks)
-    tool_workers = {
-        EmbodiedEnvToolWorker.create_group(cfg).launch(
-            cluster,
-            name="embodied_env",
-            placement_strategy=env_tool_placement,
-        ): ToolWorkerInfo(
-            tool_names=[EmbodiedEnvToolWorker.TOOL_NAME],
-            has_session=True,
+        # Embodied VLM AgentLoop workers on rollout nodes.
+        agentloop_placement_strategy = NodePlacementStrategy(
+            [placement.cluster_node_rank for placement in rollout_placements]
         )
-    }
+        agentloop_group = EmbodiedVLMAgentLoopWorker.create_group(
+            cfg, component_placement
+        ).launch(
+            cluster,
+            name=cfg.agentloop.group_name,
+            placement_strategy=agentloop_placement_strategy,
+        )
 
-    # RolloutBuffer on the head node owns dataloader, admission, DAPO filtering,
-    # and staleness checks.
-    rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
-        cluster,
-        name="RolloutBuffer",
-        placement_strategy=NodePlacementStrategy([0]),
-    )
+        # Launch the unified multi-rank SessionServerGroup and router.
+        session_server, session_router = launch_session_server(
+            cfg, cluster, rollout_placement_strategy
+        )
 
-    runner = AsyncAgentRunner(
-        cfg=cfg,
-        placement=component_placement,
-        train_dataset=train_ds,
-        val_dataset=None,
-        rollout=rollout_group,
-        inference=None,
-        actor=actor_group,
-        reward=None,
-        agent_loop=agentloop_group,
-        rollout_buffer=rollout_buffer,
-        tool_workers=tool_workers,
-        session_server=session_server,
-        session_router=session_router,
-        cluster=cluster,
-    )
+        # Disaggregated FSDP2 multi-agent actor.
+        actor_placement_strategy = component_placement.get_strategy("actor")
+        actor_group = MAFSDPActor.create_group(cfg, component_placement).launch(
+            cluster,
+            name=cfg.actor.group_name,
+            placement_strategy=actor_placement_strategy,
+        )
 
-    runner.init_workers()
-    runner.run()
+        # Multi-env embodied episode task dataset for RolloutBuffer.
+        min_dataset_size = int(cfg.data.rollout_batch_size) * int(
+            cfg.algorithm.get("max_num_gen_batches", 1)
+        )
+        train_ds = EmbodiedTaskDataset(
+            envs_cfg=envs_cfg,
+            min_size=min_dataset_size,
+        )
+
+        # RolloutBuffer on the head node owns dataloader, admission, DAPO
+        # filtering, and staleness checks.
+        rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
+            cluster,
+            name="RolloutBuffer",
+            placement_strategy=NodePlacementStrategy([0]),
+        )
+
+        runner = AsyncAgentRunner(
+            cfg=cfg,
+            placement=component_placement,
+            train_dataset=train_ds,
+            val_dataset=None,
+            rollout=rollout_group,
+            inference=None,
+            actor=actor_group,
+            reward=None,
+            agent_loop=agentloop_group,
+            rollout_buffer=rollout_buffer,
+            tool_workers={},
+            session_server=session_server,
+            session_router=session_router,
+            cluster=cluster,
+        )
+
+        runner.init_workers()
+        runner.run()
+    finally:
+        close_embodied_env_servers(env_server_manager)
 
 
 if __name__ == "__main__":

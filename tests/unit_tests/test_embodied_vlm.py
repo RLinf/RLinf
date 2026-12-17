@@ -25,25 +25,40 @@ import numpy as np
 import pytest
 import torch
 
+from rlinf.agents.embodied.env_client import (
+    EmbodiedEnvRouter,
+    EmbodiedEpisodeSession,
+    _build_sandbox,
+    resolve_embodied_envs_cfg,
+)
 from rlinf.agents.embodied.protocol import (
+    LIBERO_CAMERAS,
+    ROBODOJO_CAMERAS,
     InvalidAction,
     build_tool_reply_content,
     build_user_content,
+    cameras_for_embodiment,
     draw_coord_ruler,
     parse_command,
     system_prompt,
+)
+from rlinf.agents.embodied.task_dataset import (
+    EmbodiedTaskDataset,
+    build_multi_env_task_specs,
+    build_robodojo_task_specs,
 )
 from rlinf.agents.embodied.vlm_agent_loop import (
     EmbodiedVLMAgentLoopWorker,
     compute_length_penalized_success_reward,
 )
-from rlinf.agents.tool_call.schema import ToolChannelResponse
 from rlinf.algorithms.advantages import (
     compute_grpo_dynamic_advantages,
     compute_grpo_turn_advantages,
 )
 from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
-from rlinf.envs.sim.libero.vlm_controller import execute_command, infer_gripper_status
+from rlinf.envs.robot_use.geometry import infer_gripper_status
+from rlinf.envs.robot_use.libero.controller import execute_command
+from rlinf.envs.robot_use.overlay import encode_rgb_to_png_b64
 from rlinf.workers.agent.agent_loop import SessionBinding
 
 
@@ -301,87 +316,97 @@ def test_vlm_agent_loop_mixed_query_error_and_action_turns():
         "gripper": {"width": 8.0},
     }
 
-    async def _fake_call_env(
-        env_session_id, request_type, tool_args=None, *, route_key=None
-    ):
-        env_calls.append((request_type, tool_args))
-        if request_type == "session_start":
-            return ToolChannelResponse(
-                success=True,
-                result={
-                    "worker_route_key": "w0",
+    class _FakeEnvClient:
+        async def query(self, req):
+            env_calls.append(("query", req))
+            return {
+                "payload": {
+                    "tool_result": "pixel_to_3d",
+                    "points": [
+                        {
+                            "label": "bowl",
+                            "pos_cm": {"x": 45.0, "y": -5.0, "z": 6.0},
+                        }
+                    ],
+                },
+                "image_data": None,
+            }
+
+        async def step(self, cmd):
+            env_calls.append(("step", cmd))
+            if cmd["tool"] == "move_to":
+                return (
+                    {
+                        "state": base_state,
+                        "feedback": {
+                            "outcome": "reached",
+                            "actual_delta_cm": {"dx": 15.0, "dy": -5.0, "dz": -13.0},
+                            "gripper_status": "open",
+                            "budget_left_pct": 85,
+                        },
+                        "image_data": ["img1_a", "img1_w"],
+                        "budget_left_pct": 85,
+                        "cameras": ["agentview", "wrist"],
+                    },
+                    0.0,
+                    False,
+                    False,
+                    {"done": False, "success": False, "outcome": "reached"},
+                )
+            return (
+                {
+                    "state": base_state,
+                    "feedback": {
+                        "outcome": "stopped",
+                        "actual_delta_cm": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
+                        "gripper_status": "holding_object",
+                        "budget_left_pct": 80,
+                    },
+                    "image_data": None,
+                    "budget_left_pct": 80,
+                    "cameras": ["agentview", "wrist"],
+                },
+                1.0,
+                True,
+                False,
+                {"done": True, "success": True, "outcome": "stopped"},
+            )
+
+        async def release(self):
+            env_calls.append(("release", None))
+
+        async def close(self):
+            env_calls.append(("close", None))
+
+    class _FakeRouter:
+        async def open_episode(self, env_name, spec, *, group_id, group_size):
+            env_calls.append(("open", (env_name, spec, group_id, group_size)))
+            return EmbodiedEpisodeSession(
+                env_name="libero",
+                embodiment="libero",
+                client=_FakeEnvClient(),
+                initial_obs={
                     "instruction": "pick up the bowl",
                     "state": base_state,
                     "image_data": ["img0_a", "img0_w"],
                     "budget_left_pct": 100,
-                    "done": False,
+                    "cameras": ["agentview", "wrist"],
                 },
+                initial_info={"embodiment": "libero"},
+                group_id=group_id,
             )
-        if request_type == "session_end":
-            return ToolChannelResponse(success=True, result={"closed": True})
-        if tool_args and "query" in tool_args:
-            return ToolChannelResponse(
-                success=True,
-                result={
-                    "payload": {
-                        "tool_result": "pixel_to_3d",
-                        "points": [
-                            {
-                                "label": "bowl",
-                                "pos_cm": {"x": 45.0, "y": -5.0, "z": 6.0},
-                            }
-                        ],
-                    },
-                    "image_data": None,
-                },
-            )
-        cmd = tool_args["action"]
-        if cmd["tool"] == "move_to":
-            return ToolChannelResponse(
-                success=True,
-                result={
-                    "state": base_state,
-                    "feedback": {
-                        "outcome": "reached",
-                        "actual_delta_cm": {"dx": 15.0, "dy": -5.0, "dz": -13.0},
-                        "gripper_status": "open",
-                        "budget_left_pct": 85,
-                    },
-                    "image_data": ["img1_a", "img1_w"],
-                    "done": False,
-                    "reward": 0.0,
-                    "success": False,
-                },
-            )
-        return ToolChannelResponse(
-            success=True,
-            result={
-                "state": base_state,
-                "feedback": {
-                    "outcome": "stopped",
-                    "actual_delta_cm": {"dx": 0.0, "dy": 0.0, "dz": 0.0},
-                    "gripper_status": "holding_object",
-                    "budget_left_pct": 80,
-                },
-                "image_data": None,
-                "done": True,
-                "reward": 1.0,
-                "success": True,
-            },
-        )
 
     agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
     agent._processor = _DummyProcessor()
     agent.tokenizer = agent._processor.tokenizer
     agent.session_proxy = _FakeProxy()
-    agent._call_env_tool = _fake_call_env
+    agent._env_router = _FakeRouter()
     agent._cameras = ("agentview", "wrist")
     agent._template_kwargs = {"enable_thinking": True, "reasoning_effort": "xhigh"}
     agent._response_budget = 80000
     agent._max_turns = 20
     agent._max_turn_new_tokens = 8192
     agent._tokens_per_image_estimate = 256
-    agent._enable_milestone_verifier = False
     agent._enable_depth_tools = True
     agent._enable_zoom_crop = False
     agent._overlay_coord_ruler = True
@@ -436,7 +461,6 @@ def test_assemble_multimodal_trajectory_mixed_image_and_text_only_turns():
 
     from transformers import AutoProcessor
 
-    from rlinf.agents.embodied.env_tool_worker import encode_rgb_to_png_b64
     from rlinf.data.multimodal_episode import render_incremental_user_delta
     from rlinf.workers.rollout.session_server.multimodal_assembly import (
         assemble_multimodal_trajectory,
@@ -566,12 +590,7 @@ def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded():
     import asyncio
     import base64
 
-    from rlinf.agents.embodied.protocol import (
-        LIBERO_CAMERAS,
-        chat_template_kwargs,
-    )
-    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
-    from rlinf.agents.tool_call.schema import ToolChannelResponse
+    from rlinf.agents.embodied.protocol import chat_template_kwargs
     from rlinf.utils.http_client import HTTPStatusError
     from rlinf.workers.agent.agent_loop import GroupDiscarded, SessionBinding
 
@@ -602,23 +621,32 @@ def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded():
         agent._max_turns = 4
         agent._max_turn_new_tokens = 128
         agent._tokens_per_image_estimate = 16
-        agent._enable_milestone_verifier = False
         agent._processor = _DummyProcessor()
         agent.tokenizer = _DummyTokenizer()
         agent.log_warning = lambda _msg: None
 
-        async def _fake_call_env_tool(_sid, tool_name, *_args, **_kwargs):
-            del _sid, _args, _kwargs
-            if tool_name == "session_start":
-                return ToolChannelResponse(
-                    success=True,
-                    result={
+        class _NoopClient:
+            async def release(self):
+                pass
+
+            async def close(self):
+                pass
+
+        class _FakeRouter:
+            async def open_episode(self, env_name, spec, *, group_id, group_size):
+                del env_name, spec, group_size
+                return EmbodiedEpisodeSession(
+                    env_name="libero",
+                    embodiment="libero",
+                    client=_NoopClient(),
+                    initial_obs={
                         "instruction": "pick bowl",
                         "state": {},
                         "image_data": [png_a, png_b],
                     },
+                    initial_info={},
+                    group_id=group_id,
                 )
-            return ToolChannelResponse(success=True, result={})
 
         class _FailingClient:
             async def generate_multimodal(self, *args, **kwargs):
@@ -630,7 +658,7 @@ def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded():
                     f"upstream {status_code}",
                 )
 
-        agent._call_env_tool = _fake_call_env_tool
+        agent._env_router = _FakeRouter()
         agent.session_proxy = _FailingClient()
         return agent
 
@@ -654,74 +682,39 @@ def test_vlm_agent_loop_converts_transient_5xx_to_group_discarded():
     assert exc_info.value.status == 400
 
 
-def test_vlm_agent_loop_cancel_during_session_start_closes_env_and_removes_key():
-    import asyncio
-
-    from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
-    from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
-    from rlinf.agents.tool_call.schema import ToolChannelResponse
-    from rlinf.workers.agent.agent_loop import SessionBinding
-
+def test_vlm_agent_loop_cancel_during_session_start_closes_env():
     async def _run():
         start_entered = asyncio.Event()
-        release_start = asyncio.Event()
-        tool_requests: list[tuple[str, str | None]] = []
-        removed_keys: list[str] = []
+        events: list[str] = []
 
-        class _Done:
-            def __init__(self, value=None):
-                self._value = value
+        class _BlockingEnvClient:
+            async def health(self):
+                return {
+                    "status": "ok",
+                    "slots": [{"url": "http://shard0:8000", "slot_id": 0}],
+                    "meta": {"spec": {"group_pinned": True, "embodiment": "robodojo"}},
+                }
 
-            async def async_wait(self):
-                return self._value
+            async def reset(self, *, options=None, group_id=None):
+                del options, group_id
+                events.append("reset_enter")
+                start_entered.set()
+                await asyncio.Future()
 
-        class _FakeInputChannel:
-            def put(self, req, **kwargs):
-                tool_requests.append((req.request_type, kwargs.get("key")))
-                return _Done()
+            async def cancel_group(self, group_id: str):
+                events.append(f"cancel_group:{group_id}")
+                return 1
 
-        class _FakeOutputChannel:
-            def __init__(self):
-                self._calls = 0
-
-            def get(self, key, **_kwargs):
-                del key
-                self._calls += 1
-                call_idx = self._calls
-
-                class _Waiter:
-                    async def async_wait(self):
-                        if call_idx == 1:
-                            start_entered.set()
-                            await release_start.wait()
-                            return ToolChannelResponse(
-                                success=True,
-                                result={
-                                    "worker_route_key": "worker-0",
-                                    "instruction": "pick up bowl",
-                                    "state": {},
-                                    "image_data": [],
-                                    "done": False,
-                                },
-                            )
-                        return ToolChannelResponse(
-                            success=True, result={"closed": True}
-                        )
-
-                return _Waiter()
-
-            def remove_key(self, key, **_kwargs):
-                removed_keys.append(key)
-                return _Done()
+            async def close(self):
+                events.append("close")
 
         agent = EmbodiedVLMAgentLoopWorker.__new__(EmbodiedVLMAgentLoopWorker)
         agent.session_proxy = object()
         agent.tokenizer = type("Tok", (), {"eos_token_id": 2})()
-        agent.tool_name_map = {EmbodiedEnvToolWorker.TOOL_NAME: "embodied_env"}
-        agent.tool_channel_info_map = {
-            "embodied_env": type("Info", (), {"input_channel": _FakeInputChannel()})()
-        }
-        agent.tool_worker_output_channel = _FakeOutputChannel()
+        agent._env_router = EmbodiedEnvRouter(
+            {"robodojo": "http://head:8000"},
+            client_factory=lambda url, timeout: _BlockingEnvClient(),
+        )
         agent.log_warning = lambda *_a, **_kw: None
 
         binding = SessionBinding(
@@ -729,19 +722,97 @@ def test_vlm_agent_loop_cancel_during_session_start_closes_env_and_removes_key()
             traj_index=0,
             session_id="sess-cancel-1",
         )
-        task = asyncio.create_task(agent.run_session_trajectory(binding, [], {}))
+        task = asyncio.create_task(
+            agent.run_session_trajectory(
+                binding,
+                [],
+                json.dumps({"env_name": "robodojo", "embodiment": "robodojo"}),
+            )
+        )
         await start_entered.wait()
         task.cancel()
-        await asyncio.sleep(0)
-        release_start.set()
         with pytest.raises(asyncio.CancelledError):
             await task
 
-        assert tool_requests == [
-            ("session_start", None),
-            ("session_end", "worker-0"),
-        ]
-        assert len(removed_keys) == 1
-        assert removed_keys[0].startswith("sess-cancel-1-")
+        assert "reset_enter" in events
+        assert "cancel_group:1" in events
+        assert "close" in events
 
     asyncio.run(_run())
+
+
+def test_stage3_robodojo_protocol_dataset_and_env_cfg_resolution():
+    assert cameras_for_embodiment("libero") == LIBERO_CAMERAS
+    assert cameras_for_embodiment("robodojo") == ROBODOJO_CAMERAS
+
+    rd_prompt = system_prompt("put bottles into dustbin", embodiment="robodojo")
+    assert "ARX X5" in rd_prompt
+    assert "`head`" in rd_prompt and "`left_wrist`" in rd_prompt
+
+    # Single-arm, dual-arm, gripper, and pixel_to_3d commands for RoboDojo.
+    c1 = parse_command(
+        '```json\n{"tool": "move_delta", "arm": "left", "dz": 5.0}\n```',
+        embodiment="robodojo",
+    )
+    assert c1 == {"tool": "move_delta", "arm": "left", "dz": 5.0}
+
+    c2 = parse_command(
+        '```json\n{"tool": "move_to", "left": {"x": 30.0}, "right": {"y": -20.0}}\n```',
+        embodiment="robodojo",
+    )
+    assert c2 == {"tool": "move_to", "left": {"x": 30.0}, "right": {"y": -20.0}}
+
+    c3 = parse_command(
+        '```json\n{"tool": "set_gripper", "arm": "both", "state": "close"}\n```',
+        embodiment="robodojo",
+    )
+    assert c3 == {"tool": "set_gripper", "arm": "both", "state": "close"}
+
+    c4 = parse_command(
+        '```json\n{"tool": "pixel_to_3d", "points": [{"camera": "head", "u": 500, "v": 400}]}\n```',
+        embodiment="robodojo",
+    )
+    assert c4["points"][0]["camera"] == "head"
+
+    # Multi-env config resolution maps aliases and avoids VenvSandbox double-wrapping for RoboDojo.
+    envs_cfg = resolve_embodied_envs_cfg(
+        {
+            "envs": {
+                "libero": {
+                    "env_type": "libero_vlm",
+                    "num_slots": 16,
+                    "mix_weight": 0.5,
+                    "specs": [
+                        {"task_suite_name": "libero_goal", "task_id": 0, "trial_id": 0},
+                        {"task_suite_name": "libero_goal", "task_id": 1, "trial_id": 0},
+                    ],
+                },
+                "robodojo": {
+                    "env_type": "robot_use_robodojo",
+                    "num_slots": 32,
+                    "mix_weight": 0.5,
+                    "tasks": ["put_bottles_into_dustbin"],
+                    "num_layouts_per_task": 2,
+                    "python_interpreter_path": "/opt/venv-robodojo/bin/python",
+                },
+            }
+        }
+    )
+    assert envs_cfg["libero"]["env_type"] == "robot_use_libero"
+    assert envs_cfg["robodojo"]["env_type"] == "robot_use_robodojo"
+    assert _build_sandbox(envs_cfg["robodojo"], {}) is None
+
+    rd_specs = build_robodojo_task_specs(
+        ["put_bottles_into_dustbin"], num_layouts_per_task=3
+    )
+    assert len(rd_specs) == 3
+    assert [s["layout_id"] for s in rd_specs] == [0, 1, 2]
+
+    mixed = build_multi_env_task_specs(envs_cfg)
+    assert len(mixed) == 4
+    assert sum(1 for s in mixed if s["embodiment"] == "libero") == 2
+    assert sum(1 for s in mixed if s["embodiment"] == "robodojo") == 2
+
+    ds = EmbodiedTaskDataset(envs_cfg=envs_cfg, min_size=8)
+    assert len(ds) >= 8
+    assert ds.robodojo_task_layouts == {"put_bottles_into_dustbin": [0, 1]}

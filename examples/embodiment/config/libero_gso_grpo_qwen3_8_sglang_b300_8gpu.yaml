@@ -4,7 +4,7 @@
 # Placement:
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
 #   - rollout (2x SGLang 0.5.22 TP2 + 3-step frozen NEXTN MTP): GPUs 4-5, 6-7
-#   - 2 SessionServer workers + SGLangRouterWorker + EmbodiedEnvToolWorker
+#   - 2 SessionServer workers + SGLangRouterWorker + EnvServer(robot_use_libero)
 #
 # Launch on 8xB300:
 #   CUDA_HOME=/usr/local/cuda NCCL_NVLS_ENABLE=0 MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \

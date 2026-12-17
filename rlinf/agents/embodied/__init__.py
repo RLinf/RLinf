@@ -12,15 +12,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Embodied VLM-as-Policy agent components built on SessionServer & AgentLoop."""
+"""Embodied VLM-as-Policy agent components built on SessionServer, AgentLoop & EnvServer."""
 
-from rlinf.agents.embodied.env_tool_worker import EmbodiedEnvToolWorker
+from rlinf.agents.embodied.env_client import (
+    EmbodiedEnvRouter,
+    EmbodiedEpisodeSession,
+    close_embodied_env_servers,
+    launch_embodied_env_servers,
+    resolve_embodied_envs_cfg,
+)
 from rlinf.agents.embodied.task_dataset import EmbodiedTaskDataset, EmbodiedTaskItem
 from rlinf.agents.embodied.vlm_agent_loop import EmbodiedVLMAgentLoopWorker
 
 __all__ = [
-    "EmbodiedEnvToolWorker",
+    "EmbodiedEnvRouter",
+    "EmbodiedEpisodeSession",
     "EmbodiedTaskDataset",
     "EmbodiedTaskItem",
     "EmbodiedVLMAgentLoopWorker",
+    "close_embodied_env_servers",
+    "launch_embodied_env_servers",
+    "resolve_embodied_envs_cfg",
 ]

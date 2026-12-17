@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Text protocol for an embodied VLM policy: prompts, JSON tool calls, LIBERO schema."""
+"""Text protocol for an embodied VLM policy: prompts, JSON tool calls, LIBERO & RoboDojo schemas."""
 
 from __future__ import annotations
 
@@ -21,11 +21,21 @@ import math
 import re
 from typing import Any
 
+from rlinf.envs.robot_use.overlay import draw_coord_ruler
+
 LIBERO_SCHEMA: dict[str, tuple[str, ...]] = {
     "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
     "gripper": ("width",),
 }
 LIBERO_CAMERAS: tuple[str, ...] = ("agentview", "wrist")
+ROBODOJO_SCHEMA: dict[str, tuple[str, ...]] = {
+    "left_arm": ("x", "y", "z", "roll", "pitch", "yaw"),
+    "right_arm": ("x", "y", "z", "roll", "pitch", "yaw"),
+    "left_gripper": ("width",),
+    "right_gripper": ("width",),
+}
+ROBODOJO_CAMERAS: tuple[str, ...] = ("head", "left_wrist", "right_wrist")
+ROBODOJO_ARMS: tuple[str, ...] = ("left", "right")
 STATE_DECIMALS: dict[str, int] = {
     "x": 1,
     "y": 1,
@@ -37,6 +47,46 @@ STATE_DECIMALS: dict[str, int] = {
 }
 ACTION_TOOLS: tuple[str, ...] = ("move_to", "move_delta", "set_gripper")
 QUERY_TOOLS: tuple[str, ...] = ("pixel_to_3d", "zoom_crop")
+
+__all__ = [
+    "ACTION_TOOLS",
+    "DEFAULT_REASONING_EFFORT",
+    "JSON_BLOCK_PATTERN",
+    "LIBERO_CAMERAS",
+    "LIBERO_SCHEMA",
+    "NATIVE_STEP_BUDGET",
+    "QUERY_TOOLS",
+    "REASONING_EFFORTS",
+    "ROBODOJO_ARMS",
+    "ROBODOJO_CAMERAS",
+    "ROBODOJO_SCHEMA",
+    "STATE_DECIMALS",
+    "TURN_REMINDER",
+    "InvalidAction",
+    "answer_text",
+    "build_tool_reply_content",
+    "build_user_content",
+    "cameras_for_embodiment",
+    "chat_template_kwargs",
+    "draw_coord_ruler",
+    "extract_json_block",
+    "mirror_instruction",
+    "native_step_budget",
+    "parse_command",
+    "reset_wait_steps",
+    "round_state",
+    "system_prompt",
+]
+
+
+def cameras_for_embodiment(embodiment: str) -> tuple[str, ...]:
+    """Return default ordered camera aliases for ``embodiment``."""
+    key = str(embodiment).strip().lower()
+    if key == "robodojo":
+        return ROBODOJO_CAMERAS
+    return LIBERO_CAMERAS
+
+
 TURN_REMINDER = (
     "The current camera frames follow. End your response with one fenced json block "
     "containing the next tool call."
@@ -52,6 +102,7 @@ NATIVE_STEP_BUDGET = {
     "libero_object": 280,
     "libero_goal": 300,
     "libero_10": 520,
+    "libero_90": 400,
 }
 _MIRRORED_SIDE = {"left": "right", "right": "left"}
 
@@ -141,48 +192,92 @@ def extract_json_block(text: str) -> dict[str, Any]:
     return value
 
 
-def draw_coord_ruler(
-    rgb: Any,
+def _robodojo_system_prompt(
+    instruction: str,
     *,
-    u_min: float = 0.0,
-    u_max: float = 1000.0,
-    v_min: float = 0.0,
-    v_max: float = 1000.0,
-) -> Any:
-    """Overlay a lightweight 0..1000 border coordinate ruler on an RGB image."""
-    import numpy as np
-    from PIL import Image, ImageDraw
-
-    pil = (
-        rgb.convert("RGB")
-        if isinstance(rgb, Image.Image)
-        else Image.fromarray(rgb).convert("RGB")
+    enable_depth_tools: bool = True,
+    enable_zoom_crop: bool = False,
+    overlay_coord_ruler: bool = True,
+) -> str:
+    """System prompt for dual-arm ARX X5 manipulation in RoboDojo."""
+    ruler_note = (
+        "Yellow coordinate rulers on the top/left edges mark normalized coordinates "
+        "u, v in [0, 1000] (top-left is (0, 0), u increases right, v increases down)."
+        if overlay_coord_ruler
+        else "Normalized image coordinates u, v are in [0, 1000] (top-left is (0, 0), "
+        "u increases right, v increases down)."
     )
-    w, h = pil.size
-    draw = ImageDraw.Draw(pil, "RGBA")
-    draw.rectangle([0, 0, w, 14], fill=(0, 0, 0, 150))
-    draw.rectangle([0, 14, 24, h], fill=(0, 0, 0, 150))
-
-    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
-        x = int(round(frac * (w - 1)))
-        u_val = int(round(u_min + frac * (u_max - u_min)))
-        draw.line([(x, 0), (x, 18)], fill=(255, 255, 0, 230), width=1)
-        tx = min(max(x + 2, 2), w - 28)
-        draw.text((tx, 2), str(u_val), fill=(255, 255, 0, 255))
-
-        y = int(round(frac * (h - 1)))
-        v_val = int(round(v_min + frac * (v_max - v_min)))
-        draw.line([(0, y), (26, y)], fill=(255, 255, 0, 230), width=1)
-        ty = min(max(y + 2, 16), h - 12)
-        draw.text((2, ty), str(v_val), fill=(255, 255, 0, 255))
-
-    for frac in (0.25, 0.5, 0.75):
-        x = int(round(frac * (w - 1)))
-        y = int(round(frac * (h - 1)))
-        draw.line([(x, h - 8), (x, h - 1)], fill=(255, 255, 0, 200), width=1)
-        draw.line([(w - 8, y), (w - 1, y)], fill=(255, 255, 0, 200), width=1)
-
-    return np.asarray(pil, dtype=np.uint8)
+    tool_lines: list[str] = []
+    if enable_depth_tools:
+        tool_lines.append(
+            '- `{"tool": "pixel_to_3d", "points": [{"label": "obj", "camera": "head", '
+            '"u": 500, "v": 600}, ...]}` (query 1-4 normalized 2D image points at once to '
+            "get exact 3D robot base-frame `pos_cm` & `delta_from_left_eef_cm` / "
+            "`delta_from_right_eef_cm`; consumes 0 robot steps)"
+        )
+    if enable_zoom_crop:
+        tool_lines.append(
+            '- `{"tool": "zoom_crop", "camera": "head", "bbox": [u1, v1, u2, v2]}` '
+            "(zoom into a region in 0..1000 for fine inspection; consumes 0 robot steps)"
+        )
+    tool_lines.extend(
+        [
+            '- `{"tool": "move_to", "arm": "left", "x": 45.0, "y": 15.0, "z": 18.0}` '
+            '(absolute target in robot base cm for `"arm": "left"` or `"right"`; '
+            "optional `roll`/`pitch`/`yaw` in rad; omitted axes stay unchanged; "
+            'or move both arms at once via `{"tool": "move_to", "left": {...}, "right": {...}}`)',
+            '- `{"tool": "move_delta", "arm": "left", "dx": 0.0, "dy": 0.0, "dz": -5.0}` '
+            '(relative move in cm/rad for `"arm": "left"` or `"right"`; '
+            "optional `droll`/`dpitch`/`dyaw`; omitted axes default to 0; "
+            'or move both arms via `{"tool": "move_delta", "left": {...}, "right": {...}}`)',
+            '- `{"tool": "set_gripper", "arm": "left", "state": "open"}` or '
+            '`{"tool": "set_gripper", "arm": "left", "state": "close"}` '
+            '(`"arm"` may be `"left"`, `"right"`, or `"both"`)',
+        ]
+    )
+    strategy_lines = []
+    if enable_depth_tools:
+        strategy_lines.append(
+            "- Use `pixel_to_3d` on `head` early to get exact 3D `(x, y, z)` cm coordinates "
+            "of target object(s) and destination instead of guessing distances."
+        )
+    strategy_lines.extend(
+        [
+            "- Choose the arm (`left` for `+y` side, `right` for `-y` side) closest to the target object.",
+            "- Approach objects from above first (`z + 8` to `z + 12` cm), verify alignment with "
+            "`left_wrist` / `right_wrist`, descend to grasp height, `set_gripper` to `close`, "
+            "check `gripper_status[arm] == 'holding_object'`, lift up (`+10` cm), move above "
+            "destination, lower, and `set_gripper` to `open`.",
+        ]
+    )
+    return (
+        "You are controlling a dual-arm ARX X5 robot in closed loop. Each turn you see the robot state, "
+        "execution feedback, and camera images, and reply with ONE tool call.\n\n"
+        "## COORDINATES & CAMERAS\n"
+        "- Robot state `left_arm` and `right_arm` give end-effector poses `(x, y, z)` in centimeters "
+        "and `(roll, pitch, yaw)` in radians in the shared robot base frame "
+        "(neutral forward orientation is around `roll=-1.57, pitch=0.0, yaw=1.57`).\n"
+        "- `+x` points FORWARD (away from the robot across the table), `+y` points LEFT, "
+        "`+z` points UP (away from the table), `-z` points DOWN (toward the table).\n"
+        "- `head`: fixed camera looking across the table from behind the robot (`+x` into the scene, "
+        "`+y` toward the left of the image, `+z` up).\n"
+        "- `left_wrist` / `right_wrist`: cameras mounted on the left and right grippers.\n"
+        f"- {ruler_note}\n"
+        "- `left_gripper.width` and `right_gripper.width` are finger openings in cm "
+        "(0 = fully closed, ~8.8 = fully open).\n"
+        "- After each motion, `feedback` reports `outcome` (`reached`/`stopped`/`timeout`), "
+        "`actual_delta_cm` per arm, `gripper_status` (`open`/`closed_empty`/`holding_object`) per arm, "
+        "and `budget_left_pct`.\n"
+        "- The episode ends automatically as soon as the task succeeds.\n\n"
+        "## TOOLS (choose exactly ONE per turn)\n"
+        + "\n".join(tool_lines)
+        + "\n\n## STRATEGY\n"
+        + "\n".join(strategy_lines)
+        + "\n\n## RESPONSE FORMAT\n"
+        "End your response with exactly one fenced json block containing the tool call and nothing after it:\n\n"
+        "```json\n<tool call>\n```\n\n"
+        f"## TASK\n\n{instruction}\n"
+    )
 
 
 def system_prompt(
@@ -191,8 +286,16 @@ def system_prompt(
     enable_depth_tools: bool = True,
     enable_zoom_crop: bool = False,
     overlay_coord_ruler: bool = True,
+    embodiment: str = "libero",
 ) -> str:
     """Return the embodied system prompt with explicit coordinates and tool schema."""
+    if str(embodiment).strip().lower() == "robodojo":
+        return _robodojo_system_prompt(
+            instruction,
+            enable_depth_tools=enable_depth_tools,
+            enable_zoom_crop=enable_zoom_crop,
+            overlay_coord_ruler=overlay_coord_ruler,
+        )
     ruler_note = (
         "Yellow coordinate rulers on the top/left edges mark normalized coordinates "
         "u, v in [0, 1000] (top-left is (0, 0), u increases right, v increases down)."
@@ -311,14 +414,33 @@ def _require_finite_number(value: Any, field: str) -> float:
     return out
 
 
+def _parse_arm_axes(
+    src: dict[str, Any],
+    axes: tuple[str, ...],
+    *,
+    prefix: str,
+    require_any: bool,
+) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for axis in axes:
+        if src.get(axis) is not None:
+            out[axis] = _require_finite_number(src[axis], f"{prefix}.{axis}")
+    if require_any and not out:
+        raise InvalidAction(f"{prefix} requires at least one axis ({'/'.join(axes)})")
+    return out
+
+
 def parse_command(
     text: str,
     *,
     enable_depth_tools: bool = True,
     enable_zoom_crop: bool = False,
-    cameras: tuple[str, ...] = LIBERO_CAMERAS,
+    cameras: tuple[str, ...] | None = None,
+    embodiment: str = "libero",
 ) -> dict[str, Any]:
     """Parse and strictly validate one embodied JSON tool command."""
+    emb = str(embodiment).strip().lower()
+    active_cameras = cameras_for_embodiment(emb) if cameras is None else tuple(cameras)
     cmd = extract_json_block(text)
     if "tool" not in cmd or not isinstance(cmd["tool"], str):
         raise InvalidAction("the json block must contain a string 'tool' field")
@@ -334,7 +456,7 @@ def parse_command(
             f"unsupported tool {tool!r}; allowed: {', '.join(sorted(allowed))}"
         )
 
-    valid_cameras = {c.lower() for c in cameras}
+    valid_cameras = {c.lower() for c in active_cameras}
     if tool == "pixel_to_3d":
         raw_points = cmd.get("points")
         if raw_points is None and all(k in cmd for k in ("camera", "u", "v")):
@@ -392,24 +514,31 @@ def parse_command(
         ]
         return {"tool": "zoom_crop", "camera": cam, "bbox": coords}
 
+    if emb == "robodojo":
+        return _parse_robodojo_motion_command(tool, cmd)
+
     if tool == "move_to":
         parsed: dict[str, Any] = {"tool": "move_to"}
-        has_axis = False
-        for axis in ("x", "y", "z", "roll", "pitch", "yaw"):
-            if cmd.get(axis) is not None:
-                parsed[axis] = _require_finite_number(cmd[axis], f"move_to.{axis}")
-                has_axis = True
-        if not has_axis:
-            raise InvalidAction(
-                "move_to requires at least one axis (x/y/z/roll/pitch/yaw)"
+        parsed.update(
+            _parse_arm_axes(
+                cmd,
+                ("x", "y", "z", "roll", "pitch", "yaw"),
+                prefix="move_to",
+                require_any=True,
             )
+        )
         return parsed
 
     if tool == "move_delta":
         parsed = {"tool": "move_delta"}
-        for axis in ("dx", "dy", "dz", "droll", "dpitch", "dyaw"):
-            if cmd.get(axis) is not None:
-                parsed[axis] = _require_finite_number(cmd[axis], f"move_delta.{axis}")
+        parsed.update(
+            _parse_arm_axes(
+                cmd,
+                ("dx", "dy", "dz", "droll", "dpitch", "dyaw"),
+                prefix="move_delta",
+                require_any=False,
+            )
+        )
         return parsed
 
     # set_gripper
@@ -417,3 +546,67 @@ def parse_command(
     if state not in ("open", "close"):
         raise InvalidAction("set_gripper.state must be 'open' or 'close'")
     return {"tool": "set_gripper", "state": state}
+
+
+def _parse_robodojo_motion_command(tool: str, cmd: dict[str, Any]) -> dict[str, Any]:
+    """Parse and validate one dual-arm RoboDojo motion command."""
+    if tool in ("move_to", "move_delta"):
+        axes = (
+            ("x", "y", "z", "roll", "pitch", "yaw")
+            if tool == "move_to"
+            else ("dx", "dy", "dz", "droll", "dpitch", "dyaw")
+        )
+        require_any = tool == "move_to"
+        has_dual_dicts = any(
+            arm in cmd and cmd[arm] is not None for arm in ROBODOJO_ARMS
+        )
+        if has_dual_dicts:
+            parsed: dict[str, Any] = {"tool": tool}
+            for arm in ROBODOJO_ARMS:
+                if cmd.get(arm) is None:
+                    continue
+                if not isinstance(cmd[arm], dict):
+                    raise InvalidAction(f"{tool}.{arm} must be an object")
+                parsed[arm] = _parse_arm_axes(
+                    cmd[arm],
+                    axes,
+                    prefix=f"{tool}.{arm}",
+                    require_any=require_any,
+                )
+            return parsed
+        arm_raw = str(cmd.get("arm", "")).strip().lower()
+        if arm_raw not in ROBODOJO_ARMS:
+            raise InvalidAction(
+                f"{tool} for RoboDojo requires 'arm' in {list(ROBODOJO_ARMS)} "
+                f"(or 'left'/'right' sub-objects), got {cmd.get('arm')!r}"
+            )
+        parsed = {"tool": tool, "arm": arm_raw}
+        parsed.update(_parse_arm_axes(cmd, axes, prefix=tool, require_any=require_any))
+        return parsed
+
+    # set_gripper: supports {"tool": "set_gripper", "arm": "left"|"right"|"both", "state": "open"|"close"}
+    # as well as dual-arm shorthand {"tool": "set_gripper", "left": "open", "right": "close"}.
+    has_dual_states = any(arm in cmd and cmd[arm] is not None for arm in ROBODOJO_ARMS)
+    if has_dual_states:
+        parsed = {"tool": tool}
+        for arm in ROBODOJO_ARMS:
+            if cmd.get(arm) is None:
+                continue
+            state = str(cmd[arm]).strip().lower()
+            if state not in ("open", "close"):
+                raise InvalidAction(
+                    f"set_gripper.{arm} must be 'open' or 'close', got {cmd[arm]!r}"
+                )
+            parsed[arm] = state
+        return parsed
+
+    arm_raw = str(cmd.get("arm", "")).strip().lower()
+    if arm_raw not in (*ROBODOJO_ARMS, "both"):
+        raise InvalidAction(
+            f"set_gripper for RoboDojo requires 'arm' in ['left', 'right', 'both'], "
+            f"got {cmd.get('arm')!r}"
+        )
+    state = str(cmd.get("state", "")).strip().lower()
+    if state not in ("open", "close"):
+        raise InvalidAction("set_gripper.state must be 'open' or 'close'")
+    return {"tool": "set_gripper", "arm": arm_raw, "state": state}

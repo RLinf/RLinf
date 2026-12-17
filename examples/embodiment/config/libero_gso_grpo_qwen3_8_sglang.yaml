@@ -15,8 +15,8 @@
 #   - actor (FSDP2, Qwen3.8-27B): global hardware ranks 0-7 (node 0)
 #   - rollout (SGLang server TP8): global hardware ranks 8-15 (node 1)
 #   - SessionServer (direct per-engine sessions), EmbodiedVLMAgentLoopWorker,
-#     and EmbodiedEnvToolWorker sit on rollout node(s); RolloutBuffer sits on
-#     the head node (node 0).
+#     and EnvServer(robot_use_libero) sit on rollout node(s); RolloutBuffer
+#     sits on the head node (node 0).
 #
 # Launch from the head node after starting Ray with unique RLINF_NODE_RANK:
 #   bash examples/embodiment/run_vlm_policy.sh libero_gso_grpo_qwen3_8_sglang
@@ -156,8 +156,6 @@ tools:
     num_steps_wait: 10
     max_concurrent_envs: 160
     seed: 7
-    enable_milestone_verifier: False
-    stagnation_max_turns: null
 
 rollout:
   group_name: "RolloutGroup"
