@@ -333,8 +333,22 @@ class CollectiveConfig:
     tensor_buffer_pool: Optional[TensorBufferPoolConfig] = None
     """Reusable CPU buffer budget. ``None`` uses the defaults."""
 
+    disable_npu_ccl: bool = False
+    """Force Ascend NPU groups to use CPU host staging.
+
+    By default, eligible groups use HCCL when the installed torch-npu build
+    supports it. CPU, heterogeneous, and same-device groups use host staging
+    regardless of this setting.
+    """
+
     def __post_init__(self):
         """Post-initialization to convert the sub-config dicts to dataclasses."""
+        if not isinstance(self.disable_npu_ccl, bool):
+            raise ValueError(
+                "cluster.collective.disable_npu_ccl must be a boolean. "
+                f"But got {type(self.disable_npu_ccl)}: {self.disable_npu_ccl}"
+            )
+
         if isinstance(self.tensor_compression, TensorCompressionConfig):
             pass
         elif self.tensor_compression is not None:
@@ -455,7 +469,7 @@ class ClusterConfig:
 
         The above configuration specifies:
         - num_nodes: Total of 18 nodes in the cluster.
-        - collective: Job-wide collective communication settings. Here CPU tensors of at least 16 KiB are LZ4-compressed before they go on the wire, except float32 ones. `codec` selects the codec config class, whose codec-specific parameters (`acceleration` for lz4; `level` and `max_inflight` for zstd) are given in the same block. An optional `tensor_buffer_pool.max_bytes` bounds the reusable CPU buffers the codec borrows. Omit `collective` entirely to keep the raw wire path.
+        - collective: Job-wide collective communication settings. Here CPU tensors of at least 16 KiB are LZ4-compressed before they go on the wire, except float32 ones. `codec` selects the codec config class, whose codec-specific parameters (`acceleration` for lz4; `level` and `max_inflight` for zstd) are given in the same block. An optional `tensor_buffer_pool.max_bytes` bounds the reusable CPU buffers the codec borrows. Eligible Ascend NPU groups automatically use HCCL when available; set `disable_npu_ccl: true` to force host staging. Omit `collective` entirely to leave CPU tensor compression disabled without changing automatic HCCL selection.
         - component_placement: Placement of different components (actor, rollout, env, agent) across node groups.
         - node_groups: Three node groups defined:
             - a800: Node ranks 0-7 with A800 GPUs for training (labeled with "a800"). Per-node software environments (python interpreter and env vars) are configured via `env_configs`.

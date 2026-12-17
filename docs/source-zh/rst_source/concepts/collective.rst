@@ -40,6 +40,22 @@
    直接张量收发接口 **必须** 配对使用，不要在同一消息中与通用的 ``send``/``recv`` 混用。
 
 
+昇腾 NPU 原生通信
+------------------------
+
+在昇腾 NPU 上，如果当前 torch-npu 构建支持 HCCL，符合条件的通信组会自动通过 HCCL 直接传输设备张量，无需先经 Host 内存和 CPU 数据面中转。启用 HCCL 不需要额外配置。如需强制作业中的所有 NPU 通信组使用 Host staging，可以设置：
+
+.. code-block:: yaml
+
+   cluster:
+     collective:
+       disable_npu_ccl: true
+
+通信组符合条件是指：组内所有参与者报告的 NPU 型号一致，且没有两个 rank 共用同一块物理 NPU。CPU 张量、型号混合的组以及缺少设备标识的组始终使用 Host staging。同卡对端之间经 Host 共享内存中转张量，因为 NPU 没有与 CUDA IPC 等价的跨进程设备共享机制。
+
+RLinf 会在每个进程中探测一次 HCCL 支持情况。构建不支持 HCCL 时，符合条件的分组会按加速器类型各记录一次 WARNING 并使用 Host staging。具备资格的分组在 transport 初始化时创建 HCCL communicator。若任一 rank 创建失败，组内所有 rank 会通过 rendezvous store 达成一致，清理已经创建的 HCCL communicator，然后一起回退到 Host staging，避免同一通信组中的 rank 使用不同后端。运行时回退会为每个受影响的分组记录一次 WARNING；可预期的静态回退和显式禁用使用 DEBUG 日志。该开关按作业生效，所有 Worker 必须使用相同的取值。
+
+
 Tensor 压缩
 ---------------------------------
 

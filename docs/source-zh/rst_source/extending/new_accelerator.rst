@@ -139,6 +139,7 @@ worker 启动时，已注册的后端通过 ``AcceleratorUtil.get_torch_platform
 - ``get_accelerator_env_var(visible_accelerators)`` 在驱动进程拉起 worker 时生成设备隔离环境变量；一并返回 ``RAY_EXPERIMENTAL_NOSET_*``，防止 Ray 覆盖 RLinf 分配的设备列表。
 - ``get_visible_devices()`` 在 worker 进程内解析上述环境变量，返回整数设备编号列表。
 - ``get_ccl_backend()``、``get_ccl_socket_ifname_env_var()`` 与 ``get_accel_pg_options(options)`` 分别提供 ``torch.distributed`` 的集合通信后端名、通信网卡环境变量和进程组选项。
+- ``supports_native_ccl()``\ （默认 ``True``）表示当前安装的构建是否真正提供该后端。返回 ``False`` 时，符合资格的分组会记录 WARNING 并通过 CPU 数据面中转。``supports_tensor_ipc()``\ （默认 ``False``）表示是否支持跨进程的同设备张量句柄；不支持时，共用同一物理设备的分组会经 Host 共享内存中转，不具备 CCL 后端资格。``get_ccl_disable_config_field()``\ （默认 ``None``）返回作业级 ``CollectiveConfig`` 中用于强制 Host staging 的布尔字段名；昇腾 NPU 返回 ``disable_npu_ccl``。
 - ``get_torch_platform()`` 返回绑定到 ``self.torch_platform`` 的 PyTorch 平台模块。
 - ``get_device_type()`` 返回 PyTorch 在该硬件上实际报告的 ``tensor.device.type`` 字符串（权重同步与工具函数会据此比对设备类型）。
 
@@ -149,7 +150,7 @@ worker 启动时，已注册的后端通过 ``AcceleratorUtil.get_torch_platform
 
 ``Accelerator``\ （``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中的默认 ``Hardware`` 策略）会遍历 ``AcceleratorManager.manager_register`` 自动完成设备发现。只需修改以下两处，就能在导入硬件包时自动完成注册：
 
-1. 在 ``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中向 ``AcceleratorType`` 添加枚举成员。若 ``Transport`` 已支持该集合通信后端，再把同一枚举加入 ``AcceleratorUtil.CCL_SUPPORT_LIST``；否则多通道连接会通过 CPU 数据面中转。
+1. 在 ``rlinf/scheduler/hardware/accelerators/accelerator.py`` 中向 ``AcceleratorType`` 添加枚举成员。若 ``Transport`` 已支持该集合通信后端，再把同一枚举加入 ``AcceleratorUtil.CCL_SUPPORT_LIST``。若该后端在运行时可能缺失（参见昇腾 NPU HCCL），还需实现 ``supports_native_ccl()``；否则多通道连接会通过 CPU 数据面中转。
 
 .. code-block:: python
 
