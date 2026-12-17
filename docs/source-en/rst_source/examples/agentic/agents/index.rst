@@ -18,6 +18,12 @@ Reinforcement learning recipes for multi-turn tool use, multi-agent coordination
 
       End-to-end online RL for IDE code completion combining RLinf with the Continue extension.
 
+   .. grid-item-card:: RPent R1
+      :link: ../rpent
+      :link-type: doc
+
+      Multi-turn vision-language embodied agent RL pairing RLinf's SessionServer with RPent's R1 simulator runtime.
+
    .. grid-item-card:: rStar2
       :link: ../rstar2
       :link-type: doc
@@ -46,6 +52,7 @@ Reinforcement learning recipes for multi-turn tool use, multi-agent coordination
 
    AgentLightning <../agentlightning_calc_x>
    Coding Online RL <../coding_online_rl>
+   RPent R1 <../rpent>
    rStar2 <../rstar2>
    Search-R1 <../searchr1/index>
    WideSeek-R1 <../wideseek_r1/index>

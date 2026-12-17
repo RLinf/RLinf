@@ -1,0 +1,100 @@
+# Shared base config for Qwen3.8-27B RPent R1 collocated async GRPO.
+defaults:
+  - train_qwen3.5_4b_rpent_libero
+  - _self_
+
+runner:
+  synchronous: false
+  async_mode: true
+  max_epochs: 100
+  save_interval: 10
+  seq_length: 65536
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 32768
+
+data:
+  rollout_batch_size: 128
+
+rollout_buffer:
+  max_dropped_groups_per_step: 256
+  max_equal_reward_drops_per_step: 512
+  difficulty_sampler:
+    enabled: false
+    ema_alpha: 0.3
+    frontier_low: 0.10
+    frontier_high: 0.85
+    frontier_weight: 1.0
+    stretch_weight: 0.45
+    mastered_weight: 0.15
+    cold_zero_weight: 0.10
+    cold_zero_threshold: 3
+    max_cooldown_steps: 16
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 4
+  max_turns: 40
+  max_turns_per_env:
+    robouniverse: 50
+    robodojo: 60
+    robopaint: 80
+  max_output_retries: 1
+  protocol_penalty: null
+  mask_truncated_turn: false
+  process_reward_envs:
+    - robodojo
+    - robolab
+  process_reward_cap: 0.5
+  length_penalty_soft_tokens: 3072
+  length_penalty_max_tokens: 8192
+  length_penalty_coef: 0.15
+  truncation_penalty: -0.1
+  history_compaction:
+    max_messages: null
+    context_window: 65536
+    max_tokens: 48000
+    max_fraction: 0.75
+    keep_messages: 6
+    keep_recent_images: 2
+    keep_recent_thinking: 2
+    preserve_opening_images: true
+    preserve_first_user_message: true
+
+tools:
+  rpent:
+    max_actions_per_call: 4
+    max_parallel_read_calls: 1
+    image_size: null
+    open_timeout_s: 600
+
+rollout:
+  gpu_memory_utilization: 0.85
+  pause_mode: retract
+  enforce_eager: false
+  validate_weight_first_sync: true
+  model:
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+  sglang:
+    torch_compile_max_bs: 64
+    context_length: 65536
+    mamba_full_memory_ratio: 0.65
+  tensor_parallel_size: 4
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+
+actor:
+  model:
+    tensor_model_parallel_size: 4
+    context_parallel_size: 2
+    load_mtp: false
+    freeze_vision_model: true
+    freeze_vision_projection: true
+  optim:
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 1.0
+    use_precision_aware_optimizer: true
+  lr_sched:
+    lr_decay_iters: 280
+  megatron:
+    ckpt_convertor:
+      model: Qwen3.5-27B

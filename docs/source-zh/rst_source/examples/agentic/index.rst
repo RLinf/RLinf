@@ -23,7 +23,7 @@ Agent 与 LLM
    * - :doc:`Agent 训练 <agents/index>`
      - Agent Lightning、GLM-4.7-Flash、Qwen2.5、Qwen3-4B
      - 多轮工具调用、MARL、在线 RL
-     - :doc:`AgentLightning <agentlightning_calc_x>`、:doc:`Coding Online RL <coding_online_rl>`、:doc:`rStar2 <rstar2>`、:doc:`Search-R1 <searchr1/index>`、:doc:`WideSeek-R1 <wideseek_r1/index>`
+     - :doc:`AgentLightning <agentlightning_calc_x>`、:doc:`Coding Online RL <coding_online_rl>`、:doc:`RPent R1 <rpent>`、:doc:`rStar2 <rstar2>`、:doc:`Search-R1 <searchr1/index>`、:doc:`WideSeek-R1 <wideseek_r1/index>`
    * - :doc:`图像与视频生成 <../video_models>`
      - SD3.5 Medium、Wan2.2 TI2V 5B（Diffusers）
      - DiffusionART、Diffusion-NFT、ReFL
@@ -76,6 +76,12 @@ Agent 训练
       :link-type: doc
 
       结合 RLinf 与 Continue IDE 插件的端到端代码补全在线强化学习流程。
+
+   .. grid-item-card:: RPent R1
+      :link: rpent
+      :link-type: doc
+
+      结合 RLinf SessionServer 与 RPent R1 仿真运行时的多轮视觉语言具身 Agent 强化学习。
 
    .. grid-item-card:: rStar2
       :link: rstar2

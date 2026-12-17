@@ -204,6 +204,15 @@ RUNNER_SPECS: dict[str, RunnerSpec] = {
         searchpath=(),
         inject_log_path=False,
     ),
+    "agent/rpent": RunnerSpec(
+        name="agent/rpent",
+        entries={
+            RecipeMode.TRAIN: "examples/agent/rpent/train.py",
+        },
+        env_profile="agent_reason",
+        searchpath=(),
+        inject_log_path=False,
+    ),
 }
 
 
@@ -659,6 +668,11 @@ class RecipeCatalog:
                 "calc_x",
                 "examples/agent/agentlightning/calc_x/config",
                 lambda _s: ("agent/calc_x", RecipeMode.TRAIN),
+            ),
+            (
+                "rpent",
+                "examples/agent/rpent/config",
+                lambda _s: ("agent/rpent", RecipeMode.TRAIN),
             ),
         )
         specs: list[RecipeSpec] = []
