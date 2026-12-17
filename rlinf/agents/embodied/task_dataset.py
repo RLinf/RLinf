@@ -275,8 +275,16 @@ def build_specs_for_env(
 
 def build_multi_env_task_specs(
     envs_cfg: dict[str, dict[str, Any]],
+    *,
+    balance_by_mix_weight: bool = True,
 ) -> list[dict[str, Any]]:
-    """Build and proportionally balance episode specs across N configured environments."""
+    """Build episode specs across N configured environments.
+
+    When ``balance_by_mix_weight`` is True (open-loop single-dataloader mode),
+    specs are replicated proportionally to each env's ``mix_weight``. When False
+    (closed-loop ``rollout_buffer.task_quotas`` mode), each env keeps its exact
+    unique specs without artificial duplication skew.
+    """
     per_env_specs: list[list[dict[str, Any]]] = []
     weights: list[float] = []
     for env_name, env_entry in envs_cfg.items():
@@ -293,6 +301,8 @@ def build_multi_env_task_specs(
         raise ValueError("envs_cfg must define at least one enabled environment")
     if len(per_env_specs) == 1:
         return per_env_specs[0]
+    if not balance_by_mix_weight:
+        return [spec for specs in per_env_specs for spec in specs]
 
     total_w = sum(weights)
     shares = [w / total_w for w in weights]
@@ -372,6 +382,7 @@ class EmbodiedTaskDataset(Dataset):
         envs_cfg: Optional[dict[str, dict[str, Any]]] = None,
         specs: Optional[list[dict[str, Any]]] = None,
         min_size: int = 1,
+        balance_by_mix_weight: bool = True,
     ) -> None:
         emb = str(embodiment).strip().lower()
         if specs is not None:
@@ -379,7 +390,9 @@ class EmbodiedTaskDataset(Dataset):
                 raise ValueError("specs must be non-empty when provided explicitly")
             base_specs = [dict(spec) for spec in specs]
         elif envs_cfg is not None:
-            base_specs = build_multi_env_task_specs(envs_cfg)
+            base_specs = build_multi_env_task_specs(
+                envs_cfg, balance_by_mix_weight=balance_by_mix_weight
+            )
         elif emb in _MIXED_EMBODIMENTS or (
             robodojo_tasks is not None and emb == "libero"
         ):
@@ -431,6 +444,15 @@ class EmbodiedTaskDataset(Dataset):
 
     def __len__(self) -> int:
         return len(self._specs)
+
+    def get_bucket_indices(self, bucket_key: str = "env_name") -> dict[str, list[int]]:
+        """Partition dataset indices by ``spec[bucket_key]`` in O(N) without JSON encoding."""
+        buckets: dict[str, list[int]] = {}
+        for idx, spec in enumerate(self._specs):
+            bucket = spec.get(bucket_key)
+            if bucket is not None:
+                buckets.setdefault(str(bucket).strip(), []).append(idx)
+        return buckets
 
     def __getitem__(self, idx: int) -> EmbodiedTaskItem:
         spec = self._specs[idx]

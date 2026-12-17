@@ -50,10 +50,25 @@ data:
   rollout_batch_size: 32
 
 rollout_buffer:
-  max_inflight_groups: 40
-  # Keep >= rollout_batch_size (32) + max_inflight_groups (40) + headroom so
-  # inflight RoboDojo groups never trigger buffer_full admission stalls below 32.
+  max_inflight_groups: 32
+  # Must be >= sum(max_ready_groups + max_inflight_groups) = (16+10) + (24+22) = 72
+  # so global buffer capacity never stalls either bucket's concurrency.
   max_buffered_groups: 88
+  # Closed-loop per-env inflight limits & exact valid-group batch quotas:
+  # - Immune to dynamic GRPO equal-reward pass-rate shifts across LIBERO vs RoboDojo.
+  # - Caps RoboDojo inflight at ~1.38x cohorts (22 vs 16) to avoid queue bloat/timeouts.
+  # - Releases interleaved 16 LIBERO + 16 RoboDojo valid groups per 32-group step
+  #   (exact 4 LIBERO + 4 RoboDojo groups per Actor DP rank).
+  task_bucket_key: env_name
+  task_quotas:
+    libero:
+      batch_groups: 16
+      max_inflight_groups: 10
+      max_ready_groups: 16
+    robodojo:
+      batch_groups: 16
+      max_inflight_groups: 22
+      max_ready_groups: 24
 
 session_server:
   num_servers: 3

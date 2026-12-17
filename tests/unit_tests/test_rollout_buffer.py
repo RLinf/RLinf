@@ -1938,3 +1938,419 @@ def test_restore_prunes_orphan_payloads_when_no_meta_files_remain():
             assert not os.path.exists(orphan)
 
     asyncio.run(_run())
+
+
+class _MultiBucketDataset(Dataset):
+    """Dataset emitting items tagged with ``meta[bucket_key]``."""
+
+    def __init__(self, counts: dict[str, int], bucket_key: str = "env_name"):
+        self._items: list[tuple[str, int]] = []
+        idx = 0
+        for bucket, count in counts.items():
+            for _ in range(count):
+                self._items.append((bucket, idx))
+                idx += 1
+        self._bucket_key = bucket_key
+
+    def __len__(self):
+        return len(self._items)
+
+    def __getitem__(self, idx):
+        bucket, sample_id = self._items[idx]
+        return DatasetItem(
+            prompt=torch.tensor([sample_id, sample_id + 1, sample_id + 2]),
+            length=3,
+            answer=f"{bucket}:{sample_id}",
+            idx=sample_id,
+            meta={self._bucket_key: bucket},
+        )
+
+
+def _quota_cfg(
+    *,
+    rollout_batch_size: int = 8,
+    max_inflight_groups: int = 8,
+    max_buffered_groups: int = 24,
+    task_quotas: dict | None = None,
+    task_bucket_key: str = "env_name",
+    reject_equal_reward: bool = True,
+    max_actor_accept_staleness: int | None = None,
+    persist_dir: str | None = None,
+    shuffle: bool = False,
+):
+    cfg = _cfg(
+        rollout_batch_size=rollout_batch_size,
+        max_inflight_groups=max_inflight_groups,
+        max_buffered_groups=max_buffered_groups,
+        reject_equal_reward=reject_equal_reward,
+        max_actor_accept_staleness=max_actor_accept_staleness,
+        task_name="embodied_vlm",
+        persist_dir=persist_dir,
+        shuffle=shuffle,
+    )
+    with open_dict(cfg):
+        cfg.rollout_buffer.task_bucket_key = task_bucket_key
+        cfg.rollout_buffer.task_quotas = task_quotas
+    return cfg
+
+
+class TestTaskQuotasClosedLoop:
+    """Closed-loop per-bucket inflight caps and exact valid-group batch quotas."""
+
+    def test_parse_task_quotas_validation_and_deadlock_guard(self):
+        from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
+            parse_task_quotas,
+        )
+
+        # Valid config with implicit max_ready_groups default
+        quotas = parse_task_quotas(
+            {
+                "libero": {"batch_groups": 16, "max_inflight_groups": 10},
+                "robodojo": {
+                    "batch_groups": 16,
+                    "max_inflight_groups": 22,
+                    "max_ready_groups": 24,
+                },
+            },
+            rollout_batch_size=32,
+            max_inflight_groups=32,
+            max_buffered_groups=72,
+        )
+        assert quotas is not None
+        assert quotas["libero"].max_ready_groups == 16
+        assert quotas["robodojo"].max_ready_groups == 24
+
+        # Batch sum mismatch
+        with pytest.raises(ValueError, match="rollout_batch_size"):
+            parse_task_quotas(
+                {
+                    "libero": {"batch_groups": 10, "max_inflight_groups": 6},
+                    "robodojo": {"batch_groups": 10, "max_inflight_groups": 12},
+                },
+                rollout_batch_size=32,
+                max_inflight_groups=32,
+                max_buffered_groups=64,
+            )
+
+        # Deadlock guard: max_buffered_groups < sum(max_ready + max_inflight)
+        with pytest.raises(ValueError, match="deadlock-free"):
+            parse_task_quotas(
+                {
+                    "libero": {"batch_groups": 16, "max_inflight_groups": 10},
+                    "robodojo": {
+                        "batch_groups": 16,
+                        "max_inflight_groups": 22,
+                        "max_ready_groups": 24,
+                    },
+                },
+                rollout_batch_size=32,
+                max_inflight_groups=32,
+                max_buffered_groups=71,
+            )
+
+        # max_ready_groups < batch_groups
+        with pytest.raises(ValueError, match="max_ready_groups"):
+            parse_task_quotas(
+                {
+                    "libero": {
+                        "batch_groups": 16,
+                        "max_inflight_groups": 10,
+                        "max_ready_groups": 12,
+                    },
+                    "robodojo": {"batch_groups": 16, "max_inflight_groups": 22},
+                },
+                rollout_batch_size=32,
+                max_inflight_groups=32,
+                max_buffered_groups=88,
+            )
+
+        # Missing dataset bucket fails cleanly on construction
+        ds = _MultiBucketDataset({"libero": 16})
+        cfg = _quota_cfg(
+            rollout_batch_size=4,
+            max_inflight_groups=6,
+            max_buffered_groups=16,
+            task_quotas={
+                "libero": {"batch_groups": 2, "max_inflight_groups": 2},
+                "robodojo": {"batch_groups": 2, "max_inflight_groups": 4},
+            },
+        )
+        with pytest.raises(ValueError, match="no matching samples"):
+            RolloutBuffer(cfg, ds)
+
+    def test_closed_loop_fast_slow_buckets_exact_quota_and_interleaved_release(self):
+        """Fast low-pass-rate LIBERO and slow high-pass-rate RoboDojo stay bounded
+        by per-bucket inflight caps, never head-of-line block each other, and release
+        exact interleaved 50/50 batches immune to equal-reward pass-rate asymmetry.
+        """
+        quotas = {
+            "libero": {
+                "batch_groups": 4,
+                "max_inflight_groups": 3,
+                "max_ready_groups": 4,
+            },
+            "robodojo": {
+                "batch_groups": 4,
+                "max_inflight_groups": 5,
+                "max_ready_groups": 6,
+            },
+        }
+        cfg = _quota_cfg(
+            rollout_batch_size=8,
+            max_inflight_groups=8,
+            max_buffered_groups=20,
+            task_quotas=quotas,
+            reject_equal_reward=True,
+        )
+        ds = _MultiBucketDataset({"libero": 80, "robodojo": 40})
+
+        async def _run():
+            with mock.patch.object(Worker, "__init__", return_value=None):
+                worker = RolloutBufferWorker(cfg, ds)
+            worker.log_info = mock.MagicMock()
+            worker.log_warning = mock.MagicMock()
+
+            agent_ch = _QueueChannel()
+            dl_ch = _QueueChannel()
+            rollout_ch = _QueueChannel()
+            resident = asyncio.create_task(
+                worker.run_continuously(agent_ch, dl_ch, rollout_ch)
+            )
+
+            max_observed_inflight = {"libero": 0, "robodojo": 0}
+            seen_per_bucket = {"libero": 0, "robodojo": 0}
+            pending_rd: list[tuple[int, str]] = []
+
+            async def _drain_admitted():
+                await asyncio.sleep(0.02)
+                while True:
+                    try:
+                        req = dl_ch.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    b = req.task_names[0]
+                    gid = req.group_ids[0]
+                    for name in ("libero", "robodojo"):
+                        max_observed_inflight[name] = max(
+                            max_observed_inflight[name],
+                            worker.buffer._task_inflight(name),
+                        )
+                    seen_per_bucket[b] += 1
+                    if b == "libero":
+                        # Fast LIBERO with 25% pass rate (3/4 all-1 dropped!)
+                        rewards = (
+                            [1.0, 0.0] if seen_per_bucket[b] % 4 == 0 else [1.0, 1.0]
+                        )
+                        res = _result(group_id=gid, rewards=rewards)
+                        res.task_name = b
+                        agent_ch.put(res)
+                    else:
+                        # Slow RoboDojo held back while LIBERO finishes quickly.
+                        pending_rd.append((gid, b))
+
+            try:
+                # Phase 1: LIBERO races ahead and fills its 4 ready slots while
+                # all 5 RoboDojo groups remain inflight.
+                for _ in range(40):
+                    await _drain_admitted()
+                    if worker.buffer._task_buffered("libero") >= 4:
+                        break
+                await _drain_admitted()
+
+                # LIBERO hit its ready cap and paused; RoboDojo holds all 5 slots
+                # and was never head-of-line blocked by LIBERO.
+                assert worker.buffer._task_buffered("libero") >= 4
+                assert worker.buffer._task_inflight("robodojo") == 5
+                assert not worker.buffer.can_release()
+                assert max_observed_inflight["libero"] <= 3
+                assert max_observed_inflight["robodojo"] <= 5
+
+                # Phase 2: Request batch release while waiting for RoboDojo.
+                await worker.release_batch(version=0)
+
+                # Now complete RoboDojo groups with 75% pass rate (1/4 all-0 dropped).
+                rd_done = 0
+                for _ in range(30):
+                    await _drain_admitted()
+                    if rollout_ch._queue.qsize() >= 8:
+                        break
+                    if pending_rd:
+                        gid, b = pending_rd.pop(0)
+                        rd_done += 1
+                        rewards = [0.0, 0.0] if rd_done % 4 == 1 else [0.0, 1.0]
+                        res = _result(group_id=gid, rewards=rewards)
+                        res.task_name = b
+                        agent_ch.put(res)
+                    await asyncio.sleep(0.01)
+
+                assert rollout_ch._queue.qsize() == 8
+                released = [rollout_ch.get_nowait() for _ in range(8)]
+                released_buckets = [r.task_name for r in released]
+                assert released_buckets.count("libero") == 4
+                assert released_buckets.count("robodojo") == 4
+                # Verify strict balanced interleaving for Actor DP shards:
+                # every 2-group slice contains 1 libero + 1 robodojo.
+                for i in range(0, 8, 2):
+                    assert set(released_buckets[i : i + 2]) == {"libero", "robodojo"}
+                # FIFO order preserved within each bucket.
+                lib_gids = [r.group_id for r in released if r.task_name == "libero"]
+                rd_gids = [r.group_id for r in released if r.task_name == "robodojo"]
+                assert lib_gids == sorted(lib_gids)
+                assert rd_gids == sorted(rd_gids)
+
+                # Metrics expose per-bucket gauges and counters.
+                metrics = await worker.get_metrics()
+                assert metrics["task/libero/inflight_limit"] == 3
+                assert metrics["task/robodojo/inflight_limit"] == 5
+                assert metrics["task/libero/issued_groups"] >= 16
+                assert metrics["task/robodojo/issued_groups"] >= 5
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(_run())
+
+    def test_multi_bucket_checkpoint_roundtrip_and_persisted_restore(self):
+        """Bucket dataloaders round-trip through data.pt and persisted restore
+        routes valid buckets cleanly while skipping legacy unknown-bucket records.
+        """
+        quotas = {
+            "libero": {"batch_groups": 2, "max_inflight_groups": 2},
+            "robodojo": {"batch_groups": 2, "max_inflight_groups": 3},
+        }
+
+        async def _run():
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                ckpt_dir = os.path.join(tmp_dir, "ckpt")
+                persist_dir = os.path.join(tmp_dir, "persist")
+                os.makedirs(persist_dir, exist_ok=True)
+
+                cfg = _quota_cfg(
+                    rollout_batch_size=4,
+                    max_inflight_groups=5,
+                    max_buffered_groups=12,
+                    task_quotas=quotas,
+                    persist_dir=persist_dir,
+                    shuffle=False,
+                )
+                ds = _MultiBucketDataset({"libero": 10, "robodojo": 10})
+                with mock.patch.object(Worker, "__init__", return_value=None):
+                    worker1 = RolloutBufferWorker(cfg, ds)
+                worker1.log_info = mock.MagicMock()
+                worker1.log_warning = mock.MagicMock()
+
+                # Pull one batch per bucket and save checkpoint.
+                b_lib_1 = await worker1._next_bucket_batch("libero")
+                b_rd_1 = await worker1._next_bucket_batch("robodojo")
+                assert b_lib_1["idx"].tolist() == [0, 1]
+                assert b_rd_1["idx"].tolist() == [10, 11]
+                await worker1.save_checkpoint(ckpt_dir)
+
+                # Write persisted records: 1 libero, 1 robodojo, 1 legacy embodied_vlm.
+                from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+                for seq, (tname, gid) in enumerate(
+                    [("libero", 101), ("robodojo", 102), ("embodied_vlm", 103)],
+                    start=1,
+                ):
+                    res = DynamicRolloutResult(
+                        num_sequence=2,
+                        group_size=2,
+                        idx_to_traj=[0, 1],
+                        input_ids=[[1, 2], [1, 2]],
+                        prompt_lengths=[1, 1],
+                        response_lengths=[1, 1],
+                        is_end=[True, True],
+                        rewards=[0.0, 1.0],
+                        group_id=gid,
+                        task_name=tname,
+                        version_start=[0, 0],
+                        version_end=[0, 0],
+                    )
+                    torch.save(
+                        {
+                            "format_version": 2,
+                            "kind": "direct_result",
+                            "task_name": tname,
+                            "metadata": res.group_metadata(),
+                            "result": res,
+                        },
+                        os.path.join(persist_dir, f"meta_{seq:020d}_{seq:08d}.pt"),
+                    )
+
+                with mock.patch.object(Worker, "__init__", return_value=None):
+                    worker2 = RolloutBufferWorker(cfg, ds)
+                worker2.log_info = mock.MagicMock()
+                worker2.log_warning = mock.MagicMock()
+                await worker2.load_checkpoint(ckpt_dir, start_step=1)
+                await worker2._restore_persisted_groups()
+
+                # Bucket iterators resume right after the saved positions.
+                b_lib_2 = await worker2._next_bucket_batch("libero")
+                b_rd_2 = await worker2._next_bucket_batch("robodojo")
+                assert b_lib_2["idx"].tolist() == [2, 3]
+                assert b_rd_2["idx"].tolist() == [12, 13]
+
+                # Only valid configured buckets were restored; legacy file was pruned.
+                assert worker2.buffer._task_buffered("libero") == 1
+                assert worker2.buffer._task_buffered("robodojo") == 1
+                assert "embodied_vlm" not in worker2.buffer.tasks
+                assert len(os.listdir(persist_dir)) == 2
+
+                # Dynamic update_capacity supports task_inflight_limits and clamps
+                # max_buffered_groups to stay deadlock-free.
+                updated = await worker2.update_capacity(
+                    max_inflight_groups=6,
+                    max_buffered_groups=4,
+                    task_inflight_limits={"libero": 3, "robodojo": 4},
+                )
+                assert updated == (6, 11)
+                assert worker2.buffer.task_quotas["libero"].max_inflight_groups == 3
+                assert worker2.buffer.task_quotas["robodojo"].max_inflight_groups == 4
+
+        asyncio.run(_run())
+
+    def test_embodied_task_dataset_bucket_indices_without_mix_weight_skew(self):
+        """EmbodiedTaskDataset(balance_by_mix_weight=False) preserves exact unique
+        specs per env and exposes O(N) get_bucket_indices for RolloutBuffer.
+        """
+        from rlinf.agents.embodied.task_dataset import EmbodiedTaskDataset
+
+        envs_cfg = {
+            "libero": {
+                "embodiment": "libero",
+                "mix_weight": 0.45,
+                "specs": [
+                    {"task_id": i, "trial_id": 0, "reset_state_id": i}
+                    for i in range(10)
+                ],
+            },
+            "robodojo": {
+                "embodiment": "robodojo",
+                "mix_weight": 0.55,
+                "specs": [
+                    {"task_name": f"t{i}", "layout_id": 0, "reset_state_id": i}
+                    for i in range(4)
+                ],
+            },
+        }
+        ds = EmbodiedTaskDataset(
+            envs_cfg=envs_cfg, min_size=1, balance_by_mix_weight=False
+        )
+        buckets = ds.get_bucket_indices("env_name")
+        assert len(buckets["libero"]) == 10
+        assert len(buckets["robodojo"]) == 4
+
+        cfg = _quota_cfg(
+            rollout_batch_size=4,
+            max_inflight_groups=6,
+            max_buffered_groups=16,
+            task_quotas={
+                "libero": {"batch_groups": 2, "max_inflight_groups": 2},
+                "robodojo": {"batch_groups": 2, "max_inflight_groups": 4},
+            },
+        )
+        buf = RolloutBuffer(cfg, ds)
+        assert set(buf.bucket_dataloaders.keys()) == {"libero", "robodojo"}
+        assert len(buf.bucket_dataloaders["libero"].dataset) == 10
+        assert len(buf.bucket_dataloaders["robodojo"].dataset) == 4

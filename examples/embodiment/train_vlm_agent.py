@@ -121,9 +121,13 @@ def main(cfg) -> None:
         min_dataset_size = int(cfg.data.rollout_batch_size) * int(
             cfg.algorithm.get("max_num_gen_batches", 1)
         )
+        has_task_quotas = bool(
+            OmegaConf.select(cfg, "rollout_buffer.task_quotas", default=None)
+        )
         train_ds = EmbodiedTaskDataset(
             envs_cfg=envs_cfg,
             min_size=min_dataset_size,
+            balance_by_mix_weight=not has_task_quotas,
         )
 
         # RolloutBuffer on the head node owns dataloader, admission, DAPO

@@ -3633,6 +3633,35 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
+        raw_task_quotas = cfg.rollout_buffer.get("task_quotas", None)
+        if raw_task_quotas:
+            raw_quotas_plain = OmegaConf.to_container(raw_task_quotas, resolve=True)
+            if isinstance(raw_quotas_plain, dict) and raw_quotas_plain:
+                if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+                    if all(
+                        isinstance(v, dict) and v.get("max_inflight_groups") is not None
+                        for v in raw_quotas_plain.values()
+                    ):
+                        cfg.rollout_buffer.max_inflight_groups = sum(
+                            int(v["max_inflight_groups"])
+                            for v in raw_quotas_plain.values()
+                        )
+                if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
+                    if all(
+                        isinstance(v, dict)
+                        and v.get("batch_groups") is not None
+                        and v.get("max_inflight_groups") is not None
+                        for v in raw_quotas_plain.values()
+                    ):
+                        cfg.rollout_buffer.max_buffered_groups = sum(
+                            int(
+                                v["max_ready_groups"]
+                                if v.get("max_ready_groups") is not None
+                                else v["batch_groups"]
+                            )
+                            + int(v["max_inflight_groups"])
+                            for v in raw_quotas_plain.values()
+                        )
         if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
             if rollout_batch_size is not None and max_running_requests is not None:
                 group_size = cfg.algorithm.group_size
@@ -3673,6 +3702,20 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
+        )
+    if (
+        rollout_batch_size is not None
+        and cfg.rollout_buffer.get("task_quotas", None) is not None
+    ):
+        from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
+            parse_task_quotas,
+        )
+
+        parse_task_quotas(
+            cfg.rollout_buffer.get("task_quotas", None),
+            rollout_batch_size=rollout_batch_size,
+            max_inflight_groups=cfg.rollout_buffer.max_inflight_groups,
+            max_buffered_groups=cfg.rollout_buffer.max_buffered_groups,
         )
     if (
         max_actor_accept_staleness is not None
