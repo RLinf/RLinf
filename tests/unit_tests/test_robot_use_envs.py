@@ -1246,3 +1246,113 @@ def test_robodojo_pool_p0_fixes_registry_key_and_env_server_integration():
         assert len(srv_workers) == 1 and srv_workers[0].closed is True
 
     asyncio.run(_run())
+
+
+def test_env_client_heartbeats_during_slow_reset_preventing_false_reap():
+    """Live clients awaiting a slow reset (e.g. cold Isaac Sim boot or cohort wait)
+    must heartbeat their pending lease so EnvServer does not prematurely reap it,
+    while silent/dead clients are still reaped after lease_ttl_s.
+    """
+    from rlinf.envs import EnvClient, EnvServer
+    from rlinf.scheduler.connection.http import RPCError
+
+    class _SlowResetEnv:
+        async def reset(self, *, seed=None, options=None):
+            del seed, options
+            await asyncio.sleep(0.9)
+            return {"ok": True}, {}
+
+        async def step(self, action):
+            return {"action": action}, 0.0, True, False, {}
+
+        async def close(self):
+            return None
+
+    async def _run():
+        server = EnvServer(_SlowResetEnv, num_slots=2, lease_ttl_s=0.45)
+        await server.start()
+        live_client = EnvClient(server.url, timeout_s=5.0, heartbeat_interval_s=0.1)
+        silent_client = EnvClient(server.url, timeout_s=5.0, heartbeat_interval_s=0.0)
+        try:
+            # 1. Live client heartbeats while reset() awaits > lease_ttl_s -> succeeds.
+            obs, _ = await live_client.reset()
+            assert obs == {"ok": True}
+            await live_client.release()
+
+            # 2. Silent client (no heartbeat) awaiting > lease_ttl_s -> reaped with 409.
+            with pytest.raises(RPCError) as exc_info:
+                await silent_client.reset()
+            assert exc_info.value.status == 409
+        finally:
+            await live_client.close()
+            await silent_client.close()
+            await server.close()
+
+    asyncio.run(_run())
+
+
+def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
+    """Connection.try_send_inline must not crash with select() FD_SETSIZE=1024."""
+    import itertools
+    import select as select_mod
+
+    from rlinf.scheduler.connection.connection import Connection
+
+    class _FakeHighFdSocket:
+        def fileno(self) -> int:
+            return 2048
+
+    class _FakePoller:
+        def __init__(self):
+            self.registered: list[tuple[int, int]] = []
+
+        def register(self, fd: int, eventmask: int) -> None:
+            self.registered.append((fd, eventmask))
+
+        def poll(self, timeout_ms: int):
+            assert timeout_ms == 0
+            return [(2048, select_mod.POLLOUT)]
+
+    sent: list[bytes] = []
+
+    class _FakeTransport:
+        def get_ready_send_socket(self, channel_id: int):
+            del channel_id
+            return _FakeHighFdSocket()
+
+        def send_bytes(self, payload: bytes, *, channel_id: int, sync_ack: bool):
+            del channel_id, sync_ack
+            sent.append(payload)
+
+    class _FakeCodec:
+        def split_payload(self, obj, **_kwargs):
+            return (b"ok", [], [])
+
+    conn = Connection.__new__(Connection)
+    conn._start_work_queues = False
+    conn._require_delivery_ack = False
+    conn._net_emu_manager = None
+    conn._transport = _FakeTransport()
+    conn._wire_codec = _FakeCodec()
+    conn._small_accel_inline_bytes = 0
+    conn._require_contiguous = False
+    conn._next_send_comm_id = 0
+    conn._send_comm_id_iter = itertools.count(0)
+
+    poller = _FakePoller()
+    monkeypatch.setattr(select_mod, "poll", lambda: poller, raising=False)
+    monkeypatch.setattr(
+        select_mod,
+        "select",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            ValueError("filedescriptor out of range in select()")
+        ),
+    )
+
+    assert conn.try_send_inline({"hello": "world"}) is True
+    assert poller.registered == [(2048, select_mod.POLLOUT)]
+    assert sent == [b"ok"]
+
+    # When select.poll is unavailable and select.select raises ValueError, fall back cleanly.
+    monkeypatch.delattr(select_mod, "poll", raising=False)
+    assert conn.try_send_inline({"hello": "world"}) is False
