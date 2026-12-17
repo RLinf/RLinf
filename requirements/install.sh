@@ -5325,7 +5325,7 @@ main() {
     apply_env_default_torch
     apply_agentic_torch_default
     configure_platform
-    if [ "$TARGET" = "agentic" ]; then
+    if [ "$TARGET" = "agentic" ] && [ "$PLATFORM_AGENTIC_FROM_IMAGE" -ne 1 ]; then
         # Fail fast if the requested engine version has no build for the
         # resolved CUDA line, before patching pyproject.toml or creating a venv.
         agentic_requirements_file "$(effective_engine)" "$(effective_engine_version)" >/dev/null
