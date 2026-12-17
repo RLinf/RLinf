@@ -356,7 +356,7 @@ actor
    * - ``actor.model.openpi.batch_invariant_ops``
      - 为 OpenPI 的 SigLIP 图像 patch 投影以及 action expert 的注意力投影、FFN、adaRMS 调制层、动作/状态/时间 MLP、value head 及 ``flow_noise`` 噪声头启用 batch-invariant Triton 算子，以减小不同 batch size 下的 log-prob 差异。参见 :doc:`../examples/embodied/pi0`。
    * - ``actor.model.openpi.siglip_mha_fast_path``
-     - 是否允许 OpenPI 的 SigLIP ``nn.MultiheadAttention`` 使用 PyTorch 推理专用 fast path（默认 ``true``）。设为 ``false`` 可使 rollout/eval 与 actor 训练的注意力路径保持数值一致。参见 :doc:`../examples/embodied/pi0`。
+     - 是否允许 OpenPI 的 SigLIP ``nn.MultiheadAttention`` 使用 PyTorch 推理专用 fast path。默认为 ``null``\ （开启 ``batch_invariant_ops`` 时自动为 ``false``，否则为 ``true``），也可显式设为 ``true`` 或 ``false`` 覆盖。参见 :doc:`../examples/embodied/pi0`。
    * - ``actor.model.use_proprio``
      - 是否向模型输入本体感受状态。
    * - ``actor.model.use_film``

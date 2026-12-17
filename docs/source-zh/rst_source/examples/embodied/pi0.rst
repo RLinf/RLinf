@@ -465,9 +465,9 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               batch_invariant_ops: true
 
-     Hugging Face rollout 默认继承 actor 的设置，也可以在 ``rollout.model.openpi`` 下单独覆盖；省略该配置项或设为 ``false`` 时使用标准 PyTorch 算子。验证效果时，保持 rollout 与 actor 的权重、前向精度和注意力实现一致（例如配合下方 ``siglip_mha_fast_path: false``），开启 ``algorithm.recompute_logprobs: True`` 并查看首次优化器更新前的 ``train/actor/rollout_train_joint_logprob_gap_max``；由于图像 patch 投影会构建一个临时矩阵，还应在常用 batch size 下检查每步耗时与峰值显存。
+     Hugging Face rollout 默认继承 actor 设置，也可在 ``rollout.model.openpi`` 下单独覆盖；省略或设为 ``false`` 时使用标准 PyTorch 算子。开启该选项时会自动关闭 SigLIP MHA fast path（除非显式覆盖）。验证效果时，保持 rollout 与 actor 的权重、前向精度和注意力实现一致，开启 ``algorithm.recompute_logprobs: True`` 并查看首次优化器更新前的 ``train/actor/rollout_train_joint_logprob_gap_max``；由于图像 patch 投影会构建临时矩阵，还应在常用 batch size 下检查每步耗时与峰值显存。
 
-   - **SigLIP MHA fast path**：PyTorch 的 ``nn.MultiheadAttention`` 在 ``eval()`` 且 ``torch.no_grad()`` 下会触发推理专用 fast path，其数值结果与训练路径存在差异。设置 ``siglip_mha_fast_path: false`` 可在 SigLIP encoder 中关闭该路径，使 rollout/eval 与 actor 训练走同一条 PyTorch 注意力路径（启用 ``pytorch_numerics: true`` 时该项无额外效果）：
+   - **SigLIP MHA fast path**：PyTorch 的 ``nn.MultiheadAttention`` 在 eval 模式配合 ``torch.no_grad()`` 下会触发推理专用 fast path，其数值结果与训练路径存在差异。默认 ``siglip_mha_fast_path: null`` 会在启用 ``batch_invariant_ops`` 时自动关闭该路径，其余情况保持开启；也可显式设为 false 或 true 覆盖（启用 ``pytorch_numerics: true`` 时无额外效果）：
 
      .. code-block:: yaml
 
@@ -476,7 +476,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               siglip_mha_fast_path: false
 
-     默认为 ``true``。Hugging Face rollout 默认继承 ``actor.model.openpi.siglip_mha_fast_path``，也可通过 ``rollout.model.openpi.siglip_mha_fast_path`` 单独覆盖；纯评估配置直接设在 ``rollout.model.openpi.siglip_mha_fast_path`` 下。
+     Hugging Face rollout 默认继承 actor 设置，也可在 ``rollout.model.openpi`` 下单独覆盖；纯评估配置直接设在 ``rollout.model.openpi.siglip_mha_fast_path`` 下。
 
    **LoRA 与 FSDP 分片**
 

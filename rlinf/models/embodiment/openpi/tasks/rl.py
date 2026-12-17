@@ -140,7 +140,9 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         if config.batch_invariant_ops:
-            from rlinf.models.ops.batch_invariant import replace_linear_modules
+            from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+                replace_linear_modules,
+            )
 
             if rl_cfg.add_value_head:
                 replace_linear_modules(self.value_head)

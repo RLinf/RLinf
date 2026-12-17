@@ -391,7 +391,6 @@ jobs:
               - 'tests/e2e_tests/evaluations/*libero*'
             embodied_openpi: &embodied_openpi
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/ops/**'
               - 'rlinf/models/embodiment/pi0_fast/**'
               - 'rlinf/models/diffusion/**'
               - 'rlinf/algorithms/diffusion/**'
@@ -723,7 +722,6 @@ jobs:
               - 'tests/e2e_tests/sft/*dreamzero*'
             sft_openpi: &sft_openpi
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/ops/**'
               - 'rlinf/data/datasets/openpi/**'
               - 'requirements/embodied/models/openpi.txt'
               - 'examples/sft/config/*openpi*'
@@ -781,7 +779,6 @@ jobs:
               - 'rlinf/models/embodiment/base_policy.py'
               - 'rlinf/models/embodiment/modules/**'
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/ops/**'
               - 'rlinf/models/embodiment/openpi_cfg/**'
               - 'rlinf/models/embodiment/value_model/**'
               - 'requirements/embodied/models/openpi.txt'
@@ -854,7 +851,6 @@ jobs:
               - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/ops/**'
               - 'rlinf/models/embodiment/openwam/**'
               - 'rlinf/models/embodiment/supermimic/**'
               - 'rlinf/models/embodiment/openvla/**'

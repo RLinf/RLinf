@@ -31,6 +31,34 @@ def _is_sm80_or_newer(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] >= 8
 
 
+def validate_batch_invariant_support(
+    device: torch.device | int | None = None,
+) -> None:
+    """Validate Triton and NVIDIA SM80+ CUDA prerequisites at model startup."""
+    if triton is None:
+        raise ImportError("batch_invariant_ops requires PyTorch 2.6+ and Triton.")
+    if torch.version.cuda is None or not torch.cuda.is_available():
+        raise ValueError(
+            "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer CUDA GPU."
+        )
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            raise ValueError(
+                "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer CUDA GPU."
+            )
+        device_index = (
+            torch.cuda.current_device() if device.index is None else device.index
+        )
+    elif isinstance(device, int):
+        device_index = device
+    else:
+        device_index = torch.cuda.current_device()
+    if not _is_sm80_or_newer(device_index):
+        raise ValueError(
+            "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer GPU."
+        )
+
+
 def _select_tile_config(
     n: int, k: int, dtype: torch.dtype
 ) -> tuple[int, int, int, int, int]:
@@ -113,23 +141,24 @@ if triton is not None:
             n, k, inputs.dtype
         )
         grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
-        wrap_triton(_linear_kernel)[grid](
-            inputs.contiguous(),
-            weight,
-            bias.contiguous() if bias is not None else None,
-            output,
-            m,
-            n,
-            k,
-            weight.stride(0),
-            weight.stride(1),
-            block_m,
-            block_n,
-            block_k,
-            8,
-            num_warps=num_warps,
-            num_stages=num_stages,
-        )
+        with torch.cuda.device(inputs.device):
+            wrap_triton(_linear_kernel)[grid](
+                inputs.contiguous(),
+                weight,
+                bias.contiguous() if bias is not None else None,
+                output,
+                m,
+                n,
+                k,
+                weight.stride(0),
+                weight.stride(1),
+                block_m,
+                block_n,
+                block_k,
+                8,
+                num_warps=num_warps,
+                num_stages=num_stages,
+            )
         return output
 
     def _setup_context(ctx, inputs, output):
@@ -209,6 +238,22 @@ def batch_invariant_linear(
     return _linear(inputs, weight, bias)
 
 
+def batch_invariant_patch_embedding(
+    image: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """Project non-overlapping NCHW image patches with no padding."""
+    _, in_channels, patch_h, patch_w = weight.shape
+    patches = image.unfold(2, patch_h, patch_h).unfold(3, patch_w, patch_w)
+    batch, _, rows, cols, _, _ = patches.shape
+    patches = patches.permute(0, 2, 3, 1, 4, 5).reshape(
+        batch, rows, cols, in_channels * patch_h * patch_w
+    )
+    tokens = batch_invariant_linear(patches, weight.flatten(1), bias)
+    return tokens.permute(0, 3, 1, 2)
+
+
 class BatchInvariantLinear(nn.Linear):
     """Linear layer with a batch-invariant forward pass on NVIDIA GPUs."""
 
@@ -232,3 +277,12 @@ def replace_linear_modules(module: nn.Module) -> nn.Module:
         if child is not None:
             module._modules[name] = replace_linear_modules(child)
     return module
+
+
+__all__ = [
+    "BatchInvariantLinear",
+    "batch_invariant_linear",
+    "batch_invariant_patch_embedding",
+    "replace_linear_modules",
+    "validate_batch_invariant_support",
+]

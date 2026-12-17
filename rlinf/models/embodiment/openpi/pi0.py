@@ -171,7 +171,7 @@ class Pi0(model.BaseModel):
 
         self._init_weights()
         if config.batch_invariant_ops:
-            from rlinf.models.ops.batch_invariant import (
+            from rlinf.models.embodiment.openpi.modules.batch_invariant import (
                 batch_invariant_linear,
                 batch_invariant_patch_embedding,
                 replace_linear_modules,

@@ -381,9 +381,10 @@ actor
        :doc:`../examples/embodied/pi0`.
    * - ``actor.model.openpi.siglip_mha_fast_path``
      - Whether OpenPI's SigLIP ``nn.MultiheadAttention`` blocks may use
-       PyTorch's inference-only fast path (default ``true``). Set to ``false``
-       to keep rollout/eval attention numerically aligned with actor training.
-       See :doc:`../examples/embodied/pi0`.
+       PyTorch's inference-only fast path. Defaults to ``null`` (automatically
+       ``false`` when ``batch_invariant_ops`` is ``true``, otherwise ``true``);
+       set ``true`` or ``false`` explicitly to override. See
+       :doc:`../examples/embodied/pi0`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``
