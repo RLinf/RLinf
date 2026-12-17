@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Optional
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_profiling_config(AcceleratorType.MUSA_GPU)
@@ -149,7 +149,7 @@ class MUSAGPUManager(AcceleratorManager):
         return "musa"
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         from torch.distributed import ProcessGroupMCCL
 

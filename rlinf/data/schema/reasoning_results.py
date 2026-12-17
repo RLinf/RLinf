@@ -15,7 +15,7 @@
 """Reasoning rollout result structures and post-processing helpers."""
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 import torch
 from omegaconf import DictConfig
@@ -964,10 +964,20 @@ class DynamicRolloutResult:
     # extra fields used in training for custom process
     extra_fields_train: dict[str, list] = field(default_factory=dict)
 
+    # Optional per-sequence fields used by merged multi-turn and multimodal
+    # episodes assembled on the SessionServer read side.
+    response_mask: Optional[list[list[bool]]] = None
+    multi_modal_inputs: Optional[list[Optional[dict[str, Any]]]] = None
+
     # extra fields used in reward / eval. not used in training
     extra_fields_turn: Optional[dict] = None  # [num_sequence]
     extra_fields_traj: Optional[dict] = None  # [group_size]
     extra_fields_group: Optional[dict] = None  # [1]
+
+    # Optional per-response-token top-K candidate ids/log-probs from rollout sampler
+    # for off-policy score centering: [num_sequence][num_response_tokens][K].
+    rollout_topk_ids: Optional[list[list[list[int]]]] = None
+    rollout_topk_logprobs: Optional[list[list[list[float]]]] = None
 
     def group_metadata(self) -> GroupMetadata:
         """Summarize this group for routing and filtering decisions.
@@ -1005,9 +1015,13 @@ class DynamicRolloutResult:
                 torch.as_tensor(ids, dtype=torch.long) for ids in self.input_ids
             ],
             "attention_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
-            "response_mask": [
-                torch.arange(n) >= p for n, p in zip(lengths, self.prompt_lengths)
-            ],
+            "response_mask": (
+                [torch.as_tensor(mask, dtype=torch.bool) for mask in self.response_mask]
+                if self.response_mask is not None
+                else [
+                    torch.arange(n) >= p for n, p in zip(lengths, self.prompt_lengths)
+                ]
+            ),
             "position_ids": [torch.arange(n) for n in lengths],
             "prompt_lengths": torch.tensor(self.prompt_lengths, dtype=torch.int32),
             "response_lengths": torch.tensor(self.response_lengths, dtype=torch.int32),
@@ -1028,6 +1042,28 @@ class DynamicRolloutResult:
                 torch.cat((torch.zeros(p), torch.as_tensor(row, dtype=torch.float32)))
                 for p, row in zip(self.prompt_lengths, self.rollout_logprobs)
             ]
+        if self.rollout_topk_ids is not None:
+            k_ids = next((len(tok) for row in self.rollout_topk_ids for tok in row), 0)
+            batch["rollout_topk_ids"] = [
+                torch.as_tensor(row, dtype=torch.long)
+                if len(row) > 0
+                else torch.zeros((0, k_ids), dtype=torch.long)
+                for row in self.rollout_topk_ids
+            ]
+        if self.rollout_topk_logprobs is not None:
+            k_lps = next(
+                (len(tok) for row in self.rollout_topk_logprobs for tok in row), 0
+            )
+            batch["rollout_topk_logprobs"] = [
+                torch.as_tensor(row, dtype=torch.float32)
+                if len(row) > 0
+                else torch.zeros((0, k_lps), dtype=torch.float32)
+                for row in self.rollout_topk_logprobs
+            ]
+        if self.multi_modal_inputs is not None and any(
+            item is not None for item in self.multi_modal_inputs
+        ):
+            batch["multi_modal_inputs"] = list(self.multi_modal_inputs)
         for key in (
             "recomputed_logprobs",
             "ref_logprobs",
@@ -1050,10 +1086,16 @@ class DynamicRolloutResult:
         result = {}
         for key, value in batch.items():
             if isinstance(value, list) and value and torch.is_tensor(value[0]):
-                padded = batch_pad_to_fixed_len(
-                    value, seq_length, pad_token if key == "input_ids" else 0
-                )
-                result[key] = padded.to(device)
+                if key not in (
+                    "rollout_topk_ids",
+                    "rollout_topk_logprobs",
+                ) and all(item.ndim == 1 for item in value):
+                    padded = batch_pad_to_fixed_len(
+                        value, seq_length, pad_token if key == "input_ids" else 0
+                    )
+                    result[key] = padded.to(device)
+                else:
+                    result[key] = [item.to(device) for item in value]
             elif torch.is_tensor(value):
                 result[key] = value.to(device)
             else:
@@ -1108,23 +1150,47 @@ class DynamicRolloutResult:
                 "group_size must be provided when adjust_traj_indices is True"
             )
 
-        for key in batches[0].keys():
+        has_mm = any(
+            "multi_modal_inputs" in batch
+            and any(item is not None for item in batch["multi_modal_inputs"])
+            for batch in batches
+        )
+        all_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for batch in batches:
+            for key in batch.keys():
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    all_keys.append(key)
+
+        for key in all_keys:
+            if key == "multi_modal_inputs":
+                if has_mm:
+                    merged_mm: list[Optional[dict[str, Any]]] = []
+                    for batch in batches:
+                        if "multi_modal_inputs" in batch:
+                            merged_mm.extend(batch["multi_modal_inputs"])
+                        else:
+                            merged_mm.extend([None] * len(batch["input_ids"]))
+                    merged_batch[key] = merged_mm
+                continue
+            sample_val = next(batch[key] for batch in batches if key in batch)
             if key == "idx_to_traj" and adjust_traj_indices:
                 # Special handling for idx_to_traj: adjust with trajectory offset
                 merged_batch[key] = []
                 for i, batch in enumerate(batches):
                     merged_batch[key].extend([j + i * group_size for j in batch[key]])
-            elif torch.is_tensor(batches[0][key]):
+            elif torch.is_tensor(sample_val):
                 merged_batch[key] = torch.cat([batch[key] for batch in batches], dim=0)
-            elif isinstance(batches[0][key], list):
+            elif isinstance(sample_val, list):
                 merged_batch[key] = []
                 for batch in batches:
                     merged_batch[key].extend(batch[key])
-            elif isinstance(batches[0][key], (int, float)):
+            elif isinstance(sample_val, (int, float)):
                 # Sum scalar values (e.g., num_valid_planner_turns, num_valid_worker_turns)
                 merged_batch[key] = sum(batch[key] for batch in batches)
             else:
-                raise ValueError(f"Unsupported batch key type: {type(batches[0][key])}")
+                raise ValueError(f"Unsupported batch key type: {type(sample_val)}")
 
         if return_num_sequence_per_group:
             return merged_batch, num_sequence_per_group
@@ -1148,6 +1214,12 @@ class DynamicRolloutResult:
         Returns:
             Packed batch with updated tensors and `idx_to_traj` mapping.
         """
+
+        if "multi_modal_inputs" in batch:
+            # Packing folds per-turn sequences into one sequence, which does not
+            # apply to batches carrying per-sequence multimodal inputs (already
+            # pre-merged at assembly when SessionServer handles them).
+            return batch
 
         # calculate pack map
         traj_to_idx = {}
@@ -1186,9 +1258,13 @@ class DynamicRolloutResult:
                         passed_as_suffix.add(right)
                         break
 
+        if not pack_map:
+            return batch
+
         num_sequence = len(batch["idx_to_traj"])
         new_idx_to_traj = []
         split_params: dict[str, Union[torch.Tensor, list]] = {}
+        topk_keys = {"rollout_topk_ids", "rollout_topk_logprobs"}
         tensor_keys = [
             "input_ids",
             "attention_mask",
@@ -1200,6 +1276,8 @@ class DynamicRolloutResult:
             "recomputed_logprobs",
             "rollout_logprobs",
             "ref_logprobs",
+            "rollout_topk_ids",
+            "rollout_topk_logprobs",
             "rewards",
             "advantages",
             "values",
@@ -1224,7 +1302,9 @@ class DynamicRolloutResult:
             "idx_to_traj",
         ]
         for k, v in batch.items():
-            if k in tensor_keys:
+            if k in topk_keys:
+                split_params[k] = [row.clone() for row in v]
+            elif k in tensor_keys:
                 split_params[k] = (
                     [row.clone().unsqueeze(0) for row in v]
                     if k in token_keys
@@ -1293,6 +1373,48 @@ class DynamicRolloutResult:
                 ]
                 split_params["loss_scales"][suffix] = torch.stack(value).sum(dim=0)
 
+            # Fold per-response-token top-K heads across disjoint packed turns in
+            # ascending absolute token position order so they stay aligned with the
+            # merged response_mask.
+            for key in ("rollout_topk_ids", "rollout_topk_logprobs"):
+                if key not in split_params:
+                    continue
+                turn_positions = [
+                    split_params["response_mask"][idx]
+                    .squeeze(0)
+                    .nonzero(as_tuple=False)
+                    .flatten()
+                    for idx in idxes
+                ]
+                all_pos = torch.cat(turn_positions)
+                turn_heads = [split_params[key][idx] for idx in idxes]
+                non_empty_heads = [h for h in turn_heads if h.shape[0] > 0]
+                if non_empty_heads:
+                    all_heads = torch.cat(non_empty_heads, dim=0)
+                    if all_heads.shape[0] != all_pos.numel():
+                        raise ValueError(
+                            f"Score centering {key} count ({all_heads.shape[0]}) "
+                            "does not match merged response_mask count "
+                            f"({all_pos.numel()})."
+                        )
+                    all_heads = all_heads[torch.argsort(all_pos)]
+                else:
+                    if all_pos.numel() != 0:
+                        raise ValueError(
+                            f"Score centering {key} is empty while merged "
+                            f"response_mask has {all_pos.numel()} tokens."
+                        )
+                    trailing_shape = next(
+                        (
+                            h.shape[1:]
+                            for h in turn_heads
+                            if h.ndim > 1 and all(d > 0 for d in h.shape[1:])
+                        ),
+                        (0,),
+                    )
+                    all_heads = turn_heads[0].new_zeros((0, *trailing_shape))
+                split_params[key][suffix] = all_heads
+
             response_mask = [split_params["response_mask"][idx] for idx in idxes]
             split_params["response_mask"][suffix] = (
                 torch.stack(response_mask).sum(dim=0).bool()
@@ -1321,11 +1443,14 @@ class DynamicRolloutResult:
         packed_batch = {}
         for k, v in pack_params.items():
             assert k in tensor_keys, k
-            packed_batch[k] = (
-                [row.squeeze(0) for row in v]
-                if k in token_keys
-                else torch.cat(v, dim=0)
-            )
+            if k in topk_keys:
+                packed_batch[k] = v
+            else:
+                packed_batch[k] = (
+                    [row.squeeze(0) for row in v]
+                    if k in token_keys
+                    else torch.cat(v, dim=0)
+                )
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
@@ -1361,6 +1486,25 @@ class DynamicRolloutResult:
         return version_start, version_end
 
     @staticmethod
+    def _merge_optional_topk_field(
+        rollout_results: list["DynamicRolloutResult"],
+        field_name: str,
+    ) -> Optional[list]:
+        """Validate and concatenate an optional top-K list field across results."""
+        has_field = [getattr(res, field_name) is not None for res in rollout_results]
+        if not any(has_field):
+            return None
+        if not all(has_field):
+            raise ValueError(
+                "Cannot merge rollout results that mix results with and "
+                f"without {field_name}."
+            )
+        merged_vals: list = []
+        for res in rollout_results:
+            merged_vals.extend(getattr(res, field_name))
+        return merged_vals
+
+    @staticmethod
     def merge_result_list(
         rollout_results: list["DynamicRolloutResult"],
     ) -> "DynamicRolloutResult":
@@ -1381,13 +1525,29 @@ class DynamicRolloutResult:
         version_start, version_end = DynamicRolloutResult._merge_version_fields(
             rollout_results
         )
+        rollout_topk_ids = DynamicRolloutResult._merge_optional_topk_field(
+            rollout_results, "rollout_topk_ids"
+        )
+        rollout_topk_logprobs = DynamicRolloutResult._merge_optional_topk_field(
+            rollout_results, "rollout_topk_logprobs"
+        )
 
+        has_response_mask = any(
+            res.response_mask is not None for res in rollout_results
+        )
+        has_mm = any(
+            res.multi_modal_inputs is not None
+            and any(item is not None for item in res.multi_modal_inputs)
+            for res in rollout_results
+        )
         merged_result = DynamicRolloutResult(
             num_sequence=sum(res.num_sequence for res in rollout_results),
             group_size=rollout_results[0].group_size,
             idx_to_traj=[],
             input_ids=[],
             rollout_logprobs=None,
+            rollout_topk_ids=rollout_topk_ids,
+            rollout_topk_logprobs=rollout_topk_logprobs,
             prompt_lengths=[],
             response_lengths=[],
             is_end=[],
@@ -1396,6 +1556,8 @@ class DynamicRolloutResult:
             extra_fields_train=dict.fromkeys(
                 rollout_results[0].extra_fields_train.keys()
             ),
+            response_mask=[] if has_response_mask else None,
+            multi_modal_inputs=[] if has_mm else None,
         )
 
         for res in rollout_results:
@@ -1409,6 +1571,21 @@ class DynamicRolloutResult:
                 merged_result.rollout_logprobs = (
                     merged_result.rollout_logprobs or []
                 ) + list(res.rollout_logprobs)
+            if has_response_mask:
+                assert merged_result.response_mask is not None
+                if res.response_mask is not None:
+                    merged_result.response_mask.extend(res.response_mask)
+                else:
+                    merged_result.response_mask.extend(
+                        [False] * p + [True] * (len(ids) - p)
+                        for ids, p in zip(res.input_ids, res.prompt_lengths)
+                    )
+            if has_mm:
+                assert merged_result.multi_modal_inputs is not None
+                if res.multi_modal_inputs is not None:
+                    merged_result.multi_modal_inputs.extend(res.multi_modal_inputs)
+                else:
+                    merged_result.multi_modal_inputs.extend([None] * res.num_sequence)
 
             # Merge tensor fields (size: num_sequence)
             for key in ("recomputed_logprobs", "ref_logprobs"):
@@ -1421,7 +1598,7 @@ class DynamicRolloutResult:
             if res.rewards is not None:
                 if isinstance(res.rewards, list):
                     merged_result.rewards = merge_list(
-                        merged_result.rewards, res.rewards
+                        merged_result.rewards, list(res.rewards)
                     )
                 elif isinstance(res.rewards, torch.Tensor):
                     merged_result.rewards = merge_tensor(
@@ -1515,6 +1692,14 @@ class DynamicRolloutResult:
             if rollout_result.ref_logprobs is not None:
                 split_ref_logprobs = rollout_result.ref_logprobs[start_idx:end_idx]
 
+            split_mm = (
+                rollout_result.multi_modal_inputs[start_idx:end_idx]
+                if rollout_result.multi_modal_inputs is not None
+                else None
+            )
+            if split_mm is not None and not any(item is not None for item in split_mm):
+                split_mm = None
+
             # construct the split DynamicRolloutResult
             split_result = DynamicRolloutResult(
                 num_sequence=split_size,
@@ -1540,6 +1725,18 @@ class DynamicRolloutResult:
                 if rollout_result.returns is not None
                 else None,
                 extra_fields_train=split_extra_fields_train,
+                rollout_topk_ids=rollout_result.rollout_topk_ids[start_idx:end_idx]
+                if rollout_result.rollout_topk_ids is not None
+                else None,
+                rollout_topk_logprobs=rollout_result.rollout_topk_logprobs[
+                    start_idx:end_idx
+                ]
+                if rollout_result.rollout_topk_logprobs is not None
+                else None,
+                response_mask=rollout_result.response_mask[start_idx:end_idx]
+                if rollout_result.response_mask is not None
+                else None,
+                multi_modal_inputs=split_mm,
             )
 
             split_results.append(split_result)
