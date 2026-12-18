@@ -4583,6 +4583,90 @@ def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     assert actor_to_sglang_key("omni.net_ema.language_model.weight") is None
 
 
+def test_pi05_sglang_libero_action_endpoint(tmp_path, monkeypatch):
+    import base64
+    import io
+    import json
+
+    from PIL import Image
+
+    sentencepiece = pytest.importorskip("sentencepiece")
+    from rlinf.models.embodiment.sglang_adapter import (
+        RequestContext,
+        get_sglang_adapter_cls,
+    )
+
+    def encode(prompt, *, add_bos=False):
+        assert (prompt, add_bos) in (("pick the bowl", True), ("\n", False))
+        return [2, 42] if add_bos else [108]
+
+    monkeypatch.setattr(
+        sentencepiece,
+        "SentencePieceProcessor",
+        lambda *, model_file: SimpleNamespace(encode=encode),
+    )
+    stats_dir = tmp_path / "physical-intelligence" / "libero"
+    stats_dir.mkdir(parents=True)
+    stats = {
+        "mean": [1.0] * 32,
+        "std": [1.0] * 32,
+        "q01": [0.0] * 32,
+        "q99": [2.0] * 32,
+    }
+    (stats_dir / "norm_stats.json").write_text(
+        json.dumps({"norm_stats": {"state": stats, "actions": stats}})
+    )
+    model = OmegaConf.load(
+        Path(__file__).resolve().parents[2]
+        / "examples/embodiment/config/model/pi0_5.yaml"
+    )
+    model.model_path = str(tmp_path)
+    model.openpi_data = {"tokenizer_path": str(tmp_path / "tokenizer.model")}
+    model.num_action_chunks = 5
+    model.openpi.action_horizon = 10
+    cfg = OmegaConf.create(
+        {"env": {"eval": {"env_type": "libero"}}, "rollout": {"model": model}}
+    )
+    adapter = get_sglang_adapter_cls("openpi")(cfg, rank=0)
+    endpoint = adapter.endpoint_spec("eval")
+    assert endpoint.path == "/v1/actions/generations"
+    assert endpoint.request_msgpack and not endpoint.response_msgpack
+    with pytest.raises(ValueError, match="training rollout"):
+        adapter.endpoint_spec("train")
+    assert adapter.request_groups({"task_descriptions": ["pick", "place"]}) == [
+        [0],
+        [1],
+    ]
+    env_obs = _phyai_env_obs(batch_size=1)
+    env_obs["task_descriptions"] = [" pick_the\nbowl "]
+    context = adapter.prepare_request_context(env_obs, RequestContext(mode="eval"))
+    request, state = adapter.encode_request(env_obs, "eval", context)
+    obs = request["input"]["observation"]
+    assert request["input"]["task"] == " pick_the\nbowl "
+    assert obs["camera_order"] == list(IMAGE_KEYS)
+    assert obs["image_masks"] == dict(zip(IMAGE_KEYS, [True, True, False]))
+    for camera, key in zip(IMAGE_KEYS[:2], ("main_images", "wrist_images")):
+        pixels = Image.open(
+            io.BytesIO(base64.b64decode(obs["images"][camera]["b64_json"]))
+        )
+        np.testing.assert_array_equal(np.asarray(pixels), env_obs[key][0].numpy())
+    assert len(obs["state"]) == 8 and obs["state"][0] == pytest.approx(-1)
+    assert obs["tokens"] == [2, 42, 108] + [0] * 197
+    assert obs["token_masks"] == [True] * 3 + [False] * 197
+    assert state.shape == (1, 32)
+    for width in (7, 32):
+        values = torch.zeros(10, width)
+        values[:, 6] = 1
+        actions, _ = adapter.decode_response(
+            {"data": [{"action": {"values": values}}]}, state, "eval"
+        )
+        assert actions.shape == (1, 5, 7)
+        torch.testing.assert_close(actions[0, :, :6], torch.ones(5, 6))
+        torch.testing.assert_close(actions[0, :, 6], torch.full((5,), 2.0))
+    with pytest.raises(ValueError, match="shape"):
+        adapter.decode_response({"data": [{"action": {"values": [[0.0] * 7]}}]}, state)
+
+
 def _cosmos3_sglang_cfg(batching_max_size=None):
     server = (
         {} if batching_max_size is None else {"batching_max_size": batching_max_size}

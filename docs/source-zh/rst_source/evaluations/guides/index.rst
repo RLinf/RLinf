@@ -63,7 +63,7 @@
 SGLang 服务评测
 ---------------
 
-面向通过 RLinf SGLang 具身后端在 LIBERO 上部署的世界动作模型：
+使用 RLinf 的 SGLang 具身后端在 LIBERO 上评测模型。
 
 .. grid:: 1 2 2 2
    :gutter: 2
@@ -79,6 +79,12 @@ SGLang 服务评测
       :link-type: doc
 
       使用 SGLang 后端在 LIBERO-Spatial 上评测 DreamZero WAN2.2-5B。
+
+   .. grid-item-card:: OpenPI π₀.₅（SGLang）
+      :link: openpi_sglang
+      :link-type: doc
+
+      在 LIBERO-10 上用 SGLang 评测 OpenPI π₀.₅。
 
 .. note::
 
@@ -99,3 +105,4 @@ SGLang 服务评测
    SuperMimic <supermimic>
    Cosmos3（SGLang） <cosmos3_sglang>
    DreamZero（SGLang） <dreamzero_sglang>
+   OpenPI π₀.₅ (SGLang) <openpi_sglang>

@@ -96,7 +96,7 @@ The matrix below covers benchmarks with ready-to-run configs under ``evaluations
 SGLang Serving Guides
 ---------------------
 
-Dedicated guides for world-action models served through RLinf's SGLang embodied backend on LIBERO:
+These guides show how to use RLinf's SGLang embodied server for LIBERO evaluations.
 
 .. list-table::
    :header-rows: 1
@@ -114,6 +114,10 @@ Dedicated guides for world-action models served through RLinf's SGLang embodied 
      - LIBERO-Spatial (SGLang rollout backend)
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
      - :doc:`DreamZero SFT <../examples/embodied/sft_dreamzero>`
+   * - :doc:`OpenPI π₀.₅ (SGLang) <guides/openpi_sglang>`
+     - LIBERO-10 (Long)
+     - ``libero/libero_10_openpi_pi05_eval_sglang.yaml``
+     - :doc:`OpenPI SFT <../examples/embodied/sft_openpi>`
 
 .. note::
 

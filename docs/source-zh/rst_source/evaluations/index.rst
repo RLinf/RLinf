@@ -96,7 +96,7 @@ RLinf 提供统一的具身智能评测入口，支持在仿真或真机环境�
 SGLang 服务评测指南
 -------------------
 
-面向通过 RLinf SGLang 具身推理服务在 LIBERO 上评测的世界动作模型：
+这些指南介绍如何用 RLinf 的 SGLang 具身推理服务在 LIBERO 上运行评测。
 
 .. list-table::
    :header-rows: 1
@@ -114,6 +114,10 @@ SGLang 服务评测指南
      - LIBERO-Spatial（SGLang rollout 后端）
      - ``libero/libero_spatial_dreamzero_eval_sglang.yaml``
      - :doc:`DreamZero SFT <../examples/embodied/sft_dreamzero>`
+   * - :doc:`OpenPI π₀.₅（SGLang） <guides/openpi_sglang>`
+     - LIBERO-10（Long）
+     - ``libero/libero_10_openpi_pi05_eval_sglang.yaml``
+     - :doc:`OpenPI SFT <../examples/embodied/sft_openpi>`
 
 .. note::
 
