@@ -350,7 +350,7 @@ class NcclWteSender:
         }
 
         deadline = time.monotonic() + self.timeout
-        payloads = [{"update_info": update_info}] * len(clients)
+        payloads = [client.weight_update_payload(update_info) for client in clients]
         with _receiver_posts(clients, "/update_weights", payloads, deadline) as futs:
             stream = torch.cuda.current_stream(self.device_index)
             stream_ptr = ctypes.c_void_p(stream.cuda_stream)

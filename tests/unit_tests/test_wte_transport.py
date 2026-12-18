@@ -64,16 +64,23 @@ def test_encode_safetensors_b64_roundtrip() -> None:
     assert torch.equal(recovered["lora_B"], tensors["lora_B"])
 
 
-def test_wte_http_client_full_lifecycle_and_abort_on_error() -> None:
-    cli = WteHttpClient("http://127.0.0.1:8200")
+@pytest.mark.parametrize("receiver", ["omni", "legacy_omni", "vllm"])
+def test_wte_http_client_full_lifecycle_and_abort_on_error(receiver) -> None:
+    cli = WteHttpClient("http://127.0.0.1:8200", timeout=2.0)
     calls: list[tuple[str, dict]] = []
+    status = {"weight_version": "6"}
 
     def fake_post(url: str, json: dict | None = None, timeout: float | None = None):
         path = url.replace("http://127.0.0.1:8200", "")
         calls.append((path, json or {}))
+        if path == "/start_weight_update" and receiver != "vllm":
+            if receiver == "omni":
+                status["active_update_id"] = json["update_id"]
+            return _mock_json_response({"update_id": json["update_id"]})
         return _mock_json_response({"ok": True, "path": path})
 
     cli._session.post = fake_post  # type: ignore[method-assign]
+    cli._session.get = MagicMock(return_value=_mock_json_response(status))
 
     with patch(
         "rlinf.workers.rollout.wte_http_client._encode_cuda_ipc_handles",
@@ -87,16 +94,31 @@ def test_wte_http_client_full_lifecycle_and_abort_on_error() -> None:
             [],
         ),
     ):
-        res = cli.sync_full_weights_ipc({"w": torch.zeros(2)}, weight_version="7")
+        res = cli.sync_full_weights_ipc(
+            {"w": torch.zeros(2), "b": torch.ones(2)}, weight_version="7", chunk_size=1
+        )
     assert res["ok"] is True
     assert [c[0] for c in calls] == [
         "/init_weight_transfer_engine",
         "/start_weight_update",
         "/update_weights",
+        "/update_weights",
         "/finish_weight_update",
     ]
     assert calls[1][1]["weight_version"] == "7"
-    assert calls[3][1]["weight_version"] == "7"
+    update_id = calls[1][1]["update_id"]
+    if receiver == "vllm":
+        cli._session.get.assert_not_called()
+    else:
+        cli._session.get.assert_called_once_with(
+            f"{cli.base_url}/get_weight_version", timeout=2.0
+        )
+    for _, body in calls[2:4]:
+        if receiver == "omni":
+            assert body["update_info"]["update_id"] == update_id
+        else:
+            assert "update_id" not in body["update_info"]
+    assert calls[4][1] == {"weight_version": "7", "update_id": update_id}
 
     # Abort path when /update_weights fails
     calls.clear()
@@ -157,13 +179,18 @@ def test_unsupported_abort_never_commits_partial_weights():
 def test_wte_http_client_lora_http() -> None:
     cli = WteHttpClient("http://127.0.0.1:8200")
     calls: list[tuple[str, dict]] = []
+    status = {"weight_version": "v1"}
 
     def fake_post(url: str, json: dict | None = None, timeout: float | None = None):
         path = url.replace("http://127.0.0.1:8200", "")
         calls.append((path, json or {}))
+        if path == "/start_weight_update":
+            status["active_update_id"] = json["update_id"]
+            return _mock_json_response({"update_id": json["update_id"]})
         return _mock_json_response({"status": "ok"})
 
     cli._session.post = fake_post  # type: ignore[method-assign]
+    cli._session.get = MagicMock(return_value=_mock_json_response(status))
 
     specs = [{"lora_name": "task_a", "lora_int_id": 1, "lora_rank": 8}]
     tensors = {"task_a": {"q_proj.lora_A.weight": torch.ones(2, 2)}}
@@ -174,22 +201,28 @@ def test_wte_http_client_lora_http() -> None:
     assert calls[0][0] == "/start_weight_update"
     assert calls[0][1]["lora_adapter"]["lora_name"] == "task_a"
     assert "safetensors_b64" in calls[1][1]["update_info"]
+    assert calls[1][1]["update_info"]["update_id"] == calls[0][1]["update_id"]
     assert calls[2][1]["reset_prefix_cache"] is True
 
 
 def test_ipc_lora_initializes_before_start_and_aborts_failed_transfer():
     client = WteHttpClient("http://receiver")
     paths = []
+    status = {"weight_version": "0"}
 
     def post(url, **kwargs):
         path = url.removeprefix(client.base_url)
         paths.append(path)
+        if path == "/start_weight_update":
+            status["active_update_id"] = kwargs["json"]["update_id"]
+            return _mock_json_response({"update_id": kwargs["json"]["update_id"]})
         if path == "/update_weights":
             raise requests.HTTPError("injected transfer failure")
         return _mock_json_response({})
 
     with (
-        patch.object(client._session, "post", side_effect=post),
+        patch.object(client._session, "post", side_effect=post) as send,
+        patch.object(client._session, "get", return_value=_mock_json_response(status)),
         patch(
             "rlinf.workers.rollout.wte_http_client._encode_cuda_ipc_handles",
             return_value=({}, []),
@@ -207,6 +240,130 @@ def test_ipc_lora_initializes_before_start_and_aborts_failed_transfer():
         "/update_weights",
         "/abort_weight_update",
     ]
+    _, start, chunk, abort = [call.kwargs["json"] for call in send.call_args_list]
+    assert chunk["update_info"]["update_id"] == start["update_id"] == abort["update_id"]
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_named_update_followed_by_anonymous_update(abort):
+    client = WteHttpClient("http://receiver")
+    status = {"weight_version": "0", "active_update_id": "first"}
+    with (
+        patch.object(client._session, "post") as send,
+        patch.object(
+            client._session, "get", return_value=_mock_json_response(status)
+        ) as get,
+    ):
+        send.return_value = _mock_json_response({"update_id": "first"})
+        client.start_weight_update(update_id="first")
+        client.update_lora_weights_http({"w": torch.ones(1)})
+        first = send.call_args.kwargs["json"]["update_info"]
+        client.finish_weight_update(update_id="first", abort=abort)
+        send.return_value = _mock_json_response({"update_id": "__unnamed__"})
+        client.start_weight_update()
+        client.update_lora_weights_http({"w": torch.ones(1)})
+        get.assert_called_once()
+        assert "update_id" not in send.call_args.kwargs["json"]["update_info"]
+        assert first["update_id"] == "first"
+
+
+def test_retry_after_lost_finish_returns_committed_version():
+    client = WteHttpClient("http://receiver")
+    committed = {"outcome": "COMMITTED", "weight_version": "7", "update_id": "u"}
+    with (
+        patch.object(client._session, "post") as post,
+        patch.object(client._session, "get") as get,
+    ):
+        post.return_value = _mock_json_response(committed)
+        get.return_value = _mock_json_response(
+            {"weight_version": "7", "active_update_id": None}
+        )
+        assert client.start_weight_update(update_id="u") == committed
+    get.assert_not_called()
+    assert [call.args[0] for call in post.call_args_list] == [
+        f"{client.base_url}/init_weight_transfer_engine",
+        f"{client.base_url}/start_weight_update",
+    ]
+
+
+@pytest.mark.parametrize("reply", [{"update_id": "other"}, {"update_id": None}, []])
+def test_invalid_start_reply_aborts_only_the_requested_session(reply):
+    client = WteHttpClient("http://receiver")
+    with patch.object(client._session, "post") as send:
+        send.return_value = _mock_json_response(reply)
+        with pytest.raises(requests.RequestException, match="Expected"):
+            client.start_weight_update(update_id="ours")
+    assert send.call_args.args[0].endswith("/abort_weight_update")
+    assert send.call_args.kwargs["json"] == {"update_id": "ours"}
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "invalid", "http_error", "timeout"])
+def test_failed_session_check_aborts_before_sending_chunks(failure):
+    client = WteHttpClient("http://receiver")
+    with (
+        patch.object(client._session, "post") as send,
+        patch.object(client._session, "get") as get,
+    ):
+        send.return_value = _mock_json_response({"update_id": "ours"})
+        if failure == "timeout":
+            get.side_effect = requests.Timeout("status timed out")
+        elif failure == "http_error":
+            response = requests.Response()
+            response.status_code = 404
+            get.return_value = response
+        elif failure == "invalid":
+            get.return_value = _mock_json_response({})
+        else:
+            get.return_value = _mock_json_response(
+                {"weight_version": "0", "active_update_id": "other"}
+            )
+        with pytest.raises(requests.RequestException):
+            client.start_weight_update(update_id="ours")
+    assert send.call_args.args[0].endswith("/abort_weight_update")
+    assert send.call_args.kwargs["json"] == {"update_id": "ours"}
+
+
+@pytest.mark.parametrize("echo_id", [True, False], ids=["legacy_omni", "vllm"])
+def test_nccl_chunk_id_is_receiver_specific(echo_id):
+    omni = WteHttpClient("http://omni", wte_backend="nccl")
+    peer = WteHttpClient("http://peer", wte_backend="nccl")
+    clients = [omni, peer]
+    status = {"weight_version": "0", "active_update_id": "u"}
+    tensor = torch.ones(2)
+    with (
+        patch("ctypes.CDLL") as cdll,
+        patch("torch.cuda.set_device"),
+        patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
+        patch.object(torch.Tensor, "to", return_value=tensor),
+        patch.object(
+            omni._session, "post", return_value=_mock_json_response({"update_id": "u"})
+        ),
+        patch.object(omni._session, "get", return_value=_mock_json_response(status)),
+        patch.object(
+            peer._session,
+            "post",
+            return_value=_mock_json_response({"update_id": "u"} if echo_id else {}),
+        ),
+        patch.object(
+            peer._session,
+            "get",
+            return_value=_mock_json_response({"weight_version": "0"}),
+        ),
+        patch.object(omni, "post_collective", return_value={}) as send_omni,
+        patch.object(peer, "post_collective", return_value={}) as send_peer,
+    ):
+        sender = NcclWteSender()
+        sender._comm = ctypes.c_void_p(123)
+        sender._clients = tuple(clients)
+        cdll.return_value.ncclCommGetAsyncError.return_value = 0
+        cdll.return_value.ncclBroadcast.return_value = 0
+        for client in clients:
+            client._wte_initialized = True
+            client.start_weight_update(update_id="u")
+        sender.broadcast_tensors({"w": tensor}, clients)
+    info = send_peer.call_args.args[1]["update_info"]
+    assert info["names"] == ["w"] and "update_id" not in info
+    assert send_omni.call_args.args[1]["update_info"] == {**info, "update_id": "u"}
 
 
 def test_nccl_http_client_discovers_tp_size():

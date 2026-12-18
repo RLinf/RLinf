@@ -115,6 +115,7 @@ class WteHttpClient:
         self.nccl_lib_path = nccl_lib_path
         self.device_index = device_index
         self._uncertain_start: Optional[str] = None
+        self._chunk_update_id: Optional[str] = None
         self._session = requests.Session()
         self._wte_initialized = False
         self._nccl_sender: Any = None
@@ -308,26 +309,55 @@ class WteHttpClient:
             payload["update_id"] = update_id
         return self._start_update(payload)
 
+    def _resolve_chunk_update_id(
+        self, update_id: Optional[str], response: dict[str, Any]
+    ) -> Optional[str]:
+        """Check chunk ownership once per named session, before sending tensors."""
+        if not isinstance(response, dict):
+            raise requests.RequestException(
+                "Expected a JSON object from start_weight_update"
+            )
+        if update_id is None or "update_id" not in response:
+            return None
+        echoed_id = response["update_id"]
+        if echoed_id != update_id:
+            raise requests.RequestException(
+                f"Expected update_id {update_id!r}, got {echoed_id!r}"
+            )
+        if response.get("outcome") == "COMMITTED":
+            # A retry after a lost finish response returns the published version.
+            return None
+
+        # Legacy Omni echoes the ID but forwards update_info to a strict vLLM
+        # schema. Only receivers reporting an active session consume chunk IDs.
+        status = self._get("/get_weight_version", timeout=min(self.timeout, 10.0))
+        if not isinstance(status, dict) or "weight_version" not in status:
+            raise requests.RequestException("Missing weight_version in session status")
+        if "active_update_id" not in status:
+            return None
+        if status["active_update_id"] != update_id:
+            raise requests.RequestException(
+                f"Expected active_update_id {update_id!r}, got {status['active_update_id']!r}"
+            )
+        return update_id
+
     def _start_update(self, payload: dict[str, Any]) -> dict[str, Any]:
         if self._uncertain_start is not None:
             raise RuntimeError(
                 f"Start {self._uncertain_start} at {self.base_url} is unresolved. "
                 "Keep inference paused, restore the receiver, then reconnect with a new client."
             )
+        update_id = payload.get("update_id")
+        response = None
         try:
-            return self._post("/start_weight_update", payload)
+            response = self._post("/start_weight_update", payload)
+            self._chunk_update_id = self._resolve_chunk_update_id(update_id, response)
+            return response
         except requests.RequestException as exc:
-            if exc.response is not None and exc.response.status_code in {
-                400,
-                401,
-                403,
-                404,
-                405,
-                409,
-                422,
-            }:
+            # Only a rejected start can skip abort. The status request runs after start.
+            code = exc.response.status_code if exc.response is not None else None
+            if response is None and code in {400, 401, 403, 404, 405, 409, 422}:
                 raise
-            update_id = payload.get("update_id")
             if update_id is not None:
                 try:
                     self.abort_weight_update(update_id=update_id)
@@ -342,6 +372,12 @@ class WteHttpClient:
                 f"Unknown start outcome at {self.base_url}. Keep inference paused, "
                 "restore the receiver, then reconnect with a new client."
             ) from exc
+
+    def weight_update_payload(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Bind a chunk to this receiver's acknowledged session."""
+        if self._chunk_update_id is not None:
+            info = {**info, "update_id": self._chunk_update_id}
+        return {"update_info": info}
 
     def update_weights_ipc(
         self,
@@ -369,7 +405,9 @@ class WteHttpClient:
             prefixed, device_index=dev_idx
         )
         try:
-            return self._post("/update_weights", {"update_info": ipc_payload})
+            return self._post(
+                "/update_weights", self.weight_update_payload(ipc_payload)
+            )
         finally:
             del live_tensors
 
@@ -409,7 +447,7 @@ class WteHttpClient:
         info: dict[str, Any] = {"safetensors_b64": _encode_safetensors_b64(tensors)}
         if lora_name is not None:
             info["lora_name"] = lora_name
-        return self._post("/update_weights", {"update_info": info})
+        return self._post("/update_weights", self.weight_update_payload(info))
 
     def finish_weight_update(
         self,
@@ -427,11 +465,17 @@ class WteHttpClient:
             payload["reset_prefix_cache"] = reset_prefix_cache
         if update_id is not None:
             payload["update_id"] = update_id
-        return self._post("/finish_weight_update", payload)
+        response = self._post("/finish_weight_update", payload)
+        if update_id == self._chunk_update_id:
+            self._chunk_update_id = None
+        return response
 
     def abort_weight_update(self, update_id: Optional[str] = None) -> dict[str, Any]:
         payload = {"update_id": update_id} if update_id is not None else {}
-        return self._post("/abort_weight_update", payload)
+        response = self._post("/abort_weight_update", payload)
+        if update_id == self._chunk_update_id:
+            self._chunk_update_id = None
+        return response
 
     # ------------------------------------------------------------------
     # High-level sync helpers
