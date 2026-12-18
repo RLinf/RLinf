@@ -3649,6 +3649,72 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     ]
 
 
+def test_sglang_router_register_failure_unregisters_worker():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
+
+    deleted: list[str] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def _json(self, payload, status=200):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self._json({"worker_id": "worker-1"})
+
+        def do_GET(self):
+            if self.path == "/workers/worker-1":
+                self._json({"is_healthy": True, "metadata": {}})
+            else:
+                self._json({}, 404)
+
+        def do_DELETE(self):
+            if self.path == "/workers/worker-1":
+                deleted.append(self.path)
+                self._json({})
+            else:
+                self._json({}, 404)
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    router = None
+    try:
+        router = SGLangRouterWorker.__new__(SGLangRouterWorker)
+        router._proc = None
+        router._http_client = None
+        router._router_url = f"http://127.0.0.1:{server.server_port}"
+        router._registered = {}
+        router.log_info = lambda *_args, **_kwargs: None
+        router.log_warning = lambda *_args, **_kwargs: None
+
+        with pytest.raises(RuntimeError, match="without dp_size"):
+            router.register_server(
+                "http://127.0.0.1:9000", timeout=5.0, poll_interval=0.01
+            )
+
+        assert deleted == ["/workers/worker-1"]
+        assert router._registered == {}
+    finally:
+        if router is not None:
+            router.stop()
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.mark.parametrize("operation", ["release", "resume"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_embodied_offload_tracks_completed_moves_and_blocks_generation(
