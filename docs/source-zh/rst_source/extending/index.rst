@@ -22,6 +22,9 @@
    * - 适配新的 GPU / NPU 加速卡后端
      - ``AcceleratorManager`` 与 ``install.sh --platform``
      - :doc:`新增加速卡后端 <new_accelerator>`
+   * - 新增自定义 Env 或沙箱后端
+     - ``Env`` / ``VectorEnv`` / ``Sandbox`` 与 ``EnvServer``
+     - :doc:`自定义环境与沙箱 <env_server>`
    * - 接入新的物理仿真 Env
      - ``SupportedEnvType`` 与 ``get_env_cls()``
      - :doc:`仿真 Env <new_env>`

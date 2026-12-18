@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation as R
@@ -406,6 +408,7 @@ def prepare_actions(
     policy: str = "widowx_bridge",
     wm_env_type=None,
     env_cfg=None,
+    env_dir=None,
 ) -> torch.Tensor | np.ndarray:
     if isinstance(raw_chunk_actions, torch.Tensor):
         raw_chunk_actions = raw_chunk_actions.detach().cpu().contiguous()
@@ -413,7 +416,31 @@ def prepare_actions(
             raw_chunk_actions = raw_chunk_actions.float()
         raw_chunk_actions = raw_chunk_actions.numpy()
 
-    env_type = SupportedEnvType(env_type)
+    from rlinf.envs import EnvRegistry
+
+    resolved_env_dir = (
+        env_dir
+        or (env_cfg.get("dir", None) if isinstance(env_cfg, Mapping) else None)
+        or ".rlinf"
+    )
+    resolved_env_type = EnvRegistry.resolve_supported_env_type(
+        env_type, env_dir=resolved_env_dir
+    )
+    if resolved_env_type is None:
+        manifest = EnvRegistry.get(env_type, env_dir=resolved_env_dir)
+        preparer = manifest.resolve_action_preparer()
+        if preparer is not None:
+            return preparer(
+                raw_chunk_actions=raw_chunk_actions,
+                model_type=model_type,
+                num_action_chunks=num_action_chunks,
+                action_dim=action_dim,
+                action_scale=action_scale,
+                policy=policy,
+                env_cfg=env_cfg,
+            )
+        return raw_chunk_actions
+    env_type = resolved_env_type
     if env_type == SupportedEnvType.LIBERO:
         chunk_actions = prepare_actions_for_libero(
             raw_chunk_actions=raw_chunk_actions,

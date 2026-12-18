@@ -44,12 +44,6 @@ from rlinf.hybrid_engines.megatron.megatron_model_manager import (
 )
 from rlinf.hybrid_engines.megatron.utils import collect_mtp_loss
 from rlinf.scheduler import Channel, Worker
-from rlinf.scheduler.dynamic_scheduler.utils import (
-    get_scheduler_channel,
-    get_scheduler_request_queue,
-    get_scheduler_response_queue,
-    get_valid_dp_sizes,
-)
 from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
@@ -91,6 +85,12 @@ from rlinf.utils.utils import (
     cpu_dict,
     cpu_weight_swap,
     get_loss_agg_func,
+)
+from rlinf.workers.dynamic_scheduler.utils import (
+    get_scheduler_channel,
+    get_scheduler_request_queue,
+    get_scheduler_response_queue,
+    get_valid_dp_sizes,
 )
 
 try:
@@ -1518,6 +1518,24 @@ class MegatronWorker(MegatronModelManager, Worker):
 
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
+
+    def _validate_mbridge_provider(self, provider) -> None:
+        super()._validate_mbridge_provider(provider)
+        if (
+            hasattr(provider, "vision_config")
+            and self._cfg.optim.get("overlap_grad_reduce", False)
+            and (
+                not provider.freeze_vision_model
+                or not provider.freeze_vision_projection
+            )
+        ):
+            raise ValueError(
+                "Megatron-Bridge VLM training with unfrozen vision modules does not "
+                "support optim.overlap_grad_reduce=True because text-only "
+                "microbatches skip the vision tower and stall DDP grad-bucket "
+                "synchronization. Set optim.overlap_grad_reduce=False or "
+                "freeze both vision model and vision projection."
+            )
 
     def _get_response_loss_mask(
         self, batch: DynamicActorBatch

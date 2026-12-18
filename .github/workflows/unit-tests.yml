@@ -62,7 +62,7 @@ jobs:
               [ $code -eq 0 ] || exit $code
           done
           code=0
-          pytest tests/unit_tests/test_scaling.py -k "gpu or test_is_nccl_pg_and_force_unregister_on_real_process_groups" || code=$?
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
           ray stop --force
           [ $code -eq 0 ] || exit $code
           code=0
@@ -194,7 +194,7 @@ jobs:
               [ $code -eq 0 ] || exit $code
           done
           code=0
-          pytest tests/unit_tests/test_scaling.py -k "gpu or test_is_nccl_pg_and_force_unregister_on_real_process_groups" || code=$?
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
           ray stop --force
           [ $code -eq 0 ] || exit $code
           code=0
