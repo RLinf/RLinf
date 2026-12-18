@@ -188,6 +188,8 @@ actor:
     # trajectories (~150+ FP32 ViT images + 48 GatedDeltaNet layers): partial ratio=0.6
     # causes >1.2 TiB single-microbatch activations that overflow the 256 GiB pinned
     # pool into slow synchronous pageable CPU copies (~45+ min/step -> NCCL timeout).
+    # Keep gpu_limit_gb=100.0 so backward recompute spikes (+35-50 GiB) stay well
+    # under B300's 267.7 GiB usable VRAM while short LIBERO batches stay 100% on GPU.
     gradient_checkpointing_ratio: 1.0
-    activation_cpu_offload_gpu_limit_gb: 150.0
+    activation_cpu_offload_gpu_limit_gb: 100.0
     activation_cpu_offload_pinned_pool_gb: 256.0

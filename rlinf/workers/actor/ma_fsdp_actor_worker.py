@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 from typing import Any, Optional
 
 import torch
@@ -84,6 +85,32 @@ from rlinf.workers.actor.fsdp_actor_worker import (
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
 
 
+def _maybe_enable_expandable_segments() -> bool:
+    """Enable CUDA expandable segments in disaggregated actor workers to curb fragmentation.
+
+    Variable-length multimodal rollouts (4K LIBERO vs 80K 3-camera RoboDojo) can
+    otherwise trap 70+ GiB in PyTorch's caching allocator as reserved-but-unallocated
+    fragmented segments. Keeping this scoped to disaggregated actor processes avoids
+    affecting collocated CUDA IPC or SGLang's torch_memory_saver workers.
+    """
+    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get(
+        "PYTORCH_ALLOC_CONF"
+    ):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is None:
+        setter = getattr(torch.cuda.memory, "_set_allocator_settings", None)
+    if setter is None:
+        return False
+    try:
+        setter("expandable_segments:True")
+        return True
+    except Exception:
+        return False
+
+
 class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
@@ -112,7 +139,15 @@ class MAFSDPActor(FSDPActor):
         placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
+        expandable_enabled = (
+            placement.placement_mode == PlacementMode.DISAGGREGATED
+            and _maybe_enable_expandable_segments()
+        )
         super().__init__(cfg, placement, cfg_fsdp)
+        if expandable_enabled:
+            self.log_info(
+                "Enabled PyTorch CUDA allocator expandable_segments:True for disaggregated MAFSDPActor."
+            )
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
