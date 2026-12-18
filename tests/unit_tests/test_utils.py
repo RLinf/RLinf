@@ -1662,6 +1662,40 @@ class TestRewardsAllEqual:
         assert not rewards_all_equal([None, None])
 
 
+def test_down_sample_batch_masks_all_per_sequence_fields():
+    """Discarded rollouts leave no image, multimodal, or value rows behind."""
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.utils.down_sampling import down_sample_batch
+
+    result = RolloutResult(
+        num_sequence=4,
+        group_size=2,
+        prompt_lengths=[1, 1, 1, 1],
+        prompt_ids=[[1], [2], [3], [4]],
+        response_lengths=[1, 1, 1, 1],
+        response_ids=[[5], [6], [7], [8]],
+        is_end=[True, True, True, True],
+        rewards=[1.0, 0.0, 0.0, 1.0],
+        response_texts=["a", "b", "c", "d"],
+        image_data=[["img0"], ["img1"], ["img2"], ["img3"]],
+        multi_modal_inputs=[{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}],
+        advantages=[1.0, 2.0, 3.0, 4.0],
+        values=torch.tensor([1.0, 2.0, 3.0, 4.0]),
+        returns=torch.tensor([5.0, 6.0, 7.0, 8.0]),
+    )
+
+    down_sample_batch(result, {"down_sample_to_n": 1, "roc_answer_format": True})
+
+    assert result.num_sequence == 2
+    assert result.group_size == 1
+    assert result.response_texts == ["a", "d"]
+    assert result.image_data == [["img0"], ["img3"]]
+    assert result.multi_modal_inputs == [{"id": 0}, {"id": 3}]
+    assert result.advantages == [1.0, 4.0]
+    assert result.values.tolist() == [1.0, 4.0]
+    assert result.returns.tolist() == [5.0, 8.0]
+
+
 def test_pinned_offload_context_restores_after_overlapping_exits():
     from rlinf.utils.pinned_offload import pinned_offload_context
 
