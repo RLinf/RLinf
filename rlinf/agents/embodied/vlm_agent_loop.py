@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Optional
 
 from omegaconf import DictConfig, OmegaConf
@@ -56,6 +57,64 @@ try:
     from aiohttp import ClientError as _AiohttpClientError
 except ImportError:
     _AiohttpClientError = ()  # type: ignore[assignment]
+
+
+class _EpisodeTimingStats:
+    """Rolling per-env wall-clock breakdown of finished embodied episodes.
+
+    Splits each turn into LLM generation, environment step wall time and the
+    simulator-reported compute inside it; the remainder of the env step is
+    group-barrier wait (slowest sibling trajectory) plus RPC/encode overhead.
+    """
+
+    def __init__(self, log_every: int = 16) -> None:
+        self._log_every = max(1, int(log_every))
+        self._acc: dict[str, dict[str, float]] = {}
+
+    def add(
+        self,
+        env_name: str,
+        *,
+        open_s: float,
+        gen_s: float,
+        env_s: float,
+        sim_s: float,
+        turns: int,
+    ) -> Optional[str]:
+        acc = self._acc.setdefault(
+            env_name,
+            dict.fromkeys(("open_s", "gen_s", "env_s", "sim_s", "turns", "n"), 0.0),
+        )
+        acc["open_s"] += open_s
+        acc["gen_s"] += gen_s
+        acc["env_s"] += env_s
+        acc["sim_s"] += sim_s
+        acc["turns"] += turns
+        acc["n"] += 1
+        if acc["n"] < self._log_every:
+            return None
+        n, t = acc["n"], max(acc["turns"], 1.0)
+        msg = (
+            f"[episode_timing] {env_name}: episodes={int(n)} "
+            f"turns/ep={acc['turns'] / n:.1f} open/ep={acc['open_s'] / n:.1f}s "
+            f"episode={(acc['open_s'] + acc['gen_s'] + acc['env_s']) / n:.0f}s | per turn: "
+            f"gen={acc['gen_s'] / t:.2f}s env={acc['env_s'] / t:.2f}s "
+            f"sim={acc['sim_s'] / t:.2f}s "
+            f"barrier+rpc={(acc['env_s'] - acc['sim_s']) / t:.2f}s"
+        )
+        self._acc[env_name] = dict.fromkeys(acc, 0.0)
+        return msg
+
+
+def _sum_timing(timing: Any) -> float:
+    if not isinstance(timing, dict):
+        return 0.0
+    total = 0.0
+    for value in timing.values():
+        if isinstance(value, (int, float)):
+            total += float(value)
+    return total
+
 
 _TRANSIENT_GENERATE_ERRORS: tuple[type[BaseException], ...] = (
     (asyncio.TimeoutError, TimeoutError, OSError, _AiohttpClientError)
@@ -217,6 +276,9 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             if name not in endpoints and entry.get("endpoint"):
                 endpoints[name] = str(entry["endpoint"])
         env_request_timeout_s = float(agentloop_cfg.get("env_request_timeout_s", 600.0))
+        self._episode_timing = _EpisodeTimingStats(
+            int(agentloop_cfg.get("episode_timing_log_every", 16))
+        )
         self._env_router = EmbodiedEnvRouter(
             endpoints,
             timeout_s=env_request_timeout_s,
@@ -409,15 +471,19 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
         query_turns = 0
         consec_queries = 0
         format_errors = 0
+        open_s = gen_s = env_s = sim_s = 0.0
+        env_turns = 0
 
         try:
             try:
+                t_open = time.monotonic()
                 ep = await self._env_router.open_episode(
                     env_name,
                     spec,
                     group_id=int(binding.group_id),
                     group_size=self._group_size,
                 )
+                open_s = time.monotonic() - t_open
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -497,6 +563,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     )
 
                 try:
+                    t_gen = time.monotonic()
                     gen_resp = await self.session_proxy.generate_multimodal(
                         binding.group_id,
                         binding.session_id,
@@ -557,6 +624,7 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
                     ) from exc
 
                 output_ids = list(gen_resp["output_ids"])
+                gen_s += time.monotonic() - t_gen
                 finish_reason = gen_resp.get("finish_reason") or {}
                 kept_lens[turn_index] = len(output_ids)
                 remaining_budget -= len(output_ids)
@@ -675,7 +743,11 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
                 consec_queries = 0
                 try:
+                    t_env = time.monotonic()
                     step_result = await ep.step(cmd)
+                    env_s += time.monotonic() - t_env
+                    sim_s += _sum_timing(step_result.get("timing"))
+                    env_turns += 1
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -730,6 +802,22 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
 
         if not kept_lens:
             raise GroupDiscarded("embodied_episode_zero_turns")
+
+        timing_stats = getattr(self, "_episode_timing", None)
+        timing_msg = (
+            timing_stats.add(
+                env_name,
+                open_s=open_s,
+                gen_s=gen_s,
+                env_s=env_s,
+                sim_s=sim_s,
+                turns=env_turns,
+            )
+            if timing_stats is not None
+            else None
+        )
+        if timing_msg is not None:
+            self.log_info(timing_msg)
 
         gen_tokens = sum(int(v) for v in kept_lens.values())
         close_fields: dict[str, Any] = {"kept_lens": kept_lens, "is_end": is_end}

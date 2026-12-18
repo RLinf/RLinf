@@ -2354,3 +2354,104 @@ class TestTaskQuotasClosedLoop:
         assert set(buf.bucket_dataloaders.keys()) == {"libero", "robodojo"}
         assert len(buf.bucket_dataloaders["libero"].dataset) == 10
         assert len(buf.bucket_dataloaders["robodojo"].dataset) == 4
+
+
+class TestTaskQuotaMinBatchGroups:
+    """Flexible per-bucket floors let a fast bucket backfill a slow one."""
+
+    def _buffer(self):
+        cfg = _quota_cfg(
+            rollout_batch_size=8,
+            max_inflight_groups=10,
+            max_buffered_groups=30,
+            task_quotas={
+                "libero": {
+                    "batch_groups": 4,
+                    "max_inflight_groups": 4,
+                    "max_ready_groups": 6,
+                },
+                "robodojo": {
+                    "batch_groups": 4,
+                    "min_batch_groups": 2,
+                    "max_inflight_groups": 6,
+                    "max_ready_groups": 6,
+                },
+            },
+        )
+        return RolloutBuffer(cfg, _MultiBucketDataset({"libero": 40, "robodojo": 40}))
+
+    @staticmethod
+    def _fill(buf, bucket: str, group_ids: list[int]) -> None:
+        for gid in group_ids:
+            buf._task(bucket)["buffer"][gid] = (SimpleNamespace(group_id=gid), bucket)
+
+    def test_parse_min_batch_groups_bounds(self):
+        from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
+            parse_task_quotas,
+        )
+
+        quotas = parse_task_quotas(
+            {
+                "libero": {"batch_groups": 16, "max_inflight_groups": 10},
+                "robodojo": {
+                    "batch_groups": 16,
+                    "min_batch_groups": 12,
+                    "max_inflight_groups": 26,
+                    "max_ready_groups": 28,
+                },
+            },
+            rollout_batch_size=32,
+            max_inflight_groups=36,
+            max_buffered_groups=80,
+        )
+        assert quotas["libero"].batch_floor == 16
+        assert quotas["robodojo"].batch_floor == 12
+        for bad in (0, 17):
+            with pytest.raises(ValueError, match="min_batch_groups"):
+                parse_task_quotas(
+                    {
+                        "libero": {"batch_groups": 16, "max_inflight_groups": 10},
+                        "robodojo": {
+                            "batch_groups": 16,
+                            "min_batch_groups": bad,
+                            "max_inflight_groups": 26,
+                        },
+                    },
+                    rollout_batch_size=32,
+                    max_inflight_groups=36,
+                    max_buffered_groups=80,
+                )
+
+    def test_release_backfills_slow_bucket_down_to_floor(self):
+        buf = self._buffer()
+        # Below the robodojo floor -> not releasable.
+        self._fill(buf, "libero", [1, 2, 3, 4, 5, 6])
+        self._fill(buf, "robodojo", [10])
+        assert not buf.can_release()
+        # Floor reached but libero has only 6 -> 6 + 2 = 8 releasable.
+        self._fill(buf, "robodojo", [11])
+        assert buf.can_release()
+        released = buf.release_groups()
+        buckets = [entry[1] for entry in released]
+        assert len(released) == 8
+        assert buckets.count("libero") == 6 and buckets.count("robodojo") == 2
+        assert buf._task_buffered("libero") == 0
+        assert buf._task_buffered("robodojo") == 0
+
+    def test_release_prefers_target_mix_when_available(self):
+        buf = self._buffer()
+        self._fill(buf, "libero", [1, 2, 3, 4, 5])
+        self._fill(buf, "robodojo", [10, 11, 12, 13, 14])
+        released = buf.release_groups()
+        buckets = [entry[1] for entry in released]
+        assert buckets.count("libero") == 4 and buckets.count("robodojo") == 4
+        # FIFO: oldest groups go first, the newest of each bucket stays buffered.
+        assert sorted(buf._task("libero")["buffer"]) == [5]
+        assert sorted(buf._task("robodojo")["buffer"]) == [14]
+
+    def test_libero_without_floor_still_requires_full_quota(self):
+        buf = self._buffer()
+        self._fill(buf, "libero", [1, 2, 3])
+        self._fill(buf, "robodojo", [10, 11, 12, 13, 14, 15])
+        # libero keeps its default floor (= batch_groups=4).
+        assert not buf.can_release()

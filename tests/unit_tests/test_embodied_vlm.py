@@ -1350,3 +1350,32 @@ def test_robodojo_staged_dense_progress_reward_and_strict_dominance():
         assert cf_fmt["extra_fields_train"]["progress_score"] == [0.0]
 
     asyncio.run(_run())
+
+
+def test_episode_timing_stats_rolling_breakdown():
+    from rlinf.agents.embodied.vlm_agent_loop import _EpisodeTimingStats, _sum_timing
+
+    assert _sum_timing({"physx_s": 1.5, "encode_s": 0.5, "tag": "x"}) == 2.0
+    assert _sum_timing(None) == 0.0
+
+    stats = _EpisodeTimingStats(log_every=2)
+    assert (
+        stats.add("robodojo", open_s=10.0, gen_s=20.0, env_s=30.0, sim_s=10.0, turns=10)
+        is None
+    )
+    msg = stats.add(
+        "robodojo", open_s=30.0, gen_s=20.0, env_s=10.0, sim_s=10.0, turns=10
+    )
+    assert msg is not None
+    assert "episodes=2" in msg and "turns/ep=10.0" in msg and "open/ep=20.0s" in msg
+    assert "gen=2.00s" in msg and "env=2.00s" in msg and "sim=1.00s" in msg
+    assert "barrier+rpc=1.00s" in msg
+    # Window resets after logging; other envs accumulate independently.
+    assert (
+        stats.add("robodojo", open_s=1.0, gen_s=1.0, env_s=1.0, sim_s=0.0, turns=1)
+        is None
+    )
+    assert (
+        stats.add("libero", open_s=1.0, gen_s=1.0, env_s=1.0, sim_s=0.0, turns=1)
+        is None
+    )

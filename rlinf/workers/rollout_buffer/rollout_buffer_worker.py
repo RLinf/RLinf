@@ -57,6 +57,18 @@ class TaskQuota:
     batch_groups: int
     max_inflight_groups: int
     max_ready_groups: int
+    # Lowest number of groups this bucket may contribute to a step batch. When it is
+    # below ``batch_groups``, other buckets holding extra ready groups fill the gap
+    # so a slow bucket no longer stalls every step. Defaults to ``batch_groups``.
+    min_batch_groups: Optional[int] = None
+
+    @property
+    def batch_floor(self) -> int:
+        return (
+            self.batch_groups
+            if self.min_batch_groups is None
+            else self.min_batch_groups
+        )
 
 
 def parse_task_quotas(
@@ -128,10 +140,18 @@ def parse_task_quotas(
                 f"rollout_buffer.task_quotas[{name!r}].max_ready_groups ({max_ready}) "
                 f"must be >= batch_groups ({batch_groups})."
             )
+        raw_min = raw_entry.get("min_batch_groups", None)
+        min_batch = batch_groups if raw_min is None else int(raw_min)
+        if not 1 <= min_batch <= batch_groups:
+            raise ValueError(
+                f"rollout_buffer.task_quotas[{name!r}].min_batch_groups ({min_batch}) "
+                f"must be in [1, batch_groups={batch_groups}]."
+            )
         quotas[name] = TaskQuota(
             batch_groups=batch_groups,
             max_inflight_groups=bucket_inflight,
             max_ready_groups=max_ready,
+            min_batch_groups=min_batch,
         )
 
     total_batch_groups = sum(q.batch_groups for q in quotas.values())
@@ -735,12 +755,39 @@ class RolloutBuffer:
                 f"({counts})."
             )
 
+    def _plan_release_counts(self) -> Optional[dict[str, int]]:
+        """Per-bucket group counts for the next step batch, or ``None`` if not ready.
+
+        Every bucket must hold at least its ``batch_floor``. Each bucket first
+        contributes up to its ``batch_groups`` target; any shortfall is filled
+        from buckets holding extra ready groups (in configured order) so the
+        batch always has exactly ``rollout_batch_size`` groups.
+        """
+        assert self.task_quotas is not None
+        buffered = {name: self._task_buffered(name) for name in self.task_quotas}
+        if any(
+            buffered[name] < quota.batch_floor
+            for name, quota in self.task_quotas.items()
+        ):
+            return None
+        counts = {
+            name: min(buffered[name], quota.batch_groups)
+            for name, quota in self.task_quotas.items()
+        }
+        deficit = self.rollout_batch_size - sum(counts.values())
+        for name in self.task_quotas:
+            if deficit <= 0:
+                break
+            take = min(buffered[name] - counts[name], deficit)
+            counts[name] += take
+            deficit -= take
+        if deficit > 0:
+            return None
+        return counts
+
     def can_release(self) -> bool:
         if self.task_quotas is not None:
-            return all(
-                self._task_buffered(name) >= quota.batch_groups
-                for name, quota in self.task_quotas.items()
-            )
+            return self._plan_release_counts() is not None
         return self._buffered_groups() >= self.rollout_batch_size
 
     def stale_group_ids(
@@ -773,9 +820,12 @@ class RolloutBuffer:
         caller counts drops between consecutive releases.
         """
         if self.task_quotas is not None:
+            plan = self._plan_release_counts()
+            if plan is None:
+                raise RuntimeError("release_groups() called before can_release().")
             bucket_queues = {
-                name: deque(sorted(self._task(name)["buffer"])[: quota.batch_groups])
-                for name, quota in self.task_quotas.items()
+                name: deque(sorted(self._task(name)["buffer"])[: plan[name]])
+                for name in self.task_quotas
             }
             bucket_targets = {name: len(q) for name, q in bucket_queues.items()}
             bucket_emitted = dict.fromkeys(bucket_queues, 0)

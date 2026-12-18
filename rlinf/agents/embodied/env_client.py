@@ -162,6 +162,7 @@ class EmbodiedEpisodeSession:
                 "env_end_reason": info_d.get("env_end_reason"),
                 "progress_score": float(info_d.get("progress_score", 0.0)),
                 "task_score": float(info_d.get("task_score", 0.0)),
+                "timing": info_d.get("timing"),
             }
         if isinstance(raw, Mapping):
             return dict(raw)
