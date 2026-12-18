@@ -118,6 +118,7 @@ class RoboLabEnv:
         self._process = None
         self._closed = False
         self.auto_reset = bool(cfg.auto_reset)
+        self.rewards_at_chunk_end = self.auto_reset
         self.ignore_terminations = bool(cfg.ignore_terminations)
 
         if self.ignore_terminations:

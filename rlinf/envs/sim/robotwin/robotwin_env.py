@@ -94,6 +94,8 @@ def install_camera_near_plane(camera_cls: type) -> None:
 
 
 class RoboTwinEnv(gym.Env):
+    rewards_at_chunk_end = True
+
     def __init__(
         self,
         cfg,

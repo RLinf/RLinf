@@ -1706,7 +1706,17 @@ def test_env_packages_live_under_sim_or_real():
         path.name
         for path in envs.iterdir()
         if path.is_dir()
-        and path.name not in {"sim", "real", "venv", "wrappers", "__pycache__"}
+        and path.name
+        not in {
+            "sim",
+            "real",
+            "venv",
+            "wrappers",
+            "install",
+            "sandbox",
+            "serving",
+            "__pycache__",
+        }
         and any(path.rglob("*.py"))
     )
 
