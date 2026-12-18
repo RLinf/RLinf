@@ -8692,6 +8692,41 @@ def test_batch_commands_reports_whether_staged_commands_ran():
         conn.disconnect()
 
 
+def test_cancelling_inner_command_batch_preserves_outer_batch():
+    """Aborting an inner batch must leave the outer batch open and flushable."""
+    from rlinf.robotics import Connection
+
+    class _StagingConnection(Connection):
+        def __init__(self) -> None:
+            self.events = []
+
+        def _open(self) -> Any:
+            return "bus"
+
+        def _on_command_batch_begin(self) -> None:
+            self.events.append("begin")
+
+        def _on_command_batch_cancel(self) -> None:
+            self.events.append("cancel")
+
+        def _flush_command_batch(self) -> bool:
+            self.events.append("flush")
+            return True
+
+    conn = _StagingConnection()
+    conn.connect()
+    try:
+        with conn.batch_commands() as outer:
+            with pytest.raises(RuntimeError, match="inner abort"):
+                with conn.batch_commands():
+                    raise RuntimeError("inner abort")
+            assert conn.in_command_batch
+        assert outer.ok
+        assert conn.events == ["begin", "flush"]
+    finally:
+        conn.disconnect()
+
+
 def test_joint_stream_streams_limited_setpoints_for_any_driver():
     """JointStream needs only callables, so any position-streaming driver can use it."""
     import threading

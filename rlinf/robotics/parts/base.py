@@ -624,6 +624,9 @@ class Connection(ABC, metaclass=ConnectionMeta):
         if self._owner is not None:
             self._owner.cancel_command_batch()
             return
+        if self._command_batch_depth > 1:
+            self._command_batch_depth -= 1
+            return
         self._command_batch_depth = 0
         self._end_command_scope()
         self._on_command_batch_cancel()
