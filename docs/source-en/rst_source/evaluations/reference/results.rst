@@ -1,7 +1,7 @@
 Logs & Results
 ==============
 
-Evaluation writes terminal logs, rollout videos, and optional experiment-tracker events under the run directory created by ``evaluations/run_eval.sh``.
+Evaluation writes terminal logs, rollout videos, and optional experiment-tracker events under the run directory created by ``rlinf eval`` (or ``evaluations/run_eval.sh``).
 
 Output Paths
 ------------
@@ -19,7 +19,7 @@ Output Paths
    * - ManiSkill OOD batch log
      - ``logs/eval/<EVAL_NAME>/<timestamp>-<env_id>-<obj_set>/run_ppo.log``
    * - Rollout videos
-     - ``<log_path>/video/eval/`` (when ``env.eval.video_cfg.save_video: True``; ``log_path`` is set by ``runner.logger.log_path`` and ``run_eval.sh``)
+     - ``<log_path>/video/eval/`` (when ``env.eval.video_cfg.save_video: True``; ``log_path`` is set by ``runner.logger.log_path`` or ``rlinf eval --log-dir``)
    * - TensorBoard / tracker logs
      - ``<log_path>/`` (when ``tensorboard``, ``wandb``, or ``swanlab`` is enabled in ``runner.logger.logger_backends``)
 

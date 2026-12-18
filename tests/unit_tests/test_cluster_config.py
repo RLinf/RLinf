@@ -60,12 +60,14 @@ def path_merge_test_env_var() -> str:
         AcceleratorType.NPU.value,
         AcceleratorType.MUSA_GPU,
         AcceleratorType.MUSA_GPU.value,
+        AcceleratorType.ILUVATAR_GPU,
+        AcceleratorType.ILUVATAR_GPU.value,
     ):
         # torch_npu loads HCCL shared libraries during Worker import, and
-        # torch_musa loads the MUSA runtime the same way. Mutating
-        # LD_LIBRARY_PATH in the actor runtime_env can hide the CANN or MUSA
-        # library path before the test worker starts, so use another
-        # whitelisted path var.
+        # torch_musa loads the MUSA runtime the same way. CoreX torch loads
+        # libcudart from LD_LIBRARY_PATH. Mutating LD_LIBRARY_PATH in the actor
+        # runtime_env can hide that library path before the test worker starts,
+        # so use another whitelisted path var.
         return "LIBRARY_PATH"
     return "LD_LIBRARY_PATH"
 
@@ -1299,7 +1301,7 @@ def test_cluster_env_configs_applied_in_worker_launch():
         env_values = worker_group.get_env_marker(env_key).wait()
         pythonpath_values = worker_group.get_env_marker("PYTHONPATH").wait()
     finally:
-        worker_group._close()
+        worker_group.shutdown()
         _reset_cluster_singleton()
 
     assert env_values == [env_value]
@@ -1336,7 +1338,7 @@ def test_worker_launch_with_large_inherited_environment(monkeypatch):
         ]
         assert worker_group.get_env_marker(last_key).wait() == [inherited_env[last_key]]
     finally:
-        worker_group._close()
+        worker_group.shutdown()
         _reset_cluster_singleton()
 
 
@@ -1379,7 +1381,7 @@ def test_cluster_env_configs_path_append_mode_in_worker_launch():
     try:
         worker_path = worker_group.get_env_marker(path_env_key).wait()[0]
     finally:
-        worker_group._close()
+        worker_group.shutdown()
         _reset_cluster_singleton()
 
     assert worker_path is not None
@@ -1430,7 +1432,7 @@ def test_cluster_env_configs_path_override_mode_in_worker_launch(monkeypatch):
     try:
         worker_path = worker_group.get_env_marker(path_env_key).wait()[0]
     finally:
-        worker_group._close()
+        worker_group.shutdown()
         _reset_cluster_singleton()
 
     assert worker_path == custom_path

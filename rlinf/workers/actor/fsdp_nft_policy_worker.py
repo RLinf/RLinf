@@ -16,15 +16,18 @@ import os
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
     compute_nft_loss,
     get_nft_tau,
+    init_nft_ema_state,
     nft_requires_ema,
     resample_nft_inputs,
     update_nft_ema,
 )
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -34,8 +37,25 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
 )
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
+    """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
 
 
 class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
@@ -58,7 +78,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         The parent implementation only moves FSDP model parameters and
         gradients to CPU.  However, ``rollout_model_state_dict`` is a full
         (un-sharded) copy of the model weights that stays on GPU if not
-        explicitly moved — consuming sizeof(bf16) x number of params of GPU memory
+        explicitly moved — including FP32 copies of mutable weights in GPU memory
         even during ``recv_rollout_trajectories`` when the model itself is
         offloaded.  By piggybacking on the parent's offload, the rollout
         state dict follows the same lifecycle: on CPU when the model is
@@ -98,14 +118,18 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
     def init_rollout_model(self) -> None:
         """Initialize rollout model state for off-policy support."""
         self.rollout_model_state_dict = {}
+        self._rollout_state_dtypes = {}
         self._cached_ref_model = None  # lazy-init, reused across iterations
         if nft_requires_ema(self.cfg.algorithm.get("nft_tau", 1.0)):
             src = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
-            for key, value in src.items():
-                if torch.is_tensor(value):
-                    self.rollout_model_state_dict[key] = value.clone()
-                else:
-                    self.rollout_model_state_dict[key] = value
+            self._rollout_state_dtypes = {
+                key: value.dtype for key, value in src.items() if torch.is_tensor(value)
+            }
+            self.rollout_model_state_dict = init_nft_ema_state(
+                src,
+                self.param_names_need_sync,
+                use_fp32=self.cfg.algorithm.get("nft_ema_fp32", False),
+            )
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """Save actor training state and the replicated NFT EMA weights."""
@@ -159,11 +183,12 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             if torch.is_tensor(target) and (
                 not torch.is_tensor(value)
                 or value.shape != target.shape
-                or value.dtype != target.dtype
+                or value.dtype not in (target.dtype, self._rollout_state_dtypes[key])
             ):
                 raise ValueError(
                     f"NFT EMA checkpoint tensor '{key}' expected shape "
-                    f"{tuple(target.shape)} and dtype {target.dtype}, found "
+                    f"{tuple(target.shape)} and dtype {target.dtype} or "
+                    f"{self._rollout_state_dtypes[key]}, found "
                     f"shape {getattr(value, 'shape', None)} and dtype "
                     f"{getattr(value, 'dtype', None)}."
                 )
@@ -376,8 +401,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 # Compiling the reference model adds repeated compilation and cache overhead.
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
-                ref_model.eval()
+                if _should_apply_ref_mixed_precision(self.cfg.actor):
+                    fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
                 ref_model.requires_grad_(False)
+                ref_model.eval()
                 prepare_reference = getattr(
                     ref_model, "prepare_nft_reference_model", None
                 )
