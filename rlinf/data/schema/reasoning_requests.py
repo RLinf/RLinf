@@ -217,9 +217,17 @@ class SeqGroupInfo:
         if self.results[idx] is None:
             self.results[idx] = result
         else:
-            prev_output_ids = self.results[idx]["output_ids"]
+            previous = self.results[idx]
+            prev_output_ids = previous["output_ids"]
+            prev_meta = previous["meta_info"]
+            new_meta = result["meta_info"]
+            for key in ("output_token_logprobs", "output_top_logprobs"):
+                if key in prev_meta and key in new_meta:
+                    new_meta[key] = list(prev_meta[key]) + list(new_meta[key])
             self.results[idx] = result
-            self.results[idx]["output_ids"] = prev_output_ids + result["output_ids"]
+            self.results[idx]["output_ids"] = list(prev_output_ids) + list(
+                result["output_ids"]
+            )
 
     def __hash__(self):
         return self.id
