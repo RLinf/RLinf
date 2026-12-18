@@ -129,33 +129,37 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          * - 模型默认配置（与评测共用）
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      在 PPO 或 GRPO 实验配置的 ``actor.model`` 下填写以下模型路径。独立评测配置默认使用这些下载位置；文件在别处时覆盖 ``rollout.model``：
+      在 PPO 或 GRPO 实验配置中填写模型路径与 RoboTwin 资产目录：
 
       .. code-block:: yaml
 
-         model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-         tokenizer_path: ./Qwen3-VL-4B-Instruct
-         lingbotvlav2:
-           training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-           robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-           stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+         env:
+           train:
+             assets_path: ./RoboTwin
+           eval:
+             assets_path: ./RoboTwin
 
-      将 ``env.train.assets_path`` 与 ``env.eval.assets_path`` 指向 RoboTwin 目录（``assets/`` 的父目录），再启动 PPO 训练：
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+               robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+               stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      导出 RoboTwin 路径后启动 PPO 训练：
 
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         rlinf train robotwin_click_bell_ppo_lingbotvlav2 \
-           env.train.assets_path=$ROBOTWIN_PATH \
-           env.eval.assets_path=$ROBOTWIN_PATH
+         rlinf train robotwin_click_bell_ppo_lingbotvlav2
 
-      使用相同参数启动 GRPO 训练：
+      GRPO 训练使用相同的 YAML 修改，然后运行：
 
       .. code-block:: bash
 
-         rlinf train robotwin_click_bell_grpo_lingbotvlav2 \
-           env.train.assets_path=$ROBOTWIN_PATH \
-           env.eval.assets_path=$ROBOTWIN_PATH
+         rlinf train robotwin_click_bell_grpo_lingbotvlav2
 
       .. dropdown:: 进阶配置（可选）
 
@@ -165,25 +169,37 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          - **混合精度**：actor 以 ``fp32`` 保存可训练的动作专家权重以避免小学习率更新被舍入，FSDP2 仍以 ``bf16`` 计算，rollout 保留 ``bf16`` 权重副本。
          - **梯度检查点**：配置默认开启 ``actor.fsdp_config.gradient_checkpointing``\ ，以降低 fp32 6B actor 的激活显存占用；显存充足时可设为 ``false``\ ，以显存换吞吐。
          - **log-prob 漂移保护**：每次更新前 actor 重新计算每个采样 SDE 步的概率。若样本在 rollout 与 actor 间的总 log-probability 差值超过 ``algorithm.max_recompute_logprob_gap: 1.0e-3``，训练停止；最大差值记录在 ``actor/rollout_train_joint_logprob_gap_max``。
-         - **独立评测**：按 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 的 LingbotVLA 2.0 标签页操作，该页将 RoboTwin 克隆到 ``../RoboTwin``\ ，并让评测配置指向下载步骤生成的文件。评测配置默认使用 8 张 GPU，在本页的 4 卡机器上运行时须加上 ``cluster.component_placement.rollout=0-3`` 与 ``cluster.component_placement.env=0-3``\ 。评测训练出的 checkpoint 时传入 ``runner.ckpt_path``\ ；评测 GRPO checkpoint 还须加 ``rollout.model.add_value_head=false``\ ：
+         - **独立评测**：按 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 的 LingbotVLA 2.0 标签页操作。在 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_eval.yaml`` 中填写 RoboTwin 资产目录、模型路径和 checkpoint 路径：
+
+           .. code-block:: yaml
+
+              cluster:
+                component_placement:
+                  rollout: 0-3  # 8 卡主机使用 0-7
+                  env: 0-3
+
+              env:
+                eval:
+                  assets_path: ./RoboTwin
+
+              runner:
+                ckpt_path: ./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+
+              rollout:
+                model:
+                  model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+                  tokenizer_path: ./Qwen3-VL-4B-Instruct
+                  lingbotvlav2:
+                    training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+                    robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+                    stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+           评测 GRPO checkpoint 时使用 GRPO checkpoint 路径，并在同一 YAML 中设置 ``rollout.model.add_value_head: false``\ 。然后运行：
 
            .. code-block:: bash
 
-              export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-              # PPO checkpoint
-              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-                cluster.component_placement.rollout=0-3 \
-                cluster.component_placement.env=0-3 \
-                env.eval.assets_path=$ROBOTWIN_PATH \
-                runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
-
-              # GRPO checkpoint
-              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-                cluster.component_placement.rollout=0-3 \
-                cluster.component_placement.env=0-3 \
-                rollout.model.add_value_head=false \
-               env.eval.assets_path=$ROBOTWIN_PATH \
-               runner.ckpt_path=./logs/<timestamp>-robotwin_click_bell_grpo_lingbotvlav2/robotwin_grpo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+              export ROBOTWIN_PATH=$PWD/RoboTwin
+              rlinf eval robotwin_click_bell_lingbotvlav2_eval
 
 可视化与结果
 ----------------------------------------

@@ -159,7 +159,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --model lingbotvlav2 --env robotwin && source .venv/bin/activate
-         git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support ../RoboTwin && (cd ../RoboTwin && bash script/_download_assets.sh)
+         git clone https://github.com/RoboTwin-Platform/RoboTwin.git -b RLinf_support RoboTwin && (cd RoboTwin && bash script/_download_assets.sh)
 
       **2. 下载 RoboTwin 权重与 Qwen3-VL 骨干**
 
@@ -170,15 +170,47 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
 
       **3. 启动评测**
 
-      评测配置默认指向下载步骤得到的模型文件与 ``.venv`` 下的 LingbotVLA 2.0 文件；文件在别处时覆盖 ``rollout.model``。将 ``env.eval.assets_path`` 指向 RoboTwin 仓库：
+      在 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_eval.yaml`` 中填写 RoboTwin 资产目录与模型路径：
+
+      .. code-block:: yaml
+
+         env:
+           eval:
+             assets_path: ./RoboTwin
+
+         rollout:
+           model:
+             model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+               robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+               stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      评测训练出的 checkpoint 时，在同一 YAML 中填写 ``runner.ckpt_path``；使用 4 卡主机复现 64 seed 结果时，将 placement 改为以下配置。评测 GRPO checkpoint 时，还须把 ``rollout.model.add_value_head`` 设为 ``false``：
+
+      .. code-block:: yaml
+
+         cluster:
+           component_placement:
+             rollout: 0-3
+             env: 0-3
+
+         runner:
+           ckpt_path: ./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+
+         rollout:
+           model:
+             add_value_head: true  # 评测 GRPO checkpoint 时改为 false
+
+      导出 ``ROBOTWIN_PATH`` 后启动评测：
 
       .. code-block:: bash
 
-         export ROBOTWIN_PATH="$(cd ../RoboTwin && pwd)"
-         rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-           env.eval.assets_path="${ROBOTWIN_PATH}"
+         export ROBOTWIN_PATH=$PWD/RoboTwin
+         rlinf eval robotwin_click_bell_lingbotvlav2_eval
 
-      默认部署在 GPU 0–7 上运行 8 个 rollout worker 与 8 个 env worker，每个 worker 占一张 GPU，因此每张 GPU 承载 64 个环境中的 8 个，40 GB 卡即可运行。:doc:`../../examples/embodied/lingbotvlav2` 中的 64 seed 结果使用 4 张卡、每卡 16 个环境，传入 ``cluster.component_placement.rollout=0-3`` 与 ``cluster.component_placement.env=0-3`` 即可复现。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境。
+      默认部署在 GPU 0–7 上运行 8 个 rollout worker 与 8 个 env worker，每个 worker 占一张 GPU，因此每张 GPU 承载 64 个环境中的 8 个，40 GB 卡即可运行。:doc:`../../examples/embodied/lingbotvlav2` 中的 64 seed 结果使用 4 张卡、每卡 16 个环境，对应上面的 ``0-3`` placement。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境。
 
       评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
 
@@ -275,7 +307,7 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
    - **OpenVLA-OFT（``demo_randomized``）：** ``task_config.embodiment: [piper, piper, 0.6]``、``center_crop: True``\ （及 ``rollout.model.center_crop: True``）、保持域随机化开启、``num_action_chunks: 25``、匹配 SFT 的 ``unnorm_key``\ （如 ``place_empty_cup_1k``）、``implement_version: "official"``。
    - **OpenPI π₀ / π₀.₅（``demo_clean``）：** ``task_config.embodiment: [aloha-agilex]``、``center_crop: False``、``collect_wrist_camera: true``、关闭全部 ``task_config.domain_randomization``、``num_action_chunks: 50``、``openpi.config_name: pi0_aloha_robotwin`` 或 ``pi05_aloha_robotwin``；建议开启 ``env.eval.enable_offload: True`` 与 ``rollout.enable_offload: True`` 降低显存。
    - **LingbotVLA 1.0：** 配置 ``model_path``、``tokenizer_path`` 与 ``rollout.model.lingbotvla.config_path``；``num_action_chunks: 50``、``max_episode_steps: 400``、``use_custom_reward: False``。
-   - **LingbotVLA 2.0：** 在评测配置的 ``rollout.model`` 或 Hydra 参数中填写模型路径；使用 bf16 精度、aloha-agilex 构型、腕部相机、50 步动作块，每条轨迹最多 400 步。评测 GRPO checkpoint 时加 ``rollout.model.add_value_head=false``\ 。
+   - **LingbotVLA 2.0：** 在评测配置的 ``rollout.model`` 中填写模型路径；使用 bf16 精度、aloha-agilex 构型、腕部相机、50 步动作块，每条轨迹最多 400 步。评测 GRPO checkpoint 时在 YAML 中设置 ``rollout.model.add_value_head: false``\ 。
 
    **覆盖完整测试集**
 

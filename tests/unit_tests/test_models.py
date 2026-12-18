@@ -1020,6 +1020,35 @@ class _DummyModel:
         return self
 
 
+@pytest.mark.parametrize("train_expert_only", [False, True])
+def test_openpi_dagger_expert_only_freezes_vlm(train_expert_only):
+    """Verify expert-only DAgger freezes VLM parameters but trains the expert."""
+    from rlinf.models.embodiment.openpi import _freeze_after_load
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dagger import Pi0DAgger
+    from rlinf.utils.utils import collect_param_names_need_sync
+
+    with torch.device("meta"):
+        model = Pi0DAgger(Pi0Config(pi05=True), train_expert_only=train_expert_only)
+    _freeze_after_load(model, "dagger")
+    model.eval()
+    model.train()
+    assert model.img.training == (not train_expert_only)
+    assert model.llm.layers[0].mlps[1].training
+
+    block = model.llm.layers[0]
+    vlm_modules = [model.img, model.llm.embedder, block.mlps[0], block.attn.q_proj[0]]
+    for module in vlm_modules:
+        assert all(
+            p.requires_grad == (not train_expert_only) for p in module.parameters()
+        )
+    for module in [block.mlps[1], block.attn.q_proj[1], model.action_out_proj]:
+        assert all(p.requires_grad for p in module.parameters())
+    sync_names = collect_param_names_need_sync(model)
+    assert "action_out_proj.weight" in sync_names
+    assert any(name.startswith("img.") for name in sync_names) != train_expert_only
+
+
 class _DummyBlock(torch.nn.Module):
     def __init__(self):
         super().__init__()
@@ -1705,6 +1734,7 @@ def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
     policy = SimpleNamespace(
         img=vision, _config=SimpleNamespace(short_memory=True), pcd=False
     )
+    policy.embed_images = Pi0.embed_images.__get__(policy)
     with torch.no_grad():
         expected = torch.cat(
             [
@@ -1723,8 +1753,13 @@ def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
             decisions.append(kwargs["current_only"])
 
         handle = vision.register_forward_pre_hook(record_decision, with_kwargs=True)
-        actual, input_mask, _ = Pi0.embed_prefix(policy, observation)
+        features = policy.embed_images(observation)
         handle.remove()
+        observation.images = {}
+        observation.image_masks = {}
+        actual, input_mask, _ = Pi0.embed_prefix(
+            policy, observation, image_features=features
+        )
 
     assert decisions == [False, True, True]
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -3269,9 +3304,9 @@ _fake_gym = MagicMock()
 _fake_gym.Env = _FakeGymEnv
 _fake_gym.Wrapper = _FakeGymWrapper
 
-if "gymnasium" not in sys.modules:
+if "gymnasium" not in sys.modules and importlib.util.find_spec("gymnasium") is None:
     sys.modules["gymnasium"] = _fake_gym
-if "imageio" not in sys.modules:
+if "imageio" not in sys.modules and importlib.util.find_spec("imageio") is None:
     sys.modules["imageio"] = MagicMock()
 
 
@@ -7743,9 +7778,7 @@ def test_lingbotvlav2_ppo_config_uses_shared_attention_and_static_paths(
         "robotwin_hanging_mug_grpo_lingbotvlav2",
     ],
 )
-def test_lingbotvlav2_grpo_configs_compose_with_static_paths(
-    monkeypatch, config_name
-):
+def test_lingbotvlav2_grpo_configs_compose_with_static_paths(monkeypatch, config_name):
     from hydra import compose, initialize_config_dir
 
     from rlinf.envs.layout import EnvLayout
@@ -10410,6 +10443,162 @@ def test_lingbotvlav2_batch_shape_checks_each_env_pool(
             call()
 
 
+def test_lingbotvlav2_batch_shape_uses_rollout_routing_for_heterogeneous_envs():
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(total_num_envs, steps):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": total_num_envs,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": steps,
+            "max_episode_steps": steps,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    # Each rollout rank receives one env worker's two envs of a single spec.
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": 8,
+                "mix_envs": True,
+                "model": {
+                    "forward_micro_batch_size": 2,
+                    "num_action_chunks": 50,
+                },
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": 4,
+                    "envs": {
+                        "alpha": env_cfg(2, 200),
+                        "beta": env_cfg(2, 200),
+                    },
+                }
+            },
+        }
+    )
+    validate_batch_shape(
+        cfg,
+        EnvLayout(cfg.env.train, 2, "env.train"),
+        rollout_world_size=2,
+        actor_world_size=2,
+        stage_num=1,
+    )
+
+
+def test_lingbotvlav2_batch_shape_checks_recompute_chunks():
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg(total_num_envs):
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": total_num_envs,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": 200,
+            "max_episode_steps": 200,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    # alpha has 16 rows per actor and beta has 8. The update pass splits each
+    # global batch's 8/4 rows into even micro batches, but recomputing the full
+    # alpha pool splits its 16 rows into [6, 5, 5].
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 6,
+                "global_batch_size": 24,
+                "mix_envs": True,
+                "model": {
+                    "forward_micro_batch_size": 2,
+                    "num_action_chunks": 50,
+                },
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": 12,
+                    "envs": {
+                        "alpha": env_cfg(8),
+                        "beta": env_cfg(4),
+                    },
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="recompute micro batch"):
+        validate_batch_shape(
+            cfg,
+            EnvLayout(cfg.env.train, 3, "env.train"),
+            rollout_world_size=3,
+            actor_world_size=2,
+            stage_num=1,
+        )
+
+
+def test_lingbotvlav2_batch_shape_requires_per_env_batches_without_mixing():
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+        validate_batch_shape,
+    )
+
+    def env_cfg():
+        return {
+            "env_type": "robotwin",
+            "total_num_envs": 4,
+            "group_size": 1,
+            "rollout_epoch": 1,
+            "max_steps_per_rollout_epoch": 50,
+            "max_episode_steps": 50,
+            "auto_reset": False,
+            "ignore_terminations": False,
+        }
+
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "micro_batch_size": 2,
+                "global_batch_size": 8,
+                "mix_envs": False,
+                "model": {
+                    "forward_micro_batch_size": 2,
+                    "num_action_chunks": 50,
+                },
+            },
+            "rollout": {"model": {"forward_micro_batch_size": 2}},
+            "env": {
+                "train": {
+                    "total_num_envs": 8,
+                    "envs": {
+                        "alpha": env_cfg(),
+                        "beta": env_cfg(),
+                    },
+                }
+            },
+        }
+    )
+    with pytest.raises(ValueError, match=r"actor\.mix_envs=False"):
+        validate_batch_shape(
+            cfg,
+            EnvLayout(cfg.env.train, 2, "env.train"),
+            rollout_world_size=2,
+            actor_world_size=1,
+            stage_num=1,
+        )
+
+
 def test_lingbotvlav2_names_the_placeholder_path_it_cannot_find(tmp_path):
     from rlinf.models.embodiment.lingbotvlav2.utils import validate_model_config
 
@@ -10919,6 +11108,259 @@ def test_openpi_tanh_gelu_and_bilinear_rotation(monkeypatch):
         obs, train=True, image_keys=("base_0_rgb",), image_resolution=(16, 16)
     )
     assert captured.get("interpolation") == TF.InterpolationMode.BILINEAR
+
+
+def _openpi_ppo_cfg(monkeypatch, overrides: dict[str, object] | None = None):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name="libero_object_ppo_openpi")
+    OmegaConf.update(
+        cfg,
+        "algorithm.kl_stop",
+        {"enabled": True, "target_kl": 0.05},
+        merge=False,
+        force_add=True,
+    )
+    for path, value in (overrides or {}).items():
+        OmegaConf.update(cfg, path, value, merge=False, force_add=True)
+    if cfg.runner.only_eval:
+        cfg.rollout.model = copy.deepcopy(cfg.actor.model)
+        cfg.rollout.model.openpi.task = "eval"
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"algorithm.kl_stop": {"enabled": False}},
+        {"algorithm.kl_stop.cache_prefix": True},
+        {"actor.model.openpi.task": "RL"},
+        {"algorithm.loss_type": "actor"},
+        {"runner.only_eval": True, "algorithm.kl_stop": True},
+    ],
+)
+def test_openpi_kl_stop_config_accepts_valid_settings(monkeypatch, overrides):
+    cfg = _openpi_ppo_cfg(monkeypatch, overrides)
+    validate_embodied_cfg(cfg)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "error"),
+    [
+        ({"algorithm.kl_stop": True}, "Expected mapping for algorithm.kl_stop"),
+        (
+            {"algorithm.kl_stop": {"enable": True}},
+            "Unexpected keys in algorithm.kl_stop",
+        ),
+        (
+            {
+                "algorithm.kl_stop": {
+                    "enabled": True,
+                    "target_kl": 0.05,
+                    "extra": 1,
+                }
+            },
+            "Unexpected keys in algorithm.kl_stop",
+        ),
+        (
+            {"algorithm.kl_stop.enabled": "yes"},
+            "Expected boolean algorithm.kl_stop.enabled",
+        ),
+        (
+            {"algorithm.kl_stop.cache_prefix": 1},
+            "Expected boolean algorithm.kl_stop.cache_prefix",
+        ),
+        (
+            {"algorithm.kl_stop.target_kl": None},
+            "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {"algorithm.kl_stop.target_kl": True},
+            "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {"algorithm.kl_stop.target_kl": 0.0},
+            "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {"algorithm.kl_stop.target_kl": float("inf")},
+            "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {"algorithm.kl_stop.target_kl": float("nan")},
+            "Expected a finite positive algorithm.kl_stop.target_kl",
+        ),
+        ({"actor.model.openpi": True}, "algorithm.kl_stop requires"),
+        ({"actor.model.openpi.is_nft": True}, "algorithm.kl_stop requires"),
+        (
+            {
+                "algorithm.kl_stop.cache_prefix": True,
+                "actor.model.openpi.train_expert_only": False,
+            },
+            "algorithm.kl_stop.cache_prefix requires",
+        ),
+        ({"algorithm.envs": "bad"}, "Expected mapping for algorithm.envs"),
+        (
+            {"algorithm.envs": {"libero": "bad"}},
+            "Expected mapping for algorithm.envs.libero",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"reward_type": "action_level"}}},
+            "algorithm.kl_stop requires",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"logprob_type": "token_level"}}},
+            "algorithm.kl_stop requires",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"loss_type": "embodied_nft"}}},
+            "algorithm.kl_stop requires",
+        ),
+        ({"actor.model.openpi.noise_level": 0.0}, "algorithm.kl_stop requires"),
+        ({"actor.model.openpi.noise_level": None}, "algorithm.kl_stop requires"),
+        ({"actor.model.openpi.noise_level": True}, "algorithm.kl_stop requires"),
+        (
+            {"actor.model.openpi.noise_level": float("inf")},
+            "algorithm.kl_stop requires",
+        ),
+        (
+            {"actor.model.openpi.noise_level": float("nan")},
+            "algorithm.kl_stop requires",
+        ),
+        ({"algorithm.update_epoch": 0}, "algorithm.kl_stop requires"),
+        ({"algorithm.update_epoch": None}, "algorithm.kl_stop requires"),
+        ({"algorithm.update_epoch": True}, "algorithm.kl_stop requires"),
+        ({"algorithm.update_epoch": 1.5}, "algorithm.kl_stop requires"),
+        ({"actor.model.model_type": "openvla_oft"}, "algorithm.kl_stop requires"),
+        ({"actor.model.openpi.task": "eval"}, "algorithm.kl_stop requires"),
+        (
+            {"actor.model.openpi.noise_method": "flow_ode"},
+            "algorithm.kl_stop requires",
+        ),
+        ({"actor.model.openpi.joint_logprob": True}, "algorithm.kl_stop requires"),
+        ({"algorithm.logprob_type": "token_level"}, "algorithm.kl_stop requires"),
+        ({"algorithm.reward_type": "action_level"}, "algorithm.kl_stop requires"),
+        ({"algorithm.loss_type": "embodied_nft"}, "algorithm.kl_stop requires"),
+        ({"actor.training_backend": "megatron"}, "algorithm.kl_stop requires"),
+        ({"runner.use_training_pipeline": True}, "algorithm.kl_stop requires"),
+    ],
+)
+def test_openpi_kl_stop_config_rejects_invalid_settings(monkeypatch, overrides, error):
+    cfg = _openpi_ppo_cfg(monkeypatch, overrides)
+    with pytest.raises(ValueError, match=error):
+        validate_embodied_cfg(cfg)
+
+
+def _tiny_pi0_rl(*, joint_logprob: bool = False, train_expert_only: bool = True):
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    config = Pi0Config(
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        dtype="float32",
+        action_dim=8,
+        action_horizon=4,
+        max_token_len=6,
+    )
+    rl_cfg = Pi0RLConfig(
+        noise_method="flow_sde",
+        noise_level=0.5,
+        joint_logprob=joint_logprob,
+        train_expert_only=train_expert_only,
+    )
+    with patch(
+        "rlinf.models.embodiment.openpi.pi0.siglip.SigLIPViT",
+        lambda **kw: SigLIPViT(
+            variant="mu/32",
+            pool_type="none",
+            num_classes=kw["num_classes"],
+            dtype_mm=kw["dtype_mm"],
+        ),
+    ):
+        return Pi0RL(
+            config,
+            num_steps=3,
+            action_chunk=4,
+            action_env_dim=7,
+            rl_cfg=rl_cfg,
+        )
+
+
+def test_openpi_select_replay_cache_modes_and_rejections():
+    model = _tiny_pi0_rl(train_expert_only=False)
+    assert model.select_replay_cache(False) == "observation"
+    with pytest.raises(ValueError, match="frozen parameters"):
+        model.select_replay_cache(True)
+
+    model.freeze_vlm()
+    assert model.select_replay_cache(False) == "vision"
+    assert model.select_replay_cache(True) == "prefix"
+
+    model.img.encoder.layers[0].dropout1.p = 0.1
+    assert model.select_replay_cache(False) == "observation"
+    with pytest.raises(ValueError, match="dropout-free"):
+        model.select_replay_cache(True)
+
+    model.img.encoder.layers[0].dropout1.p = 0.0
+    next(model.llm.layers[0].mlps[0].parameters()).requires_grad_(True)
+    assert model.select_replay_cache(False) == "vision"
+    with pytest.raises(ValueError, match="frozen parameters"):
+        model.select_replay_cache(True)
+
+
+@pytest.mark.parametrize("replay_cache", ["observation", "vision", "prefix"])
+def test_openpi_replay_cache_capture_score_parity(replay_cache):
+    torch.manual_seed(0)
+    model = _tiny_pi0_rl(train_expert_only=replay_cache != "observation")
+    if replay_cache != "observation":
+        model.freeze_vlm()
+    model.train()
+
+    batch_size = 2
+    forward_inputs = {
+        **{
+            f"obs_image__{name}": torch.randn(batch_size, 224, 224, 3)
+            for name in IMAGE_KEYS
+        },
+        **{
+            f"obs_image_mask__{name}": torch.ones(batch_size, dtype=torch.bool)
+            for name in IMAGE_KEYS
+        },
+        "obs_state": torch.randn(batch_size, 8),
+        "tokenized_prompt": torch.randint(0, 32, (batch_size, 6)),
+        "tokenized_prompt_mask": torch.ones(batch_size, 6, dtype=torch.bool),
+        "chains": torch.randn(batch_size, 4, 4, 8),
+        "denoise_inds": torch.tensor([[0], [1]], dtype=torch.long),
+    }
+
+    captured = model.default_forward(
+        forward_inputs, denoise_probe="capture", replay_cache=replay_cache
+    )
+    probe = captured["denoise_probe"]
+    scored = model.default_forward(
+        probe["probe_inputs"], denoise_probe="score", replay_cache=replay_cache
+    )
+
+    torch.testing.assert_close(scored["denoise_mean"], probe["denoise_mean"])
+    torch.testing.assert_close(scored["denoise_std"], probe["denoise_std"])
+
+    with torch.no_grad():
+        model.action_out_proj.weight.add_(0.25)
+    rescored = model.default_forward(
+        probe["probe_inputs"], denoise_probe="score", replay_cache=replay_cache
+    )
+    assert not torch.allclose(rescored["denoise_mean"], probe["denoise_mean"])
+
+
+def test_openpi_kl_stop_probe_rejects_joint_logprob():
+    model = _tiny_pi0_rl(joint_logprob=True)
+    with pytest.raises(ValueError, match="joint_logprob=True"):
+        model.default_forward({}, denoise_probe="capture", replay_cache="observation")
 
 
 @pytest.mark.parametrize("main_key", ["base_0_rgb", "left_wrist_0_rgb"])
