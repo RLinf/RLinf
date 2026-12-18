@@ -55,8 +55,7 @@ class VectorEnv(ABC):
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""
-        del context
-        return raw_chunk_actions
+        return context.to_numpy(raw_chunk_actions)
 
     def close(self) -> None:
         """Release simulator resources idempotently."""
@@ -137,15 +136,13 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
 
-        from .sandbox.process.group import OffloadMode, ProcessEnvGroup, StartMethod
+        from .sandbox.process.group import ProcessEnvGroup
 
-        resolved_offload = OffloadMode(offload)
-        resolved_start = StartMethod(start_method) if start_method is not None else None
         self.group: ProcessEnvGroup[EnvT] = ProcessEnvGroup(
             factories,
             in_process=in_process,
-            offload=resolved_offload,
-            start_method=resolved_start,
+            offload=offload,
+            start_method=start_method,
             rpc_timeout_s=rpc_timeout_s,
             daemon=daemon,
         )
@@ -190,14 +187,6 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
 
         return values
 
-    @staticmethod
-    def _normalize_env_ids(env_ids: Any, num_envs: int) -> list[int]:
-        if env_ids is None:
-            return list(range(num_envs))
-        if isinstance(env_ids, numbers.Integral) and not isinstance(env_ids, bool):
-            return [int(env_ids)]
-        return [int(i) for i in env_ids]
-
     def reset(
         self,
         *,
@@ -208,7 +197,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         """Reset all (or ``env_ids``) instances in parallel and return batched ``(obs, info)``."""
         from .sandbox.process.group import per_env
 
-        target_ids = self._normalize_env_ids(env_ids, self.num_envs)
+        target_ids = self.group.normalize_indices(env_ids)
         kwargs: dict[str, Any] = {}
         if seed is not None:
             if isinstance(seed, bool):

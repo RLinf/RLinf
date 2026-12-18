@@ -38,10 +38,6 @@ Agent tasks and isolated simulators run inside pluggable sandboxes. Before launc
      - L0
      - Embodied simulators, trusted Python envs
      - Isolated virtual environment and working directory
-   * - ``process``
-     - L0
-     - Multi-process simulators; full GPU memory release
-     - Subprocess worker group that saves state and restarts workers to free GPU memory
    * - ``nono``
      - L1
      - Code execution and shell tasks

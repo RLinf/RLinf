@@ -3542,46 +3542,17 @@ def test_process_env_group_respawn_offload_and_tensor_ownership():
 
 
 def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
-    from rlinf.config import parse_sandboxes_cfg
     from rlinf.envs import (
         BatchVectorEnv,
         ProcessEnvGroup,
-        ProcessSandbox,
         SandboxRegistry,
         per_env,
     )
     from rlinf.envs.sim.isaaclab.isaaclab_env import _IsaacLabWorkerEnv
     from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 
-    # 1. ProcessSandbox registration, config round-trip, and live exec/file I/O.
-    assert SandboxRegistry.get("process") is ProcessSandbox
-    sb = ProcessSandbox(
-        start_method="spawn", offload="process_respawn", env_vars={"FOO": "bar"}
-    )
-    cfg_dict = sb.to_config()
-    assert cfg_dict["type"] == "process"
-    assert cfg_dict["offload"] == "process_respawn"
-    rebuilt = SandboxRegistry.from_config(cfg_dict)
-    assert isinstance(rebuilt, ProcessSandbox)
-    assert rebuilt.offload == "process_respawn"
-    parsed = parse_sandboxes_cfg(
-        {"sim": {"type": "process", "offload": "process_respawn"}}
-    )
-    assert isinstance(parsed["sim"], ProcessSandbox)
-
-    async def _run_process_sandbox():
-        live = sb.clone()
-        await live.start()
-        try:
-            assert await live.health()
-            await live.put_file("hello.txt", b"phase2")
-            assert await live.get_file("hello.txt") == b"phase2"
-            res = await live.exec("cat hello.txt && printf :$FOO")
-            assert res.exit_code == 0 and res.stdout == "phase2:bar"
-        finally:
-            await live.close()
-
-    asyncio.run(_run_process_sandbox())
+    # 1. Built-in sandboxes exclude hollow 'process' backend.
+    assert "process" not in SandboxRegistry.list_sandboxes()
 
     # 2. BatchVectorEnv wraps Env × N transparently in subprocess mode with offload.
     with BatchVectorEnv(
@@ -3701,17 +3672,37 @@ def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
         assert Path(marker).read_text(encoding="utf-8") == "sim_app_closed"
 
 
-def test_phase2_standalone_zero_torch_zero_ray_import():
+def test_phase2_standalone_zero_torch_zero_ray_import(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[2]
+    ext_file = tmp_path / "standalone_ext_probe.py"
+    ext_file.write_text(
+        "from rlinf.envs import EnvManifest, EnvRegistry\n"
+        "def register():\n"
+        "    EnvRegistry.register(EnvManifest(name='standalone_ext_env', mode='session', sandbox='venv'))\n",
+        encoding="utf-8",
+    )
     script = """
 import sys
-from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessEnvGroup, ProcessSandbox, SandboxRegistry, per_env
+from rlinf.envs.sandbox import SandboxRegistry, VenvSandbox
+
+assert "msgpack" not in sys.modules, "sandbox import must not pull msgpack"
+assert "numpy" not in sys.modules, "sandbox import must not pull numpy"
+assert "torch" not in sys.modules, "sandbox import must not pull torch"
+assert "ray" not in sys.modules, "sandbox import must not pull ray"
+assert "venv" in SandboxRegistry.list_sandboxes()
+assert "process" not in SandboxRegistry.list_sandboxes()
+assert SandboxRegistry.get("venv") is VenvSandbox
+assert "msgpack" not in sys.modules, "SandboxRegistry must stay pure Python"
+assert "torch" not in sys.modules, "RLINF_EXT_MODULE load must not pull torch"
+assert "ray" not in sys.modules, "RLINF_EXT_MODULE load must not pull ray"
+
+from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessEnvGroup, per_env
 
 assert "torch" not in sys.modules, "torch should not be imported"
 assert "ray" not in sys.modules, "ray should not be imported"
 assert "maniskill" in EnvRegistry.list_envs()
+assert "standalone_ext_env" in EnvRegistry.list_envs()
 assert EnvRegistry.get("libero").mode == "vector"
-assert SandboxRegistry.get("process") is ProcessSandbox
 
 class TinyEnv(Env):
     def __init__(self, base=0):
@@ -3750,7 +3741,11 @@ assert "ray" not in sys.modules, "ray must stay unloaded after BatchVectorEnv ru
     proc = subprocess.run(
         [sys.executable, "-c", script],
         cwd=str(repo_root),
-        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        env={
+            **os.environ,
+            "PYTHONPATH": f"{tmp_path}{os.pathsep}{repo_root}",
+            "RLINF_EXT_MODULE": "standalone_ext_probe",
+        },
         capture_output=True,
         text=True,
         check=False,
@@ -3807,22 +3802,7 @@ class _FakeManiskillCore:
 def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     import inspect
 
-    from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, ProcessSandbox, per_env
-
-    # F2: ProcessSandbox reports supports_pause=False and EnvServer pause/resume works.
-    assert ProcessSandbox.probe().supports_pause is False
-
-    async def _check_pause_resume():
-        async with EnvServer(CounterEnv, num_envs=1, sandbox=ProcessSandbox()) as srv:
-            async with srv.client() as client:
-                obs, _ = await client.reset(seed=5)
-                assert obs == {"pos": 5}
-                await client.pause()
-                await client.resume()
-                obs2, *_ = await client.step(2)
-                assert obs2 == {"pos": 7}
-
-    asyncio.run(_check_pause_resume())
+    from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, per_env
 
     # F3: Scatter serialization failure on worker > 0 still drains earlier workers.
     with ProcessEnvGroup(
@@ -4755,3 +4735,111 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
             train_num_envs_per_stage=1,
             enable_train=True,
         )
+
+    # 5. Default Env/VectorEnv prepare_actions converts bfloat16 tensors to float32 numpy.
+    from rlinf.envs import ActionContext, BatchVectorEnv, Env, VectorEnv
+
+    class _MinimalEnv(Env):
+        def reset(self, *, seed=None, options=None):
+            return {"seed": seed}, {}
+
+        def step(self, action):
+            return action, 0.0, False, False, {}
+
+    class _MinimalVectorEnv(VectorEnv):
+        num_envs = 2
+
+        def reset(self, *, seed=None, options=None, env_ids=None):
+            return np.zeros((2, 3), dtype=np.float32), {}
+
+        def step(self, actions):
+            return (
+                actions,
+                np.zeros(2),
+                np.zeros(2, dtype=bool),
+                np.zeros(2, dtype=bool),
+                {},
+            )
+
+    ctx = ActionContext(model_type="openpi", num_action_chunks=2, action_dim=3)
+    raw_bf16 = torch.ones((2, 2, 3), dtype=torch.bfloat16)
+    out_env = _MinimalEnv().prepare_actions(raw_bf16, ctx)
+    out_vec = _MinimalVectorEnv().prepare_actions(raw_bf16, ctx)
+    assert isinstance(out_env, np.ndarray) and out_env.dtype == np.float32
+    assert isinstance(out_vec, np.ndarray) and out_vec.dtype == np.float32
+
+    with BatchVectorEnv(_MinimalEnv, num_envs=4, in_process=True) as bv:
+        prepared = bv.prepare_actions(torch.ones((4, 2, 3), dtype=torch.bfloat16), ctx)
+        assert isinstance(prepared, np.ndarray) and prepared.dtype == np.float32
+        chunk_obs, *_ = bv.chunk_step(prepared)
+        assert len(chunk_obs) == 2
+        # BatchVectorEnv normalizes negative env_ids before computing per-env seeds and rejects bools.
+        obs_neg, _ = bv.reset(seed=100, env_ids=[-1])
+        assert obs_neg == {"seed": [103]}
+        with pytest.raises(TypeError):
+            bv.reset(env_ids=[True])
+
+    with pytest.raises(ValueError, match="Expected offload in"):
+        BatchVectorEnv(_MinimalEnv, num_envs=1, in_process=True, offload="bad_mode")
+
+    # 6. EnvClient.__getitem__ caches views per index so repeated indexing/iteration
+    #    reuses one lease without HTTP 409, and explicit close evicts the cached view.
+    async def _check_client_indexing():
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as root:
+                assert root[0] is root[0]
+                assert root[-1] is root[1]
+                assert root[0][0] is root[0]
+                obs0, _ = await root[0].reset(seed=10)
+                assert obs0 == {"pos": 10}
+                obs1, *_ = await root[0].step(3)
+                assert obs1 == {"pos": 13}
+                for env in root:
+                    await env.reset(seed=5)
+                stepped = [await env.step(2) for env in root]
+                assert [res[0] for res in stepped] == [{"pos": 7}, {"pos": 7}]
+
+                # Separate root client still sees strict lease isolation (HTTP 409).
+                async with srv.client() as other:
+                    with pytest.raises(RPCError) as exc_info:
+                        await other[0].reset(seed=1)
+                    assert exc_info.value.status == 409
+
+                # Explicitly closing a cached view evicts it; re-indexing mints a fresh handle.
+                old_v0 = root[0]
+                await old_v0.close()
+                new_v0 = root[0]
+                assert new_v0 is not old_v0
+                obs_reopen, _ = await new_v0.reset(seed=42)
+                assert obs_reopen == {"pos": 42}
+
+    asyncio.run(_check_client_indexing())
+
+    with EnvClient.launch(CounterEnv, num_envs=2).sync() as sync_root:
+        assert sync_root[0].reset(seed=7)[0] == {"pos": 7}
+        assert sync_root[0].step(4)[0] == {"pos": 11}
+
+    # 7. LocalWorkspaceSandbox.start() initializes _runtime_env for inherited exec().
+    from rlinf.envs.sandbox import (
+        IsolationLevel,
+        LocalWorkspaceSandbox,
+        SandboxCapabilities,
+    )
+
+    class _MinimalLocalSandbox(LocalWorkspaceSandbox):
+        name = "minimal_local_test"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            return SandboxCapabilities(isolation=IsolationLevel.NONE, available=True)
+
+    async def _check_local_sandbox_env():
+        sb = _MinimalLocalSandbox(env_vars={"CUSTOM_SB_VAR": "from_sandbox"})
+        await sb.start()
+        try:
+            res = await sb.exec('printf "V=%s" "$CUSTOM_SB_VAR"')
+            assert res.exit_code == 0 and res.stdout == "V=from_sandbox"
+        finally:
+            await sb.close()
+
+    asyncio.run(_check_local_sandbox_env())

@@ -25,13 +25,15 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
+from rlinf.utils.ext_module import load_user_extension_module
+
 from .builtins import BUILTIN_ENV_CONFIG_POLICIES, BUILTIN_ENV_MANIFESTS
-from .env import EnvConfigPolicy, EnvExtensionLoader, EnvMode
+from .env import EnvConfigPolicy, EnvMode
 from .install.manifest import EnvManifest, ResourceSpec
 
 logger = logging.getLogger(__name__)
 
-EnvClsT = TypeVar("EnvClsT")
+EnvClsT = TypeVar("EnvClsT", bound=Callable[..., Any])
 
 
 class EnvRegistry:
@@ -113,7 +115,7 @@ class EnvRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        EnvExtensionLoader.load(logger)
+        load_user_extension_module(logger)
 
     @staticmethod
     def _read_dir_entry(name: str, env_dir: str | Path | None) -> dict[str, Any] | None:
@@ -254,7 +256,7 @@ def register_env(
             name=name,
             mode=EnvMode(mode),
             sandbox=sandbox,
-            loader=target,  # type: ignore[arg-type]
+            loader=target,
             physical=physical,
             image=image,
             command=tuple(command),

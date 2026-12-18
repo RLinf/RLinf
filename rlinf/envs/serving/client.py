@@ -41,7 +41,7 @@ import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Generic, TypedDict, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
 from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
@@ -50,6 +50,12 @@ from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
 from .server import EnvServer
+
+if TYPE_CHECKING:
+    import torch
+
+    from rlinf.scheduler.cluster import Cluster
+    from rlinf.scheduler.placement import PlacementStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +129,7 @@ class EnvClient(Generic[EnvT]):
         env_index: int | None = None,
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         timeout_s: float | None = 120.0,
         heartbeat_interval_s: float = 15.0,
     ) -> None:
@@ -172,7 +178,7 @@ class EnvClient(Generic[EnvT]):
         lease_id: str | None,
         transport: TransportMode,
         compression: CompressionCodec,
-        device: Any,
+        device: str | torch.device | None,
         timeout_s: float | None,
         heartbeat_interval_s: float,
         managed_server: EnvServer[Any] | None,
@@ -210,6 +216,9 @@ class EnvClient(Generic[EnvT]):
             self if root_owner or root_client is None else root_client
         )
         self._child_views: weakref.WeakSet[EnvClient[Any]] = weakref.WeakSet()
+        self._indexed_views: dict[int, EnvClient[EnvT]] = {}
+        self._parent_view: EnvClient[Any] | None = None
+        self._parent_view_index: int | None = None
 
         self._env_table: list[EnvEndpointInfo] = (
             list(env_table) if env_table is not None else []
@@ -236,7 +245,7 @@ class EnvClient(Generic[EnvT]):
         *,
         transport: TransportMode,
         compression: CompressionCodec,
-        device: Any,
+        device: str | torch.device | None,
         timeout_s: float | None,
     ) -> EnvClient[_LaunchEnvT]:
         inst = cast(EnvClient[_LaunchEnvT], cls.__new__(cls))
@@ -314,11 +323,11 @@ class EnvClient(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         warm_size: int = 0,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
@@ -337,11 +346,11 @@ class EnvClient(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         warm_size: int = 0,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
@@ -360,11 +369,11 @@ class EnvClient(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         warm_size: int = 0,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
@@ -382,11 +391,11 @@ class EnvClient(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         warm_size: int = 0,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
@@ -776,6 +785,11 @@ class EnvClient(Generic[EnvT]):
         idx = index + count if index < 0 else index
         if idx < 0 or idx >= count:
             raise IndexError(f"Environment index {index} out of range [0, {count}).")
+        if self._local_env_index is not None and count == 1:
+            return self
+        cached = self._indexed_views.get(idx)
+        if cached is not None and not cached._closed:
+            return cached
         entry = self._env_table[idx]
         child: EnvClient[EnvT] = EnvClient._from_bound_env(
             shard_url=str(entry["url"]).rstrip("/"),
@@ -786,6 +800,9 @@ class EnvClient(Generic[EnvT]):
             env_table=[entry],
             lease_active=False,
         )
+        child._parent_view = self
+        child._parent_view_index = idx
+        self._indexed_views[idx] = child
         self._root_client._child_views.add(child)
         return child
 
@@ -1213,9 +1230,10 @@ class EnvClient(Generic[EnvT]):
                     with contextlib.suppress(Exception):
                         await child.close()
                 self._child_views.clear()
+                self._indexed_views.clear()
                 await self._cleanup_owned_resources()
             else:
-                self._root_client._child_views.discard(self)
+                self._detach_from_parent()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
@@ -1268,6 +1286,17 @@ class EnvClient(Generic[EnvT]):
             with contextlib.suppress(Exception):
                 await srv.close()
 
+    def _detach_from_parent(self) -> None:
+        """Remove this child view from its parent cache and root tracking set."""
+        self._root_client._child_views.discard(self)
+        parent = self._parent_view
+        idx = self._parent_view_index
+        if parent is not None and idx is not None:
+            if parent._indexed_views.get(idx) is self:
+                parent._indexed_views.pop(idx, None)
+            self._parent_view = None
+            self._parent_view_index = None
+
     async def close(self) -> None:
         """Idempotently release this client's lease and clean up owned resources."""
         if self._closed:
@@ -1285,8 +1314,9 @@ class EnvClient(Generic[EnvT]):
                 with contextlib.suppress(Exception):
                     await child.close()
             self._child_views.clear()
+            self._indexed_views.clear()
         else:
-            self._root_client._child_views.discard(self)
+            self._detach_from_parent()
 
         if self._lease_active:
             with contextlib.suppress(Exception):

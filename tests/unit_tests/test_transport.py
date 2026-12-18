@@ -4460,6 +4460,27 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert np.array_equal(a.recv(timeout=5.0), big_2)
         assert np.array_equal(b.recv(timeout=5.0), big_1)
 
+        # Tight recv timeout that expires during a large SHM copy still sends
+        # _ACK_SHM_FRAME without deadlocking a blocking sender, and restores
+        # socket timeout cleanly.
+        big_shm = np.arange(16 * 1024 * 1024, dtype=np.uint8)
+        shm_send_err: list[BaseException] = []
+
+        def _send_blocking_shm() -> None:
+            try:
+                a.send(big_shm)
+            except BaseException as exc:  # pragma: no cover - diagnostic
+                shm_send_err.append(exc)
+
+        t_shm = threading.Thread(target=_send_blocking_shm)
+        t_shm.start()
+        assert b.poll(timeout=5.0) is True
+        received_shm = b.recv(timeout=0.0002)
+        t_shm.join(timeout=5.0)
+        assert not t_shm.is_alive() and not shm_send_err
+        assert np.array_equal(received_shm, big_shm)
+        assert b._sock is not None and b._sock.gettimeout() is None
+
         # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
         # dict keys, and dataclass extra attrs preserve device across LocalConnection.
         if torch.cuda.is_available():
@@ -4506,11 +4527,18 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
                 assert next(iter(e_set)).device.type == "cuda"
                 assert e_box.extra_gpu.device.type == "cuda"
 
+                # Blocking GPU IPC recv must NOT leak the 5s ACK timeout onto the socket.
+                p_sub.send(("make_mixed_gpu", 3))
+                tag_blk, gpu_blk = p_sub.recv()
+                assert tag_blk == "ok" and gpu_blk["gpu"].device.type == "cuda"
+                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
+
                 # Tight timeout after header arrival still delivers IPC ACK cleanly.
                 p_sub.send(("make_mixed_gpu", 7))
                 assert p_sub.poll(timeout=10.0) is True
                 tag2, gpu_res2 = p_sub.recv(timeout=0.0005)
                 assert tag2 == "ok" and gpu_res2["gpu"].device.type == "cuda"
+                assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
                 # Worker must not be deadlocked in _wait_ack; follow-up echo succeeds immediately.
                 p_sub.send(("echo", "post-tight-ipc"))
                 assert p_sub.recv(timeout=5.0) == ("ok", "post-tight-ipc")

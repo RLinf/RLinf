@@ -29,6 +29,9 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
+if TYPE_CHECKING:
+    from multiprocessing.process import BaseProcess
+
 EnvT = TypeVar("EnvT")
 _ItemT = TypeVar("_ItemT")
 
@@ -329,7 +332,7 @@ class ProcessEnvGroup(Generic[EnvT]):
         )
 
     @staticmethod
-    def _reap_exitcode(proc: Any) -> int | None:
+    def _reap_exitcode(proc: BaseProcess) -> int | None:
         """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
         if proc.exitcode is None:
             with contextlib.suppress(Exception):
@@ -385,7 +388,7 @@ class ProcessEnvGroup(Generic[EnvT]):
 
         self._local_envs: list[EnvT] = []
         self._conns: list[LocalConnection] = []
-        self._procs: list[Any] = []
+        self._procs: list[BaseProcess] = []
         self._saved_states: list[bytes] | None = None
         self._offloaded: bool = False
         self._faulted_reason: str | None = None
@@ -445,15 +448,21 @@ class ProcessEnvGroup(Generic[EnvT]):
         def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
             return _WorkerProxy(self, self._normalize_index(index))
 
-    def on(self, ids: int | numbers.Integral | Iterable[int]) -> _GroupSubset[EnvT]:
-        """Return a view targeting only the worker indices in ``ids``."""
+    def normalize_indices(
+        self, ids: int | numbers.Integral | Iterable[int] | None
+    ) -> list[int]:
+        """Validate and normalize worker indices (``None`` selects all workers)."""
+        if ids is None:
+            return list(range(len(self._env_fns)))
         if isinstance(ids, bool):
             raise TypeError(f"Expected int or iterable of worker indices, got {ids!r}.")
         if isinstance(ids, (int, numbers.Integral)):
-            normalized = [self._normalize_index(int(ids))]
-        else:
-            normalized = [self._normalize_index(i) for i in ids]
-        return _GroupSubset(self, normalized)
+            return [self._normalize_index(int(ids))]
+        return [self._normalize_index(i) for i in ids]
+
+    def on(self, ids: int | numbers.Integral | Iterable[int]) -> _GroupSubset[EnvT]:
+        """Return a view targeting only the worker indices in ``ids``."""
+        return _GroupSubset(self, self.normalize_indices(ids))
 
     def __getattr__(self, name: str) -> Callable[..., list[Any]]:
         if name.startswith("_"):
@@ -470,7 +479,7 @@ class ProcessEnvGroup(Generic[EnvT]):
 
     def _gather_replies(
         self,
-        items: list[tuple[int, LocalConnection, Any]],
+        items: list[tuple[int, LocalConnection, BaseProcess]],
         *,
         method_name: str,
         deadline: float | None,
@@ -480,7 +489,7 @@ class ProcessEnvGroup(Generic[EnvT]):
         results: list[Any] = [None] * len(items)
         first_error: Exception | None = None
         fault_reason: str | None = None
-        pending: dict[LocalConnection, tuple[int, int, Any]] = {
+        pending: dict[LocalConnection, tuple[int, int, BaseProcess]] = {
             conn: (pos, idx, proc) for pos, (idx, conn, proc) in enumerate(items)
         }
         wait_action = f"waiting for {method_name}()"
@@ -577,7 +586,7 @@ class ProcessEnvGroup(Generic[EnvT]):
 
         ctx: Any = multiprocessing.get_context(self._start_method.value)
         conns: list[LocalConnection] = []
-        procs: list[Any] = []
+        procs: list[BaseProcess] = []
         try:
             # Phase 1: launch every child process before waiting so init overlaps.
             for idx, fn in enumerate(self._env_fns):

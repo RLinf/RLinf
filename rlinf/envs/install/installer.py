@@ -40,7 +40,13 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ..registry import EnvRegistry
-from ..sandbox import LeaseSpec, Sandbox, SandboxCapabilities, SandboxRegistry
+from ..sandbox import (
+    ArtifactRef,
+    LeaseSpec,
+    Sandbox,
+    SandboxCapabilities,
+    SandboxRegistry,
+)
 from .manifest import EnvManifest
 
 logger = logging.getLogger(__name__)
@@ -231,7 +237,7 @@ class EnvInstaller:
 
     def _provision_slot(
         self, plan: EnvInstallPlan, now: float
-    ) -> tuple[InstalledEnvRecord, Any]:
+    ) -> tuple[InstalledEnvRecord, ArtifactRef]:
         """Build the slot and sandbox artifacts at ``plan.slot_dir`` (caller holds lock)."""
         if plan.install_venv_deps:
             uv_bin = shutil.which("uv")
@@ -287,7 +293,7 @@ class EnvInstaller:
 
     @staticmethod
     def _commit_registry_record(
-        env_dir: Path, record: InstalledEnvRecord, artifact: Any
+        env_dir: Path, record: InstalledEnvRecord, artifact: ArtifactRef
     ) -> None:
         store = EnvRegistryStore(env_dir)
 

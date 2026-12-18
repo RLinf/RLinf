@@ -49,7 +49,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
 
 from rlinf.cli.launcher import VenvResolver
-from rlinf.scheduler.connection.http import HTTPServer, RPCError
+from rlinf.scheduler.connection.http import HTTPServer, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EnvMode, EnvPhase, EvalResult, ShardConfig
@@ -74,6 +74,11 @@ from .process import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
+    from rlinf.scheduler.cluster import Cluster
+    from rlinf.scheduler.placement import PlacementStrategy
+
     from .client import EnvClient
 
 logger = logging.getLogger(__name__)
@@ -179,10 +184,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -200,10 +205,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -220,10 +225,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         name: str | None = None,
         shard: ShardConfig | None = None,
@@ -291,10 +296,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path,
         warm_size: int,
         env_cfg: Any,
-        cluster: Any,
-        placement: Any,
+        cluster: Cluster | None,
+        placement: PlacementStrategy | None,
         compression: CompressionCodec,
-        device: Any,
+        device: str | torch.device | None,
         lease_ttl_s: float,
         shard: ShardConfig | None,
     ) -> None:
@@ -441,10 +446,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
     ) -> EnvServer[Any]:
@@ -482,10 +487,10 @@ class EnvServer(Generic[EnvT]):
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
     ) -> EnvServer[Any]:
@@ -520,10 +525,10 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         dir: str | Path | None = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         overrides: Sequence[str] | None = None,
     ) -> EnvServer[Any]:
@@ -737,7 +742,7 @@ class EnvServer(Generic[EnvT]):
         self,
         *,
         env_index: int | None = None,
-        transport: Any = "auto",
+        transport: TransportMode = "auto",
         timeout_s: float | None = 120.0,
     ) -> EnvClient[EnvT]:
         """Return an :class:`EnvClient` connected directly to this server."""
@@ -2436,6 +2441,7 @@ class EnvServer(Generic[EnvT]):
             "seed_offset": self._seed_offset,
             "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
         }
+        assert self._cluster is not None
         placement = self._placement or NodePlacementStrategy(
             list(range(self._cluster.num_nodes))
         )

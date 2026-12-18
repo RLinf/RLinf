@@ -12,15 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Process-based sandbox and typed multi-process environment group."""
+"""Typed multi-process environment group and respawn-offload primitives."""
 
 from .group import OffloadMode, ProcessEnvGroup, StartMethod, per_env
-from .sandbox import ProcessSandbox
 
 __all__ = [
     "OffloadMode",
     "ProcessEnvGroup",
-    "ProcessSandbox",
     "StartMethod",
     "per_env",
 ]

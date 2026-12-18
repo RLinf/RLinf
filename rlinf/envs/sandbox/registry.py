@@ -22,7 +22,8 @@ import threading
 from collections.abc import Callable, Mapping
 from typing import Any, ClassVar, TypeVar, overload
 
-from ..env import EnvExtensionLoader
+from rlinf.utils.ext_module import load_user_extension_module
+
 from ..install.manifest import EnvManifest
 from .base import Sandbox, SandboxCapabilities
 
@@ -90,7 +91,7 @@ class SandboxRegistry:
             if not cls._BUILTINS_LOADED:
                 cls._BUILTINS_LOADED = True
                 # Built-ins self-register via @SandboxRegistry.register on import.
-                from . import bwrap, container, nono, process, venv  # noqa: F401
+                from . import bwrap, container, nono, venv  # noqa: F401
 
             if not cls._ENTRY_POINTS_LOADED:
                 for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
@@ -107,7 +108,7 @@ class SandboxRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        EnvExtensionLoader.load(logger)
+        load_user_extension_module(logger)
 
     @classmethod
     def get(cls, name: str) -> type[Sandbox]:

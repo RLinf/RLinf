@@ -629,7 +629,13 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         """Initialize the local workspace directory and mark the sandbox running."""
         self._require_unstarted()
         resolved = self._resolve_lease(manifest, lease)
-        self._init_local_workspace(resolved)
+        workdir = self._init_local_workspace(resolved)
+        self._runtime_env = self.build_minimal_sandbox_env(
+            home_dir=str(workdir),
+            manifest_env=manifest.env_vars if manifest is not None else None,
+            sandbox_env=self.env_vars,
+            lease_env=resolved.env_vars,
+        )
         return self
 
     def _init_local_workspace(self, lease: LeaseSpec) -> Path:

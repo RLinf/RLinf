@@ -29,7 +29,6 @@ import ctypes
 import dataclasses
 import math
 import struct
-import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable
@@ -46,13 +45,12 @@ if TYPE_CHECKING:
     import numpy as np
     import torch
 
-from .ring import RingBufferLease, StagingRingBuffer
-
-
-def _loaded_torch() -> Any | None:
-    """Return ``torch`` only when already imported in this process."""
-    return sys.modules.get("torch")
-
+from .ring import (
+    RingBufferLease,
+    StagingRingBuffer,
+    _is_torch_tensor,
+    _loaded_torch,
+)
 
 CompressionCodec = Literal["none", "lz4", "zstd"]
 
@@ -1039,7 +1037,8 @@ class BinaryFrameCodec:
         # Acquire a writable backing view (copying only immutable bytes inputs)
         # so uncompressed tensors and ndarrays can slice zero-copy views from it.
         torch_mod = _loaded_torch()
-        if torch_mod is not None and isinstance(buffer, torch_mod.Tensor):
+        if _is_torch_tensor(buffer):
+            assert torch_mod is not None
             if (
                 buffer.device.type != "cpu"
                 or buffer.dtype != torch_mod.uint8

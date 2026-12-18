@@ -16,19 +16,11 @@
 
 from __future__ import annotations
 
-import importlib
-import logging
-import os
-import threading
-import types
-import weakref
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
-
-_logger = logging.getLogger(__name__)
 
 
 class EnvMode(str, Enum):
@@ -142,57 +134,6 @@ class ShardConfig:
             )
 
 
-class EnvExtensionLoader:
-    """Process-local loader for ``RLINF_EXT_MODULE`` without requiring ``torch`` or ``ray``."""
-
-    _LOADED_MODULES: ClassVar[weakref.WeakSet[types.ModuleType]] = weakref.WeakSet()
-    _LOCK: ClassVar[threading.RLock] = threading.RLock()
-
-    @classmethod
-    def load(cls, log: logging.Logger | None = None) -> None:
-        """Load ``RLINF_EXT_MODULE`` once per process.
-
-        Delegates to ``rlinf.scheduler.cluster.utils.load_user_extension_module``
-        when importable so ``register()`` runs at most once per process across
-        worker init, config validation, :class:`EnvRegistry`, and
-        :class:`SandboxRegistry`.
-        """
-        ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-        if not ext_spec:
-            return
-
-        active_log = log or _logger
-        try:
-            from rlinf.scheduler.cluster.utils import load_user_extension_module
-        except ImportError:
-            load_user_extension_module = None
-
-        if load_user_extension_module is not None:
-            load_user_extension_module(logger=active_log)
-            return
-
-        module_names = [m.strip() for m in ext_spec.split(",") if m.strip()]
-        with cls._LOCK:
-            for mod_name in module_names:
-                mod: types.ModuleType | None = None
-                try:
-                    mod = importlib.import_module(mod_name)
-                    if mod in cls._LOADED_MODULES:
-                        continue
-                    cls._LOADED_MODULES.add(mod)
-                    register_fn = getattr(mod, "register", None)
-                    if callable(register_fn):
-                        register_fn()
-                except ImportError as exc:
-                    active_log.warning(
-                        "Failed to import extension module %r: %s", mod_name, exc
-                    )
-                except Exception:
-                    if mod is not None:
-                        cls._LOADED_MODULES.discard(mod)
-                    raise
-
-
 @dataclass(frozen=True)
 class EvalResult:
     """Structured grading output returned by :meth:`EnvClient.evaluate`."""
@@ -244,8 +185,7 @@ class Env(ABC):
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""
-        del context
-        return raw_chunk_actions
+        return context.to_numpy(raw_chunk_actions)
 
     def hold(self) -> None:
         """Move a physical environment into a safe holding state on abort or fault."""

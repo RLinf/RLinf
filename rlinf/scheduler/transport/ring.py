@@ -21,7 +21,7 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 if TYPE_CHECKING:
     import torch
@@ -30,6 +30,12 @@ if TYPE_CHECKING:
 def _loaded_torch() -> Any | None:
     """Return ``torch`` only when already imported in this process."""
     return sys.modules.get("torch")
+
+
+def _is_torch_tensor(value: object) -> TypeGuard[torch.Tensor]:
+    """Return ``True`` when ``torch`` is already loaded and ``value`` is a Tensor."""
+    torch_mod = _loaded_torch()
+    return torch_mod is not None and isinstance(value, torch_mod.Tensor)
 
 
 @dataclass
