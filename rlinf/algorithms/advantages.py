@@ -26,38 +26,137 @@ if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import TokenRows
 
 
-@register_advantage("gae")
+def _compute_gae_token_rows(
+    rewards: torch.Tensor,
+    values: Optional[TokenRows],
+    loss_mask: TokenRows,
+    idx_to_traj: Optional[list[int]] = None,
+    prompt_lengths: Optional[torch.Tensor] = None,
+    group_size: int = 1,
+    gamma: float = 1.0,
+    gae_lambda: float = 1.0,
+    normalize_advantages: bool = True,
+) -> tuple[TokenRows, TokenRows]:
+    """Compute GAE across complete single-turn or multi-turn ``TokenRows`` episodes."""
+    if not loss_mask:
+        return [], []
+    if idx_to_traj is None:
+        idx_to_traj = list(range(len(loss_mask)))
+    device = loss_mask[0].device
+    if prompt_lengths is None:
+        prompt_lengths = torch.zeros(len(loss_mask), dtype=torch.long, device=device)
+
+    times, trajectories, lengths, last_turns = _episode_action_indices(
+        loss_mask, idx_to_traj, prompt_lengths
+    )
+    if group_size <= 0 or len(lengths) % group_size != 0:
+        raise ValueError(
+            f"Agent GAE requires the trajectory count ({len(lengths)}) to be "
+            f"divisible by a positive group_size ({group_size})."
+        )
+
+    rewards_flat = rewards.reshape(-1)
+    max_len = int(lengths.max())
+    num_trajs = len(lengths)
+    episode_mask = torch.arange(max_len, device=device)[:, None] < lengths
+    episode_rewards = torch.zeros(
+        (max_len, num_trajs), dtype=torch.float32, device=device
+    )
+    episode_rewards[lengths - 1, torch.arange(num_trajs, device=device)] = rewards_flat[
+        last_turns
+    ].float()
+    dones = torch.zeros((max_len + 1, num_trajs), dtype=torch.bool, device=device)
+    dones[lengths, torch.arange(num_trajs, device=device)] = True
+
+    if values is not None:
+        episode_values = values[0].new_zeros((max_len, num_trajs), dtype=torch.float32)
+        episode_values[times, trajectories] = torch.cat(
+            [row[mask] for row, mask in zip(values, loss_mask)]
+        ).float()
+        values_with_bootstrap: Optional[torch.Tensor] = torch.nn.functional.pad(
+            episode_values, (0, 0, 0, 1)
+        )
+    else:
+        values_with_bootstrap = None
+
+    advantages, returns = compute_gae_advantages_and_returns(
+        rewards=episode_rewards,
+        values=values_with_bootstrap,
+        dones=dones,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        normalize_advantages=False,
+    )
+    if normalize_advantages:
+        valid = advantages[episode_mask].double()
+        mean, variance = valid.mean(), valid.var(unbiased=False)
+        advantages = (advantages - mean.float()) / variance.sqrt().clamp_min(
+            1e-8
+        ).float()
+
+    template_rows = values if values is not None else loss_mask
+    turn_advantages = [
+        torch.zeros(row.shape, dtype=torch.float32, device=row.device)
+        for row in template_rows
+    ]
+    turn_returns = [torch.zeros_like(row) for row in turn_advantages]
+    offset = 0
+    for adv, ret, mask in zip(turn_advantages, turn_returns, loss_mask):
+        end = offset + int(mask.sum())
+        adv[mask] = advantages[times[offset:end], trajectories[offset:end]]
+        ret[mask] = returns[times[offset:end], trajectories[offset:end]]
+        offset = end
+    return turn_advantages, turn_returns
+
+
+@register_advantage("gae", dynamic=True, supports_dense=True, requires_critic=True)
 def compute_gae_advantages_and_returns(
     rewards: torch.Tensor,
     gamma: float = 1.0,
     gae_lambda: float = 1.0,
-    values: Optional[torch.Tensor] = None,
+    values: Optional[torch.Tensor | TokenRows] = None,
     normalize_advantages: bool = True,
     normalize_returns: bool = False,
-    loss_mask: Optional[torch.Tensor] = None,
+    loss_mask: Optional[torch.Tensor | TokenRows] = None,
     dones: Optional[torch.Tensor] = None,
     **kwargs,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor | TokenRows, torch.Tensor | TokenRows]:
     """
     Calculate advantages and returns for Proximal Policy Optimization (PPO).
-    NOTE: currently this function does not support auto-reset.
+    NOTE: currently dense embodied mode does not support auto-reset.
 
-    This function implements Generalized Advantage Estimation (GAE) to compute
-    advantages and returns for PPO training. The advantages are normalized
-    using mean and standard deviation for stable training.
+    Supports both dense ``[seq_len, bsz]`` tensors (embodied and transitional
+    dense reasoning) and real-length ``TokenRows`` (unified single-turn and
+    multi-turn actors).
 
     Args:
-        rewards (torch.Tensor): Rewards per timestep. Shape: [seq_len, bsz].
-        values (torch.Tensor): Value function estimates. Shape: [seq_len, bsz].
-        dones (torch.Tensor): Done flags (1 if episode ended, else 0).
-        gamma (float, optional): Discount factor. Defaults to 1.0.
-        gae_lambda (float, optional): GAE smoothing factor. Defaults to 1.0.
-        normalize_advantages (bool, optional): Whether to normalize advantages. Defaults to True.
-        normalize_returns (bool, optional): Whether to normalize returns. Defaults to False.
+        rewards: Rewards per timestep ``[seq_len, bsz]`` for dense mode, or
+            per-sequence rewards ``[num_turns]`` for ``TokenRows`` mode.
+        values: Value function estimates ``[seq_len + 1, bsz]`` for dense mode,
+            or ``TokenRows`` aligned with ``loss_mask`` for ragged mode.
+        dones: Done flags (1 if episode ended, else 0) for dense mode.
+        gamma: Discount factor. Defaults to 1.0.
+        gae_lambda: GAE smoothing factor. Defaults to 1.0.
+        normalize_advantages: Whether to normalize advantages. Defaults to True.
+        normalize_returns: Whether to normalize returns (dense mode). Defaults to False.
+        loss_mask: Action mask tensor or ``TokenRows``.
 
     Returns:
-        Tuple[torch.Tensor, torch.Tensor]: (advantages, returns)
+        Tuple of ``(advantages, returns)``.
     """
+    if isinstance(loss_mask, list):
+        return _compute_gae_token_rows(
+            rewards=rewards,
+            values=values,
+            loss_mask=loss_mask,
+            idx_to_traj=kwargs.get("idx_to_traj"),
+            prompt_lengths=kwargs.get("prompt_lengths"),
+            group_size=kwargs.get("group_size", 1),
+            gamma=gamma,
+            gae_lambda=gae_lambda,
+            normalize_advantages=normalize_advantages,
+        )
+
     T = rewards.shape[0]
     advantages = torch.zeros_like(rewards)
     returns = torch.zeros_like(rewards)
@@ -175,74 +274,54 @@ def compute_gae_dynamic_advantages_and_returns(
         Advantages and returns in the original turn layout, zero outside actions.
         The final turn's reward is applied once; completed episodes bootstrap zero.
     """
-    times, trajectories, lengths, last_turns = _episode_action_indices(
-        loss_mask, idx_to_traj, prompt_lengths
-    )
-    if group_size <= 0 or len(lengths) % group_size != 0:
-        raise ValueError(
-            f"Agent GAE requires the trajectory count ({len(lengths)}) to be "
-            f"divisible by a positive group_size ({group_size})."
-        )
-    episode_values = values[0].new_zeros(
-        (int(lengths.max()), len(lengths)), dtype=torch.float32
-    )
-    episode_values[times, trajectories] = torch.cat(
-        [row[mask] for row, mask in zip(values, loss_mask)]
-    ).float()
-    episode_mask = (
-        torch.arange(len(episode_values), device=values[0].device)[:, None] < lengths
-    )
-    episode_rewards = torch.zeros_like(episode_values)
-    episode_rewards[
-        lengths - 1, torch.arange(len(lengths), device=values[0].device)
-    ] = rewards[last_turns]
-    values_with_bootstrap = torch.nn.functional.pad(episode_values, (0, 0, 0, 1))
-    dones = torch.zeros_like(values_with_bootstrap, dtype=torch.bool)
-    dones[lengths, torch.arange(len(lengths), device=values[0].device)] = True
-    advantages, returns = compute_gae_advantages_and_returns(
-        rewards=episode_rewards,
-        values=values_with_bootstrap,
-        dones=dones,
+    return _compute_gae_token_rows(
+        rewards=rewards,
+        values=values,
+        loss_mask=loss_mask,
+        idx_to_traj=idx_to_traj,
+        prompt_lengths=prompt_lengths,
+        group_size=group_size,
         gamma=gamma,
         gae_lambda=gae_lambda,
-        normalize_advantages=False,
+        normalize_advantages=normalize_advantages,
     )
-    if normalize_advantages:
-        valid = advantages[episode_mask].double()
-        mean, variance = valid.mean(), valid.var(unbiased=False)
-        advantages = (advantages - mean.float()) / variance.sqrt().clamp_min(
-            1e-8
-        ).float()
-
-    turn_advantages = [torch.zeros_like(row, dtype=torch.float32) for row in values]
-    turn_returns = [torch.zeros_like(row) for row in turn_advantages]
-    offset = 0
-    for adv, ret, mask in zip(turn_advantages, turn_returns, loss_mask):
-        end = offset + int(mask.sum())
-        adv[mask] = advantages[times[offset:end], trajectories[offset:end]]
-        ret[mask] = returns[times[offset:end], trajectories[offset:end]]
-        offset = end
-    return turn_advantages, turn_returns
 
 
-@register_advantage("grpo", requires_group_baseline=True)
+@register_advantage(
+    "grpo", dynamic=True, supports_dense=True, requires_group_baseline=True
+)
 def compute_grpo_advantages(
     rewards: torch.Tensor,
-    loss_mask: torch.Tensor,
+    loss_mask: torch.Tensor | TokenRows,
     group_size: int,
     **kwargs,
 ):
     """
-    Compute GRPO advantages.
+    Compute GRPO advantages for dense tensors or real-length ``TokenRows``.
 
     Args:
-        rewards (torch.Tensor): Reward or score values. Shape: [num_groups, group_size]
-        loss_mask (torch.Tensor): Loss mask for valid entries. Shape: [num_groups, group_size]
-        group_size (int): Group size for advantage computation.
+        rewards: Reward or score values.
+        loss_mask: Dense loss mask tensor or ``TokenRows``.
+        group_size: Group size for advantage computation.
 
     Returns:
-        torch.Tensor: advantages
+        Tuple of ``(advantages, None)``.
     """
+    if isinstance(loss_mask, list):
+        if not loss_mask:
+            return [], None
+        idx_to_traj = kwargs.get("idx_to_traj")
+        if idx_to_traj is None:
+            idx_to_traj = list(range(len(loss_mask)))
+        advantage_mode = kwargs.get("advantage_mode", "trajectory")
+        turn_advantages = compute_grpo_turn_advantages(
+            rewards, group_size, idx_to_traj, advantage_mode
+        )
+        return [
+            mask.to(rewards.dtype) * value
+            for mask, value in zip(loss_mask, turn_advantages)
+        ], None
+
     grouped_rewards = rewards.view(-1, group_size)
 
     grouped_reward_mean = grouped_rewards.mean(dim=-1, keepdim=True).expand_as(
@@ -450,34 +529,158 @@ def compute_grpo_dynamic_advantages(
     ], None
 
 
-@register_advantage("reinpp")
+def _compute_reinpp_token_rows(
+    rewards: torch.Tensor,
+    loss_mask: TokenRows,
+    group_size: int,
+    use_reinpp_baseline: bool = False,
+    kl_beta: float = 0.0,
+    logprob: Optional[TokenRows] = None,
+    ref_logprob: Optional[TokenRows] = None,
+    kl_penalty_type: str = "",
+    idx_to_traj: Optional[list[int]] = None,
+    normalize_advantages: bool = True,
+) -> tuple[TokenRows, None]:
+    """Compute REINFORCE++ advantages on real-length ``TokenRows``."""
+    if not loss_mask:
+        return [], None
+    rewards_flat = rewards.reshape(-1).float()
+    num_sequence = len(loss_mask)
+    if rewards_flat.numel() != num_sequence:
+        raise ValueError(
+            f"Rewards size mismatch: {rewards_flat.numel()} != {num_sequence}"
+        )
+
+    if use_reinpp_baseline:
+        if idx_to_traj is None:
+            idx_to_traj = list(range(num_sequence))
+        num_trajectories = max(idx_to_traj) + 1
+        if group_size <= 0 or num_trajectories % group_size != 0:
+            raise ValueError(
+                f"REINFORCE++ baseline requires num_trajectories ({num_trajectories}) "
+                f"to be divisible by positive group_size ({group_size})."
+            )
+        traj_rewards = torch.zeros(
+            num_trajectories, dtype=rewards_flat.dtype, device=rewards_flat.device
+        )
+        traj_counts = torch.zeros(
+            num_trajectories, dtype=torch.long, device=rewards_flat.device
+        )
+        for turn_idx, traj_idx in enumerate(idx_to_traj):
+            traj_rewards[traj_idx] += rewards_flat[turn_idx]
+            traj_counts[traj_idx] += 1
+        traj_rewards = traj_rewards / traj_counts.clamp(min=1).float()
+        grouped = traj_rewards.view(-1, group_size)
+        group_means = grouped.mean(dim=1, keepdim=True).expand_as(grouped).reshape(-1)
+        rewards_flat = torch.stack(
+            [
+                rewards_flat[i] - group_means[traj_idx]
+                for i, traj_idx in enumerate(idx_to_traj)
+            ]
+        )
+
+    ret_rows: TokenRows = []
+    for i, mask in enumerate(loss_mask):
+        bool_mask = mask.bool()
+        r_row = torch.zeros(
+            bool_mask.numel(), dtype=torch.float32, device=bool_mask.device
+        )
+        valid_positions = bool_mask.nonzero(as_tuple=False).flatten()
+        if valid_positions.numel() > 0:
+            r_row[valid_positions[-1]] = rewards_flat[i].to(device=bool_mask.device)
+            if kl_beta > 0:
+                if logprob is None or ref_logprob is None:
+                    raise ValueError(
+                        "REINFORCE++ with kl_beta > 0 requires logprob and ref_logprob."
+                    )
+                kld = kl_penalty(
+                    logprob[i].float(),
+                    ref_logprob[i].float(),
+                    kl_penalty=kl_penalty_type,
+                )
+                r_row = r_row - kl_beta * kld * bool_mask.float()
+            ret_row = torch.cumsum(r_row.flip(dims=[0]), dim=0).flip(dims=[0])
+        else:
+            ret_row = r_row
+        ret_rows.append(ret_row)
+
+    if not normalize_advantages:
+        return [
+            torch.where(mask.bool(), ret_row, torch.zeros_like(ret_row))
+            for ret_row, mask in zip(ret_rows, loss_mask)
+        ], None
+
+    valid_chunks = [ret_row[mask.bool()] for ret_row, mask in zip(ret_rows, loss_mask)]
+    valid_all = (
+        torch.cat(valid_chunks)
+        if valid_chunks
+        else torch.empty(0, dtype=torch.float32, device=loss_mask[0].device)
+    )
+    if valid_all.numel() == 0:
+        return [torch.zeros_like(ret_row) for ret_row in ret_rows], None
+
+    mean = valid_all.mean()
+    var = (valid_all - mean).pow(2).mean()
+    rstd = var.clamp(min=1e-8).rsqrt()
+    adv_rows = [
+        torch.where(
+            mask.bool(),
+            (ret_row - mean) * rstd,
+            torch.zeros_like(ret_row),
+        )
+        for ret_row, mask in zip(ret_rows, loss_mask)
+    ]
+    return adv_rows, None
+
+
+@register_advantage("reinpp", dynamic=True, supports_dense=True)
 def compute_reinpp_advantages(
     rewards: torch.Tensor,
-    loss_mask: torch.Tensor,
-    group_size: int,
+    loss_mask: torch.Tensor | TokenRows,
+    group_size: int = 1,
     use_reinpp_baseline: bool = False,
     kl_beta: float = 0.0,
     logprob=None,
     ref_logprob=None,
     kl_penalty_type: str = "",
+    normalize_advantages: bool = True,
     **kwargs,
 ):
     """
     Compute advantages for reinforce++ and reinforce++ baseline.
 
+    Supports both dense ``[seq_len, bsz]`` tensors and real-length ``TokenRows``.
+
     Args:
-        rewards (torch.Tensor): The reward or score values.
-        loss_mask (torch.Tensor): The loss mask for valid entries.
-        group_size (int): The group size for advantage computation.
-        use_reinpp_baseline (bool, optional): Whether to use reinforce++ baseline.
-        kl_beta (float, optional): KL penalty coefficient.
-        logprob (optional): Log probability of current policy.
-        ref_logprob (optional): Log probability of reference policy.
-        kl_penalty_type (str, optional): Type of KL penalty.
+        rewards: The reward or score values.
+        loss_mask: Dense loss mask tensor or ``TokenRows``.
+        group_size: The group size for advantage computation.
+        use_reinpp_baseline: Whether to use reinforce++ baseline.
+        kl_beta: KL penalty coefficient.
+        logprob: Log probability of current policy.
+        ref_logprob: Log probability of reference policy.
+        kl_penalty_type: Type of KL penalty.
+        normalize_advantages: Whether to apply local z-score normalization in
+            ``TokenRows`` mode. Set to ``False`` when normalizing globally across
+            DP ranks afterwards.
 
     Returns:
-        torch.Tensor: advantages
+        Tuple of ``(advantages, None)``.
     """
+    if isinstance(loss_mask, list):
+        return _compute_reinpp_token_rows(
+            rewards=rewards,
+            loss_mask=loss_mask,
+            group_size=group_size,
+            use_reinpp_baseline=use_reinpp_baseline,
+            kl_beta=kl_beta,
+            logprob=logprob,
+            ref_logprob=ref_logprob,
+            kl_penalty_type=kl_penalty_type,
+            idx_to_traj=kwargs.get("idx_to_traj"),
+            normalize_advantages=normalize_advantages,
+        )
+
     # first group baseline for reinforce++ baseline
     if use_reinpp_baseline:
         grouped_rewards = rewards.view(-1, group_size)  # [num_prompt, group_size]
@@ -559,24 +762,57 @@ def compute_opd_advantages(
     return advantages, None
 
 
-@register_advantage("raw")
+@register_advantage("raw", dynamic=True, supports_dense=True)
 def compute_raw_advantages(
     rewards: torch.Tensor,
-    loss_mask: torch.Tensor,
+    loss_mask: torch.Tensor | TokenRows,
     normalize_advantages: bool = False,
     **kwargs,
 ):
     """
-    Return raw rewards or normalized rewards.
+    Return raw rewards or normalized rewards for dense tensors or ``TokenRows``.
 
     Args:
-        rewards (torch.Tensor): Reward or score values. Shape: [num_groups, group_size]
-        loss_mask (torch.Tensor): Loss mask for valid entries. Shape: [num_groups, group_size]
-        normalize_advantages (bool): Whether to normalize advantages.
+        rewards: Reward or score values.
+        loss_mask: Dense loss mask tensor or ``TokenRows``.
+        normalize_advantages: Whether to normalize advantages.
 
     Returns:
-        torch.Tensor: advantages
+        Tuple of ``(advantages, None)``.
     """
+    if isinstance(loss_mask, list):
+        if not loss_mask:
+            return [], None
+        rewards_flat = rewards.reshape(-1)
+        if rewards_flat.numel() != len(loss_mask):
+            raise ValueError(
+                f"Rewards size mismatch: {rewards_flat.numel()} != {len(loss_mask)}"
+            )
+        adv_rows = [
+            mask.to(rewards_flat.dtype) * value
+            for mask, value in zip(loss_mask, rewards_flat)
+        ]
+        if normalize_advantages:
+            valid = torch.cat(
+                [row[mask.bool()] for row, mask in zip(adv_rows, loss_mask)]
+            )
+            if valid.numel() > 0:
+                mean = valid.mean()
+                std = (
+                    valid.std()
+                    if valid.numel() > 1
+                    else torch.zeros((), dtype=valid.dtype, device=valid.device)
+                )
+                adv_rows = [
+                    torch.where(
+                        mask.bool(),
+                        (row - mean) / (std + 1e-5),
+                        torch.zeros_like(row),
+                    )
+                    for row, mask in zip(adv_rows, loss_mask)
+                ]
+        return adv_rows, None
+
     if rewards.ndim == 2:
         rewards = rewards.reshape(-1)
     advantages = rewards.unsqueeze(0).expand_as(loss_mask) * loss_mask

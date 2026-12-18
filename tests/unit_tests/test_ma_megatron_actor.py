@@ -5332,3 +5332,73 @@ def test_mbridge_vlm_rejects_overlap_grad_reduce_when_vision_unfrozen(monkeypatc
             "fake_sched",
         )
     assert provide_calls == 3
+
+
+@pytest.mark.parametrize(
+    ("tp", "cp", "padding"),
+    [(1, 1, None), (2, 1, 16), (2, 2, 16)],
+)
+def test_preprocess_ragged_seqs_padding_seqlen_matches_dense_and_roundtrips(
+    monkeypatch, tp, cp, padding
+):
+    pytest.importorskip("megatron.core")
+    from rlinf.hybrid_engines.megatron.utils import (
+        postprocess_ragged_seqs,
+        preprocess_packed_seqs,
+        preprocess_ragged_seqs,
+    )
+
+    rows = [
+        torch.arange(1, 6, dtype=torch.long),
+        torch.arange(10, 19, dtype=torch.long),
+        torch.arange(20, 24, dtype=torch.long),
+    ]
+    raw_lengths = [len(row) for row in rows]
+    max_len = max(raw_lengths)
+    dense_ids = torch.zeros((len(rows), max_len), dtype=torch.long)
+    dense_mask = torch.zeros((len(rows), max_len), dtype=torch.bool)
+    for i, row in enumerate(rows):
+        dense_ids[i, : len(row)] = row
+        dense_mask[i, : len(row)] = True
+
+    shards = []
+    params = None
+    for cp_rank in range(cp):
+        _parallel_groups(monkeypatch, tp, cp, cp_rank)
+        ragged_packed, ragged_params = preprocess_ragged_seqs(
+            rows, padding_seqlen=padding
+        )
+        dense_packed, dense_params = preprocess_packed_seqs(
+            dense_ids, dense_mask, padding_seqlen=padding
+        )
+        assert torch.equal(ragged_packed, dense_packed)
+        assert torch.equal(ragged_params.cu_seqlens_q, dense_params.cu_seqlens_q)
+        assert ragged_params.max_seqlen_q == dense_params.max_seqlen_q
+        if padding is not None:
+            assert ragged_packed.shape == (1, padding * len(rows) // cp)
+        shards.append(ragged_packed)
+        params = ragged_params
+
+    # Round-trip recovery ignores trailing zero padding.
+    _parallel_groups(monkeypatch, tp, cp, 0)
+    if cp > 1:
+        from megatron.core import parallel_state
+
+        monkeypatch.setattr(parallel_state, "get_context_parallel_group", lambda: None)
+        monkeypatch.setattr(
+            torch.distributed,
+            "all_gather",
+            lambda out_list, tensor, group=None: [
+                out.copy_(shard) for out, shard in zip(out_list, shards)
+            ],
+        )
+    restored = postprocess_ragged_seqs(shards[0], params, raw_lengths)
+    for got, expected in zip(restored, rows):
+        assert torch.equal(got, expected)
+
+    if padding is not None:
+        with pytest.raises(ValueError, match="smaller than aligned packed token count"):
+            preprocess_ragged_seqs(rows, padding_seqlen=1)
+        if tp * cp > 1:
+            with pytest.raises(ValueError, match="must be divisible by tp \\* cp"):
+                preprocess_ragged_seqs(rows, padding_seqlen=15)

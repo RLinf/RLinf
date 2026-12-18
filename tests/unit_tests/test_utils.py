@@ -3292,7 +3292,7 @@ def test_source_dp_normalization_preserves_unredistributed_weights(
 
 def _empty_rollout_metrics_process(rank, empty_rank, init_file):
     from rlinf.scheduler import Worker
-    from rlinf.utils.distributed import compute_rollout_metrics_dynamic
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
 
     dist.init_process_group(
         "gloo",
@@ -3313,8 +3313,8 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
             "is_end": torch.tensor([] if empty else [True], dtype=torch.bool),
             "idx_to_traj": [] if empty else [0],
         }
-        metrics, prompts, responses = compute_rollout_metrics_dynamic(
-            batch, 8, 8, dist.group.WORLD
+        metrics, prompts, responses = compute_unified_rollout_metrics(
+            batch, data_parallel_group=dist.group.WORLD
         )
         assert metrics["total_num_sequence"] == 1
         assert metrics["reward_scores_traj"] == 1.0
@@ -7613,3 +7613,460 @@ def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: 
 
     with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
         _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)
+
+
+def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
+    from rlinf.utils.actor_batch_ops import normalize_ragged_advantages
+    from rlinf.utils.distributed import compute_unified_rollout_metrics
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        pg = torch.distributed.group.WORLD
+        # Case 1: both ranks have multi-turn data with distinct traj vs turn rewards
+        if rank == 0:
+            batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3, 4]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([9.0, 9.0, 1.0, 3.0]),
+                    torch.tensor([9.0, 9.0, 9.0, 9.0, 5.0, 7.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.0, 0.2, 0.4]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 0.6, 0.8]),
+                ],
+                "prompt_lengths": torch.tensor([2, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 1.0]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [0, 0],
+            }
+        else:
+            batch = {
+                "input_ids": [torch.tensor([7, 8, 9, 10, 11])],
+                "response_mask": [
+                    torch.tensor([False, True, True, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([-5.0, 2.0, 4.0, 6.0, 8.0]),
+                ],
+                "values": [
+                    torch.tensor([0.0, 0.1, 0.3, 0.5, 0.7]),
+                ],
+                "prompt_lengths": torch.tensor([1], dtype=torch.int32),
+                "response_lengths": torch.tensor([4], dtype=torch.int32),
+                "rewards": torch.tensor([0.0]),
+                "is_end": torch.tensor([True]),
+                "idx_to_traj": [0],
+            }
+
+        metrics, total_prompts, total_decodes = compute_unified_rollout_metrics(
+            batch, data_parallel_group=pg
+        )
+        assert total_prompts.tolist() == [2, 4, 1]
+        assert total_decodes.tolist() == [2, 2, 4]
+        assert metrics["total_num_sequence"] == 3.0
+        assert metrics["avg_turns_per_traj"] == pytest.approx(1.5)
+        assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+        assert metrics["reward_scores_turn"] == pytest.approx(2.0 / 3.0)
+        assert metrics["max_prompt_length"] == 4
+        assert metrics["max_response_length"] == 4
+        assert metrics["min_response_length"] == 2
+        assert metrics["max_total_length"] == 6
+        assert metrics["var_response_length"] == pytest.approx(
+            torch.tensor([2.0, 2.0, 4.0]).var().item()
+        )
+        assert metrics["advantages_mean"] == pytest.approx(4.5)
+        assert metrics["advantages_max"] == pytest.approx(8.0)
+        assert metrics["advantages_min"] == pytest.approx(1.0)
+        assert metrics["values_mean"] == pytest.approx(0.45)
+        assert metrics["values_max"] == pytest.approx(0.8)
+        assert metrics["values_min"] == pytest.approx(0.1)
+
+        norm_adv = normalize_ragged_advantages(
+            batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+        )
+        global_valid = torch.tensor(
+            [1.0, 3.0, 5.0, 7.0, 2.0, 4.0, 6.0, 8.0], dtype=torch.float64
+        )
+        expected_mean = global_valid.mean()
+        expected_rstd = torch.rsqrt(global_valid.var(unbiased=False) + 1e-5)
+        for adv_in, mask, adv_out in zip(
+            batch["advantages"], batch["response_mask"], norm_adv
+        ):
+            expected_row = torch.where(
+                mask,
+                ((adv_in.double() - expected_mean) * expected_rstd).float(),
+                torch.zeros_like(adv_in),
+            )
+            torch.testing.assert_close(adv_out, expected_row, atol=1e-5, rtol=1e-5)
+
+        # Case 2: rank 1 has zero rows; collectives must succeed with no NaN.
+        if rank == 1:
+            empty_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "advantages": [],
+                "values": [],
+                "prompt_lengths": torch.empty(0, dtype=torch.int32),
+                "response_lengths": torch.empty(0, dtype=torch.int32),
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "is_end": torch.empty(0, dtype=torch.bool),
+                "idx_to_traj": [],
+            }
+            empty_norm = normalize_ragged_advantages(
+                empty_batch["advantages"],
+                empty_batch["response_mask"],
+                dp_group=pg,
+                device="cpu",
+            )
+            assert empty_norm == []
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                empty_batch, data_parallel_group=pg
+            )
+        else:
+            _ = normalize_ragged_advantages(
+                batch["advantages"], batch["response_mask"], dp_group=pg, device="cpu"
+            )
+            empty_metrics, _, _ = compute_unified_rollout_metrics(
+                batch, data_parallel_group=pg
+            )
+        assert empty_metrics["total_num_sequence"] == 2.0
+        assert empty_metrics["min_response_length"] == 2
+        assert empty_metrics["values_max"] == pytest.approx(0.8)
+
+        # Case 3: multi-rank REINFORCE++ via prepare_actor_step_batch with a
+        # constant-reward rank preserves cross-DP relative signal (does not zero
+        # rank 0 before global normalization).
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        reinpp_batch = {
+            "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+            "response_mask": [
+                torch.tensor([False, True, True]),
+                torch.tensor([False, True, True]),
+            ],
+            "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+            "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+            "rewards": torch.tensor([1.0, 1.0] if rank == 0 else [0.0, 0.0]),
+            "is_end": torch.tensor([True, True]),
+            "idx_to_traj": [0, 1],
+        }
+        reinpp_cfg = OmegaConf.create(
+            {
+                "adv_type": "reinpp",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": True,
+                "use_valid_token_scale": False,
+            }
+        )
+        reinpp_prepared, reinpp_metrics = prepare_actor_step_batch(
+            reinpp_batch,
+            algorithm_cfg=reinpp_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=2,
+            compute_metrics=(rank == 0),
+            metrics_group=None,
+        )
+        expected_sign = 1.0 if rank == 0 else -1.0
+        for adv_row in reinpp_prepared["advantages"]:
+            assert adv_row[0].item() == 0.0
+            assert adv_row[1].item() == pytest.approx(expected_sign, abs=1e-4)
+            assert adv_row[2].item() == pytest.approx(expected_sign, abs=1e-4)
+        # metrics_group=None computes local-only metrics even when distributed is initialized
+        # (so idle ranks skipping compute_metrics never deadlock).
+        if rank == 0:
+            assert reinpp_metrics is not None
+            assert reinpp_metrics["total_num_sequence"] == 2.0
+        else:
+            assert reinpp_metrics is None
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_normalize_ragged_advantages_and_unified_metrics(tmp_path):
+    init_file = str(tmp_path / "dist_norm_metrics")
+    torch.multiprocessing.spawn(
+        _worker_normalize_and_metrics,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
+    import rlinf.utils.actor_batch_ops as batch_ops_mod
+    from rlinf.utils.actor_batch_ops import balance_ragged_samples
+    from rlinf.utils.distributed import _exchange_chunked_all_to_all
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    orig_exchange = batch_ops_mod._exchange_chunked_all_to_all
+    try:
+        pg = torch.distributed.group.WORLD
+        # Skewed lengths on rank 0 vs rank 1, including multimodal, topk, and 2D extra tensor.
+        if rank == 0:
+            lengths = [20, 18]
+            batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in lengths],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([4, 4], dtype=torch.int32),
+                "response_lengths": torch.tensor([16, 14], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 2.0]),
+                "is_end": torch.tensor([True, False]),
+                "multi_modal_inputs": [{"pixel_values": torch.full((2, 3), 1.0)}, None],
+                "rollout_topk_ids": [
+                    torch.zeros((16, 2), dtype=torch.long),
+                    torch.ones((14, 2), dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((16, 2), -0.5),
+                    torch.full((14, 2), -0.25),
+                ],
+                "extra:vec": torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
+            }
+        else:
+            lengths = [4, 2]
+            batch = {
+                "input_ids": [
+                    torch.arange(100, 100 + n, dtype=torch.long) for n in lengths
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in lengths],
+                "advantages": [torch.full((n,), float(n)) for n in lengths],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([3, 1], dtype=torch.int32),
+                "rewards": torch.tensor([3.0, 4.0]),
+                "is_end": torch.tensor([True, True]),
+                "rollout_topk_ids": [
+                    torch.full((3, 2), 2, dtype=torch.long),
+                    torch.full((1, 2), 3, dtype=torch.long),
+                ],
+                "rollout_topk_logprobs": [
+                    torch.full((3, 2), -0.1),
+                    torch.full((1, 2), -0.2),
+                ],
+                "extra:vec": torch.tensor([[5.0, 6.0], [7.0, 8.0]]),
+            }
+
+        # Force tiny chunk_bytes via the shared internal exchange helper to
+        # exercise multi-round chunked all_to_all_single.
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=64
+            )
+        )
+        balanced = balance_ragged_samples(batch, pg)
+        local_lengths = [len(row) for row in balanced["input_ids"]]
+        assert len(local_lengths) == 2
+        assert sum(local_lengths) == 22  # {20, 2} and {18, 4}
+        assert balanced["extra:vec"].shape == (2, 2)
+        for row_ids, adv, topk_ids, resp_len in zip(
+            balanced["input_ids"],
+            balanced["advantages"],
+            balanced["rollout_topk_ids"],
+            balanced["response_lengths"].tolist(),
+        ):
+            assert adv[0].item() == float(len(row_ids))
+            assert topk_ids.shape == (resp_len, 2)
+
+        # Uneven total rows (3 rows across 2 ranks, with rank 1 starting empty).
+        if rank == 0:
+            uneven_batch = {
+                "input_ids": [
+                    torch.arange(10, dtype=torch.long),
+                    torch.arange(6, dtype=torch.long),
+                    torch.arange(4, dtype=torch.long),
+                ],
+                "response_mask": [torch.ones(n, dtype=torch.bool) for n in (10, 6, 4)],
+                "rewards": torch.tensor([1.0, 2.0, 3.0]),
+            }
+        else:
+            uneven_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+            }
+        batch_ops_mod._exchange_chunked_all_to_all = (
+            lambda outgoing, group: _exchange_chunked_all_to_all(
+                outgoing, group, chunk_bytes=32
+            )
+        )
+        balanced_uneven = balance_ragged_samples(uneven_batch, pg)
+        assert sum(len(row) for row in balanced_uneven["input_ids"]) == 10
+
+        # Single row total across 2 ranks: empty receiver must omit multi_modal_inputs.
+        if rank == 0:
+            single_mm_batch = {
+                "input_ids": [torch.arange(5, dtype=torch.long)],
+                "response_mask": [torch.ones(5, dtype=torch.bool)],
+                "rewards": torch.tensor([1.0]),
+                "multi_modal_inputs": [{"pixel_values": torch.ones(1, 3)}],
+            }
+        else:
+            single_mm_batch = {
+                "input_ids": [],
+                "response_mask": [],
+                "rewards": torch.empty(0, dtype=torch.float32),
+                "multi_modal_inputs": [],
+            }
+        balanced_single = balance_ragged_samples(single_mm_batch, pg)
+        if rank == 1:
+            assert balanced_single["input_ids"] == []
+            assert "multi_modal_inputs" not in balanced_single
+    finally:
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        torch.distributed.destroy_process_group()
+
+
+def test_actor_batch_ops_balance_ragged_samples_chunked(tmp_path):
+    init_file = str(tmp_path / "dist_balance_samples")
+    torch.multiprocessing.spawn(
+        _worker_balance_ragged_samples,
+        args=(2, init_file),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_actor_batch_ops_receive_prepare_split_and_restore(tmp_path):
+    from rlinf.algorithms.registry import get_loss_scales
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
+    from rlinf.utils.actor_batch_ops import (
+        prepare_actor_step_batch,
+        receive_step_groups,
+        restore_ragged_order,
+        split_ragged_microbatches,
+    )
+
+    class _LocalChannel:
+        is_local = True
+
+        def __init__(self, items):
+            self._iter = iter(items)
+
+        def get(self):
+            return next(self._iter)
+
+    single_turn = RolloutResult(
+        num_sequence=2,
+        group_size=2,
+        prompt_lengths=[2, 2],
+        prompt_ids=[[1, 2], [3, 4]],
+        response_lengths=[2, 3],
+        response_ids=[[5, 6], [7, 8, 9]],
+        is_end=[True, True],
+        rewards=[1.0, 0.0],
+        rollout_logprobs=[[-0.2, -0.3], [-0.4, -0.5, -0.6]],
+    )
+    results = receive_step_groups(
+        _LocalChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert len(results) == 1
+    assert isinstance(results[0], DynamicRolloutResult)
+    batch = results[0].to_actor_batch()
+
+    algo_cfg = OmegaConf.create(
+        {
+            "adv_type": "grpo",
+            "group_size": 2,
+            "n_minibatches": 1,
+            "normalize_advantages": True,
+            "use_valid_token_scale": False,
+        }
+    )
+    prepared, metrics = prepare_actor_step_batch(
+        batch,
+        algorithm_cfg=algo_cfg,
+        task_type="reasoning",
+        device="cpu",
+        dp_world_size=1,
+        rollout_batch_size=1,
+        loss_scale_fns=get_loss_scales(["group_level"]),
+        pack_traj=True,
+        dp_balance_mode="none",
+        compute_metrics=True,
+    )
+    assert "idx_to_traj" not in prepared
+    assert not any(key.startswith("extra:") for key in prepared)
+    assert metrics is not None
+    assert metrics["reward_scores_traj"] == pytest.approx(0.5)
+    assert metrics["avg_turns_per_traj"] == pytest.approx(1.0)
+    assert metrics["min_response_length"] == 2
+    assert metrics["max_response_length"] == 3
+
+    # Fixed split and dynamic batch size split + restore_ragged_order.
+    fixed_iter, total_seqlen, num_mbs, dbs_indices = split_ragged_microbatches(
+        prepared, enable_dynamic_batch_size=False, split_num=2
+    )
+    assert total_seqlen == 9
+    assert num_mbs == 2
+    assert dbs_indices is None
+    assert sum(len(mb["input_ids"]) for mb in fixed_iter) == 2
+
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"file://{tmp_path / 'single_rank_dbs'}",
+        rank=0,
+        world_size=1,
+    )
+    try:
+        dbs_iter, _, dbs_count, dbs_idx = split_ragged_microbatches(
+            prepared,
+            enable_dynamic_batch_size=True,
+            max_tokens_per_mbs=8,
+            alignment=2,
+        )
+        assert dbs_count >= 1
+        emitted = [row for mb in dbs_iter for row in mb["input_ids"]]
+        restored = restore_ragged_order(emitted, dbs_idx)
+        for got, expected in zip(restored, prepared["input_ids"]):
+            assert torch.equal(got, expected)
+    finally:
+        torch.distributed.destroy_process_group()
+
+    with pytest.raises(ValueError, match="dp_balance_mode"):
+        receive_step_groups(_LocalChannel([]), count=0, dp_balance_mode="invalid")
+
+    # Non-local channel without dp_group/dp_rank must not write source_dp=[None, ...].
+    class _RemoteChannel(_LocalChannel):
+        is_local = False
+
+    remote_results = receive_step_groups(
+        _RemoteChannel([single_turn]), count=1, dp_balance_mode="none"
+    )
+    assert "source_dp" not in remote_results[0].extra_fields_train
+    assert len(remote_results[0].to_actor_batch()["input_ids"]) == 2
+
+    with pytest.raises(ValueError, match="cfg is required"):
+        receive_step_groups(_LocalChannel([]), count=0, payload_channels=[])
+
+    with pytest.raises(ValueError, match="rollout_batch_size is required"):
+        prepare_actor_step_batch(
+            results[0].to_actor_batch(),
+            algorithm_cfg=algo_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_world_size=1,
+            rollout_batch_size=None,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+        )
