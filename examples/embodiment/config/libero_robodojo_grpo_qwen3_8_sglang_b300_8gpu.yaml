@@ -7,8 +7,9 @@
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
 #   - rollout (2x SGLang 0.5.22 TP1 + 3-step frozen NEXTN MTP): GPUs 4, 5
 #   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node (CPU osmesa)
-#   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 24 x Cohort-8 = 192
-#     Isaac Sim envs split 12 + 12 across GPUs 6-7 via zero-Ray SubprocessCohortClient
+#   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 16 x Cohort-8 = 128
+#     Isaac Sim envs split 8 + 8 across GPUs 6-7 via zero-Ray SubprocessCohortClient
+#     (24 cohorts saturated the 2 SGLang engines: per-turn generation rose to 15-40s)
 #     (halves per-GPU cuRobo CUDA-graph contention; SGLang KV usage stayed <30% on 3 GPUs)
 #
 # Isolated venv / resident server options:
@@ -51,14 +52,14 @@ data:
   rollout_batch_size: 32
 
 rollout_buffer:
-  # libero 10 + robodojo 26 inflight groups.
-  max_inflight_groups: 36
-  # Must be >= sum(max_ready_groups + max_inflight_groups) = (20+10) + (28+26) = 84
+  # libero 10 + robodojo 18 inflight groups.
+  max_inflight_groups: 28
+  # Must be >= sum(max_ready_groups + max_inflight_groups) = (20+10) + (20+18) = 68
   # so global buffer capacity never stalls either bucket's concurrency.
   max_buffered_groups: 88
   # Closed-loop per-env inflight limits & valid-group batch quotas:
   # - Immune to dynamic GRPO equal-reward pass-rate shifts across LIBERO vs RoboDojo.
-  # - RoboDojo inflight = 24 cohorts + 2 queued groups, so queued groups wait for at
+  # - RoboDojo inflight = 16 cohorts + 2 queued groups, so queued groups wait for at
   #   most ~one episode instead of timing out in env_session_start.
   # - Target 16 LIBERO + 16 RoboDojo valid groups per 32-group step; RoboDojo may
   #   drop to min_batch_groups=12 with LIBERO backfilling up to 20 so the slower
@@ -72,8 +73,8 @@ rollout_buffer:
     robodojo:
       batch_groups: 16
       min_batch_groups: 12
-      max_inflight_groups: 26
-      max_ready_groups: 28
+      max_inflight_groups: 18
+      max_ready_groups: 20
 
 session_server:
   num_servers: 3
@@ -128,7 +129,7 @@ envs:
     max_actor_respawns: 32
     mix_weight: 0.55
     # Stage 3a curriculum: 4 rigid-body (use_fabric=True) tasks with duration-balanced
-    # cohort allocation (3 + 6 + 8 + 7 = 24 cohorts, round-robin across GPUs 6-7). Add articulation /
+    # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts, round-robin across GPUs 6-7). Add articulation /
     # ultra-long-horizon tasks (fill_egg_holder, organize_table,
     # classify_objects_by_language, make_toast) in Stage 3b once dual-arm & return-to-origin
     # skills are established.
@@ -138,14 +139,14 @@ envs:
       - stack_bowls
       - put_bottles_into_dustbin
     task_cohort_counts:
-      general_pickup: 3
-      stack_blocks_by_language: 6
-      stack_bowls: 8
-      put_bottles_into_dustbin: 7
+      general_pickup: 2
+      stack_blocks_by_language: 4
+      stack_bowls: 5
+      put_bottles_into_dustbin: 5
     seeds_path: null
     num_layouts_per_task: 50
     gpu_ids: [6, 7]
-    cohorts_per_gpu: 12
+    cohorts_per_gpu: 8
     cohort_size: 8
     # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
     assets_path: null
