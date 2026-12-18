@@ -497,6 +497,42 @@ def test_auto_save_checkpoint_resaves_restored_window(tmp_path):
         shutil.rmtree(second_checkpoint, ignore_errors=True)
 
 
+def test_record_sglang_result_keeps_previous_segment_logprobs():
+    """Resuming an aborted sequence keeps logprobs from both segments."""
+    from rlinf.data.schema.reasoning_requests import SeqGroupInfo
+
+    group = SeqGroupInfo(id=1, input_ids=[1, 2], answer=[], group_size=1)
+    group.record_sglang_result(
+        0,
+        {
+            "output_ids": [3, 4],
+            "meta_info": {
+                "finish_reason": {"type": "abort"},
+                "output_token_logprobs": [(-0.1, 3), (-0.2, 4)],
+            },
+        },
+    )
+    group.record_sglang_result(
+        0,
+        {
+            "output_ids": [5],
+            "meta_info": {
+                "finish_reason": {"type": "stop"},
+                "output_token_logprobs": [(-0.3, 5)],
+            },
+        },
+    )
+
+    result = group.results[0]
+    assert result["output_ids"] == [3, 4, 5]
+    assert result["meta_info"]["finish_reason"]["type"] == "stop"
+    assert result["meta_info"]["output_token_logprobs"] == [
+        (-0.1, 3),
+        (-0.2, 4),
+        (-0.3, 5),
+    ]
+
+
 class TestD4RLDataset:
     """Tests for loading D4RL transition datasets."""
 
