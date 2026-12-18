@@ -5,10 +5,11 @@
 #
 # Placement (1 node, 8xB300):
 #   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
-#   - rollout (3x SGLang 0.5.22 TP1 + 3-step frozen NEXTN MTP): GPUs 4, 5, 6
-#   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node
+#   - rollout (2x SGLang 0.5.22 TP1 + 3-step frozen NEXTN MTP): GPUs 4, 5
+#   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node (CPU osmesa)
 #   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 16 x Cohort-8 = 128
-#     Isaac Sim envs on GPU 7 (~181/275 GiB) via zero-Ray SubprocessCohortClient
+#     Isaac Sim envs split 8 + 8 across GPUs 6-7 via zero-Ray SubprocessCohortClient
+#     (halves per-GPU cuRobo CUDA-graph contention; SGLang KV usage stayed <30% on 3 GPUs)
 #
 # Isolated venv / resident server options:
 #   - Set `envs.robodojo.python_interpreter_path` to `.venv-robodojo/bin/python`
@@ -36,8 +37,8 @@ cluster:
   num_nodes: 1
   component_placement:
     actor: 0-3
-    rollout: 4-6
-    reward: 4-6
+    rollout: 4-5
+    reward: 4-5
 
 runner:
   experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
@@ -103,7 +104,7 @@ envs:
     enable_depth_tools: True
     overlay_coord_ruler: True
     enable_zoom_crop: False
-    # LIBERO renders via MUJOCO_GL=osmesa on CPU so rollout GPUs 4-6 stay dedicated to SGLang.
+    # LIBERO renders via MUJOCO_GL=osmesa on CPU so rollout GPUs 4-5 stay dedicated to SGLang.
     egl_device_ids: null
     python_interpreter_path: null
 
@@ -123,7 +124,7 @@ envs:
     max_actor_respawns: 32
     mix_weight: 0.55
     # Stage 3a curriculum: 4 rigid-body (use_fabric=True) tasks with duration-balanced
-    # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts on GPU 7). Add articulation /
+    # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts, round-robin across GPUs 6-7). Add articulation /
     # ultra-long-horizon tasks (fill_egg_holder, organize_table,
     # classify_objects_by_language, make_toast) in Stage 3b once dual-arm & return-to-origin
     # skills are established.
@@ -139,8 +140,8 @@ envs:
       put_bottles_into_dustbin: 5
     seeds_path: null
     num_layouts_per_task: 50
-    gpu_ids: [7]
-    cohorts_per_gpu: 16
+    gpu_ids: [6, 7]
+    cohorts_per_gpu: 8
     cohort_size: 8
     # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
     assets_path: null
