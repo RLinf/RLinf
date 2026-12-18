@@ -1718,3 +1718,33 @@ class BinaryFrameCodec:
         if moved_accel_device is not None:
             self._sync_device_stream(moved_accel_device)
         return restored
+
+    def encode_meta(self, obj: Any) -> bytes | bytearray:
+        """Encode control metadata via ``RLF1`` with ``PKL1`` pickle fallback."""
+        try:
+            return self.encode(obj)
+        except (TypeError, ValueError, OverflowError):
+            import pickle
+
+            try:
+                raw = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                import cloudpickle
+
+                raw = cloudpickle.dumps(obj)
+            return b"PKL1" + raw
+
+    def decode_meta(self, raw: bytes | bytearray | memoryview) -> Any:
+        """Decode control metadata produced by :meth:`encode_meta`."""
+        mv = memoryview(raw)
+        if len(mv) >= 4:
+            magic = bytes(mv[:4])
+            if magic == b"RLF1":
+                return self.decode(mv)
+            if magic == b"PKL1":
+                import pickle
+
+                return pickle.loads(mv[4:])
+        import pickle
+
+        return pickle.loads(bytes(mv))

@@ -24,6 +24,7 @@ from __future__ import annotations
 import array
 import contextlib
 import fcntl
+import itertools
 import json
 import logging
 import os
@@ -36,8 +37,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import (
@@ -1278,82 +1278,86 @@ class CPUTensorGroup:
         first_chunk: memoryview,
         rest_iter: Iterable[memoryview],
     ) -> bool:
-        """Stream ``total_nbytes`` over double-buffered POSIX SHM with per-chunk ACKs.
+        """Stream ``total_nbytes`` over 1-2 pre-reserved POSIX SHM slots with ACKs.
 
-        Acquires the chunk-0 SHM slot before writing the ``_MODE_SHM_STREAM``
-        header so transient pool contention falls back cleanly to inline socket
-        framing (returns ``False``). Once the header is written, any error
-        evicts the socket to prevent mid-frame stream desynchronization.
+        Reserves 1 slot (and opportunistically a 2nd slot for ping-pong overlap)
+        before writing ``_MODE_SHM_STREAM`` to the socket. If slot 0 cannot be
+        reserved, returns ``False`` so the caller falls back cleanly to inline
+        socket framing. Once reserved, those owned slots are reused for every
+        chunk so concurrent channels can never fail mid-stream with ``MemoryError``.
         """
-        pool_name_b = shm_pool.name.encode("utf-8")
-        hdr = self._PACKET_HDR.pack(
-            self._MODE_SHM_STREAM, 0, len(pool_name_b), total_nbytes, chunk_bytes
-        )
+        slot_bytes = min(total_nbytes, max(chunk_bytes, 1))
+        slots: list[SHMTensorRef] = []
         try:
-            first_ref = shm_pool.put_view(
-                first_chunk, dtype_name="u8", shape=(len(first_chunk),)
-            )
+            slots.append(shm_pool.alloc_slot(slot_bytes))
         except (MemoryError, OSError):
             return False
 
-        inflight: deque[SHMTensorRef] = deque([first_ref])
+        if total_nbytes > slot_bytes and self._SHM_STREAM_PIPELINE_DEPTH > 1:
+            with contextlib.suppress(MemoryError, OSError):
+                slots.append(shm_pool.alloc_slot(slot_bytes))
+
+        pool_name_b = shm_pool.name.encode("utf-8")
+        hdr = self._PACKET_HDR.pack(
+            self._MODE_SHM_STREAM, 0, len(pool_name_b), total_nbytes, slot_bytes
+        )
         ack_buf = bytearray(1)
         ack_mv = memoryview(ack_buf)
+        num_slots = len(slots)
 
-        def _wait_one_ack() -> None:
-            ref = inflight.popleft()
-            try:
-                SocketStreamIO.recv_exact_into(sock, ack_mv)
-            finally:
-                with contextlib.suppress(KeyError, RuntimeError):
-                    shm_pool.release(ref)
+        def _iter_bounded_chunks() -> Iterator[memoryview]:
+            for raw in itertools.chain((first_chunk,), rest_iter):
+                n = len(raw)
+                if n == 0:
+                    continue
+                if n <= slot_bytes:
+                    yield raw
+                else:
+                    for off in range(0, n, slot_bytes):
+                        yield raw[off : min(off + slot_bytes, n)]
 
         try:
+            bounded = _iter_bounded_chunks()
+            first_piece = next(bounded)
+            first_take = len(first_piece)
+            shm_pool.write_slot(slots[0], first_piece)
             first_chunk_hdr = self._SHM_STREAM_CHUNK_HDR.pack(
-                first_ref.offset, len(first_chunk)
+                slots[0].offset, first_take
             )
             SocketStreamIO.send_chunks(sock, [hdr, pool_name_b, first_chunk_hdr])
-            sent = len(first_chunk)
-            while len(inflight) >= self._SHM_STREAM_PIPELINE_DEPTH:
-                _wait_one_ack()
-            for chunk_mv in rest_iter:
-                take = len(chunk_mv)
-                if take == 0:
-                    continue
-                ref: SHMTensorRef | None = None
-                while ref is None:
-                    try:
-                        ref = shm_pool.put_view(
-                            chunk_mv, dtype_name="u8", shape=(take,)
-                        )
-                    except MemoryError:
-                        if not inflight:
-                            raise
-                        # Drain one in-flight slot outside any OSError swallow so
-                        # peer socket resets or timeouts propagate immediately.
-                        _wait_one_ack()
-                chunk_hdr = self._SHM_STREAM_CHUNK_HDR.pack(ref.offset, take)
-                inflight.append(ref)
+            inflight = 1
+            chunk_idx = 1
+            sent = first_take
+
+            for piece in bounded:
+                take = len(piece)
+                if inflight >= num_slots:
+                    SocketStreamIO.recv_exact_into(sock, ack_mv)
+                    inflight -= 1
+                slot = slots[chunk_idx % num_slots]
+                shm_pool.write_slot(slot, piece)
+                chunk_hdr = self._SHM_STREAM_CHUNK_HDR.pack(slot.offset, take)
                 SocketStreamIO.send_chunks(sock, [chunk_hdr])
+                inflight += 1
+                chunk_idx += 1
                 sent += take
-                while len(inflight) >= self._SHM_STREAM_PIPELINE_DEPTH:
-                    _wait_one_ack()
+
             if sent != total_nbytes:
                 raise RuntimeError(
                     f"SHM stream byte count mismatch on {self.group_name}: "
                     f"expected {total_nbytes}, sent {sent}."
                 )
-            while inflight:
-                _wait_one_ack()
+            while inflight > 0:
+                SocketStreamIO.recv_exact_into(sock, ack_mv)
+                inflight -= 1
             return True
         except BaseException:
             self._evict_outgoing_socket(key, sock)
             raise
         finally:
-            while inflight:
-                ref = inflight.popleft()
+            for slot in slots:
                 with contextlib.suppress(KeyError, RuntimeError):
-                    shm_pool.release(ref)
+                    shm_pool.release(slot)
 
     def _send_raw_view(
         self,
@@ -1525,39 +1529,149 @@ class CPUTensorGroup:
             self._evict_outgoing_socket(key, sock)
             raise
 
-    def _recv_shm_stream_into_view(
+    def _recv_packet_header(
+        self, sock: socket.socket, src_rank: int
+    ) -> tuple[int, int, int, int]:
+        """Read and validate one 20-byte CPU wire packet header."""
+        hdr_buf = bytearray(self._PACKET_HDR.size)
+        SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
+        mode, _, pool_name_len, nbytes, shm_offset = self._PACKET_HDR.unpack_from(
+            hdr_buf, 0
+        )
+        if mode not in (
+            self._MODE_INLINE,
+            self._MODE_SHM,
+            self._MODE_INLINE_ACK,
+            self._MODE_SHM_STREAM,
+        ):
+            raise RuntimeError(
+                f"Unknown CPU wire mode {mode!r} on group {self.group_name} "
+                f"from rank {src_rank}."
+            )
+        return mode, pool_name_len, nbytes, shm_offset
+
+    def _recv_packet_body(
         self,
         sock: socket.socket,
+        mode: int,
         pool_name_len: int,
         nbytes: int,
+        shm_offset: int,
+        *,
+        chunk_bytes: int,
+        get_chunk_buf: Callable[[int, int], memoryview],
+        on_chunk_ready: Callable[[int, int, int], None],
+    ) -> None:
+        """Read one logical frame body across all wire modes into caller chunk buffers."""
+        if nbytes == 0:
+            if mode in (self._MODE_SHM, self._MODE_SHM_STREAM):
+                if pool_name_len > 0:
+                    SocketStreamIO.recv_exact_into(
+                        sock, memoryview(bytearray(pool_name_len))
+                    )
+                SocketStreamIO.send_chunks(sock, [b"\x01"])
+            elif mode == self._MODE_INLINE_ACK:
+                SocketStreamIO.send_chunks(sock, [b"\x01"])
+            return
+
+        if mode == self._MODE_SHM_STREAM:
+            name_buf = bytearray(pool_name_len)
+            SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
+            pool_name = name_buf.decode("utf-8")
+            pool = self._get_peer_shm_pool(pool_name)
+            chunk_hdr_buf = bytearray(self._SHM_STREAM_CHUNK_HDR.size)
+            chunk_hdr_mv = memoryview(chunk_hdr_buf)
+            off = 0
+            idx = 0
+            while off < nbytes:
+                SocketStreamIO.recv_exact_into(sock, chunk_hdr_mv)
+                c_off, take = self._SHM_STREAM_CHUNK_HDR.unpack_from(chunk_hdr_buf, 0)
+                if take == 0 or off + take > nbytes:
+                    raise RuntimeError(
+                        f"Invalid SHM stream chunk on {self.group_name}: "
+                        f"offset={off}, take={take}, total={nbytes}."
+                    )
+                dst_mv = get_chunk_buf(idx, take)
+                ref = SHMTensorRef(
+                    pool_name=pool_name,
+                    offset=c_off,
+                    nbytes=take,
+                    dtype="u8",
+                    shape=(take,),
+                )
+                pool.copy_into(ref, dst_mv)
+                # ACK SHM immediately so sender refills the slot while
+                # on_chunk_ready overlaps async H2D DMA from dst_mv.
+                SocketStreamIO.send_chunks(sock, [b"\x01"])
+                on_chunk_ready(idx, off, take)
+                off += take
+                idx += 1
+            return
+
+        if mode == self._MODE_SHM:
+            name_buf = bytearray(pool_name_len)
+            SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
+            pool_name = name_buf.decode("utf-8")
+            pool = self._get_peer_shm_pool(pool_name)
+            off = 0
+            idx = 0
+            while off < nbytes:
+                take = min(chunk_bytes, nbytes - off)
+                dst_mv = get_chunk_buf(idx, take)
+                ref = SHMTensorRef(
+                    pool_name=pool_name,
+                    offset=shm_offset + off,
+                    nbytes=take,
+                    dtype="u8",
+                    shape=(take,),
+                )
+                pool.copy_into(ref, dst_mv)
+                on_chunk_ready(idx, off, take)
+                off += take
+                idx += 1
+            SocketStreamIO.send_chunks(sock, [b"\x01"])
+            return
+
+        off = 0
+        idx = 0
+        while off < nbytes:
+            take = min(chunk_bytes, nbytes - off)
+            dst_mv = get_chunk_buf(idx, take)
+            SocketStreamIO.recv_exact_into(sock, dst_mv)
+            on_chunk_ready(idx, off, take)
+            off += take
+            idx += 1
+        if mode == self._MODE_INLINE_ACK:
+            SocketStreamIO.send_chunks(sock, [b"\x01"])
+
+    def _recv_packet_into_view(
+        self,
+        sock: socket.socket,
+        mode: int,
+        pool_name_len: int,
+        nbytes: int,
+        shm_offset: int,
         dst_mv: memoryview,
     ) -> None:
-        """Receive a ``_MODE_SHM_STREAM`` payload into contiguous ``dst_mv``."""
-        name_buf = bytearray(pool_name_len)
-        SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-        pool_name = name_buf.decode("utf-8")
-        pool = self._get_peer_shm_pool(pool_name)
-        chunk_hdr_buf = bytearray(self._SHM_STREAM_CHUNK_HDR.size)
-        chunk_hdr_mv = memoryview(chunk_hdr_buf)
-        off = 0
-        while off < nbytes:
-            SocketStreamIO.recv_exact_into(sock, chunk_hdr_mv)
-            shm_offset, take = self._SHM_STREAM_CHUNK_HDR.unpack_from(chunk_hdr_buf, 0)
-            if take == 0 or off + take > nbytes:
-                raise RuntimeError(
-                    f"Invalid SHM stream chunk on {self.group_name}: "
-                    f"offset={off}, take={take}, total={nbytes}."
-                )
-            ref = SHMTensorRef(
-                pool_name=pool_name,
-                offset=shm_offset,
-                nbytes=take,
-                dtype="u8",
-                shape=(take,),
-            )
-            pool.copy_into(ref, dst_mv[off : off + take])
-            SocketStreamIO.send_chunks(sock, [b"\x01"])
-            off += take
+        """Receive one frame body directly into a single contiguous ``memoryview``."""
+        cursor = 0
+
+        def _get_slice(_idx: int, take: int) -> memoryview:
+            nonlocal cursor
+            start = cursor
+            cursor = start + take
+            return dst_mv[start:cursor]
+
+        self._recv_packet_body(
+            sock,
+            mode,
+            pool_name_len,
+            nbytes,
+            shm_offset,
+            chunk_bytes=max(nbytes, 1),
+            get_chunk_buf=_get_slice,
+            on_chunk_ready=lambda _i, _o, _t: None,
+        )
 
     def _recv_stream_from_peer(
         self,
@@ -1579,108 +1693,24 @@ class CPUTensorGroup:
             else max(1, int(chunk_bytes))
         )
         try:
-            hdr_buf = bytearray(self._PACKET_HDR.size)
-            SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
-            mode, _, pool_name_len, nbytes, shm_offset = self._PACKET_HDR.unpack_from(
-                hdr_buf, 0
+            mode, pool_name_len, nbytes, shm_offset = self._recv_packet_header(
+                sock, src_rank
             )
-            if mode not in (
-                self._MODE_INLINE,
-                self._MODE_SHM,
-                self._MODE_INLINE_ACK,
-                self._MODE_SHM_STREAM,
-            ):
-                raise RuntimeError(
-                    f"Unknown CPU stream wire mode {mode!r} on group {self.group_name} "
-                    f"from rank {src_rank}."
-                )
             if nbytes != expected_nbytes:
                 raise RuntimeError(
                     f"CPU stream size mismatch on group {self.group_name}: "
                     f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
                 )
-            if nbytes == 0:
-                if mode in (self._MODE_SHM, self._MODE_SHM_STREAM):
-                    if pool_name_len > 0:
-                        SocketStreamIO.recv_exact_into(
-                            sock, memoryview(bytearray(pool_name_len))
-                        )
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                elif mode == self._MODE_INLINE_ACK:
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                return
-
-            if mode == self._MODE_SHM_STREAM:
-                name_buf = bytearray(pool_name_len)
-                SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-                pool_name = name_buf.decode("utf-8")
-                pool = self._get_peer_shm_pool(pool_name)
-                chunk_hdr_buf = bytearray(self._SHM_STREAM_CHUNK_HDR.size)
-                chunk_hdr_mv = memoryview(chunk_hdr_buf)
-                off = 0
-                idx = 0
-                while off < nbytes:
-                    SocketStreamIO.recv_exact_into(sock, chunk_hdr_mv)
-                    c_off, take = self._SHM_STREAM_CHUNK_HDR.unpack_from(
-                        chunk_hdr_buf, 0
-                    )
-                    if take == 0 or off + take > nbytes:
-                        raise RuntimeError(
-                            f"Invalid SHM stream chunk on {self.group_name}: "
-                            f"offset={off}, take={take}, total={nbytes}."
-                        )
-                    dst_mv = get_chunk_buf(idx, take)
-                    ref = SHMTensorRef(
-                        pool_name=pool_name,
-                        offset=c_off,
-                        nbytes=take,
-                        dtype="u8",
-                        shape=(take,),
-                    )
-                    pool.copy_into(ref, dst_mv)
-                    # ACK SHM immediately so sender refills the slot while
-                    # on_chunk_ready overlaps async H2D DMA from dst_mv.
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                    on_chunk_ready(idx, off, take)
-                    off += take
-                    idx += 1
-                return
-
-            if mode == self._MODE_SHM:
-                name_buf = bytearray(pool_name_len)
-                SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-                pool_name = name_buf.decode("utf-8")
-                pool = self._get_peer_shm_pool(pool_name)
-                off = 0
-                idx = 0
-                while off < nbytes:
-                    take = min(eff_chunk, nbytes - off)
-                    dst_mv = get_chunk_buf(idx, take)
-                    ref = SHMTensorRef(
-                        pool_name=pool_name,
-                        offset=shm_offset + off,
-                        nbytes=take,
-                        dtype="u8",
-                        shape=(take,),
-                    )
-                    pool.copy_into(ref, dst_mv)
-                    on_chunk_ready(idx, off, take)
-                    off += take
-                    idx += 1
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
-                return
-
-            off = 0
-            idx = 0
-            while off < nbytes:
-                take = min(eff_chunk, nbytes - off)
-                dst_mv = get_chunk_buf(idx, take)
-                SocketStreamIO.recv_exact_into(sock, dst_mv)
-                on_chunk_ready(idx, off, take)
-                off += take
-                idx += 1
-            if mode == self._MODE_INLINE_ACK:
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
+            self._recv_packet_body(
+                sock,
+                mode,
+                pool_name_len,
+                nbytes,
+                shm_offset,
+                chunk_bytes=eff_chunk,
+                get_chunk_buf=get_chunk_buf,
+                on_chunk_ready=on_chunk_ready,
+            )
         except BaseException:
             self._evict_incoming_socket(key, sock)
             raise
@@ -1732,63 +1762,17 @@ class CPUTensorGroup:
         key = (src_rank, channel_id, role)
         sock = self._get_incoming_socket(src_rank, channel_id, role)
         try:
-            hdr_buf = bytearray(self._PACKET_HDR.size)
-            SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
-            mode, _, pool_name_len, nbytes, shm_offset = self._PACKET_HDR.unpack_from(
-                hdr_buf, 0
+            mode, pool_name_len, nbytes, shm_offset = self._recv_packet_header(
+                sock, src_rank
             )
-            if mode not in (
-                self._MODE_INLINE,
-                self._MODE_SHM,
-                self._MODE_INLINE_ACK,
-                self._MODE_SHM_STREAM,
-            ):
-                raise RuntimeError(
-                    f"Unknown CPU frame wire mode {mode!r} on group {self.group_name} "
-                    f"from rank {src_rank}."
-                )
             if nbytes > SocketStreamIO.MAX_FRAME_BYTES:
                 raise ValueError(
                     f"CPU frame size {nbytes} exceeds limit {SocketStreamIO.MAX_FRAME_BYTES}."
                 )
-            if nbytes == 0:
-                if mode in (self._MODE_SHM, self._MODE_SHM_STREAM):
-                    if pool_name_len > 0:
-                        SocketStreamIO.recv_exact_into(
-                            sock, memoryview(bytearray(pool_name_len))
-                        )
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                elif mode == self._MODE_INLINE_ACK:
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                return bytearray()
-
             out = bytearray(nbytes)
-            if mode == self._MODE_SHM_STREAM:
-                self._recv_shm_stream_into_view(
-                    sock, pool_name_len, nbytes, memoryview(out)
-                )
-                return out
-            # SHM path: attach (and cache) the sender's POSIX pool by name,
-            # copy into out, and send 1B ACK so sender frees the slot.
-            if mode == self._MODE_SHM:
-                name_buf = bytearray(pool_name_len)
-                SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-                pool_name = name_buf.decode("utf-8")
-                pool = self._get_peer_shm_pool(pool_name)
-                ref = SHMTensorRef(
-                    pool_name=pool_name,
-                    offset=shm_offset,
-                    nbytes=nbytes,
-                    dtype="u8",
-                    shape=(nbytes,),
-                )
-                pool.copy_into(ref, memoryview(out))
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
-                return out
-
-            SocketStreamIO.recv_exact_into(sock, memoryview(out))
-            if mode == self._MODE_INLINE_ACK:
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
+            self._recv_packet_into_view(
+                sock, mode, pool_name_len, nbytes, shm_offset, memoryview(out)
+            )
             return out
         except BaseException:
             self._evict_incoming_socket(key, sock)
@@ -1861,23 +1845,9 @@ class CPUTensorGroup:
         key = (src_rank, channel_id, role)
         sock = self._get_incoming_socket(src_rank, channel_id, role)
         try:
-            hdr_buf = bytearray(self._PACKET_HDR.size)
-            SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
-            mode, _, pool_name_len, nbytes, shm_offset = self._PACKET_HDR.unpack_from(
-                hdr_buf, 0
+            mode, pool_name_len, nbytes, shm_offset = self._recv_packet_header(
+                sock, src_rank
             )
-
-            if mode not in (
-                self._MODE_INLINE,
-                self._MODE_SHM,
-                self._MODE_INLINE_ACK,
-                self._MODE_SHM_STREAM,
-            ):
-                raise RuntimeError(
-                    f"Unknown CPU tensor wire mode {mode!r} on group {self.group_name} "
-                    f"from rank {src_rank}."
-                )
-
             expected_nbytes = tensor.numel() * tensor.element_size()
             if nbytes != expected_nbytes:
                 raise RuntimeError(
@@ -1885,14 +1855,9 @@ class CPUTensorGroup:
                     f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
                 )
             if nbytes == 0:
-                if mode in (self._MODE_SHM, self._MODE_SHM_STREAM):
-                    if pool_name_len > 0:
-                        SocketStreamIO.recv_exact_into(
-                            sock, memoryview(bytearray(pool_name_len))
-                        )
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
-                elif mode == self._MODE_INLINE_ACK:
-                    SocketStreamIO.send_chunks(sock, [b"\x01"])
+                self._recv_packet_into_view(
+                    sock, mode, pool_name_len, 0, shm_offset, memoryview(b"")
+                )
                 return
 
             # Copy directly into the destination tensor's raw byte view when
@@ -1905,42 +1870,12 @@ class CPUTensorGroup:
             else:
                 dst_owner = torch.empty(nbytes, dtype=torch.uint8)
             dst_mv = dst_owner.numpy().data.cast("B")
-
-            if mode == self._MODE_SHM_STREAM:
-                self._recv_shm_stream_into_view(sock, pool_name_len, nbytes, dst_mv)
-                if not contig_target:
-                    with torch.no_grad():
-                        tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
-                return
-
-            # SHM path: attach (and cache) the sender's POSIX pool by name,
-            # copy straight into dst_mv, and send 1B ACK so sender frees the slot.
-            if mode == self._MODE_SHM:
-                name_buf = bytearray(pool_name_len)
-                SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
-                pool_name = name_buf.decode("utf-8")
-                pool = self._get_peer_shm_pool(pool_name)
-                ref = SHMTensorRef(
-                    pool_name=pool_name,
-                    offset=shm_offset,
-                    nbytes=nbytes,
-                    dtype="u8",
-                    shape=(nbytes,),
-                )
-                pool.copy_into(ref, dst_mv)
-                if not contig_target:
-                    with torch.no_grad():
-                        tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
-                return
-
-            # Inline UDS/TCP path: stream raw bytes directly into dst_mv.
-            SocketStreamIO.recv_exact_into(sock, dst_mv)
+            self._recv_packet_into_view(
+                sock, mode, pool_name_len, nbytes, shm_offset, dst_mv
+            )
             if not contig_target:
                 with torch.no_grad():
                     tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
-            if mode == self._MODE_INLINE_ACK:
-                SocketStreamIO.send_chunks(sock, [b"\x01"])
         except BaseException:
             self._evict_incoming_socket(key, sock)
             raise

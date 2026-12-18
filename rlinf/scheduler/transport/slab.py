@@ -20,11 +20,15 @@ import contextlib
 import math
 import threading
 from collections.abc import Iterator, Sequence
-from typing import Any, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, ClassVar, Optional
 
 import torch
 
 from ..hardware import DeviceIpcRuntime
+from .accel_plane import AccelPlane
+
+if TYPE_CHECKING:
+    from .cpu_plane import CPUTensorChannel
 
 
 class SlabCodec:
@@ -298,3 +302,85 @@ class DeviceIpcSlabSession:
                     self.runtime.close_imported_slab(key, self.device)
                 else:
                     self.runtime.free_exported_slab(dev_ptr, key, self.device)
+
+    def stream_send(
+        self,
+        src_u8: torch.Tensor,
+        chan: CPUTensorChannel,
+        dst_rank: int,
+    ) -> None:
+        """Stream one contiguous uint8 tensor over this session's raw D2D slabs."""
+        nbytes = src_u8.numel()
+        if nbytes == 0:
+            return
+        dev = self.device
+        rt = self.runtime
+        slab_bytes = self.slab_bytes
+        src_ptr = src_u8.data_ptr()
+        inflight = 0
+        with self.use() as slabs:
+            num_slabs = len(slabs)
+            chunk_idx = 0
+            off = 0
+            while off < nbytes:
+                slot = chunk_idx % num_slabs
+                if inflight >= num_slabs:
+                    chan.recv_reply_bytes(dst_rank=dst_rank)
+                    inflight -= 1
+                take = min(slab_bytes, nbytes - off)
+                slab_ptr, _ = slabs[slot]
+                rt.copy_d2d_async(slab_ptr, src_ptr + off, take, dev)
+                rt.sync_stream(dev)
+                chan.send_bytes(bytes([slot]), dst_rank=dst_rank)
+                inflight += 1
+                off += take
+                chunk_idx += 1
+            while inflight > 0:
+                chan.recv_reply_bytes(dst_rank=dst_rank)
+                inflight -= 1
+
+    def stream_recv(
+        self,
+        dst: torch.Tensor,
+        chan: CPUTensorChannel,
+        src_rank: int,
+    ) -> None:
+        """Receive one tensor from this session's raw D2D slabs into ``dst``."""
+        nbytes = dst.numel() * dst.element_size()
+        if nbytes == 0:
+            return
+        contig = dst.is_contiguous() and not dst.is_conj() and not dst.is_neg()
+        tmp_dst = (
+            None
+            if contig
+            else torch.empty(dst.shape, dtype=dst.dtype, device=dst.device)
+        )
+        work_dst = dst if contig else tmp_dst
+        assert work_dst is not None
+        dst_ptr = work_dst.data_ptr()
+        dev = self.device
+        rt = self.runtime
+        slab_bytes = self.slab_bytes
+        with self.use() as slabs:
+            num_slabs = len(slabs)
+            chunk_idx = 0
+            off = 0
+            while off < nbytes:
+                slot = int(chan.recv_bytes(src_rank=src_rank)[0])
+                expected_slot = chunk_idx % num_slabs
+                if slot != expected_slot:
+                    raise RuntimeError(
+                        f"Device IPC slab slot mismatch: expected {expected_slot}, got {slot}."
+                    )
+                take = min(slab_bytes, nbytes - off)
+                remote_ptr, _ = slabs[slot]
+                rt.copy_d2d_async(dst_ptr + off, remote_ptr, take, dev)
+                rt.sync_stream(dev)
+                chan.send_reply_bytes(bytes([slot]), src_rank=src_rank)
+                off += take
+                chunk_idx += 1
+        if tmp_dst is not None:
+            with torch.no_grad():
+                dst.copy_(tmp_dst)
+            if dst.device.type != "cpu":
+                AccelPlane.sync_current_stream(dst.device)

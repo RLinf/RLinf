@@ -20,13 +20,12 @@ import contextlib
 import itertools
 import logging
 import os
-import pickle
 import socket
 import struct
 import threading
 from collections.abc import Callable, Iterator
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 import torch.distributed as dist
@@ -91,6 +90,7 @@ class Transport:
         self._spec = spec
         self._group_name = spec.name
         self._codec = codec or BinaryFrameCodec()
+        self._meta_codec = BinaryFrameCodec(compression="none", strict_types=True)
         self._logger = logger or logging.getLogger(__name__)
         self._is_initialized = False
         self._init_in_progress = False
@@ -635,7 +635,8 @@ class Transport:
                 f"Transport {self._group_name} was aborted during CPU recv: {self._abort_reason}"
             )
         if not async_op and is_accel and self._no_accel_ccl:
-            tensor.copy_(recv_tensor, non_blocking=True)
+            self.copy_staged_to_accel(device, tensor, recv_tensor)
+            return work, tensor
         return work, recv_tensor
 
     def broadcast(
@@ -692,24 +693,9 @@ class Transport:
                 f"Transport {self._group_name} was aborted during CPU broadcast: {self._abort_reason}"
             )
         if not async_op and is_accel and self._no_accel_ccl and self._rank != src:
-            tensor.copy_(broadcast_tensor, non_blocking=True)
+            self.copy_staged_to_accel(device, tensor, broadcast_tensor)
+            return work, tensor
         return work, broadcast_tensor
-
-    def _encode_ipc_meta(self, obj: Any) -> bytes | bytearray:
-        try:
-            return self._codec.encode(obj)
-        except (TypeError, ValueError, OverflowError):
-            return b"PKL1" + pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-
-    def _decode_ipc_meta(self, raw: bytes | bytearray | memoryview) -> Any:
-        mv = memoryview(raw)
-        if len(mv) >= 4:
-            magic = bytes(mv[:4])
-            if magic == b"RLF1":
-                return self._codec.decode(mv)
-            if magic == b"PKL1":
-                return pickle.loads(mv[4:])
-        return pickle.loads(bytes(mv))
 
     def _get_device_ipc_runtime(self) -> DeviceIpcRuntime | None:
         if self._device_ipc_slab_disabled:
@@ -856,7 +842,7 @@ class Transport:
                 chunk_bytes=chunk_bytes,
                 sync_ack=sync_ack,
             )
-        finally:
+        except BaseException:
             # Drain any prefetched async D2H DMA before unwinding so cached
             # pinned bounce buffers stay valid until DMA ends.
             for slot in list(recorded_slots):
@@ -864,6 +850,13 @@ class Transport:
                 if ev is not None:
                     with contextlib.suppress(Exception):
                         ev.synchronize()
+            raise
+        else:
+            for slot in list(recorded_slots):
+                ev = tx_events[slot]
+                if ev is not None:
+                    ev.synchronize()
+        finally:
             recorded_slots.clear()
 
     def _recv_accel_via_cpu_bounce(
@@ -957,101 +950,24 @@ class Transport:
                 get_chunk_buf=_get_pinned_buf,
                 on_chunk_ready=_on_chunk_ready,
             )
-        finally:
+        except BaseException:
             for slot in list(recorded_slots):
                 ev = rx_events[slot]
                 if ev is not None:
                     with contextlib.suppress(Exception):
                         ev.synchronize()
+            raise
+        else:
+            for slot in list(recorded_slots):
+                ev = rx_events[slot]
+                if ev is not None:
+                    ev.synchronize()
+        finally:
             recorded_slots.clear()
 
         if tmp_dst is not None:
             with torch.no_grad():
                 dst.copy_(tmp_dst)
-
-    def _stream_send_device_ipc_session(
-        self,
-        session: DeviceIpcSlabSession,
-        src_u8: torch.Tensor,
-        chan: CPUTensorChannel,
-        dst_rank: int,
-    ) -> None:
-        """Stream one contiguous uint8 tensor over persistent double-buffered raw D2D slabs."""
-        nbytes = src_u8.numel()
-        if nbytes == 0:
-            return
-        dev = session.device
-        rt = session.runtime
-        slab_bytes = session.slab_bytes
-        src_ptr = src_u8.data_ptr()
-        inflight = 0
-        with session.use() as slabs:
-            num_slabs = len(slabs)
-            chunk_idx = 0
-            off = 0
-            while off < nbytes:
-                slot = chunk_idx % num_slabs
-                if inflight >= num_slabs:
-                    chan.recv_reply_bytes(dst_rank=dst_rank)
-                    inflight -= 1
-                take = min(slab_bytes, nbytes - off)
-                slab_ptr, _ = slabs[slot]
-                rt.copy_d2d_async(slab_ptr, src_ptr + off, take, dev)
-                rt.sync_stream(dev)
-                chan.send_bytes(bytes([slot]), dst_rank=dst_rank)
-                inflight += 1
-                off += take
-                chunk_idx += 1
-            while inflight > 0:
-                chan.recv_reply_bytes(dst_rank=dst_rank)
-                inflight -= 1
-
-    def _stream_recv_device_ipc_session(
-        self,
-        session: DeviceIpcSlabSession,
-        dst: torch.Tensor,
-        chan: CPUTensorChannel,
-        src_rank: int,
-    ) -> None:
-        """Receive one tensor from persistent double-buffered raw D2D slabs into ``dst``."""
-        nbytes = dst.numel() * dst.element_size()
-        if nbytes == 0:
-            return
-        contig = dst.is_contiguous() and not dst.is_conj() and not dst.is_neg()
-        tmp_dst = (
-            None
-            if contig
-            else torch.empty(dst.shape, dtype=dst.dtype, device=dst.device)
-        )
-        work_dst = dst if contig else tmp_dst
-        assert work_dst is not None
-        dst_ptr = work_dst.data_ptr()
-        dev = session.device
-        rt = session.runtime
-        slab_bytes = session.slab_bytes
-        with session.use() as slabs:
-            num_slabs = len(slabs)
-            chunk_idx = 0
-            off = 0
-            while off < nbytes:
-                slot = int(chan.recv_bytes(src_rank=src_rank)[0])
-                expected_slot = chunk_idx % num_slabs
-                if slot != expected_slot:
-                    raise RuntimeError(
-                        f"Device IPC slab slot mismatch: expected {expected_slot}, got {slot}."
-                    )
-                take = min(slab_bytes, nbytes - off)
-                remote_ptr, _ = slabs[slot]
-                rt.copy_d2d_async(dst_ptr + off, remote_ptr, take, dev)
-                rt.sync_stream(dev)
-                chan.send_reply_bytes(bytes([slot]), src_rank=src_rank)
-                off += take
-                chunk_idx += 1
-        if tmp_dst is not None:
-            with torch.no_grad():
-                dst.copy_(tmp_dst)
-            if dst.device.type != "cpu":
-                AccelPlane.sync_current_stream(dst.device)
 
     def _register_device_ipc_session(
         self,
@@ -1099,7 +1015,7 @@ class Transport:
                     self._IPC_HDR_STRUCT.pack(self._IPC_TAG_DEV_IPC, sid),
                     dst_rank=dst_rank,
                 )
-                self._stream_send_device_ipc_session(session, src_u8, chan, dst_rank)
+                session.stream_send(src_u8, chan, dst_rank)
                 return
 
             # One-time handshake establishing persistent 2 x DEVICE_IPC_SLAB_BYTES slabs.
@@ -1108,7 +1024,9 @@ class Transport:
                 self._IPC_INIT_STRUCT.pack(self._IPC_TAG_DEV_IPC_INIT, sid, slab_bytes),
                 dst_rank=dst_rank,
             )
-            peer_probe = self._decode_ipc_meta(chan.recv_reply_bytes(dst_rank=dst_rank))
+            peer_probe = self._meta_codec.decode_meta(
+                chan.recv_reply_bytes(dst_rank=dst_rank)
+            )
             if peer_probe.get("ok"):
                 peer_pid = peer_probe.get("pid")
                 new_session: DeviceIpcSlabSession | None = None
@@ -1121,7 +1039,7 @@ class Transport:
                     )
                 except Exception as exc:
                     chan.send_bytes(
-                        self._encode_ipc_meta({"ok": False}), dst_rank=dst_rank
+                        self._meta_codec.encode_meta({"ok": False}), dst_rank=dst_rank
                     )
                     self._logger.warning(
                         "Device IPC slab export failed on %s (%s); falling back to CPU-SHM.",
@@ -1132,20 +1050,18 @@ class Transport:
                     owned_session: DeviceIpcSlabSession | None = new_session
                     try:
                         chan.send_bytes(
-                            self._encode_ipc_meta(
+                            self._meta_codec.encode_meta(
                                 {"ok": True, "keys": [k for _, k in new_session.slabs]}
                             ),
                             dst_rank=dst_rank,
                         )
-                        import_ack = self._decode_ipc_meta(
+                        import_ack = self._meta_codec.decode_meta(
                             chan.recv_reply_bytes(dst_rank=dst_rank)
                         )
                         if import_ack.get("ok"):
                             owned_session = None
                             self._register_device_ipc_session(session_key, new_session)
-                            self._stream_send_device_ipc_session(
-                                new_session, src_u8, chan, dst_rank
-                            )
+                            new_session.stream_send(src_u8, chan, dst_rank)
                             return
                         self._logger.warning(
                             "Device IPC slab import rejected on %s (%s); falling back to CPU-SHM.",
@@ -1183,7 +1099,7 @@ class Transport:
             _, sid = self._IPC_HDR_STRUCT.unpack_from(hdr_raw, 0)
             with self._ipc_state_lock:
                 session = self._device_ipc_sessions[(lane, channel_id, sid)]
-            self._stream_recv_device_ipc_session(session, dst, chan, src_rank)
+            session.stream_recv(dst, chan, src_rank)
             return
 
         if tag == self._IPC_TAG_DEV_IPC_INIT:
@@ -1191,17 +1107,19 @@ class Transport:
             runtime = self._get_device_ipc_runtime()
             if runtime is None:
                 chan.send_reply_bytes(
-                    self._encode_ipc_meta({"ok": False}), src_rank=src_rank
+                    self._meta_codec.encode_meta({"ok": False}), src_rank=src_rank
                 )
                 self._device_ipc_slab_disabled = True
                 self._recv_accel_via_cpu_bounce(dst, chan, src_rank, lane, channel_id)
                 return
 
             chan.send_reply_bytes(
-                self._encode_ipc_meta({"ok": True, "pid": runtime.get_peer_pid()}),
+                self._meta_codec.encode_meta(
+                    {"ok": True, "pid": runtime.get_peer_pid()}
+                ),
                 src_rank=src_rank,
             )
-            keys_msg = self._decode_ipc_meta(chan.recv_bytes(src_rank=src_rank))
+            keys_msg = self._meta_codec.decode_meta(chan.recv_bytes(src_rank=src_rank))
             if keys_msg.get("ok"):
                 new_session: DeviceIpcSlabSession | None = None
                 try:
@@ -1218,7 +1136,7 @@ class Transport:
                         exc,
                     )
                     chan.send_reply_bytes(
-                        self._encode_ipc_meta({"ok": False, "err": str(exc)}),
+                        self._meta_codec.encode_meta({"ok": False, "err": str(exc)}),
                         src_rank=src_rank,
                     )
                 if new_session is not None:
@@ -1226,11 +1144,9 @@ class Transport:
                         (lane, channel_id, sid), new_session
                     )
                     chan.send_reply_bytes(
-                        self._encode_ipc_meta({"ok": True}), src_rank=src_rank
+                        self._meta_codec.encode_meta({"ok": True}), src_rank=src_rank
                     )
-                    self._stream_recv_device_ipc_session(
-                        new_session, dst, chan, src_rank
-                    )
+                    new_session.stream_recv(dst, chan, src_rank)
                     return
             self._device_ipc_slab_disabled = True
             self._recv_accel_via_cpu_bounce(dst, chan, src_rank, lane, channel_id)
@@ -1266,7 +1182,9 @@ class Transport:
                 if self.supports_native_tensor_ipc:
                     AccelPlane.sync_current_stream(tensor.device)
                     handle = AccelPlane.pack_ipc_tensor(tensor)
-                    chan.send_bytes(self._encode_ipc_meta(handle), dst_rank=dst_rank)
+                    chan.send_bytes(
+                        self._meta_codec.encode_meta(handle), dst_rank=dst_rank
+                    )
                     chan.recv_reply_bytes(dst_rank=dst_rank)
                     AccelPlane.ipc_collect(tensor.device)
                 else:
@@ -1325,7 +1243,9 @@ class Transport:
                     channel_id, collective=collective, is_send=False, src_rank=src_rank
                 )
                 if self.supports_native_tensor_ipc:
-                    handle = self._decode_ipc_meta(chan.recv_bytes(src_rank=peer_src))
+                    handle = self._meta_codec.decode_meta(
+                        chan.recv_bytes(src_rank=peer_src)
+                    )
                     AccelPlane.unpack_ipc_tensor(handle, dst.device, out=dst)
                     chan.send_reply_bytes(b"\x01", src_rank=peer_src)
                     AccelPlane.ipc_collect(dst.device)
@@ -1381,7 +1301,9 @@ class Transport:
                 channel_id, collective=collective, is_send=False, src_rank=src_rank
             )
             try:
-                handle = self._decode_ipc_meta(chan.recv_bytes(src_rank=peer_src))
+                handle = self._meta_codec.decode_meta(
+                    chan.recv_bytes(src_rank=peer_src)
+                )
                 with AccelPlane.open_ipc_tensor(handle, device) as remote_slab:
                     yield remote_slab
                 chan.send_reply_bytes(b"\x01", src_rank=peer_src)

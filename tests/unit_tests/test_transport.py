@@ -4647,6 +4647,103 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         mid_recv_err[0], (EOFError, ConnectionResetError, BrokenPipeError)
     )
 
+    # 7. Concurrent MODE_SHM_STREAM channels sharing a tight SHMBufferPool reserve
+    #    1-2 fixed slots upfront and reuse them without mid-stream MemoryError.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        conc_port = int(s.getsockname()[1])
+
+    conc_src = [
+        torch.arange(512 * 1024, dtype=torch.float32) + 1.0,  # 2 MB (4 x 512 KB)
+        torch.arange(512 * 1024, dtype=torch.float32) + 5.0,  # 2 MB (4 x 512 KB)
+    ]
+    conc_rx: dict[int, torch.Tensor] = {}
+    conc_errs: list[BaseException] = []
+
+    def _run_conc_case(rank: int) -> None:
+        store = dist.TCPStore(
+            "127.0.0.1",
+            conc_port,
+            2,
+            is_master=(rank == 0),
+            timeout=timedelta(seconds=20),
+        )
+        grp = CPUTensorGroup(
+            store=store,
+            rank=rank,
+            world_size=2,
+            num_channels=2,
+            group_name=f"stream_shm_conc_{conc_port}",
+            timeout=timedelta(seconds=20),
+            shm_pool_bytes=2 * 1024 * 1024,
+        )
+        try:
+            if rank == 0:
+                pool = grp._get_or_create_shm_pool()
+                # Pin 900 KB of the 2 MB pool so at most two 512 KB slots fit
+                # across both concurrent channels (1 slot each, no room to re-alloc).
+                hold = pool.put_view(
+                    memoryview(bytearray(900 * 1024)),
+                    dtype_name="u8",
+                    shape=(900 * 1024,),
+                )
+                try:
+                    sub_errs: list[BaseException] = []
+
+                    def _tx_ch(ch: int) -> None:
+                        try:
+                            grp.send_channels[ch].broadcast(conc_src[ch], src=0)
+                        except BaseException as exc:
+                            sub_errs.append(exc)
+
+                    ch_threads = [
+                        threading.Thread(target=_tx_ch, args=(ch,)) for ch in (0, 1)
+                    ]
+                    for th in ch_threads:
+                        th.start()
+                    for th in ch_threads:
+                        th.join(timeout=20)
+                    assert not sub_errs, (
+                        f"Concurrent SHM stream tx failed: {sub_errs!r}"
+                    )
+                finally:
+                    pool.release(hold)
+                assert not grp.is_broken
+                assert len(pool._allocated) == 0
+            else:
+                sub_errs = []
+
+                def _rx_ch(ch: int) -> None:
+                    try:
+                        buf = torch.empty_like(conc_src[ch])
+                        grp.recv_channels[ch].broadcast(buf, src=0)
+                        conc_rx[ch] = buf
+                    except BaseException as exc:
+                        sub_errs.append(exc)
+
+                ch_threads = [
+                    threading.Thread(target=_rx_ch, args=(ch,)) for ch in (0, 1)
+                ]
+                for th in ch_threads:
+                    th.start()
+                for th in ch_threads:
+                    th.join(timeout=20)
+                assert not sub_errs, f"Concurrent SHM stream rx failed: {sub_errs!r}"
+        except BaseException as exc:
+            conc_errs.append(exc)
+        finally:
+            grp.close()
+
+    kt0 = threading.Thread(target=_run_conc_case, args=(0,))
+    kt1 = threading.Thread(target=_run_conc_case, args=(1,))
+    kt0.start()
+    kt1.start()
+    kt0.join(timeout=20)
+    kt1.join(timeout=20)
+    assert not conc_errs, f"Concurrent tight-pool SHM streaming failed: {conc_errs!r}"
+    for ch in (0, 1):
+        assert torch.equal(conc_rx[ch], conc_src[ch])
+
 
 def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
     """Multi-tensor >32 MB payloads round-trip bit-exact over pipelined CPU-SHM, coalesced CUDA IPC, and concurrent 3-rank broadcast."""
@@ -5515,3 +5612,211 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                 ):
                     raise ValueError("unpack failed")
             assert events_order == ["sync", "release"]
+
+    # 5. same_device_ipc CPU-bounce fallback preserves delivery sync_ack on <256 KB
+    #    inline payloads; sync non-CCL Transport.broadcast synchronizes staged H2D
+    #    before dropping the host buffer; final-chunk DMA sync faults propagate.
+    from rlinf.scheduler.transport.cpu_plane import CPUTensorChannel
+
+    seen_sync_acks: list[bool] = []
+    orig_send_stream = CPUTensorChannel.send_stream
+
+    def _spy_send_stream(self, *args, **kwargs):
+        seen_sync_acks.append(bool(kwargs.get("sync_ack", False)))
+        return orig_send_stream(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AcceleratorUtil, "get_device_ipc_runtime", staticmethod(lambda _t: None)
+        )
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
+        )
+        mp.setattr(CPUTensorChannel, "send_stream", _spy_send_stream)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            ack_port = int(s.getsockname()[1])
+
+        host_id = SocketStreamIO.get_host_id()
+        aa0 = WorkerAddress("BounceAck", 0)
+        aa1 = WorkerAddress("BounceAck", 1)
+        ack_spec = ConnectionSpec(
+            name=f"bounce_ack_{ack_port}",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name=aa0.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=4111,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=aa0,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name=aa1.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=4222,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=aa1,
+                ),
+            ),
+            master_addr="127.0.0.1",
+            master_port=ack_port,
+        )
+        small_t = torch.arange(4096, dtype=torch.float32)  # 16 KB (< 256 KB inline)
+        ack_rx: list[torch.Tensor] = []
+        ack_errs: list[BaseException] = []
+
+        def _ack_worker(rank: int) -> None:
+            store = dist.TCPStore(
+                "127.0.0.1",
+                ack_port,
+                2,
+                is_master=(rank == 0),
+                timeout=timedelta(seconds=20),
+            )
+            c = Connection(
+                ack_spec,
+                rank=rank,
+                store=store,
+                start_work_queues=False,
+                local_device=torch.device("cpu"),
+            )
+            c._require_delivery_ack = True
+            try:
+                if rank == 0:
+                    c._send_accel_list([small_t], comm_id=0, same_device_ipc=True)
+                else:
+                    out, _ = c._recv_accel_list(
+                        [(tuple(small_t.shape), small_t.dtype)],
+                        torch.device("cpu"),
+                        comm_id=0,
+                        same_device_ipc=True,
+                    )
+                    ack_rx.extend(out)
+            except BaseException as exc:
+                ack_errs.append(exc)
+            finally:
+                c.close()
+
+        at0 = threading.Thread(target=_ack_worker, args=(0,))
+        at1 = threading.Thread(target=_ack_worker, args=(1,))
+        at0.start()
+        at1.start()
+        at0.join(timeout=20)
+        at1.join(timeout=20)
+    assert not ack_errs, f"same_device_ipc bounce sync_ack check failed: {ack_errs!r}"
+    assert seen_sync_acks == [True]
+    assert len(ack_rx) == 1 and torch.equal(ack_rx[0], small_t)
+
+    if torch.cuda.is_available():
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            bcast_port = int(s.getsockname()[1])
+
+        host_id = SocketStreamIO.get_host_id()
+        bcast_spec = ConnectionSpec(
+            name=f"sync_bcast_dma_{bcast_port}",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name="b0",
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=5111,
+                    accelerator_type=AcceleratorType.INTEL_GPU,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name="b1",
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=5222,
+                    accelerator_type=AcceleratorType.INTEL_GPU,
+                ),
+            ),
+            master_addr="127.0.0.1",
+            master_port=bcast_port,
+        )
+        cuda_dev = torch.device("cuda:0")
+        cuda_src = torch.arange(1024, dtype=torch.float32, device=cuda_dev) + 2.0
+        bcast_got: list[tuple[torch.Tensor, torch.Tensor]] = []
+        dma_fault_err: list[BaseException] = []
+        sync_bcast_errs: list[BaseException] = []
+
+        class _FailingSyncEvent:
+            def record(self, stream=None) -> None:
+                del stream
+
+            def synchronize(self) -> None:
+                raise RuntimeError("injected final-chunk DMA sync fault")
+
+        orig_create_event = AccelPlane.create_event
+
+        def _rx_failing_create_event(cls, dev):
+            if threading.current_thread().name == "rx-dma-fault":
+                return _FailingSyncEvent()
+            return orig_create_event(dev)
+
+        def _bcast_dma_worker(rank: int) -> None:
+            torch.cuda.set_device(0)
+            store = dist.TCPStore(
+                "127.0.0.1",
+                bcast_port,
+                2,
+                is_master=(rank == 0),
+                timeout=timedelta(seconds=20),
+            )
+            tr = Transport(rank=rank, num_channels=1, spec=bcast_spec)
+            tr.init(store=store, timeout=timedelta(seconds=20))
+            try:
+                # 5a. Sync Transport.broadcast on _no_accel_ccl synchronizes and returns dst.
+                if rank == 0:
+                    tr.broadcast(cuda_src, "cuda", channel_id=0, src=0, async_op=False)
+                else:
+                    dst = torch.empty_like(cuda_src)
+                    _, returned = tr.broadcast(
+                        dst, "cuda", channel_id=0, src=0, async_op=False
+                    )
+                    bcast_got.append((dst, returned))
+
+                # 5b. Final-chunk DMA event sync error on _recv_accel_via_cpu_bounce propagates.
+                if rank == 0:
+                    tr.send_accel_tensor(cuda_src, channel_id=0, same_device_ipc=False)
+                else:
+                    dst2 = torch.empty_like(cuda_src)
+                    try:
+                        tr.recv_accel_tensor_into(
+                            dst2, channel_id=0, same_device_ipc=False
+                        )
+                    except BaseException as exc:
+                        dma_fault_err.append(exc)
+            except BaseException as exc:
+                sync_bcast_errs.append(exc)
+            finally:
+                tr.shutdown()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                AccelPlane, "create_event", classmethod(_rx_failing_create_event)
+            )
+            bt0 = threading.Thread(target=_bcast_dma_worker, args=(0,), name="tx-dma")
+            bt1 = threading.Thread(
+                target=_bcast_dma_worker, args=(1,), name="rx-dma-fault"
+            )
+            bt0.start()
+            bt1.start()
+            bt0.join(timeout=20)
+            bt1.join(timeout=20)
+        assert not sync_bcast_errs, (
+            f"Non-CCL sync broadcast failed: {sync_bcast_errs!r}"
+        )
+        assert len(bcast_got) == 1
+        dst_b, ret_b = bcast_got[0]
+        assert ret_b is dst_b and torch.equal(dst_b, cuda_src)
+        assert len(dma_fault_err) == 1 and isinstance(dma_fault_err[0], TransportError)
+        assert "injected final-chunk DMA sync fault" in str(dma_fault_err[0])

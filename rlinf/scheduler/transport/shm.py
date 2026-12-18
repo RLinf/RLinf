@@ -285,6 +285,49 @@ class SHMBufferPool:
             f"free block of {aligned_size} bytes."
         )
 
+    def alloc_slot(self, nbytes: int) -> SHMTensorRef:
+        """Reserve an aligned ``nbytes`` slot in this owner pool for repeated writes."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if nbytes <= 0:
+            raise ValueError(f"Expected positive SHM slot size, got {nbytes}.")
+        aligned_size = self._align_up(nbytes)
+        with self._lock:
+            self._require_open()
+            offset = self._alloc(aligned_size)
+        return SHMTensorRef(
+            pool_name=self._name,
+            offset=offset,
+            nbytes=nbytes,
+            dtype="u8",
+            shape=(nbytes,),
+        )
+
+    def write_slot(self, slot: SHMTensorRef, mv: memoryview) -> None:
+        """Overwrite bytes ``[0 : len(mv)]`` inside an owned ``slot`` under ``_lock``."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot write to attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if slot.pool_name != self._name:
+            raise ValueError(
+                f"SHMTensorRef pool {slot.pool_name!r} does not match "
+                f"SHMBufferPool {self._name!r}."
+            )
+        nbytes = len(mv)
+        if nbytes > slot.nbytes or slot.offset < 0 or slot.offset + nbytes > self._size:
+            raise ValueError(
+                f"SHM write of {nbytes} bytes exceeds slot "
+                f"[{slot.offset}:{slot.offset + slot.nbytes}] in pool size {self._size}."
+            )
+        if nbytes == 0:
+            return
+        with self._lock:
+            _, buf = self._require_open()
+            buf[slot.offset : slot.offset + nbytes] = mv
+
     def put_view(
         self,
         mv: memoryview,

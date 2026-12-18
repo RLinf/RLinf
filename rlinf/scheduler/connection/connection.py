@@ -2076,32 +2076,10 @@ class Connection:
         transport.send_reply_bytes(encoded, channel_id=channel_id)
 
     def _encode_meta(self, obj: Any) -> bytes | bytearray:
-        try:
-            return self._strict_meta_codec.encode(obj)
-        except (TypeError, ValueError, OverflowError):
-            import pickle
-
-            try:
-                raw = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-            except Exception:
-                import cloudpickle
-
-                raw = cloudpickle.dumps(obj)
-            return b"PKL1" + raw
+        return self._strict_meta_codec.encode_meta(obj)
 
     def _decode_meta(self, raw: bytes | bytearray | memoryview) -> Any:
-        mv = memoryview(raw)
-        if len(mv) >= 4:
-            magic = bytes(mv[:4])
-            if magic == b"RLF1":
-                return self._strict_meta_codec.decode(mv)
-            if magic == b"PKL1":
-                import pickle
-
-                return pickle.loads(mv[4:])
-        import pickle
-
-        return pickle.loads(bytes(mv))
+        return self._strict_meta_codec.decode_meta(raw)
 
     # ------------------------------------------------------------------
     # Peer device relationship checks (cluster + standalone HTTP)
@@ -3124,13 +3102,10 @@ class Connection:
         channel_id = comm_id % Connection.POOL_SIZE
         specs = [(tuple(t.shape), t.dtype) for t in tensors]
         plan = SlabCodec.plan_chunks(specs, slab_bytes)
-        need_cpu_ack = (
-            self._require_delivery_ack
-            and not same_device_ipc
-            and not transport.has_accel_ccl
-        )
         if not plan:
-            if need_cpu_ack:
+            if self._require_delivery_ack and (
+                same_device_ipc or not transport.has_accel_ccl
+            ):
                 empty_u8 = torch.empty(0, dtype=torch.uint8)
                 if collective:
                     self._broadcast_raw(
@@ -3156,7 +3131,7 @@ class Connection:
                     same_device_ipc=same_device_ipc,
                     collective=collective,
                     src_rank=src_rank,
-                    sync_ack=need_cpu_ack and is_last,
+                    sync_ack=self._require_delivery_ack and is_last,
                 )
                 continue
             slab = SlabCodec.pack_slab(payload, tensors, src_dev)
@@ -3166,7 +3141,7 @@ class Connection:
                 same_device_ipc=same_device_ipc,
                 collective=collective,
                 src_rank=src_rank,
-                sync_ack=need_cpu_ack and is_last,
+                sync_ack=self._require_delivery_ack and is_last,
             )
             del slab
 
@@ -3214,13 +3189,10 @@ class Connection:
                 results[idx] = torch.empty(shape, dtype=dtype, device=target_device)
 
         plan = SlabCodec.plan_chunks(specs, slab_bytes)
-        need_cpu_ack = (
-            self._require_delivery_ack
-            and not same_device_ipc
-            and not transport.has_accel_ccl
-        )
         if not plan:
-            if need_cpu_ack:
+            if self._require_delivery_ack and (
+                same_device_ipc or not transport.has_accel_ccl
+            ):
                 empty_u8 = torch.empty(0, dtype=torch.uint8)
                 if collective:
                     self._broadcast_raw(empty_u8, self.CPU, comm_id, src_rank)
