@@ -5980,6 +5980,41 @@ def test_a_claim_survives_a_part_that_fails_to_open(tmp_path, monkeypatch):
     DeviceClaim("robotiq:/dev/ttyUSB0", "RobotiqGripper").acquire()
 
 
+@pytest.mark.parametrize("failure", ["create", "connect"])
+def test_robotiq_open_failure_releases_endpoint(tmp_path, monkeypatch, failure):
+    from rlinf.robotics.parts import claims
+    from rlinf.robotics.parts.end_effectors.grippers import robotiq
+
+    monkeypatch.setattr(claims, "_CLAIM_DIR", str(tmp_path))
+    gripper = robotiq.RobotiqGripper(port="/dev/mock-gripper")
+    if failure == "create":
+
+        def fail_create(*_args, **_kwargs):
+            raise RuntimeError("modbus client unavailable")
+
+        monkeypatch.setattr(robotiq, "_create_modbus_client", fail_create)
+    else:
+
+        class RefusingClient:
+            def connect(self):
+                raise RuntimeError("serial port refused")
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr(
+            robotiq, "_create_modbus_client", lambda *_args, **_kwargs: RefusingClient()
+        )
+
+    with pytest.raises(RuntimeError):
+        gripper.connect()
+    assert not gripper.is_connected
+
+    claim = claims.DeviceClaim("robotiq:/dev/mock-gripper", "OtherGripper")
+    claim.acquire()
+    claim.release()
+
+
 def test_ros_parts_share_one_session_per_process():
     from robot_mocks import mocked_sdks
 
