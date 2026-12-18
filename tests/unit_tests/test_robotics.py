@@ -4895,6 +4895,30 @@ def test_a_franky_arm_on_fakes_leaves_the_test_process_unhardened(
     assert calls == []
 
 
+def test_franky_open_failure_releases_endpoint(tmp_path, monkeypatch):
+    """A failed libfranka constructor must not retain the arm endpoint claim."""
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics.parts import claims
+    from rlinf.robotics.parts.arms.franky import FrankyArm
+
+    monkeypatch.setattr(claims, "_CLAIM_DIR", str(tmp_path))
+    with mocked_sdks() as sdk:
+
+        def fail_robot(*_args, **_kwargs):
+            raise RuntimeError("libfranka unavailable")
+
+        monkeypatch.setattr(sdk["franky"], "Robot", fail_robot)
+        arm = FrankyArm("10.0.0.1")
+        with pytest.raises(RuntimeError, match="libfranka unavailable"):
+            arm.connect()
+        assert not arm.is_connected
+
+        claim = claims.DeviceClaim("franky-arm:10.0.0.1", "OtherArm")
+        claim.acquire()
+        claim.release()
+
+
 def test_a_franky_arm_takes_no_end_effector_settings():
     from rlinf.robotics.parts.arms.franky import FrankyArm
 
