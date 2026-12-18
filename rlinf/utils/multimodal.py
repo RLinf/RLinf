@@ -20,7 +20,7 @@ import hashlib
 import inspect
 import io
 import json
-from collections import OrderedDict
+import math
 from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -176,13 +176,80 @@ def image_processor_pixel_policy(image_processor: Any) -> tuple[int, int, int]:
     return factor, min_pixels, max_pixels
 
 
+def image_processor_pixel_policy_from_config_file(
+    model_path: str,
+) -> tuple[int, int, int] | None:
+    """Read ``(factor, min_pixels, max_pixels)`` offline from ``preprocessor_config.json``."""
+    cfg_path = Path(model_path) / "preprocessor_config.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if not any(
+        key in raw
+        for key in ("patch_size", "merge_size", "min_pixels", "max_pixels", "size")
+    ):
+        return None
+    patch_size = int(raw.get("patch_size", 14))
+    merge_size = int(raw.get("merge_size", 2))
+    factor = patch_size * merge_size
+    size = raw.get("size")
+    size_map = size if isinstance(size, dict) else {}
+    min_pixels = int(
+        size_map["shortest_edge"]
+        if "shortest_edge" in size_map
+        else raw.get("min_pixels", 56 * 56)
+    )
+    max_pixels = int(
+        size_map["longest_edge"]
+        if "longest_edge" in size_map
+        else raw.get("max_pixels", 28 * 28 * 1280)
+    )
+    if factor <= 0 or not 0 < min_pixels <= max_pixels:
+        return None
+    return factor, min_pixels, max_pixels
+
+
+def estimate_image_visual_tokens(
+    image_bytes: bytes,
+    *,
+    factor: int,
+    min_pixels: int,
+    max_pixels: int,
+) -> int:
+    """Compute merged visual token count from an image header and pixel policy."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image_bytes)) as opened:
+        width, height = opened.size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image dimensions: {width}x{height}.")
+    h_bar = max(factor, round(height / factor) * factor)
+    w_bar = max(factor, round(width / factor) * factor)
+    if h_bar * w_bar > max_pixels:
+        beta = math.sqrt((height * width) / max_pixels)
+        h_bar = max(factor, math.floor(height / beta / factor) * factor)
+        w_bar = max(factor, math.floor(width / beta / factor) * factor)
+    elif h_bar * w_bar < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        h_bar = math.ceil(height * beta / factor) * factor
+        w_bar = math.ceil(width * beta / factor) * factor
+    return (h_bar // factor) * (w_bar // factor)
+
+
 def process_single_image(
     image_bytes: bytes,
     processor: Any,
     *,
     dtype: torch.dtype | None = None,
+    device: str | None = "cpu",
     cache: MutableMapping[
-        tuple[str, torch.dtype | None], tuple[torch.Tensor, torch.Tensor, int]
+        tuple[str, torch.dtype | None, str | None],
+        tuple[torch.Tensor, torch.Tensor, int],
     ]
     | None = None,
     cache_max_items: int = 1024,
@@ -190,15 +257,14 @@ def process_single_image(
     """Preprocess one raw image into ``(pixel_values, image_grid_thw, num_tokens)``."""
     use_cache = cache is not None and cache_max_items > 0
     cache_key = (
-        (hashlib.sha256(image_bytes).hexdigest(), dtype) if use_cache else ("", None)
+        (hashlib.sha256(image_bytes).hexdigest(), dtype, device)
+        if use_cache
+        else ("", None, None)
     )
     if use_cache:
         cached = cache.get(cache_key)
         if cached is not None:
-            if isinstance(cache, OrderedDict):
-                cache.move_to_end(cache_key)
-            else:
-                cache[cache_key] = cache.pop(cache_key)
+            cache[cache_key] = cache.pop(cache_key)
             return cached
 
     from PIL import Image
@@ -215,10 +281,13 @@ def process_single_image(
         }
         preprocess_fn = getattr(image_processor, "preprocess", image_processor)
         params = inspect.signature(preprocess_fn).parameters
-        if "device" in params or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        if device is not None and (
+            "device" in params
+            or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
         ):
-            kwargs["device"] = "cpu"
+            kwargs["device"] = device
         features = image_processor(**kwargs)
     finally:
         rgb.close()
@@ -238,17 +307,11 @@ def process_single_image(
     result = (pixel_values.contiguous(), image_grid_thw.contiguous(), num_tokens)
     if use_cache:
         if cache_key in cache:
-            if isinstance(cache, OrderedDict):
-                cache.move_to_end(cache_key)
-            else:
-                cache.pop(cache_key, None)
+            cache.pop(cache_key, None)
             cache[cache_key] = result
         else:
             while len(cache) >= cache_max_items and cache:
-                if isinstance(cache, OrderedDict):
-                    cache.popitem(last=False)
-                else:
-                    cache.pop(next(iter(cache)), None)
+                cache.pop(next(iter(cache)), None)
             cache[cache_key] = result
     return result
 
@@ -267,9 +330,9 @@ def build_mm_token_type_ids(
     """
     token_types = torch.zeros(seq_len, dtype=torch.uint8)
     for start, end in image_spans:
-        if not (0 < start < end < seq_len):
+        if not (0 <= start < end <= seq_len):
             raise ValueError(
-                f"Image span [{start}, {end}) must lie strictly inside sequence length {seq_len}."
+                f"Image span [{start}, {end}) must lie within sequence length {seq_len}."
             )
         token_types[start:end] = 1
     return token_types

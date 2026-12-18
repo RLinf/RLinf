@@ -389,6 +389,13 @@ class PayloadCollector(Collector):
             if isinstance(item, OffloadedGroupPayload):
                 _unlink_quietly(item.path)
 
+    def on_clear(self) -> None:
+        """Reset pending and queued byte accounting on full channel clear."""
+        self._pending.clear()
+        self._pending_bytes.clear()
+        self._queued_mem_bytes.clear()
+        self._total_queued_mem_bytes = 0
+
 
 class PayloadWriter:
     """Writes the parts of every group to the payload channels.

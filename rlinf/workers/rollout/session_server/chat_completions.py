@@ -32,7 +32,10 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
-from rlinf.workers.rollout.session_server.media_store import decode_base64_image
+from rlinf.workers.rollout.session_server.media_store import (
+    _sniff_media_type,
+    decode_base64_image,
+)
 
 
 class ChatCheckpoint(NamedTuple):
@@ -85,6 +88,7 @@ class RenderedInput:
     rollback: bool = False
     image_bytes: Optional[list[bytes]] = None
     image_hashes: Optional[list[str]] = None
+    image_media_types: Optional[list[str]] = None
 
 
 @dataclass
@@ -244,10 +248,31 @@ class ChatCompletions:
                 text_segments.append(content)
             elif isinstance(content, list):
                 for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text":
+                    if isinstance(part, dict) and (
+                        part.get("type") == "text" or "text" in part
+                    ):
                         text = part.get("text")
                         if isinstance(text, str) and text:
                             text_segments.append(text)
+            reasoning_content = message.get("reasoning_content")
+            if isinstance(reasoning_content, str) and reasoning_content:
+                text_segments.append(reasoning_content)
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function")
+                    if not isinstance(function, dict):
+                        continue
+                    fn_name = function.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        text_segments.append(fn_name)
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str) and arguments:
+                        text_segments.append(arguments)
+                    elif isinstance(arguments, (dict, list)):
+                        text_segments.append(json.dumps(arguments, ensure_ascii=False))
             for text in text_segments:
                 token_ids = tokenizer.encode(text, add_special_tokens=False)
                 for token_id in token_ids:
@@ -331,13 +356,14 @@ class ChatCompletions:
             template_messages,
             all_image_hashes,
             blobs_by_hash,
+            media_types_by_hash,
             per_message_image_hashes,
         ) = _extract_and_normalize_messages(messages)
         has_images = bool(all_image_hashes) or (
             conversation is not None and bool(conversation.image_hashes)
         )
         if has_images and self._forbidden_literal_visual_ids:
-            self._reject_literal_visual_tokens_in_messages(messages)
+            self._reject_literal_visual_tokens_in_messages(canonical_messages)
 
         stored = conversation.messages if conversation is not None else []
         stored_tools = conversation.tools if conversation is not None else None
@@ -411,12 +437,21 @@ class ChatCompletions:
                         if combined_hashes
                         else None
                     )
+                    combined_media_types = (
+                        [
+                            media_types_by_hash[image_hash]
+                            for image_hash in combined_hashes
+                        ]
+                        if combined_hashes
+                        else None
+                    )
                     return RenderedInput(
                         input_ids=input_ids,
                         messages=[*stored, *suffix_canonical],
                         rollback=rollback,
                         image_bytes=combined_bytes,
                         image_hashes=combined_hashes or None,
+                        image_media_types=combined_media_types,
                     )
 
         raw_ids = list(
@@ -431,12 +466,16 @@ class ChatCompletions:
         if all_image_hashes:
             self._validate_image_placeholders(raw_ids, len(all_image_hashes))
             image_bytes = [blobs_by_hash[image_hash] for image_hash in all_image_hashes]
+            image_media_types = [
+                media_types_by_hash[image_hash] for image_hash in all_image_hashes
+            ]
             return RenderedInput(
                 input_ids=raw_ids,
                 messages=list(canonical_messages),
                 rollback=rollback,
                 image_bytes=image_bytes,
                 image_hashes=list(all_image_hashes),
+                image_media_types=image_media_types,
             )
         return RenderedInput(
             input_ids=raw_ids,
@@ -610,6 +649,7 @@ class ChatCompletions:
         else:
             finish_reason = "stop"
         output_ids = result["output_ids"]
+        prompt_tokens = result.get("prompt_tokens") or len(input_ids)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
@@ -623,9 +663,9 @@ class ChatCompletions:
                 }
             ],
             "usage": {
-                "prompt_tokens": len(input_ids),
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": len(output_ids),
-                "total_tokens": len(input_ids) + len(output_ids),
+                "total_tokens": prompt_tokens + len(output_ids),
                 "prompt_tokens_details": {
                     "cached_tokens": result.get("cached_tokens", 0)
                 },
@@ -697,14 +737,14 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
-def _decode_chat_image_payload(raw_url: Any) -> bytes:
+def _decode_chat_image_payload(raw_url: Any) -> tuple[bytes, str]:
     """Decode one base64 / data-URI image payload from an OpenAI content block."""
     if isinstance(raw_url, (bytes, bytearray)):
         if not raw_url:
             raise ValueError("Image payload bytes must be non-empty.")
-        return bytes(raw_url)
-    raw_bytes, _ = decode_base64_image(raw_url)
-    return raw_bytes
+        raw_bytes = bytes(raw_url)
+        return raw_bytes, _sniff_media_type(raw_bytes)
+    return decode_base64_image(raw_url)
 
 
 def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
@@ -722,21 +762,30 @@ def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
 
 def _extract_and_normalize_messages(
     messages: list[dict],
-) -> tuple[list[dict], list[dict], list[str], dict[str, bytes], list[list[str]]]:
+) -> tuple[
+    list[dict],
+    list[dict],
+    list[str],
+    dict[str, bytes],
+    dict[str, str],
+    list[list[str]],
+]:
     """Normalize incoming OpenAI messages for history matching and templating.
 
     Returns:
         Tuple of ``(canonical_messages, template_messages, all_image_hashes,
-        blobs_by_hash, per_message_image_hashes)``. ``canonical_messages``
-        replaces base64 image payloads with compact SHA-256 placeholders so
-        stored chat histories stay small and prefix comparison is O(1) per
-        image. ``template_messages`` carries parsed tool-call arguments and
-        lightweight image markers suitable for HuggingFace chat templates.
+        blobs_by_hash, media_types_by_hash, per_message_image_hashes)``.
+        ``canonical_messages`` replaces base64 image payloads with compact
+        SHA-256 placeholders so stored chat histories stay small and prefix
+        comparison is O(1) per image. ``template_messages`` carries parsed
+        tool-call arguments and lightweight image markers suitable for
+        HuggingFace chat templates.
     """
     canonical_messages: list[dict] = []
     template_messages: list[dict] = []
     all_image_hashes: list[str] = []
     blobs_by_hash: dict[str, bytes] = {}
+    media_types_by_hash: dict[str, str] = {}
     per_message_image_hashes: list[list[str]] = []
 
     for message in messages:
@@ -752,9 +801,10 @@ def _extract_and_normalize_messages(
                     )
                 is_image, raw_value = _extract_image_raw_value(part)
                 if is_image:
-                    raw_bytes = _decode_chat_image_payload(raw_value)
+                    raw_bytes, media_type = _decode_chat_image_payload(raw_value)
                     digest = hashlib.sha256(raw_bytes).hexdigest()
                     blobs_by_hash.setdefault(digest, raw_bytes)
+                    media_types_by_hash.setdefault(digest, media_type)
                     msg_hashes.append(digest)
                     all_image_hashes.append(digest)
                     canonical_parts.append({"type": "image_hash", "sha256": digest})
@@ -786,6 +836,7 @@ def _extract_and_normalize_messages(
         _template_messages(template_messages),
         all_image_hashes,
         blobs_by_hash,
+        media_types_by_hash,
         per_message_image_hashes,
     )
 

@@ -107,6 +107,7 @@ class MAFSDPActor(FSDPActor):
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor = None
+        self._mm_image_cache: dict[Any, Any] = {}
         self._dummy_visual_rows = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
@@ -158,6 +159,7 @@ class MAFSDPActor(FSDPActor):
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
+            image_cache=self.__dict__.setdefault("_mm_image_cache", {}),
         )
 
     def _get_num_rollout_results_per_dp(self) -> int:

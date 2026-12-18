@@ -216,6 +216,8 @@ def assemble_group_payload(
     any_delta_multimodal = any(part.delta_text is not None for part in parts)
     has_chat_images = _payload_has_chat_images(payload)
     image_blobs = payload.image_blobs or {}
+    if has_chat_images and image_cache is None:
+        image_cache = {}
     if finalize.verify is not None:
         do_merge = False
     elif merge_continuous_turns == "auto":
@@ -412,6 +414,7 @@ def assemble_group_payload(
                         image_blobs,
                         processor,
                         pixel_dtype=pixel_dtype,
+                        image_processor_device=image_processor_device,
                         image_cache=image_cache,
                     )
                 idx_to_traj.append(traj_index)
@@ -531,6 +534,7 @@ def assemble_group_payload(
                     image_blobs,
                     processor,
                     pixel_dtype=pixel_dtype,
+                    image_processor_device=image_processor_device,
                     image_cache=image_cache,
                 )
                 assert expanded_seg_mask is not None
@@ -714,18 +718,17 @@ def receive_rollout_result(
         pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
     if _payload_has_chat_images(payload):
         if processor is None and processor_factory is None:
-            from rlinf.workers.rollout.session_server.multimodal_assembly import (
-                get_multimodal_assembly_context,
-            )
+            if processor_cache is not None and "processor" in processor_cache:
+                processor = processor_cache["processor"]
+            else:
+                from rlinf.utils.multimodal import load_multimodal_processor
 
-            processor, ctx_dtype, ctx_cache = get_multimodal_assembly_context(
-                cfg, processor_cache
-            )
-            if pixel_dtype is None:
-                pixel_dtype = ctx_dtype
-            if image_cache is None:
-                image_cache = ctx_cache
-        elif pixel_dtype is None:
+                processor = load_multimodal_processor(cfg)
+                if processor_cache is not None:
+                    processor_cache["processor"] = processor
+            if image_cache is None and processor_cache is not None:
+                image_cache = processor_cache.setdefault("image_cache", {})
+        if pixel_dtype is None:
             pixel_dtype = OmegaConf.select(cfg, "actor.model.precision", default=None)
             if pixel_dtype is None:
                 pixel_dtype = OmegaConf.select(
