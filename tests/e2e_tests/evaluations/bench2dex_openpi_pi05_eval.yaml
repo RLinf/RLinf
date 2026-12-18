@@ -17,6 +17,7 @@ cluster:
     env,rollout: 0
 
 runner:
+  type: embodied
   task_type: embodied_eval
   only_eval: true
   val_check_interval: -1

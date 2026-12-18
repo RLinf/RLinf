@@ -11,6 +11,7 @@ cluster:
     actor,env,rollout: 0-1
 
 runner:
+  type: embodied
   max_epochs: 2
   max_steps: 2
   val_check_interval: -1

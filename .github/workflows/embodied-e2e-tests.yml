@@ -2055,36 +2055,31 @@ jobs:
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export BENCH2DEX_PATH=/workspace/dataset/bench2dex/Bench2Dex
           export BENCH2DEX_ISAACLAB_PATH=/workspace/dataset/bench2dex/isaaclab
-          python3 -m rlinf.cli install embodied --model openpi --env bench2dex
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --model openpi --env bench2dex
 
       - name: Bench2Dex synchronous PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export JAX_PLATFORMS=cpu
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run.sh bench2dex_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/bench2dex_ppo_openpi_pi05.yaml
           test -s "../results/bench2dex-sync/bench2dex_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex asynchronous PPO test
         timeout-minutes: 30
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export JAX_PLATFORMS=cpu
-          source .venv/bin/activate
-          bash tests/e2e_tests/embodied/run_async.sh bench2dex_async_ppo_openpi_pi05
+          rlinf train tests/e2e_tests/embodied/bench2dex_async_ppo_openpi_pi05.yaml
           test -s "../results/bench2dex-async/bench2dex_async_ppo_openpi_pi05/checkpoints/global_step_2/actor/dcp_checkpoint/.metadata"
 
       - name: Bench2Dex evaluation test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
           export JAX_PLATFORMS=cpu
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh bench2dex_openpi_pi05_eval
+          rlinf eval tests/e2e_tests/evaluations/bench2dex_openpi_pi05_eval.yaml
           python - <<'PY_EVAL'
           import json
           from pathlib import Path
