@@ -1037,3 +1037,22 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
             await runner.cleanup()
 
     asyncio.run(run())
+
+
+def test_wideseek_judge_returns_zero_when_generator_exhausts_retries():
+    """A failed external judge call scores the sample zero instead of crashing."""
+    from rlinf.agents.wideseek_r1.utils.reward import verify_answer_with_llm_judge
+
+    async def exhausted_judge(messages):
+        assert messages
+        return None
+
+    score = asyncio.run(
+        verify_answer_with_llm_judge(
+            question="What is 2+2?",
+            predicted_answer="4",
+            correct_answer=["4"],
+            judge_llm_generator=exhausted_judge,
+        )
+    )
+    assert score == 0.0
