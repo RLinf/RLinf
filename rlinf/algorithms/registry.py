@@ -54,12 +54,23 @@ class AdvantageSpec:
             and consumes value estimates.
         requires_group_baseline: Whether the estimator draws a within-group
             baseline and therefore requires ``algorithm.group_size > 1``.
+        supports_dense: Optional override indicating whether a ``dynamic=True``
+            estimator also accepts dense ``[batch, sequence]`` tensors during
+            transitional migration. Defaults to ``not dynamic`` when ``None``.
     """
 
     fn: Callable
     dynamic: bool = False
     requires_critic: bool = False
     requires_group_baseline: bool = False
+    supports_dense: Optional[bool] = None
+
+    @property
+    def accepts_dense(self) -> bool:
+        """Whether this estimator accepts dense 2D reasoning tensors."""
+        return (
+            (not self.dynamic) if self.supports_dense is None else self.supports_dense
+        )
 
 
 ADV_REGISTRY: dict[str, Callable] = {}
@@ -71,6 +82,7 @@ def register_advantage(
     dynamic: bool = False,
     requires_critic: bool = False,
     requires_group_baseline: bool = False,
+    supports_dense: Optional[bool] = None,
 ) -> Callable[[Callable], Callable]:
     """Decorator to register an advantage & returns function with metadata.
 
@@ -79,6 +91,8 @@ def register_advantage(
         dynamic: Whether the estimator operates on multi-turn ``TokenRows`` batches.
         requires_critic: Whether the estimator runs on the critic-owned path and consumes values.
         requires_group_baseline: Whether the estimator requires ``algorithm.group_size > 1``.
+        supports_dense: Optional override allowing a dynamic estimator to also accept
+            dense 2D reasoning tensors.
     """
 
     def decorator(fn):
@@ -92,6 +106,7 @@ def register_advantage(
             dynamic=dynamic,
             requires_critic=requires_critic,
             requires_group_baseline=requires_group_baseline,
+            supports_dense=supports_dense,
         )
         ADV_REGISTRY[key] = wrapper
         return wrapper
@@ -327,22 +342,22 @@ def calculate_adv_and_returns(
                 advantages=advantages, returns=returns, **kwargs
             )
     else:
-        # reasoning tasks
+        # reasoning / agentic tasks
         loss_mask = kwargs.get("loss_mask")
-        if spec.dynamic:
-            if not isinstance(loss_mask, list):
+        if isinstance(loss_mask, list):
+            if not spec.dynamic:
+                raise TypeError(
+                    f"Non-dynamic advantage estimator {adv_type!r} expects a "
+                    f"dense tensor for loss_mask, got list (TokenRows)."
+                )
+            # Unified and multi-turn actors pass TokenRows and keep absolute token positions.
+            res = fn(**kwargs)
+        else:
+            if not spec.accepts_dense:
                 raise TypeError(
                     f"Dynamic advantage estimator {adv_type!r} expects "
                     f"TokenRows (list of tensors) for loss_mask, got "
                     f"{type(loss_mask).__name__}."
-                )
-            # Multi-turn actors pass TokenRows and keep absolute token positions.
-            res = fn(**kwargs)
-        else:
-            if isinstance(loss_mask, list):
-                raise TypeError(
-                    f"Non-dynamic advantage estimator {adv_type!r} expects a "
-                    f"dense tensor for loss_mask, got list (TokenRows)."
                 )
             kwargs = preprocess_reasoning_advantages_inputs(**kwargs)
             advantages, returns = fn(**kwargs)
