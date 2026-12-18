@@ -4221,11 +4221,11 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"found {merge_turns!r}."
             )
         session_cfg.merge_continuous_turns = merge_turns
-        suppress_visual = session_cfg.get("suppress_visual_special_tokens", None)
-        if suppress_visual is not None and type(suppress_visual) is not bool:
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
+        if type(suppress_visual) is not bool:
             raise ValueError(
-                "session_server.suppress_visual_special_tokens must be None or a "
-                f"bool, found {suppress_visual!r}."
+                "session_server.suppress_visual_special_tokens must be a bool, "
+                f"found {suppress_visual!r}."
             )
         session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
@@ -4609,6 +4609,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "algorithm.score_centering=True requires "
             f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    if bool(
+        OmegaConf.select(
+            cfg, "session_server.suppress_visual_special_tokens", default=False
+        )
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support sampling "
+            "and cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True."
         )
     return cfg
 

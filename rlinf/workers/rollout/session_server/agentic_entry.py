@@ -57,6 +57,7 @@ from rlinf.workers.rollout.session_server.media_store import (
     DEFAULT_MAX_MEDIA_STORE_BYTES,
     MediaStoreCapacityError,
     SessionMediaStore,
+    _sniff_media_type,
     decode_and_hash_images,
     decode_base64_image,
 )
@@ -228,6 +229,63 @@ class _GroupState:
     seen_image_hashes: set[str] = field(default_factory=set)
 
 
+def _prepare_token_id_images(
+    raw_image_data: Optional[list[Any]],
+    predecoded_images: Optional[list[tuple[str, bytes, str]]],
+    sent_image_hashes: set[str],
+    use_media_urls: bool,
+) -> tuple[
+    list[str],
+    list[bytes],
+    list[Optional[str]],
+    list[tuple[str, bytes, str]],
+]:
+    """Prepare token-ID multimodal images off the event loop.
+
+    Reuses pre-decoded ``(digest, raw_bytes, media_type)`` tuples from
+    ``ChatCompletions.render`` without re-hashing, sniffs MIME types for raw
+    bytes, and skips base64 encoding for images already sent on earlier turns
+    when ``use_media_urls`` is enabled.
+    """
+    image_hashes: list[str] = []
+    image_bytes_list: list[bytes] = []
+    image_b64_list: list[Optional[str]] = []
+    prepared_media: list[tuple[str, bytes, str]] = []
+
+    if predecoded_images is not None:
+        for digest, blob, media_type in predecoded_images:
+            image_hashes.append(digest)
+            image_bytes_list.append(blob)
+            if use_media_urls and digest in sent_image_hashes:
+                image_b64_list.append(None)
+            else:
+                image_b64_list.append(base64.b64encode(blob).decode("ascii"))
+            prepared_media.append((digest, blob, media_type))
+        return image_hashes, image_bytes_list, image_b64_list, prepared_media
+
+    for item in raw_image_data or ():
+        if isinstance(item, (bytes, bytearray)):
+            if not item:
+                raise ValueError("Image payload bytes must be non-empty.")
+            blob = bytes(item)
+            media_type = _sniff_media_type(blob)
+            digest = hashlib.sha256(blob).hexdigest()
+            b64_str: Optional[str] = (
+                None
+                if (use_media_urls and digest in sent_image_hashes)
+                else base64.b64encode(blob).decode("ascii")
+            )
+        else:
+            blob, media_type = decode_base64_image(item)
+            digest = hashlib.sha256(blob).hexdigest()
+            b64_str = item
+        image_hashes.append(digest)
+        image_bytes_list.append(blob)
+        image_b64_list.append(b64_str)
+        prepared_media.append((digest, blob, media_type))
+    return image_hashes, image_bytes_list, image_b64_list, prepared_media
+
+
 class AgenticEntry:
     """Plugin runtime executing agentic LLM session requests on CPU."""
 
@@ -285,11 +343,19 @@ class AgenticEntry:
             else DEFAULT_MAX_MEDIA_STORE_BYTES
         )
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
-        suppress_cfg = session_server_cfg.get("suppress_visual_special_tokens", None)
-        self._suppress_visual_special_tokens: Optional[bool] = (
-            None if suppress_cfg is None else bool(suppress_cfg)
+        self._suppress_visual_special_tokens = bool(
+            session_server_cfg.get("suppress_visual_special_tokens", False)
         )
         self._visual_logit_bias: dict[str, float] = {}
+        from rlinf.utils.multimodal import image_processor_pixel_policy_from_config_file
+
+        model_path = model.get("model_path") if model else None
+        self._image_pixel_policy: Optional[tuple[int, int, int]] = (
+            image_processor_pixel_policy_from_config_file(str(model_path))
+            if model_path
+            else None
+        )
+        self._image_token_count_cache: dict[str, int] = {}
 
         self._groups: dict[int, _GroupState] = {}
         self._sessions: dict[str, _SessionState] = {}
@@ -358,9 +424,9 @@ class AgenticEntry:
         return chat_entry
 
     def _setup_visual_logit_bias(self) -> None:
-        """Load visual special token IDs offline for sampling-time suppression."""
+        """Load visual special token IDs offline when suppression is opted in."""
         self._visual_logit_bias = {}
-        if self._suppress_visual_special_tokens is False:
+        if not self._suppress_visual_special_tokens:
             return
         from rlinf.utils.multimodal import (
             get_visual_special_token_ids,
@@ -376,11 +442,10 @@ class AgenticEntry:
             if model_path
             else []
         )
-        if not token_ids and self._suppress_visual_special_tokens is True:
-            if self._chat_entry is not None:
-                token_ids = get_visual_special_token_ids(
-                    self._chat_entry._tokenizer.tokenizer
-                )
+        if not token_ids and self._chat_entry is not None:
+            token_ids = get_visual_special_token_ids(
+                self._chat_entry._tokenizer.tokenizer
+            )
         self._visual_logit_bias = {str(token_id): -100.0 for token_id in token_ids}
         if self._visual_logit_bias:
             logger.info(
@@ -709,6 +774,7 @@ class AgenticEntry:
         *,
         delta_text: Optional[str] = None,
         image_data: Optional[list[str]] = None,
+        predecoded_images: Optional[list[tuple[str, bytes, str]]] = None,
         entry: Optional[str] = None,
     ) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
         """Run one generation turn for ``session``; all entries share it.
@@ -811,8 +877,7 @@ class AgenticEntry:
         prepared_media: list[tuple[str, bytes, str]] = []
         image_bytes_list: list[bytes] = []
         image_hashes: Optional[list[str]] = None
-        image_b64_list: list[str] = []
-        image_media_types: list[str] = []
+        image_b64_list: list[Optional[str]] = []
 
         if is_text_mode:
             turn = TurnRecord(
@@ -837,37 +902,31 @@ class AgenticEntry:
                             )
         else:
             raw_image_data = forwarded.get("image_data")
-            if raw_image_data is not None:
-                if not isinstance(raw_image_data, list):
+            if predecoded_images is not None or raw_image_data is not None:
+                if predecoded_images is None and not isinstance(raw_image_data, list):
                     return None, (400, "image_data must be a list when provided")
+                use_media = (
+                    self._use_media_urls and self._get_media_base_url_fn is not None
+                )
                 try:
-                    for item in raw_image_data:
-                        if isinstance(item, (bytes, bytearray)):
-                            if not item:
-                                raise ValueError(
-                                    "Image payload bytes must be non-empty."
-                                )
-                            blob = bytes(item)
-                            image_bytes_list.append(blob)
-                            image_b64_list.append(
-                                base64.b64encode(blob).decode("ascii")
-                            )
-                            image_media_types.append("application/octet-stream")
-                        else:
-                            decoded_bytes, media_type = decode_base64_image(item)
-                            image_bytes_list.append(decoded_bytes)
-                            image_b64_list.append(item)
-                            image_media_types.append(media_type)
+                    (
+                        image_hashes,
+                        image_bytes_list,
+                        image_b64_list,
+                        prepared_media_all,
+                    ) = await asyncio.to_thread(
+                        _prepare_token_id_images,
+                        raw_image_data,
+                        predecoded_images,
+                        set(session.sent_image_hashes),
+                        use_media,
+                    )
                 except ValueError as exc:
                     return None, (400, str(exc))
-                if image_bytes_list:
-                    image_hashes = [
-                        hashlib.sha256(blob).hexdigest() for blob in image_bytes_list
-                    ]
-                    if self._use_media_urls and self._get_media_base_url_fn is not None:
-                        prepared_media = list(
-                            zip(image_hashes, image_bytes_list, image_media_types)
-                        )
+                if not image_bytes_list:
+                    image_hashes = None
+                elif use_media:
+                    prepared_media = prepared_media_all
             turn = new_turn_record(
                 input_ids,
                 session.last_input,
@@ -1277,11 +1336,15 @@ class AgenticEntry:
             # the entry holds it: the answer gets whatever room the prompt
             # leaves, and a prompt that does not fit is refused before
             # anything is recorded.
+            try:
+                prompt_len = self._estimate_chat_prompt_tokens(rendered)
+            except ValueError as exc:
+                return self._openai_error(400, str(exc), "invalid_request")
             max_len = self._session_max_len(session)
-            if len(rendered.input_ids) >= max_len:
+            if prompt_len >= max_len:
                 return self._openai_error(
                     400,
-                    f"the prompt has {len(rendered.input_ids)} tokens and the "
+                    f"the prompt has {prompt_len} tokens and the "
                     f"training sequence length is {max_len}",
                     "context_length_exceeded",
                 )
@@ -1289,15 +1352,20 @@ class AgenticEntry:
             merged_params = self._merged_sampling_params(overrides)
             overrides["max_new_tokens"] = min(
                 int(merged_params["max_new_tokens"]),
-                max_len - len(rendered.input_ids),
+                max_len - prompt_len,
             )
             if not self._detokenize and not merged_params.get("stop_token_ids"):
                 default_stop_ids = self._chat_entry.default_stop_token_ids()
                 if default_stop_ids:
                     overrides["stop_token_ids"] = list(default_stop_ids)
-            body_fields: Optional[dict] = None
-            if rendered.image_bytes:
-                body_fields = {"image_data": list(rendered.image_bytes)}
+            predecoded_images: Optional[list[tuple[str, bytes, str]]] = None
+            if rendered.image_bytes and rendered.image_hashes:
+                media_types = rendered.image_media_types or [
+                    _sniff_media_type(blob) for blob in rendered.image_bytes
+                ]
+                predecoded_images = list(
+                    zip(rendered.image_hashes, rendered.image_bytes, media_types)
+                )
             if rendered.rollback:
                 self._roll_back_last_turn(session)
             # Captured before the forward: this is where a later retry of
@@ -1320,7 +1388,8 @@ class AgenticEntry:
                 list(rendered.input_ids),
                 overrides,
                 None,
-                body_fields,
+                None,
+                predecoded_images=predecoded_images,
                 entry="chat",
             )
             if error is not None:
@@ -1368,6 +1437,44 @@ class AgenticEntry:
         finally:
             session.inflight = False
             self._maybe_release_discarded_group_media(session.group_id)
+
+    def _estimate_chat_prompt_tokens(self, rendered: Any) -> int:
+        """Return expanded prompt token count for a rendered chat request."""
+        compact_len = len(rendered.input_ids)
+        if (
+            not rendered.image_bytes
+            or not rendered.image_hashes
+            or self._image_pixel_policy is None
+        ):
+            return compact_len
+        from rlinf.utils.multimodal import estimate_image_visual_tokens
+
+        factor, min_pixels, max_pixels = self._image_pixel_policy
+        extra_tokens = 0
+        for img_hash, blob in zip(rendered.image_hashes, rendered.image_bytes):
+            cached = self._image_token_count_cache.get(img_hash)
+            if cached is not None:
+                self._image_token_count_cache[img_hash] = (
+                    self._image_token_count_cache.pop(img_hash)
+                )
+                num_tokens = cached
+            else:
+                try:
+                    num_tokens = estimate_image_visual_tokens(
+                        blob,
+                        factor=factor,
+                        min_pixels=min_pixels,
+                        max_pixels=max_pixels,
+                    )
+                except Exception as exc:
+                    raise ValueError(f"invalid image payload: {exc}") from exc
+                while len(self._image_token_count_cache) >= 4096:
+                    self._image_token_count_cache.pop(
+                        next(iter(self._image_token_count_cache))
+                    )
+                self._image_token_count_cache[img_hash] = num_tokens
+            extra_tokens += max(0, num_tokens - 1)
+        return compact_len + extra_tokens
 
     def _session_max_len(self, session: _SessionState) -> int:
         """The longest sequence this session's turns may produce.

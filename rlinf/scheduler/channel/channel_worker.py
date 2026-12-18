@@ -1109,6 +1109,7 @@ class ChannelWorker(Worker):
                     for queue in self._consumer_queues[cleared_key].values():
                         dropped_items.extend(_clear_queue(queue))
                 self._collector.on_remove_key(cleared_key, dropped_items)
+            self._collector.on_clear()
         else:
             dropped_items = []
             if key in self._queue_map:

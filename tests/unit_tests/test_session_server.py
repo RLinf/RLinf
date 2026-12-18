@@ -7231,10 +7231,12 @@ class TestMultimodalSessionServer:
         max_media_store_bytes: Optional[int] = 8 * 1024**3,
         model=None,
         reports=None,
+        seq_length: int = 4096,
+        suppress_visual_special_tokens: bool = False,
     ):
         cfg = OmegaConf.create(
             {
-                "runner": {"seq_length": 4096},
+                "runner": {"seq_length": seq_length},
                 "algorithm": {"group_size": group_size},
                 "rollout": {
                     "return_logprobs": True,
@@ -7248,6 +7250,7 @@ class TestMultimodalSessionServer:
                     "use_media_urls": use_media_urls,
                     "max_media_store_bytes": max_media_store_bytes,
                     "chat_template_kwargs": {},
+                    "suppress_visual_special_tokens": suppress_visual_special_tokens,
                 },
             }
         )
@@ -9335,8 +9338,6 @@ class TestMultimodalChatFoldingAndOffload:
             )
 
     def test_segment_folding_assembly_multimodal_and_text(self):
-        from collections import OrderedDict
-
         _, proc = self._make_vision_chat()
         img1 = self._make_png(64, 64, (10, 20, 30))  # 4 tokens
         img2 = self._make_png(96, 64, (40, 50, 60))  # 6 tokens
@@ -9399,7 +9400,7 @@ class TestMultimodalChatFoldingAndOffload:
         assert set(group_payload.image_blobs) == {h1, h2}
         assert all(p.new_images is None for p in group_payload.parts)
 
-        cache: OrderedDict = OrderedDict()
+        cache: dict[Any, Any] = {}
         assembled = assemble_group_payload(
             group_payload,
             return_logprobs=True,
@@ -9650,10 +9651,21 @@ class TestMultimodalChatFoldingAndOffload:
                     },
                 }
 
+        # Default suppress_visual_special_tokens=False must NOT inject logit_bias.
+        default_entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_Backend(),
+            detokenize=False,
+            model={"model_path": str(model_dir)},
+        )
+        assert default_entry._visual_logit_bias == {}
+        assert "logit_bias" not in default_entry._merged_sampling_params(None)
+
+        # Opting in via suppress_visual_special_tokens=True injects logit_bias.
         entry, emitted_parts = TestMultimodalSessionServer._make_entry(
             router_client=_Backend(),
             detokenize=False,
             model={"model_path": str(model_dir)},
+            suppress_visual_special_tokens=True,
         )
         entry._chat_entry = chat
 
@@ -9710,10 +9722,14 @@ class TestMultimodalChatFoldingAndOffload:
         assert not forwarded_calls[1]["image_data"][1].startswith("http://")
         served_resp = entry.get_media(h1)
         assert served_resp.status_code == 200 and served_resp.content == img1
+        assert served_resp.media_type == "image/png"
         assert [p.new_images for p in emitted_parts] == [{h1: img1}, {h2: img2}]
 
     def test_session_server_offload_and_multimodal_config_validation(self):
-        from rlinf.config import validate_session_server_cfg
+        from rlinf.config import (
+            validate_score_centering_cfg,
+            validate_session_server_cfg,
+        )
 
         validated = validate_session_server_cfg(
             OmegaConf.create({"session_server": {"enable": False}})
@@ -9722,7 +9738,7 @@ class TestMultimodalChatFoldingAndOffload:
         assert validated.session_server.payload_offload.threshold_bytes == 8 * 1024**3
         assert validated.session_server.payload_offload.shared_fs is True
         assert validated.session_server.merge_continuous_turns == "auto"
-        assert validated.session_server.suppress_visual_special_tokens is None
+        assert validated.session_server.suppress_visual_special_tokens is False
 
         invalid_cases = [
             ({"payload_offload": "bad"}, "session_server.payload_offload"),
@@ -9746,6 +9762,10 @@ class TestMultimodalChatFoldingAndOffload:
                 "session_server.merge_continuous_turns",
             ),
             (
+                {"suppress_visual_special_tokens": None},
+                "session_server.suppress_visual_special_tokens",
+            ),
+            (
                 {"suppress_visual_special_tokens": "true"},
                 "session_server.suppress_visual_special_tokens",
             ),
@@ -9757,3 +9777,329 @@ class TestMultimodalChatFoldingAndOffload:
                         {"session_server": {"enable": False, **ss_overrides}}
                     )
                 )
+
+        # suppress_visual_special_tokens=True cannot combine with score_centering=True.
+        sc_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "reasoning"},
+                "actor": {"training_backend": "fsdp"},
+                "agentloop": {"is_dynamic_rollout_batch": True},
+                "algorithm": {
+                    "score_centering": True,
+                    "loss_type": "reinforce",
+                    "sampling_params": {
+                        "temperature": 1.0,
+                        "do_sample": True,
+                        "top_p": 1.0,
+                        "top_k": -1,
+                    },
+                },
+                "session_server": {
+                    "enable": True,
+                    "topk_log_probs": 4,
+                    "suppress_visual_special_tokens": True,
+                },
+            }
+        )
+        with pytest.raises(ValueError, match="suppress_visual_special_tokens"):
+            validate_score_centering_cfg(sc_cfg)
+
+    def test_chat_completions_enforces_expanded_visual_length_and_usage(self, tmp_path):
+        import copy
+
+        chat, proc = self._make_vision_chat()
+        tok = proc.tokenizer
+        img = self._make_png(64, 64, (10, 20, 30))
+
+        model_dir = tmp_path / "stub_vlm_len"
+        model_dir.mkdir()
+        # patch_size=16, merge_size=2 -> factor=32; min_pixels=65536 -> 64x64 expands to 64 visual tokens.
+        (model_dir / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "patch_size": 16,
+                    "merge_size": 2,
+                    "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        forwarded_calls: list[dict] = []
+
+        class _Backend:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, headers, timeout_s
+                forwarded_calls.append(copy.deepcopy(body))
+                reply_ids = [tok.eos_token_id]
+                return {
+                    "output_ids": reply_ids,
+                    "meta_info": {
+                        "finish_reason": {"type": "stop", "matched": tok.eos_token_id},
+                        "weight_version": 1,
+                        "prompt_tokens": 75,
+                        "output_token_logprobs": [[-0.1, tok.eos_token_id]],
+                        "cached_tokens": 32,
+                    },
+                }
+
+        msg = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self._png_data_url(img)},
+                    },
+                    {"type": "text", "text": "go"},
+                ],
+            }
+        ]
+        # 1. Compact length < 50, but expanded visual length (>64) exceeds seq_length=50 -> 400.
+        tight_entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_Backend(),
+            detokenize=False,
+            model={"model_path": str(model_dir)},
+            seq_length=50,
+        )
+        tight_entry._chat_entry = chat
+
+        async def _run_tight():
+            sid = (
+                await tight_entry.create_session(
+                    {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            return await tight_entry.chat_completions(sid, {"messages": msg})
+
+        tight_resp = asyncio.run(_run_tight())
+        assert tight_resp.status_code == 400
+        assert tight_resp.content["error"]["code"] == "context_length_exceeded"
+        assert forwarded_calls == []
+
+        # 2. With seq_length=100, max_new_tokens is capped against expanded prompt len and usage reports engine prompt_tokens.
+        fit_entry, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_Backend(),
+            detokenize=False,
+            model={"model_path": str(model_dir)},
+            seq_length=100,
+        )
+        fit_entry._chat_entry = chat
+
+        async def _run_fit():
+            sid = (
+                await fit_entry.create_session(
+                    {"group_id": 2, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            return await fit_entry.chat_completions(
+                sid, {"messages": msg, "max_tokens": 80}
+            )
+
+        fit_resp = asyncio.run(_run_fit())
+        assert fit_resp.status_code == 200
+        assert len(forwarded_calls) == 1
+        compact_len = len(forwarded_calls[0]["input_ids"])
+        expanded_len = compact_len + 63
+        assert (
+            forwarded_calls[0]["sampling_params"]["max_new_tokens"]
+            == 100 - expanded_len
+        )
+        assert fit_resp.content["usage"]["prompt_tokens"] == 75
+        assert fit_resp.content["usage"]["total_tokens"] == 76
+
+    def test_literal_visual_tokens_rejected_in_untyped_text_reasoning_and_tool_calls(
+        self,
+    ):
+        chat, _ = self._make_vision_chat()
+        img = self._make_png(32, 32, (1, 2, 3))
+        img_part = {"type": "image_url", "image_url": {"url": self._png_data_url(img)}}
+
+        bad_conversations = [
+            # Untyped {"text": ...} block without "type": "text"
+            [{"role": "user", "content": [img_part, {"text": "hi <|vision_start|>"}]}],
+            # reasoning_content carrying literal visual token
+            [
+                {"role": "user", "content": [img_part, {"type": "text", "text": "q"}]},
+                {
+                    "role": "assistant",
+                    "content": "ok",
+                    "reasoning_content": "saw <|image_pad|>",
+                },
+                {"role": "user", "content": "next"},
+            ],
+            # tool_calls arguments carrying literal visual token
+            [
+                {"role": "user", "content": [img_part, {"type": "text", "text": "q"}]},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "click",
+                                "arguments": '{"text": "<|vision_start|>"}',
+                            },
+                        }
+                    ],
+                },
+                {"role": "user", "content": "next"},
+            ],
+        ]
+        for msgs in bad_conversations:
+            with pytest.raises(ValueError, match="Literal visual special token"):
+                chat.render(None, [], msgs, None)
+
+    def test_image_processor_device_forwarding_actor_cache_and_span_boundaries(
+        self, monkeypatch
+    ):
+        from rlinf.data.schema.reasoning_results import PayloadRef
+        from rlinf.utils import multimodal as mm_mod
+        from rlinf.workers.rollout.session_server import (
+            multimodal_assembly as mma_mod,
+        )
+        from rlinf.workers.rollout.session_server.assembly import (
+            receive_rollout_result,
+        )
+
+        # Dead duplicate helper must stay removed.
+        assert not hasattr(mma_mod, "get_multimodal_assembly_context")
+
+        # build_mm_token_type_ids accepts boundary spans [0, end) and [start, seq_len).
+        assert mm_mod.build_mm_token_type_ids(10, [[0, 4], [6, 10]]).tolist() == [
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            1,
+            1,
+            1,
+            1,
+        ]
+        for bad_span in ([-1, 4], [6, 11], [4, 4]):
+            with pytest.raises(ValueError, match="within sequence length"):
+                mm_mod.build_mm_token_type_ids(10, [bad_span])
+
+        # Verify image_processor_device forwarding and image_cache reuse across deliveries.
+        seen_devices: list[Any] = []
+        img = self._make_png(64, 64, (7, 8, 9))
+        img_hash = _mm_sha256(img)
+        _, proc = self._make_vision_chat()
+
+        orig_ip = proc.image_processor
+
+        class _RecordingImageProcessor:
+            patch_size = orig_ip.patch_size
+            merge_size = orig_ip.merge_size
+            size = orig_ip.size
+
+            def __call__(self, images, return_tensors="pt", size=None, device=None):
+                seen_devices.append(device)
+                return orig_ip(images=images, return_tensors=return_tensors, size=size)
+
+        proc.image_processor = _RecordingImageProcessor()
+
+        def _make_group_payload(gid: int) -> GroupPayload:
+            p0 = PayloadPart(
+                group_id=gid,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 10, 11, 12, 2],
+                output_ids=[3, 4],
+                logprobs=[-0.1, -0.2],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                image_hashes=[img_hash],
+            )
+            fin = PayloadPart(
+                group_id=gid,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=1,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": [False],
+                        "is_end": {0: True},
+                        "not_training": {},
+                        "extra_fields_train": {},
+                    }
+                },
+            )
+            return GroupPayload(
+                group_id=gid, parts=[p0, fin], image_blobs={img_hash: img}
+            )
+
+        shared_cache: dict[Any, Any] = {}
+        for gid in (10, 11):
+            assembled = assemble_group_payload(
+                _make_group_payload(gid),
+                return_logprobs=True,
+                processor=proc,
+                image_processor_device="cuda:0",
+                image_cache=shared_cache,
+            )
+            assert assembled.multi_modal_inputs is not None
+            assert assembled.multi_modal_inputs[0] is not None
+        # Both groups shared image_cache -> only preprocessed once, with explicit device="cuda:0".
+        assert seen_devices == ["cuda:0"]
+
+        # receive_rollout_result fallback uses load_multimodal_processor when no factory is given.
+        load_calls: list[Any] = []
+        monkeypatch.setattr(
+            mm_mod,
+            "load_multimodal_processor",
+            lambda cfg: (load_calls.append(cfg), proc)[1],
+        )
+
+        class _StubCh:
+            def __init__(self, items):
+                self._items = items
+                self.removed = []
+
+            def get(self, key=None):
+                return self._items[key] if key is not None else self._items.pop(0)
+
+            def remove_key(self, key=None, async_op=False):
+                self.removed.append((key, async_op))
+
+        seen_devices.clear()
+        cfg = OmegaConf.create(
+            {
+                "algorithm": {"recompute_logprobs": False},
+                "data": {"image_processor_device": "cuda:1"},
+                "actor": {"model": {"precision": "bf16"}},
+                "session_server": {"merge_continuous_turns": "auto"},
+            }
+        )
+        proc_cache: dict[str, Any] = {}
+        for gid in (20, 21):
+            in_ch = _StubCh(
+                [
+                    GroupDelivery(
+                        group_id=gid,
+                        task_name="vlm",
+                        payload_ref=PayloadRef(locator="channel://Payload", key=gid),
+                    )
+                ]
+            )
+            pl_ch = _StubCh({gid: _make_group_payload(gid)})
+            pl_ch.name = "Payload"
+            res = receive_rollout_result(
+                in_ch, [pl_ch], cfg, processor_cache=proc_cache
+            )
+            assert res.multi_modal_inputs is not None
+        assert len(load_calls) == 1
+        assert seen_devices == ["cuda:1"]

@@ -127,6 +127,9 @@ class Collector:
             dropped_items: Queued items dropped for ``key``.
         """
 
+    def on_clear(self) -> None:
+        """Reset any pending collector state when ``clear(key=None)`` runs."""
+
 
 class Dispatcher:
     """Decide which consumer receives each item.
