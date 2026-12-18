@@ -47,8 +47,12 @@ except ImportError:  # pragma: no cover - optional dependency
     _torch = None
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     import numpy as np
     import torch
+
+    from .compression import TensorCodec
 
 from .ring import RingBufferLease, StagingRingBuffer
 
@@ -106,7 +110,12 @@ class EncodedFrame:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Release ring leases when leaving a context manager."""
         del exc_type, exc, tb
         self.release()
@@ -132,7 +141,7 @@ class BinaryFrameCodec:
     _FAST_SCALAR_KEYS: ClassVar[frozenset[type]] = frozenset(
         (str, int, bytes, bool, type(None))
     )
-    _DTYPE_TO_NAME: ClassVar[dict[Any, str]] = (
+    _DTYPE_TO_NAME: ClassVar[dict[torch.dtype, str]] = (
         {
             _torch.bool: "bool",
             _torch.uint8: "u8",
@@ -158,7 +167,9 @@ class BinaryFrameCodec:
         if _torch is not None
         else {}
     )
-    _NAME_TO_DTYPE: ClassVar[dict[str, Any]] = {v: k for k, v in _DTYPE_TO_NAME.items()}
+    _NAME_TO_DTYPE: ClassVar[dict[str, torch.dtype]] = {
+        v: k for k, v in _DTYPE_TO_NAME.items()
+    }
     _CACHE_MISSING: ClassVar[object] = object()
     _MAX_TYPE_CACHE_SIZE: ClassVar[int] = 1024
     _TYPE_FIELDS_CACHE: ClassVar[dict[type[Any], tuple[str, ...] | None]] = {}
@@ -328,7 +339,7 @@ class BinaryFrameCodec:
             return empty, memoryview(b"")
         u8 = flat.view(torch_mod.uint8)
         if _np is not None:
-            return u8, memoryview(u8.numpy()).cast("B")
+            return u8, u8.numpy().data.cast("B")
         raw_buf = (ctypes.c_ubyte * u8.numel()).from_address(u8.data_ptr())
         return u8, memoryview(raw_buf).cast("B")
 
@@ -373,7 +384,7 @@ class BinaryFrameCodec:
         return raw.view(dtype).reshape(valid_shape)
 
     @staticmethod
-    def _load_native_tensor_codec(codec_name: str) -> Any | None:
+    def _load_native_tensor_codec(codec_name: str) -> TensorCodec | None:
         """Lazily bind the transport layer's ctypes LZ4/Zstd tensor codec."""
         if _torch is None:
             return None
@@ -454,11 +465,11 @@ class BinaryFrameCodec:
         self.strict_types = strict_types
         self._d2h_ring_bytes = d2h_ring_bytes
         self._d2h_ring: StagingRingBuffer | None = None
-        self._native_codecs: dict[str, Any | None] = {}
+        self._native_codecs: dict[str, TensorCodec | None] = {}
         self._init_lock = threading.Lock()
         self._zstd_lock = threading.Lock()
 
-    def _get_native_codec(self, codec_name: str) -> Any | None:
+    def _get_native_codec(self, codec_name: str) -> TensorCodec | None:
         if codec_name not in self._native_codecs:
             with self._init_lock:
                 if codec_name not in self._native_codecs:
@@ -546,11 +557,14 @@ class BinaryFrameCodec:
                     )
 
         lease = self._d2h_ring.try_acquire(total_bytes)
-        if lease is not None:
+        if lease is not None and lease.tensor is not None:
             staging_tensor = lease.tensor
             staging_mv = lease.view
             extra_owners: list[Any] = [lease]
         else:
+            if lease is not None:
+                lease.release()
+                lease = None
             staging_tensor = torch_mod.empty(total_bytes, dtype=torch_mod.uint8)
             staging_mv = StagingRingBuffer._tensor_memoryview(
                 staging_tensor, total_bytes
@@ -781,7 +795,7 @@ class BinaryFrameCodec:
                 mv = (
                     memoryview(b"")
                     if arr.nbytes == 0
-                    else memoryview(arr.reshape(-1)).cast("B")
+                    else arr.reshape(-1).data.cast("B")
                 )
                 raw_nbytes = len(mv)
                 offset, stored_nbytes, codec_name = _append_blob(mv, arr)
@@ -868,6 +882,7 @@ class BinaryFrameCodec:
                 if isinstance(item, RingBufferLease):
                     item.release()
             raise
+        assert isinstance(header_bytes, bytes)
         prefix = self._PREFIX_STRUCT.pack(self._FRAME_MAGIC, len(header_bytes))
         chunks: list[bytes | memoryview] = [prefix, header_bytes, *data_chunks]
         total_bytes = len(prefix) + len(header_bytes) + cursor
@@ -1047,7 +1062,7 @@ class BinaryFrameCodec:
             and buffer.flags.c_contiguous
         ):
             owned_buf = buffer
-            raw_mv = memoryview(buffer).cast("B")
+            raw_mv = buffer.data.cast("B")
         elif isinstance(buffer, bytearray):
             owned_buf = buffer
             raw_mv = memoryview(buffer).cast("B")
@@ -1139,6 +1154,7 @@ class BinaryFrameCodec:
                 if raw_tensor is not None
                 else None
             )
+            assert raw_mv is not None
             dst_u8 = self._decompress_to_u8_tensor(
                 raw_mv[abs_offset : abs_offset + stored_nbytes],
                 src_u8,
@@ -1182,6 +1198,7 @@ class BinaryFrameCodec:
                     if raw_tensor is not None
                     else None
                 )
+                assert raw_mv is not None
                 dst_u8 = self._decompress_to_u8_tensor(
                     raw_mv[abs_offset : abs_offset + stored_nbytes],
                     src_u8,
@@ -1189,11 +1206,12 @@ class BinaryFrameCodec:
                     raw_nbytes,
                 )
                 return np_mod.frombuffer(
-                    memoryview(dst_u8.numpy()).cast("B"),
+                    dst_u8.numpy().data.cast("B"),
                     dtype=dtype,
                     count=count,
                     offset=0,
                 ).reshape(valid_shape)
+            assert raw_mv is not None
             raw_bytes = self._decompress_to_bytes(
                 raw_mv[abs_offset : abs_offset + stored_nbytes],
                 codec_name,
@@ -1305,7 +1323,7 @@ class BinaryFrameCodec:
                 return StagingRingBuffer._tensor_memoryview(dst[:n], n), dst
         if self.compression == "lz4":
             try:
-                import lz4.block as py_lz4_block
+                import lz4.block as py_lz4_block  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system liblz4 nor python lz4 is installed."
@@ -1313,7 +1331,7 @@ class BinaryFrameCodec:
             return py_lz4_block.compress(view, store_size=False), None
         if self.compression == "zstd":
             try:
-                import zstandard as py_zstd
+                import zstandard as py_zstd  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
@@ -1327,7 +1345,7 @@ class BinaryFrameCodec:
     ) -> bytearray:
         if codec_name == "lz4":
             try:
-                import lz4.block as py_lz4_block
+                import lz4.block as py_lz4_block  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system liblz4 nor python lz4 is installed."
@@ -1337,7 +1355,7 @@ class BinaryFrameCodec:
             )
         if codec_name == "zstd":
             try:
-                import zstandard as py_zstd
+                import zstandard as py_zstd  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
@@ -1578,6 +1596,7 @@ class BinaryFrameCodec:
             check_bigint = True
             tree = _split(payload)
             packed = msgpack.packb(tree, use_bin_type=True)
+        assert isinstance(packed, bytes)
         skeleton = self._SPLIT_MAGIC + packed
         return skeleton, cpu_tensors, accel_tensors
 
@@ -1699,3 +1718,33 @@ class BinaryFrameCodec:
         if moved_accel_device is not None:
             self._sync_device_stream(moved_accel_device)
         return restored
+
+    def encode_meta(self, obj: Any) -> bytes | bytearray:
+        """Encode control metadata via ``RLF1`` with ``PKL1`` pickle fallback."""
+        try:
+            return self.encode(obj)
+        except (TypeError, ValueError, OverflowError):
+            import pickle
+
+            try:
+                raw = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                import cloudpickle
+
+                raw = cloudpickle.dumps(obj)
+            return b"PKL1" + raw
+
+    def decode_meta(self, raw: bytes | bytearray | memoryview) -> Any:
+        """Decode control metadata produced by :meth:`encode_meta`."""
+        mv = memoryview(raw)
+        if len(mv) >= 4:
+            magic = bytes(mv[:4])
+            if magic == b"RLF1":
+                return self.decode(mv)
+            if magic == b"PKL1":
+                import pickle
+
+                return pickle.loads(mv[4:])
+        import pickle
+
+        return pickle.loads(bytes(mv))

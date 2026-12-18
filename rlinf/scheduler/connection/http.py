@@ -37,10 +37,18 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine, Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ClassVar,
+    Literal,
+    NamedTuple,
+    TypeVar,
+    overload,
+)
 from urllib.parse import parse_qsl, urlsplit
 
 import aiohttp
@@ -62,13 +70,35 @@ except ImportError:  # pragma: no cover - optional dependency
     _torch = None
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
+    import torch
+    from torch._C._distributed_c10d import Store, TCPStore
+
+    from ..hardware import AcceleratorType
+    from ..transport.accel_plane import AccelPlane
+    from ..transport.cpu_plane import SocketStreamIO
     from .connection import Connection
+    from .spec import ConnectionSpec, PeerSpec
 
 logger = logging.getLogger(__name__)
 
 
 TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-json"]
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
+_T = TypeVar("_T")
+_HandlerT = TypeVar("_HandlerT", bound=Callable[..., Any])
+_WSHandlerT = TypeVar("_WSHandlerT", bound=Callable[["WebSocketStream"], Any])
+
+
+class _ConnectionRuntime(NamedTuple):
+    dist: Any
+    accelerator_type: type[AcceleratorType]
+    accel_plane: type[AccelPlane]
+    socket_stream_io: type[SocketStreamIO]
+    connection: type[Connection]
+    connection_spec: type[ConnectionSpec]
+    peer_spec: type[PeerSpec]
 
 
 class RPCError(RuntimeError):
@@ -123,7 +153,12 @@ class WebSocketStream:
         """Return self on async context entry."""
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close the WebSocket stream on async context exit."""
         del exc_type, exc, tb
         await self.close()
@@ -137,14 +172,19 @@ class _WebSocketConnectContext:
         self._path = path
         self._stream: WebSocketStream | None = None
 
-    def __await__(self):
+    def __await__(self) -> Generator[Any, None, WebSocketStream]:
         return self._client._open_custom_ws(self._path).__await__()
 
     async def __aenter__(self) -> WebSocketStream:
         self._stream = await self._client._open_custom_ws(self._path)
         return self._stream
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         del exc_type, exc, tb
         if self._stream is not None:
             await self._stream.close()
@@ -181,7 +221,7 @@ class HTTPServer:
         return _torch is not None
 
     @staticmethod
-    def _import_connection_runtime() -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    def _import_connection_runtime() -> _ConnectionRuntime:
         """Lazily import PyTorch-backed connection primitives for 2-rank upgrade."""
         if _torch is None:
             raise ImportError(
@@ -196,14 +236,14 @@ class HTTPServer:
         from .connection import Connection
         from .spec import ConnectionSpec, PeerSpec
 
-        return (
-            dist,
-            AcceleratorType,
-            AccelPlane,
-            SocketStreamIO,
-            Connection,
-            ConnectionSpec,
-            PeerSpec,
+        return _ConnectionRuntime(
+            dist=dist,
+            accelerator_type=AcceleratorType,
+            accel_plane=AccelPlane,
+            socket_stream_io=SocketStreamIO,
+            connection=Connection,
+            connection_spec=ConnectionSpec,
+            peer_spec=PeerSpec,
         )
 
     @staticmethod
@@ -277,13 +317,13 @@ class HTTPServer:
         is_master: bool,
         timeout: timedelta,
         wait_for_workers: bool = False,
-    ) -> Any:
+    ) -> TCPStore:
         """Create a ``TCPStore`` preferring ``use_libuv=False`` to avoid libuv stalls."""
         import torch.distributed as dist
 
         if cls._tcpstore_supports_use_libuv:
             try:
-                return dist.TCPStore(
+                return dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                     host_name=host_name,
                     port=port,
                     world_size=world_size,
@@ -294,7 +334,7 @@ class HTTPServer:
                 )
             except TypeError:
                 cls._tcpstore_supports_use_libuv = False
-        return dist.TCPStore(
+        return dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
             host_name=host_name,
             port=port,
             world_size=world_size,
@@ -338,9 +378,7 @@ class HTTPServer:
                 orig_shape = list(obj.shape)
                 arr = _np.ascontiguousarray(obj)
                 raw_b = (
-                    b""
-                    if arr.nbytes == 0
-                    else bytes(memoryview(arr.reshape(-1)).cast("B"))
+                    b"" if arr.nbytes == 0 else bytes(arr.reshape(-1).data.cast("B"))
                 )
                 return {
                     cls.NDARRAY_TAG: {
@@ -437,7 +475,7 @@ class HTTPServer:
         port: int = 0,
         *,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: torch.device | str | None = None,
         timeout_s: float = 60.0,
     ) -> None:
         """Initialize the HTTP server without binding a socket yet.
@@ -463,8 +501,8 @@ class HTTPServer:
         self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
-        self._explicit_device: Any = None
-        self._local_device: Any = None
+        self._explicit_device: torch.device | None = None
+        self._local_device: torch.device | None = None
         if torch_mod is not None:
             self._explicit_device = (
                 torch_mod.device(device) if device is not None else None
@@ -487,7 +525,7 @@ class HTTPServer:
         self._pattern_routes: list[
             tuple[str, re.Pattern[str], _AdaptedRouteHandler]
         ] = []
-        self._connections: dict[str, Any] = {}
+        self._connections: dict[str, Connection] = {}
         self._connection_tasks: dict[str, asyncio.Task[None]] = {}
         self._connection_cancel_events: dict[str, threading.Event] = {}
         self._connection_detach_readers: dict[str, Callable[[], None]] = {}
@@ -637,7 +675,7 @@ class HTTPServer:
             display_host = f"[{display_host}]"
         return f"http://{display_host}:{self.port}"
 
-    def _resolve_local_device(self) -> Any:
+    def _resolve_local_device(self) -> torch.device | None:
         if not self._has_torch():
             return None
         if self._explicit_device is not None:
@@ -653,8 +691,8 @@ class HTTPServer:
         self,
         advertised_ip: str,
         *,
-        local_device: Any = None,
-    ) -> Any:
+        local_device: torch.device | None = None,
+    ) -> PeerSpec:
         (
             _dist,
             AcceleratorType,
@@ -882,7 +920,7 @@ class HTTPServer:
 
                 effective_device = self._resolve_local_device()
 
-                def _prepare_handshake() -> tuple[Any, Any]:
+                def _prepare_handshake() -> tuple[PeerSpec, TCPStore]:
                     srv_peer = self._build_local_peer_spec(
                         advertised_ip, local_device=effective_device
                     )
@@ -1099,13 +1137,13 @@ class HTTPServer:
     async def _serve_connection(
         self,
         conn_id: str,
-        spec: Any,
-        store: Any,
+        spec: ConnectionSpec,
+        store: Store,
         timeout: timedelta,
         handshake_timeout: timedelta,
         cancelled: threading.Event,
         *,
-        local_device: Any = None,
+        local_device: torch.device | None = None,
         release_handshake_slot: Callable[[], None] | None = None,
     ) -> None:
         (
@@ -1117,14 +1155,14 @@ class HTTPServer:
             _ConnectionSpec,
             _PeerSpec,
         ) = self._import_connection_runtime()
-        conn_box: list[Any | None] = [None]
+        conn_box: list[Connection | None] = [None]
         peer_dead = False
         opened_traced = False
         effective_device = (
             local_device if local_device is not None else self._local_device
         )
 
-        def _create_conn() -> Any:
+        def _create_conn() -> Connection:
             created = ConnectionCls(
                 spec,
                 rank=0,
@@ -1170,7 +1208,7 @@ class HTTPServer:
             async def _wait_next_recv_readable() -> None:
                 sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
 
-                def _on_socket_ready(sock_or_none: Any | None) -> None:
+                def _on_socket_ready(sock_or_none: socket.socket | None) -> None:
                     def _resolve() -> None:
                         if not sock_fut.done():
                             sock_fut.set_result(sock_or_none)
@@ -1377,8 +1415,8 @@ class HTTPServer:
         self,
         method: str,
         path: str,
-        handler: Callable[..., Any],
-    ) -> Callable[..., Any]:
+        handler: _HandlerT,
+    ) -> _HandlerT:
         """Register a unified route served over Connection, WS, RLF1 HTTP, and JSON."""
         verb = method.upper()
         adapted = self._adapt_route_handler(verb, handler)
@@ -1488,11 +1526,19 @@ class HTTPServer:
         self._app.router.add_route(verb, path, _http_handler)
         return handler
 
+    @overload
+    def get(
+        self, path: str, handler: None = None
+    ) -> Callable[[_HandlerT], _HandlerT]: ...
+
+    @overload
+    def get(self, path: str, handler: _HandlerT) -> _HandlerT: ...
+
     def get(
         self,
         path: str,
-        handler: Callable[..., Any] | None = None,
-    ) -> Any:
+        handler: _HandlerT | None = None,
+    ) -> _HandlerT | Callable[[_HandlerT], _HandlerT]:
         """Register a ``GET`` route as a decorator or direct call.
 
         Accepts either sync or async handlers taking ``()`` or ``(params)``.
@@ -1500,16 +1546,24 @@ class HTTPServer:
         if handler is not None:
             return self._register_route("GET", path, handler)
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: _HandlerT) -> _HandlerT:
             return self._register_route("GET", path, fn)
 
         return _decorator
 
+    @overload
+    def post(
+        self, path: str, handler: None = None
+    ) -> Callable[[_HandlerT], _HandlerT]: ...
+
+    @overload
+    def post(self, path: str, handler: _HandlerT) -> _HandlerT: ...
+
     def post(
         self,
         path: str,
-        handler: Callable[..., Any] | None = None,
-    ) -> Any:
+        handler: _HandlerT | None = None,
+    ) -> _HandlerT | Callable[[_HandlerT], _HandlerT]:
         """Register a ``POST`` route as a decorator or direct call.
 
         Accepts either sync or async handlers taking ``()``, ``(data)``, or
@@ -1518,16 +1572,24 @@ class HTTPServer:
         if handler is not None:
             return self._register_route("POST", path, handler)
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: _HandlerT) -> _HandlerT:
             return self._register_route("POST", path, fn)
 
         return _decorator
 
+    @overload
+    def delete(
+        self, path: str, handler: None = None
+    ) -> Callable[[_HandlerT], _HandlerT]: ...
+
+    @overload
+    def delete(self, path: str, handler: _HandlerT) -> _HandlerT: ...
+
     def delete(
         self,
         path: str,
-        handler: Callable[..., Any] | None = None,
-    ) -> Any:
+        handler: _HandlerT | None = None,
+    ) -> _HandlerT | Callable[[_HandlerT], _HandlerT]:
         """Register a ``DELETE`` route as a decorator or direct call.
 
         Accepts either sync or async handlers taking ``()`` or ``(params)``.
@@ -1535,16 +1597,24 @@ class HTTPServer:
         if handler is not None:
             return self._register_route("DELETE", path, handler)
 
-        def _decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def _decorator(fn: _HandlerT) -> _HandlerT:
             return self._register_route("DELETE", path, fn)
 
         return _decorator
 
+    @overload
+    def websocket(
+        self, path: str, handler: None = None
+    ) -> Callable[[_WSHandlerT], _WSHandlerT]: ...
+
+    @overload
+    def websocket(self, path: str, handler: _WSHandlerT) -> _WSHandlerT: ...
+
     def websocket(
         self,
         path: str,
-        handler: Callable[[WebSocketStream], Any] | None = None,
-    ) -> Any:
+        handler: _WSHandlerT | None = None,
+    ) -> _WSHandlerT | Callable[[_WSHandlerT], _WSHandlerT]:
         """Register a bidirectional WebSocket binary-frame route.
 
         Can be used as ``@server.websocket("/stream")`` or
@@ -1552,7 +1622,7 @@ class HTTPServer:
         :class:`WebSocketStream`.
         """
 
-        def _register(fn: Callable[[WebSocketStream], Any]) -> Callable[..., Any]:
+        def _register(fn: _WSHandlerT) -> _WSHandlerT:
             if not callable(fn):
                 raise TypeError(f"Expected a callable WebSocket handler, got {fn!r}.")
 
@@ -1681,7 +1751,7 @@ class HTTPServer:
                         self._site = None
                         with contextlib.suppress(Exception):
                             await site.stop()
-                    rollback_conns: list[Any] = []
+                    rollback_conns: list[Connection] = []
                     try:
                         while (
                             self._connections
@@ -1761,7 +1831,7 @@ class HTTPServer:
     async def _close_impl(self) -> None:
         """Perform deduplicated asynchronous teardown of all server resources."""
         pending_site: web.TCPSite | None = None
-        pending_conns: list[Any] = []
+        pending_conns: list[Connection] = []
         try:
             if self._on_close is not None:
                 cb = self._on_close
@@ -1813,7 +1883,7 @@ class HTTPServer:
             self._finalize_server_close_traces()
 
     async def _drain_active_connections(
-        self, reason: str, pending_conns: list[Any]
+        self, reason: str, pending_conns: list[Connection]
     ) -> None:
         """Detach epoll readers, cancel tasks, abort, and close active connections."""
         for cancel_ev in list(self._connection_cancel_events.values()):
@@ -1948,7 +2018,12 @@ class HTTPServer:
         await self.start()
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close the server on async context exit."""
         del exc_type, exc, tb
         await self.close()
@@ -1963,7 +2038,7 @@ class SyncHTTPClient:
         *,
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: torch.device | str | None = None,
         timeout_s: float = 60.0,
         headers: dict[str, str] | None = None,
     ) -> None:
@@ -2054,7 +2129,12 @@ class SyncHTTPClient:
         """Return self on sync context entry."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close the client on sync context exit."""
         del exc_type, exc, tb
         self.close()
@@ -2073,7 +2153,7 @@ class HTTPClient:
         *,
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: torch.device | str | None = None,
         timeout_s: float = 60.0,
         headers: dict[str, str] | None = None,
     ) -> None:
@@ -2122,8 +2202,8 @@ class HTTPClient:
         self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
-        self._explicit_device: Any = None
-        self._local_device: Any = None
+        self._explicit_device: torch.device | None = None
+        self._local_device: torch.device | None = None
         if torch_mod is not None:
             self._explicit_device = (
                 torch_mod.device(device) if device is not None else None
@@ -2137,7 +2217,7 @@ class HTTPClient:
         self._headers = dict(headers) if headers else {}
 
         self._session: aiohttp.ClientSession | None = None
-        self._conn: Any = None
+        self._conn: Connection | None = None
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
         self._conn_req_counter = itertools.count(1)
@@ -2237,7 +2317,7 @@ class HTTPClient:
                 sock.close()
         return SocketStreamIO.resolve_local_ip("::1" if host == "::1" else "127.0.0.1")
 
-    def _resolve_local_device(self) -> Any:
+    def _resolve_local_device(self) -> torch.device | None:
         if not HTTPServer._has_torch():
             return None
         if self._explicit_device is not None:
@@ -2254,7 +2334,9 @@ class HTTPClient:
             self._local_device = cur
         return self._local_device
 
-    def _build_client_peer_spec(self, *, local_device: Any = None) -> Any:
+    def _build_client_peer_spec(
+        self, *, local_device: torch.device | None = None
+    ) -> PeerSpec:
         (
             _dist,
             AcceleratorType,
@@ -2290,7 +2372,7 @@ class HTTPClient:
             device_uuid=dev_uuid,
         )
 
-    async def _open_connection(self) -> Any:
+    async def _open_connection(self) -> Connection:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         (
@@ -2325,7 +2407,7 @@ class HTTPClient:
         connect_host = parsed.hostname or spec.master_addr
         timeout = timedelta(seconds=min(self._timeout_s, 15.0))
         hs_cancel = threading.Event()
-        conn_box: list[Any | None] = [None]
+        conn_box: list[Connection | None] = [None]
 
         class _ClientHandshakeAbort:
             def __init__(self, a: threading.Event, b: threading.Event) -> None:
@@ -2335,9 +2417,9 @@ class HTTPClient:
             def is_set(self) -> bool:
                 return self._a.is_set() or self._b.is_set()
 
-        combined_abort: Any = _ClientHandshakeAbort(self._abort_event, hs_cancel)
+        combined_abort = _ClientHandshakeAbort(self._abort_event, hs_cancel)
 
-        def _connect_client() -> Any:
+        def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
             probe_timeout = min(1.0, max(0.2, self._timeout_s))
@@ -2562,11 +2644,11 @@ class HTTPClient:
             if not fut.done():
                 fut.set_exception(exc)
 
-    async def _wait_conn_readable(self, conn: Any) -> None:
+    async def _wait_conn_readable(self, conn: Connection) -> None:
         loop = asyncio.get_running_loop()
         sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
 
-        def _on_socket_ready(sock_or_none: Any | None) -> None:
+        def _on_socket_ready(sock_or_none: socket.socket | None) -> None:
             def _resolve() -> None:
                 if not sock_fut.done():
                     sock_fut.set_result(sock_or_none)
@@ -2614,7 +2696,7 @@ class HTTPClient:
         finally:
             _remove_reader_once()
 
-    async def _run_conn_reader(self, conn: Any) -> None:
+    async def _run_conn_reader(self, conn: Connection) -> None:
         try:
             inline_streak = 0
             while True:
@@ -3100,7 +3182,7 @@ class HTTPClient:
 
     async def _close_impl(self) -> None:
         """Perform deduplicated asynchronous teardown of all client resources."""
-        pending_conn: Any = None
+        pending_conn: Connection | None = None
         pending_session: aiohttp.ClientSession | None = None
         try:
             negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
@@ -3176,7 +3258,12 @@ class HTTPClient:
         """Return self on async context entry."""
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close the client on async context exit."""
         del exc_type, exc, tb
         await self.close()
@@ -3221,7 +3308,7 @@ class HTTPClient:
             self._sync_thread = thread
         return self._sync_loop
 
-    def _run_sync(self, coro: Awaitable[Any]) -> Any:
+    def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
         if HTTPServer._has_torch() and self._explicit_device is None:
             from ..transport.accel_plane import AccelPlane
 

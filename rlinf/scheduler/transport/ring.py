@@ -20,7 +20,8 @@ import ctypes
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING
 
 try:
     import torch as _torch
@@ -85,7 +86,12 @@ class RingBufferLease:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Release the slice when leaving a context manager."""
         del exc_type, exc, tb
         self.release()
@@ -123,33 +129,37 @@ class StagingRingBuffer:
         if capacity_bytes <= 0:
             raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
         self.capacity_bytes = capacity_bytes
-        self._storage: Any
+        self._storage: torch.Tensor | bytearray
+        self._tensor_storage: torch.Tensor | None = None
         if _torch is not None:
             use_pinned = pinned and self._accelerator_available()
             if use_pinned:
                 try:
-                    self._storage = _torch.empty(
+                    tensor_storage = _torch.empty(
                         capacity_bytes, dtype=_torch.uint8, pin_memory=True
                     )
                 except Exception:
-                    self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                    tensor_storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
                     use_pinned = False
             else:
-                self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                tensor_storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+            self._tensor_storage = tensor_storage
+            self._storage = tensor_storage
             self.is_pinned = use_pinned
-            self._mv = self._tensor_memoryview(self._storage, capacity_bytes)
+            self._mv = self._tensor_memoryview(tensor_storage, capacity_bytes)
         else:
-            self._storage = bytearray(capacity_bytes)
+            byte_storage = bytearray(capacity_bytes)
+            self._storage = byte_storage
             self.is_pinned = False
-            self._mv = memoryview(self._storage).cast("B")
+            self._mv = memoryview(byte_storage).cast("B")
         self._lock = threading.Lock()
         self._head = 0
         self._slots: deque[_RingSlot] = deque()
 
     @staticmethod
-    def _tensor_memoryview(tensor: Any, nbytes: int) -> memoryview:
+    def _tensor_memoryview(tensor: torch.Tensor, nbytes: int) -> memoryview:
         try:
-            return memoryview(tensor.numpy()).cast("B")
+            return tensor.numpy().data.cast("B")
         except Exception:
             buf = (ctypes.c_ubyte * nbytes).from_address(tensor.data_ptr())
             return memoryview(buf).cast("B")
@@ -223,7 +233,11 @@ class StagingRingBuffer:
             slot = _RingSlot(start=start, end=end, active=True)
             self._slots.append(slot)
 
-        tensor_slice = self._storage[start:end] if _torch is not None else None
+        tensor_slice = (
+            self._tensor_storage[start:end]
+            if self._tensor_storage is not None
+            else None
+        )
         return RingBufferLease(
             self,
             slot,

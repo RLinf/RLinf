@@ -127,6 +127,57 @@ class AcceleratorType(str, Enum):
     ILUVATAR_GPU = "ILUVATAR_GPU"
 
 
+class DeviceIpcRuntime:
+    """Base interface for cross-process raw device-memory IPC slabs.
+
+    Backends whose PyTorch runtime does not expose per-tensor IPC handles
+    (such as Huawei Ascend CANN ``aclrtIpcMem*``) can provide a persistent
+    slab-based D2D IPC runtime here so :class:`Connection` transfers tensors
+    directly between device HBM without vendor branches in shared transport code.
+    """
+
+    def get_peer_pid(self) -> Optional[int]:
+        """Return the host-namespace PID for importer whitelisting, or ``None``."""
+        return None
+
+    def alloc_exported_slab(
+        self,
+        size_bytes: int,
+        device: torch.device,
+        peer_pid: Optional[int] = None,
+    ) -> tuple[int, bytes]:
+        """Allocate ``size_bytes`` of device memory on ``device`` and export its IPC key."""
+        raise NotImplementedError
+
+    def import_slab(self, key: bytes, device: torch.device) -> int:
+        """Map an exported IPC ``key`` onto ``device`` and return its device pointer."""
+        raise NotImplementedError
+
+    def close_imported_slab(self, key: bytes, device: torch.device) -> None:
+        """Unmap a previously imported IPC ``key`` on ``device``."""
+        raise NotImplementedError
+
+    def free_exported_slab(
+        self, dev_ptr: int, key: bytes, device: torch.device
+    ) -> None:
+        """Close the exported IPC ``key`` and free ``dev_ptr`` on ``device``."""
+        raise NotImplementedError
+
+    def copy_d2d_async(
+        self,
+        dst_ptr: int,
+        src_ptr: int,
+        nbytes: int,
+        device: torch.device,
+    ) -> None:
+        """Enqueue an asynchronous device-to-device copy on ``device``'s current stream."""
+        raise NotImplementedError
+
+    def sync_stream(self, device: torch.device) -> None:
+        """Synchronize the current stream on ``device``."""
+        raise NotImplementedError
+
+
 class AcceleratorManager:
     """Base Manager for accelerator-related operations."""
 
@@ -242,6 +293,11 @@ class AcceleratorManager:
             to stage same-device transfers over shared host memory.
         """
         return False
+
+    @staticmethod
+    def get_device_ipc_runtime() -> Optional["DeviceIpcRuntime"]:
+        """Return a raw device-memory IPC slab runtime when supported, else ``None``."""
+        return None
 
     @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
@@ -530,6 +586,16 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.supports_tensor_ipc()
         return False
+
+    @staticmethod
+    def get_device_ipc_runtime(
+        accelerator_type: AcceleratorType,
+    ) -> Optional[DeviceIpcRuntime]:
+        """Return the raw device-memory IPC runtime for ``accelerator_type``, or ``None``."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_device_ipc_runtime()
+        return None
 
     @staticmethod
     def get_ccl_socket_ifname_env_var(accelerator_type: AcceleratorType):
