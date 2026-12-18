@@ -21,6 +21,13 @@ from rlinf.envs.layout import EnvLayout
 from rlinf.utils.precision import torch_dtype_from_precision
 
 
+def _chunk_rows(rows: int, max_chunk: int) -> list[int]:
+    """Return the row counts produced by splitting ``rows`` into micro-batches."""
+    chunks = math.ceil(rows / max_chunk)
+    base, remainder = divmod(rows, chunks)
+    return [base + (index < remainder) for index in range(chunks)]
+
+
 def validate_actor_fsdp(actor_cfg: DictConfig) -> None:
     fsdp_cfg = actor_cfg.fsdp_config
     if fsdp_cfg.strategy != "fsdp2":
@@ -103,31 +110,54 @@ def validate_batch_shape(
             f"{micro_batch_size}."
         )
 
-    divisor = rollout_world_size * stage_num
-    if divisor < 1:
+    if rollout_world_size < 1 or stage_num < 1:
         raise ValueError(
             "Expected at least one rollout worker and one pipeline stage, got "
             f"{rollout_world_size} rollout workers and {stage_num} stages."
         )
+    env_world_size = sum(len(spec.ranks) for spec in layout.specs)
+    total_num_envs = sum(spec.cfg.total_num_envs for spec in layout.specs)
+    if (
+        not isinstance(total_num_envs, int)
+        or total_num_envs <= 0
+        or total_num_envs % (env_world_size * stage_num)
+    ):
+        raise ValueError(
+            "Expected the total training envs to be a positive multiple of "
+            "env workers * rollout.pipeline_stage_num "
+            f"({env_world_size * stage_num}), got {total_num_envs!r}."
+        )
+    stage_batch_size = total_num_envs // stage_num
+    if stage_batch_size % rollout_world_size:
+        raise ValueError(
+            "Expected the training envs per pipeline stage to be a positive "
+            f"multiple of rollout workers ({rollout_world_size}), got "
+            f"{stage_batch_size}."
+        )
+
+    from rlinf.scheduler.worker.routing import CommMapper
+
     # Rollout groups requests by env format, so each format's share of the
-    # batch also has to split into forward_micro_batch_size chunks.
-    for spec in layout.specs:
-        env_path = layout.spec_path(spec)
-        total_envs = spec.cfg.total_num_envs
-        if not isinstance(total_envs, int) or total_envs <= 0 or total_envs % divisor:
-            raise ValueError(
-                f"Expected {env_path}.total_num_envs to be a positive multiple of "
-                "rollout workers * rollout.pipeline_stage_num "
-                f"({divisor}), got {total_envs!r}."
-            )
-        envs_per_stage = total_envs // divisor
-        if envs_per_stage % fmb != 0:
-            raise ValueError(
-                "Expected the envs per rollout worker and pipeline stage of "
-                f"{env_path} (total_num_envs / rollout workers / "
-                "rollout.pipeline_stage_num) to be a multiple of "
-                f"actor.model.forward_micro_batch_size ({fmb}), got {envs_per_stage}."
-            )
+    # batch received by a rollout worker has to split into
+    # forward_micro_batch_size chunks.
+    for rollout_rank in range(rollout_world_size):
+        envs_by_spec = {}
+        for env_rank, size in CommMapper.get_src_ranks(
+            batch_size=stage_batch_size,
+            src_world_size=env_world_size,
+            dst_world_size=rollout_world_size,
+            dst_rank=rollout_rank,
+        ):
+            env_path = layout.spec_path(layout.spec_of_rank(env_rank))
+            envs_by_spec[env_path] = envs_by_spec.get(env_path, 0) + size
+        for env_path, envs in envs_by_spec.items():
+            if envs % fmb:
+                raise ValueError(
+                    "Expected the envs per rollout worker and pipeline stage of "
+                    f"{env_path} to be a multiple of "
+                    f"actor.model.forward_micro_batch_size ({fmb}), got {envs} "
+                    f"on rollout rank {rollout_rank}."
+                )
 
     global_batch_size = cfg.actor.global_batch_size
     if not isinstance(global_batch_size, int) or global_batch_size < 1:
@@ -181,27 +211,42 @@ def validate_batch_shape(
             f"{remainder}."
         )
     if not cfg.actor.get("mix_envs", True):
-        # Each global batch then takes one env's samples, so the per-rank check
-        # above already covers its split.
-        return
+        for spec, rows in zip(layout.specs, pool_rows):
+            env_path = layout.spec_path(spec)
+            if rows % samples_per_rank:
+                raise ValueError(
+                    f"Expected the {rows} samples of {env_path} per actor to fill "
+                    f"whole global batches of {samples_per_rank} when "
+                    "actor.mix_envs=False."
+                )
+    else:
+        for spec, rows in zip(layout.specs, pool_rows):
+            env_path = layout.spec_path(spec)
+            per_batch, remainder = divmod(rows, num_global_batches)
+            if remainder:
+                raise ValueError(
+                    f"Expected the {rows} samples of {env_path} to split evenly "
+                    f"into the {num_global_batches} global batches of a rollout "
+                    f"epoch, got a remainder of {remainder}."
+                )
+            chunk_rows = _chunk_rows(per_batch, micro_batch_size)
+            if any(size % fmb for size in chunk_rows):
+                raise ValueError(
+                    f"Expected every micro batch the actor takes from {env_path} "
+                    "to be a multiple of "
+                    f"actor.model.forward_micro_batch_size ({fmb}); its "
+                    f"{per_batch} samples per global batch split into chunks of "
+                    f"{chunk_rows} for actor.micro_batch_size={micro_batch_size}."
+                )
     for spec, rows in zip(layout.specs, pool_rows):
         env_path = layout.spec_path(spec)
-        per_batch, remainder = divmod(rows, num_global_batches)
-        if remainder:
+        recompute_chunk_rows = _chunk_rows(rows, micro_batch_size)
+        if any(size % fmb for size in recompute_chunk_rows):
             raise ValueError(
-                f"Expected the {rows} samples of {env_path} to split evenly into the "
-                f"{num_global_batches} global batches of a rollout epoch, got a "
-                f"remainder of {remainder}."
-            )
-        chunks = math.ceil(per_batch / micro_batch_size)
-        chunk_rows = [
-            per_batch // chunks + (index < per_batch % chunks)
-            for index in range(chunks)
-        ]
-        if any(size % fmb for size in chunk_rows):
-            raise ValueError(
-                f"Expected every micro batch the actor takes from {env_path} to be a "
-                f"multiple of actor.model.forward_micro_batch_size ({fmb}); its "
-                f"{per_batch} samples per global batch split into chunks of "
-                f"{chunk_rows} for actor.micro_batch_size={micro_batch_size}."
+                "Expected every recompute micro batch the actor takes from "
+                f"{env_path} to be a multiple of "
+                f"actor.model.forward_micro_batch_size ({fmb}); its {rows} "
+                "samples per rollout epoch split into chunks of "
+                f"{recompute_chunk_rows} for "
+                f"actor.micro_batch_size={micro_batch_size}."
             )
