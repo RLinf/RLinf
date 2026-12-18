@@ -1053,6 +1053,28 @@ class Transport:
             if dst.device.type != "cpu":
                 AccelPlane.sync_current_stream(dst.device)
 
+    def _register_device_ipc_session(
+        self,
+        session_key: tuple[str, int, int],
+        session: DeviceIpcSlabSession,
+    ) -> None:
+        """Store an established device IPC session, closing it if shut down."""
+        stale: DeviceIpcSlabSession | None = None
+        closed = False
+        with self._ipc_state_lock:
+            if self._closed:
+                closed = True
+            else:
+                stale = self._device_ipc_sessions.get(session_key)
+                self._device_ipc_sessions[session_key] = session
+        if stale is not None and stale is not session:
+            stale.close()
+        if closed:
+            session.close()
+            raise TransportError(
+                f"Transport {self._group_name} was closed during device IPC setup."
+            )
+
     def _send_via_device_ipc_or_bounce(
         self,
         tensor: torch.Tensor,
@@ -1089,63 +1111,50 @@ class Transport:
             peer_probe = self._decode_ipc_meta(chan.recv_reply_bytes(dst_rank=dst_rank))
             if peer_probe.get("ok"):
                 peer_pid = peer_probe.get("pid")
-                exported: list[tuple[int, bytes]] = []
-                export_err: Exception | None = None
+                new_session: DeviceIpcSlabSession | None = None
                 try:
-                    for _ in range(SlabCodec.PIPELINE_DEPTH):
-                        exported.append(
-                            runtime.alloc_exported_slab(
-                                slab_bytes, dev, peer_pid=peer_pid
-                            )
-                        )
+                    new_session = DeviceIpcSlabSession.create_tx(
+                        runtime=runtime,
+                        device=dev,
+                        slab_bytes=slab_bytes,
+                        peer_pid=peer_pid,
+                    )
                 except Exception as exc:
-                    export_err = exc
-                    for ptr, key in exported:
-                        with contextlib.suppress(Exception):
-                            runtime.free_exported_slab(ptr, key, dev)
-                    exported.clear()
-
-                if export_err is None:
-                    chan.send_bytes(
-                        self._encode_ipc_meta(
-                            {"ok": True, "keys": [k for _, k in exported]}
-                        ),
-                        dst_rank=dst_rank,
-                    )
-                    import_ack = self._decode_ipc_meta(
-                        chan.recv_reply_bytes(dst_rank=dst_rank)
-                    )
-                    if import_ack.get("ok"):
-                        session = DeviceIpcSlabSession(
-                            role="tx",
-                            runtime=runtime,
-                            device=dev,
-                            slab_bytes=slab_bytes,
-                            slabs=exported,
-                        )
-                        with self._ipc_state_lock:
-                            self._device_ipc_sessions[session_key] = session
-                        self._stream_send_device_ipc_session(
-                            session, src_u8, chan, dst_rank
-                        )
-                        return
-                    for ptr, key in exported:
-                        with contextlib.suppress(Exception):
-                            runtime.free_exported_slab(ptr, key, dev)
-                    self._logger.warning(
-                        "Device IPC slab import rejected on %s (%s); falling back to CPU-SHM.",
-                        self._group_name,
-                        import_ack.get("err", "unknown"),
-                    )
-                else:
                     chan.send_bytes(
                         self._encode_ipc_meta({"ok": False}), dst_rank=dst_rank
                     )
                     self._logger.warning(
                         "Device IPC slab export failed on %s (%s); falling back to CPU-SHM.",
                         self._group_name,
-                        export_err,
+                        exc,
                     )
+                if new_session is not None:
+                    owned_session: DeviceIpcSlabSession | None = new_session
+                    try:
+                        chan.send_bytes(
+                            self._encode_ipc_meta(
+                                {"ok": True, "keys": [k for _, k in new_session.slabs]}
+                            ),
+                            dst_rank=dst_rank,
+                        )
+                        import_ack = self._decode_ipc_meta(
+                            chan.recv_reply_bytes(dst_rank=dst_rank)
+                        )
+                        if import_ack.get("ok"):
+                            owned_session = None
+                            self._register_device_ipc_session(session_key, new_session)
+                            self._stream_send_device_ipc_session(
+                                new_session, src_u8, chan, dst_rank
+                            )
+                            return
+                        self._logger.warning(
+                            "Device IPC slab import rejected on %s (%s); falling back to CPU-SHM.",
+                            self._group_name,
+                            import_ack.get("err", "unknown"),
+                        )
+                    finally:
+                        if owned_session is not None:
+                            owned_session.close()
             self._device_ipc_slab_disabled = True
             self._send_accel_via_cpu_bounce(
                 src_u8, chan, dst_rank, lane, channel_id, sync_ack=sync_ack
@@ -1194,45 +1203,35 @@ class Transport:
             )
             keys_msg = self._decode_ipc_meta(chan.recv_bytes(src_rank=src_rank))
             if keys_msg.get("ok"):
-                imported: list[tuple[int, bytes]] = []
-                import_err: Exception | None = None
+                new_session: DeviceIpcSlabSession | None = None
                 try:
-                    for key in keys_msg["keys"]:
-                        key_b = bytes(key)
-                        remote_ptr = runtime.import_slab(key_b, dst.device)
-                        imported.append((remote_ptr, key_b))
-                except Exception as exc:
-                    import_err = exc
-                    for _, key_b in imported:
-                        with contextlib.suppress(Exception):
-                            runtime.close_imported_slab(key_b, dst.device)
-                    imported.clear()
-
-                if import_err is None:
-                    session = DeviceIpcSlabSession(
-                        role="rx",
+                    new_session = DeviceIpcSlabSession.import_rx(
                         runtime=runtime,
                         device=dst.device,
                         slab_bytes=int(slab_bytes),
-                        slabs=imported,
+                        keys=keys_msg["keys"],
                     )
-                    with self._ipc_state_lock:
-                        self._device_ipc_sessions[(lane, channel_id, sid)] = session
+                except Exception as exc:
+                    self._logger.warning(
+                        "Device IPC slab import failed on %s (%s); falling back to CPU-SHM.",
+                        self._group_name,
+                        exc,
+                    )
+                    chan.send_reply_bytes(
+                        self._encode_ipc_meta({"ok": False, "err": str(exc)}),
+                        src_rank=src_rank,
+                    )
+                if new_session is not None:
+                    self._register_device_ipc_session(
+                        (lane, channel_id, sid), new_session
+                    )
                     chan.send_reply_bytes(
                         self._encode_ipc_meta({"ok": True}), src_rank=src_rank
                     )
-                    self._stream_recv_device_ipc_session(session, dst, chan, src_rank)
+                    self._stream_recv_device_ipc_session(
+                        new_session, dst, chan, src_rank
+                    )
                     return
-
-                self._logger.warning(
-                    "Device IPC slab import failed on %s (%s); falling back to CPU-SHM.",
-                    self._group_name,
-                    import_err,
-                )
-                chan.send_reply_bytes(
-                    self._encode_ipc_meta({"ok": False, "err": str(import_err)}),
-                    src_rank=src_rank,
-                )
             self._device_ipc_slab_disabled = True
             self._recv_accel_via_cpu_bounce(dst, chan, src_rank, lane, channel_id)
             return
@@ -1385,7 +1384,6 @@ class Transport:
                 handle = self._decode_ipc_meta(chan.recv_bytes(src_rank=peer_src))
                 with AccelPlane.open_ipc_tensor(handle, device) as remote_slab:
                     yield remote_slab
-                    AccelPlane.sync_current_stream(device)
                 chan.send_reply_bytes(b"\x01", src_rank=peer_src)
                 AccelPlane.ipc_collect(device)
             except TransportError:

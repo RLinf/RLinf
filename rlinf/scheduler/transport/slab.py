@@ -155,6 +155,7 @@ class SlabCodec:
                     batch_srcs.append(src_u8)
                 elif (
                     existing.device == slab.device
+                    and existing.dtype == dtype
                     and existing.is_contiguous()
                     and not existing.is_conj()
                     and not existing.is_neg()
@@ -193,6 +194,65 @@ class DeviceIpcSlabSession:
         self._active_users = 0
         self._close_requested = False
         self._released = False
+
+    @classmethod
+    def create_tx(
+        cls,
+        *,
+        runtime: DeviceIpcRuntime,
+        device: torch.device,
+        slab_bytes: int,
+        peer_pid: int | None,
+        count: int = SlabCodec.PIPELINE_DEPTH,
+    ) -> DeviceIpcSlabSession:
+        """Allocate and export ``count`` raw device slabs under RAII ownership."""
+        exported: list[tuple[int, bytes]] = []
+        try:
+            for _ in range(count):
+                exported.append(
+                    runtime.alloc_exported_slab(slab_bytes, device, peer_pid=peer_pid)
+                )
+        except BaseException:
+            for ptr, key in exported:
+                with contextlib.suppress(Exception):
+                    runtime.free_exported_slab(ptr, key, device)
+            raise
+        return cls(
+            role="tx",
+            runtime=runtime,
+            device=device,
+            slab_bytes=slab_bytes,
+            slabs=exported,
+        )
+
+    @classmethod
+    def import_rx(
+        cls,
+        *,
+        runtime: DeviceIpcRuntime,
+        device: torch.device,
+        slab_bytes: int,
+        keys: Sequence[bytes | bytearray | memoryview],
+    ) -> DeviceIpcSlabSession:
+        """Import exported device slab ``keys`` under RAII ownership."""
+        imported: list[tuple[int, bytes]] = []
+        try:
+            for key in keys:
+                key_b = bytes(key)
+                remote_ptr = runtime.import_slab(key_b, device)
+                imported.append((remote_ptr, key_b))
+        except BaseException:
+            for _, key_b in imported:
+                with contextlib.suppress(Exception):
+                    runtime.close_imported_slab(key_b, device)
+            raise
+        return cls(
+            role="rx",
+            runtime=runtime,
+            device=device,
+            slab_bytes=slab_bytes,
+            slabs=imported,
+        )
 
     @contextlib.contextmanager
     def use(self) -> Iterator[list[tuple[int, bytes]]]:

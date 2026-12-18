@@ -588,10 +588,11 @@ class AccelPlane:
         handle: IpcTensorHandle,
         target_device: torch.device | str | int,
     ) -> Iterator[torch.Tensor]:
-        """Yield a temporary view over a remote IPC tensor and drop it on exit.
+        """Yield a temporary view over a remote IPC tensor and release it safely.
 
-        Callers must copy any needed bytes out and synchronize ``target_device``
-        before exiting the context so the remote handle can be released safely.
+        Synchronizes ``target_device`` before dropping the remote tensor handle
+        on both normal exit and exception unwind so in-flight copies never race
+        with handle release.
         """
         dev = cls._resolve_ipc_device(target_device)
         cls.set_current_device(dev)
@@ -621,24 +622,28 @@ class AccelPlane:
                 handle["event_handle"],
                 bool(handle["event_sync_required"]),
             )
-            try:
-                yield remote_tensor
-            finally:
-                del remote_tensor
-            return
+        else:
+            # Path 2: Vendor reducer tuple (rebuild_fn, args) such as rebuild_npu_tensor.
+            # Remap the sender's storage_device / device argument to this process's
+            # local device index so differing *_VISIBLE_DEVICES offsets import onto
+            # the receiver's matching accelerator index.
+            remote_tensor_func, remote_tensor_args = handle
+            local_device_idx = cls._resolve_local_device_idx(dev)
+            remapped_args = cls._remap_vendor_ipc_args(
+                remote_tensor_func, remote_tensor_args, dev, local_device_idx
+            )
+            remote_tensor = remote_tensor_func(*remapped_args)
 
-        # Path 2: Vendor reducer tuple (rebuild_fn, args) such as rebuild_npu_tensor.
-        # Remap the sender's storage_device / device argument to this process's
-        # local device index so differing *_VISIBLE_DEVICES offsets import onto
-        # the receiver's matching accelerator index.
-        remote_tensor_func, remote_tensor_args = handle
-        local_device_idx = cls._resolve_local_device_idx(dev)
-        remapped_args = cls._remap_vendor_ipc_args(
-            remote_tensor_func, remote_tensor_args, dev, local_device_idx
-        )
-        remote_tensor = remote_tensor_func(*remapped_args)
         try:
             yield remote_tensor
+        except BaseException:
+            if remote_tensor.device.type != "cpu":
+                with contextlib.suppress(Exception):
+                    cls.sync_current_stream(dev)
+            raise
+        else:
+            if remote_tensor.device.type != "cpu":
+                cls.sync_current_stream(dev)
         finally:
             del remote_tensor
 
@@ -661,7 +666,6 @@ class AccelPlane:
         with cls.open_ipc_tensor(handle, dev) as remote_tensor:
             if out is not None:
                 out.copy_(remote_tensor)
-                cls.sync_current_stream(dev)
                 return out
             if remote_tensor.device == dev:
                 dest = torch.empty(
@@ -670,7 +674,6 @@ class AccelPlane:
                 dest.copy_(remote_tensor)
             else:
                 dest = remote_tensor.clone().detach().to(dev)
-            cls.sync_current_stream(dev)
             return dest
 
     def __init__(

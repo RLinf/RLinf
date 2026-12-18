@@ -1275,19 +1275,28 @@ class CPUTensorGroup:
         shm_pool: SHMBufferPool,
         total_nbytes: int,
         chunk_bytes: int,
-        chunk_iter: Iterable[memoryview],
-    ) -> None:
+        first_chunk: memoryview,
+        rest_iter: Iterable[memoryview],
+    ) -> bool:
         """Stream ``total_nbytes`` over double-buffered POSIX SHM with per-chunk ACKs.
 
-        Writes one ``_MODE_SHM_STREAM`` header followed by 16-byte ``(offset, take)``
-        descriptors, keeping up to ``_SHM_STREAM_PIPELINE_DEPTH`` slots in flight so
-        producer staging, SHM copy, and receiver drain overlap on same-host links.
+        Acquires the chunk-0 SHM slot before writing the ``_MODE_SHM_STREAM``
+        header so transient pool contention falls back cleanly to inline socket
+        framing (returns ``False``). Once the header is written, any error
+        evicts the socket to prevent mid-frame stream desynchronization.
         """
         pool_name_b = shm_pool.name.encode("utf-8")
         hdr = self._PACKET_HDR.pack(
             self._MODE_SHM_STREAM, 0, len(pool_name_b), total_nbytes, chunk_bytes
         )
-        inflight: deque[SHMTensorRef] = deque()
+        try:
+            first_ref = shm_pool.put_view(
+                first_chunk, dtype_name="u8", shape=(len(first_chunk),)
+            )
+        except (MemoryError, OSError):
+            return False
+
+        inflight: deque[SHMTensorRef] = deque([first_ref])
         ack_buf = bytearray(1)
         ack_mv = memoryview(ack_buf)
 
@@ -1300,9 +1309,14 @@ class CPUTensorGroup:
                     shm_pool.release(ref)
 
         try:
-            SocketStreamIO.send_chunks(sock, [hdr, pool_name_b])
-            sent = 0
-            for chunk_mv in chunk_iter:
+            first_chunk_hdr = self._SHM_STREAM_CHUNK_HDR.pack(
+                first_ref.offset, len(first_chunk)
+            )
+            SocketStreamIO.send_chunks(sock, [hdr, pool_name_b, first_chunk_hdr])
+            sent = len(first_chunk)
+            while len(inflight) >= self._SHM_STREAM_PIPELINE_DEPTH:
+                _wait_one_ack()
+            for chunk_mv in rest_iter:
                 take = len(chunk_mv)
                 if take == 0:
                     continue
@@ -1331,7 +1345,8 @@ class CPUTensorGroup:
                 )
             while inflight:
                 _wait_one_ack()
-        except (OSError, TimeoutError, EOFError):
+            return True
+        except BaseException:
             self._evict_outgoing_socket(key, sock)
             raise
         finally:
@@ -1384,7 +1399,7 @@ class CPUTensorGroup:
                             SocketStreamIO.send_chunks(sock, [hdr, pool_name_b])
                             ack = bytearray(1)
                             SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-                        except (OSError, TimeoutError, EOFError):
+                        except BaseException:
                             self._evict_outgoing_socket(key, sock)
                             raise
                         finally:
@@ -1393,18 +1408,20 @@ class CPUTensorGroup:
                         return
                 else:
                     chunk_bytes = self._shm_stream_chunk_bytes
-                    self._send_shm_stream(
+                    first_take = min(chunk_bytes, nbytes)
+                    if self._send_shm_stream(
                         sock,
                         key,
                         shm_pool,
                         nbytes,
                         chunk_bytes,
+                        mv[:first_take],
                         (
                             mv[off : min(off + chunk_bytes, nbytes)]
-                            for off in range(0, nbytes, chunk_bytes)
+                            for off in range(first_take, nbytes, chunk_bytes)
                         ),
-                    )
-                    return
+                    ):
+                        return
 
         # Inline socket path (small same-host frames < 256 KiB, cross-host TCP,
         # or SHM pool unavailable): gather-write [20B header, raw view].
@@ -1418,7 +1435,7 @@ class CPUTensorGroup:
             if sync_ack:
                 ack = bytearray(1)
                 SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_outgoing_socket(key, sock)
             raise
 
@@ -1437,7 +1454,8 @@ class CPUTensorGroup:
 
         Uses ``_MODE_SHM_STREAM`` on same-host links when ``total_nbytes`` meets
         the SHM threshold and falls back to chunked inline socket writes on
-        small frames, cross-host TCP, or when SHM pool creation fails.
+        small frames, cross-host TCP, or when SHM pool creation or initial
+        allocation fails.
         """
         key = (dst_rank, channel_id, role)
         sock = self._get_outgoing_socket(dst_rank, channel_id, role)
@@ -1449,10 +1467,23 @@ class CPUTensorGroup:
                 if sync_ack:
                     ack = bytearray(1)
                     SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-            except (OSError, TimeoutError, EOFError):
+            except BaseException:
                 self._evict_outgoing_socket(key, sock)
                 raise
             return
+
+        it = iter(chunk_iter)
+        first_chunk = next((c for c in it if len(c) > 0), None)
+        if first_chunk is None:
+            raise RuntimeError(
+                f"Stream byte count mismatch on {self.group_name}: "
+                f"expected {total_nbytes}, got 0 non-empty chunks."
+            )
+        if len(first_chunk) > total_nbytes:
+            raise RuntimeError(
+                f"Stream byte count mismatch on {self.group_name}: "
+                f"expected {total_nbytes}, first chunk has {len(first_chunk)} bytes."
+            )
 
         eff_chunk = (
             self._shm_stream_chunk_bytes
@@ -1466,18 +1497,17 @@ class CPUTensorGroup:
                 shm_pool = self._get_or_create_shm_pool()
             except (MemoryError, OSError):
                 shm_pool = None
-            if shm_pool is not None:
-                self._send_shm_stream(
-                    sock, key, shm_pool, total_nbytes, eff_chunk, chunk_iter
-                )
+            if shm_pool is not None and self._send_shm_stream(
+                sock, key, shm_pool, total_nbytes, eff_chunk, first_chunk, it
+            ):
                 return
 
         mode = self._MODE_INLINE_ACK if sync_ack else self._MODE_INLINE
         hdr = self._PACKET_HDR.pack(mode, 0, 0, total_nbytes, 0)
         try:
-            SocketStreamIO.send_chunks(sock, [hdr])
-            sent = 0
-            for chunk_mv in chunk_iter:
+            SocketStreamIO.send_chunks(sock, [hdr, first_chunk])
+            sent = len(first_chunk)
+            for chunk_mv in it:
                 take = len(chunk_mv)
                 if take == 0:
                     continue
@@ -1491,7 +1521,7 @@ class CPUTensorGroup:
             if sync_ack:
                 ack = bytearray(1)
                 SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_outgoing_socket(key, sock)
             raise
 
@@ -1560,13 +1590,11 @@ class CPUTensorGroup:
                 self._MODE_INLINE_ACK,
                 self._MODE_SHM_STREAM,
             ):
-                self._evict_incoming_socket(key, sock)
                 raise RuntimeError(
                     f"Unknown CPU stream wire mode {mode!r} on group {self.group_name} "
                     f"from rank {src_rank}."
                 )
             if nbytes != expected_nbytes:
-                self._evict_incoming_socket(key, sock)
                 raise RuntimeError(
                     f"CPU stream size mismatch on group {self.group_name}: "
                     f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
@@ -1653,7 +1681,7 @@ class CPUTensorGroup:
                 idx += 1
             if mode == self._MODE_INLINE_ACK:
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_incoming_socket(key, sock)
             raise
 
@@ -1715,13 +1743,11 @@ class CPUTensorGroup:
                 self._MODE_INLINE_ACK,
                 self._MODE_SHM_STREAM,
             ):
-                self._evict_incoming_socket(key, sock)
                 raise RuntimeError(
                     f"Unknown CPU frame wire mode {mode!r} on group {self.group_name} "
                     f"from rank {src_rank}."
                 )
             if nbytes > SocketStreamIO.MAX_FRAME_BYTES:
-                self._evict_incoming_socket(key, sock)
                 raise ValueError(
                     f"CPU frame size {nbytes} exceeds limit {SocketStreamIO.MAX_FRAME_BYTES}."
                 )
@@ -1764,7 +1790,7 @@ class CPUTensorGroup:
             if mode == self._MODE_INLINE_ACK:
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
             return out
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_incoming_socket(key, sock)
             raise
 
@@ -1787,7 +1813,7 @@ class CPUTensorGroup:
                 SocketStreamIO.send_chunks(sock, [hdr])
             else:
                 SocketStreamIO.send_chunks(sock, [hdr, mv])
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_incoming_socket(key, sock)
             raise
 
@@ -1806,13 +1832,11 @@ class CPUTensorGroup:
             SocketStreamIO.recv_exact_into(sock, memoryview(hdr_buf))
             mode, _, _, nbytes, _ = self._PACKET_HDR.unpack_from(hdr_buf, 0)
             if mode != self._MODE_INLINE:
-                self._evict_outgoing_socket(key, sock)
                 raise RuntimeError(
                     f"Unexpected CPU reply wire mode {mode!r} on group {self.group_name} "
                     f"from rank {dst_rank}."
                 )
             if nbytes > SocketStreamIO.MAX_FRAME_BYTES:
-                self._evict_outgoing_socket(key, sock)
                 raise ValueError(
                     f"CPU reply frame size {nbytes} exceeds limit "
                     f"{SocketStreamIO.MAX_FRAME_BYTES}."
@@ -1822,7 +1846,7 @@ class CPUTensorGroup:
             out = bytearray(nbytes)
             SocketStreamIO.recv_exact_into(sock, memoryview(out))
             return out
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_outgoing_socket(key, sock)
             raise
 
@@ -1849,7 +1873,6 @@ class CPUTensorGroup:
                 self._MODE_INLINE_ACK,
                 self._MODE_SHM_STREAM,
             ):
-                self._evict_incoming_socket(key, sock)
                 raise RuntimeError(
                     f"Unknown CPU tensor wire mode {mode!r} on group {self.group_name} "
                     f"from rank {src_rank}."
@@ -1857,7 +1880,6 @@ class CPUTensorGroup:
 
             expected_nbytes = tensor.numel() * tensor.element_size()
             if nbytes != expected_nbytes:
-                self._evict_incoming_socket(key, sock)
                 raise RuntimeError(
                     f"CPU tensor size mismatch on group {self.group_name}: "
                     f"expected {expected_nbytes} bytes, got {nbytes} from rank {src_rank}."
@@ -1919,7 +1941,7 @@ class CPUTensorGroup:
                     tensor.copy_(dst_owner.view(tensor.dtype).reshape(tensor.shape))
             if mode == self._MODE_INLINE_ACK:
                 SocketStreamIO.send_chunks(sock, [b"\x01"])
-        except (OSError, TimeoutError, EOFError):
+        except BaseException:
             self._evict_incoming_socket(key, sock)
             raise
 
