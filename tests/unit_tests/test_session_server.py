@@ -8891,3 +8891,74 @@ class TestMultimodalSessionServer:
             assert router.calls == 0
 
         asyncio.run(_run())
+
+
+def test_validate_session_server_cfg_rejects_removed_engine_session_keys():
+    from omegaconf import OmegaConf
+
+    from rlinf.config import validate_session_server_cfg
+
+    for removed_key, val in (
+        ("engine_session", True),
+        ("engine_streaming_session", True),
+        ("keep_sessions_on_weight_sync", True),
+        ("engine_session_capacity", 1_000_000),
+    ):
+        cfg = OmegaConf.create(
+            {
+                "session_server": {
+                    "enable": False,
+                    removed_key: val,
+                }
+            }
+        )
+        with pytest.raises(ValueError, match=removed_key):
+            validate_session_server_cfg(cfg)
+
+
+def test_non_multimodal_assembly_preserves_topk_without_return_logprobs():
+    from rlinf.workers.rollout.session_server.assembly import assemble_group_payload
+    from rlinf.workers.rollout.session_server.payload import GroupPayload, PayloadPart
+
+    payload = GroupPayload(
+        group_id=7,
+        parts=[
+            PayloadPart(
+                group_id=7,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 2],
+                output_ids=[3, 4, 5],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={"type": "stop"},
+                topk_ids=[[3, 6], [4, 7], [5, 8]],
+                topk_logprobs=[[-0.2, -1.5], [-0.3, -1.4], [-0.4, -1.3]],
+            ),
+            PayloadPart(
+                group_id=7,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=0,
+                weight_version=0,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2},
+                        "continues_prev": {0: False},
+                        "is_end": {0: True},
+                    }
+                },
+            ),
+        ],
+    )
+    res = assemble_group_payload(payload, return_logprobs=False)
+    assert res.rollout_logprobs is None
+    assert res.rollout_topk_ids == [[[3, 6], [4, 7]]]
+    assert res.rollout_topk_logprobs == [[[-0.2, -1.5], [-0.3, -1.4]]]

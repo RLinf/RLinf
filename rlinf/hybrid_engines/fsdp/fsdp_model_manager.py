@@ -206,6 +206,15 @@ class FSDPModelManager:
             trust_remote_code=True,
             attn_implementation=resolve_attn_implementation(),
         )
+        fp32_modules = tuple(
+            cfg.fsdp_config.get("mixed_precision", {}).get("fp32_modules", None) or ()
+        )
+        vision_cfg = getattr(model_config, "vision_config", None)
+        if vision_cfg is not None and any(
+            target == "visual" or target.endswith(".visual") for target in fp32_modules
+        ):
+            # FlashAttention does not support FP32 inputs when visual runs in FP32.
+            vision_cfg._attn_implementation = "sdpa"
 
         if use_gptq:
             from auto_gptq import AutoGPTQForCausalLM  # type: ignore[import-not-found]
@@ -739,7 +748,6 @@ class FSDPModelManager:
             and Worker.torch_platform.is_available()
             and not any(p.dim() == 0 for p in all_params)
         )
-
         if optimizer_type in ("adam", "adamw"):
             validate_adam_mixed_precision(
                 model,
@@ -958,6 +966,7 @@ class FSDPModelManager:
         cpu_offload: bool = False,
         version: int | None = None,
         rename_vlm_keys: bool = False,
+        fp32_modules: tuple[str, ...] = (),
     ) -> None:
         """Gather full parameter tensors and send buckets to rollout receivers.
 
@@ -978,7 +987,13 @@ class FSDPModelManager:
                     tensor = tensor.full_tensor()
                 if not dst_ranks:
                     continue
-                if dtype is not None and tensor.is_floating_point():
+                if (
+                    fp32_modules
+                    and tensor.is_floating_point()
+                    and any(mod in name for mod in fp32_modules)
+                ):
+                    tensor = tensor.to(torch.float32)
+                elif dtype is not None and tensor.is_floating_point():
                     tensor = tensor.to(dtype)
                 if cpu_offload:
                     tensor = tensor.cpu()

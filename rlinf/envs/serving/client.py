@@ -38,6 +38,7 @@ import logging
 import threading
 import uuid
 import weakref
+import zlib
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -200,6 +201,8 @@ class EnvClient(Generic[EnvT]):
         self._methods: frozenset[str] = methods if methods is not None else frozenset()
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._bound_url: str | None = bound_url
+        self._pending_reset_url: str | None = None
+        self._maybe_leased_url: str | None = None
         self._local_slot_id: int | None = local_slot_id
         self._assigned_slot_id: int | None = local_slot_id
         self._lease_active: bool = lease_active
@@ -521,10 +524,15 @@ class EnvClient(Generic[EnvT]):
     async def _heartbeat_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(self._heartbeat_interval_s)
-            if self._closed or not self._lease_active or self._bound_url is None:
+            if self._closed:
+                continue
+            target_url = (
+                self._bound_url if self._lease_active else self._pending_reset_url
+            )
+            if target_url is None:
                 continue
             with contextlib.suppress(Exception):
-                http = self._get_http_client(self._bound_url)
+                http = self._get_http_client(target_url)
                 await http.post(
                     "/heartbeat",
                     {"lease_id": self._lease_id},
@@ -650,7 +658,7 @@ class EnvClient(Generic[EnvT]):
         self._root_client._child_views.add(child)
         return child
 
-    def _candidate_reset_urls(self) -> list[str]:
+    def _candidate_reset_urls(self, *, group_id: str | None = None) -> list[str]:
         if self._bound_url is not None and (
             self._local_slot_id is not None or self._lease_active
         ):
@@ -658,6 +666,18 @@ class EnvClient(Generic[EnvT]):
         urls = self._unique_shard_urls()
         if not urls:
             raise RuntimeError("No EnvServer shard URLs available.")
+        spec = self._meta.get("spec") if isinstance(self._meta, Mapping) else None
+        if (
+            isinstance(spec, Mapping)
+            and spec.get("group_pinned")
+            and group_id is not None
+        ):
+            gid_str = str(group_id)
+            try:
+                shard_idx = int(gid_str) % len(urls)
+            except ValueError:
+                shard_idx = zlib.crc32(gid_str.encode("utf-8")) % len(urls)
+            return [urls[shard_idx]]
         start = self._rr_counter % len(urls)
         self._rr_counter += 1
         return urls[start:] + urls[:start]
@@ -713,28 +733,42 @@ class EnvClient(Generic[EnvT]):
         if kwargs:
             payload["kwargs"] = kwargs
 
-        candidates = self._candidate_reset_urls()
+        candidates = self._candidate_reset_urls(group_id=group_id)
         last_409: RPCError | None = None
         reply: dict[str, Any] | None = None
         chosen_url = candidates[0]
-        for idx, target_url in enumerate(candidates):
-            http = self._get_http_client(target_url)
-            try:
-                reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
-                chosen_url = target_url
-                break
-            except RPCError as exc:
-                if exc.status == STOPPED_HTTP_STATUS:
-                    raise KeyboardInterrupt(str(exc)) from None
-                if exc.status == 409 and idx + 1 < len(candidates):
-                    last_409 = exc
-                    continue
-                raise
+        try:
+            for idx, target_url in enumerate(candidates):
+                http = self._get_http_client(target_url)
+                # Keep the pending lease alive during slow resets (e.g. cold
+                # simulator boot or queued cohort acquisition) while still
+                # allowing the server to reap crashed/silent clients.
+                self._pending_reset_url = target_url
+                self._maybe_leased_url = target_url
+                self._ensure_heartbeat_running()
+                try:
+                    reply = await http.post(
+                        "/reset", payload, timeout_s=self._timeout_s
+                    )
+                    chosen_url = target_url
+                    break
+                except RPCError as exc:
+                    if exc.status in (400, 404, 409):
+                        self._maybe_leased_url = None
+                    if exc.status == STOPPED_HTTP_STATUS:
+                        raise KeyboardInterrupt(str(exc)) from None
+                    if exc.status == 409 and idx + 1 < len(candidates):
+                        last_409 = exc
+                        continue
+                    raise
+        finally:
+            self._pending_reset_url = None
         if reply is None:
             assert last_409 is not None
             raise last_409
 
         self._bound_url = chosen_url
+        self._maybe_leased_url = None
         self._lease_active = True
         slot_ids = reply.get("slot_ids")
         if isinstance(slot_ids, list) and len(slot_ids) == 1:
@@ -949,13 +983,14 @@ class EnvClient(Generic[EnvT]):
             total_created += int(reply.get("created", 0))
         return {"warm_count": total_warm, "created": total_created}
 
-    async def cancel_group(self, group_id: str) -> int:
+    async def cancel_group(self, group_id: Any) -> int:
         """Cancel and release all active leases tagged with ``group_id`` across shards."""
         await self.connect()
+        gid = str(group_id)
         cancelled = 0
         for url in self._unique_shard_urls():
             reply = await self._get_http_client(url).post(
-                "/cancel_group", {"group_id": group_id}, timeout_s=self._timeout_s
+                "/cancel_group", {"group_id": gid}, timeout_s=self._timeout_s
             )
             cancelled += int(reply.get("cancelled", 0))
         return cancelled
@@ -1056,21 +1091,24 @@ class EnvClient(Generic[EnvT]):
 
     async def release(self) -> int:
         """Release only this client's ``lease_id`` on the remote server."""
-        if not self._lease_active or self._bound_url is None:
+        url = self._bound_url if self._lease_active else self._maybe_leased_url
+        if url is None:
             return 0
-        self._lease_active = False
-        url = self._bound_url
-        if self._requested_slot_id is None:
-            self._assigned_slot_id = None
-            self._bound_url = None
         http = self._shared_clients.get(url)
         if http is None:
+            self._lease_active = False
+            self._maybe_leased_url = None
             return 0
         reply = await http.post(
             "/release",
             {"lease_id": self._lease_id},
-            timeout_s=min(5.0, self._timeout_s),
+            timeout_s=min(15.0, self._timeout_s),
         )
+        self._lease_active = False
+        self._maybe_leased_url = None
+        if self._requested_slot_id is None:
+            self._assigned_slot_id = None
+            self._bound_url = None
         return int(reply.get("released", 0))
 
     async def _cleanup_owned_resources(self) -> None:
@@ -1107,9 +1145,12 @@ class EnvClient(Generic[EnvT]):
         else:
             self._root_client._child_views.discard(self)
 
-        if self._lease_active:
-            with contextlib.suppress(Exception):
+        if self._lease_active or self._maybe_leased_url is not None:
+            try:
                 await self.release()
+            except Exception:
+                self._lease_active = False
+                self._maybe_leased_url = None
 
         await self._cleanup_owned_resources()
 

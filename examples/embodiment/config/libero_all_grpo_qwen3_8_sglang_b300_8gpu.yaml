@@ -1,0 +1,40 @@
+# Single-node 8xB300 (275 GiB SXM6) Stage 2 configuration for Qwen3.8-27B
+# async VLM-as-Policy RL on LIBERO-All (Goal + Spatial + Object + LIBERO-10:
+# 40 tasks x 50 trials = 2,000 episodes).
+#
+# Initialize actor/rollout `model_path` from the exported Stage 1 HF checkpoint
+# with fresh Adam optimizer state, lower LR (`5e-7`) + tighter grad clip (`0.5`),
+# and extended turn/query/length budgets for long-horizon LIBERO-10 tasks.
+#
+# Launch on 8xB300:
+#   CUDA_HOME=/usr/local/cuda NCCL_NVLS_ENABLE=0 MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+#     RLINF_TIMEOUT=2880 bash examples/embodiment/run_vlm_policy.sh \
+#     libero_all_grpo_qwen3_8_sglang_b300_8gpu \
+#     actor.model.model_path=/path/to/stage1_hf_ckpt \
+#     rollout.model.model_path=/path/to/stage1_hf_ckpt \
+#     actor.tokenizer.tokenizer_model=/path/to/stage1_hf_ckpt
+
+defaults:
+  - libero_gso_grpo_qwen3_8_sglang_b300_8gpu
+  - _self_
+
+runner:
+  experiment_name: "libero_all_grpo_qwen3_8_sglang_b300_8gpu"
+  logger:
+    experiment_name: "libero_all_grpo_qwen3_8_sglang_b300_8gpu"
+  max_ckpt_to_keep: 2
+
+data:
+  task_suite_name: libero_all
+
+agentloop:
+  max_turns: 100
+  max_query_turns_per_episode: 24
+  length_target_tokens: 16000
+
+actor:
+  optim:
+    lr: 5.0e-7
+    clip_grad: 0.5
+  fsdp_config:
+    activation_cpu_offload_gpu_limit_gb: 150.0

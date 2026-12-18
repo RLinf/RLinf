@@ -159,6 +159,27 @@ class Env(ABC):
                 f"Physical environment {type(self).__name__} must implement hold()."
             )
 
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        """Return pre-instantiation metadata advertised on ``GET /health``.
+
+        Override in session-mode environments whose slots are created lazily on
+        first ``reset()`` so clients can discover routing/embodiment metadata
+        (e.g. ``embodiment``, ``group_pinned``, ``cameras``) prior to resetting.
+        """
+        del cfg
+        return {}
+
+    def on_release(self) -> None:
+        """Clean up active episode state when a session lease ends on a warm slot.
+
+        Invoked by :class:`EnvServer` outside ``_lease_lock`` when a lease is
+        released, expired, or cancelled while the slot keeps its warm env
+        instance alive (i.e. :meth:`close` is not called). Always runs after
+        :meth:`hold` for physical environments. May be overridden as either a
+        regular function or an ``async def`` coroutine.
+        """
+
     def close(self) -> None:
         """Release any resources owned by this environment instance."""
 

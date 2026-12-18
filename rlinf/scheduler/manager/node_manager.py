@@ -85,6 +85,18 @@ class NodeManager(Manager):
                 else {node.ray_id for node in nodes if node.alive}
             )
 
+    def refresh_nodes(self) -> list[NodeInfo]:
+        """Synchronously refresh node metadata from Ray and return newly alive nodes."""
+        with self._state_lock:
+            previous_alive_ids = {node.ray_id for node in self._nodes if node.alive}
+        self._refresh_nodes_if_needed()
+        with self._state_lock:
+            return [
+                node
+                for node in self._nodes
+                if node.alive and node.ray_id not in previous_alive_ids
+            ]
+
     def _start_monitor_thread(self) -> None:
         """Start the background node monitoring thread."""
         if self._monitor_thread is not None:

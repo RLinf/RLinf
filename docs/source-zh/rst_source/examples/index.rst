@@ -18,6 +18,12 @@
 
       微调 VLA / WAM 模型——OpenPI、OpenVLA-OFT、GR00T、StarVLA、LingBot-VLA、ABot-M0 等。
 
+   .. grid-item-card:: 具身智能体
+      :link: embodied_agent/index
+      :link-type: doc
+
+      将推理 VLM 训练为多轮工具调用的具身智能体——VLM-as-Policy 与后续规划器。
+
    .. grid-item-card:: SFT 与模仿学习
       :link: sft_index
       :link-type: doc

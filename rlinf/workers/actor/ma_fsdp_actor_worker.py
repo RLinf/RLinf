@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import os
 from typing import Any, Optional
 
 import torch
@@ -43,6 +44,11 @@ from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     RolloutResult,
 )
+from rlinf.hybrid_engines.fsdp.activation_offload import (
+    PinnedActivationPool,
+    activation_cpu_offload_context,
+)
+from rlinf.hybrid_engines.fsdp.fp32_head import forward_chunked_fp32_head
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
     unpack_fsdp_logprobs,
@@ -80,10 +86,42 @@ from rlinf.workers.actor.fsdp_actor_worker import (
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
 
 
+def _maybe_enable_expandable_segments() -> bool:
+    """Enable CUDA expandable segments in disaggregated actor workers to curb fragmentation.
+
+    Variable-length multimodal rollouts (4K LIBERO vs 80K 3-camera RoboDojo) can
+    otherwise trap 70+ GiB in PyTorch's caching allocator as reserved-but-unallocated
+    fragmented segments. Keeping this scoped to disaggregated actor processes avoids
+    affecting collocated CUDA IPC or SGLang's torch_memory_saver workers.
+    """
+    if os.environ.get("PYTORCH_CUDA_ALLOC_CONF") or os.environ.get(
+        "PYTORCH_ALLOC_CONF"
+    ):
+        return False
+    if not torch.cuda.is_available():
+        return False
+    setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+    if setter is None:
+        setter = getattr(torch.cuda.memory, "_set_allocator_settings", None)
+    if setter is None:
+        return False
+    try:
+        setter("expandable_segments:True")
+        return True
+    except Exception:
+        return False
+
+
 class MAFSDPActor(FSDPActor):
     """FSDP actor for multi-agent dynamic rollouts."""
 
     _score_centering: bool = False
+    _use_fp32_head: bool = False
+    _activation_cpu_offload: bool = False
+    _activation_cpu_offload_pin_memory: bool = True
+    _activation_cpu_offload_gpu_limit_bytes: int = 0
+    _activation_cpu_offload_pinned_pool_bytes: Optional[int] = None
+    _activation_offload_pool: Optional[PinnedActivationPool] = None
     _dummy_visual_rows: Optional[
         dict[
             tuple[str, ...],
@@ -102,7 +140,15 @@ class MAFSDPActor(FSDPActor):
         placement: ModelParallelComponentPlacement,
         cfg_fsdp: Optional[DictConfig] = None,
     ) -> None:
+        expandable_enabled = (
+            placement.placement_mode == PlacementMode.DISAGGREGATED
+            and _maybe_enable_expandable_segments()
+        )
         super().__init__(cfg, placement, cfg_fsdp)
+        if expandable_enabled:
+            self.log_info(
+                "Enabled PyTorch CUDA allocator expandable_segments:True for disaggregated MAFSDPActor."
+            )
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
@@ -128,6 +174,25 @@ class MAFSDPActor(FSDPActor):
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
+        self._use_fp32_head = bool(self.cfg.actor.get("use_fp32_head", False))
+        fsdp_cfg = self.cfg.actor.get("fsdp_config", {})
+        self._activation_cpu_offload = bool(
+            fsdp_cfg.get("activation_cpu_offload", False)
+        )
+        self._activation_cpu_offload_pin_memory = bool(
+            fsdp_cfg.get("activation_cpu_offload_pin_memory", True)
+        )
+        gpu_limit_gb = float(fsdp_cfg.get("activation_cpu_offload_gpu_limit_gb", 0.0))
+        self._activation_cpu_offload_gpu_limit_bytes = int(
+            max(gpu_limit_gb, 0.0) * (1024**3)
+        )
+        pinned_pool_gb = fsdp_cfg.get("activation_cpu_offload_pinned_pool_gb", None)
+        self._activation_cpu_offload_pinned_pool_bytes = (
+            int(max(float(pinned_pool_gb), 0.0) * (1024**3))
+            if pinned_pool_gb is not None
+            else None
+        )
+        self._activation_offload_pool: Optional[PinnedActivationPool] = None
 
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
@@ -142,6 +207,22 @@ class MAFSDPActor(FSDPActor):
         uniform action-token weights instead.
         """
         return bool(self.loss_scale_fns) or bool(self.pack_traj)
+
+    def _activation_offload_context(self):
+        enabled = self._activation_cpu_offload and torch.is_grad_enabled()
+        pinned_pool = None
+        if enabled and self._activation_cpu_offload_pin_memory:
+            if self._activation_offload_pool is None:
+                self._activation_offload_pool = PinnedActivationPool(
+                    max_pool_bytes=self._activation_cpu_offload_pinned_pool_bytes
+                )
+            pinned_pool = self._activation_offload_pool
+        return activation_cpu_offload_context(
+            enabled=enabled,
+            pin_memory=self._activation_cpu_offload_pin_memory,
+            gpu_memory_threshold_bytes=self._activation_cpu_offload_gpu_limit_bytes,
+            pinned_pool=pinned_pool,
+        )
 
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
@@ -581,7 +662,7 @@ class MAFSDPActor(FSDPActor):
             multi_modal_inputs=multi_modal_inputs,
             device=device,
         )
-        with self.amp_context:
+        with self.amp_context, self._activation_offload_context():
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -737,17 +818,49 @@ class MAFSDPActor(FSDPActor):
             self.model,
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
-        # batch for forward
         device = self.torch_platform.current_device()
+        can_use_fp32_head = (
+            self._use_fp32_head
+            and not self.enable_dynamic_batch_size
+            and hasattr(self.model, "model")
+            and hasattr(self.model, "get_output_embeddings")
+            and self.model.get_output_embeddings() is not None
+        )
         train_head_rows: Optional[list[torch.Tensor]] = None
-        if self._score_centering:
-            logprobs, entropy, train_head_rows = self.forward_batch(
-                m_batch, True, collect_heads=True
-            )
-        else:
-            logprobs, entropy = self.forward_batch(m_batch, True)
+        if can_use_fp32_head:
 
-        width = self.cfg.actor.model.encoder_seq_length
+            def _dummy_visual_row_for_sample(
+                row_mm: Optional[dict[str, Any]],
+            ) -> Optional[tuple[torch.Tensor, dict[str, torch.Tensor]]]:
+                dummy_modalities = self._dummy_visual_modalities(
+                    [row_mm] if row_mm is not None else None, device
+                )
+                if not dummy_modalities:
+                    return None
+                dummy_ids, _dummy_pos, dummy_mm = self._get_dummy_visual_row(
+                    device, dummy_modalities
+                )
+                return dummy_ids, dummy_mm
+
+            logprobs, entropy, train_head_rows = forward_chunked_fp32_head(
+                self.model,
+                m_batch,
+                device=device,
+                temperature=float(self.cfg.algorithm.sampling_params.temperature),
+                amp_context=self.amp_context,
+                activation_offload_context_fn=self._activation_offload_context,
+                collect_heads=self._score_centering,
+                dummy_visual_row_fn=_dummy_visual_row_for_sample,
+            )
+            width = max(len(row) for row in logprobs)
+        else:
+            if self._score_centering:
+                logprobs, entropy, train_head_rows = self.forward_batch(
+                    m_batch, True, collect_heads=True
+                )
+            else:
+                logprobs, entropy = self.forward_batch(m_batch, True)
+            width = self.cfg.actor.model.encoder_seq_length
         outputs = DynamicRolloutResult.materialize_actor_batch(
             {"logprobs": logprobs, "entropy": entropy},
             width,
@@ -815,6 +928,7 @@ class MAFSDPActor(FSDPActor):
                 loss_mask=loss_mask,
                 ref_logprobs=ref_logprobs,
                 rollout_logprobs=m_batch.get("rollout_logprobs"),
+                fast_path_zero_loss_mask=True,
                 **extra_loss_kwargs,
             )
         )
@@ -846,8 +960,11 @@ class MAFSDPActor(FSDPActor):
             m_batch=m_batch,
         )
 
-    def _compute_rollout_metrics(self, batch: DynamicActorBatch):
-        rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
+    def _compute_rollout_metrics(
+        self, batch: DynamicActorBatch, rollout_metrics_compute_data_group=None
+    ):
+        if rollout_metrics_compute_data_group is None:
+            rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
         if rollout_metrics_compute_data_group is None:
             return None
 
@@ -860,6 +977,95 @@ class MAFSDPActor(FSDPActor):
             )
         )
         rollout_metrics = cpu_dict(rollout_metrics)
+        for extra_key, metric_key in (
+            ("extra:episode_success", "episode_success"),
+            ("extra:milestone_grasped", "milestone_grasped"),
+            ("extra:milestone_lifted", "milestone_lifted"),
+            ("extra:stagnated", "stagnated_rate"),
+            ("extra:gen_tokens", "gen_tokens"),
+            ("extra:query_turns", "query_turns"),
+            ("extra:format_errors", "format_errors"),
+            ("extra:is_robodojo", "robodojo_ratio"),
+        ):
+            if extra_key in batch:
+                vals = batch[extra_key].to(
+                    device=self.torch_platform.current_device(), dtype=torch.float64
+                )
+                stat = torch.tensor(
+                    [float(vals.sum().item()), float(vals.numel())],
+                    dtype=torch.float64,
+                    device=self.torch_platform.current_device(),
+                )
+                if torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(
+                        stat,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=rollout_metrics_compute_data_group,
+                    )
+                if stat[1].item() > 0:
+                    rollout_metrics[metric_key] = float(stat[0].item() / stat[1].item())
+
+        if "extra:is_robodojo" in batch:
+            dev = self.torch_platform.current_device()
+            rd_mask = batch["extra:is_robodojo"].reshape(-1).to(device=dev) > 0.5
+            lib_mask = ~rd_mask
+            succ_t = (
+                batch["extra:episode_success"]
+                .reshape(-1)
+                .to(device=dev, dtype=torch.float64)
+                if "extra:episode_success" in batch
+                else None
+            )
+            tok_t = (
+                batch["extra:gen_tokens"]
+                .reshape(-1)
+                .to(device=dev, dtype=torch.float64)
+                if "extra:gen_tokens" in batch
+                else None
+            )
+            prog_t = (
+                batch["extra:progress_score"]
+                .reshape(-1)
+                .to(device=dev, dtype=torch.float64)
+                if "extra:progress_score" in batch
+                else None
+            )
+            emb_stats = torch.tensor(
+                [
+                    float(rd_mask.sum().item()),
+                    float(succ_t[rd_mask].sum().item()) if succ_t is not None else 0.0,
+                    float(tok_t[rd_mask].sum().item()) if tok_t is not None else 0.0,
+                    float(prog_t[rd_mask].sum().item()) if prog_t is not None else 0.0,
+                    float(lib_mask.sum().item()),
+                    float(succ_t[lib_mask].sum().item()) if succ_t is not None else 0.0,
+                    float(tok_t[lib_mask].sum().item()) if tok_t is not None else 0.0,
+                ],
+                dtype=torch.float64,
+                device=dev,
+            )
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(
+                    emb_stats,
+                    op=torch.distributed.ReduceOp.SUM,
+                    group=rollout_metrics_compute_data_group,
+                )
+            rd_n, rd_succ, rd_tok, rd_prog, lib_n, lib_succ, lib_tok = (
+                emb_stats.tolist()
+            )
+            rollout_metrics["robodojo/traj_count"] = float(rd_n)
+            rollout_metrics["libero/traj_count"] = float(lib_n)
+            if rd_n > 0:
+                if succ_t is not None:
+                    rollout_metrics["robodojo/episode_success"] = float(rd_succ / rd_n)
+                if tok_t is not None:
+                    rollout_metrics["robodojo/gen_tokens"] = float(rd_tok / rd_n)
+                if prog_t is not None:
+                    rollout_metrics["robodojo/progress_score"] = float(rd_prog / rd_n)
+            if lib_n > 0:
+                if succ_t is not None:
+                    rollout_metrics["libero/episode_success"] = float(lib_succ / lib_n)
+                if tok_t is not None:
+                    rollout_metrics["libero/gen_tokens"] = float(lib_tok / lib_n)
 
         if self.cfg.actor.get("calculate_flops", False):
             rollout_tflops = self.flops_calculator.flops_generate(
@@ -911,9 +1117,12 @@ class MAFSDPActor(FSDPActor):
                 "normalize_advantages is not implemented in multi-agent"
             )
 
-        rollout_metrics = self._compute_rollout_metrics(global_batch)
+        rollout_metrics_group = self.get_rollout_metrics_group(global_batch)
+        rollout_metrics = self._compute_rollout_metrics(
+            global_batch, rollout_metrics_group
+        )
         staleness_metrics = compute_dp_staleness_metrics(
-            rollout_results, version, self.get_rollout_metrics_group(global_batch)
+            rollout_results, version, rollout_metrics_group
         )
         del rollout_results
         if staleness_metrics is not None:

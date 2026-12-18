@@ -38,6 +38,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         launch_sglang_api,
         launch_sglang_router_and_server,
         launch_sglang_session_server,
+        scale_in_sglang_servers,
+        scale_out_sglang_servers,
     )
     from rlinf.workers.rollout.sglang.router_worker import SGLangRouterWorker
     from rlinf.workers.rollout.sglang.server_worker import SGLangServerWorker
@@ -76,6 +78,14 @@ _LAZY_ATTRS = {
         "rlinf.workers.rollout.sglang.launcher",
         "launch_sglang_session_server",
     ),
+    "scale_in_sglang_servers": (
+        "rlinf.workers.rollout.sglang.launcher",
+        "scale_in_sglang_servers",
+    ),
+    "scale_out_sglang_servers": (
+        "rlinf.workers.rollout.sglang.launcher",
+        "scale_out_sglang_servers",
+    ),
 }
 
 __all__ = [
@@ -88,6 +98,8 @@ __all__ = [
     "launch_sglang_api",
     "launch_sglang_router_and_server",
     "launch_sglang_session_server",
+    "scale_in_sglang_servers",
+    "scale_out_sglang_servers",
 ]
 
 

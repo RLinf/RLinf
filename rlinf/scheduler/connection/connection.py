@@ -2464,9 +2464,14 @@ class Connection:
         if sock is None:
             return False
         try:
-            if not select.select([], [sock], [], 0.0)[1]:
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(sock.fileno(), select.POLLOUT)
+                if not poller.poll(0):
+                    return False
+            elif not select.select([], [sock], [], 0.0)[1]:
                 return False
-        except OSError:
+        except (OSError, ValueError):
             return False
         send_comm_id = next(self._send_comm_id_iter)
         self._next_send_comm_id = send_comm_id + 1

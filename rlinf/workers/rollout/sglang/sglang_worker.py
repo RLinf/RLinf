@@ -592,7 +592,10 @@ class SGLangWorker(Worker):
         )
         return result, request_info
 
-    async def init_worker(self):
+    async def init_worker(
+        self,
+        actor_weight_rank_by_instance: Optional[dict[int, dict[int, int]]] = None,
+    ):
         assert self.weight_reload in ("sync", "cpu", None), (
             f"weight_reload should be in ['sync', 'cpu', None], but now it's {self.weight_reload}"
         )
@@ -612,6 +615,11 @@ class SGLangWorker(Worker):
             ) = self._prepare_embodied_server()
         self._backend_type = backend_type
         model_instance_id = self._placement.rollout_model_instance_id(self._rank)
+        actor_weight_rank_map = (
+            actor_weight_rank_by_instance.get(model_instance_id)
+            if actor_weight_rank_by_instance is not None
+            else None
+        )
         # A cross-node instance needs the same dist_init_addr (on the entry
         # node) on every rank, agreed on before the backend spawns anything.
         # Single-node layouts skip this.
@@ -649,6 +657,7 @@ class SGLangWorker(Worker):
                 # rank of the instance maps to the same id (degenerates to
                 # the worker rank on single-node).
                 model_instance_id=model_instance_id,
+                actor_weight_rank_map=actor_weight_rank_map,
             ),
             acquire_free_port=self.acquire_free_port,
             log_info=self.log_info,

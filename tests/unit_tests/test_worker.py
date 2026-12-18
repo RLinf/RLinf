@@ -700,6 +700,282 @@ class TestWorkerGroup:
             group.execute_on(1).stop_http_probe_server().wait()
 
 
+class FlakyScaleTestWorker(Worker):
+    """Worker whose methods can fail selectively on specific ranks."""
+
+    def __init__(self, fail_on_init_rank: int | None = None):
+        super().__init__()
+        if fail_on_init_rank is not None and self._rank == fail_on_init_rank:
+            raise RuntimeError(f"Simulated init OOM on rank {self._rank}")
+
+    def ping(self) -> int:
+        return self._rank
+
+    def fail_on_rank(self, bad_rank: int) -> int:
+        if self._rank == bad_rank:
+            raise RuntimeError(f"Simulated runtime error on rank {self._rank}")
+        return self._rank
+
+
+class TestDynamicWorkerGroupScaling:
+    """Tests for dynamic WorkerGroup scale-out / scale-in and Cluster node refresh."""
+
+    def test_scale_up_and_scale_down_real_ray(self, cluster: Cluster):
+        from rlinf.scheduler.manager import WorkerManager
+        from rlinf.scheduler.worker import WorkerGroup
+
+        group_name = f"dyn_scale_{uuid.uuid4().hex[:8]}"
+        group = DistributedTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=group_name,
+        )
+        try:
+            assert group._active_ranks() == [0]
+            assert group.sum_with_rank(10).wait() == [10]
+
+            # Scale out by 2 workers on node 0
+            added = group.scale_up(NodePlacementStrategy([0, 0]))
+            assert added == [1, 2]
+            assert group._active_ranks() == [0, 1, 2]
+            assert group._world_size == 3
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 11, 12]
+            assert sorted(group.execute_on(1, 2).sum_with_rank(100).wait()) == [
+                101,
+                102,
+            ]
+
+            # WorkerManager and from_group_name reflect the expanded group
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [0, 1, 2]
+            attached = WorkerGroup.from_group_name(DistributedTestWorker, group_name)
+            assert attached._active_ranks() == [0, 1, 2]
+
+            # Scale in middle rank 1; remaining ranks stay active
+            group.scale_down([1])
+            assert group._active_ranks() == [0, 2]
+            assert group._world_size == 2
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 12]
+            assert wm.get_group_ranks(group_name) == [0, 2]
+
+            # Subsequent scale-up reuses dead rank 1 and succeeds
+            added_again = group.scale_up(NodePlacementStrategy([0]))
+            assert added_again == [1]
+            assert group._active_ranks() == [0, 1, 2]
+            assert sorted(group.sum_with_rank(10).wait()) == [10, 11, 12]
+            assert wm.get_group_ranks(group_name) == [0, 1, 2]
+
+            # Removing unknown rank raises ValueError
+            with pytest.raises(ValueError, match="non-existing"):
+                group.scale_down([99])
+        finally:
+            group.shutdown()
+
+    def test_execute_on_error_policy_raise_surfaces_exception(self, cluster: Cluster):
+        from rlinf.scheduler.worker import ErrorPolicy, WorkerGroupFuncExecutionError
+
+        group_name = f"dyn_failfast_{uuid.uuid4().hex[:8]}"
+        group = FlakyScaleTestWorker.create_group().launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0, 0]),
+            name=group_name,
+        )
+        try:
+            with pytest.raises(
+                WorkerGroupFuncExecutionError, match="Simulated runtime"
+            ):
+                group.execute_on(1, on_error=ErrorPolicy.RAISE).fail_on_rank(1).wait()
+            # Driver survived (no SIGUSR1) and healthy rank 0 still responds
+            assert group.execute_on(0).ping().wait() == [0]
+        finally:
+            group.shutdown()
+
+    def test_scale_up_rollback_on_init_failure(self, cluster: Cluster):
+        from rlinf.scheduler.manager import WorkerManager
+
+        group_name = f"dyn_rollback_{uuid.uuid4().hex[:8]}"
+        group = FlakyScaleTestWorker.create_group(fail_on_init_rank=1).launch(
+            cluster=cluster,
+            placement_strategy=NodePlacementStrategy([0]),
+            name=group_name,
+        )
+        try:
+            assert group._active_ranks() == [0]
+            with pytest.raises(Exception):
+                group.scale_up(NodePlacementStrategy([0]))
+            # Existing rank 0 stays untouched and WorkerManager has no leaked rank 1
+            assert group._active_ranks() == [0]
+            assert group._world_size == 1
+            assert group.ping().wait() == [0]
+            wm = WorkerManager.get_proxy()
+            assert wm.get_group_ranks(group_name) == [0]
+        finally:
+            group.shutdown()
+
+    def test_cluster_refresh_nodes_appends_new_node(self):
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+
+        node0 = NodeInfo(
+            node_rank=0,
+            ray_id="ray-node-0",
+            node_ip="10.0.0.1",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+            alive=True,
+        )
+        node1 = NodeInfo(
+            node_rank=1,
+            ray_id="ray-node-1",
+            node_ip="10.0.0.2",
+            num_cpus=16,
+            python_interpreter_path=sys.executable,
+            hardware_resources=[],
+            node_labels=[],
+            default_env_vars={},
+            env_vars={},
+            alive=True,
+        )
+        state = {
+            "nodes": [node0],
+            "groups": [
+                NodeGroupInfo(
+                    label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                    nodes=[node0],
+                ),
+                NodeGroupInfo(
+                    label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+                    nodes=[node0],
+                    ignore_hardware=True,
+                ),
+            ],
+        }
+
+        def _fake_refresh_nodes():
+            state["nodes"] = [node0, node1]
+            state["groups"] = [
+                NodeGroupInfo(
+                    label=NodeGroupInfo.DEFAULT_GROUP_LABEL,
+                    nodes=[node0, node1],
+                ),
+                NodeGroupInfo(
+                    label=NodeGroupInfo.NODE_PLACEMENT_GROUP_LABEL,
+                    nodes=[node0, node1],
+                    ignore_hardware=True,
+                ),
+            ]
+            return [node1]
+
+        fake_cluster = object.__new__(Cluster)
+        fake_cluster._cluster_cfg = None
+        fake_cluster._logger = logging.getLogger("test.cluster.refresh")
+        fake_cluster._node_manager = SimpleNamespace(
+            get_nodes=lambda: (state["nodes"], state["groups"], None),
+            refresh_nodes=_fake_refresh_nodes,
+        )
+
+        added = fake_cluster.refresh_nodes()
+
+        assert added == [node1]
+        assert [n.node_rank for n in fake_cluster._nodes] == [0, 1]
+        assert fake_cluster.num_alive_nodes == 2
+        assert fake_cluster.get_node_group("cluster").node_ranks == [0, 1]
+        assert fake_cluster.get_node_group("node").node_ranks == [0, 1]
+
+    def test_worker_manager_and_node_manager_dynamic_updates(self):
+        from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
+        from rlinf.scheduler.manager.node_manager import NodeManager
+        from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
+
+        with (
+            mock.patch.object(
+                WorkerManager, "_run_liveness_check_loop", return_value=None
+            ),
+            mock.patch.object(Cluster, "get_alive_nodes", return_value=[]),
+            mock.patch.object(NodeManager, "_start_monitor_thread", return_value=None),
+        ):
+            wm = WorkerManager()
+
+            def _make_info(rank: int, world_size: int) -> WorkerInfo:
+                addr = WorkerAddress("rollout_dyn", rank)
+                return WorkerInfo(
+                    address=addr,
+                    actor_name=addr.get_name(),
+                    rank=rank,
+                    group_world_size=world_size,
+                    cluster_node_rank=0,
+                    accelerator_type=AcceleratorType.NO_ACCEL,
+                    accelerator_model="cpu",
+                    accelerator_rank=0,
+                    node_ip="127.0.0.1",
+                    node_port=0,
+                    available_accelerators=[],
+                    hardware_infos=[],
+                )
+
+            wm.register_worker(WorkerAddress("rollout_dyn", 0), _make_info(0, 2))
+            wm.register_worker(WorkerAddress("rollout_dyn", 1), _make_info(1, 2))
+            assert wm.get_group_ranks("rollout_dyn") == [0, 1]
+
+            # Scale out rank 2 and update group_world_size
+            wm.register_worker(WorkerAddress("rollout_dyn", 2), _make_info(2, 3))
+            wm.update_worker_info(WorkerAddress("rollout_dyn", 0), _make_info(0, 3))
+            assert wm.get_group_ranks("rollout_dyn") == [0, 1, 2]
+            assert (
+                wm.get_worker_info(WorkerAddress("rollout_dyn", 0)).group_world_size
+                == 3
+            )
+
+            # Scale in rank 1 marks worker dead while retaining history in tree
+            wm.unregister_worker(WorkerAddress("rollout_dyn", 1))
+            assert wm.get_group_ranks("rollout_dyn") == [0, 2]
+            assert wm.get_group_registered_ranks("rollout_dyn") == [0, 1, 2]
+            assert wm.get_worker_info(WorkerAddress("rollout_dyn", 1)).alive is False
+
+            # NodeManager.update_nodes updates nodes and groups cleanly
+            node0 = NodeInfo(
+                node_rank=0,
+                ray_id="r0",
+                node_ip="10.0.0.1",
+                num_cpus=8,
+                python_interpreter_path=sys.executable,
+                hardware_resources=[],
+                node_labels=[],
+                default_env_vars={},
+                env_vars={},
+                alive=True,
+            )
+            node1 = NodeInfo(
+                node_rank=1,
+                ray_id="r1",
+                node_ip="10.0.0.2",
+                num_cpus=8,
+                python_interpreter_path=sys.executable,
+                hardware_resources=[],
+                node_labels=[],
+                default_env_vars={},
+                env_vars={},
+                alive=True,
+            )
+            nm = NodeManager(
+                [node0],
+                [NodeGroupInfo(label="cluster", nodes=[node0])],
+                None,
+                requested_num_nodes=1,
+            )
+            nm.update_nodes(
+                [node0, node1],
+                [NodeGroupInfo(label="cluster", nodes=[node0, node1])],
+                None,
+            )
+            nodes, groups, _ = nm.get_nodes()
+            assert len(nodes) == 2
+            assert groups[0].node_ranks == [0, 1]
+
+
 class TestLoadUserExtensions:
     """Tests for the Worker._load_user_extensions method."""
 

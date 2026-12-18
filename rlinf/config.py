@@ -142,6 +142,8 @@ SupportedModel.WAN22_TI2V_5B = SupportedModel.register("wan22_ti2v_5b", force=Tr
 SupportedModel.QWEN2_5_VL_SFT = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3_VL_SFT = SupportedModel.register("qwen3_vl", force=True)
 SupportedModel.QWEN3_VL_MOE_SFT = SupportedModel.register("qwen3_vl_moe", force=True)
+SupportedModel.QWEN3_5_SFT = SupportedModel.register("qwen3_5", force=True)
+SupportedModel.QWEN3_8 = SupportedModel.register("qwen3_8", force=True)
 SupportedModel.GR00T_N1D6 = SupportedModel.register("gr00t_n1d6", force=True)
 SupportedModel.DEEPSEEK_V3 = SupportedModel.register("deepseek_v3", force=True)
 # GLM-4.7-Flash: MLA (DeepSeek-V3-style) + GLM MoE + MTP, via Megatron-Bridge
@@ -560,7 +562,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
     model_type = cfg.model.get("model_type")
     text_config = (
         hf_config.text_config
-        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5")
+        if model_type in ("qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_8")
         else hf_config
     )
 
@@ -3536,7 +3538,10 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             )
     _validate_agentic_tokenizer_cfg(cfg)
     reward_cfg = cfg.get("reward", None)
-    if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
+    reward_type = (
+        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
+    )
+    if reward_type not in ("searchr1", "embodied_vlm"):
         return cfg
 
     with open_dict(cfg.agentloop):
@@ -3565,7 +3570,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             "data.apply_chat_template: True or remove the kwargs."
         )
 
-    if cfg.critic.get("use_critic_model", False):
+    if OmegaConf.select(cfg, "critic.use_critic_model", default=False):
         if not cfg.runner.get("synchronous", False):
             raise ValueError("SearchR1 PPO requires runner.synchronous=True.")
         if (
@@ -3608,7 +3613,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if cfg.critic.get("use_critic_model", False) and (
+    if OmegaConf.select(cfg, "critic.use_critic_model", default=False) and (
         not component_placement.is_collocated
         or component_placement.get_hardware_ranks("critic")
         != component_placement.get_hardware_ranks("actor")
@@ -3719,6 +3724,35 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
+        raw_task_quotas = cfg.rollout_buffer.get("task_quotas", None)
+        if raw_task_quotas:
+            raw_quotas_plain = OmegaConf.to_container(raw_task_quotas, resolve=True)
+            if isinstance(raw_quotas_plain, dict) and raw_quotas_plain:
+                if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+                    if all(
+                        isinstance(v, dict) and v.get("max_inflight_groups") is not None
+                        for v in raw_quotas_plain.values()
+                    ):
+                        cfg.rollout_buffer.max_inflight_groups = sum(
+                            int(v["max_inflight_groups"])
+                            for v in raw_quotas_plain.values()
+                        )
+                if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
+                    if all(
+                        isinstance(v, dict)
+                        and v.get("batch_groups") is not None
+                        and v.get("max_inflight_groups") is not None
+                        for v in raw_quotas_plain.values()
+                    ):
+                        cfg.rollout_buffer.max_buffered_groups = sum(
+                            int(
+                                v["max_ready_groups"]
+                                if v.get("max_ready_groups") is not None
+                                else v["batch_groups"]
+                            )
+                            + int(v["max_inflight_groups"])
+                            for v in raw_quotas_plain.values()
+                        )
         if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
             if rollout_batch_size is not None and max_running_requests is not None:
                 group_size = cfg.algorithm.group_size
@@ -3759,6 +3793,20 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
+        )
+    if (
+        rollout_batch_size is not None
+        and cfg.rollout_buffer.get("task_quotas", None) is not None
+    ):
+        from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
+            parse_task_quotas,
+        )
+
+        parse_task_quotas(
+            cfg.rollout_buffer.get("task_quotas", None),
+            rollout_batch_size=rollout_batch_size,
+            max_inflight_groups=cfg.rollout_buffer.max_inflight_groups,
+            max_buffered_groups=cfg.rollout_buffer.max_buffered_groups,
         )
     if (
         max_actor_accept_staleness is not None
@@ -3814,6 +3862,18 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
                 "faster than steps, so the epoch-derived step count "
                 "is wrong."
             )
+    persist_dir = cfg.rollout_buffer.get("persist_dir", None)
+    if persist_dir is not None and (
+        not isinstance(persist_dir, str) or not persist_dir.strip()
+    ):
+        raise ValueError(
+            f"rollout_buffer.persist_dir must be a non-empty string or null, "
+            f"found {persist_dir!r}."
+        )
+    with open_dict(cfg):
+        cfg.rollout_buffer.persist_shared_fs = bool(
+            cfg.rollout_buffer.get("persist_shared_fs", True)
+        )
     if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
         raise ValueError(
             f"rollout.pause_mode must be one of in_place/retract/drain, "
@@ -4189,11 +4249,33 @@ def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) ->
             "rollout.router.type 'sglang' requires the sglang_router "
             "package; install it in the training environment."
         )
+    reward_type = OmegaConf.select(cfg, "reward.reward_type", default=None)
+    if reward_type == "embodied_vlm" and cfg.session_server.use_media_urls:
+        cache_mb = OmegaConf.select(
+            cfg, "rollout.sglang.mm_preprocess_cache_size_mb", default=None
+        )
+        if not (
+            isinstance(cache_mb, (int, float))
+            and not isinstance(cache_mb, bool)
+            and cache_mb > 0
+        ):
+            logging.warning(
+                "session_server.use_media_urls=True on embodied_vlm without "
+                "rollout.sglang.mm_preprocess_cache_size_mb > 0: SGLang will "
+                "re-fetch and re-preprocess historical /media/<sha256> images "
+                "on every turn. Set rollout.sglang.mm_preprocess_cache_size_mb "
+                "(e.g. 8192 or 16384) to enable O(1) preprocess cache hits."
+            )
     if cfg.session_server.num_servers < 1 or cfg.session_server.payload_shards < 1:
         raise ValueError(
             f"session_server.num_servers and session_server.payload_shards "
             f"must both be >= 1, found {cfg.session_server.num_servers} and "
             f"{cfg.session_server.payload_shards}."
+        )
+    if cfg.session_server.topk_log_probs < 0:
+        raise ValueError(
+            f"session_server.topk_log_probs must be >= 0, found "
+            f"{cfg.session_server.topk_log_probs}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
     if component_placement.rollout_num_model_instances == 1:
@@ -4309,6 +4391,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        removed_engine_session_keys = [
+            key
+            for key in (
+                "engine_session",
+                "engine_streaming_session",
+                "keep_sessions_on_weight_sync",
+                "engine_session_capacity",
+            )
+            if key in session_cfg
+        ]
+        if removed_engine_session_keys:
+            raise ValueError(
+                f"Removed session_server keys {removed_engine_session_keys}: "
+                "direct SGLang engine_session routing has been removed in favor "
+                "of standard SGLangRouterWorker with session_server.use_media_urls=True "
+                "and rollout.sglang.mm_preprocess_cache_size_mb > 0."
+            )
         session_cfg.topk_log_probs = _coerce_cfg_int(
             session_cfg, "topk_log_probs", 0, path="session_server"
         )

@@ -1108,3 +1108,60 @@ def test_qwen35_ffn_validation_uses_its_target_tp(dp_attention, ffn_size):
             Qwen35Convertor(cfg)
     else:
         Qwen35Convertor(cfg)
+
+
+def test_load_model_for_conversion_selects_vlm_for_auto_map(monkeypatch):
+    from types import SimpleNamespace
+
+    import transformers
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.ckpt_convertor.fsdp_convertor.convert_pt_to_hf import (
+        _load_model_for_conversion,
+    )
+
+    class _RemoteVlmConfig:
+        auto_map = {"AutoModelForImageTextToText": "modeling_custom.CustomVLM"}
+
+    called: list[str] = []
+
+    class _FakeAutoVLM:
+        _model_mapping = {}
+
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("vlm")
+            return SimpleNamespace(kind="vlm", config=config, kwargs=kwargs)
+
+    class _FakeAutoCausalLM:
+        @classmethod
+        def from_config(cls, config, **kwargs):
+            called.append("causal")
+            return SimpleNamespace(kind="causal", config=config, kwargs=kwargs)
+
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        staticmethod(lambda path, trust_remote_code=True: _RemoteVlmConfig()),
+    )
+    monkeypatch.setattr(
+        transformers, "AutoModelForImageTextToText", _FakeAutoVLM, raising=False
+    )
+    monkeypatch.setattr(
+        transformers, "AutoModelForVision2Seq", _FakeAutoVLM, raising=False
+    )
+    monkeypatch.setattr(
+        transformers, "AutoModelForCausalLM", _FakeAutoCausalLM, raising=False
+    )
+
+    model_cfg = OmegaConf.create(
+        {
+            "model_path": "/tmp/fake_remote_vlm",
+            "model_type": "qwen3_8",
+            "precision": "bf16",
+            "trust_remote_code": True,
+        }
+    )
+    model = _load_model_for_conversion(model_cfg)
+    assert called == ["vlm"]
+    assert model.kind == "vlm"

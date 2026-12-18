@@ -1,0 +1,201 @@
+# Single-node 8xB300 (275 GiB SXM6) Stage 3 configuration for Qwen3.8-27B
+# async Robot-Use VLM-as-Policy RL mixing LIBERO-All (40 tasks) and RoboDojo
+# dual-arm ARX X5 manipulation tasks over RLinf's unified EnvServer / EnvClient
+# runtime (PR #2107 + PR #2117).
+#
+# Placement (1 node, 8xB300):
+#   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
+#   - rollout (2x SGLang 0.5.22 TP1 + 3-step frozen NEXTN MTP): GPUs 4, 5
+#   - envs.libero: EnvServer(robot_use_libero, num_slots=256) on rollout node (CPU osmesa)
+#   - envs.robodojo: EnvServer(robot_use_robodojo) hosting 16 x Cohort-8 = 128
+#     Isaac Sim envs split 8 + 8 across GPUs 6-7 via zero-Ray SubprocessCohortClient
+#     (24 cohorts saturated the 2 SGLang engines: per-turn generation rose to 15-40s)
+#     (halves per-GPU cuRobo CUDA-graph contention; SGLang KV usage stayed <30% on 3 GPUs)
+#
+# Isolated venv / resident server options:
+#   - Set `envs.robodojo.python_interpreter_path` to `.venv-robodojo/bin/python`
+#     so SubprocessCohortClient spawns Isaac Sim workers in their isolated venv
+#     while hosting EnvServer inside the main RLinf venv.
+#   - Or launch resident servers separately with `rlinf env serve` and point
+#     `envs.<name>.endpoint` at their HTTP URLs.
+#
+# Launch on 8xB300 from exported Stage 2 HF weights:
+#   CUDA_HOME=/usr/local/cuda NCCL_NVLS_ENABLE=0 MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+#     ROBODOJO_ASSETS_ROOT=/home/ubuntu/guozhen/data/robodojo \
+#     ROBODOJO_SOURCE_ROOT=/home/ubuntu/guozhen/RoboDojo-cohort \
+#     RLINF_TIMEOUT=2880 bash examples/embodiment/run_vlm_policy.sh \
+#     libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu \
+#     envs.robodojo.python_interpreter_path=/home/ubuntu/guozhen/RLinf/.venv-robodojo/bin/python \
+#     actor.model.model_path=/path/to/stage2_hf_ckpt \
+#     rollout.model.model_path=/path/to/stage2_hf_ckpt \
+#     actor.tokenizer.tokenizer_model=/path/to/stage2_hf_ckpt
+
+defaults:
+  - libero_all_grpo_qwen3_8_sglang_b300_8gpu
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-3
+    rollout: 4-5
+    reward: 4-5
+
+runner:
+  experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
+  max_ckpt_to_keep: -1
+  logger:
+    experiment_name: "libero_robodojo_grpo_qwen3_8_sglang_b300_8gpu"
+
+data:
+  # 32 valid groups x 8 trajectories = 256 trajectories per step (8 groups/actor DP rank).
+  rollout_batch_size: 32
+
+rollout_buffer:
+  # libero 10 + robodojo 18 inflight groups.
+  max_inflight_groups: 28
+  # Must be >= sum(max_ready_groups + max_inflight_groups) = (20+10) + (20+18) = 68
+  # so global buffer capacity never stalls either bucket's concurrency.
+  max_buffered_groups: 88
+  # Closed-loop per-env inflight limits & valid-group batch quotas:
+  # - Immune to dynamic GRPO equal-reward pass-rate shifts across LIBERO vs RoboDojo.
+  # - RoboDojo inflight = 16 cohorts + 2 queued groups, so queued groups wait for at
+  #   most ~one episode instead of timing out in env_session_start.
+  # - Target 16 LIBERO + 16 RoboDojo valid groups per 32-group step; RoboDojo may
+  #   drop to min_batch_groups=12 with LIBERO backfilling up to 20 so the slower
+  #   bucket no longer stalls every step.
+  task_bucket_key: env_name
+  task_quotas:
+    libero:
+      batch_groups: 16
+      max_inflight_groups: 10
+      max_ready_groups: 20
+    robodojo:
+      batch_groups: 16
+      min_batch_groups: 12
+      max_inflight_groups: 18
+      max_ready_groups: 20
+
+session_server:
+  num_servers: 3
+  payload_shards: 2
+  max_pending_payload_bytes: 42949672960
+  # 32 GiB per SessionServer (3.2 TB host RAM) to hold 3-cam RoboDojo turns without 503s.
+  max_media_store_bytes: 34359738368
+
+agentloop:
+  # Covers cohort queue waiting + single RPC latency (kept > request_timeout_s).
+  env_request_timeout_s: 3600.0
+  # Scale RoboDojo staged milestone scores (get_score() in [0, 100]) strictly into
+  # [0.0, 0.50] for incomplete episodes so partial multi-object progress yields
+  # GRPO contrast while full run_reward() success ([0.85, 1.00]) strictly dominates.
+  dense_reward_weight: 0.50
+
+envs:
+  libero:
+    env_type: robot_use_libero
+    embodiment: libero
+    endpoint: null
+    node_ranks: null
+    num_slots: 256
+    lease_ttl_s: 600.0
+    mix_weight: 0.45
+    task_suite_name: libero_all
+    camera_height: 512
+    camera_width: 512
+    reset_gripper_open: True
+    num_steps_wait: 10
+    seed: 7
+    enable_depth_tools: True
+    overlay_coord_ruler: True
+    enable_zoom_crop: False
+    # LIBERO renders via MUJOCO_GL=osmesa on CPU so rollout GPUs 4-5 stay dedicated to SGLang.
+    egl_device_ids: null
+    python_interpreter_path: null
+
+  robodojo:
+    env_type: robot_use_robodojo
+    embodiment: robodojo
+    endpoint: null
+    node_ranks: null
+    # Lightweight async trajectory handles; GPU concurrency is gated at the
+    # GRPO cohort level inside RoboDojoGroupCohortPool.
+    num_slots: 512
+    lease_ttl_s: 2400.0
+    startup_timeout_s: 1200.0
+    # Single-RPC subprocess timeout for reset_macro()/step_macro() (NOT queue wait).
+    # Normal macro calls take 1-15s; 180s recovers hung simulator cohorts 20x faster.
+    request_timeout_s: 180.0
+    max_actor_respawns: 32
+    mix_weight: 0.55
+    # Stage 3a curriculum: 4 rigid-body (use_fabric=True) tasks with duration-balanced
+    # cohort allocation (2 + 4 + 5 + 5 = 16 cohorts, round-robin across GPUs 6-7). Add articulation /
+    # ultra-long-horizon tasks (fill_egg_holder, organize_table,
+    # classify_objects_by_language, make_toast) in Stage 3b once dual-arm & return-to-origin
+    # skills are established.
+    tasks:
+      - general_pickup
+      - stack_blocks_by_language
+      - stack_bowls
+      - put_bottles_into_dustbin
+    task_cohort_counts:
+      general_pickup: 2
+      stack_blocks_by_language: 4
+      stack_bowls: 5
+      put_bottles_into_dustbin: 5
+    seeds_path: null
+    num_layouts_per_task: 50
+    gpu_ids: [6, 7]
+    cohorts_per_gpu: 8
+    cohort_size: 8
+    # Defaults to ROBODOJO_ASSETS_ROOT / ROBODOJO_SOURCE_ROOT / active Python when null.
+    assets_path: null
+    source_root: null
+    python_interpreter_path: null
+    # Fast level-1 zlib across 8 worker threads cuts 3-cam PNG payload/spill by 5-8x.
+    png_compress_level: 1
+    enable_depth_tools: True
+    overlay_coord_ruler: True
+    enable_zoom_crop: False
+    # Keep random=False for identical-initial-state GRPO across cohort slots.
+    # Use layout_set=1 for training so layout_set=0 stays clean for benchmark eval.
+    eager_reset: False
+    task_config:
+      env_cfg_type: "arx_x5"
+      layout_set: 1
+      headless: True
+      random: False
+      use_fabric: True
+      slim_physx: True
+      use_batched_ik: True
+      lazy_planner: True
+      # null = use each task's native step_lim (200..1400) so multi-object tasks aren't truncated.
+      max_episode_steps: null
+
+rollout:
+  tensor_parallel_size: 1
+  gpu_memory_utilization: 0.85
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+  sglang:
+    max_mamba_cache_size: 256
+    torch_compile_max_bs: 64
+  model:
+    embodiment: "mixed"
+
+actor:
+  model:
+    embodiment: "mixed"
+  optim:
+    lr: 5.0e-7
+    clip_grad: 0.5
+  fsdp_config:
+    # Full per-layer gradient checkpointing is required on 80K 3-camera RoboDojo
+    # trajectories (~150+ FP32 ViT images + 48 GatedDeltaNet layers): partial ratio=0.6
+    # causes >1.2 TiB single-microbatch activations that overflow the 256 GiB pinned
+    # pool into slow synchronous pageable CPU copies (~45+ min/step -> NCCL timeout).
+    # Keep gpu_limit_gb=100.0 so backward recompute spikes (+35-50 GiB) stay well
+    # under B300's 267.7 GiB usable VRAM while short LIBERO batches stay 100% on GPU.
+    gradient_checkpointing_ratio: 1.0
+    activation_cpu_offload_gpu_limit_gb: 100.0
+    activation_cpu_offload_pinned_pool_gb: 256.0

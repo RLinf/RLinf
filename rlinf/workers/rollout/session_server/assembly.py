@@ -38,7 +38,7 @@ from rlinf.workers.rollout.session_server.multimodal_assembly import (
 from rlinf.workers.rollout.session_server.payload import (
     GroupPayload,
     PayloadPart,
-    payload_channel_for,
+    fetch_group_payload,
 )
 
 __all__ = [
@@ -444,16 +444,7 @@ def receive_rollout_result(
     result = channel.get()
     if not isinstance(result, GroupDelivery):
         return result
-    assert payload_channels is not None, (
-        "a group arrived as a GroupDelivery but no payload channels were "
-        "passed to run_training: run_training must receive them when the "
-        "session server is enabled."
-    )
-    payload_channel = payload_channel_for(result.payload_ref.locator, payload_channels)
-    payload = payload_channel.get(key=result.payload_ref.key)
-    # Remove the now-empty keyed queue; the synchronous get above has already
-    # consumed the single delivery for this group.
-    payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
+    payload = fetch_group_payload(result.payload_ref, payload_channels)
     rollout_cfg = cfg.get("rollout", None)
     return_logprobs = (
         bool(rollout_cfg.return_logprobs)

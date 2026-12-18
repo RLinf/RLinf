@@ -107,6 +107,23 @@ class Collector:
         """
         yield key, item
 
+    def on_get(self, item: Any, key: Any) -> Any:
+        """Transform a queued item right before it is delivered to a consumer.
+
+        Override to materialize lightweight queue handles (for example
+        node-local spilled files) inside the channel worker before transfer.
+        The default implementation returns ``item`` unchanged.
+        """
+        return item
+
+    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
+        """Clean up collector-owned state when ``remove_key`` drops ``key``.
+
+        Called on the channel worker with the removed key and every queued
+        item that was discarded for it, so collectors can release per-key
+        buffers or local spilled files without moving bytes to the caller.
+        """
+
 
 class Dispatcher:
     """Decide which consumer receives each item.

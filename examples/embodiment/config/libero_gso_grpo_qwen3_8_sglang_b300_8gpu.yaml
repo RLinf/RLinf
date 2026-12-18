@@ -1,0 +1,62 @@
+# Single-node 8xB300 (275 GiB SXM6) Stage 1 configuration for Qwen3.8-27B
+# async VLM-as-Policy RL on LIBERO-GSO (30 tasks x 50 trials = 1,500 episodes).
+#
+# Placement:
+#   - actor (4x B300 FSDP2 + StreamedAdamW + Chunked FP32 LM Head): GPUs 0-3
+#   - rollout (2x SGLang 0.5.22 TP2 + 3-step frozen NEXTN MTP): GPUs 4-5, 6-7
+#   - 2 SessionServer workers + SGLangRouterWorker + EnvServer(robot_use_libero)
+#
+# Launch on 8xB300:
+#   CUDA_HOME=/usr/local/cuda NCCL_NVLS_ENABLE=0 MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa \
+#     RLINF_TIMEOUT=2880 bash examples/embodiment/run_vlm_policy.sh \
+#     libero_gso_grpo_qwen3_8_sglang_b300_8gpu
+
+defaults:
+  - libero_gso_grpo_qwen3_8_sglang
+  - _self_
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    actor: 0-3
+    rollout: 4-7
+    reward: 4-7
+
+runner:
+  experiment_name: "libero_gso_grpo_qwen3_8_sglang_b300_8gpu"
+  logger:
+    experiment_name: "libero_gso_grpo_qwen3_8_sglang_b300_8gpu"
+  enable_dynamic_rollout_scaling: True
+
+session_server:
+  num_servers: 2
+  payload_shards: 2
+
+tools:
+  embodied_env:
+    max_concurrent_envs: 320
+    egl_device_ids: [4, 5, 6, 7]
+
+rollout:
+  tensor_parallel_size: 2
+  gpu_memory_utilization: 0.65
+  max_running_requests: 80
+  cuda_graph_max_bs: 80
+  sglang:
+    max_mamba_cache_size: 512
+    torch_compile_max_bs: 80
+    speculative_algorithm: NEXTN
+    speculative_eagle_topk: 1
+    speculative_num_steps: 3
+    speculative_num_draft_tokens: 4
+    speculative_attention_mode: decode
+    env:
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
+      NCCL_NVLS_ENABLE: "0"
+
+actor:
+  fsdp_config:
+    activation_cpu_offload: True
+    activation_cpu_offload_pin_memory: True
+    activation_cpu_offload_gpu_limit_gb: 180.0
+    activation_cpu_offload_pinned_pool_gb: 128.0

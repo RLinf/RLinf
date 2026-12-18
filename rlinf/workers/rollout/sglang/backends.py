@@ -72,16 +72,19 @@ class SGLangEngineBackend(RolloutBackend):
         from . import Engine
 
         self._engine = Engine(**self._server_args)
+        init_args = (
+            self._rlinf_ctx.parent_address,
+            self._rlinf_ctx.weight_reload,
+            self._rlinf_ctx.placement,
+            self._rlinf_ctx.cfg,
+            self._rlinf_ctx.model_instance_id,
+        )
+        if self._rlinf_ctx.actor_weight_rank_map is not None:
+            init_args = (*init_args, self._rlinf_ctx.actor_weight_rank_map)
         await self.engine.tokenizer_manager.run_task_method(
             _io_struct().TaskMethodInput(
                 method_name="init_rlinf_worker",
-                args=(
-                    self._rlinf_ctx.parent_address,
-                    self._rlinf_ctx.weight_reload,
-                    self._rlinf_ctx.placement,
-                    self._rlinf_ctx.cfg,
-                    self._rlinf_ctx.model_instance_id,
-                ),
+                args=init_args,
             )
         )
 
@@ -337,16 +340,19 @@ class SGLangServerBackend(RolloutBackend):
             keepalive_timeout=4.0,
         )
         if self._apply_rlinf_patch:
+            init_args = (
+                self._rlinf_ctx.parent_address,
+                self._rlinf_ctx.weight_reload,
+                self._rlinf_ctx.placement,
+                self._rlinf_ctx.cfg,
+                self._rlinf_ctx.model_instance_id,
+            )
+            if self._rlinf_ctx.actor_weight_rank_map is not None:
+                init_args = (*init_args, self._rlinf_ctx.actor_weight_rank_map)
             await self._client.async_run_task_method(
                 _io_struct().TaskMethodInput(
                     method_name="init_rlinf_worker",
-                    args=(
-                        self._rlinf_ctx.parent_address,
-                        self._rlinf_ctx.weight_reload,
-                        self._rlinf_ctx.placement,
-                        self._rlinf_ctx.cfg,
-                        self._rlinf_ctx.model_instance_id,
-                    ),
+                    args=init_args,
                 )
             )
 

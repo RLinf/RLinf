@@ -405,6 +405,8 @@ def build_dynamic_advantage_kwargs(
     }
     if "advantage_mode" in algorithm_cfg:
         kwargs["advantage_mode"] = algorithm_cfg["advantage_mode"]
+    if "grpo_std_floor" in algorithm_cfg:
+        kwargs["grpo_std_floor"] = float(algorithm_cfg["grpo_std_floor"])
     if "gae_lambda" in algorithm_cfg:
         kwargs["gae_lambda"] = algorithm_cfg["gae_lambda"]
     if "prompt_lengths" in batch:

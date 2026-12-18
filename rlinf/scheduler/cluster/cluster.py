@@ -690,6 +690,26 @@ class Cluster:
         """Get the list of alive nodes in the Ray cluster."""
         return [node for node in ray.nodes() if node["Alive"]]
 
+    def refresh_nodes(self) -> list[NodeInfo]:
+        """Force an immediate refresh of Ray node membership via :class:`NodeManager`.
+
+        Returns:
+            list[NodeInfo]: Newly discovered alive nodes since the previous snapshot.
+        """
+        if not hasattr(self, "_node_manager") or self._node_manager is None:
+            return []
+        refresh_fn = getattr(self._node_manager, "refresh_nodes", None)
+        if refresh_fn is None:
+            return []
+        new_nodes = refresh_fn()
+        if new_nodes:
+            self._logger.info(
+                f"{Cluster.SYS_NAME} discovered {len(new_nodes)} new node(s); "
+                f"cluster now has {self.num_alive_nodes} alive nodes and "
+                f"{self.num_accelerators} accelerators."
+            )
+        return new_nodes
+
     def get_node_group(
         self, label: Optional[str] = NodeGroupInfo.DEFAULT_GROUP_LABEL
     ) -> Optional[NodeGroupInfo]:
