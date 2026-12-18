@@ -13,18 +13,20 @@
 # limitations under the License.
 
 import copy
+import functools
 
 # Ensure MW envs only register once
 import warnings
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import gymnasium as gym
 import metaworld
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.metaworld import MetaWorldBenchmark
-from rlinf.envs.sim.metaworld.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
 
 if not getattr(metaworld, "_has_registered_mw_envs", False):
@@ -34,6 +36,42 @@ if not getattr(metaworld, "_has_registered_mw_envs", False):
         )
         metaworld.register_mw_envs()
     metaworld._has_registered_mw_envs = True
+
+
+class _MetaWorldWorkerEnv:
+    """Single MetaWorld instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    @staticmethod
+    def create_env(env_name: str) -> gym.Env:
+        env = gym.make(
+            "Meta-World/MT1",
+            env_name=env_name,
+            render_mode="rgb_array",
+            camera_id=2,
+            disable_env_checker=True,
+        )
+        # Set camera position to align with sft
+        env.env.env.env.env.env.env.model.cam_pos[2] = [0.75, 0.075, 0.7]
+        return env
+
+    def __init__(self, env_name: str) -> None:
+        self.env = self.create_env(env_name)
+
+    def reconfigure(self, env_name: str) -> None:
+        self.env.close()
+        self.env = self.create_env(env_name)
+
+    def reset(self, **kwargs: Any) -> Any:
+        return self.env.reset(**kwargs)
+
+    def step(self, action: Any) -> Any:
+        return self.env.step(action)
+
+    def render(self) -> Any:
+        return self.env.render()
+
+    def close(self) -> None:
+        self.env.close()
 
 
 class MetaWorldEnv(gym.Env):
@@ -79,34 +117,25 @@ class MetaWorldEnv(gym.Env):
         # metaworld task and prompt description
         self.env_names_all = self.task_suite.get_env_names()
         self.task_descriptions_all = self.task_suite.get_task_description()
-        env_fns = self.get_env_fns()
         self.use_async_vector_env = False
         if self.use_async_vector_env:
             assert not self.auto_reset, "AsyncVectorEnv does not support auto_reset."
-            self.env = gym.vector.AsyncVectorEnv(env_fns)
+            self.env = gym.vector.AsyncVectorEnv(self.get_env_fns())
         else:
-            self.env = ReconfigureSubprocEnv(env_fns)
+            env_fn_params = self.get_env_fn_params()
+            self.env = ProcessEnvGroup(
+                [
+                    functools.partial(_MetaWorldWorkerEnv, param["env_name"])
+                    for param in env_fn_params
+                ]
+            )
 
     def get_env_fns(self):
         env_fn_params = self.get_env_fn_params()
-        env_fns = []
-        for env_fn_param in env_fn_params:
-
-            def env_fn(param=env_fn_param):
-                env_name = param["env_name"]
-                env = gym.make(
-                    "Meta-World/MT1",
-                    env_name=env_name,
-                    render_mode="rgb_array",
-                    camera_id=2,
-                    disable_env_checker=True,
-                )
-                # Set camera position to align with sft
-                env.env.env.env.env.env.env.model.cam_pos[2] = [0.75, 0.075, 0.7]
-                return env
-
-            env_fns.append(env_fn)
-        return env_fns
+        return [
+            functools.partial(_MetaWorldWorkerEnv.create_env, param["env_name"])
+            for param in env_fn_params
+        ]
 
     def get_env_fn_params(self, env_idx=None):
         env_fn_params = []
@@ -285,8 +314,10 @@ class MetaWorldEnv(gym.Env):
         else:
             if reconfig_env_idx:
                 env_fn_params = self.get_env_fn_params(reconfig_env_idx)
-                self.env.reconfigure_env_fns(env_fn_params, reconfig_env_idx)
-            self.env.reset(id=env_idx)
+                self.env.on(reconfig_env_idx).reconfigure(
+                    per_env([param["env_name"] for param in env_fn_params])
+                )
+            self.env.on(env_idx).reset()
 
     def reset(
         self,
@@ -309,9 +340,10 @@ class MetaWorldEnv(gym.Env):
         else:
             for _ in range(self.RESET_STEP):
                 zero_action = np.zeros((len(env_idx), 4))
-                self.env.step(zero_action, id=env_idx)
+                self.env.on(env_idx).step(per_env(zero_action))
             all_actions = np.zeros((self.num_envs, 4))
-            raw_obs, _reward, _, _, _ = self.env.step(all_actions)
+            step_results = self.env.step(per_env(all_actions))
+            raw_obs = np.stack([r[0] for r in step_results])
 
         obs = self._wrap_obs(raw_obs)
         if env_idx is not None:
@@ -330,7 +362,9 @@ class MetaWorldEnv(gym.Env):
         if self.use_async_vector_env:
             raw_obs, _reward, _, _, infos = self.env.step(actions)
         else:
-            raw_obs, _reward, _, _, info_lists = self.env.step(actions)
+            step_results = self.env.step(per_env(actions))
+            raw_obs = np.stack([r[0] for r in step_results])
+            info_lists = [r[4] for r in step_results]
             infos = list_of_dict_to_dict_of_list(info_lists)
         terminations = np.array(infos["success"]).astype(bool)
         truncations = self.elapsed_steps >= self.cfg.max_episode_steps
@@ -438,3 +472,22 @@ class MetaWorldEnv(gym.Env):
             return reward_diff
         else:
             return reward
+
+    def close(self):
+        self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Extract 4-D MetaWorld actions (xyz + gripper) from 7-D VLA outputs."""
+        from rlinf.config import SupportedModel
+
+        chunk_actions = context.to_numpy(raw_chunk_actions)
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            if chunk_actions.shape[-1] == 7:
+                chunk_actions = np.concatenate(
+                    [chunk_actions[..., :3], chunk_actions[..., -1:]], axis=-1
+                )
+        return chunk_actions

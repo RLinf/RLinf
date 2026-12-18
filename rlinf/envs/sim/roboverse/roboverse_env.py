@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import copy
-from typing import Optional, Union
+from typing import Any, Optional, Union
 
 import gym
 import numpy as np
@@ -21,6 +21,7 @@ import torch
 from metasim.task.registry import get_task_class
 from metasim.utils.ik_solver import setup_ik_solver
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.roboverse.utils import (
     apply_action_guard,
     build_policy_states,
@@ -555,3 +556,11 @@ class RoboVerseEnv(gym.Env):
     @property
     def device(self):
         return "cuda:0"
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Adapt OpenPI gripper actions for RoboVerse environments."""
+        chunk_actions = context.to_numpy(raw_chunk_actions)
+        if context.is_openpi:
+            chunk_actions[..., -1] = np.where(chunk_actions[..., -1] < 0.0, 1.0, 0.0)
+        return chunk_actions

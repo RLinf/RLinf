@@ -13,20 +13,75 @@
 # limitations under the License.
 
 import copy
-from typing import Optional, Union
+import functools
+from typing import Any, Callable, Optional, Union
 
 import gym
 import habitat
 import numpy as np
 import torch
 from habitat.core.embodied_task import SimulatorTaskAction
+from habitat.core.env import RLEnv
 from habitat.core.registry import registry
 from habitat_baselines.config.default import get_config
 from hydra.core.global_hydra import GlobalHydra
 
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.habitat.extensions.utils import observations_to_image
-from rlinf.envs.sim.habitat.venv import HabitatRLEnv, ReconfigureSubprocEnv
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+
+
+class HabitatRLEnv(RLEnv):
+    """Habitat RLEnv subclass computing geodesic progress reward and collision done."""
+
+    def __init__(self, config, dataset):
+        super().__init__(config, dataset)
+
+    def reset(self):
+        observations = super().reset()
+        metrics = self.habitat_env.get_metrics()
+        self.previous_distance = metrics.get("geodesic_to_goal", 0)
+        return observations
+
+    def step(self, *args, **kwargs):
+        return super().step(*args, **kwargs)
+
+    def get_reward_range(self):
+        return (-np.inf, np.inf)
+
+    def get_reward(self, observations):
+        metrics = self.habitat_env.get_metrics()
+        current_distance = metrics.get("geodesic_to_goal", 0)
+        reward = self.previous_distance - current_distance - 0.01
+        if metrics.get("success", False):
+            reward += 10.0
+        self.previous_distance = current_distance
+        return reward
+
+    def get_done(self, observations):
+        if self.habitat_env.episode_over:
+            return True
+        metrics = self.habitat_env.get_metrics()
+        return metrics.get("collisions", 0) > 0
+
+    def get_info(self, observations):
+        return self.habitat_env.get_metrics()
+
+
+class _HabitatWorkerEnv:
+    """Single Habitat simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+
+    def __init__(self, env_fn: Callable[[], Any]) -> None:
+        self.env = env_fn()
+
+    def reset(self) -> Any:
+        return self.env.reset()
+
+    def step(self, action: Any) -> Any:
+        return self.env.step(action)
+
+    def close(self) -> None:
+        self.env.close()
 
 
 @registry.register_task_action
@@ -154,7 +209,10 @@ class HabitatEnv(gym.Env):
         is_stop = actions == "stop"
         actions[is_stop] = "no_op"
 
-        raw_obs, _reward, terminations, info_lists = self.env.step(actions)
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        terminations = np.asarray([r[2] for r in step_results], dtype=bool)
+        info_lists = [r[3] for r in step_results]
         terminations[is_stop] = True
         self.current_raw_obs = raw_obs
         obs = self._wrap_obs(raw_obs)
@@ -183,7 +241,7 @@ class HabitatEnv(gym.Env):
         if env_idx is None:
             env_idx = np.arange(self.num_envs)
 
-        raw_obs = self.env.reset(env_idx)
+        raw_obs = self.env.on(env_idx).reset()
         self._elapsed_steps[env_idx] = 0
         infos = {}
 
@@ -245,7 +303,12 @@ class HabitatEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self._get_env_fns()
-        self.env = ReconfigureSubprocEnv(env_fns)
+        self.env = ProcessEnvGroup(
+            [functools.partial(_HabitatWorkerEnv, fn) for fn in env_fns]
+        )
+
+    def close(self):
+        self.env.close()
 
     def _get_env_fns(self):
         env_fn_params = self._get_env_fn_params()

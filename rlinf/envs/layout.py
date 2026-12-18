@@ -147,8 +147,6 @@ class EnvLayout:
     Each listed env gets a contiguous block of ranks sized by its share of
     ``total_num_envs``, in listing order. Every rank hosts the same number of
     envs, because the env-rollout channel splits batches evenly across ranks.
-    ``python_interpreter_path`` on an env config is the interpreter those
-    workers start with; unset means the node interpreter.
     """
 
     ENVS_KEY: ClassVar[str] = "envs"
@@ -185,6 +183,7 @@ class EnvLayout:
         self._world_size = world_size
         self._mode_fields: dict[str, Any] = {}
         if not self.is_heterogeneous(mode_cfg):
+            self._reject_removed_interpreter(mode_cfg, path)
             self._specs = (EnvSpec(None, mode_cfg, range(world_size)),)
             return
 
@@ -298,17 +297,6 @@ class EnvLayout:
             return self._path
         return f"{self._path}.{self.ENVS_KEY}.{spec.name}"
 
-    def python_interpreter_path(self, rank: int) -> str | None:
-        """Return the interpreter for the env that ``rank`` hosts.
-
-        ``None`` means the worker starts with the node interpreter.
-        """
-        raw = self.spec_of_rank(rank).cfg.get("python_interpreter_path")
-        if raw is None:
-            return None
-        text = str(raw).strip()
-        return text or None
-
     def spec_of_rank(self, rank: int) -> EnvSpec:
         """Return the spec of the env that env worker ``rank`` hosts."""
         for spec in self._specs:
@@ -376,6 +364,7 @@ class EnvLayout:
                 raise ValueError(
                     f"{path}.envs.{name} must be an env config with env_type."
                 )
+            self._reject_removed_interpreter(env_cfg, f"{path}.{self.ENVS_KEY}.{name}")
             total_num_envs = env_cfg.get("total_num_envs")
             if not isinstance(total_num_envs, int) or total_num_envs <= 0:
                 raise ValueError(
@@ -384,63 +373,15 @@ class EnvLayout:
                 )
         return dict(envs.items())
 
-
-def _interpreter_coverage(layout: EnvLayout, path: str) -> None:
-    """Require every env to set ``python_interpreter_path`` once one of them does."""
-    if layout.specs[0].name is None:
-        return
-    missing = [
-        spec.name
-        for spec in layout.specs
-        if layout.python_interpreter_path(spec.ranks.start) is None
-    ]
-    present = [
-        spec.name
-        for spec in layout.specs
-        if layout.python_interpreter_path(spec.ranks.start) is not None
-    ]
-    if present and missing:
-        raise ValueError(
-            f"{path} sets python_interpreter_path on {present} but not on "
-            f"{missing}. Set it on every env, or on none of them."
-        )
-
-
-def resolve_env_worker_interpreter(
-    cfg: DictConfig, rank: int, world_size: int
-) -> str | None:
-    """Return the interpreter that env worker ``rank`` starts with.
-
-    Train and eval share the process, so a rank that runs both must name the
-    same interpreter. ``None`` keeps the interpreter of the node.
-    """
-    runner = cfg.get("runner") or {}
-    only_eval = bool(
-        runner.get("only_eval", False) or runner.get("task_type") == "embodied_eval"
-    )
-    eval_on = only_eval or int(runner.get("val_check_interval", -1) or -1) > 0
-    chosen: list[str | None] = []
-    if not only_eval and (cfg.get("env") or {}).get("train") is not None:
-        layout = EnvLayout(cfg.env.train, world_size, "env.train")
-        _interpreter_coverage(layout, "env.train")
-        chosen.append(layout.python_interpreter_path(rank))
-    if eval_on and (cfg.get("env") or {}).get("eval") is not None:
-        layout = EnvLayout(cfg.env.eval, world_size, "env.eval")
-        _interpreter_coverage(layout, "env.eval")
-        chosen.append(layout.python_interpreter_path(rank))
-    if any(path is not None for path in chosen) and any(
-        path is None for path in chosen
-    ):
-        raise ValueError(
-            f"Env worker {rank} runs train and eval, and only one of them sets "
-            f"python_interpreter_path ({chosen}). Set the same path on both, "
-            "or on neither."
-        )
-    distinct = {path for path in chosen if path is not None}
-    if len(distinct) > 1:
-        raise ValueError(
-            f"Env worker {rank} would start with two interpreters {sorted(distinct)}. "
-            "Train and eval on the same rank share one process, so set the same "
-            "python_interpreter_path on both."
-        )
-    return next(iter(distinct), None)
+    @staticmethod
+    def _reject_removed_interpreter(env_cfg: Any, path: str) -> None:
+        if (
+            isinstance(env_cfg, (dict, DictConfig))
+            and env_cfg.get("python_interpreter_path") is not None
+        ):
+            raise ValueError(
+                f"{path}.python_interpreter_path has been removed. Declare a "
+                "'venv' sandbox under top-level 'sandboxes:' (with 'python: ...') "
+                f"and reference it via '{path}.sandbox', or install the environment "
+                "with 'rlinf env install <name> --dir <dir>'."
+            )

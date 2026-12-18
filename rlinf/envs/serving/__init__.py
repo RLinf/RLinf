@@ -14,12 +14,13 @@
 
 """Unified environment serving, clients, process launchers, and protocol adapters."""
 
-from .client import EnvClient, SyncEnvClient
+from .client import EnvClient, EnvEndpointInfo, SyncEnvClient
 from .openenv import OpenEnvAdapter, OpenEnvState, ToolResult, ToolSchema
 from .server import EnvServer
 
 __all__ = [
     "EnvClient",
+    "EnvEndpointInfo",
     "EnvServer",
     "OpenEnvAdapter",
     "OpenEnvState",

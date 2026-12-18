@@ -17,18 +17,25 @@
 from __future__ import annotations
 
 import ctypes
+import sys
 import threading
 from collections import deque
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
-
-try:
-    import torch as _torch
-except ImportError:  # pragma: no cover - optional dependency
-    _torch = None
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 if TYPE_CHECKING:
     import torch
+
+
+def _loaded_torch() -> Any | None:
+    """Return ``torch`` only when already imported in this process."""
+    return sys.modules.get("torch")
+
+
+def _is_torch_tensor(value: object) -> TypeGuard[torch.Tensor]:
+    """Return ``True`` when ``torch`` is already loaded and ``value`` is a Tensor."""
+    torch_mod = _loaded_torch()
+    return torch_mod is not None and isinstance(value, torch_mod.Tensor)
 
 
 @dataclass
@@ -123,19 +130,23 @@ class StagingRingBuffer:
         if capacity_bytes <= 0:
             raise ValueError(f"Expected capacity_bytes > 0, got {capacity_bytes}.")
         self.capacity_bytes = capacity_bytes
+        torch_mod = _loaded_torch()
+        self._has_torch_storage = torch_mod is not None
         self._storage: Any
-        if _torch is not None:
+        if torch_mod is not None:
             use_pinned = pinned and self._accelerator_available()
             if use_pinned:
                 try:
-                    self._storage = _torch.empty(
-                        capacity_bytes, dtype=_torch.uint8, pin_memory=True
+                    self._storage = torch_mod.empty(
+                        capacity_bytes, dtype=torch_mod.uint8, pin_memory=True
                     )
                 except Exception:
-                    self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                    self._storage = torch_mod.empty(
+                        capacity_bytes, dtype=torch_mod.uint8
+                    )
                     use_pinned = False
             else:
-                self._storage = _torch.empty(capacity_bytes, dtype=_torch.uint8)
+                self._storage = torch_mod.empty(capacity_bytes, dtype=torch_mod.uint8)
             self.is_pinned = use_pinned
             self._mv = self._tensor_memoryview(self._storage, capacity_bytes)
         else:
@@ -156,9 +167,10 @@ class StagingRingBuffer:
 
     @staticmethod
     def _accelerator_available() -> bool:
-        if _torch is None:
+        torch_mod = _loaded_torch()
+        if torch_mod is None:
             return False
-        accel = getattr(_torch, "accelerator", None)
+        accel = getattr(torch_mod, "accelerator", None)
         if accel is not None and callable(getattr(accel, "is_available", None)):
             try:
                 return bool(accel.is_available())
@@ -188,7 +200,12 @@ class StagingRingBuffer:
         if size < 0:
             raise ValueError(f"Expected size >= 0, got {size}.")
         if size == 0:
-            empty = _torch.empty(0, dtype=_torch.uint8) if _torch is not None else None
+            torch_mod = _loaded_torch() if self._has_torch_storage else None
+            empty = (
+                torch_mod.empty(0, dtype=torch_mod.uint8)
+                if torch_mod is not None
+                else None
+            )
             return RingBufferLease(None, None, empty, memoryview(b""))
         if size > self.capacity_bytes:
             return None
@@ -223,7 +240,7 @@ class StagingRingBuffer:
             slot = _RingSlot(start=start, end=end, active=True)
             self._slots.append(slot)
 
-        tensor_slice = self._storage[start:end] if _torch is not None else None
+        tensor_slice = self._storage[start:end] if self._has_torch_storage else None
         return RingBufferLease(
             self,
             slot,

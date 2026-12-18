@@ -158,7 +158,7 @@ jobs:
             embodied_all: &embodied_all
               - *shared
               - 'rlinf/envs/__init__.py'
-              - 'rlinf/envs/action_utils.py'
+              - 'rlinf/envs/builtins.py'
               - 'rlinf/envs/env.py'
               - 'rlinf/envs/install/**'
               - 'rlinf/envs/layout.py'
@@ -167,8 +167,8 @@ jobs:
               - 'rlinf/envs/sandbox/**'
               - 'rlinf/envs/serving/**'
               - 'rlinf/envs/utils.py'
+              - 'rlinf/envs/vector_env.py'
               - 'rlinf/envs/sim/__init__.py'
-              - 'rlinf/envs/venv/**'
               - 'rlinf/envs/wrappers/**'
               - 'rlinf/models/embodiment/__init__.py'
               - 'rlinf/models/embodiment/base_policy.py'

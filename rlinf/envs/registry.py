@@ -12,17 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified environment registry supporting in-tree and out-of-tree registration.
-
-Environments can be passed directly as Python classes to :class:`EnvServer`, or
-registered for name/YAML/CLI lookup through any of four zero-fork mechanisms:
-
-1. Direct registration via :func:`register_env` / :meth:`EnvRegistry.register`.
-2. Python packages exposing ``[project.entry-points."rlinf.envs"]``.
-3. ``RLINF_EXT_MODULE`` pointing to a module with ``register()`` (shared with
-   ``rlinf.scheduler.cluster.load_user_extension_module`` when installed).
-4. Declarative ``manifest.yaml`` entries recorded in ``<dir>/registry.json``.
-"""
+"""Unified environment registry supporting in-tree and out-of-tree registration."""
 
 from __future__ import annotations
 
@@ -30,15 +20,20 @@ import importlib.metadata
 import json
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar
 
-from .env import load_env_extension_modules
-from .install.manifest import EnvManifest, EnvMode, ResourceSpec
+from rlinf.utils.ext_module import load_user_extension_module
+
+from .builtins import BUILTIN_ENV_CONFIG_POLICIES, BUILTIN_ENV_MANIFESTS
+from .env import EnvConfigPolicy, EnvMode
+from .install.manifest import EnvManifest, ResourceSpec
 
 logger = logging.getLogger(__name__)
+
+EnvClsT = TypeVar("EnvClsT", bound=Callable[..., Any])
 
 
 class EnvRegistry:
@@ -48,29 +43,20 @@ class EnvRegistry:
 
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
+    _CONFIG_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = {}
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
-    _BUILTINS: ClassVar[dict[str, EnvManifest]] = {
-        "python_sandbox": EnvManifest(
-            name="python_sandbox",
-            mode="session",
-            sandbox="nono",
-            command=("python3",),
-            network=False,
-        ),
-        "swe_bench": EnvManifest(
-            name="swe_bench",
-            mode="session",
-            sandbox="container",
-            network=False,
-            resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
-        ),
-    }
+    _BUILTINS: ClassVar[dict[str, EnvManifest]] = BUILTIN_ENV_MANIFESTS
+    _BUILTIN_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = (
+        BUILTIN_ENV_CONFIG_POLICIES
+    )
+    _DEFAULT_CONFIG_POLICY: ClassVar[EnvConfigPolicy] = EnvConfigPolicy()
 
     @classmethod
     def register(
         cls,
         manifest: EnvManifest,
         *,
+        config_policy: EnvConfigPolicy | None = None,
         override: bool = False,
     ) -> EnvManifest:
         """Register a declarative :class:`EnvManifest` in the process registry."""
@@ -79,11 +65,17 @@ class EnvRegistry:
                 f"Expected EnvManifest in EnvRegistry.register(), got {type(manifest).__name__}; "
                 "use @register_env(...) to register an environment class or factory."
             )
-        cls._register_manifest(manifest, override=override)
+        cls._register_manifest(manifest, config_policy=config_policy, override=override)
         return manifest
 
     @classmethod
-    def _register_manifest(cls, manifest: EnvManifest, *, override: bool) -> None:
+    def _register_manifest(
+        cls,
+        manifest: EnvManifest,
+        *,
+        config_policy: EnvConfigPolicy | None,
+        override: bool,
+    ) -> None:
         with cls._LOCK:
             if not override and manifest.name in cls._MANIFESTS:
                 raise ValueError(
@@ -91,12 +83,17 @@ class EnvRegistry:
                     "pass override=True to replace it."
                 )
             cls._MANIFESTS[manifest.name] = manifest
+            if config_policy is not None:
+                cls._CONFIG_POLICIES[manifest.name] = config_policy
+            elif override:
+                cls._CONFIG_POLICIES.pop(manifest.name, None)
 
     @classmethod
     def unregister(cls, name: str) -> None:
         """Remove a dynamically registered environment (idempotent)."""
         with cls._LOCK:
             cls._MANIFESTS.pop(name, None)
+            cls._CONFIG_POLICIES.pop(name, None)
 
     @classmethod
     def load_external(cls) -> None:
@@ -118,7 +115,7 @@ class EnvRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        load_env_extension_modules(logger)
+        load_user_extension_module(logger)
 
     @staticmethod
     def _read_dir_entry(name: str, env_dir: str | Path | None) -> dict[str, Any] | None:
@@ -136,11 +133,27 @@ class EnvRegistry:
         cls, name: str, *, env_dir: str | Path | None = None
     ) -> str | None:
         """Return the sandbox type recorded when ``name`` was installed in ``env_dir``."""
-        entry = cls._read_dir_entry(name, env_dir)
+        entry = cls._read_dir_entry(str(name), env_dir)
         if entry is None:
             return None
         installed_sb = entry.get("sandbox")
         return str(installed_sb) if installed_sb else None
+
+    @classmethod
+    def from_raw_manifest(cls, raw: Mapping[str, Any]) -> EnvManifest:
+        """Build an :class:`EnvManifest` from raw YAML/JSON, inheriting omitted built-in fields."""
+        manifest = EnvManifest.from_dict(raw)
+        builtin = cls._BUILTINS.get(manifest.name)
+        if builtin is not None and not raw.get("loader"):
+            # Minimal manifests for built-in environments may only declare install
+            # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
+            overrides: dict[str, Any] = {}
+            for field_name in ("mode", "loader", "physical"):
+                if field_name not in raw or raw[field_name] is None:
+                    overrides[field_name] = getattr(builtin, field_name)
+            if overrides:
+                manifest = replace(manifest, **overrides)
+        return manifest
 
     @classmethod
     def _load_dir_manifest(
@@ -149,52 +162,14 @@ class EnvRegistry:
         env_entry = cls._read_dir_entry(name, env_dir)
         if not env_entry or "manifest" not in env_entry:
             return None
-        manifest = EnvManifest.from_dict(env_entry["manifest"])
+        raw = env_entry["manifest"]
+        if not isinstance(raw, dict):
+            return None
+        manifest = cls.from_raw_manifest(raw)
         installed_sb = env_entry.get("sandbox")
         if installed_sb and str(installed_sb) != manifest.sandbox:
             manifest = replace(manifest, sandbox=str(installed_sb))
         return manifest
-
-    @classmethod
-    def resolve_supported_env_type(
-        cls,
-        name: str,
-        *,
-        env_dir: str | Path | None = None,
-    ) -> Any:
-        """Resolve ``name`` to a built-in :class:`SupportedEnvType` or validate via :class:`EnvRegistry`.
-
-        Returns the :class:`SupportedEnvType` member for built-in environments, or
-        ``None`` when ``name`` is an external environment registered in
-        :class:`EnvRegistry`. Raises :class:`ValueError` if unknown.
-        """
-        from . import SupportedEnvType
-
-        try:
-            return SupportedEnvType(name)
-        except ValueError:
-            pass
-        try:
-            cls.get(name, env_dir=env_dir)
-        except KeyError as exc:
-            raise ValueError(
-                f"{name!r} is not a valid SupportedEnvType or registered EnvRegistry environment."
-            ) from exc
-        return None
-
-    @staticmethod
-    def _builtin_embodied_manifest(name: str) -> EnvManifest | None:
-        from . import SupportedEnvType
-
-        try:
-            SupportedEnvType(name)
-        except ValueError:
-            return None
-        return EnvManifest(
-            name=name,
-            mode="vector",
-            sandbox="venv",
-        )
 
     @classmethod
     def get(
@@ -208,32 +183,40 @@ class EnvRegistry:
         Lookup order:
         1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
         2. Installed declarative manifests in ``<env_dir>/registry.json``.
-        3. Built-in sandbox manifests and built-in embodied ``SupportedEnvType`` entries.
+        3. Built-in manifests (all embodied simulators, real-world tasks, and sandboxes).
 
         Raises:
             KeyError: If no environment matches ``name``.
         """
         cls.load_external()
+        canonical = str(name)
         with cls._LOCK:
-            registered = cls._MANIFESTS.get(name)
+            registered = cls._MANIFESTS.get(canonical)
         if registered is not None:
             return registered
 
-        from_dir = cls._load_dir_manifest(name, env_dir)
+        from_dir = cls._load_dir_manifest(canonical, env_dir)
         if from_dir is not None:
             return from_dir
 
-        if name in cls._BUILTINS:
-            return cls._BUILTINS[name]
-
-        builtin = cls._builtin_embodied_manifest(name)
-        if builtin is not None:
-            return builtin
+        if canonical in cls._BUILTINS:
+            return cls._BUILTINS[canonical]
 
         available = cls.list_envs(env_dir=env_dir)
         raise KeyError(
             f"Unknown environment {name!r}; available environments: {available}."
         )
+
+    @classmethod
+    def get_config_policy(cls, name: str) -> EnvConfigPolicy:
+        """Return the embodied training-config policy for ``name`` (or defaults)."""
+        cls.load_external()
+        canonical = str(name)
+        with cls._LOCK:
+            registered = cls._CONFIG_POLICIES.get(canonical)
+        if registered is not None:
+            return registered
+        return cls._BUILTIN_POLICIES.get(canonical, cls._DEFAULT_CONFIG_POLICY)
 
     @classmethod
     def list_envs(cls, *, env_dir: str | Path | None = None) -> list[str]:
@@ -246,18 +229,16 @@ class EnvRegistry:
             if registry_file.is_file():
                 data = json.loads(registry_file.read_text(encoding="utf-8"))
                 names.update((data.get("envs") or {}).keys())
-        from . import SupportedEnvType
-
-        names.update(member.value for member in SupportedEnvType)
         return sorted(names)
 
 
 def register_env(
     name: str,
     *,
-    mode: EnvMode = "session",
+    mode: EnvMode | str = EnvMode.SESSION,
     sandbox: str = "venv",
-    action_preparer: str | Callable[..., Any] | None = None,
+    physical: bool = False,
+    config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
     command: tuple[str, ...] = (),
     deps: tuple[str, ...] = (),
@@ -267,16 +248,16 @@ def register_env(
     python: str | None = None,
     verify_import: str | None = None,
     override: bool = False,
-) -> Callable[[Any], Any]:
+) -> Callable[[EnvClsT], EnvClsT]:
     """Decorator registering an environment class or factory in :class:`EnvRegistry`."""
 
-    def _decorator(target: Any) -> Any:
+    def _decorator(target: EnvClsT) -> EnvClsT:
         manifest = EnvManifest(
             name=name,
-            mode=mode,
+            mode=EnvMode(mode),
             sandbox=sandbox,
             loader=target,
-            action_preparer=action_preparer,
+            physical=physical,
             image=image,
             command=tuple(command),
             deps=tuple(deps),
@@ -286,7 +267,7 @@ def register_env(
             python=python,
             verify_import=verify_import,
         )
-        EnvRegistry.register(manifest, override=override)
+        EnvRegistry.register(manifest, config_policy=config_policy, override=override)
         return target
 
     return _decorator

@@ -15,13 +15,14 @@
 """Unified async and sync environment clients (:class:`EnvClient`, :class:`SyncEnvClient`).
 
 Every :class:`EnvClient` instance owns one lightweight ``lease_id`` and talks
-directly to the :class:`EnvServer` shard(s) hosting its slots over
+directly to the :class:`EnvServer` shard(s) hosting its environments over
 :class:`rlinf.scheduler.HTTPClient` (zero ``torch`` and zero ``ray`` required).
 
 - Before ``reset()``: inspect ``health()``, ``pause()``, ``resume()``,
   ``prefetch()``, and ``cancel_group()``.
-- Multi-slot views: ``client.slot(i)`` returns a same-type :class:`EnvClient`
-  bound directly to global slot ``i`` on its owning shard.
+- Multi-instance indexing: ``client[i]`` returns a same-type :class:`EnvClient`
+  bound directly to hosted environment index ``i`` on its owning shard, and
+  ``len(client)`` returns the number of hosted instances.
 - Forking: ``await client.fork(n)`` returns ``list[EnvClient]`` supporting
   recursive branching with the identical API.
 - Transparent typed RPC: public methods advertised by ``GET /health`` forward
@@ -38,27 +39,45 @@ import logging
 import threading
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
 from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..env import EnvPhase, EvalResult, ShardConfig
+from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
 from .server import EnvServer
 
+if TYPE_CHECKING:
+    import torch
+
+    from rlinf.scheduler.cluster import Cluster
+    from rlinf.scheduler.placement import PlacementStrategy
+
 logger = logging.getLogger(__name__)
 
 EnvT = TypeVar("EnvT")
+_LaunchEnvT = TypeVar("_LaunchEnvT")
+
+
+class EnvEndpointInfo(TypedDict):
+    """Discovery metadata for one hosted environment instance."""
+
+    url: str
+    env_index: int
+    global_index: int
+    num_envs: int
+    seed_offset: int
+    total_num_processes: int
 
 
 class _InProcessHTTPClient:
     """Zero-copy transport facade for an :class:`EnvClient` talking to its own in-process :class:`EnvServer`."""
 
-    def __init__(self, server: EnvServer) -> None:
+    def __init__(self, server: EnvServer[Any]) -> None:
         self._server = server
 
     @property
@@ -107,11 +126,11 @@ class EnvClient(Generic[EnvT]):
         self,
         endpoint: str | Sequence[str],
         *,
-        slot_id: int | None = None,
+        env_index: int | None = None,
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
-        device: Any = None,
-        timeout_s: float = 120.0,
+        device: str | torch.device | None = None,
+        timeout_s: float | None = 120.0,
         heartbeat_interval_s: float = 15.0,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
@@ -130,7 +149,7 @@ class EnvClient(Generic[EnvT]):
             )
         self._init_state(
             seed_urls=seed_urls,
-            slot_id=slot_id,
+            env_index=env_index,
             lease_id=None,
             transport=transport,
             compression=compression,
@@ -141,11 +160,12 @@ class EnvClient(Generic[EnvT]):
             shared_clients=None,
             root_owner=True,
             root_client=None,
-            slot_table=None,
+            env_table=None,
             methods=None,
             meta=None,
             bound_url=None,
-            local_slot_id=None,
+            local_env_index=None,
+            bound_env_num_envs=None,
             lease_active=False,
             endpoints=None,
         )
@@ -154,37 +174,40 @@ class EnvClient(Generic[EnvT]):
         self,
         *,
         seed_urls: list[str],
-        slot_id: int | None,
+        env_index: int | None,
         lease_id: str | None,
         transport: TransportMode,
         compression: CompressionCodec,
-        device: Any,
-        timeout_s: float,
+        device: str | torch.device | None,
+        timeout_s: float | None,
         heartbeat_interval_s: float,
-        managed_server: EnvServer | None,
+        managed_server: EnvServer[Any] | None,
         shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] | None,
         root_owner: bool,
         root_client: EnvClient[Any] | None,
-        slot_table: list[dict[str, Any]] | None,
+        env_table: list[EnvEndpointInfo] | None,
         methods: frozenset[str] | None,
         meta: dict[str, Any] | None,
         bound_url: str | None,
-        local_slot_id: int | None,
+        local_env_index: int | None,
+        bound_env_num_envs: int | None,
         lease_active: bool,
         endpoints: dict[str, str] | None,
     ) -> None:
         self._seed_urls: list[str] = seed_urls
-        self._requested_slot_id: int | None = (
-            int(slot_id) if slot_id is not None else None
+        self._requested_env_index: int | None = (
+            int(env_index) if env_index is not None else None
         )
         self._lease_id: str = lease_id or f"lease-{uuid.uuid4().hex[:12]}"
         self._transport: TransportMode = transport
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
-        self._timeout_s = float(timeout_s)
+        self._timeout_s: float | None = (
+            float(timeout_s) if timeout_s is not None else None
+        )
         self._heartbeat_interval_s = float(heartbeat_interval_s)
 
-        self._managed_server: EnvServer | None = managed_server
+        self._managed_server: EnvServer[Any] | None = managed_server
         self._shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] = (
             shared_clients if shared_clients is not None else {}
         )
@@ -193,19 +216,23 @@ class EnvClient(Generic[EnvT]):
             self if root_owner or root_client is None else root_client
         )
         self._child_views: weakref.WeakSet[EnvClient[Any]] = weakref.WeakSet()
+        self._indexed_views: dict[int, EnvClient[EnvT]] = {}
+        self._parent_view: EnvClient[Any] | None = None
+        self._parent_view_index: int | None = None
 
-        self._slot_table: list[dict[str, Any]] = (
-            list(slot_table) if slot_table is not None else []
+        self._env_table: list[EnvEndpointInfo] = (
+            list(env_table) if env_table is not None else []
         )
         self._methods: frozenset[str] = methods if methods is not None else frozenset()
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._bound_url: str | None = bound_url
-        self._local_slot_id: int | None = local_slot_id
-        self._assigned_slot_id: int | None = local_slot_id
+        self._local_env_index: int | None = local_env_index
+        self._assigned_env_index: int | None = local_env_index
+        self._bound_env_num_envs: int | None = bound_env_num_envs
         self._lease_active: bool = lease_active
         self._endpoints: dict[str, str] = dict(endpoints) if endpoints else {}
         self._pending_is_start: bool | None = None
-        self._discovered: bool = slot_table is not None and methods is not None
+        self._discovered: bool = env_table is not None and methods is not None
         self._closed: bool = False
         self._connect_lock: asyncio.Lock | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
@@ -214,17 +241,17 @@ class EnvClient(Generic[EnvT]):
     @classmethod
     def _from_managed_server(
         cls,
-        server: EnvServer,
+        server: EnvServer[_LaunchEnvT],
         *,
         transport: TransportMode,
         compression: CompressionCodec,
-        device: Any,
-        timeout_s: float,
-    ) -> EnvClient[Any]:
-        inst = cls.__new__(cls)
+        device: str | torch.device | None,
+        timeout_s: float | None,
+    ) -> EnvClient[_LaunchEnvT]:
+        inst = cast(EnvClient[_LaunchEnvT], cls.__new__(cls))
         inst._init_state(
             seed_urls=[],
-            slot_id=None,
+            env_index=None,
             lease_id=None,
             transport=transport,
             compression=compression,
@@ -235,32 +262,36 @@ class EnvClient(Generic[EnvT]):
             shared_clients=None,
             root_owner=True,
             root_client=None,
-            slot_table=None,
+            env_table=None,
             methods=None,
             meta=None,
             bound_url=None,
-            local_slot_id=None,
+            local_env_index=None,
+            bound_env_num_envs=None,
             lease_active=False,
             endpoints=None,
         )
         return inst
 
     @classmethod
-    def _from_bound_slot(
+    def _from_bound_env(
         cls,
         *,
         shard_url: str,
-        local_slot_id: int,
+        local_env_index: int,
+        bound_env_num_envs: int,
         lease_id: str | None,
-        parent: EnvClient[Any],
-        slot_table: list[dict[str, Any]],
+        parent: EnvClient[_LaunchEnvT],
+        env_table: list[EnvEndpointInfo],
         lease_active: bool,
         endpoints: dict[str, str] | None = None,
-    ) -> EnvClient[Any]:
-        inst = cls.__new__(cls)
+    ) -> EnvClient[_LaunchEnvT]:
+        child_meta = dict(parent._meta)
+        child_meta["num_envs"] = bound_env_num_envs
+        inst = cast(EnvClient[_LaunchEnvT], cls.__new__(cls))
         inst._init_state(
             seed_urls=[shard_url],
-            slot_id=local_slot_id,
+            env_index=local_env_index,
             lease_id=lease_id,
             transport=parent._transport,
             compression=parent._compression,
@@ -271,37 +302,106 @@ class EnvClient(Generic[EnvT]):
             shared_clients=parent._shared_clients,
             root_owner=False,
             root_client=parent._root_client,
-            slot_table=slot_table,
+            env_table=env_table,
             methods=parent._methods,
-            meta=parent._meta,
+            meta=child_meta,
             bound_url=shard_url,
-            local_slot_id=local_slot_id,
+            local_env_index=local_env_index,
+            bound_env_num_envs=bound_env_num_envs,
             lease_active=lease_active,
             endpoints=endpoints,
         )
         return inst
+
+    @overload
+    @classmethod
+    def launch(
+        cls,
+        target: type[_LaunchEnvT],
+        *,
+        num_envs: int | Sequence[int] = 1,
+        dir: str | Path = ".rlinf",
+        sandbox: Sandbox | None = None,
+        env_cfg: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
+        warm_size: int = 0,
+        compression: CompressionCodec = "none",
+        device: str | torch.device | None = None,
+        lease_ttl_s: float = 120.0,
+        shard: ShardConfig | None = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        transport: TransportMode = "auto",
+        timeout_s: float | None = 120.0,
+    ) -> EnvClient[_LaunchEnvT]: ...
+
+    @overload
+    @classmethod
+    def launch(
+        cls,
+        target: Callable[..., _LaunchEnvT],
+        *,
+        num_envs: int | Sequence[int] = 1,
+        dir: str | Path = ".rlinf",
+        sandbox: Sandbox | None = None,
+        env_cfg: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
+        warm_size: int = 0,
+        compression: CompressionCodec = "none",
+        device: str | torch.device | None = None,
+        lease_ttl_s: float = 120.0,
+        shard: ShardConfig | None = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        transport: TransportMode = "auto",
+        timeout_s: float | None = 120.0,
+    ) -> EnvClient[_LaunchEnvT]: ...
+
+    @overload
+    @classmethod
+    def launch(
+        cls,
+        target: str,
+        *,
+        num_envs: int | Sequence[int] = 1,
+        dir: str | Path = ".rlinf",
+        sandbox: Sandbox | None = None,
+        env_cfg: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
+        warm_size: int = 0,
+        compression: CompressionCodec = "none",
+        device: str | torch.device | None = None,
+        lease_ttl_s: float = 120.0,
+        shard: ShardConfig | None = None,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        transport: TransportMode = "auto",
+        timeout_s: float | None = 120.0,
+    ) -> EnvClient[Any]: ...
 
     @classmethod
     def launch(
         cls,
         target: str | type[Any] | Callable[..., Any],
         *,
-        num_envs: int = 1,
-        num_slots: int = 1,
+        num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
-        cluster: Any = None,
-        placement: Any = None,
+        cluster: Cluster | None = None,
+        placement: PlacementStrategy | None = None,
         warm_size: int = 0,
         compression: CompressionCodec = "none",
-        device: Any = None,
+        device: str | torch.device | None = None,
         lease_ttl_s: float = 120.0,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float = 120.0,
+        timeout_s: float | None = 120.0,
     ) -> EnvClient[Any]:
         """Create an :class:`EnvClient` backed by a managed :class:`EnvServer`.
 
@@ -309,10 +409,9 @@ class EnvClient(Generic[EnvT]):
         entry or first call, and shuts down cleanly when this client closes.
         """
         if isinstance(target, str):
-            server = EnvServer.from_name(
+            server: EnvServer[Any] = EnvServer.from_name(
                 target,
                 num_envs=num_envs,
-                num_slots=num_slots,
                 host=host,
                 port=port,
                 sandbox=sandbox,
@@ -330,7 +429,6 @@ class EnvClient(Generic[EnvT]):
             server = EnvServer(
                 target,
                 num_envs=num_envs,
-                num_slots=num_slots,
                 host=host,
                 port=port,
                 sandbox=sandbox,
@@ -358,18 +456,37 @@ class EnvClient(Generic[EnvT]):
         return self._lease_id
 
     @property
-    def slot_id(self) -> int | None:
-        """Bound or dynamically assigned local slot index on the active shard."""
+    def env_index(self) -> int | None:
+        """Bound or dynamically assigned local environment index on the active shard."""
         return (
-            self._local_slot_id
-            if self._local_slot_id is not None
-            else self._assigned_slot_id
+            self._local_env_index
+            if self._local_env_index is not None
+            else self._assigned_env_index
         )
 
     @property
-    def slots(self) -> tuple[dict[str, Any], ...]:
-        """Discovered global slot descriptors from ``GET /health``."""
-        return tuple(dict(entry) for entry in self._slot_table)
+    def envs(self) -> tuple[EnvEndpointInfo, ...]:
+        """Discovered hosted environment descriptors from ``GET /health``."""
+        return tuple(EnvEndpointInfo(**entry) for entry in self._env_table)
+
+    def __len__(self) -> int:
+        """Return the number of hosted environment instances visible through this client."""
+        if self._discovered:
+            return len(self._env_table)
+        if self._managed_server is not None:
+            return len(self._managed_server)
+        return 0
+
+    def __iter__(self) -> Iterator[EnvClient[EnvT]]:
+        """Iterate over bound views for each hosted environment instance."""
+        if self._closed:
+            raise RuntimeError("EnvClient has been closed.")
+        if not self._discovered:
+            raise RuntimeError(
+                "Call connect() (or enter `async with`) before iterating over EnvClient."
+            )
+        for idx in range(len(self._env_table)):
+            yield self[idx]
 
     @property
     def url(self) -> str:
@@ -394,7 +511,13 @@ class EnvClient(Generic[EnvT]):
 
     @property
     def num_envs(self) -> int:
-        """Cached environment count per slot (zero network RPC)."""
+        """Total parallel environments represented by this client handle (zero network RPC)."""
+        if self._bound_env_num_envs is not None:
+            return self._bound_env_num_envs
+        if self._env_table:
+            return sum(int(entry.get("num_envs", 1)) for entry in self._env_table)
+        if self._managed_server is not None:
+            return self._managed_server.num_envs
         return int(self._meta.get("num_envs", 1))
 
     @property
@@ -429,6 +552,9 @@ class EnvClient(Generic[EnvT]):
     def is_start(self, value: bool) -> None:
         self._pending_is_start = bool(value)
 
+    def _bounded_timeout(self, cap_s: float) -> float:
+        return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
+
     def _get_http_client(self, url: str) -> HTTPClient | _InProcessHTTPClient:
         normalized = url.rstrip("/")
         client = self._shared_clients.get(normalized)
@@ -447,14 +573,16 @@ class EnvClient(Generic[EnvT]):
                     transport=self._transport,
                     compression=self._compression,
                     device=self._device,
-                    timeout_s=self._timeout_s,
+                    timeout_s=(
+                        self._timeout_s if self._timeout_s is not None else 120.0
+                    ),
                 )
             self._shared_clients[normalized] = client
         return client
 
     def _unique_shard_urls(self) -> list[str]:
         seen: list[str] = []
-        for entry in self._slot_table:
+        for entry in self._env_table:
             u = str(entry["url"]).rstrip("/")
             if u not in seen:
                 seen.append(u)
@@ -465,7 +593,7 @@ class EnvClient(Generic[EnvT]):
     def _validate_discovered_shard(
         self,
         env_name: str,
-        slots: list[dict[str, Any]],
+        envs: list[EnvEndpointInfo],
         *,
         expected_env_name: str | None,
         expected_seed_offset: int | None,
@@ -478,14 +606,14 @@ class EnvClient(Generic[EnvT]):
             )
         if expected_seed_offset is None and expected_total_num_processes is None:
             return
-        check_slots = slots
-        if self._requested_slot_id is not None:
-            if 0 <= self._requested_slot_id < len(slots):
-                check_slots = [slots[self._requested_slot_id]]
+        check_envs = envs
+        if self._requested_env_index is not None:
+            if 0 <= self._requested_env_index < len(envs):
+                check_envs = [envs[self._requested_env_index]]
             else:
                 raise ValueError(
-                    f"Requested slot_id={self._requested_slot_id} out of range for "
-                    f"server with {len(slots)} slot(s)."
+                    f"Requested env_index={self._requested_env_index} out of range for "
+                    f"server with {len(envs)} hosted env instance(s)."
                 )
         matched = any(
             (
@@ -497,14 +625,14 @@ class EnvClient(Generic[EnvT]):
                 or int(entry.get("total_num_processes", -1))
                 == expected_total_num_processes
             )
-            for entry in check_slots
+            for entry in check_envs
         )
         if not matched:
             raise ValueError(
                 f"Shard metadata mismatch at {self._seed_urls[0]!r}: expected "
                 f"(seed_offset={expected_seed_offset}, "
                 f"total_num_processes={expected_total_num_processes}), "
-                f"found slots={check_slots}."
+                f"found envs={check_envs}."
             )
 
     def _ensure_heartbeat_running(self) -> None:
@@ -528,7 +656,7 @@ class EnvClient(Generic[EnvT]):
                 await http.post(
                     "/heartbeat",
                     {"lease_id": self._lease_id},
-                    timeout_s=min(5.0, self._timeout_s),
+                    timeout_s=self._bounded_timeout(5.0),
                 )
 
     async def connect(
@@ -558,7 +686,7 @@ class EnvClient(Generic[EnvT]):
                     started_managed = True
                     self._seed_urls = [self._managed_server.url.rstrip("/")]
 
-                all_slots: list[dict[str, Any]] = []
+                all_envs: list[EnvEndpointInfo] = []
                 methods: set[str] = set()
                 meta: dict[str, Any] = {}
                 env_name = ""
@@ -569,48 +697,64 @@ class EnvClient(Generic[EnvT]):
                     methods.update(info.get("methods") or ())
                     if isinstance(info.get("meta"), Mapping):
                         meta.update(info["meta"])
-                    raw_slots = info.get("slots")
-                    if isinstance(raw_slots, list) and raw_slots:
-                        for item in raw_slots:
-                            entry = dict(item)
-                            entry["url"] = str(entry.get("url") or seed_url).rstrip("/")
-                            all_slots.append(entry)
+                    raw_envs = info.get("envs")
+                    if isinstance(raw_envs, list) and raw_envs:
+                        for item in raw_envs:
+                            entry: EnvEndpointInfo = EnvEndpointInfo(
+                                url=str(item.get("url") or seed_url).rstrip("/"),
+                                env_index=int(item.get("env_index", 0)),
+                                global_index=int(
+                                    item.get("global_index", len(all_envs))
+                                ),
+                                num_envs=int(item.get("num_envs", 1)),
+                                seed_offset=int(item.get("seed_offset", 0)),
+                                total_num_processes=int(
+                                    item.get("total_num_processes", 1)
+                                ),
+                            )
+                            all_envs.append(entry)
                     else:
-                        cap = int(info.get("capacity", info.get("num_slots", 1)))
+                        cap = int(info.get("capacity", 1))
+                        default_per_env = max(
+                            1, int(info.get("num_envs", 1)) // max(1, cap)
+                        )
                         for idx in range(cap):
-                            all_slots.append(
-                                {
-                                    "url": seed_url,
-                                    "slot_id": idx,
-                                    "global_slot_id": len(all_slots),
-                                    "seed_offset": idx,
-                                    "total_num_processes": cap,
-                                }
+                            all_envs.append(
+                                EnvEndpointInfo(
+                                    url=seed_url,
+                                    env_index=idx,
+                                    global_index=len(all_envs),
+                                    num_envs=default_per_env,
+                                    seed_offset=idx,
+                                    total_num_processes=cap,
+                                )
                             )
 
                 self._validate_discovered_shard(
                     env_name,
-                    all_slots,
+                    all_envs,
                     expected_env_name=expected_env_name,
                     expected_seed_offset=expected_seed_offset,
                     expected_total_num_processes=expected_total_num_processes,
                 )
-                self._slot_table = all_slots
+                self._env_table = all_envs
                 self._methods = frozenset(methods)
                 self._meta = meta
-                if self._requested_slot_id is not None:
-                    if self._requested_slot_id < 0 or self._requested_slot_id >= len(
-                        all_slots
+                if self._requested_env_index is not None:
+                    if (
+                        self._requested_env_index < 0
+                        or self._requested_env_index >= len(all_envs)
                     ):
                         raise IndexError(
-                            f"slot_id {self._requested_slot_id} out of range for "
-                            f"{len(all_slots)} discovered slot(s)."
+                            f"env_index {self._requested_env_index} out of range for "
+                            f"{len(all_envs)} discovered env instance(s)."
                         )
-                    entry = all_slots[self._requested_slot_id]
+                    entry = all_envs[self._requested_env_index]
                     self._bound_url = str(entry["url"]).rstrip("/")
-                    self._local_slot_id = int(entry["slot_id"])
-                elif all_slots:
-                    self._bound_url = str(all_slots[0]["url"]).rstrip("/")
+                    self._local_env_index = int(entry["env_index"])
+                    self._bound_env_num_envs = int(entry.get("num_envs", 1))
+                elif all_envs:
+                    self._bound_url = str(all_envs[0]["url"]).rstrip("/")
                 self._discovered = True
                 return self
             except BaseException:
@@ -625,34 +769,46 @@ class EnvClient(Generic[EnvT]):
                     self._seed_urls = []
                 raise
 
-    def slot(self, index: int) -> EnvClient[EnvT]:
-        """Return a same-type :class:`EnvClient` bound directly to global slot ``index``."""
+    def __getitem__(self, index: int) -> EnvClient[EnvT]:
+        """Return a same-type :class:`EnvClient` bound to hosted environment ``index``."""
         if self._closed:
             raise RuntimeError("EnvClient has been closed.")
         if not self._discovered:
             raise RuntimeError(
-                "Call connect() (or enter `async with`) before calling client.slot(index)."
+                "Call connect() (or enter `async with`) before indexing client[index]."
             )
-        idx = int(index)
-        if idx < 0 or idx >= len(self._slot_table):
-            raise IndexError(
-                f"Slot index {idx} out of range [0, {len(self._slot_table)})."
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError(
+                f"Expected int index for EnvClient, got {type(index).__name__}."
             )
-        entry = self._slot_table[idx]
-        child: EnvClient[EnvT] = EnvClient._from_bound_slot(
+        count = len(self._env_table)
+        idx = index + count if index < 0 else index
+        if idx < 0 or idx >= count:
+            raise IndexError(f"Environment index {index} out of range [0, {count}).")
+        if self._local_env_index is not None and count == 1:
+            return self
+        cached = self._indexed_views.get(idx)
+        if cached is not None and not cached._closed:
+            return cached
+        entry = self._env_table[idx]
+        child: EnvClient[EnvT] = EnvClient._from_bound_env(
             shard_url=str(entry["url"]).rstrip("/"),
-            local_slot_id=int(entry["slot_id"]),
+            local_env_index=int(entry["env_index"]),
+            bound_env_num_envs=int(entry.get("num_envs", 1)),
             lease_id=None,
             parent=self,
-            slot_table=[entry],
+            env_table=[entry],
             lease_active=False,
         )
+        child._parent_view = self
+        child._parent_view_index = idx
+        self._indexed_views[idx] = child
         self._root_client._child_views.add(child)
         return child
 
     def _candidate_reset_urls(self) -> list[str]:
         if self._bound_url is not None and (
-            self._local_slot_id is not None or self._lease_active
+            self._local_env_index is not None or self._lease_active
         ):
             return [self._bound_url]
         urls = self._unique_shard_urls()
@@ -689,15 +845,15 @@ class EnvClient(Generic[EnvT]):
         is_start: bool | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
-        """Reset this client's bound slot (acquiring a slot on first reset)."""
+        """Reset this client's bound environment (claiming an instance on first reset)."""
         await self.connect()
         effective_is_start = (
             is_start if is_start is not None else self._pending_is_start
         )
         self._pending_is_start = None
         payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         if seed is not None:
             payload["seed"] = seed
         if options is not None:
@@ -736,13 +892,13 @@ class EnvClient(Generic[EnvT]):
 
         self._bound_url = chosen_url
         self._lease_active = True
-        slot_ids = reply.get("slot_ids")
-        if isinstance(slot_ids, list) and len(slot_ids) == 1:
-            self._assigned_slot_id = int(slot_ids[0])
-        elif isinstance(slot_ids, list) and len(slot_ids) > 1:
-            self._assigned_slot_id = None
-        elif "slot_id" in reply:
-            self._assigned_slot_id = int(reply["slot_id"])
+        env_indices = reply.get("env_indices")
+        if isinstance(env_indices, list) and len(env_indices) == 1:
+            self._assigned_env_index = int(env_indices[0])
+        elif isinstance(env_indices, list) and len(env_indices) > 1:
+            self._assigned_env_index = None
+        elif "env_index" in reply:
+            self._assigned_env_index = int(reply["env_index"])
         if isinstance(reply.get("endpoints"), Mapping):
             self._endpoints = dict(reply["endpoints"])
         if isinstance(reply.get("methods"), list):
@@ -759,8 +915,8 @@ class EnvClient(Generic[EnvT]):
             "lease_id": self._lease_id,
             "action": action,
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         try:
             reply = await self._require_target_http().post(
                 "/step", payload, timeout_s=self._timeout_s
@@ -773,15 +929,50 @@ class EnvClient(Generic[EnvT]):
         self._ensure_heartbeat_running()
         return reply["result"]
 
-    async def chunk_step(self, actions: Any) -> Any:
-        """Step an action chunk on the bound environment."""
+    async def prepare_actions(
+        self, raw_chunk_actions: Any, context: ActionContext
+    ) -> Any:
+        """Adapt raw policy chunk actions via the hosted environment's ``prepare_actions``."""
+        await self.connect()
+        payload: dict[str, Any] = {
+            "lease_id": self._lease_id,
+            "actions": raw_chunk_actions,
+            "action_context": context.to_dict(),
+        }
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
+        try:
+            reply = await self._require_target_http().post(
+                "/prepare_actions", payload, timeout_s=self._timeout_s
+            )
+        except RPCError as exc:
+            if exc.status == STOPPED_HTTP_STATUS:
+                raise KeyboardInterrupt(str(exc)) from None
+            raise
+        self._lease_active = True
+        self._ensure_heartbeat_running()
+        return reply["actions"]
+
+    async def chunk_step(
+        self,
+        actions: Any,
+        *,
+        action_context: ActionContext | None = None,
+    ) -> Any:
+        """Step an action chunk on the bound environment.
+
+        When ``action_context`` is provided, the server runs the environment's
+        :meth:`prepare_actions` before stepping in the same RPC round-trip.
+        """
         await self.connect()
         payload: dict[str, Any] = {
             "lease_id": self._lease_id,
             "actions": actions,
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if action_context is not None:
+            payload["action_context"] = action_context.to_dict()
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         try:
             reply = await self._require_target_http().post(
                 "/chunk_step", payload, timeout_s=self._timeout_s
@@ -809,14 +1000,20 @@ class EnvClient(Generic[EnvT]):
             "command": command,
             "timeout_s": float(timeout_s),
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         if cwd is not None:
             payload["cwd"] = cwd
         if env is not None:
             payload["env"] = dict(env)
         reply = await self._require_target_http().post(
-            "/exec", payload, timeout_s=max(self._timeout_s, timeout_s + 10.0)
+            "/exec",
+            payload,
+            timeout_s=(
+                None
+                if self._timeout_s is None
+                else max(self._timeout_s, timeout_s + 10.0)
+            ),
         )
         return ExecResult.from_dict(reply)
 
@@ -829,8 +1026,8 @@ class EnvClient(Generic[EnvT]):
             "path": path,
             "content": raw,
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         await self._require_target_http().post(
             "/put_file", payload, timeout_s=self._timeout_s
         )
@@ -842,8 +1039,8 @@ class EnvClient(Generic[EnvT]):
             "lease_id": self._lease_id,
             "path": path,
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         reply = await self._require_target_http().post(
             "/get_file", payload, timeout_s=self._timeout_s
         )
@@ -854,8 +1051,8 @@ class EnvClient(Generic[EnvT]):
         """Evaluate the bound environment and return a structured :class:`EvalResult`."""
         await self.connect()
         payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         if sample is not None:
             payload["sample"] = sample
         try:
@@ -875,20 +1072,21 @@ class EnvClient(Generic[EnvT]):
             "lease_id": self._lease_id,
             "n": int(n),
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         reply = await self._require_target_http().post(
             "/fork", payload, timeout_s=self._timeout_s
         )
         fallback_url = (self._bound_url or self.url).rstrip("/")
         branches: list[EnvClient[EnvT]] = []
         for item in reply["branches"]:
-            branch: EnvClient[EnvT] = EnvClient._from_bound_slot(
+            branch: EnvClient[EnvT] = EnvClient._from_bound_env(
                 shard_url=str(item.get("url") or fallback_url).rstrip("/"),
-                local_slot_id=int(item["slot_id"]),
+                local_env_index=int(item["env_index"]),
+                bound_env_num_envs=int(item.get("num_envs", 1)),
                 lease_id=str(item["lease_id"]),
                 parent=self,
-                slot_table=self._slot_table,
+                env_table=self._env_table,
                 lease_active=True,
                 endpoints=dict(item.get("endpoints") or {}),
             )
@@ -900,8 +1098,8 @@ class EnvClient(Generic[EnvT]):
     async def _set_phase(self, phase: EnvPhase) -> None:
         await self.connect()
         payload: dict[str, Any] = {"phase": phase.value}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
             payload["lease_id"] = self._lease_id
             await self._require_target_http().post(
                 "/phase", payload, timeout_s=self._timeout_s
@@ -932,7 +1130,7 @@ class EnvClient(Generic[EnvT]):
         *,
         count: int | None = None,
     ) -> dict[str, Any]:
-        """Warm standby sandbox slots ahead of the next rollout phase."""
+        """Warm standby sandbox instances ahead of the next rollout phase."""
         await self.connect()
         payload: dict[str, Any] = {}
         if tasks is not None:
@@ -970,8 +1168,8 @@ class EnvClient(Generic[EnvT]):
             "args": list(args),
             "kwargs": kwargs,
         }
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         try:
             reply = await self._require_target_http().post(
                 "/rpc", payload, timeout_s=self._timeout_s
@@ -994,9 +1192,9 @@ class EnvClient(Generic[EnvT]):
         if target_url is None:
             return 0
         payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
-        timeout = aiohttp.ClientTimeout(total=min(10.0, self._timeout_s))
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
+        timeout = aiohttp.ClientTimeout(total=self._bounded_timeout(10.0))
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(f"{target_url}/stop", json=payload) as resp:
                 data = await resp.json()
@@ -1007,8 +1205,8 @@ class EnvClient(Generic[EnvT]):
                     )
                 return int(data.get("stopped", 0))
 
-    async def close_slot(self) -> None:
-        """Close the remote slot's hosted environment and propagate any close error."""
+    async def close_env(self) -> None:
+        """Close the remote hosted environment and propagate any close error."""
         if self._closed:
             return
         self._closed = True
@@ -1018,23 +1216,24 @@ class EnvClient(Generic[EnvT]):
                 await self._heartbeat_task
             self._heartbeat_task = None
         payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_slot_id is not None:
-            payload["slot_id"] = self._local_slot_id
+        if self._local_env_index is not None:
+            payload["env_index"] = self._local_env_index
         try:
             await self._require_target_http().post(
-                "/close_slot", payload, timeout_s=self._timeout_s
+                "/close_env", payload, timeout_s=self._timeout_s
             )
         finally:
             self._lease_active = False
-            self._assigned_slot_id = None
+            self._assigned_env_index = None
             if self._root_owner:
                 for child in list(self._child_views):
                     with contextlib.suppress(Exception):
                         await child.close()
                 self._child_views.clear()
+                self._indexed_views.clear()
                 await self._cleanup_owned_resources()
             else:
-                self._root_client._child_views.discard(self)
+                self._detach_from_parent()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_") or name in RESERVED_CLIENT_NAMES:
@@ -1060,8 +1259,8 @@ class EnvClient(Generic[EnvT]):
             return 0
         self._lease_active = False
         url = self._bound_url
-        if self._requested_slot_id is None:
-            self._assigned_slot_id = None
+        if self._requested_env_index is None:
+            self._assigned_env_index = None
             self._bound_url = None
         http = self._shared_clients.get(url)
         if http is None:
@@ -1069,7 +1268,7 @@ class EnvClient(Generic[EnvT]):
         reply = await http.post(
             "/release",
             {"lease_id": self._lease_id},
-            timeout_s=min(5.0, self._timeout_s),
+            timeout_s=self._bounded_timeout(5.0),
         )
         return int(reply.get("released", 0))
 
@@ -1086,6 +1285,17 @@ class EnvClient(Generic[EnvT]):
             self._managed_server = None
             with contextlib.suppress(Exception):
                 await srv.close()
+
+    def _detach_from_parent(self) -> None:
+        """Remove this child view from its parent cache and root tracking set."""
+        self._root_client._child_views.discard(self)
+        parent = self._parent_view
+        idx = self._parent_view_index
+        if parent is not None and idx is not None:
+            if parent._indexed_views.get(idx) is self:
+                parent._indexed_views.pop(idx, None)
+            self._parent_view = None
+            self._parent_view_index = None
 
     async def close(self) -> None:
         """Idempotently release this client's lease and clean up owned resources."""
@@ -1104,8 +1314,9 @@ class EnvClient(Generic[EnvT]):
                 with contextlib.suppress(Exception):
                     await child.close()
             self._child_views.clear()
+            self._indexed_views.clear()
         else:
-            self._root_client._child_views.discard(self)
+            self._detach_from_parent()
 
         if self._lease_active:
             with contextlib.suppress(Exception):
@@ -1135,7 +1346,7 @@ class _InterruptEnvelope(Exception):
     CPython's ``asyncio.Task._step`` re-raises ``KeyboardInterrupt`` directly
     into ``loop.run_forever()``, terminating the background event loop. Boxing
     it as a normal ``Exception`` keeps ``_LoopRunner`` alive so subsequent
-    ``close_slot()`` / ``close()`` calls still run cleanly.
+    ``close_env()`` / ``close()`` calls still run cleanly.
     """
 
     def __init__(self, exc: KeyboardInterrupt) -> None:
@@ -1273,12 +1484,23 @@ class SyncEnvClient(Generic[EnvT]):
         return self._client.lease_id
 
     @property
-    def slot_id(self) -> int | None:
-        return self._client.slot_id
+    def env_index(self) -> int | None:
+        return self._client.env_index
 
     @property
-    def slots(self) -> tuple[dict[str, Any], ...]:
-        return self._client.slots
+    def envs(self) -> tuple[EnvEndpointInfo, ...]:
+        return self._client.envs
+
+    def __len__(self) -> int:
+        return len(self._client)
+
+    def __getitem__(self, index: int) -> SyncEnvClient[EnvT]:
+        """Return a synchronous view bound to hosted environment ``index``."""
+        return SyncEnvClient._wrap_child(self._client[index], self._runner)
+
+    def __iter__(self) -> Iterator[SyncEnvClient[EnvT]]:
+        for child in self._client:
+            yield SyncEnvClient._wrap_child(child, self._runner)
 
     @property
     def url(self) -> str:
@@ -1333,10 +1555,6 @@ class SyncEnvClient(Generic[EnvT]):
         )
         return self
 
-    def slot(self, index: int) -> SyncEnvClient[EnvT]:
-        """Return a synchronous view bound to global slot ``index``."""
-        return SyncEnvClient._wrap_child(self._client.slot(index), self._runner)
-
     def health(self) -> dict[str, Any]:
         return self._runner.run(self._client.health())
 
@@ -1366,8 +1584,20 @@ class SyncEnvClient(Generic[EnvT]):
     def step(self, action: Any) -> Any:
         return self._runner.run(self._client.step(action))
 
-    def chunk_step(self, actions: Any) -> Any:
-        return self._runner.run(self._client.chunk_step(actions))
+    def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
+        return self._runner.run(
+            self._client.prepare_actions(raw_chunk_actions, context)
+        )
+
+    def chunk_step(
+        self,
+        actions: Any,
+        *,
+        action_context: ActionContext | None = None,
+    ) -> Any:
+        return self._runner.run(
+            self._client.chunk_step(actions, action_context=action_context)
+        )
 
     def exec(
         self,
@@ -1418,13 +1648,13 @@ class SyncEnvClient(Generic[EnvT]):
         """Send an out-of-band cooperative ``request_stop()`` signal."""
         return self._runner.run(self._client.stop())
 
-    def close_slot(self) -> None:
-        """Close the remote slot's hosted environment and propagate any close error."""
+    def close_env(self) -> None:
+        """Close the remote hosted environment and propagate any close error."""
         if self._closed:
             return
         self._closed = True
         try:
-            self._runner.run(self._client.close_slot())
+            self._runner.run(self._client.close_env())
         finally:
             if self._owns_runner:
                 self._runner.close()

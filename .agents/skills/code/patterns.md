@@ -18,7 +18,7 @@ RLinf is built from a small number of general abstractions, and everything else 
 
 ### Generalize; don't special-case
 
-Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_advantage`, `register_policy_loss`, `register_reward`), the enums (`SupportedModel`, `SupportedEnvType`) with `get_env_cls()`, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
+Expect the change to extend an existing mechanism so that the new case falls out of it. RLinf's mechanisms are the registries (`register_model`, `register_env` / `BUILTIN_ENV_MANIFESTS`, `register_advantage`, `register_policy_loss`, `register_reward`), the `SupportedModel` enum, the policy hooks on `BasePolicy`, the accelerator classes behind `Worker.torch_platform`, and the config dataclasses built in `rlinf/config.py`.
 
 Flag:
 
@@ -43,7 +43,7 @@ Expect each component to live in its own place:
 | Install | its `install_<name>_model` or `install_<name>_env` function in `requirements/install.sh` |
 | Config | its own YAML under `examples/`, starting from the closest sibling |
 
-Shared files get only the touch points their extension point defines: a registration call, an enum member, a lazy-import branch in `get_env_cls()`, a CI path filter, a docs index entry.
+Shared files get only the touch points their extension point defines: a registration call or `BUILTIN_ENV_MANIFESTS` entry, an enum member, a CI path filter, a docs index entry.
 
 Flag model-specific preprocessing in a generic worker, env-specific logic in a runner, new keys in shared config groups that only one model reads, and helpers named after one model or env in `rlinf/utils/`.
 

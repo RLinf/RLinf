@@ -29,7 +29,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -54,23 +53,6 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp_name)
         raise
-
-
-def serialize_manifest_for_remote(
-    manifest: EnvManifest, *, context: str
-) -> dict[str, Any]:
-    """Serialize ``manifest`` with any callable loader converted to ``module:qualname``."""
-    loader_ref = manifest.loader
-    if callable(loader_ref) and not isinstance(loader_ref, str):
-        mod = getattr(loader_ref, "__module__", None)
-        qual = getattr(loader_ref, "__qualname__", None)
-        if mod and qual and "<locals>" not in qual:
-            return replace(manifest, loader=f"{mod}:{qual}").to_dict()
-        raise ValueError(
-            f"{context} requires a top-level importable Env class/factory "
-            "or registered EnvManifest (local closures cannot be imported across processes)."
-        )
-    return manifest.to_dict()
 
 
 def build_isolated_subprocess_env(
@@ -246,10 +228,15 @@ def _run_subprocess_server(spec_path: Path) -> int:
         worker_info = (
             argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
         )
+        raw_num_envs = spec["num_envs"]
+        num_envs: int | list[int] = (
+            [int(n) for n in raw_num_envs]
+            if isinstance(raw_num_envs, list)
+            else int(raw_num_envs)
+        )
         server = EnvServer.from_manifest(
             manifest,
-            num_envs=int(spec["num_envs"]),
-            num_slots=int(spec["num_slots"]),
+            num_envs=num_envs,
             host=str(spec["host"]),
             port=int(spec["port"]),
             sandbox=sandbox,
@@ -283,7 +270,7 @@ def _run_subprocess_server(spec_path: Path) -> int:
                 {
                     "url": server.url,
                     "pid": os.getpid(),
-                    "slots": server.slot_descriptors(),
+                    "envs": server.env_descriptors(),
                     "methods": sorted(server.allowed_methods),
                     "meta": dict(server.meta),
                 },
@@ -291,7 +278,7 @@ def _run_subprocess_server(spec_path: Path) -> int:
         if spec.get("announce_banner"):
             sys.stdout.write(
                 f"Serving env={server.name} (num_envs={server.num_envs}, "
-                f"num_slots={server.num_slots}, warm={server.warm_count}) "
+                f"instances={len(server)}, warm={server.warm_count}) "
                 f"at {server.url}\n"
             )
             sys.stdout.flush()

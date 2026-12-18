@@ -14,11 +14,13 @@
 
 import os
 import sys
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
 import torch
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.isaaclab.isaaclab_env import IsaaclabBaseEnv
 from rlinf.utils.logging import get_logger
 
@@ -27,7 +29,7 @@ class PolarisEnv(IsaaclabBaseEnv):
     """RLinf wrapper for PolaRiS environments.
 
     The wrapper:
-    - Launches PolaRiS inside a subprocess via ``SubProcIsaacLabEnv``.
+    - Launches PolaRiS inside a subprocess via ``ProcessEnvGroup``.
     - Exposes the canonical RLinf observation dict (``main_images``,
       ``wrist_images``, ``states``, ``task_descriptions``).
     - Supports ``chunk_step``, metrics tracking, auto-reset and
@@ -63,12 +65,12 @@ class PolarisEnv(IsaaclabBaseEnv):
         """Return a factory that creates the PolaRiS env inside a subprocess.
 
         The factory is pickled and shipped to a child process by
-        ``SubProcIsaacLabEnv``.  It must:
+        ``ProcessEnvGroup``.  It must:
         1. Start the Isaac Sim ``AppLauncher``.
         2. Create a ``ManagerBasedRLSplatEnv`` wrapped inside a thin
            ``InnerPolarisEnv`` adapter that translates the standard
            ``reset(seed, env_ids)`` / ``step(actions)`` protocol used by
-           ``SubProcIsaacLabEnv._torch_worker`` into PolaRiS-specific calls.
+           ``IsaaclabBaseEnv`` into PolaRiS-specific calls.
         3. Return ``(inner_env, sim_app)``.
         """
         cfg = self.cfg
@@ -139,8 +141,8 @@ class PolarisEnv(IsaaclabBaseEnv):
 
             class _InnerPolarisEnv:
                 """Adapts PolaRiS's custom API to the protocol expected by
-                ``SubProcIsaacLabEnv._torch_worker`` (``reset`` / ``step`` /
-                ``close`` / ``device``)."""
+                ``IsaaclabBaseEnv`` (``reset`` / ``step`` / ``close`` /
+                ``device``)."""
 
                 def __init__(self, open_loop_horizon=None):
                     self.env = real_env
@@ -346,3 +348,24 @@ class PolarisEnv(IsaaclabBaseEnv):
     @property
     def total_num_group_envs(self):
         return self.num_envs // self.cfg.group_size
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Adapt policy action chunks for Polaris environments."""
+        from rlinf.config import SupportedModel
+
+        raw = context.to_numpy(raw_chunk_actions)
+        chunk_actions = torch.from_numpy(raw) if isinstance(raw, np.ndarray) else raw
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = torch.sign(chunk_actions[..., -1]) * -1.0
+        elif context.is_openpi:
+            chunk_actions[..., -1] = torch.where(
+                chunk_actions[..., -1] > 0.5,
+                torch.ones_like(chunk_actions[..., -1]),
+                torch.zeros_like(chunk_actions[..., -1]),
+            )
+        return chunk_actions

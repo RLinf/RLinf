@@ -515,7 +515,7 @@ class EnvCLI:
                 async with server:
                     stream.write(
                         f"Serving env={server.name} (num_envs={server.num_envs}, "
-                        f"num_slots={server.num_slots}, warm={server.warm_count}) "
+                        f"instances={len(server)}, warm={server.warm_count}) "
                         f"at {server.url}\n"
                     )
                     stream.flush()

@@ -29,8 +29,7 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
+from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
@@ -1528,33 +1527,29 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     if only_eval:
         return
 
-    # RoboTwin skips intermediate renders unless the config turns them back on.
-    # LIBERO and Behavior render every step unless the config skips them.
-    skip_intermediate_renders_default = {
-        SupportedEnvType.ROBOTWIN: True,
-        SupportedEnvType.LIBERO: False,
-        SupportedEnvType.BEHAVIOR: False,
-    }
     from rlinf.envs import EnvRegistry
 
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
     env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = EnvRegistry.resolve_supported_env_type(
-            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        manifest = _get_env_manifest(
+            EnvRegistry,
+            train_env.env_type,
+            env_dir=train_env.get("dir", None) or env_dir,
         )
-        if env_type is None or env_type not in skip_intermediate_renders_default:
+        policy = EnvRegistry.get_config_policy(manifest.name)
+        if policy.skip_intermediate_renders_default is None:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
                 "skip_intermediate_renders",
-                skip_intermediate_renders_default[env_type],
+                policy.skip_intermediate_renders_default,
             )
         )
         assert not skip_intermediate_renders, (
             "algorithm.dagger.online_lerobot.enabled requires "
             f"{path}.skip_intermediate_renders=False for env_type "
-            f"{env_type.value!r}. Skipped intermediate renders drop the "
+            f"{manifest.name!r}. Skipped intermediate renders drop the "
             "observation for each action."
         )
 
@@ -2843,8 +2838,6 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
-    for rank in range(env_world_size):
-        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"
@@ -2860,10 +2853,6 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
-        terminal_offload_envs = {
-            SupportedEnvType.ROBODOJO,
-            SupportedEnvType.ROBOLAB,
-        }
         from rlinf.envs import EnvRegistry
 
         env_root_dir = cfg.env.get("dir", None) or ".rlinf"
@@ -2877,47 +2866,28 @@ def validate_embodied_cfg(cfg):
             if cfg.env.get("eval", None) is not None
             else None
         )
+        policy_setup = model_cfg.get("policy_setup", None)
         for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
+            is_eval_env = env_path.startswith("env.eval")
+            mode_dir = eval_mode_dir if is_eval_env else train_mode_dir
+            manifest = _get_env_manifest(
+                EnvRegistry,
                 env_cfg.env_type,
                 env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
             )
-            if env_type in terminal_offload_envs:
+            policy = EnvRegistry.get_config_policy(manifest.name)
+            if not policy.supports_offload:
                 assert not env_cfg.get("enable_offload", False), (
-                    f"{env_path}.enable_offload must be false for {env_type.value}; "
-                    "its Isaac simulator lifecycle does not support suspend/resume."
+                    f"{env_path}.enable_offload must be false for {manifest.name}; "
+                    "its simulator lifecycle does not support suspend/resume."
                 )
-        for env_cfg in eval_env_cfgs.values():
-            eval_env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
-            )
-            if eval_env_type == SupportedEnvType.MANISKILL:
-                with open_dict(env_cfg):
-                    env_cfg._reconfigure_on_full_reset = (
-                        env_cfg.use_fixed_reset_state_ids
-                    )
-
-        env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
-        for env_path, env_cfg in env_cfgs.items():
-            mode_dir = (
-                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
-            )
-            env_type = EnvRegistry.resolve_supported_env_type(
-                env_cfg.env_type,
-                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
-            )
-            if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = resolve_robot_control_mode(
-                    model_cfg.policy_setup
-                )
-            elif env_type == SupportedEnvType.BEHAVIOR:
-                assert env_cfg.base_config_name == "r1pro_behavior", (
-                    f"Only r1pro_behavior is supported for omnigibson, got "
-                    f"{env_path}.base_config_name={env_cfg.base_config_name!r}"
+            if policy.validate is not None:
+                policy.validate(
+                    env_cfg,
+                    env_path=env_path,
+                    mode="eval" if is_eval_env else "train",
+                    policy_setup=policy_setup,
+                    strict=True,
                 )
 
     if model_type == SupportedModel.SUPERMIMIC:
@@ -3023,6 +2993,7 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
         else:
             blocks.append((f"env.{mode}", sub))
     for path, block in blocks:
+        EnvLayout._reject_removed_interpreter(block, path)
         resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
@@ -3105,35 +3076,32 @@ def resolve_robot_control_mode(robot: str) -> str:
         raise NotImplementedError(f"Robot {robot} not supported")
 
 
+def _get_env_manifest(env_registry: Any, env_type: Any, *, env_dir: Any = None) -> Any:
+    try:
+        return env_registry.get(env_type, env_dir=env_dir)
+    except KeyError as exc:
+        raise ValueError(
+            f"{env_type!r} is not a registered environment in EnvRegistry."
+        ) from exc
+
+
 def resolve_embodied_env_defaults(
     env_type: str,
     env_cfg: dict[str, Any],
     full_cfg: dict[str, Any],
     *,
     mode: str = "train",
+    env_dir: Any = None,
 ) -> None:
     """Fill derived embodied env defaults from a full training YAML dict."""
+    from rlinf.envs import EnvRegistry
+
     try:
-        resolved_type = SupportedEnvType(env_type)
-    except ValueError:
+        manifest = EnvRegistry.get(env_type, env_dir=env_dir)
+    except KeyError:
         return
-    if resolved_type == SupportedEnvType.BEHAVIOR:
-        base_name = env_cfg.get("base_config_name")
-        if base_name is not None and base_name != "r1pro_behavior":
-            raise ValueError(
-                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
-            )
-        return
-    if resolved_type != SupportedEnvType.MANISKILL:
-        return
-    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
-        env_cfg.setdefault(
-            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
-        )
-    init_params = env_cfg.get("init_params")
-    if not isinstance(init_params, dict):
-        return
-    if init_params.get("control_mode") not in (None, "None", ""):
+    policy = EnvRegistry.get_config_policy(manifest.name)
+    if policy.validate is None:
         return
     policy_setup = None
     for section in ("actor", "rollout"):
@@ -3141,10 +3109,13 @@ def resolve_embodied_env_defaults(
         if isinstance(model_block, dict) and model_block.get("policy_setup"):
             policy_setup = str(model_block["policy_setup"])
             break
-    if not policy_setup:
-        init_params["control_mode"] = None
-        return
-    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
+    policy.validate(
+        env_cfg,
+        env_path=f"env.{mode}",
+        mode=mode,
+        policy_setup=policy_setup,
+        strict=False,
+    )
 
 
 def validate_openpi_art_cfg(cfg: DictConfig) -> None:

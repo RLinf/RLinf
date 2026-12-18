@@ -13,9 +13,6 @@
 # limitations under the License.
 
 
-import torch
-
-
 def allow_pci_render_backend() -> None:
     """Let ManiSkill accept a full ``pci:<domain>:<bus>:<slot>.<func>`` render backend.
 
@@ -44,19 +41,6 @@ def allow_pci_render_backend() -> None:
 
     parse_backend_device_id._rlinf_pci_patched = True
     backend.parse_backend_device_id = parse_backend_device_id
-
-
-def recursive_to_own(obj):
-    if isinstance(obj, torch.Tensor):
-        return obj.clone() if obj.is_shared() else obj
-    elif isinstance(obj, list):
-        return [recursive_to_own(elem) for elem in obj]
-    elif isinstance(obj, tuple):
-        return tuple(recursive_to_own(elem) for elem in obj)
-    elif isinstance(obj, dict):
-        return {k: recursive_to_own(v) for k, v in obj.items()}
-    else:
-        return obj
 
 
 def get_batch_rng_state(batched_rng):

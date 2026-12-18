@@ -3457,12 +3457,14 @@ def test_every_shipped_config_names_a_registered_task():
     assert unknown == []
 
 
-def test_the_retired_env_type_still_resolves_and_warns():
-    from rlinf.envs import SupportedEnvType
+def test_real_env_is_registered_as_physical_and_retired_alias_rejected():
+    from rlinf.envs import EnvRegistry
 
-    assert SupportedEnvType("real") is SupportedEnvType.REAL
-    with pytest.warns(DeprecationWarning, match="'realworld' is retired"):
-        assert SupportedEnvType("realworld") is SupportedEnvType.REAL
+    manifest = EnvRegistry.get("real")
+    assert manifest.name == "real"
+    assert manifest.physical is True
+    with pytest.raises(KeyError):
+        EnvRegistry.get("realworld")
 
 
 def test_no_worker_compares_the_env_type_to_a_bare_string():

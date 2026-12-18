@@ -12,25 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight base contracts for single-instance and vectorized environments."""
+"""Lightweight base contracts, enums, and action context for RLinf environments."""
 
 from __future__ import annotations
 
-import importlib
-import logging
-import os
-import threading
-import types
-import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
 
-_logger = logging.getLogger(__name__)
-_LOCAL_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
-_LOCAL_EXT_LOCK = threading.RLock()
+
+class EnvMode(str, Enum):
+    """Execution mode of an environment hosted by :class:`EnvServer`."""
+
+    VECTOR = "vector"
+    SESSION = "session"
 
 
 class EnvPhase(str, Enum):
@@ -40,6 +37,83 @@ class EnvPhase(str, Enum):
     ACTOR_UPDATE = "actor_update"
     EVAL = "eval"
     IDLE = "idle"
+
+
+EnvConfigValidator = Callable[..., None]
+
+
+@dataclass(frozen=True)
+class EnvConfigPolicy:
+    """Embodied training-config rules for a registered environment.
+
+    Kept separate from :class:`EnvManifest` so install/runtime manifests stay
+    minimal and free of embodied-training hooks.
+    """
+
+    supports_offload: bool = True
+    skip_intermediate_renders_default: bool | None = None
+    validate: EnvConfigValidator | None = None
+
+
+@dataclass(frozen=True)
+class ActionContext:
+    """Policy metadata passed when adapting raw policy action chunks for an env."""
+
+    model_type: str
+    num_action_chunks: int
+    action_dim: int
+    action_scale: float = 1.0
+    policy: str | None = None
+    wm_env_type: str | None = None
+    env_cfg: Any = None
+
+    @property
+    def is_openpi(self) -> bool:
+        """Whether ``model_type`` is an OpenPI policy."""
+        return str(self.model_type) == "openpi"
+
+    @staticmethod
+    def to_numpy(raw_chunk_actions: Any) -> Any:
+        """Convert CPU/GPU PyTorch tensors (including bfloat16) to contiguous NumPy arrays."""
+        import sys
+
+        if "torch" in sys.modules:
+            torch = sys.modules["torch"]
+            if isinstance(raw_chunk_actions, torch.Tensor):
+                tensor = raw_chunk_actions.detach().cpu().contiguous()
+                if tensor.dtype == torch.bfloat16:
+                    tensor = tensor.float()
+                return tensor.numpy()
+        return raw_chunk_actions
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize transportable action metadata to a plain dictionary."""
+        return {
+            "model_type": str(self.model_type),
+            "num_action_chunks": int(self.num_action_chunks),
+            "action_dim": int(self.action_dim),
+            "action_scale": float(self.action_scale),
+            "policy": self.policy,
+            "wm_env_type": self.wm_env_type,
+        }
+
+    @classmethod
+    def from_dict(
+        cls,
+        data: Mapping[str, Any],
+        *,
+        env_cfg: Any = None,
+    ) -> ActionContext:
+        """Construct an :class:`ActionContext` from a serialized dictionary."""
+        return cls(
+            model_type=str(data["model_type"]),
+            num_action_chunks=int(data["num_action_chunks"]),
+            action_dim=int(data["action_dim"]),
+            action_scale=float(data.get("action_scale", 1.0)),
+            policy=data.get("policy"),
+            wm_env_type=data.get("wm_env_type"),
+            env_cfg=env_cfg,
+        )
 
 
 @dataclass(frozen=True)
@@ -58,49 +132,6 @@ class ShardConfig:
             raise ValueError(
                 f"Expected total_num_processes > 0, got {self.total_num_processes}."
             )
-
-
-def load_env_extension_modules(log: logging.Logger | None = None) -> None:
-    """Load ``RLINF_EXT_MODULE`` once per process without requiring ``torch`` or ``ray``.
-
-    When ``rlinf.scheduler.cluster.utils`` is importable, delegates to its shared
-    loader so ``register()`` runs at most once per process across worker init,
-    config validation, :class:`EnvRegistry`, and :class:`SandboxRegistry`.
-    """
-    ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
-    if not ext_spec:
-        return
-
-    active_log = log or _logger
-    try:
-        from rlinf.scheduler.cluster.utils import load_user_extension_module
-    except ImportError:
-        load_user_extension_module = None
-
-    if load_user_extension_module is not None:
-        load_user_extension_module(logger=active_log)
-        return
-
-    module_names = [m.strip() for m in ext_spec.split(",") if m.strip()]
-    with _LOCAL_EXT_LOCK:
-        for mod_name in module_names:
-            mod: types.ModuleType | None = None
-            try:
-                mod = importlib.import_module(mod_name)
-                if mod in _LOCAL_EXT_MODULES:
-                    continue
-                _LOCAL_EXT_MODULES.add(mod)
-                register_fn = getattr(mod, "register", None)
-                if callable(register_fn):
-                    register_fn()
-            except ImportError as exc:
-                active_log.warning(
-                    "Failed to import extension module %r: %s", mod_name, exc
-                )
-            except Exception:
-                if mod is not None:
-                    _LOCAL_EXT_MODULES.discard(mod)
-                raise
 
 
 @dataclass(frozen=True)
@@ -152,6 +183,10 @@ class Env(ABC):
     def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         """Advance one step and return ``(obs, reward, terminated, truncated, info)``."""
 
+    def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
+        """Adapt raw policy action chunks into this environment's action format."""
+        return context.to_numpy(raw_chunk_actions)
+
     def hold(self) -> None:
         """Move a physical environment into a safe holding state on abort or fault."""
         if self.physical:
@@ -161,30 +196,3 @@ class Env(ABC):
 
     def close(self) -> None:
         """Release any resources owned by this environment instance."""
-
-
-class VectorEnv(ABC):
-    """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
-
-    num_envs: int
-
-    @abstractmethod
-    def reset(
-        self,
-        *,
-        seed: int | None = None,
-        options: dict[str, Any] | None = None,
-        env_ids: Any = None,
-    ) -> tuple[Any, dict[str, Any]]:
-        """Reset all environments (or ``env_ids``) and return ``(obs, info)``."""
-
-    @abstractmethod
-    def step(self, actions: Any) -> Any:
-        """Step the vector of environments with ``actions``."""
-
-    def chunk_step(self, chunk_actions: Any) -> Any:
-        """Step an action chunk; subclasses with chunk semantics override this."""
-        return self.step(chunk_actions)
-
-    def close(self) -> None:
-        """Release simulator resources idempotently."""

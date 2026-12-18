@@ -59,6 +59,7 @@ from .spec import ConnectionOptions, ConnectionSpec
 
 if TYPE_CHECKING:
     from ..worker import WorkerAddress
+    from .local import LocalConnection
     from .rendezvous import ClusterRendezvous
 
 
@@ -538,6 +539,19 @@ class Connection:
             )
         elif self._spec is not None:
             self._bind_spec_and_transport(self._spec)
+
+    @classmethod
+    def pair(cls) -> tuple[LocalConnection, LocalConnection]:
+        """Create a lightweight same-host peer connection pair for child processes.
+
+        Returns:
+            Tuple ``(parent_conn, child_conn)`` of connected
+            :class:`LocalConnection` endpoints backed by a Unix domain socket
+            pair, POSIX shared memory, and accelerator IPC handles.
+        """
+        from .local import LocalConnection
+
+        return LocalConnection.pair()
 
     @classmethod
     def from_rendezvous(

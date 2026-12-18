@@ -12,19 +12,22 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import copy
-from typing import Optional, Union
+import functools
+from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from rlinf.envs.env import ActionContext
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.robocasa.utils import (
     OBS_KEY_CAMERA_NAME_MAPPING,
     OBS_KEY_ROBOCASA_IMAGE_MAPPING,
+    RobocasaWorkerEnv,
     get_image_space,
 )
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     to_tensor,
@@ -121,8 +124,10 @@ class RobocasaEnv(gym.Env):
         # Create environment factory functions for subprocess isolation
         env_fns = self.get_env_fns()
 
-        # Use subprocess vector environment to avoid OpenGL context sharing
-        self.env = RobocasaSubprocEnv(env_fns)
+        # Use subprocess isolation to avoid OpenGL context sharing
+        self.env = ProcessEnvGroup(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns]
+        )
 
     def get_env_fns(self):
         """Create environment factory functions for each parallel environment."""
@@ -134,6 +139,7 @@ class RobocasaEnv(gym.Env):
             env_seed = self.env_seeds[env_id]
 
             # Convert OmegaConf configs to standard Python types
+            camera_names = list(self.camera_names)
             camera_widths = self.cfg.init_params.camera_widths
             camera_heights = self.cfg.init_params.camera_heights
             robot_name = self.cfg.robot_name
@@ -141,11 +147,13 @@ class RobocasaEnv(gym.Env):
             def env_fn(
                 task=task_name,
                 seed=env_seed,
+                cameras=camera_names,
                 width=camera_widths,
                 height=camera_heights,
                 robot=robot_name,
             ):
                 """Factory function to create a robosuite environment in subprocess."""
+                import robocasa  # noqa: F401 Robocasa must be imported to register envs
                 import robosuite
                 from robosuite.controllers import load_composite_controller_config
 
@@ -158,7 +166,7 @@ class RobocasaEnv(gym.Env):
                     env_name=task,
                     robots=robot,
                     controller_configs=controller_config,
-                    camera_names=self.camera_names,
+                    camera_names=cameras,
                     camera_widths=width,
                     camera_heights=height,
                     has_renderer=False,
@@ -351,9 +359,9 @@ class RobocasaEnv(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        # Reset using vectorized environment (subprocess isolation avoids OpenGL issues)
-        # Use libero's SubprocVectorEnv reset interface
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         obs = self._wrap_obs(raw_obs, info_list)
         self._reset_metrics(env_idx)
@@ -383,9 +391,10 @@ class RobocasaEnv(gym.Env):
 
         self._elapsed_steps += 1
 
-        # Use vectorized environment step (subprocess isolation avoids OpenGL issues)
         # Robosuite returns 4 values: (obs, reward, done, info)
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         infos = list_of_dict_to_dict_of_list(info_lists)
 
         # Extract success from infos
@@ -498,3 +507,82 @@ class RobocasaEnv(gym.Env):
         """Close all environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Prepare actions for RoboCasa and RoboCasa365 mobile-manipulation envs."""
+        from collections.abc import Mapping
+
+        from rlinf.envs.sim.robocasa.utils import (
+            ROBOCASA_ALL_ACTION_DIM,
+            ROBOCASA_DEFAULT_ACTION,
+            get_action_ids,
+            get_action_space,
+        )
+
+        raw = context.to_numpy(raw_chunk_actions)
+        action_space_cfg: dict[str, Any] = {}
+        if isinstance(context.env_cfg, Mapping):
+            raw_action_space = context.env_cfg.get("action_space")
+            if isinstance(raw_action_space, Mapping):
+                action_space_cfg = dict(raw_action_space.items())
+
+        if action_space_cfg:
+            env_action_dim = action_space_cfg.get("env_action_dim", context.action_dim)
+            openpi_valid_action_slice = action_space_cfg.get(
+                "openpi_valid_action_slice", [0, env_action_dim]
+            )
+            disable_base_control = action_space_cfg.get("disable_base_control", False)
+            base_mode_index = action_space_cfg.get(
+                "base_mode_index", env_action_dim - 1
+            )
+            binarize_gripper_control = action_space_cfg.get(
+                "binarize_gripper_control", True
+            )
+
+            if context.is_openpi:
+                start_idx, end_idx = openpi_valid_action_slice
+                actions_env = raw[..., start_idx:end_idx].copy().astype(np.float32)
+                if actions_env.shape[-1] != env_action_dim:
+                    raise ValueError(
+                        f"RoboCasa365 OpenPI expects {env_action_dim}D action, "
+                        f"but got {actions_env.shape[-1]}D from slice "
+                        f"{openpi_valid_action_slice}. raw shape={raw.shape}"
+                    )
+                if binarize_gripper_control and env_action_dim >= 12:
+                    actions_env[..., 6] = np.where(actions_env[..., 6] < 0.5, -1.0, 1.0)
+                    actions_env[..., 11] = np.where(
+                        actions_env[..., 11] < 0.5, -1.0, 1.0
+                    )
+                if disable_base_control and env_action_dim >= 12:
+                    actions_env[..., 7:10] = 0.0
+                    actions_env[..., 10] = 0.0
+                    if 0 <= base_mode_index < env_action_dim:
+                        actions_env[..., base_mode_index] = -1.0
+                return actions_env
+
+            chunk_actions = raw[..., :env_action_dim].copy()
+            if disable_base_control and env_action_dim >= 12:
+                chunk_actions[..., 7:10] = 0.0
+                chunk_actions[..., 10] = 0.0
+                if 0 <= base_mode_index < env_action_dim:
+                    chunk_actions[..., base_mode_index] = -1.0
+            return chunk_actions
+
+        assert context.action_dim <= ROBOCASA_ALL_ACTION_DIM, (
+            f"Requested action_dim ({context.action_dim}) exceeds max dimension "
+            f"({ROBOCASA_ALL_ACTION_DIM})."
+        )
+        valid_chunk_actions = raw[..., : context.action_dim]
+        chunk_actions = np.full(
+            shape=valid_chunk_actions.shape[:-1] + (ROBOCASA_ALL_ACTION_DIM,),
+            fill_value=ROBOCASA_DEFAULT_ACTION,
+            dtype=valid_chunk_actions.dtype,
+        )
+        all_action_ids = get_action_ids(get_action_space(context.policy))
+        assert len(all_action_ids) == context.action_dim, (
+            f"Mismatch between action_space ids length ({len(all_action_ids)}) and "
+            f"provided action_dim ({context.action_dim})."
+        )
+        chunk_actions[..., all_action_ids] = valid_chunk_actions
+        return chunk_actions

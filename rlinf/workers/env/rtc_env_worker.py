@@ -33,9 +33,9 @@ from rlinf.data.schema.embodied_types import (
     RTCActionResponse,
     RTCRequest,
 )
-from rlinf.envs import SupportedEnvType
-from rlinf.envs.action_utils import prepare_actions
+from rlinf.envs import ActionContext, SyncEnvClient
 from rlinf.envs.layout import EnvLayout
+from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
 from rlinf.workers.env.env_worker import EnvWorker
 
@@ -88,10 +88,7 @@ class RTCEnvWorker(EnvWorker):
         inject_delay_ms = float(rtc_cfg.get("inject_delay_ms", 0.0))
         fixed_delay_steps = int(rtc_cfg.get("fixed_delay_steps", 0))
 
-        if (
-            EnvRegistry.resolve_supported_env_type(env_type, env_dir=env_dir)
-            is SupportedEnvType.REAL
-        ):
+        if EnvRegistry.get(env_type, env_dir=env_dir).physical:
             assert chunk_pause_seconds == 0.0, (
                 f"RTC real-world evaluation: chunk_pause_seconds must be 0.0 "
                 f"(real robot has real execution time), got {chunk_pause_seconds}."
@@ -225,22 +222,24 @@ class RTCEnvWorker(EnvWorker):
 
     def _prepare_rtc_actions(self, rtc_response: RTCActionResponse):
         """Prepare and optionally rewrite gripper actions from an RTC response."""
-        chunk_actions = prepare_actions(
-            raw_chunk_actions=rtc_response.actions,
-            env_type=self.eval_assignment.cfg.env_type,
-            model_type=self.model_cfg.model_type,
-            num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self.model_cfg.action_dim,
+        ctx = ActionContext(
+            model_type=str(self.model_cfg.model_type),
+            num_action_chunks=int(self.model_cfg.num_action_chunks),
+            action_dim=int(self.model_cfg.action_dim),
             policy=self.model_cfg.get("policy_setup", None),
             wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
             env_cfg=self.eval_assignment.cfg,
-            env_dir=(
-                self.eval_assignment.cfg.get("dir", None)
-                or self.cfg.env.eval.get("dir", None)
-                or self.cfg.env.get("dir", None)
-                or ".rlinf"
-            ),
         )
+        env = self.eval_env_list[0]
+        if isinstance(env, SyncEnvClient):
+            chunk_actions = env.prepare_actions(rtc_response.actions, ctx)
+        else:
+            prepare_fn = get_env_attr(env, "prepare_actions")
+            chunk_actions = (
+                prepare_fn(rtc_response.actions, ctx)
+                if callable(prepare_fn)
+                else ActionContext.to_numpy(rtc_response.actions)
+            )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 
     def evaluate(self, input_channel: Channel, rollout_channel: Channel):

@@ -28,12 +28,23 @@ import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Literal, TypeVar
+from typing import Any, ClassVar, TypeVar
 
 from ..install.manifest import EnvManifest, ResourceSpec
 
-IsolationLevel = Literal["none", "os", "container", "vm", "remote"]
+
+class IsolationLevel(str, Enum):
+    """OS/container/VM isolation tier reported by a :class:`Sandbox`."""
+
+    NONE = "none"
+    OS = "os"
+    CONTAINER = "container"
+    VM = "vm"
+    REMOTE = "remote"
+
+
 _SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 
 
@@ -49,6 +60,10 @@ class SandboxCapabilities:
     supports_vectorized: bool = False
     available: bool = True
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.isolation, IsolationLevel):
+            object.__setattr__(self, "isolation", IsolationLevel(self.isolation))
 
 
 @dataclass(frozen=True)
@@ -401,6 +416,11 @@ class Sandbox(ABC):
         """Whether this instance has started."""
         return self._started
 
+    @property
+    def is_alive(self) -> bool:
+        """Whether this instance is currently running."""
+        return self._alive
+
     def _require_alive(self) -> None:
         if not self._alive:
             raise RuntimeError(
@@ -590,6 +610,9 @@ class Sandbox(ABC):
         )
 
 
+_LocalWorkspaceSelfT = TypeVar("_LocalWorkspaceSelfT", bound="LocalWorkspaceSandbox")
+
+
 class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
 
@@ -597,6 +620,23 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         super().__init__(**kwargs)
         self._runtime_env: dict[str, str] = {}
         self._owns_workdir: bool = False
+
+    async def start(
+        self: _LocalWorkspaceSelfT,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> _LocalWorkspaceSelfT:
+        """Initialize the local workspace directory and mark the sandbox running."""
+        self._require_unstarted()
+        resolved = self._resolve_lease(manifest, lease)
+        workdir = self._init_local_workspace(resolved)
+        self._runtime_env = self.build_minimal_sandbox_env(
+            home_dir=str(workdir),
+            manifest_env=manifest.env_vars if manifest is not None else None,
+            sandbox_env=self.env_vars,
+            lease_env=resolved.env_vars,
+        )
+        return self
 
     def _init_local_workspace(self, lease: LeaseSpec) -> Path:
         workdir = self.create_workspace(
@@ -611,6 +651,33 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._started = True
         self._alive = True
         return workdir
+
+    async def exec(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_s: float = 30.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        self._require_alive()
+        assert self.workdir is not None
+        argv = (
+            ["/bin/sh", "-c", command]
+            if isinstance(command, str)
+            else [str(arg) for arg in command]
+        )
+        run_cwd = (
+            CoWWorkspaceMixin.resolve_safe_path(self.workdir, cwd)
+            if cwd is not None
+            else self.workdir
+        )
+        merged_env = dict(self._runtime_env)
+        if env:
+            merged_env.update(env)
+        return await self.run_subprocess_exec(
+            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
+        )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
         self._require_alive()

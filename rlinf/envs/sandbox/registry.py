@@ -20,13 +20,15 @@ import importlib.metadata
 import logging
 import threading
 from collections.abc import Callable, Mapping
-from typing import Any, ClassVar
+from typing import Any, ClassVar, TypeVar, overload
 
-from ..env import load_env_extension_modules
+from rlinf.utils.ext_module import load_user_extension_module
+
 from ..install.manifest import EnvManifest
 from .base import Sandbox, SandboxCapabilities
 
 logger = logging.getLogger(__name__)
+_SandboxClsT = TypeVar("_SandboxClsT", bound=type[Sandbox])
 
 
 class SandboxRegistry:
@@ -39,15 +41,31 @@ class SandboxRegistry:
     _BUILTINS_LOADED: ClassVar[bool] = False
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
 
+    @overload
     @classmethod
     def register(
         cls,
         name: str,
-        sandbox_cls: type[Sandbox] | None = None,
-    ) -> Callable[[type[Sandbox]], type[Sandbox]] | type[Sandbox]:
+        sandbox_cls: None = None,
+    ) -> Callable[[_SandboxClsT], _SandboxClsT]: ...
+
+    @overload
+    @classmethod
+    def register(
+        cls,
+        name: str,
+        sandbox_cls: _SandboxClsT,
+    ) -> _SandboxClsT: ...
+
+    @classmethod
+    def register(
+        cls,
+        name: str,
+        sandbox_cls: _SandboxClsT | None = None,
+    ) -> Callable[[_SandboxClsT], _SandboxClsT] | _SandboxClsT:
         """Register a :class:`Sandbox` subclass under ``name`` (decorator or direct call)."""
 
-        def _apply(target: type[Sandbox]) -> type[Sandbox]:
+        def _apply(target: _SandboxClsT) -> _SandboxClsT:
             if not isinstance(target, type) or not issubclass(target, Sandbox):
                 raise TypeError(
                     f"Expected a Sandbox subclass for {name!r}, got {target!r}."
@@ -90,7 +108,7 @@ class SandboxRegistry:
                         )
                 cls._ENTRY_POINTS_LOADED = True
 
-        load_env_extension_modules(logger)
+        load_user_extension_module(logger)
 
     @classmethod
     def get(cls, name: str) -> type[Sandbox]:

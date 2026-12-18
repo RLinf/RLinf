@@ -23,6 +23,7 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.genesis.tasks import get_task_cls
 
 # Number of physics steps executed during reset so the scene can settle.
@@ -504,3 +505,22 @@ class GenesisEnv(gym.Env):
 
         if hasattr(self, "task"):
             self.task = None
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> torch.Tensor:
+        """Adapt policy action chunks for Genesis environments."""
+        from rlinf.config import SupportedModel
+
+        raw = context.to_numpy(raw_chunk_actions)
+        chunk_actions = (
+            torch.from_numpy(raw).float()
+            if isinstance(raw, np.ndarray)
+            else raw.clone().float()
+        )
+        if SupportedModel(context.model_type) in (
+            SupportedModel.OPENVLA,
+            SupportedModel.OPENVLA_OFT,
+        ):
+            chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
+            chunk_actions[..., -1] = torch.sign(chunk_actions[..., -1]) * -1.0
+        return chunk_actions

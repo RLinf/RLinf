@@ -1,7 +1,99 @@
 Env Interface
 =============
 
-Use these environment APIs when launching simulator or real-world environment workers, resolving an environment class from ``env_type``, or implementing custom embodied tasks. To integrate a new simulator, see :doc:`../../extending/new_env`.
+Look up RLinf's environment base classes, serving runtime, environment registry, sandbox interface, distributed environment worker, and real-world environment wrapper. To add a new environment, see :doc:`../../extending/new_env`; to add a custom sandbox backend, see :doc:`../../extending/new_sandbox`.
+
+Environment Contracts
+---------------------
+
+.. autoclass:: rlinf.envs.env.Env
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EnvMode
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.ActionContext
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EnvConfigPolicy
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.env.EvalResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.VectorEnv
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.vector_env.BatchVectorEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+Environment Serving
+-------------------
+
+.. autoclass:: rlinf.envs.serving.server.EnvServer
+   :members: from_name, from_yaml, from_manifest, start, close, client, num_envs, env_sizes
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.client.EnvClient
+   :members: launch, connect, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
+   :members:
+   :member-order: bysource
+
+Environment Registry
+--------------------
+
+.. autoclass:: rlinf.envs.registry.EnvRegistry
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.install.manifest.EnvManifest
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.install.manifest.LazyEnvLoader
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.registry.register_env
+
+Sandbox Interface
+-----------------
+
+.. autoclass:: rlinf.envs.sandbox.base.Sandbox
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.IsolationLevel
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.ExecResult
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.registry.SandboxRegistry
+   :members:
+   :member-order: bysource
 
 EnvWorker
 ---------
@@ -10,16 +102,6 @@ EnvWorker
    :show-inheritance:
    :members:
    :member-order: bysource
-
-Environment Factory
--------------------
-
-.. autoclass:: rlinf.envs.SupportedEnvType
-   :members:
-   :undoc-members:
-   :member-order: bysource
-
-.. autofunction:: rlinf.envs.get_env_cls
 
 RealWorldEnv
 ------------

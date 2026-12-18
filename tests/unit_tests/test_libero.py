@@ -114,10 +114,27 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
         "robot0_gripper_qpos": np.zeros(2),
     }
     env.current_raw_obs = [raw_obs.copy(), raw_obs.copy()]
+    from rlinf.envs.sandbox.process import ProcessEnvGroup
+
+    class _StubLiberoWorker:
+        def seed(self, _seed):
+            return [_seed]
+
+        def reset(self):
+            return raw_obs
+
+        def set_init_state(self, _state):
+            return raw_obs
+
+        def step(self, _action):
+            return raw_obs, 0.0, False, {}
+
+        def reset_memory_progress(self):
+            return None
+
     env.task_suite = Mock()
     env.task_suite.get_task_init_states.return_value = [np.zeros(1), np.zeros(1)]
-    env.env = Mock()
-    env.env.step.return_value = ([raw_obs], [0.0], [False], [{}])
+    env.env = ProcessEnvGroup([_StubLiberoWorker, _StubLiberoWorker], in_process=True)
 
     before = env._get_history_obs()
     obs, _ = env.reset(env_idx=[0], reset_state_ids=[0])
@@ -250,13 +267,19 @@ class OffScreenRenderEnv(gym.Env):
         # Like LIBERO, restoring dynamic state leaves fixture poses alone.
         self.dynamic_state = np.array(state, copy=True)
         return self.dynamic_state.copy()
+
+    def get_sim_state(self):
+        return {
+            "reset_seed": self.reset_seed,
+            "fixture_pos": self.fixture_pos.copy(),
+            "dynamic_state": self.dynamic_state.copy(),
+        }
 """
     )
     module_names = (
         "libero",
         "rlinf.envs.sim.libero.libero_env",
         "rlinf.envs.sim.libero.utils",
-        "rlinf.envs.sim.libero.venv",
     )
     original_modules = set(sys.modules)
     with pytest.MonkeyPatch.context() as patch:
@@ -298,20 +321,22 @@ def test_art_grouped_reset_matches_static_fixtures(libero_reset_env):
     env.is_eval = False
     env._reconfigure(np.zeros(4, dtype=int), np.arange(4))
 
-    assert env.env.get_env_attr("reset_seed") == [168, 168, 170, 170]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [168, 168, 170, 170]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     np.testing.assert_array_equal(fixtures[0], fixtures[1])
     np.testing.assert_array_equal(fixtures[2], fixtures[3])
     assert not np.array_equal(fixtures[0], fixtures[2])
-    for state in env.env.get_env_attr("dynamic_state"):
+    for state in [s["dynamic_state"] for s in sim_states]:
         np.testing.assert_array_equal(state, [0, 1])
 
     # Partial/reordered resets retain absolute environment group membership.
     env._reconfigure(np.array([1, 1]), np.array([3, 2]))
-    assert env.env.get_env_attr("reset_seed") == [84, 84, 86, 86]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [84, 84, 86, 86]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     np.testing.assert_array_equal(fixtures[2], fixtures[3])
-    for state in env.env.get_env_attr("dynamic_state", id=[2, 3]):
+    for state in [s["dynamic_state"] for s in env.env.on([2, 3]).get_sim_state()]:
         np.testing.assert_array_equal(state, [2, 3])
 
 
@@ -324,12 +349,14 @@ def test_other_libero_modes_keep_independent_reset_seeds(
     env.is_eval = is_eval
     env._reconfigure(np.zeros(4, dtype=int), np.arange(4))
 
-    assert env.env.get_env_attr("reset_seed") == [168, 169, 170, 171]
-    fixtures = env.env.get_env_attr("fixture_pos")
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [168, 169, 170, 171]
+    fixtures = [s["fixture_pos"] for s in sim_states]
     assert not np.array_equal(fixtures[0], fixtures[1])
 
     env._reconfigure(np.array([1, 1]), np.array([3, 2]))
-    assert env.env.get_env_attr("reset_seed") == [84, 85, 86, 87]
+    sim_states = env.env.get_sim_state()
+    assert [s["reset_seed"] for s in sim_states] == [84, 85, 86, 87]
 
 
 def test_art_cluster_features_measure_full_eef_and_object_rotations():
@@ -390,7 +417,7 @@ def test_art_cluster_observations_carry_policy_owned_inputs():
     }
     env = LiberoEnv.__new__(LiberoEnv)
     env.env = Mock()
-    env.env.object_states.return_value = [state, state]
+    env.env.object_state.return_value = [state, state]
     env.cfg = OmegaConf.create({"max_episode_steps": 240})
     env._elapsed_steps = np.array([0, 25])
     env.task_ids = np.array([6, 7])
@@ -414,8 +441,8 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     monkeypatch, num_trials
 ):
     gym = pytest.importorskip("gym")
+    from rlinf.envs.sandbox.process import ProcessEnvGroup
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
-    from rlinf.envs.venv.venv import DummyVectorEnv
 
     raw_obs = {
         "agentview_image": np.zeros((2, 2, 3), dtype=np.uint8),
@@ -472,7 +499,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     env.prev_step_reward = np.zeros(2)
     env._elapsed_steps = np.zeros(2, dtype=np.int32)
     env._init_metrics()
-    env.env = DummyVectorEnv([Simulator, Simulator])
+    env.env = ProcessEnvGroup([Simulator, Simulator], in_process=True)
 
     counts = []
     try:

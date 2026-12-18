@@ -29,7 +29,7 @@ workers exchange work.
    * - :doc:`HTTP Transport <../http_transport>`
      - Standard HTTP endpoints that automatically switch to shared memory, TCP, IPC, or CCL for RLinf clients.
    * - :doc:`Environment Server and Sandboxes <../env_server>`
-     - Unified client-server runtime, multi-slot GPU sharing, and pure-Python sandboxes.
+     - Unified client-server runtime, multi-instance GPU sharing, and pure-Python sandboxes.
 
 .. toctree::
    :hidden:

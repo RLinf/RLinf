@@ -15,13 +15,16 @@
 """RoboCasa365 environment wrapper for RLinf."""
 
 import copy
+import functools
 from typing import Any, Optional, Union
 
 import gymnasium as gym
 import numpy as np
 import torch
 
-from rlinf.envs.sim.robocasa.venv import RobocasaSubprocEnv
+from rlinf.envs.env import ActionContext
+from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
     _build_benchmark_selection,
     _cfg_to_python,
@@ -267,7 +270,7 @@ class Robocasa365Env(gym.Env):
             ]
             if changed_env_ids.size:
                 env_fns = self.get_env_fns(env_idx=changed_env_ids)
-                self.env.reconfigure_env_fns(env_fns, changed_env_ids)
+                self.env.on(changed_env_ids).reconfigure(per_env(env_fns))
 
         return affected_env_ids
 
@@ -275,7 +278,9 @@ class Robocasa365Env(gym.Env):
         self._refresh_task_context()
 
         env_fns = self.get_env_fns()
-        self.env = RobocasaSubprocEnv(env_fns)
+        self.env = ProcessEnvGroup(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns]
+        )
 
     def _refresh_task_context(self):
         self.task_descriptions = [
@@ -563,7 +568,9 @@ class Robocasa365Env(gym.Env):
         if isinstance(env_idx, int):
             env_idx = [env_idx]
 
-        raw_obs, info_list = self.env.reset(id=env_idx)
+        reset_results = self.env.on(env_idx).reset()
+        raw_obs = [r[0] for r in reset_results]
+        info_list = [r[1] for r in reset_results]
 
         if self.current_raw_obs is None:
             self.current_raw_obs = [None] * self.num_envs
@@ -617,8 +624,9 @@ class Robocasa365Env(gym.Env):
 
         self._elapsed_steps += 1
 
-        raw_obs, rewards, dones, info_lists = self.env.step(actions)
-        del rewards, dones
+        step_results = self.env.step(per_env(actions))
+        raw_obs = [r[0] for r in step_results]
+        info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs
         self.current_info_list = info_lists
 
@@ -749,3 +757,10 @@ class Robocasa365Env(gym.Env):
         """Close the vectorized RoboCasa365 environments."""
         if hasattr(self, "env"):
             self.env.close()
+
+    @staticmethod
+    def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
+        """Delegate RoboCasa365 action adaptation to :meth:`RobocasaEnv.prepare_actions`."""
+        from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+        return RobocasaEnv.prepare_actions(raw_chunk_actions, context)

@@ -36,6 +36,7 @@ from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
     ExecResult,
+    IsolationLevel,
     LeaseSpec,
     ProcessGroupMixin,
     Sandbox,
@@ -122,7 +123,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     def probe(cls) -> SandboxCapabilities:
         cli, reason = cls._detect_cli()
         return SandboxCapabilities(
-            isolation="container",
+            isolation=IsolationLevel.CONTAINER,
             supports_snapshot=False,
             supports_fork=True,
             supports_pause=True,
