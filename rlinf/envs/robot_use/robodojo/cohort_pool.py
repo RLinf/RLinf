@@ -151,7 +151,10 @@ class _CohortHandle:
     actor: Any
     prefetched_open: Optional[list[dict[str, Any]]] = None
     healthy: bool = True
+    # Consecutive respawns without completing a group; reset after every group the
+    # cohort serves end-to-end so only crash loops (not sporadic hangs) exhaust the cap.
     respawn_count: int = 0
+    lifetime_respawns: int = 0
 
 
 @dataclass
@@ -601,6 +604,7 @@ class RoboDojoGroupCohortPool:
         max_actor_respawns: int = _MAX_WORKER_RESPAWNS_PER_SLOT,
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
+        curobo_cuda_graph: Optional[bool] = None,
         actor_factory: Optional[Callable[[str, int, int, dict[str, Any]], Any]] = None,
     ) -> None:
         if not tasks:
@@ -670,6 +674,9 @@ class RoboDojoGroupCohortPool:
         self._max_actor_respawns = max(0, int(max_actor_respawns))
         self._startup_timeout_s = float(startup_timeout_s)
         self._request_timeout_s = float(request_timeout_s)
+        # None keeps RoboDojo's default (CUDA graphs on); False runs cuRobo IK eagerly
+        # to avoid sporadic CUDA-graph sync hangs when many cohorts share one GPU.
+        self._curobo_cuda_graph = curobo_cuda_graph
         self.eager_reset = bool(eager_reset) and bool(
             self.base_task_config.get("random", False)
         )
@@ -745,6 +752,10 @@ class RoboDojoGroupCohortPool:
             source_root=self.source_root,
             cuda_visible_devices=cuda_selector,
         )
+        if self._curobo_cuda_graph is not None:
+            env_vars["ROBODOJO_CUROBO_CUDA_GRAPH"] = (
+                "1" if self._curobo_cuda_graph else "0"
+            )
         return SubprocessCohortClient(
             task_config=cfg,
             num_envs=self.cohort_size,
@@ -975,15 +986,16 @@ class RoboDojoGroupCohortPool:
     async def _respawn_cohort(self, dead: _CohortHandle) -> None:
         await asyncio.to_thread(self._kill_handles, [dead])
         next_attempt = dead.respawn_count + 1
-        cohort_id = (
-            f"gpu{dead.gpu_id}_c{dead.local_idx}_{dead.task_name}_r{next_attempt}"
-        )
+        lifetime = dead.lifetime_respawns + 1
+        cohort_id = f"gpu{dead.gpu_id}_c{dead.local_idx}_{dead.task_name}_r{lifetime}"
         logger.warning(
-            "Respawning dead RoboDojo cohort %s -> %s (attempt %d/%d).",
+            "Respawning dead RoboDojo cohort %s -> %s (consecutive attempt %d/%d, "
+            "lifetime %d).",
             dead.cohort_id,
             cohort_id,
             next_attempt,
             self._max_actor_respawns,
+            lifetime,
         )
         try:
             actor = await asyncio.to_thread(
@@ -1002,6 +1014,7 @@ class RoboDojoGroupCohortPool:
                 actor=actor,
                 healthy=True,
                 respawn_count=next_attempt,
+                lifetime_respawns=lifetime,
             )
             if self._stopped or not self._started:
                 await asyncio.to_thread(self._kill_handles, [replacement])
@@ -1131,6 +1144,7 @@ class RoboDojoGroupCohortPool:
                 return
             if group.opened:
                 self._stats["completed_groups"] += 1
+                cohort.respawn_count = 0
             if self.eager_reset and self._started and not self._stopped:
                 task = asyncio.create_task(self._background_pre_reset(cohort))
                 self._bg_tasks.add(task)

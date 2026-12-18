@@ -142,6 +142,11 @@ class _SharedCohortPoolRegistry:
                     max_actor_respawns=int(cfg_dict.get("max_actor_respawns", 3)),
                     startup_timeout_s=float(cfg_dict.get("startup_timeout_s", 300.0)),
                     request_timeout_s=float(cfg_dict.get("request_timeout_s", 300.0)),
+                    curobo_cuda_graph=(
+                        None
+                        if cfg_dict.get("curobo_cuda_graph") is None
+                        else bool(cfg_dict.get("curobo_cuda_graph"))
+                    ),
                     actor_factory=actor_factory,
                 )
                 entry = _SharedPoolEntry(pool=pool, refcount=0)

@@ -1922,3 +1922,134 @@ def test_robodojo_progress_score_propagates_through_pool_and_env():
             await pool.astop()
 
     asyncio.run(_run())
+
+
+def _robodojo_step_result(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "state": state,
+        "image_data": ["b64_head", "b64_left", "b64_right"],
+        "instruction": "task",
+        "done": False,
+        "reward": 0.0,
+        "success": False,
+        "outcome": "reached",
+        "native_steps": 5,
+    }
+
+
+def test_robodojo_respawn_counter_resets_after_completed_group():
+    """Sporadic hangs must not exhaust max_actor_respawns over long runs: the
+    consecutive respawn counter resets once a cohort serves a full group, while
+    lifetime_respawns keeps cohort ids unique."""
+    state0 = _sample_robodojo_state()
+
+    class _Worker:
+        def __init__(self, num_envs: int):
+            self.num_envs = num_envs
+            self.die_on_step = False
+            self.closed = False
+
+        def reset_macro(self, seeds):
+            del seeds
+            return [_robodojo_step_result(state0) for _ in range(self.num_envs)]
+
+        def step_macro(self, actions):
+            if self.die_on_step:
+                raise CohortProcessError("worker hung")
+            del actions
+            return [_robodojo_step_result(state0) for _ in range(self.num_envs)]
+
+        def close(self, clear_cache=False):
+            del clear_cache
+            self.closed = True
+
+    async def _run():
+        workers: list[_Worker] = []
+
+        def factory(task_name, gpu_id, cohort_size, cfg):
+            del task_name, gpu_id, cfg
+            w = _Worker(cohort_size)
+            workers.append(w)
+            return w
+
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            max_actor_respawns=1,
+            actor_factory=factory,
+        )
+        await pool.start()
+
+        async def _run_group(gid: str) -> list[Any]:
+            sids = [f"{gid}_s0", f"{gid}_s1"]
+            spec = {"task_name": "stack_bowls", "group_id": gid, "group_size": 2}
+            await asyncio.gather(*(pool.open_session(s, dict(spec)) for s in sids))
+            results = await asyncio.gather(
+                *(
+                    pool.step_session(
+                        s, {"tool": "move_delta", "arm": "left", "dx": 1.0}
+                    )
+                    for s in sids
+                ),
+                return_exceptions=True,
+            )
+            await asyncio.gather(*(pool.close_session(s) for s in sids))
+            while pool._bg_tasks:
+                await asyncio.gather(*list(pool._bg_tasks))
+            return results
+
+        # 1. First hang -> respawn (consecutive=1, lifetime=1).
+        workers[0].die_on_step = True
+        res = await _run_group("g_hang1")
+        assert all(isinstance(r, CohortProcessError) for r in res)
+        assert len(workers) == 2
+        handle = pool._all_cohorts[0]
+        assert (handle.respawn_count, handle.lifetime_respawns) == (1, 1)
+
+        # 2. A fully served group resets the consecutive counter.
+        res = await _run_group("g_ok")
+        assert all(r["outcome"] == "reached" for r in res)
+        assert (handle.respawn_count, handle.lifetime_respawns) == (0, 1)
+
+        # 3. Second sporadic hang still respawns despite max_actor_respawns=1.
+        workers[1].die_on_step = True
+        await _run_group("g_hang2")
+        assert len(workers) == 3 and workers[2].closed is False
+        handle = pool._all_cohorts[0]
+        assert (handle.respawn_count, handle.lifetime_respawns) == (1, 2)
+        assert handle.cohort_id.endswith("_r2")
+        assert pool.get_stats()["actor_respawns"] == 2
+
+        # 4. A crash loop (no completed group in between) still hits the cap.
+        workers[2].die_on_step = True
+        await _run_group("g_hang3")
+        assert len(workers) == 3
+        assert pool._live_cohorts_by_task["stack_bowls"] == 0
+        await pool.astop()
+
+    asyncio.run(_run())
+
+
+def test_robodojo_pool_forwards_curobo_cuda_graph_env(monkeypatch):
+    captured: list[dict[str, str]] = []
+
+    class _FakeClient:
+        def __init__(self, **kwargs):
+            captured.append(dict(kwargs["env_vars"]))
+
+    import rlinf.envs.robot_use.robodojo.cohort_pool as cohort_pool_mod
+
+    monkeypatch.setattr(cohort_pool_mod, "SubprocessCohortClient", _FakeClient)
+    monkeypatch.delenv("ROBODOJO_CUROBO_CUDA_GRAPH", raising=False)
+    for flag, expected in ((None, None), (False, "0"), (True, "1")):
+        pool = RoboDojoGroupCohortPool(
+            tasks=["stack_bowls"],
+            gpu_ids=[0],
+            cohorts_per_gpu=1,
+            cohort_size=2,
+            curobo_cuda_graph=flag,
+        )
+        pool._spawn_actor_for_slot("stack_bowls", 0, 0, "gpu0_c0_stack_bowls")
+        assert captured[-1].get("ROBODOJO_CUROBO_CUDA_GRAPH") == expected
