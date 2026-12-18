@@ -408,6 +408,30 @@ def test_memory_checkpoint_indexes_only_cached_trajectories(tmp_path):
         shutil.rmtree(checkpoint, ignore_errors=True)
 
 
+def test_load_checkpoint_invalidates_cached_sampling_window(tmp_path):
+    """Loading a checkpoint rebuilds the sampling window from the loaded index."""
+    checkpoint = tmp_path / "checkpoint"
+    source = TrajectoryReplayBuffer(sample_window_size=2)
+    target = TrajectoryReplayBuffer(sample_window_size=2)
+    try:
+        source.add_trajectories([_scalar_trajectory(10), _scalar_trajectory(11)])
+        source.save_checkpoint(str(checkpoint))
+
+        target.add_trajectories(
+            [_scalar_trajectory(0), _scalar_trajectory(1), _scalar_trajectory(2)]
+        )
+        before = target.sample(4)
+        assert set(before["rewards"].flatten().tolist()) <= {1.0, 2.0}
+
+        target.load_checkpoint(str(checkpoint))
+        after = target.sample(4)
+        assert set(after["rewards"].flatten().tolist()) <= {10.0, 11.0}
+    finally:
+        source.close()
+        target.close()
+        shutil.rmtree(checkpoint, ignore_errors=True)
+
+
 def test_auto_save_checkpoint_copies_current_window(tmp_path):
     """An auto-save checkpoint copies the current window, not a stale sample window."""
     source = tmp_path / "buffer"

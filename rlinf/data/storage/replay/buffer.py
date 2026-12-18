@@ -1178,6 +1178,9 @@ class TrajectoryReplayBuffer:
             self._total_samples = metadata.get("total_samples", 0)
             self._trajectory_counter = metadata.get("trajectory_counter", 0)
 
+        with self._index_lock:
+            self._index_version += 1
+
         if self._flat_trajectory_cache is not None:
             self._flat_trajectory_cache.clear()
             if self._trajectory_id_list:
