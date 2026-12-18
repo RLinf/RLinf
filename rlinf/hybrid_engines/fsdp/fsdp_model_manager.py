@@ -60,6 +60,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
     get_lr_scheduler,
     gradient_reduction_group,
 )
+from rlinf.models.embodiment.qwen_vl.linear_patch_embed import patch_vision_patch_embed
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
@@ -237,6 +238,8 @@ class FSDPModelManager:
                 config=model_config,
                 trust_remote_code=True,
             )
+            if auto_model_class is AutoModelForVision2Seq:
+                patch_vision_patch_embed(model)
 
         if torch.distributed.is_initialized():
             torch.distributed.barrier()
