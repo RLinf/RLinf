@@ -4269,6 +4269,7 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
     import multiprocessing as mp
     import signal
     import threading
+    import time
     from pathlib import Path
 
     from rlinf.scheduler import Connection, LocalConnection
@@ -4480,6 +4481,24 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert not t_shm.is_alive() and not shm_send_err
         assert np.array_equal(received_shm, big_shm)
         assert b._sock is not None and b._sock.gettimeout() is None
+
+        # An exception during SHM attach/copy still delivers _ACK_SHM_FRAME so
+        # a blocking sender waiting in _wait_ack never deadlocks.
+        bad_pool = b"rlinf_missing_shm_pool_ack_test"
+        bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM,
+            LocalConnection._FLAG_PLAIN,
+            len(bad_pool),
+            64,
+            0,
+        )
+        assert a._sock is not None
+        LocalConnection._send_chunks(a._sock, [bad_hdr, bad_pool])
+        with pytest.raises(FileNotFoundError):
+            b.recv(timeout=5.0)
+        # Sender's _wait_ack observes the completion ACK instead of deadlocking.
+        a._wait_ack(a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0)
+        assert b._sock.gettimeout() is None
 
         # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
         # dict keys, and dataclass extra attrs preserve device across LocalConnection.

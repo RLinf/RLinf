@@ -32,7 +32,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from ..transport.codec import BinaryFrameCodec
@@ -265,20 +265,32 @@ class LocalConnection:
             offset += n
 
     @classmethod
-    def _send_ack(
-        cls,
-        sock: socket.socket,
-        frame: bytes,
-        *,
-        timeout: float = _ACK_TIMEOUT_S,
-    ) -> None:
-        """Send a framed completion ACK under a fresh deadline and restore socket timeout."""
-        prev_timeout = sock.gettimeout()
+    @contextlib.contextmanager
+    def _ack_on_exit(cls, sock: socket.socket, frame: bytes) -> Iterator[None]:
+        """Send a framed completion ACK on block exit under a fresh deadline.
+
+        Preserves the socket's prior timeout across the ACK write. On failure
+        inside the guarded block, sends best-effort under a short deadline so a
+        blocking peer waiting in :meth:`_wait_ack` never deadlocks.
+        """
+        failed = False
         try:
-            cls._send_chunks(sock, [frame], deadline=time.monotonic() + timeout)
+            yield
+        except BaseException:
+            failed = True
+            raise
         finally:
-            with contextlib.suppress(OSError):
-                sock.settimeout(prev_timeout)
+            prev_timeout = sock.gettimeout()
+            deadline = time.monotonic() + (1.0 if failed else cls._ACK_TIMEOUT_S)
+            try:
+                if failed:
+                    with contextlib.suppress(OSError, TimeoutError):
+                        cls._send_chunks(sock, [frame], deadline=deadline)
+                else:
+                    cls._send_chunks(sock, [frame], deadline=deadline)
+            finally:
+                with contextlib.suppress(OSError):
+                    sock.settimeout(prev_timeout)
 
     def _require_socket(self) -> socket.socket:
         sock = self._sock
@@ -461,30 +473,33 @@ class LocalConnection:
             self._recv_exact_into(sock, memoryview(name_buf), deadline=deadline)
             pool_name = name_buf.decode("utf-8")
 
-        dst = self._alloc_recv_buffer(nbytes)
-        if nbytes > 0:
-            mv = (
-                memoryview(dst).cast("B")
-                if isinstance(dst, bytearray)
-                else dst.data.cast("B")
-            )
-            try:
-                if mode == self._MODE_SHM:
-                    shm_pool = self._get_recv_shm(pool_name)
-                    ref = SHMTensorRef(
-                        pool_name=shm_pool.name,
-                        offset=shm_offset,
-                        nbytes=nbytes,
-                        dtype="u8",
-                        shape=(nbytes,),
-                    )
-                    shm_pool.copy_into(ref, mv)
-                else:
-                    self._recv_exact_into(sock, mv, deadline=deadline)
-            finally:
-                mv.release()
-        if mode == self._MODE_SHM:
-            self._send_ack(sock, self._ACK_SHM_FRAME)
+        with (
+            self._ack_on_exit(sock, self._ACK_SHM_FRAME)
+            if mode == self._MODE_SHM
+            else contextlib.nullcontext()
+        ):
+            dst = self._alloc_recv_buffer(nbytes)
+            if nbytes > 0:
+                mv = (
+                    memoryview(dst).cast("B")
+                    if isinstance(dst, bytearray)
+                    else dst.data.cast("B")
+                )
+                try:
+                    if mode == self._MODE_SHM:
+                        shm_pool = self._get_recv_shm(pool_name)
+                        ref = SHMTensorRef(
+                            pool_name=shm_pool.name,
+                            offset=shm_offset,
+                            nbytes=nbytes,
+                            dtype="u8",
+                            shape=(nbytes,),
+                        )
+                        shm_pool.copy_into(ref, mv)
+                    else:
+                        self._recv_exact_into(sock, mv, deadline=deadline)
+                finally:
+                    mv.release()
         payload = self._codec.decode(dst)
 
         # Phase 3: unpack accelerator IPC tensors when flagged.
@@ -627,57 +642,49 @@ class LocalConnection:
         accel_by_pos: dict[int, torch.Tensor] = {}
         used_ipc_devs: set[str] = set()
         has_ipc = any(kind in ("ipc", "ipc_batch") for kind, _, _, _ in accel_batches)
-        unpack_failed = False
-        try:
-            for kind, dev_str, item, meta in accel_batches:
-                if kind == "ipc":
-                    used_ipc_devs.add(dev_str)
-                    accel_by_pos[meta] = AccelPlane.unpack_ipc_tensor(item, dev_str)
-                elif kind == "cpu":
-                    accel_by_pos[meta] = item.to(dev_str)
-                elif kind in ("ipc_batch", "cpu_batch", "empty_batch"):
-                    if kind == "ipc_batch":
+        with (
+            self._ack_on_exit(sock, self._ACK_IPC_FRAME)
+            if has_ipc
+            else contextlib.nullcontext()
+        ):
+            try:
+                for kind, dev_str, item, meta in accel_batches:
+                    if kind == "ipc":
                         used_ipc_devs.add(dev_str)
-                        owned_slab = AccelPlane.unpack_ipc_tensor(item, dev_str)
-                    elif kind == "cpu_batch":
-                        owned_slab = item.to(dev_str)
-                    else:
-                        owned_slab = None
-                    for pos, off, nbytes, dtype_name, shape in meta:
-                        dtype = self._codec.wire_name_to_dtype(dtype_name)
-                        if nbytes == 0 or owned_slab is None:
-                            accel_by_pos[pos] = torch.empty(
-                                shape, dtype=dtype, device=dev_str
-                            )
+                        accel_by_pos[meta] = AccelPlane.unpack_ipc_tensor(item, dev_str)
+                    elif kind == "cpu":
+                        accel_by_pos[meta] = item.to(dev_str)
+                    elif kind in ("ipc_batch", "cpu_batch", "empty_batch"):
+                        if kind == "ipc_batch":
+                            used_ipc_devs.add(dev_str)
+                            owned_slab = AccelPlane.unpack_ipc_tensor(item, dev_str)
+                        elif kind == "cpu_batch":
+                            owned_slab = item.to(dev_str)
                         else:
-                            accel_by_pos[pos] = (
-                                owned_slab[off : off + nbytes]
-                                .view(dtype)
-                                .reshape(shape)
-                            )
-                else:
-                    raise RuntimeError(
-                        f"Unknown LocalConnection accelerator entry kind {kind!r}."
-                    )
-        except BaseException:
-            unpack_failed = True
-            raise
-        finally:
-            # Reclaim remote IPC blocks BEFORE signaling the sender so the
-            # producer can safely release storage or exit on offload().
-            self._used_accel_ipc_devs.update(used_ipc_devs)
-            for dev_str in used_ipc_devs:
-                with contextlib.suppress(Exception):
-                    AccelPlane.ipc_collect(dev_str)
-            if has_ipc:
-                # Never silently return success without sending the IPC ACK
-                # (which would deadlock the sender in _wait_ack). _send_ack
-                # uses a fresh bounded deadline and restores the socket timeout.
-                if unpack_failed:
-                    with contextlib.suppress(OSError, TimeoutError):
-                        self._send_ack(sock, self._ACK_IPC_FRAME, timeout=1.0)
-                else:
-                    self._send_ack(sock, self._ACK_IPC_FRAME)
+                            owned_slab = None
+                        for pos, off, nbytes, dtype_name, shape in meta:
+                            dtype = self._codec.wire_name_to_dtype(dtype_name)
+                            if nbytes == 0 or owned_slab is None:
+                                accel_by_pos[pos] = torch.empty(
+                                    shape, dtype=dtype, device=dev_str
+                                )
+                            else:
+                                accel_by_pos[pos] = (
+                                    owned_slab[off : off + nbytes]
+                                    .view(dtype)
+                                    .reshape(shape)
+                                )
+                    else:
+                        raise RuntimeError(
+                            f"Unknown LocalConnection accelerator entry kind {kind!r}."
+                        )
+            finally:
+                # Reclaim remote IPC blocks BEFORE _ack_on_exit signals the
+                # sender so the producer can safely release storage or exit.
+                self._used_accel_ipc_devs.update(used_ipc_devs)
+                for dev_str in used_ipc_devs:
+                    with contextlib.suppress(Exception):
+                        AccelPlane.ipc_collect(dev_str)
 
         accel_tensors = [accel_by_pos[i] for i in range(int(num_accel))]
         return self._codec.reassemble_payload(skeleton, cpu_tensors, accel_tensors)
