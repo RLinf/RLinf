@@ -618,27 +618,24 @@ class EmbodiedDAGGERFSDPPolicy(EmbodiedFSDPActor):
                     else value
                 )
 
-        if not self.enable_online_lerobot:
-            return all_reduce_dict(mean_metric_dict, op=torch.distributed.ReduceOp.AVG)
-
-        io_stats = self._lerobot_io_stats()
-        age = io_stats["recv/last_episode_age_s"]
-        mean_metric_dict.update(
-            _lerobot_age_sum=max(age, 0),
-            _lerobot_receiving_ranks=int(age >= 0),
-            _lerobot_archive_errors=io_stats["archive/errors"],
-        )
+        if self.enable_online_lerobot:
+            io_stats = self._lerobot_io_stats()
+            age = io_stats["recv/last_episode_age_s"]
+            mean_metric_dict.update(
+                age_sum=max(age, 0),
+                receiving_ranks=int(age >= 0),
+                archive_errors=io_stats["archive/errors"],
+            )
         totals = all_reduce_dict(mean_metric_dict, op=torch.distributed.ReduceOp.SUM)
         world_size = torch.distributed.get_world_size()
         reduced_metrics = {key: totals[key] / world_size for key in metrics}
-        reduced_metrics["lerobot_dataset/recv/last_episode_age_s"] = (
-            totals["_lerobot_age_sum"] / totals["_lerobot_receiving_ranks"]
-            if totals["_lerobot_receiving_ranks"]
-            else -1
-        )
-        reduced_metrics["lerobot_dataset/archive/errors"] = totals[
-            "_lerobot_archive_errors"
-        ]
+        if self.enable_online_lerobot:
+            reduced_metrics["lerobot_dataset/recv/last_episode_age_s"] = (
+                totals["age_sum"] / totals["receiving_ranks"]
+                if totals["receiving_ranks"]
+                else -1
+            )
+            reduced_metrics["lerobot_dataset/archive/errors"] = totals["archive_errors"]
         return reduced_metrics
 
     def _lerobot_io_stats(self) -> dict[str, float | int]:

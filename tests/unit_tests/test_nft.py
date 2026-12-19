@@ -611,3 +611,26 @@ def test_nft_loss_masks_unexecuted_actions_with_valid_action_mask(
     assert torch.equal(velocity.grad[0, 2:], torch.zeros(2, 3, dtype=torch.float64))
     assert velocity.grad[0, :2].abs().sum().item() > 0.0
     assert velocity.grad[1].abs().sum().item() > 0.0
+
+    # Logged NFT metrics must not be distorted by padded tail slots.
+    clean_velocity = torch.full((2, 4, 3), 0.11, dtype=torch.float64)
+    clean_old = torch.full((2, 4, 3), 0.1, dtype=torch.float64)
+    clean_inputs = {**inputs, "nft_v": clean_old}
+    clean_loss, clean_metrics = compute_nft_loss(
+        clean_velocity,
+        clean_inputs,
+        torch.tensor([[1.0], [0.0]], dtype=torch.float64),
+        torch.ones((2, 1), dtype=torch.bool),
+        schedule=schedule,
+        config=config,
+        valid_action_mask=valid_action_mask,
+    )
+    assert loss.item() == pytest.approx(clean_loss.item())
+    for key in (
+        "actor/delta_v_norm",
+        "actor/E_pos_mean",
+        "actor/E_neg_mean",
+        "actor/delta_E_mean",
+        "actor/clip_frac",
+    ):
+        assert metrics[key] == pytest.approx(clean_metrics[key])

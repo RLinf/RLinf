@@ -346,21 +346,22 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
 def _freeze_after_load(model, task: str) -> None:
     """Freeze after weights load so ``requires_grad`` is the post-load truth."""
-    train_expert_only = (
-        model.train_expert_only
-        if task == "dagger"
-        else model.rl_cfg.train_expert_only
-        if task == "rl"
-        else False
-    )
-    if train_expert_only:
+    if task == "dagger" and model.train_expert_only:
         frozen = model.freeze_vlm()
         logger.info(
-            "openpi[%s]: train_expert_only=True; froze %d parameter "
+            "openpi[dagger]: train_expert_only=True; froze %d parameter "
             "tensors (SigLIP + gemma expert-0) after weight load",
-            task,
             frozen,
         )
+        return
+    if task == "rl" and getattr(model, "rl_cfg", None) is not None:
+        if model.rl_cfg.train_expert_only:
+            frozen = model.freeze_vlm()
+            logger.info(
+                "openpi[rl]: train_expert_only=True; froze %d parameter "
+                "tensors (SigLIP + gemma expert-0) after weight load",
+                frozen,
+            )
         return
     if task == "dsrl":
         frozen = model.freeze_vlm(freeze_action_expert=True)

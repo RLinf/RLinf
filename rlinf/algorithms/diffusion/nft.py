@@ -267,20 +267,20 @@ def compute_nft_loss(
             "norm",
             valid_action_mask=action_mask,
         )
-        delta_v_norm = delta_v_norm.mean().item()
+        metric_mask = loss_mask.bool()
         metrics_data = {
             "actor/nft_loss": loss.item(),
-            "actor/delta_v_norm": delta_v_norm,
+            "actor/delta_v_norm": masked_mean(delta_v_norm, metric_mask).item(),
             "actor/clip_frac": clip_frac,
-            "actor/E_pos_mean": e_pos.mean().item(),
-            "actor/E_neg_mean": e_neg.mean().item(),
+            "actor/E_pos_mean": masked_mean(e_pos, metric_mask).item(),
+            "actor/E_neg_mean": masked_mean(e_neg, metric_mask).item(),
             "actor/E_pos_mean_pos_only": masked_mean(
-                e_pos, (advantages > 0.5) & loss_mask.bool()
+                e_pos, (advantages > 0.5) & metric_mask
             ).item(),
             "actor/E_neg_mean_neg_only": masked_mean(
-                e_neg, (advantages < 0.5) & loss_mask.bool()
+                e_neg, (advantages < 0.5) & metric_mask
             ).item(),
-            "actor/delta_E_mean": delta_e.mean().item(),
+            "actor/delta_E_mean": masked_mean(delta_e, metric_mask).item(),
         }
         if clip_loss_frac is not None:
             metrics_data["actor/clip_loss_frac"] = clip_loss_frac

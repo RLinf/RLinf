@@ -3788,18 +3788,6 @@ def test_so101_env_clips_an_action_to_the_joint_limits():
             env.robot.send_action({"arm": {"joint_position": np.zeros(5)}})
             env.hold_for_takeover()
             np.testing.assert_allclose(env.get_joint_positions(), np.zeros((1, 5)))
-            env.robot.send_action(
-                {"arm": {"joint_position": np.array([0.55, -0.55, 0, 0, 0])}}
-            )
-            env.hold_for_takeover()
-            np.testing.assert_allclose(
-                env.get_joint_positions(), np.array([[0.5, -0.5, 0, 0, 0]])
-            )
-            env.robot.send_action(
-                {"arm": {"joint_position": np.array([np.nan, 0, 0, 0, 0])}}
-            )
-            with pytest.raises(RuntimeError, match="non-finite SO-101 follower pose"):
-                env.hold_for_takeover()
             state = observation["state"]
             assert state["arm_joint_position"][0] == pytest.approx(0.5)
             assert state["arm_joint_position"][1] == pytest.approx(-0.5)

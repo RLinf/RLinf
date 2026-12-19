@@ -1597,6 +1597,49 @@ def test_action_level_gae_and_loss_mask_align_with_mid_chunk_valid_action_mask()
     assert grpo_out["advantages"][1, 0].tolist() == [0.0, 0.0, 0.0, 0.0]
     assert (grpo_out["advantages"][:, 1] < 0).all()
 
+    # Non-terminal shortened chunk (e.g. multi-env early chunk stop) keeps GAE
+    # and critic bootstrapping intact across padded slots until an explicit done.
+    nonterm_rewards = torch.zeros((2, 2, 4), dtype=torch.float32)
+    nonterm_rewards[0, 0, 1] = 2.0  # env 0 terminates mid-chunk
+    nonterm_rewards[1, 1, 0] = 1.0  # env 1 continues into chunk 1
+    nonterm_dones = torch.zeros((3, 2, 4), dtype=torch.bool)
+    nonterm_dones[1, 0, 1] = True
+    nonterm_valid = torch.ones((2, 2, 4), dtype=torch.bool)
+    nonterm_valid[0, :, 2:] = False
+    nonterm_values = torch.zeros((3, 2, 4), dtype=torch.float32)
+    nonterm_values[0, 1, 2:] = 999.0  # garbage on padded slots must be skipped
+    nonterm_values[1, 1, 0] = 10.0  # next valid state for env 1 after padding
+
+    gae_prop = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=nonterm_rewards,
+        dones=nonterm_dones,
+        values=torch.zeros_like(nonterm_values),
+        gamma=1.0,
+        gae_lambda=1.0,
+        reward_type="action_level",
+        valid_action_mask=nonterm_valid,
+        normalize_advantages=False,
+    )
+    assert gae_prop["returns"][0, 0].tolist() == [2.0, 2.0, 0.0, 0.0]
+    assert gae_prop["returns"][0, 1].tolist() == [1.0, 1.0, 0.0, 0.0]
+
+    td_boot = calculate_adv_and_returns(
+        task_type="embodied",
+        adv_type="gae",
+        rewards=nonterm_rewards,
+        dones=nonterm_dones,
+        values=nonterm_values,
+        gamma=0.5,
+        gae_lambda=0.0,
+        reward_type="action_level",
+        valid_action_mask=nonterm_valid,
+        normalize_advantages=False,
+    )
+    assert td_boot["returns"][0, 0].tolist() == [0.0, 2.0, 0.0, 0.0]
+    assert td_boot["returns"][0, 1].tolist() == [0.0, 5.0, 0.0, 0.0]
+
 
 def test_decoupled_loss_counts_dropped_steps_as_zero_and_logs_versions():
     from rlinf.algorithms.losses import compute_decoupled_ppo_actor_loss
@@ -6512,8 +6555,12 @@ def test_validate_score_centering_cfg(monkeypatch):
 
 
 def test_policy_loss_and_entropy_respect_valid_action_mask():
+    from rlinf.algorithms.losses import (
+        compute_ppo_actor_loss,
+        compute_ppo_critic_loss,
+    )
     from rlinf.algorithms.registry import policy_loss
-    from rlinf.algorithms.utils import huber_loss
+    from rlinf.algorithms.utils import huber_loss, preprocess_loss_inputs
 
     valid_action_mask = torch.tensor(
         [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
@@ -6683,3 +6730,39 @@ def test_policy_loss_and_entropy_respect_valid_action_mask():
             valid_action_mask=partial_and_empty_mask,
         )
     ) == pytest.approx(12.0, rel=1e-6)
+
+    # 4. chunk_level preprocess_loss_inputs masks all-False valid_action_mask rows
+    # even when loss_mask is None so neither actor nor critic loss leaks empty rows.
+    chunk_lp = torch.zeros((2, 4, 3), dtype=torch.float32)
+    chunk_lp_empty = preprocess_loss_inputs(
+        logprobs=chunk_lp,
+        old_logprobs=chunk_lp.clone(),
+        advantages=torch.tensor([[1.0], [100.0]]),
+        values=torch.zeros((2, 1)),
+        prev_values=torch.zeros((2, 1)),
+        returns=torch.tensor([[1.0], [100.0]]),
+        loss_mask=None,
+        valid_action_mask=partial_and_empty_mask,
+        logprob_type="chunk_level",
+        reward_type="chunk_level",
+        single_action_dim=3,
+    )
+    assert chunk_lp_empty["loss_mask"].tolist() == [True, False]
+    actor_loss, _ = compute_ppo_actor_loss(
+        logprobs=chunk_lp_empty["logprobs"],
+        old_logprobs=chunk_lp_empty["old_logprobs"],
+        advantages=chunk_lp_empty["advantages"],
+        loss_mask=chunk_lp_empty["loss_mask"],
+        clip_ratio_low=0.2,
+        clip_ratio_high=0.2,
+    )
+    critic_loss, _ = compute_ppo_critic_loss(
+        values=chunk_lp_empty["values"],
+        prev_values=chunk_lp_empty["prev_values"],
+        returns=chunk_lp_empty["returns"],
+        loss_mask=chunk_lp_empty["loss_mask"],
+        value_clip=0.2,
+        huber_delta=10.0,
+    )
+    assert actor_loss.item() == pytest.approx(-1.0)
+    assert critic_loss.item() == pytest.approx(0.5)

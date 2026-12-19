@@ -44,8 +44,9 @@ def compute_gae_advantages_and_returns(
 
     This function implements Generalized Advantage Estimation (GAE) to compute
     advantages and returns for PPO training. When ``valid_action_mask`` is
-    provided, padded action slots inside shortened chunks do not bootstrap or
-    propagate GAE across episode boundaries and are zeroed out.
+    provided, padded action slots inside shortened chunks are zeroed out while
+    non-terminal shortened chunks continue bootstrapping and propagating GAE
+    across the padding until an explicit ``dones`` boundary.
 
     Args:
         rewards (torch.Tensor): Rewards per timestep. Shape: [seq_len, bsz].
@@ -76,28 +77,30 @@ def compute_gae_advantages_and_returns(
             device=rewards.device, dtype=torch.bool
         )
 
+    next_value = values[T] if (not critic_free and T > 0) else None
     for step in reversed(range(T)):
         next_not_done = ~dones[step + 1]
-        if valid_action_mask is not None and step + 1 < T:
-            next_not_done = next_not_done & valid_action_mask[step + 1]
 
         if critic_free:
             delta = rewards[step]
         else:
-            delta = (
-                rewards[step] + gamma * values[step + 1] * next_not_done - values[step]
-            )
+            delta = rewards[step] + gamma * next_value * next_not_done - values[step]
 
-        gae = delta + gamma * gae_lambda * next_not_done * gae
+        new_gae = delta + gamma * gae_lambda * next_not_done * gae
         if valid_action_mask is not None:
             step_valid = valid_action_mask[step]
-            gae = torch.where(step_valid, gae, torch.zeros_like(gae))
+            gae = torch.where(step_valid, new_gae, gae)
+            if not critic_free:
+                next_value = torch.where(step_valid, values[step], next_value)
             returns[step] = torch.where(
                 step_valid,
-                gae if critic_free else gae + values[step],
-                torch.zeros_like(gae),
+                new_gae if critic_free else new_gae + values[step],
+                torch.zeros_like(new_gae),
             )
         else:
+            gae = new_gae
+            if not critic_free:
+                next_value = values[step]
             returns[step] = gae if critic_free else gae + values[step]
 
     if critic_free:

@@ -563,10 +563,16 @@ def preprocess_loss_inputs(
 
     elif logprob_type == "chunk_level":
         # logprobs, old_logprobs: [bsz, num_action_chunks, action_dim] -> [bsz]
+        chunk_count = logprobs.reshape(bsz, -1, action_dim).shape[1]
+        action_mask = (
+            _validated_action_mask(chunk_count, logprobs.device)
+            if valid_action_mask is not None
+            else None
+        )
+
         def _sum_chunk_logprobs(tensor: torch.Tensor) -> torch.Tensor:
             reshaped = tensor.reshape(bsz, -1, action_dim)
-            if valid_action_mask is not None:
-                action_mask = _validated_action_mask(reshaped.shape[1], reshaped.device)
+            if action_mask is not None:
                 reshaped = reshaped.masked_fill(~action_mask.unsqueeze(-1), 0.0)
             return reshaped.sum(dim=[1, 2])
 
@@ -578,6 +584,16 @@ def preprocess_loss_inputs(
             rollout_logprobs = _sum_chunk_logprobs(rollout_logprobs)
         if versions is not None:
             versions = versions.reshape(bsz, -1, action_dim)[:, 0, 0]
+        if action_mask is not None:
+            chunk_valid = action_mask.any(dim=1)
+            if loss_mask is None:
+                loss_mask = chunk_valid
+            else:
+                base_mask = loss_mask.to(device=logprobs.device, dtype=torch.bool)
+                if base_mask.ndim == 2 and base_mask.shape == action_mask.shape:
+                    loss_mask = (base_mask & action_mask).any(dim=1)
+                else:
+                    loss_mask = base_mask.reshape(bsz) & chunk_valid
 
     target_shape = logprobs.shape
     advantages = expand_to_target_dim(advantages, target_shape)

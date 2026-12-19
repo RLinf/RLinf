@@ -587,10 +587,22 @@ class RoboDojoEnv(gym.Env):
                 self.prev_step_reward = current
         elif reward_active is not None:
             reward = torch.where(reward_active, reward, torch.zeros_like(reward))
-        if not self.ignore_terminations and "executed_steps" in infos:
-            step_delta = torch.as_tensor(
+        raw_terminated = terminated
+        raw_truncated = truncated
+        if "executed_steps" in infos:
+            venv_executed = torch.as_tensor(
                 infos["executed_steps"], dtype=torch.long
             ).reshape(self.num_envs)
+            if self.ignore_terminations:
+                full_horizon = torch.full(
+                    (self.num_envs,), actions.shape[1], dtype=torch.long
+                )
+                step_delta = torch.where(
+                    raw_truncated & ~raw_terminated, venv_executed, full_horizon
+                )
+                infos["executed_steps"] = step_delta
+            else:
+                step_delta = venv_executed
         else:
             step_delta = torch.full(
                 (self.num_envs,), actions.shape[1], dtype=torch.long
@@ -652,11 +664,6 @@ class RoboDojoEnv(gym.Env):
             raise ValueError("Chunk actions must have shape (N, positive horizon, A).")
         horizon = chunk_actions.shape[1]
         shape = (self.num_envs, horizon)
-        ignore_terminations = getattr(
-            self,
-            "ignore_terminations",
-            bool(self.cfg.get("ignore_terminations", False)),
-        )
         if self.cfg.video_cfg.save_video:
             obs_list = []
             rewards = torch.zeros(shape, dtype=torch.float32)
@@ -673,11 +680,13 @@ class RoboDojoEnv(gym.Env):
             )
             terminal_obs: dict[str, Any] | None = None
             executed_action_count = None
+            step_active_counts = torch.zeros(self.num_envs, dtype=torch.long)
             infos = {}
             for index in range(horizon):
                 if already_done.all() and obs_list:
                     break
                 active = ~already_done
+                step_active_counts += active.long()
                 step_kwargs: dict[str, Any] = {
                     "auto_reset": False,
                     "active_mask": active,
@@ -729,6 +738,8 @@ class RoboDojoEnv(gym.Env):
                         else executed_action_count + executed_t
                     )
                 already_done = already_done | terminated | truncated
+            if executed_action_count is None and (step_active_counts < horizon).any():
+                executed_action_count = step_active_counts
             self._done = already_done
         else:
             obs_list = None
@@ -741,15 +752,14 @@ class RoboDojoEnv(gym.Env):
             )
             executed_action_count = infos.pop("executed_steps", None)
             self._done = self._done | terminated | truncated
-            placement_counts = None if ignore_terminations else executed_action_count
             rewards = scatter_at_last_valid_step(
-                reward, horizon, counts=placement_counts
+                reward, horizon, counts=executed_action_count
             )
             terminations = scatter_at_last_valid_step(
-                terminated, horizon, counts=placement_counts
+                terminated, horizon, counts=executed_action_count
             )
             truncations = scatter_at_last_valid_step(
-                truncated, horizon, counts=placement_counts
+                truncated, horizon, counts=executed_action_count
             )
         dones = terminated | truncated
         if self.auto_reset and dones.any():
@@ -761,11 +771,7 @@ class RoboDojoEnv(gym.Env):
             obs, infos = self._auto_reset(dones, final_obs, infos)
             if obs_list is not None:
                 obs_list[-1] = obs
-        if (
-            executed_action_count is not None
-            and not ignore_terminations
-            and not self.cfg.get("is_eval", False)
-        ):
+        if executed_action_count is not None and not self.cfg.get("is_eval", False):
             infos["valid_action_mask"] = valid_action_mask_from_counts(
                 executed_action_count, horizon
             )

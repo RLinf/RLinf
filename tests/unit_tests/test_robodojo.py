@@ -715,3 +715,42 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout():
     assert eval_trunc[:, -1].tolist() == [True]
     assert eval_infos[0]["episode"]["episode_len"].tolist() == [5]
     assert eval_infos[0]["episode"]["success_once"].tolist() == [True]
+
+    # ignore_terminations=True with mid-chunk truncation matches identically
+    # between save_video=False and save_video=True and emits valid_action_mask.
+    for save_video in (False, True):
+        env_trunc = _make_env(ignore_terminations=True, max_episode_steps=10)
+        env_trunc.use_custom_reward = False
+        env_trunc.cfg.video_cfg.save_video = save_video
+
+        class _MidChunkTruncVenv:
+            def __init__(self):
+                self.calls = 0
+
+            def step(self, actions):
+                self.calls += 1
+                if save_video:
+                    done_now = self.calls >= 2
+                    return (
+                        raw_obs,
+                        [1.0 if done_now else 0.0],
+                        [False],
+                        [done_now],
+                        [{"success": False, "executed_steps": 1}],
+                    )
+                return (
+                    raw_obs,
+                    [1.0],
+                    [False],
+                    [True],
+                    [{"success": False, "executed_steps": 2}],
+                )
+
+        env_trunc.venv = _MidChunkTruncVenv()
+        _, rew_t, term_t, trunc_t, infos_t = env_trunc.chunk_step(
+            np.zeros((1, 4, 14), dtype=np.float32)
+        )
+        assert rew_t.tolist() == [[0.0, 1.0, 0.0, 0.0]]
+        assert not term_t.any()
+        assert trunc_t.tolist() == [[False, True, False, False]]
+        assert infos_t[-1]["valid_action_mask"].tolist() == [[True, True, False, False]]
