@@ -730,6 +730,13 @@ jobs:
               - 'examples/sft/config/*evo1*'
               - 'examples/sft/config/*lingbot*'
               - 'tests/e2e_tests/sft/*openpi*'
+            sft_gr00t: &sft_gr00t
+              - 'rlinf/models/embodiment/gr00t/gr00t_n1d7/**'
+              - 'rlinf/data/datasets/gr00t/**'
+              - 'requirements/embodied/models/gr00t*.txt'
+              - 'examples/sft/config/*gr00t*'
+              - 'tests/e2e_tests/sft/*gr00t*'
+              - 'evaluations/libero/*gr00t*'
             sft_vlm: &sft_vlm
               - 'rlinf/workers/sft/fsdp_vlm_sft_worker.py'
               - 'rlinf/workers/sft/megatron_vlm_sft_worker.py'
@@ -758,6 +765,7 @@ jobs:
               - *sft_cosmos3
               - *sft_dreamzero
               - *sft_openpi
+              - *sft_gr00t
               - *sft_vlm
               - *sft_reward_model
               - *sft_ascend
@@ -1093,6 +1101,7 @@ jobs:
           SFT_COSMOS3: ${{ steps.filter.outputs.sft_cosmos3 }}
           SFT_DREAMZERO: ${{ steps.filter.outputs.sft_dreamzero }}
           SFT_OPENPI: ${{ steps.filter.outputs.sft_openpi }}
+          SFT_GR00T: ${{ steps.filter.outputs.sft_gr00t }}
           SFT_VLM: ${{ steps.filter.outputs.sft_vlm }}
           SFT_REWARD_MODEL: ${{ steps.filter.outputs.sft_reward_model }}
           SFT_ASCEND: ${{ steps.filter.outputs.sft_ascend }}
@@ -1214,6 +1223,7 @@ jobs:
                   "cosmos3": flag("SFT_COSMOS3"),
                   "dreamzero": flag("SFT_DREAMZERO"),
                   "openpi": flag("SFT_OPENPI"),
+                  "gr00t": flag("SFT_GR00T"),
                   "vlm": flag("SFT_VLM"),
                   "reward_model": flag("SFT_REWARD_MODEL"),
                   "ascend": flag("SFT_ASCEND"),
