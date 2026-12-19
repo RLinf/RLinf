@@ -183,6 +183,12 @@ class EnvRegistry:
         return None
 
     @staticmethod
+    def _builtin_robot_use_manifest(name: str) -> EnvManifest | None:
+        from .robot_use.registry import get_robot_use_manifest
+
+        return get_robot_use_manifest(name)
+
+    @staticmethod
     def _builtin_embodied_manifest(name: str) -> EnvManifest | None:
         from . import SupportedEnvType
 
@@ -226,6 +232,10 @@ class EnvRegistry:
         if name in cls._BUILTINS:
             return cls._BUILTINS[name]
 
+        robot_use = cls._builtin_robot_use_manifest(name)
+        if robot_use is not None:
+            return robot_use
+
         builtin = cls._builtin_embodied_manifest(name)
         if builtin is not None:
             return builtin
@@ -247,7 +257,9 @@ class EnvRegistry:
                 data = json.loads(registry_file.read_text(encoding="utf-8"))
                 names.update((data.get("envs") or {}).keys())
         from . import SupportedEnvType
+        from .robot_use.registry import list_robot_use_envs
 
+        names.update(list_robot_use_envs())
         names.update(member.value for member in SupportedEnvType)
         return sorted(names)
 

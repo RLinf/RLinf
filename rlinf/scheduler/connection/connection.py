@@ -2516,9 +2516,27 @@ class Connection:
             if sock is None:
                 return False
             try:
-                if not select.select([], [sock], [], 0.0)[1]:
+                fd = sock.fileno()
+                if fd < 0:
                     return False
-            except OSError:
+                if hasattr(select, "poll"):
+                    poller_cache = getattr(self, "_inline_pollers", None)
+                    if poller_cache is None:
+                        poller_cache = {}
+                        self._inline_pollers = poller_cache
+                    poller = poller_cache.get(fd)
+                    if poller is None:
+                        if len(poller_cache) >= Connection.POOL_SIZE:
+                            poller_cache.clear()
+                        poller = select.poll()
+                        poller.register(fd, select.POLLOUT)
+                        poller_cache[fd] = poller
+                    events = poller.poll(0)
+                    if not events or not (events[0][1] & select.POLLOUT):
+                        return False
+                elif not select.select([], [sock], [], 0.0)[1]:
+                    return False
+            except (OSError, ValueError):
                 return False
             send_comm_id = next(self._send_comm_id_iter)
             self._next_send_comm_id = send_comm_id + 1

@@ -87,7 +87,9 @@ class _EnvInspector:
     """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
     EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS
+        RESERVED_CLIENT_NAMES
+        | _GYM_WRAPPER_INTROSPECTION_METHODS
+        | {"on_release", "static_spec"}
     )
 
     @staticmethod
@@ -227,8 +229,33 @@ class _EnvInspector:
         return None
 
     @classmethod
+    def has_custom_on_release(cls, env_obj: Any) -> bool:
+        """Return True iff ``env_obj`` defines a non-default ``on_release`` hook."""
+        release_fn = cls.resolve_method(env_obj, "on_release")
+        if not callable(release_fn):
+            return False
+        raw_fn = getattr(release_fn, "__func__", release_fn)
+        return raw_fn is not Env.on_release
+
+    @classmethod
+    def extract_factory_spec(cls, factory: Any, env_cfg: Any = None) -> dict[str, Any]:
+        """Extract pre-instantiation spec metadata from a class/factory."""
+        static_spec_fn = getattr(factory, "static_spec", None)
+        if callable(static_spec_fn):
+            raw_fn = getattr(static_spec_fn, "__func__", static_spec_fn)
+            if raw_fn is not Env.static_spec.__func__:
+                raw_spec = static_spec_fn(env_cfg)
+                if isinstance(raw_spec, Mapping):
+                    return copy.deepcopy(dict(raw_spec))
+        return {}
+
+    @classmethod
     def extract_static_meta(
-        cls, env_obj: Any, *, default_num_envs: int
+        cls,
+        env_obj: Any,
+        *,
+        default_num_envs: int,
+        env_cfg: Any = None,
     ) -> dict[str, Any]:
         """Extract read-only metadata cached once on ``GET /health``."""
         meta: dict[str, Any] = {
@@ -261,7 +288,9 @@ class _EnvInspector:
         if callable(spec_fn):
             raw_spec = spec_fn()
             if isinstance(raw_spec, Mapping):
-                meta["spec"] = dict(raw_spec)
+                meta["spec"] = copy.deepcopy(dict(raw_spec))
+        if not meta["spec"]:
+            meta["spec"] = cls.extract_factory_spec(type(env_obj), env_cfg)
         return meta
 
     @staticmethod
@@ -319,9 +348,20 @@ class _EnvInspector:
         )
 
         if not is_vector_mode:
-            if sandbox is not None and (has_var_kw or "sandbox" in params):
-                return factory(sandbox=sandbox)
-            return factory()
+            session_args: dict[str, Any] = {
+                "cfg": env_cfg,
+                "worker_info": worker_info,
+                "sandbox": sandbox,
+            }
+            kwargs: dict[str, Any] = {}
+            for key, val in session_args.items():
+                if val is None:
+                    continue
+                if key in params:
+                    kwargs[key] = val
+                elif has_var_kw and key == "sandbox":
+                    kwargs[key] = val
+            return factory(**kwargs)
 
         vector_args: dict[str, Any] = {
             "cfg": env_cfg,

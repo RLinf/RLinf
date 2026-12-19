@@ -23,7 +23,6 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Union
 
 import numpy as np
-import torch
 
 from rlinf.utils.logging import get_logger
 
@@ -62,6 +61,23 @@ def import_libero_module(module_name: str) -> ModuleType:
                     f"LIBERO_TYPE={libero_type}: failed to import "
                     f"{package}.{module_name} ({error}); falling back to libero.libero."
                 )
+
+
+def repoint_libero_config(libero_module: ModuleType) -> None:
+    """Point LIBERO's cached config at the package that is actually installed.
+
+    LIBERO writes absolute paths into a config file under ``$HOME`` the first
+    time it is imported and afterwards only reads it back, so a config left by
+    another venv on the same machine silently redirects asset and init-state
+    lookups to directories this venv does not have.
+    """
+    installed_root = os.path.dirname(os.path.abspath(libero_module.__file__))
+    try:
+        configured_root = libero_module.get_libero_path("benchmark_root")
+    except Exception:
+        configured_root = None
+    if configured_root != installed_root:
+        libero_module.set_libero_default_path(installed_root)
 
 
 def get_libero_image(
@@ -134,10 +150,41 @@ def quat2axisangle(quat: np.ndarray) -> np.ndarray:
     return (quat[:3] * 2.0 * math.acos(quat[3])) / den
 
 
+def _aggregated_libero_benchmark(
+    benchmark, benchmark_cls, name: str, suite_names: tuple[str, ...]
+):
+    """Build (or reuse cached) LIBERO benchmark keeping each task's source suite."""
+    cached = benchmark.BENCHMARK_MAPPING.get(name)
+    if cached is not None:
+        return cached
+
+    tasks = []
+    task_suite_names: list[str] = []
+    for suite_name in suite_names:
+        for task in benchmark.task_maps.get(suite_name, {}).values():
+            tasks.append(task)
+            task_suite_names.append(suite_name)
+
+    class AggregatedLibero(benchmark_cls):
+        def __init__(self, task_order_index=0):
+            super().__init__(task_order_index=task_order_index)
+            self.name = name
+            self._make_benchmark()
+
+        def _make_benchmark(self):
+            self.tasks = list(tasks)
+            self.n_tasks = len(self.tasks)
+            self.task_suite_names = list(task_suite_names)
+
+    benchmark.BENCHMARK_MAPPING[name] = AggregatedLibero
+    return AggregatedLibero
+
+
 def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     """
     Return the Benchmark class for a given name.
     For "libero_130": return a dynamically aggregated class from all suites.
+    For "libero_gso" / "libero_all": return an aggregated class keeping source suites.
     For others: delegate to the original LIBERO get_benchmark.
 
     Args:
@@ -150,6 +197,17 @@ def get_benchmark_overridden(benchmark_name: str) -> type[Benchmark]:
     Benchmark = benchmark.Benchmark
 
     name = str(benchmark_name).lower()
+    grouped = {
+        "libero_gso": ("libero_goal", "libero_spatial", "libero_object"),
+        "libero_all": (
+            "libero_goal",
+            "libero_spatial",
+            "libero_object",
+            "libero_10",
+        ),
+    }
+    if name in grouped:
+        return _aggregated_libero_benchmark(benchmark, Benchmark, name, grouped[name])
     if name == "libero_mem" and name not in benchmark.BENCHMARK_MAPPING:
         raise ImportError(
             "task_suite_name='libero_mem' requires the LIBERO-Mem fork "
@@ -247,8 +305,8 @@ def record_completed_episode_task_stats(
         return count_mask
 
     success = episode[success_key]
-    if isinstance(success, torch.Tensor):
-        success = success.cpu().numpy()
+    if hasattr(success, "detach") and hasattr(success, "cpu"):
+        success = success.detach().cpu().numpy()
     else:
         success = np.asarray(success)
 

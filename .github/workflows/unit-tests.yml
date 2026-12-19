@@ -42,7 +42,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robot_use_envs.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -174,7 +174,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robot_use_envs.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -237,7 +237,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on Ascend.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robot_use_envs.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -300,7 +300,7 @@ jobs:
           # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on MUSA.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robot_use_envs.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
