@@ -343,6 +343,19 @@ class AcceleratorManager:
         """
         return profiling_cfg.check()
 
+    # ------------------------------------------------------------------
+    # MPS API — no-op defaults, overridden per accelerator type.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def get_mps_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-CUDA MPS environment overrides for a worker, if applicable."""
+        return {}
+
+    @staticmethod
+    def verify_mps_client() -> None:
+        """Verify the current worker attached to an active MPS session. No-op by default."""
+
 
 @Hardware.register(is_default_hw=True)
 class Accelerator(Hardware):
@@ -620,3 +633,20 @@ class AcceleratorUtil:
                 accelerator_type
             ].profiling_range(label, color=color, domain=domain)
         return contextlib.nullcontext()
+
+    @staticmethod
+    def get_mps_worker_env_vars(
+        accelerator_type: AcceleratorType, env_vars: dict[str, str]
+    ) -> dict[str, str]:
+        """Return pre-CUDA MPS environment overrides for the given accelerator."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            return AcceleratorManager.manager_register[
+                accelerator_type
+            ].get_mps_worker_env_vars(env_vars)
+        return {}
+
+    @staticmethod
+    def verify_mps_client(accelerator_type: AcceleratorType) -> None:
+        """Verify MPS client attachment for the given accelerator."""
+        if accelerator_type in AcceleratorManager.manager_register:
+            AcceleratorManager.manager_register[accelerator_type].verify_mps_client()

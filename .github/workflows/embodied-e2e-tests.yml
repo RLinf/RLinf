@@ -11,7 +11,7 @@ on:
 
 jobs:
   embodied-mlp-sac-maniskill-test:
-    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' }}
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).realworld == 'true' || fromJSON(inputs.filters).maniskill_libero == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' || fromJSON(inputs.filters).openvla == 'true' || fromJSON(inputs.filters).mps == 'true' }}
     runs-on: embodied
     steps:
       - name: Checkout code
@@ -68,6 +68,12 @@ jobs:
         run: |
           unset PYTHONPATH
           rlinf train tests/e2e_tests/embodied/maniskill_ppo_openvla.yaml
+
+      - name: ManiSkill PPO MLP MPS test
+        timeout-minutes: 20
+        run: |
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml
 
       - name: Clean up
         if: always()

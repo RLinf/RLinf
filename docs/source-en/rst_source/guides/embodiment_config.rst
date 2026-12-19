@@ -597,3 +597,31 @@ using LIBERO-10 as an example.
      - Camera image height in pixels.
    * - ``init_params.camera_widths``
      - Camera image width in pixels.
+
+
+mps Configuration
+-----------------
+
+Optional NVIDIA MPS GPU sharing and pre-training SM quota tuning for colocated
+env and rollout workers. See :doc:`MPS GPU Sharing and Auto-Tuning <mps_tuning>`
+for applicability, runnable recipes, tuning parameters, and constraints.
+
+.. code:: yaml
+
+  mps:
+    enabled: false
+    env_percentage: null
+    rollout_percentage: null
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Parameter
+     - Description
+   * - ``enabled``
+     - Enable managed NVIDIA MPS before training (default ``false``).
+   * - ``env_percentage``
+     - Optional fixed SM percentage cap (1-100) for env workers; omit both caps for auto-tuning.
+   * - ``rollout_percentage``
+     - Optional fixed SM percentage cap (1-100) for rollout workers; omitted side defaults to 100.
