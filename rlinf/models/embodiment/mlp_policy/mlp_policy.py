@@ -99,6 +99,8 @@ class MLPPolicy(nn.Module, BasePolicy):
         self.value_granularity = value_granularity
 
         assert add_value_head + add_q_head <= 1
+        self.has_value_head = add_value_head
+        self.has_q_head = add_q_head
         output_dim = (
             1 if self.value_granularity == "chunk_level" else self.num_action_chunks
         )
@@ -324,7 +326,7 @@ class MLPPolicy(nn.Module, BasePolicy):
     def _predict_values(
         self, states: torch.Tensor, *, normalized: bool = False
     ) -> torch.Tensor:
-        if not hasattr(self, "value_head"):
+        if not self.has_value_head:
             raise NotImplementedError
         return self._value_prediction(
             self._normalize_policy_obs(states), normalized=normalized
@@ -389,7 +391,7 @@ class MLPPolicy(nn.Module, BasePolicy):
             action = raw_action
 
         chunk_actions = action.reshape(-1, self.num_action_chunks, self.action_dim)
-        if hasattr(self, "value_head") and calculate_values:
+        if self.has_value_head and calculate_values:
             chunk_values = self._predict_values(states)
         else:
             chunk_values = torch.zeros_like(chunk_logprobs[..., :1])
@@ -399,7 +401,7 @@ class MLPPolicy(nn.Module, BasePolicy):
     def rollout_action_kwargs(
         self, mode: Literal["train", "eval"], sampling_kwargs: dict[str, Any]
     ) -> dict[str, Any]:
-        return {"mode": mode, "return_obs": not hasattr(self, "q_head")}
+        return {"mode": mode, "return_obs": not self.has_q_head}
 
     def _preprocess_action_obs(self, env_obs, mode):
         return self.preprocess_env_obs(env_obs=env_obs)
