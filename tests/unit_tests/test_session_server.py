@@ -10080,11 +10080,12 @@ class TestMultimodalChatFoldingAndOffload:
             {
                 "algorithm": {"recompute_logprobs": False},
                 "data": {"image_processor_device": "cuda:1"},
-                "actor": {"model": {"precision": "bf16"}},
+                "actor": {"model": {"precision": 16}},
                 "session_server": {"merge_continuous_turns": "auto"},
             }
         )
-        proc_cache: dict[str, Any] = {}
+        # Integer precision (16) resolves to torch.float16 rather than CUDA device ordinal.
+        actor_cache: dict[Any, Any] = {}
         for gid in (20, 21):
             in_ch = _StubCh(
                 [
@@ -10098,8 +10099,178 @@ class TestMultimodalChatFoldingAndOffload:
             pl_ch = _StubCh({gid: _make_group_payload(gid)})
             pl_ch.name = "Payload"
             res = receive_rollout_result(
-                in_ch, [pl_ch], cfg, processor_cache=proc_cache
+                in_ch,
+                [pl_ch],
+                cfg,
+                processor_factory=lambda: (
+                    load_calls.append("factory"),
+                    proc,
+                )[1],
+                image_cache=actor_cache,
             )
             assert res.multi_modal_inputs is not None
-        assert len(load_calls) == 1
+            assert res.multi_modal_inputs[0]["pixel_values"][0].dtype == torch.float16
+            assert res.multi_modal_inputs[0]["pixel_values"][0].device.type == "cpu"
         assert seen_devices == ["cuda:1"]
+        assert all(
+            pv.device.type == "cpu" and grid.device.type == "cpu"
+            for pv, grid, _ in actor_cache.values()
+        )
+
+        # Fallback without processor_factory loads via load_multimodal_processor.
+        in_ch = _StubCh(
+            [
+                GroupDelivery(
+                    group_id=22,
+                    task_name="vlm",
+                    payload_ref=PayloadRef(locator="channel://Payload", key=22),
+                )
+            ]
+        )
+        pl_ch = _StubCh({22: _make_group_payload(22)})
+        pl_ch.name = "Payload"
+        res_fallback = receive_rollout_result(in_ch, [pl_ch], cfg)
+        assert res_fallback.multi_modal_inputs is not None
+        assert any(call is cfg for call in load_calls)
+
+    def test_hub_cache_pixel_policy_and_generated_visual_token_voids_multimodal_group(
+        self, tmp_path, monkeypatch
+    ):
+        import base64
+
+        from huggingface_hub import constants
+
+        from rlinf.data.schema.reasoning_results import DiscardedGroup
+        from rlinf.utils.multimodal import (
+            get_visual_special_token_ids_from_config_file,
+            image_processor_pixel_policy_from_config_file,
+        )
+
+        # 1. Offline Hub cache fallback for config.json (nested) and preprocessor_config.json.
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        repo = tmp_path / "models--rlinf--tiny-vlm"
+        revision = "b" * 40
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(revision)
+        snap = repo / "snapshots" / revision
+        snap.mkdir(parents=True)
+        (snap / "config.json").write_text(
+            json.dumps(
+                {
+                    "vision_start_token_id": 10,
+                    "vision_config": {"image_token_id": 11},
+                    "text_config": {"video_token_id": 13},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (snap / "preprocessor_config.json").write_text(
+            json.dumps(
+                {
+                    "patch_size": 16,
+                    "merge_size": 2,
+                    "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+                }
+            ),
+            encoding="utf-8",
+        )
+        model_id = "rlinf/tiny-vlm"
+        assert get_visual_special_token_ids_from_config_file(model_id) == [10, 11, 13]
+        assert image_processor_pixel_policy_from_config_file(model_id) == (
+            32,
+            65536,
+            16777216,
+        )
+
+        # 2. Generating <|image_pad|> or <|vision_start|> in multimodal chat or
+        #    token-ID /generate voids the group with HTTP 410 under default config.
+        chat, proc = self._make_vision_chat()
+        tok = proc.tokenizer
+        img = self._make_png(64, 64, (1, 2, 3))
+        img_uri = f"data:image/png;base64,{base64.b64encode(img).decode('ascii')}"
+
+        async def _run() -> None:
+            for idx, (mode, bad_tok) in enumerate(
+                (("chat", 11), ("chat", 10), ("generate", 11), ("generate", 10))
+            ):
+
+                class _BadBackend:
+                    def __init__(self, bad_id: int) -> None:
+                        self._bad_id = bad_id
+
+                    async def async_post(
+                        self, path, body, headers=None, timeout_s=None
+                    ):
+                        del path, body, headers, timeout_s
+                        out_ids = [self._bad_id, tok.eos_token_id]
+                        return {
+                            "output_ids": out_ids,
+                            "meta_info": {
+                                "finish_reason": {
+                                    "type": "stop",
+                                    "matched": tok.eos_token_id,
+                                },
+                                "weight_version": 1,
+                                "output_token_logprobs": [[-0.1, t] for t in out_ids],
+                                "cached_tokens": 0,
+                            },
+                        }
+
+                reports: list[Any] = []
+                entry, _ = TestMultimodalSessionServer._make_entry(
+                    router_client=_BadBackend(bad_tok),
+                    detokenize=False,
+                    model={"model_path": model_id},
+                    reports=reports,
+                )
+                entry._chat_entry = chat
+                gid = 50 + idx
+                open_resp = await entry.create_session(
+                    {
+                        "group_id": gid,
+                        "task_name": "vlm",
+                        "group_size": 1,
+                        "traj_index": 0,
+                    }
+                )
+                sid = open_resp.content["session_id"]
+                if mode == "chat":
+                    resp = await entry.chat_completions(
+                        sid,
+                        {
+                            "model": "stub-vlm",
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "image_url",
+                                            "image_url": {"url": img_uri},
+                                        },
+                                        {"type": "text", "text": "go"},
+                                    ],
+                                }
+                            ],
+                        },
+                    )
+                else:
+                    resp = await entry.generate(
+                        sid,
+                        {
+                            "input_ids": [1, 10, 11, 12, 2],
+                            "image_data": [img],
+                            "sampling_params": {"max_new_tokens": 8},
+                        },
+                    )
+                assert resp.status_code == 410
+                msg = (
+                    resp.content["error"]["message"]
+                    if mode == "chat"
+                    else resp.content["error"]
+                )
+                assert str(bad_tok) in msg
+                assert any(
+                    isinstance(r, DiscardedGroup) and r.group_id == gid for r in reports
+                )
+
+        asyncio.run(_run())

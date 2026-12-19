@@ -553,7 +553,7 @@ def expand_segment_multimodal_inputs(
             )
 
     resolved_dtype = pixel_dtype
-    if isinstance(resolved_dtype, str):
+    if resolved_dtype is not None and not isinstance(resolved_dtype, torch.dtype):
         from rlinf.utils.precision import torch_dtype_from_precision
 
         resolved_dtype = torch_dtype_from_precision(resolved_dtype)
