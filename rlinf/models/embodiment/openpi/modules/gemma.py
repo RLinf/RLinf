@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Literal
 
 import torch
@@ -425,9 +425,16 @@ class Attention(nn.Module):
 class FeedForward(nn.Module):
     """Feed forward module."""
 
-    def __init__(self, features: int, hidden_dim: int, pytorch_numerics: bool = False):
+    def __init__(
+        self,
+        features: int,
+        hidden_dim: int,
+        pytorch_numerics: bool = False,
+        linear_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None = None,
+    ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.linear_fn = linear_fn
         self.features = features
         self.hidden_dim = hidden_dim
         self.w_gating = nn.Parameter(torch.empty(2, features, hidden_dim))
@@ -441,6 +448,15 @@ class FeedForward(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         dtype = x.dtype
+        if self.linear_fn is not None:
+            gate = self.linear_fn(x, self.w_gating[0].T.to(dtype))
+            value = self.linear_fn(x, self.w_gating[1].T.to(dtype))
+            activations = (
+                F.gelu(gate, approximate="tanh") * value
+                if self.pytorch_numerics
+                else gelu_glu(gate, value)
+            )
+            return self.linear_fn(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
             gate = F.linear(x, self.w_gating[0].T.contiguous().to(dtype))
             value = F.linear(x, self.w_gating[1].T.contiguous().to(dtype))

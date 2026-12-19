@@ -135,6 +135,7 @@ class Pi0(model.BaseModel):
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
             dtype_mm=config.dtype,
+            mha_fast_path=config.siglip_mha_fast_path,
             temporal_layers=(
                 config.short_memory_temporal_layers if config.short_memory else ()
             ),
@@ -173,6 +174,38 @@ class Pi0(model.BaseModel):
             )
 
         self._init_weights()
+        if config.batch_invariant_ops:
+            from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+                batch_invariant_linear,
+                batch_invariant_patch_embedding,
+                replace_linear_modules,
+            )
+
+            self.img.stem.patch_embed_fn = batch_invariant_patch_embedding
+            for layer in self.llm.layers:
+                for proj in (
+                    layer.attn.q_proj,
+                    layer.attn.k_proj,
+                    layer.attn.v_proj,
+                    layer.attn.o_proj,
+                ):
+                    if proj[1] is not None:
+                        proj[1] = replace_linear_modules(proj[1])
+                replace_linear_modules(layer.pre_attention_norms[1])
+                replace_linear_modules(layer.pre_ffw_norms[1])
+                if type(layer.mlps[1]) is gemma.FeedForward:
+                    layer.mlps[1].linear_fn = batch_invariant_linear
+            replace_linear_modules(self.llm.final_norms[1])
+            for attr in (
+                "action_in_proj",
+                "action_out_proj",
+                *(
+                    ("time_mlp_in", "time_mlp_out")
+                    if config.pi05
+                    else ("state_proj", "action_time_mlp_in", "action_time_mlp_out")
+                ),
+            ):
+                setattr(self, attr, replace_linear_modules(getattr(self, attr)))
         self._init_rlinf_runtime(
             num_steps=num_steps,
             action_env_dim=action_env_dim,

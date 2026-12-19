@@ -459,6 +459,28 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
             openpi:
               torch_compile: False
 
+   - **Batch-invariant kernels**: Rollout and actor replay can produce different log-probabilities for the same action when they use different batch sizes. Enable ``batch_invariant_ops`` so the SigLIP image patch embedding, action-expert projections, feed-forward layers, adaptive RMSNorm modulation, action/state/time MLPs, value head, and ``flow_noise`` head keep a fixed forward reduction order across batch sizes (FP32 inputs use TF32x3 with FP32 accumulation). Requires an NVIDIA Ampere or newer GPU, PyTorch 2.6 or later, and Triton:
+
+     .. code-block:: yaml
+
+        actor:
+          model:
+            openpi:
+              batch_invariant_ops: true
+
+     Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi``. Omit the key or set it to ``false`` to use standard PyTorch operators. Enabling ``batch_invariant_ops`` automatically disables the SigLIP MHA fast path unless explicitly overridden. To verify the effect, match weights, forward precision, and attention implementation between rollout and actor, enable ``algorithm.recompute_logprobs: True``, and check ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step; also check step time and peak GPU memory at your usual batch sizes because the patch embedding builds a temporary patch matrix.
+
+   - **SigLIP MHA fast path**: PyTorch's ``nn.MultiheadAttention`` uses an inference-only fast path in eval mode with ``torch.no_grad()`` that differs numerically from the training attention path. By default (``siglip_mha_fast_path: null``), it is automatically disabled when ``batch_invariant_ops`` is enabled and kept on otherwise, or set false or true explicitly (ignored when ``pytorch_numerics: true``):
+
+     .. code-block:: yaml
+
+        actor:
+          model:
+            openpi:
+              siglip_mha_fast_path: false
+
+     Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi``; eval-only configs set it under ``rollout.model.openpi.siglip_mha_fast_path``.
+
    **LoRA and FSDP sharding**
 
    - Set ``actor.model.is_lora: True`` and ``actor.model.lora_rank: 8`` to fine-tune the VLM with LoRA. Keep ``gradient_checkpointing: False`` in RL recipes (SFT and online DAgger support ``gradient_checkpointing: True`` with ``gradient_checkpointing_use_reentrant: False``; see :doc:`sft_openpi`).

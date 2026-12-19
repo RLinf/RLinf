@@ -456,6 +456,28 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
             openpi:
               torch_compile: False
 
+   - **Batch-invariant 算子**：rollout 与 actor 使用不同 batch size 时，同一动作的 log-prob 可能出现偏差。启用 ``batch_invariant_ops`` 后，SigLIP patch 投影与 action expert 的注意力投影、FFN、adaRMS 调制、动作/状态/时间 MLP、value head 及 ``flow_noise`` 噪声头保持固定前向累加顺序（FP32 用 TF32x3、FP32 累加）。需要 NVIDIA Ampere 及以上 GPU、PyTorch 2.6+ 与 Triton：
+
+     .. code-block:: yaml
+
+        actor:
+          model:
+            openpi:
+              batch_invariant_ops: true
+
+     Hugging Face rollout 默认继承 actor 设置，也可在 ``rollout.model.openpi`` 下单独覆盖；省略或设为 ``false`` 时使用标准 PyTorch 算子。开启该选项时会自动关闭 SigLIP MHA fast path（除非显式覆盖）。验证效果时，保持 rollout 与 actor 的权重、前向精度和注意力实现一致，开启 ``algorithm.recompute_logprobs: True`` 并查看首次优化器更新前的 ``train/actor/rollout_train_joint_logprob_gap_max``；由于图像 patch 投影会构建临时矩阵，还应在常用 batch size 下检查每步耗时与峰值显存。
+
+   - **SigLIP MHA fast path**：PyTorch 的 ``nn.MultiheadAttention`` 在 eval 模式配合 ``torch.no_grad()`` 下会触发推理专用 fast path，其数值结果与训练路径存在差异。默认 ``siglip_mha_fast_path: null`` 会在启用 ``batch_invariant_ops`` 时自动关闭该路径，其余情况保持开启；也可显式设为 false 或 true 覆盖（启用 ``pytorch_numerics: true`` 时无额外效果）：
+
+     .. code-block:: yaml
+
+        actor:
+          model:
+            openpi:
+              siglip_mha_fast_path: false
+
+     Hugging Face rollout 默认继承 actor 设置，也可在 ``rollout.model.openpi`` 下单独覆盖；纯评估配置直接设在 ``rollout.model.openpi.siglip_mha_fast_path`` 下。
+
    **LoRA 与 FSDP 分片**
 
    - 对 VLM 做 LoRA 微调时，设置 ``actor.model.is_lora: True`` 与 ``actor.model.lora_rank: 8``。RL 配方保持 ``gradient_checkpointing: False``\ （SFT 与在线 DAgger 支持 ``gradient_checkpointing: True`` 配合 ``gradient_checkpointing_use_reentrant: False``，见 :doc:`sft_openpi`）。

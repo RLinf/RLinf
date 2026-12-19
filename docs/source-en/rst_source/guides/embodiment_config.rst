@@ -418,6 +418,18 @@ actor
        **not** the network horizon: that comes from ``openpi.action_horizon``
        when set, otherwise the official OpenPI ``TrainConfig.model.action_horizon``
        for ``openpi.config_name``. See :doc:`../examples/embodied/pi0`.
+   * - ``actor.model.openpi.batch_invariant_ops``
+     - Use batch-invariant Triton kernels for OpenPI's SigLIP patch embedding,
+       action-expert projections, feed-forward layers, adaptive RMSNorm
+       modulation, action/state/time MLPs, value head, and ``flow_noise`` head
+       to reduce log-prob differences across batch sizes. See
+       :doc:`../examples/embodied/pi0`.
+   * - ``actor.model.openpi.siglip_mha_fast_path``
+     - Whether OpenPI's SigLIP ``nn.MultiheadAttention`` blocks may use
+       PyTorch's inference-only fast path. Defaults to ``null`` (automatically
+       ``false`` when ``batch_invariant_ops`` is ``true``, otherwise ``true``);
+       set ``true`` or ``false`` explicitly to override. See
+       :doc:`../examples/embodied/pi0`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``

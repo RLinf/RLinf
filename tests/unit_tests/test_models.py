@@ -1588,10 +1588,19 @@ def test_siglip_current_only_matches_single_frame(
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_siglip_attention_preserves_outputs_and_gradients():
+@pytest.mark.parametrize("mha_fast_path", [True, False])
+def test_siglip_attention_preserves_outputs_and_gradients(mha_fast_path):
     torch.manual_seed(0)
-    block = Encoder1DBlock(dim=32, num_heads=2).double().train()
-    reference = copy.deepcopy(block)
+    block = (
+        Encoder1DBlock(dim=32, num_heads=2, mha_fast_path=mha_fast_path)
+        .double()
+        .train()
+    )
+    torch.nn.init.normal_(block.attn.in_proj_bias)
+    torch.nn.init.normal_(block.attn.out_proj.bias)
+    reference = Encoder1DBlock(dim=32, num_heads=2).double().train()
+    reference.load_state_dict(block.state_dict())
+    assert block.attn.batch_first is mha_fast_path
 
     def request_weights(module, args, kwargs):
         return args, {**kwargs, "need_weights": True}
@@ -1607,6 +1616,11 @@ def test_siglip_attention_preserves_outputs_and_gradients():
     actual = block(inputs)
     expected = reference(reference_inputs)
     assert returned_weights == [None]
+    if not mha_fast_path:
+        with torch.no_grad():
+            inference = block.eval()(inputs.detach())
+        torch.testing.assert_close(actual.detach(), inference, rtol=0, atol=0)
+        block.train()
     torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
     actual.square().sum().backward()
     expected.square().sum().backward()
@@ -1619,6 +1633,948 @@ def test_siglip_attention_preserves_outputs_and_gradients():
         torch.testing.assert_close(
             parameter.grad, reference_parameter.grad, rtol=1e-10, atol=1e-10
         )
+
+
+def test_siglip_mha_fast_path_bypass(monkeypatch):
+    torch.manual_seed(0)
+    fast_block = Encoder1DBlock(dim=32, num_heads=2, mha_fast_path=True)
+    torch.nn.init.normal_(fast_block.attn.in_proj_bias)
+    torch.nn.init.normal_(fast_block.attn.out_proj.bias)
+    aligned_block = Encoder1DBlock(dim=32, num_heads=2, mha_fast_path=False)
+    aligned_block.load_state_dict(fast_block.state_dict())
+
+    native_mha = torch._native_multi_head_attention
+    fast_path_calls = []
+
+    def spy_native_mha(*args, **kwargs):
+        fast_path_calls.append(len(args))
+        return native_mha(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "_native_multi_head_attention", spy_native_mha)
+
+    inputs_3d = torch.randn(2, 5, 32)
+    inputs_4d = torch.randn(2, 3, 5, 32)
+
+    fast_block.train()
+    train_out_3d = fast_block(inputs_3d).detach()
+    train_out_4d = fast_block(inputs_4d).detach()
+    assert fast_path_calls == []
+
+    fast_block.eval()
+    aligned_block.eval()
+    with torch.no_grad():
+        fast_block(inputs_3d)
+        assert len(fast_path_calls) == 1
+
+        fast_path_calls.clear()
+        eval_out_3d = aligned_block(inputs_3d)
+        eval_out_4d = aligned_block(inputs_4d)
+        assert fast_path_calls == []
+
+    torch.testing.assert_close(eval_out_3d, train_out_3d, rtol=0, atol=0)
+    torch.testing.assert_close(eval_out_4d, train_out_4d, rtol=0, atol=0)
+
+
+def _batch_invariant_cuda_skip_reason() -> str | None:
+    if torch.version.cuda is None or not torch.cuda.is_available():
+        return "Requires NVIDIA CUDA"
+    if torch.cuda.get_device_capability()[0] < 8:
+        return "Requires NVIDIA Ampere (SM80+) GPU"
+    if not (
+        hasattr(torch.library, "triton_op") and hasattr(torch.library, "wrap_triton")
+    ):
+        return "Requires PyTorch 2.6+ torch.library Triton ops"
+    return None
+
+
+_BATCH_INVARIANT_CUDA_SKIP_REASON = _batch_invariant_cuda_skip_reason()
+_requires_batch_invariant_cuda = pytest.mark.skipif(
+    _BATCH_INVARIANT_CUDA_SKIP_REASON is not None,
+    reason=_BATCH_INVARIANT_CUDA_SKIP_REASON or "",
+)
+
+
+@_requires_batch_invariant_cuda
+@pytest.mark.parametrize("out_features", [37, 192])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("bias", [True, False])
+def test_batch_invariant_linear(out_features, dtype, bias):
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        BatchInvariantLinear,
+    )
+
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        linear = BatchInvariantLinear(
+            67, out_features, bias=bias, device="cuda", dtype=dtype
+        )
+        if not bias:
+            assert linear.bias is None
+        reference = torch.nn.Linear(
+            67, out_features, bias=bias, device="cuda", dtype=dtype
+        )
+        reference.load_state_dict(linear.state_dict())
+        samples = torch.randn(3, 5, 67, device="cuda", dtype=dtype, requires_grad=True)
+        # Take the same sample from a different tile and row offset in a larger batch.
+        neighbors = torch.randn(7, 5, 67, device="cuda", dtype=dtype)
+        larger = torch.cat((neighbors, samples.detach(), neighbors))
+
+        actual = linear(samples)
+        torch.testing.assert_close(
+            actual.detach(), linear(larger)[7:10], rtol=0, atol=0
+        )
+        # Verify exact invariance across batch sizes spanning 1..128 rows.
+        batch_128 = torch.randn(128, 67, device="cuda", dtype=dtype)
+        with torch.no_grad():
+            full_128 = linear(batch_128)
+            for micro in (1, 7, 33, 64):
+                split_128 = torch.cat([linear(p) for p in batch_128.split(micro)])
+                torch.testing.assert_close(split_128, full_128, rtol=0, atol=0)
+        ref_samples = samples.detach().clone().requires_grad_()
+        expected = reference(ref_samples)
+        tol = {"rtol": 1e-2, "atol": 1e-2} if dtype == torch.float16 else {}
+        torch.testing.assert_close(actual, expected, **tol)
+        grad = torch.randn_like(actual)
+        actual.backward(grad)
+        expected.backward(grad)
+        torch.testing.assert_close(samples.grad, ref_samples.grad, **tol)
+        torch.testing.assert_close(linear.weight.grad, reference.weight.grad, **tol)
+        if bias:
+            torch.testing.assert_close(linear.bias.grad, reference.bias.grad, **tol)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+
+
+def test_batch_invariant_linear_validation(monkeypatch):
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        _is_sm80_or_newer,
+        batch_invariant_linear,
+    )
+
+    cpu_x = torch.randn(2, 4)
+    cpu_w = torch.randn(3, 4)
+    with pytest.raises(ValueError, match="at least 1 dimension"):
+        batch_invariant_linear(torch.tensor(1.0), cpu_w)
+    with pytest.raises(ValueError, match="2D weight"):
+        batch_invariant_linear(cpu_x, torch.randn(3, 4, 1))
+    with pytest.raises(ValueError, match="same NVIDIA CUDA device"):
+        batch_invariant_linear(cpu_x, cpu_w)
+
+    if torch.version.cuda is not None and torch.cuda.is_available():
+        cuda_x = torch.randn(2, 4, device="cuda", dtype=torch.float32)
+        cuda_w_fp32 = torch.randn(3, 4, device="cuda", dtype=torch.float32)
+        cuda_w_bf16 = torch.randn(3, 4, device="cuda", dtype=torch.bfloat16)
+        cuda_b_bf16 = torch.randn(3, device="cuda", dtype=torch.bfloat16)
+        cuda_w_fp64 = torch.randn(3, 4, device="cuda", dtype=torch.float64)
+    else:
+        monkeypatch.setattr(torch.version, "cuda", "12.4")
+        cuda_dev = torch.device("cuda", 0)
+        cuda_x = SimpleNamespace(
+            device=cuda_dev, ndim=2, shape=(2, 4), dtype=torch.float32
+        )
+        cuda_w_fp32 = SimpleNamespace(
+            device=cuda_dev, ndim=2, shape=(3, 4), dtype=torch.float32
+        )
+        cuda_w_bf16 = SimpleNamespace(
+            device=cuda_dev, ndim=2, shape=(3, 4), dtype=torch.bfloat16
+        )
+        cuda_b_bf16 = SimpleNamespace(
+            device=cuda_dev, ndim=1, shape=(3,), dtype=torch.bfloat16
+        )
+        cuda_w_fp64 = SimpleNamespace(
+            device=cuda_dev, ndim=2, shape=(3, 4), dtype=torch.float64
+        )
+
+    try:
+        _is_sm80_or_newer.cache_clear()
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None: (7, 5)
+        )
+        with pytest.raises(ValueError, match="SM80"):
+            batch_invariant_linear(cuda_x, cuda_w_fp32)
+
+        _is_sm80_or_newer.cache_clear()
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None: (8, 0)
+        )
+        with pytest.raises(ValueError, match="matching input, weight, and bias dtypes"):
+            batch_invariant_linear(cuda_x, cuda_w_bf16)
+        with pytest.raises(ValueError, match="matching input, weight, and bias dtypes"):
+            batch_invariant_linear(cuda_x, cuda_w_fp32, cuda_b_bf16)
+        with pytest.raises(ValueError, match="FP32, BF16, or FP16"):
+            batch_invariant_linear(cuda_x, cuda_w_fp64)
+    finally:
+        _is_sm80_or_newer.cache_clear()
+
+
+def test_batch_invariant_replace_linear_modules_and_conv_guard():
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        BatchInvariantLinear,
+        batch_invariant_patch_embedding,
+        replace_linear_modules,
+    )
+    from rlinf.models.embodiment.openpi.modules.siglip import Float32Conv2d
+
+    class CustomLinear(torch.nn.Linear):
+        pass
+
+    with torch.device("meta"):
+        container = torch.nn.Module()
+        container.seq = torch.nn.Sequential(
+            torch.nn.Linear(8, 16),
+            torch.nn.ReLU(),
+            torch.nn.Linear(16, 4, bias=False),
+        )
+        container.mods = torch.nn.ModuleList(
+            [torch.nn.Linear(4, 4), CustomLinear(4, 4)]
+        )
+        container.eval()
+
+        orig_keys = list(container.state_dict().keys())
+        orig_w0 = container.seq[0].weight
+        orig_b0 = container.seq[0].bias
+        orig_custom = container.mods[1]
+
+        replaced = replace_linear_modules(container)
+        assert replaced is container
+        assert list(container.state_dict().keys()) == orig_keys
+        assert type(container.seq[0]) is BatchInvariantLinear
+        assert container.seq[0].weight is orig_w0
+        assert container.seq[0].bias is orig_b0
+        assert container.seq[0].training is False
+        assert type(container.seq[2]) is BatchInvariantLinear
+        assert container.seq[2].bias is None
+        assert type(container.mods[0]) is BatchInvariantLinear
+        assert (
+            container.mods[1] is orig_custom and type(container.mods[1]) is CustomLinear
+        )
+
+        leaf = torch.nn.Linear(4, 2)
+        leaf_w = leaf.weight
+        replaced_leaf = replace_linear_modules(leaf)
+        assert type(replaced_leaf) is BatchInvariantLinear
+        assert replaced_leaf.weight is leaf_w
+
+    with pytest.raises(ValueError, match="patch_embed_fn"):
+        Float32Conv2d(
+            3,
+            8,
+            kernel_size=4,
+            stride=2,
+            patch_embed_fn=batch_invariant_patch_embedding,
+        )
+    with pytest.raises(ValueError, match="patch_embed_fn"):
+        Float32Conv2d(
+            3,
+            8,
+            kernel_size=4,
+            stride=4,
+            padding=1,
+            patch_embed_fn=batch_invariant_patch_embedding,
+        )
+    with pytest.raises(ValueError, match="patch_embed_fn"):
+        conv = Float32Conv2d(3, 8, kernel_size=4, stride=4, dilation=2)
+        conv.patch_embed_fn = batch_invariant_patch_embedding
+    with pytest.raises(ValueError, match="patch_embed_fn"):
+        conv = Float32Conv2d(4, 8, kernel_size=4, stride=4, groups=2)
+        conv.patch_embed_fn = batch_invariant_patch_embedding
+
+
+@_requires_batch_invariant_cuda
+def test_batch_invariant_linear_strided_autocast_and_compile():
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        BatchInvariantLinear,
+        batch_invariant_linear,
+    )
+    from rlinf.models.embodiment.openpi.modules.gemma import FeedForward
+
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        torch.manual_seed(0)
+        # 1. Non-contiguous transposed and strided weights: forward + backward + invariance.
+        for layout in ("transposed", "strided"):
+            x = torch.randn(3, 5, 67, device="cuda", requires_grad=True)
+            x_ref = x.detach().clone().requires_grad_()
+            if layout == "transposed":
+                w_base = torch.randn(67, 37, device="cuda", requires_grad=True)
+                w_ref_base = w_base.detach().clone().requires_grad_()
+                w = w_base.T
+                w_ref = w_ref_base.T
+            else:
+                w_base = torch.randn(37, 134, device="cuda", requires_grad=True)
+                w_ref_base = w_base.detach().clone().requires_grad_()
+                w = w_base[:, ::2]
+                w_ref = w_ref_base[:, ::2]
+            assert not w.is_contiguous()
+            b = torch.randn(37, device="cuda", requires_grad=True)
+            b_ref = b.detach().clone().requires_grad_()
+
+            actual = batch_invariant_linear(x, w, b)
+            expected = torch.nn.functional.linear(x_ref, w_ref, b_ref)
+            torch.testing.assert_close(actual, expected)
+            larger = torch.cat((torch.randn(7, 5, 67, device="cuda"), x.detach()))
+            torch.testing.assert_close(
+                actual.detach(),
+                batch_invariant_linear(larger, w, b)[7:],
+                rtol=0,
+                atol=0,
+            )
+
+            grad = torch.randn_like(actual)
+            actual.backward(grad)
+            expected.backward(grad)
+            torch.testing.assert_close(x.grad, x_ref.grad)
+            torch.testing.assert_close(w_base.grad, w_ref_base.grad)
+            torch.testing.assert_close(b.grad, b_ref.grad)
+
+        # 2. CUDA BF16 autocast forward + backward with FP32 parameters.
+        linear = BatchInvariantLinear(
+            67, 37, bias=True, device="cuda", dtype=torch.float32
+        )
+        reference = torch.nn.Linear(
+            67, 37, bias=True, device="cuda", dtype=torch.float32
+        )
+        reference.load_state_dict(linear.state_dict())
+        samples = torch.randn(3, 5, 67, device="cuda", requires_grad=True)
+        ref_samples = samples.detach().clone().requires_grad_()
+        larger = torch.cat((torch.randn(7, 5, 67, device="cuda"), samples.detach()))
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            actual_amp = linear(samples)
+            actual_amp_large = linear(larger)[7:]
+            expected_amp = reference(ref_samples)
+        assert actual_amp.dtype is torch.bfloat16
+        torch.testing.assert_close(
+            actual_amp.detach(), actual_amp_large.detach(), rtol=0, atol=0
+        )
+        torch.testing.assert_close(actual_amp, expected_amp)
+        grad_amp = torch.randn_like(actual_amp)
+        actual_amp.backward(grad_amp)
+        expected_amp.backward(grad_amp)
+        assert samples.grad.dtype is torch.float32
+        assert linear.weight.grad.dtype is torch.float32
+        assert linear.bias.grad.dtype is torch.float32
+        torch.testing.assert_close(samples.grad, ref_samples.grad)
+        torch.testing.assert_close(linear.weight.grad, reference.weight.grad)
+        torch.testing.assert_close(linear.bias.grad, reference.bias.grad)
+
+        # 3. torch.compile(fullgraph=True, dynamic=True) for Linear, .T weights, and FeedForward.
+        compiled_layer = torch.compile(
+            BatchInvariantLinear(67, 37, bias=True, device="cuda", dtype=torch.float32),
+            fullgraph=True,
+            dynamic=True,
+        )
+        w_t = torch.randn(67, 37, device="cuda", requires_grad=True)
+        b_t = torch.randn(37, device="cuda", requires_grad=True)
+
+        @torch.compile(fullgraph=True, dynamic=True)
+        def compiled_transposed(inp, weight_t, bias_t):
+            return batch_invariant_linear(inp, weight_t.T, bias_t)
+
+        ffn = FeedForward(64, 128, linear_fn=batch_invariant_linear).to(
+            device="cuda", dtype=torch.bfloat16
+        )
+        compiled_ffn = torch.compile(ffn, fullgraph=True, dynamic=True)
+
+        for batch in (2, 5):
+            inp = torch.randn(batch, 4, 67, device="cuda", requires_grad=True)
+            out = compiled_layer(inp)
+            out_ref = torch.nn.functional.linear(
+                inp.detach(),
+                compiled_layer.weight.detach(),
+                compiled_layer.bias.detach(),
+            )
+            torch.testing.assert_close(out.detach(), out_ref)
+            out.sum().backward()
+            assert inp.grad is not None and torch.isfinite(inp.grad).all()
+
+            inp2 = torch.randn(batch, 67, device="cuda", requires_grad=True)
+            out2 = compiled_transposed(inp2, w_t, b_t)
+            out2_ref = torch.nn.functional.linear(
+                inp2.detach(), w_t.T.detach(), b_t.detach()
+            )
+            torch.testing.assert_close(out2.detach(), out2_ref)
+            out2.sum().backward()
+            assert inp2.grad is not None and torch.isfinite(inp2.grad).all()
+
+            ffn_inp = torch.randn(
+                batch, 8, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True
+            )
+            ffn_out = compiled_ffn(ffn_inp)
+            with torch.no_grad():
+                ffn_eager = ffn(ffn_inp.detach())
+            torch.testing.assert_close(ffn_out.detach(), ffn_eager, rtol=0, atol=0)
+            ffn_out.sum().backward()
+            assert ffn_inp.grad is not None and torch.isfinite(ffn_inp.grad).all()
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+
+
+@_requires_batch_invariant_cuda
+def test_batch_invariant_patch_embedding():
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        batch_invariant_patch_embedding,
+    )
+
+    previous_precision = torch.get_float32_matmul_precision()
+    previous_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+    torch.set_float32_matmul_precision("highest")
+    torch.backends.cudnn.allow_tf32 = False
+    try:
+        image = torch.randn(2, 3, 14, 21, device="cuda", requires_grad=True)
+        weight = torch.randn(32, 3, 7, 7, device="cuda", requires_grad=True)
+        bias = torch.randn(32, device="cuda", requires_grad=True)
+
+        actual = batch_invariant_patch_embedding(image, weight, bias)
+        expected = torch.nn.functional.conv2d(image, weight, bias, stride=7)
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=5e-5)
+        larger = torch.cat((image.detach().repeat(3, 1, 1, 1), image))
+        torch.testing.assert_close(
+            actual.detach(),
+            batch_invariant_patch_embedding(larger, weight, bias)[-2:],
+            rtol=0,
+            atol=0,
+        )
+        grad = torch.randn_like(actual)
+        args = (image, weight, bias)
+        for actual_grad, expected_grad in zip(
+            torch.autograd.grad(actual, args, grad),
+            torch.autograd.grad(expected, args, grad),
+        ):
+            torch.testing.assert_close(actual_grad, expected_grad, atol=2e-5, rtol=5e-5)
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+        torch.backends.cudnn.allow_tf32 = previous_cudnn_tf32
+
+
+@pytest.mark.parametrize("invalid_value", ["true", 1, None])
+def test_openpi_rejects_non_bool_batch_invariant_ops(invalid_value):
+    from rlinf.models.embodiment.openpi import get_model
+
+    cfg = OmegaConf.create({"openpi": {"batch_invariant_ops": invalid_value}})
+    with pytest.raises(ValueError, match="openpi.batch_invariant_ops"):
+        get_model(cfg)
+
+
+@pytest.mark.parametrize("invalid_value", ["false", 0])
+def test_openpi_rejects_non_bool_siglip_mha_fast_path(invalid_value):
+    from rlinf.models.embodiment.openpi import get_model
+
+    cfg = OmegaConf.create({"openpi": {"siglip_mha_fast_path": invalid_value}})
+    with pytest.raises(ValueError, match="openpi.siglip_mha_fast_path"):
+        get_model(cfg)
+
+
+def test_openpi_get_model_validates_batch_invariant_prerequisites(monkeypatch):
+    from rlinf.models.embodiment.openpi import get_model
+    from rlinf.models.embodiment.openpi.modules import batch_invariant
+
+    cfg = OmegaConf.create(
+        {
+            "model_path": "/nonexistent/checkpoint",
+            "openpi": {"batch_invariant_ops": True},
+        }
+    )
+
+    try:
+        batch_invariant._is_sm80_or_newer.cache_clear()
+        monkeypatch.setattr(batch_invariant, "triton", None)
+        with pytest.raises(ImportError, match="Triton"):
+            get_model(cfg)
+
+        monkeypatch.setattr(batch_invariant, "triton", object())
+        monkeypatch.setattr(torch.version, "cuda", None)
+        with pytest.raises(ValueError, match="SM80"):
+            get_model(cfg)
+
+        monkeypatch.setattr(torch.version, "cuda", "12.4")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(ValueError, match="SM80"):
+            get_model(cfg)
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda device=None: (7, 5)
+        )
+        with pytest.raises(ValueError, match="SM80"):
+            get_model(cfg)
+    finally:
+        batch_invariant._is_sm80_or_newer.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    ["libero_spatial_ppo_openpi", "libero_spatial_ppo_openpi_pi05"],
+)
+def test_openpi_hydra_batch_invariant_ops_override(config_name):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        default_cfg = compose(config_name=config_name)
+        override_cfg = compose(
+            config_name=config_name,
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+
+    assert default_cfg.actor.model.openpi.batch_invariant_ops is False
+    assert override_cfg.actor.model.openpi.batch_invariant_ops is True
+
+
+@pytest.mark.parametrize(
+    "config_name",
+    ["libero_spatial_ppo_openpi", "libero_spatial_ppo_openpi_pi05"],
+)
+def test_openpi_hydra_siglip_mha_fast_path_override(config_name):
+    from hydra import compose, initialize_config_dir
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        default_cfg = compose(config_name=config_name)
+        override_cfg = compose(
+            config_name=config_name,
+            overrides=["actor.model.openpi.siglip_mha_fast_path=false"],
+        )
+
+    assert default_cfg.actor.model.openpi.siglip_mha_fast_path is None
+    assert override_cfg.actor.model.openpi.siglip_mha_fast_path is False
+
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    assert Pi0Config(batch_invariant_ops=False).siglip_mha_fast_path is True
+    assert Pi0Config(batch_invariant_ops=True).siglip_mha_fast_path is False
+    assert (
+        Pi0Config(
+            batch_invariant_ops=True, siglip_mha_fast_path=True
+        ).siglip_mha_fast_path
+        is True
+    )
+    assert (
+        Pi0Config(
+            batch_invariant_ops=False, siglip_mha_fast_path=False
+        ).siglip_mha_fast_path
+        is False
+    )
+
+    OmegaConf.set_struct(default_cfg, True)
+    merged = OmegaConf.merge(
+        default_cfg.actor.model,
+        OmegaConf.create({"openpi": {"siglip_mha_fast_path": False}}),
+    )
+    assert merged.openpi.siglip_mha_fast_path is False
+
+
+@pytest.mark.parametrize("pi05", [False, True])
+def test_openpi_siglip_mha_fast_path_wiring_and_state_dict(pi05):
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    with torch.device("meta"):
+        fast = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                siglip_mha_fast_path=True,
+            )
+        )
+        aligned = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                siglip_mha_fast_path=False,
+            )
+        )
+
+    assert list(aligned.state_dict().keys()) == list(fast.state_dict().keys())
+    assert [t.shape for t in aligned.state_dict().values()] == [
+        t.shape for t in fast.state_dict().values()
+    ]
+    assert all(layer.attn.batch_first is True for layer in fast.img.encoder.layers)
+    assert all(layer.attn.batch_first is False for layer in aligned.img.encoder.layers)
+
+
+@pytest.mark.parametrize("pi05", [False, True])
+def test_openpi_batch_invariant_wiring_and_state_dict(pi05):
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        BatchInvariantLinear,
+        batch_invariant_linear,
+        batch_invariant_patch_embedding,
+    )
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+
+    with torch.device("meta"):
+        baseline = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=False,
+            )
+        )
+        invariant = Pi0(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=True,
+            )
+        )
+
+    assert list(invariant.state_dict().keys()) == list(baseline.state_dict().keys())
+    assert all(layer.attn.batch_first is True for layer in baseline.img.encoder.layers)
+    assert all(
+        layer.attn.batch_first is False for layer in invariant.img.encoder.layers
+    )
+    assert invariant.img.stem.patch_embed_fn is batch_invariant_patch_embedding
+    assert baseline.img.stem.patch_embed_fn is None
+    assert type(invariant.action_in_proj) is BatchInvariantLinear
+    assert type(invariant.action_out_proj) is BatchInvariantLinear
+    assert invariant.action_in_proj._fsdp_wrap_name == "action_in_proj"
+    assert invariant.action_out_proj._fsdp_wrap_name == "action_out_proj"
+    if pi05:
+        assert type(invariant.time_mlp_in) is BatchInvariantLinear
+        assert type(invariant.time_mlp_out) is BatchInvariantLinear
+        assert invariant.time_mlp_in._fsdp_wrap_name == "time_mlp_in"
+        assert invariant.time_mlp_out._fsdp_wrap_name == "time_mlp_out"
+        assert type(invariant.llm.final_norms[1].ada_modulation) is BatchInvariantLinear
+    else:
+        assert type(invariant.state_proj) is BatchInvariantLinear
+        assert type(invariant.action_time_mlp_in) is BatchInvariantLinear
+        assert type(invariant.action_time_mlp_out) is BatchInvariantLinear
+        assert invariant.state_proj._fsdp_wrap_name == "state_proj"
+        assert invariant.action_time_mlp_in._fsdp_wrap_name == "action_time_mlp_in"
+        assert invariant.action_time_mlp_out._fsdp_wrap_name == "action_time_mlp_out"
+    for layer in invariant.llm.layers:
+        for proj in (
+            layer.attn.q_proj,
+            layer.attn.k_proj,
+            layer.attn.v_proj,
+            layer.attn.o_proj,
+        ):
+            assert type(proj[0]) is torch.nn.Linear
+            assert type(proj[1]) is BatchInvariantLinear
+        assert layer.mlps[0].linear_fn is None
+        assert layer.mlps[1].linear_fn is batch_invariant_linear
+        if pi05:
+            assert (
+                type(layer.pre_attention_norms[1].ada_modulation)
+                is BatchInvariantLinear
+            )
+            assert type(layer.pre_ffw_norms[1].ada_modulation) is BatchInvariantLinear
+
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    rl_cfg = Pi0RLConfig(add_value_head=True, noise_method="flow_noise")
+    with torch.device("meta"):
+        baseline_rl = Pi0RL(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=False,
+            ),
+            rl_cfg=rl_cfg,
+        )
+        invariant_rl = Pi0RL(
+            Pi0Config(
+                paligemma_variant="dummy",
+                action_expert_variant="dummy",
+                pi05=pi05,
+                batch_invariant_ops=True,
+            ),
+            rl_cfg=rl_cfg,
+        )
+    assert list(invariant_rl.state_dict().keys()) == list(
+        baseline_rl.state_dict().keys()
+    )
+    vh_linears = [
+        m for m in invariant_rl.value_head.modules() if isinstance(m, torch.nn.Linear)
+    ]
+    noise_linears = [
+        m for m in invariant_rl.noise_head.modules() if isinstance(m, torch.nn.Linear)
+    ]
+    assert vh_linears and all(type(m) is BatchInvariantLinear for m in vh_linears)
+    assert noise_linears and all(type(m) is BatchInvariantLinear for m in noise_linears)
+    assert all(hasattr(m, "_fsdp_wrap_name") for m in vh_linears + noise_linears)
+    assert all(
+        type(m) is torch.nn.Linear
+        for m in baseline_rl.value_head.modules()
+        if isinstance(m, torch.nn.Linear)
+    )
+    assert all(
+        type(m) is torch.nn.Linear
+        for m in baseline_rl.noise_head.modules()
+        if isinstance(m, torch.nn.Linear)
+    )
+
+
+@_requires_batch_invariant_cuda
+@pytest.mark.parametrize("pytorch_numerics", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_openpi_action_expert_batch_invariant_ffn_and_adarms(pytorch_numerics, dtype):
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        batch_invariant_linear,
+        replace_linear_modules,
+    )
+    from rlinf.models.embodiment.openpi.modules.gemma import FeedForward, RMSNorm
+
+    previous_precision = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        torch.manual_seed(0)
+        ffn = FeedForward(
+            64,
+            128,
+            pytorch_numerics=pytorch_numerics,
+            linear_fn=batch_invariant_linear,
+        ).to(device="cuda", dtype=dtype)
+        ref_ffn = FeedForward(64, 128, pytorch_numerics=pytorch_numerics).to(
+            device="cuda", dtype=dtype
+        )
+        ref_ffn.load_state_dict(ffn.state_dict())
+
+        x = torch.randn(16, 10, 64, device="cuda", dtype=dtype)
+        with torch.no_grad():
+            full_out = ffn(x)
+            for micro in (2, 4, 8):
+                split_out = torch.cat([ffn(part) for part in x.split(micro)])
+                torch.testing.assert_close(split_out, full_out, rtol=0, atol=0)
+
+        if dtype == torch.float32:
+            x_act = x[:4].clone().requires_grad_()
+            x_ref = x[:4].clone().requires_grad_()
+            out_act = ffn(x_act)
+            out_ref = ref_ffn(x_ref)
+            torch.testing.assert_close(out_act, out_ref, rtol=5e-5, atol=5e-6)
+            grad = torch.randn_like(out_act)
+            out_act.backward(grad)
+            out_ref.backward(grad)
+            torch.testing.assert_close(x_act.grad, x_ref.grad, rtol=5e-5, atol=5e-6)
+            torch.testing.assert_close(
+                ffn.w_gating.grad, ref_ffn.w_gating.grad, rtol=5e-5, atol=5e-6
+            )
+            torch.testing.assert_close(
+                ffn.w_linear.grad, ref_ffn.w_linear.grad, rtol=5e-5, atol=5e-6
+            )
+
+        norm = replace_linear_modules(RMSNorm(64, adaptive=True)).to(
+            device="cuda", dtype=dtype
+        )
+        with torch.no_grad():
+            norm.ada_modulation.weight.normal_(std=0.02)
+            norm.ada_modulation.bias.normal_(std=0.02)
+            cond = torch.randn(16, 64, device="cuda", dtype=dtype)
+            full_norm, full_gate = norm(x, cond)
+            for micro in (2, 4, 8):
+                pieces = [
+                    norm(x[i : i + micro], cond[i : i + micro])
+                    for i in range(0, 16, micro)
+                ]
+                torch.testing.assert_close(
+                    torch.cat([p[0] for p in pieces]), full_norm, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    torch.cat([p[1] for p in pieces]), full_gate, rtol=0, atol=0
+                )
+    finally:
+        torch.set_float32_matmul_precision(previous_precision)
+
+
+@_requires_batch_invariant_cuda
+def test_batch_invariant_linear_non_current_cuda_device():
+    pytest.importorskip("triton")
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA GPUs")
+    from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+        BatchInvariantLinear,
+    )
+
+    previous_device = torch.cuda.current_device()
+    try:
+        torch.cuda.set_device(0)
+        target = torch.device("cuda:1")
+        layer = BatchInvariantLinear(
+            64, 128, bias=True, device=target, dtype=torch.bfloat16
+        )
+        x = torch.randn(
+            4, 5, 64, device=target, dtype=torch.bfloat16, requires_grad=True
+        )
+        x_ref = x.detach().clone().requires_grad_()
+        out = layer(x)
+        expected = torch.nn.functional.linear(
+            x_ref, layer.weight.detach(), layer.bias.detach()
+        )
+        assert out.device == target
+        assert torch.cuda.current_device() == 0
+        torch.testing.assert_close(out.detach(), expected.detach())
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        expected.backward(grad)
+        assert x.grad is not None and x.grad.device == target
+        torch.testing.assert_close(x.grad, x_ref.grad)
+    finally:
+        torch.cuda.set_device(previous_device)
+
+
+@_requires_batch_invariant_cuda
+def test_openpi_siglip_vit_train_eval_parity_with_fast_path_disabled():
+    from rlinf.models.embodiment.openpi.modules.siglip import SigLIPViT
+
+    torch.manual_seed(0)
+    vit = SigLIPViT(
+        variant="Ti/16",
+        pool_type="none",
+        num_classes=64,
+        dtype_mm="bfloat16",
+        mha_fast_path=False,
+    ).to(device="cuda")
+    vit.encoder.to(dtype=torch.bfloat16)
+    if vit.head is not None:
+        vit.head.to(dtype=torch.bfloat16)
+    images = torch.randn(4, 224, 224, 3, device="cuda", dtype=torch.float32)
+
+    vit.train()
+    train_out, _ = vit(images)
+    vit.eval()
+    with torch.no_grad():
+        eval_out, _ = vit(images)
+
+    torch.testing.assert_close(train_out.detach(), eval_out, rtol=0, atol=0)
+
+
+@_requires_batch_invariant_cuda
+def test_openpi_pi0_and_pi0rl_batch_invariant_gpu_parity():
+    pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules.model import Observation
+    from rlinf.models.embodiment.openpi.pi0 import Pi0
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    torch.manual_seed(0)
+    cfg = Pi0Config(
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+        pi05=True,
+        action_horizon=4,
+        max_token_len=16,
+        dtype="bfloat16",
+        batch_invariant_ops=True,
+    )
+    assert cfg.siglip_mha_fast_path is False
+
+    def _make_obs(batch_size: int) -> Observation:
+        img = torch.randn(batch_size, 224, 224, 3, device="cuda", dtype=torch.float32)
+        mask = torch.ones(batch_size, device="cuda", dtype=torch.bool)
+        return Observation(
+            images={
+                "base_0_rgb": img,
+                "left_wrist_0_rgb": img.flip(2),
+                "right_wrist_0_rgb": torch.zeros_like(img),
+            },
+            image_masks={
+                "base_0_rgb": mask,
+                "left_wrist_0_rgb": mask,
+                "right_wrist_0_rgb": torch.zeros_like(mask),
+            },
+            state=torch.randn(batch_size, cfg.action_dim, device="cuda"),
+            tokenized_prompt=torch.randint(
+                1, 64, (batch_size, cfg.max_token_len), device="cuda"
+            ),
+            tokenized_prompt_mask=torch.ones(
+                batch_size, cfg.max_token_len, device="cuda", dtype=torch.bool
+            ),
+        )
+
+    def _slice_obs(obs: Observation, sl: slice) -> Observation:
+        return Observation(
+            images={k: v[sl] for k, v in obs.images.items()},
+            image_masks={k: v[sl] for k, v in obs.image_masks.items()},
+            state=obs.state[sl],
+            tokenized_prompt=obs.tokenized_prompt[sl],
+            tokenized_prompt_mask=obs.tokenized_prompt_mask[sl],
+        )
+
+    # 1. Full Pi0 compute_loss cross-batch invariance (B=4 vs B=2+2).
+    pi0 = Pi0(cfg).to(device="cuda")
+    pi0.to_bfloat16_for_selected_params("bfloat16")
+    pi0.eval()
+    obs = _make_obs(4)
+    actions = torch.randn(4, cfg.action_horizon, cfg.action_dim, device="cuda")
+    noise = torch.randn_like(actions)
+    time = torch.full((4,), 0.5, device="cuda")
+    with torch.no_grad():
+        full_loss = pi0.compute_loss(obs, actions, noise=noise, time=time, train=False)
+        split_loss = torch.cat(
+            [
+                pi0.compute_loss(
+                    _slice_obs(obs, slice(i, i + 2)),
+                    actions[i : i + 2],
+                    noise=noise[i : i + 2],
+                    time=time[i : i + 2],
+                    train=False,
+                )
+                for i in (0, 2)
+            ]
+        )
+    torch.testing.assert_close(split_loss, full_loss, rtol=0, atol=0)
+
+    # 2. Full Pi0RL rollout (eval, B=4) vs actor replay (train, micro-batch B=2).
+    rl_cfg = Pi0RLConfig(
+        add_value_head=True,
+        noise_method="flow_noise",
+        joint_logprob=True,
+        train_expert_only=False,
+        value_after_vlm=False,
+    )
+    pi0_rl = Pi0RL(
+        cfg, num_steps=2, action_env_dim=7, action_chunk=4, rl_cfg=rl_cfg
+    ).to(device="cuda")
+    pi0_rl.setup_transforms((), ())
+    pi0_rl.to_bfloat16_for_selected_params("bfloat16")
+    pi0_rl.eval()
+    with torch.no_grad():
+        _, rollout = pi0_rl._predict_train(
+            obs, noise=noise, rng=None, compute_values=True
+        )
+
+    pi0_rl.train()
+    actor_logprobs = []
+    actor_values = []
+    for i in (0, 2):
+        sl = slice(i, i + 2)
+        sub_obs = _slice_obs(obs, sl)
+        forward_inputs = {
+            "chains": rollout["forward_inputs"]["chains"][sl],
+            "denoise_inds": rollout["forward_inputs"]["denoise_inds"][sl],
+            "observation/image": sub_obs.images["base_0_rgb"],
+            "observation/wrist_image": sub_obs.images["left_wrist_0_rgb"],
+            "observation/state": sub_obs.state,
+            "tokenized_prompt": sub_obs.tokenized_prompt,
+            "tokenized_prompt_mask": sub_obs.tokenized_prompt_mask,
+        }
+        # Supply the prebuilt Observation directly so this tests model parity, not transforms.
+        pi0_rl._observation_from_forward_inputs = lambda _fi, _o=sub_obs, **_: _o
+        out = pi0_rl.default_forward(forward_inputs, compute_values=True)
+        actor_logprobs.append(out["logprobs"].detach())
+        actor_values.append(out["values"].detach())
+
+    recomputed_logprobs = torch.cat(actor_logprobs, dim=0)
+    recomputed_values = torch.cat(actor_values, dim=0)
+    torch.testing.assert_close(
+        recomputed_logprobs, rollout["prev_logprobs"], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        recomputed_values, rollout["prev_values"].squeeze(-1), rtol=0, atol=0
+    )
 
 
 def _reference_space_time_attention(attention, tokens, frame_mask):

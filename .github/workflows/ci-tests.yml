@@ -869,6 +869,8 @@ jobs:
               - 'rlinf/envs/**'
               - 'toolkits/supermimic/**'
               - 'examples/embodiment/config/env/g1_mimic.yaml'
+              - 'examples/embodiment/config/model/pi0.yaml'
+              - 'examples/embodiment/config/model/pi0_5.yaml'
               - 'examples/embodiment/config/model/supermimic.yaml'
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'evaluations/supermimic/*.yaml'
