@@ -46,7 +46,7 @@ class PrefixTD3Algorithm(PrefixOffPolicyAlgorithm):
         self.target_policy_noise = float(
             cfg.algorithm.get(
                 "target_policy_noise",
-                cfg.actor.model.actor_head.get("noise_sigma", 0.1),
+                self.model_cfg.actor_head.get("noise_sigma", 0.1),
             )
         )
         self.target_noise_clip = float(cfg.algorithm.get("target_noise_clip", 0.5))
