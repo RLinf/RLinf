@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 import gymnasium as gym
-from gymnasium.envs.registration import register
+from gymnasium.envs.registration import load_env_creator, register
 
 from .wrappers import build_stack
 
@@ -42,6 +42,7 @@ def task_factory(env_cls: type) -> Callable[..., gym.Env]:
         )
         return build_stack(env, env_cfg)
 
+    create.supports_cooperative_stop = callable(getattr(env_cls, "request_stop", None))
     create.__name__ = f"create_{env_cls.__name__}"
     create.__qualname__ = create.__name__
     return create
@@ -73,3 +74,14 @@ def register_tasks(
         register(id=env_id, entry_point=f"{module}:{entry_point.__name__}")
         names.append(entry_point.__name__)
     return sorted(names)
+
+
+def task_supports_cooperative_stop(task_id: str) -> bool:
+    """Read a task's stop capability without constructing hardware."""
+    from . import load_tasks
+
+    load_tasks(setup=False)
+    creator = gym.spec(task_id).entry_point
+    if isinstance(creator, str):
+        creator = load_env_creator(creator)
+    return bool(getattr(creator, "supports_cooperative_stop", False))

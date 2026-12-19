@@ -388,6 +388,9 @@ class DualARX5Env(gym.Env):
         if not self._arms or not any(arm.is_connected for arm in self._arms):
             return
         try:
+            for arm in self._arms:
+                if arm.is_connected:
+                    arm.command_gripper(np.asarray([arm.gripper_open]))
             self._move_to_joint_positions(
                 {"left": np.zeros(6), "right": np.zeros(6)},
                 timeout_s=self.config.close_joint_timeout_s,

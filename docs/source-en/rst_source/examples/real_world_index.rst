@@ -56,7 +56,7 @@ Compare what each robot guide covers before choosing a platform.
      - ✓
      - ✓
      - ✓
-     - —
+     - ✓ (DAgger)
      - :doc:`ARX X5 Guide <embodied/arx5>`
    * - Dexmal DOS-W1
      - ✓
@@ -151,7 +151,7 @@ Single-arm and dual-arm manipulators for hardware setup, teleoperation, data col
       :link: embodied/arx5
       :link-type: doc
 
-      Collect dual-arm PICO demonstrations, fine-tune OpenPI π₀.₅, and evaluate checkpoints on both arms.
+      Collect dual-arm PICO demonstrations, fine-tune OpenPI π₀.₅, evaluate checkpoints, and train online with DAgger.
 
    .. grid-item-card:: Franka (Dual-Arm)
       :img-top: https://raw.githubusercontent.com/RLinf/misc/main/pic/dual-franka.jpg

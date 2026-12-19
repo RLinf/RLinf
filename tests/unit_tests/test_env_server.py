@@ -1323,6 +1323,7 @@ def test_cooperative_stop_unblocks_eval_and_close_slot_and_worker_helpers(monkey
         w.eval_env_list = [slot0]
         w._active_proxy_eval_tasks = {}
         w._eval_future = None
+        w._setup_future = w._eval_stop_task = None
         w.should_stop = False
         w.log_info = lambda *_a, **_kw: None
         summary, tag = w.finalize_eval_results([{"ok": 1}], step=7)

@@ -5,6 +5,7 @@ export EMBODIED_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export REPO_PATH="$(dirname "$(dirname "$EMBODIED_PATH")")"
 export PYTHONPATH="${REPO_PATH}${PYTHONPATH:+:${PYTHONPATH}}"
 export HYDRA_FULL_ERROR=1
+export RAY_FLUSH_DRIVER_LOGS=1
 
 CONFIG_NAME="${1:-realworld_peginsertion_rlpd_cnn_async}"
 if [ "$#" -gt 0 ]; then
@@ -19,4 +20,4 @@ CMD=(python "${EMBODIED_PATH}/train_async.py"
 echo "Using Python at $(command -v python)"
 printf '%q ' "${CMD[@]}" > "$LOG_DIR/run_embodiment.log"
 printf '\n' >> "$LOG_DIR/run_embodiment.log"
-"${CMD[@]}" 2>&1 | tee -a "$LOG_DIR/run_embodiment.log"
+"${CMD[@]}" 2>&1 | tee -i -a "$LOG_DIR/run_embodiment.log"
