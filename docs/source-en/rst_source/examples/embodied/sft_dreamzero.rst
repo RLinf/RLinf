@@ -280,6 +280,8 @@ Reference SFT configs under ``examples/sft/config/``:
         - Optional per-view resize overrides for DROID.
       * - ``relative_action`` / ``relative_action_keys`` / ``relative_action_per_horizon``
         - Relative action settings; DROID often uses ``relative_action: True`` on keys like ``joint_position``.
+      * - ``compile_dit_blocks``
+        - CUDA only, default ``False``. ``True`` compiles each DiT transformer block with ``torch.compile``. With ``droid_sft_dreamzero_14b``, step time fell 16% on 8× A800 at micro-batch 1 and 17.5% on 8× 96 GB Blackwell (sm_120) at micro-batch 2, and peak GPU memory fell 1.4 GiB and 9.9 GiB. Training is slower for the first steps while the blocks compile.
 
    - ``precision``: keep ``precision: fp32`` with ``actor.fsdp_config.mixed_precision`` (``param_dtype``, ``reduce_dtype``, ``buffer_dtype: bf16``) so optimizer states and master weights stay in FP32 while FSDP computes in BF16.
    - ``is_lora``: LoRA fine-tuning (DreamZero SFT examples typically use full fine-tuning ``False``).
