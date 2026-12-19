@@ -1169,13 +1169,16 @@ def test_ascend_fusion_registers_attention_and_mask():
     assert AttentionMaskInterface()["ascend_fusion"] is flash_attention_mask
 
 
-def test_ascend_registration_preserves_legacy_transformers(monkeypatch):
+def test_ascend_registration_requires_mask_interface(monkeypatch):
     from rlinf.hybrid_engines.fsdp.ascend_attention import (
         register_ascend_fusion_attention,
     )
 
-    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace())
-    register_ascend_fusion_attention()
+    monkeypatch.setitem(
+        sys.modules, "transformers", SimpleNamespace(AttentionInterface=object)
+    )
+    with pytest.raises(RuntimeError, match="ascend_fusion.*AttentionMaskInterface"):
+        register_ascend_fusion_attention()
 
 
 def test_ascend_worker_setup_defers_transformers_import(monkeypatch, tmp_path):
@@ -1244,9 +1247,14 @@ def test_ascend_attention_rejects_unsupported_options_and_mismatches():
             None, q, k, v.to(torch.float16), None, position_ids=positions
         )
 
+    with pytest.raises(ValueError, match="packed inputs with shape"):
+        ascend_fusion_attention_forward(
+            None, q, k, v, None, position_ids=positions.flatten()
+        )
+
     with pytest.raises(ValueError, match="position_ids length"):
         ascend_fusion_attention_forward(
-            None, q, k, v, None, position_ids=torch.tensor([[0, 1, 2]])
+            None, q, k, v, None, position_ids=torch.tensor([[1, 2, 3]])
         )
 
     with pytest.raises(ValueError, match="matching query/key/value sequence lengths"):
@@ -1395,7 +1403,7 @@ def test_validate_cfg_ascend_fusion_requirements(monkeypatch):
         cfg_mod.validate_cfg(_make_cfg(actor_attn="sdpa", inference_cfg=good_inference))
 
 
-@pytest.mark.parametrize("mode", ["normal", "inference", "capture"])
+@pytest.mark.parametrize("mode", ["normal", "inference", "capture", "unavailable"])
 def test_ascend_attention_reuses_live_metadata_and_tracks_writes(monkeypatch, mode):
     """The kernel receives fresh boundaries after a packed input changes."""
     from rlinf.hybrid_engines.fsdp.ascend_attention import (
@@ -1414,10 +1422,18 @@ def test_ascend_attention_reuses_live_metadata_and_tracks_writes(monkeypatch, mo
     monkeypatch.setitem(
         sys.modules, "torch_npu", SimpleNamespace(npu_fusion_attention=fusion_attention)
     )
+
+    def is_current_stream_capturing():
+        assert mode != "unavailable", "Cannot query a stream without a device"
+        return mode == "capture"
+
     monkeypatch.setattr(
         Worker,
         "torch_platform",
-        SimpleNamespace(is_current_stream_capturing=lambda: mode == "capture"),
+        SimpleNamespace(
+            is_available=lambda: mode != "unavailable",
+            is_current_stream_capturing=is_current_stream_capturing,
+        ),
     )
     context = torch.inference_mode if mode == "inference" else nullcontext
     with context():
@@ -1436,7 +1452,7 @@ def test_ascend_attention_reuses_live_metadata_and_tracks_writes(monkeypatch, mo
             None, query, query, query, None, position_ids=positions
         )
     assert boundaries == [(2, 4), (2, 4), (1, 2, 4), (4,)]
-    assert (boundaries[0] is boundaries[1]) == (mode == "normal")
+    assert (boundaries[0] is boundaries[1]) == (mode in ("normal", "unavailable"))
     assert all(mask is masks[0] for mask in masks)
 
 

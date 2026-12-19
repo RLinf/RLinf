@@ -1707,7 +1707,7 @@ agentic_requirements_file() {
     path="$SCRIPT_DIR/agentic/$1_$2_${line}.txt"
     if [ ! -f "$path" ]; then
         echo "[install.sh] ERROR: no $1 $2 build for ${line}. Available:" >&2
-        ls "$SCRIPT_DIR/agentic/" | sed -nE "s/^$1_(.*)_(cu1[23])\.txt$/  $1 \1 (\2)/p" >&2
+        ls "$SCRIPT_DIR/agentic/" | sed -nE "s/^$1_(.*)_(cu1[23]|npu)\.txt$/  $1 \1 (\2)/p" >&2
         exit 1
     fi
     printf '%s\n' "$path"

@@ -28,15 +28,14 @@ _CAUSAL_MASK_SIZE = 2048
 
 def _get_actual_seq_lengths(position_ids: torch.Tensor) -> tuple[int, ...]:
     """Return cumulative sequence lengths encoded by packed position ids."""
-    if position_ids.ndim != 2 or position_ids.shape[0] != 1:
-        raise ValueError(
-            "ascend_fusion only supports packed inputs with shape [1, sequence_length]."
-        )
-
     from rlinf.scheduler import Worker
 
     platform = Worker.torch_platform
-    capturing = getattr(platform, "is_current_stream_capturing", None)
+    capturing = (
+        getattr(platform, "is_current_stream_capturing", None)
+        if platform is not None and platform.is_available()
+        else None
+    )
     cacheable = not torch.is_inference(position_ids) and not (
         capturing is not None and capturing()
     )
@@ -158,13 +157,17 @@ def ascend_fusion_attention_forward(
             f"key={tuple(key.shape)}, value={tuple(value.shape)})."
         )
 
-    actual_seq_lengths = _get_actual_seq_lengths(position_ids)
+    if position_ids.ndim != 2 or position_ids.shape[0] != 1:
+        raise ValueError(
+            "ascend_fusion only supports packed inputs with shape [1, sequence_length]."
+        )
     if position_ids.shape[1] != sequence_length:
         raise ValueError(
             "ascend_fusion requires position_ids length to match query sequence "
             f"length (got position_ids={position_ids.shape[1]}, "
             f"query={sequence_length})."
         )
+    actual_seq_lengths = _get_actual_seq_lengths(position_ids)
     causal_mask = _get_causal_mask(query)
 
     query_tnd = query.transpose(1, 2).reshape(-1, num_heads, head_dim).contiguous()
@@ -190,20 +193,16 @@ def ascend_fusion_attention_forward(
 
 
 def register_ascend_fusion_attention() -> None:
-    """Register packed attention when Transformers provides mask dispatch.
-
-    Older embodied environments (e.g. GR00T with Transformers 4.51) do not
-    expose AttentionMaskInterface and keep their existing attention routes.
-    """
+    """Register packed NPU attention and mask dispatch with Transformers."""
     try:
-        import transformers
-    except ImportError:
-        return
-
-    if not hasattr(transformers, "AttentionMaskInterface"):
-        return
-    from transformers import AttentionInterface, AttentionMaskInterface
-    from transformers.masking_utils import flash_attention_mask
+        from transformers import AttentionInterface, AttentionMaskInterface
+        from transformers.masking_utils import flash_attention_mask
+    except ImportError as exc:
+        raise RuntimeError(
+            "attn_implementation='ascend_fusion' requires a Transformers release "
+            "that provides AttentionInterface, AttentionMaskInterface, and "
+            "transformers.masking_utils.flash_attention_mask."
+        ) from exc
 
     AttentionInterface.register("ascend_fusion", ascend_fusion_attention_forward)
     AttentionMaskInterface.register("ascend_fusion", flash_attention_mask)
