@@ -234,6 +234,28 @@ class AcceleratorManager:
         return {}
 
     @staticmethod
+    def supports_native_ccl() -> bool:
+        """Whether the accelerator's native CCL backend is available in this build.
+
+        Returns:
+            bool: ``True`` when the installed runtime ships the CCL backend.
+            Accelerators may override this with a runtime probe so a build
+            without CCL uses host staging instead of failing at group creation.
+        """
+        return True
+
+    @staticmethod
+    def get_ccl_disable_config_field() -> Optional[str]:
+        """``CollectiveConfig`` field that forces host staging despite native CCL.
+
+        Returns:
+            Optional[str]: ``None`` when the accelerator has no escape valve and
+            always uses native CCL when eligible. A field name makes the escape
+            valve opt-in per job.
+        """
+        return None
+
+    @staticmethod
     def supports_tensor_ipc() -> bool:
         """Return whether cross-process same-device tensor IPC handles are supported.
 
@@ -398,8 +420,7 @@ class Accelerator(Hardware):
 class AcceleratorUtil:
     """Utility class representing an accelerator and abstracting device operations."""
 
-    # To support an accelerator's CCL,
-    # the `_new_process_group_helper` functions of `mult_channel_pg` need to be implemented
+    # Accelerators whose CCL backend is supported by the transport planes.
     CCL_SUPPORT_LIST = [
         AcceleratorType.NV_GPU,
         AcceleratorType.AMD_GPU,
@@ -408,6 +429,7 @@ class AcceleratorUtil:
         AcceleratorType.BIREN_GPU,
         AcceleratorType.METAX_GPU,
         AcceleratorType.ILUVATAR_GPU,
+        AcceleratorType.NPU,
     ]
 
     @staticmethod
@@ -515,6 +537,40 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.get_ccl_env_vars()
         return {}
+
+    @staticmethod
+    def supports_native_ccl(accelerator_type: AcceleratorType) -> bool:
+        """Return whether the accelerator's native CCL backend is available.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` when the installed runtime ships the CCL backend.
+        """
+        if accelerator_type == AcceleratorType.NO_ACCEL:
+            return False
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_native_ccl()
+        return True
+
+    @staticmethod
+    def get_ccl_disable_config_field(
+        accelerator_type: AcceleratorType,
+    ) -> Optional[str]:
+        """Get the ``CollectiveConfig`` field that forces host staging.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            Optional[str]: The field name, or ``None`` when there is no escape valve.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.get_ccl_disable_config_field()
+        return None
 
     @staticmethod
     def supports_tensor_ipc(accelerator_type: AcceleratorType) -> bool:

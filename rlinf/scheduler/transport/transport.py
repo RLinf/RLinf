@@ -35,7 +35,10 @@ from .cpu_plane import CPUTensorGroup, SocketStreamIO, _DecoderError
 from .errors import TransportError
 
 if TYPE_CHECKING:
-    from ..connection.spec import ConnectionOptions, ConnectionSpec
+    from ..connection.spec import ConnectionOptions, ConnectionSpec, PeerSpec
+
+_warned_ccl_reasons: set[tuple[AcceleratorType, str]] = set()
+_warned_ccl_reasons_lock = threading.Lock()
 
 
 class Transport:
@@ -84,21 +87,35 @@ class Transport:
             and spec.peers[0].host_id is not None
             and spec.peers[0].host_id == spec.peers[1].host_id
         )
-        self._no_accel_ccl = (
-            same_pid_pair
-            or any(
-                peer.accelerator_type != accel_type
-                or peer.accelerator_model != accel_model
-                for peer in spec.peers
-            )
-            or accel_type == AcceleratorType.NO_ACCEL
-            or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
-        )
+        reason: str | None = None
+        if self._ccl_disabled_by_config(accel_type):
+            reason = "disabled_by_config"
+        elif same_pid_pair:
+            reason = "same_process"
+        elif any(
+            peer.accelerator_type != accel_type or peer.accelerator_model != accel_model
+            for peer in spec.peers
+        ):
+            reason = "heterogeneous_model"
+        elif accel_type == AcceleratorType.NO_ACCEL:
+            reason = "cpu_only"
+        elif accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST:
+            reason = "unsupported_type"
+        elif not AcceleratorUtil.supports_tensor_ipc(
+            accel_type
+        ) and self._group_shares_accelerator(spec.peers):
+            reason = "shared_device"
+        elif not AcceleratorUtil.supports_native_ccl(accel_type):
+            reason = "build_unavailable"
+
+        self._no_accel_ccl = reason is not None
+        self._ccl_fallback_reason = reason
         self._accel_type = accel_type
         self._accel_ccl_backend = (
-            AcceleratorUtil.get_ccl_backend(accel_type)
-            if not self._no_accel_ccl
-            else None
+            AcceleratorUtil.get_ccl_backend(accel_type) if reason is None else None
+        )
+        self._log_static_ccl_choice(
+            self._logger, self._group_name, accel_type, self._accel_ccl_backend, reason
         )
         self._cpu_plane: CPUTensorGroup | None = None
         self._accel_plane: AccelPlane | None = None
@@ -111,6 +128,67 @@ class Transport:
         self._transport_id = (
             f"{self._group_name}#p{os.getpid()}-r{rank}"
             f"-t{next(Transport._instance_counter)}"
+        )
+
+    @staticmethod
+    def _ccl_disabled_by_config(accel_type: AcceleratorType) -> bool:
+        """Whether the job-wide collective config forces host staging."""
+        field = AcceleratorUtil.get_ccl_disable_config_field(accel_type)
+        if field is None:
+            return False
+        from ..cluster import Cluster
+
+        config = Cluster().collective_config
+        return config is not None and bool(getattr(config, field))
+
+    @staticmethod
+    def _group_shares_accelerator(peers: tuple[PeerSpec, ...]) -> bool:
+        """Whether two peers sit on one physical accelerator.
+
+        Missing device identity counts as shared: the pair cannot be proven
+        distinct, so it must not silently enter a device CCL.
+        """
+        seen: set[int] = set()
+        for peer in peers:
+            devices = peer.global_accelerator_ids
+            if not devices:
+                return True
+            for device in devices:
+                if device in seen:
+                    return True
+                seen.add(device)
+        return False
+
+    @staticmethod
+    def _log_static_ccl_choice(
+        logger: logging.Logger,
+        group_name: str,
+        accel_type: AcceleratorType,
+        backend: str | None,
+        reason: str | None,
+    ) -> None:
+        """Log the static backend choice, deduplicating unexpected degradation."""
+        if reason is None:
+            logger.debug(
+                "Transport group %s uses %s (accelerator_type=%s)",
+                group_name,
+                backend,
+                accel_type,
+            )
+            return
+        level = logging.WARNING if reason == "build_unavailable" else logging.DEBUG
+        if level == logging.WARNING:
+            key = (accel_type, reason)
+            with _warned_ccl_reasons_lock:
+                if key in _warned_ccl_reasons:
+                    return
+                _warned_ccl_reasons.add(key)
+        logger.log(
+            level,
+            "Transport group %s uses CPU host staging (accelerator_type=%s, reason=%s)",
+            group_name,
+            accel_type,
+            reason,
         )
 
     @property
@@ -189,7 +267,12 @@ class Transport:
         options: ConnectionOptions | None = None,
         abort_event: threading.Event | None = None,
     ) -> None:
-        """Initialize the CPU plane immediately and arm lazy accelerator CCL init."""
+        """Initialize the CPU plane immediately and prepare the accelerator CCL plane.
+
+        HCCL groups are created eagerly so every rank can agree on a host-staging
+        fallback before the first transfer. Other accelerator CCL backends stay
+        lazy and are created on first accelerator use.
+        """
         with self._abort_lock:
             if self._is_initialized or self._init_in_progress:
                 raise TransportError(
@@ -251,7 +334,7 @@ class Transport:
                 logger=self._logger,
                 abort_event=combined_abort,
             )
-            accel_plane = AccelPlane(
+            accel_plane: AccelPlane | None = AccelPlane(
                 rank=self._rank,
                 world_size=self._world_size,
                 num_channels=self._num_channels,
@@ -264,6 +347,20 @@ class Transport:
                 options=options or self._spec.options,
                 logger=self._logger,
             )
+            if self._accel_ccl_backend == "hccl":
+                try:
+                    hccl_ready = accel_plane.initialize_with_fallback(
+                        agreement_timeout=connect_timeout
+                    )
+                except BaseException:
+                    cpu_plane.close()
+                    accel_plane.shutdown(peer_dead=True)
+                    raise
+                if not hccl_ready:
+                    self._no_accel_ccl = True
+                    self._accel_ccl_backend = None
+                    self._ccl_fallback_reason = "runtime_init_failed"
+                    accel_plane = None
             with self._abort_lock:
                 if (
                     self._aborted
@@ -285,7 +382,8 @@ class Transport:
                     )
             if aborted_during_init:
                 cpu_plane.close()
-                accel_plane.shutdown(peer_dead=True)
+                if accel_plane is not None:
+                    accel_plane.shutdown(peer_dead=True)
                 raise TransportError(
                     f"Transport {self._group_name} was aborted during init: {reason}"
                 )

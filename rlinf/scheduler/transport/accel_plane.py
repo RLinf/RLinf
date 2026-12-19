@@ -496,6 +496,7 @@ class AccelPlane:
         self._initialized = False
         self._closed = False
         self._aborted = False
+        self._disabled = False
 
         self._send_groups: list[dist.ProcessGroup | None] = [
             None for _ in range(num_channels)
@@ -511,7 +512,7 @@ class AccelPlane:
     @property
     def enabled(self) -> bool:
         """Return whether an accelerator CCL backend is configured for this group."""
-        return self._ccl_backend is not None
+        return self._ccl_backend is not None and not self._disabled
 
     @property
     def is_initialized(self) -> bool:
@@ -524,6 +525,10 @@ class AccelPlane:
             raise RuntimeError(
                 f"AccelPlane for group {self._group_name} is closed or aborted."
             )
+        if self._disabled:
+            raise RuntimeError(
+                f"AccelPlane for group {self._group_name} fell back to host staging."
+            )
         if self._initialized:
             return
         with self._init_lock:
@@ -531,6 +536,10 @@ class AccelPlane:
                 if self._closed or self._aborted:
                     raise RuntimeError(
                         f"AccelPlane for group {self._group_name} is closed or aborted."
+                    )
+                if self._disabled:
+                    raise RuntimeError(
+                        f"AccelPlane for group {self._group_name} fell back to host staging."
                     )
                 if self._initialized:
                     return
@@ -657,6 +666,101 @@ class AccelPlane:
                 raise RuntimeError(
                     f"AccelPlane for group {self._group_name} was closed or aborted during init."
                 )
+
+    def initialize_with_fallback(
+        self,
+        *,
+        agreement_timeout: timedelta | None = None,
+    ) -> bool:
+        """Create CCL groups eagerly and agree on host staging across every rank.
+
+        Returns ``True`` when every rank initialized its CCL groups. When this
+        rank or any peer fails, tears down the groups already created and
+        returns ``False`` so the owner can use host staging consistently.
+
+        Only HCCL uses coordinated fallback. When called for another backend the
+        plane initializes immediately; ``Transport`` only calls this method for
+        HCCL groups, so other backends keep their lazy initialization behavior.
+        """
+        if self._ccl_backend != "hccl":
+            self.ensure_initialized()
+            return True
+        if self._closed or self._aborted:
+            raise RuntimeError(
+                f"AccelPlane for group {self._group_name} is closed or aborted."
+            )
+
+        error: Exception | None = None
+        local_ok = True
+        try:
+            self.ensure_initialized()
+        except Exception as exc:
+            local_ok = False
+            error = exc
+            # ``ensure_initialized`` already unregistered the partial groups.
+
+        timeout = agreement_timeout or self._handshake_timeout or self._timeout
+        try:
+            all_ok = self._exchange_init_agreement(local_ok, timeout)
+        except Exception:
+            self._disable_after_failed_init()
+            raise
+
+        if not all_ok:
+            if local_ok:
+                self._disable_after_failed_init()
+            else:
+                self._disabled = True
+            self._log_runtime_fallback(error)
+        return all_ok
+
+    def _exchange_init_agreement(self, local_ok: bool, timeout: timedelta) -> bool:
+        """Exchange per-rank CCL initialization results through the shared store."""
+        store = self._store
+        if store is None:
+            raise RuntimeError(
+                f"AccelPlane for group {self._group_name} requires a dist.Store "
+                "to coordinate a CCL fallback."
+            )
+        key = f"__rlinf_ccl_agreement__/{self._group_name}/{self._ccl_backend}"
+        store.set(f"{key}/{self._rank}", "1" if local_ok else "0")
+        peer_keys = [
+            f"{key}/{rank}" for rank in range(self._world_size) if rank != self._rank
+        ]
+        if peer_keys and store.wait(peer_keys, timeout) is False:
+            raise TimeoutError(
+                f"Timed out after {timeout} waiting for CCL initialization "
+                f"agreement from all ranks in transport group {self._group_name}."
+            )
+        return all(
+            store.get(f"{key}/{rank}") == b"1" for rank in range(self._world_size)
+        )
+
+    def _disable_after_failed_init(self) -> None:
+        """Tear down partial CCL groups and mark the plane permanently disabled."""
+        self._disabled = True
+        self.shutdown(peer_dead=True)
+
+    def _log_runtime_fallback(self, error: Exception | None) -> None:
+        """Warn that this group fell back to host staging after CCL init failed."""
+        if error is None:
+            self._logger.warning(
+                "Transport group %s fell back to CPU host staging because another "
+                "rank failed HCCL initialization (accelerator_type=%s). Set "
+                "cluster.collective.disable_npu_ccl: true to silence if this is "
+                "expected.",
+                self._group_name,
+                self._accel_type,
+            )
+            return
+        self._logger.warning(
+            "Transport group %s fell back to CPU host staging: HCCL init failed "
+            "(accelerator_type=%s): %s. Set "
+            "cluster.collective.disable_npu_ccl: true to silence if this is expected.",
+            self._group_name,
+            self._accel_type,
+            error,
+        )
 
     def send(
         self,
