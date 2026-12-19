@@ -1185,8 +1185,8 @@ def test_accel_plane_and_accelerator_util_work_without_ray():
             "accel_type, backend = AccelPlane.detect_host_ccl()",
             "assert 'ray' not in sys.modules",
             "if torch.cuda.is_available() and getattr(torch.version, 'hip', None) is None:",
-            "    assert accel_type == AcceleratorType.NV_GPU",
-            "    assert backend == 'nccl'",
+            "    assert accel_type in (AcceleratorType.NV_GPU, AcceleratorType.ILUVATAR_GPU, AcceleratorType.METAX_GPU)",
+            "    assert backend == AcceleratorUtil.get_ccl_backend(accel_type)",
             "    model = AcceleratorUtil.get_accelerator_model(accel_type)",
             "    assert isinstance(model, str) and len(model) > 0",
             "else:",
@@ -1357,7 +1357,12 @@ def test_http_client_ignores_catch_all_200_external_servers():
 
 def test_nvml_ownership_preserved_across_http_handshake_spec():
     """F2: Building local peer specs must not call extra nvmlShutdown() on caller's NVML handle."""
-    if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
+    if (
+        not torch.cuda.is_available()
+        or AcceleratorUtil.get_accelerator_type() != AcceleratorType.NV_GPU
+    ):
         pytest.skip("NVIDIA CUDA required for NVML ownership test")
     try:
         import ray._private.thirdparty.pynvml as pynvml
@@ -1366,8 +1371,6 @@ def test_nvml_ownership_preserved_across_http_handshake_spec():
 
     pynvml.nvmlInit()
     try:
-        from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
-
         before_count = pynvml.nvmlDeviceGetCount()
         assert before_count >= 1
         srv = HTTPServer(host="127.0.0.1", port=0)
@@ -1455,10 +1458,12 @@ def test_async_recv_preserves_caller_cuda_device(tmp_path):
 
 def test_http_gpu_connection_aligns_nccl_cumem_between_server_and_worker(tmp_path):
     """F1: Standalone server (unset NCCL_CUMEM_ENABLE) and worker (NCCL_CUMEM_ENABLE=0) match NCCL."""
+    from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
+
     if (
         not torch.cuda.is_available()
         or torch.cuda.device_count() < 2
-        or getattr(torch.version, "hip", None) is not None
+        or AcceleratorUtil.get_accelerator_type() != AcceleratorType.NV_GPU
     ):
         pytest.skip("At least 2 NVIDIA CUDA GPUs required for cross-GPU NCCL test")
 

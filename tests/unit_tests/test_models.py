@@ -6412,6 +6412,86 @@ def test_gr00t_npu_patches_are_inert_off_ascend(monkeypatch):
         assert Patcher._mappings_dict == {}, version
 
 
+def test_gr00t_n1d5_sdpa_fallback_redirects_eagle_and_restores_globals(monkeypatch):
+    # On backends without flash_attn (such as Iluvatar CoreX), the N1.5 builder
+    # stubs flash_attn for radio_model import, rewrites Eagle2 and SigLIP
+    # attention to sdpa, and restores both Transformers hooks afterwards.
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+
+    from transformers import AutoConfig, SiglipVisionModel
+    from transformers import utils as tf_utils
+
+    from rlinf.models.embodiment.gr00t import gr00t_n1d5
+    from rlinf.utils.patcher import Patcher
+
+    monkeypatch.setattr(tf_utils, "is_flash_attn_2_available", lambda: False)
+    real_find_spec = importlib.util.find_spec
+
+    def fake_find_spec(name, *a, **kw):
+        if name == "flash_attn":
+            return None
+        return real_find_spec(name, *a, **kw)
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+
+    fake_eagle_cfg = SimpleNamespace(
+        model_type="eagle_2_5_vl",
+        _attn_implementation="flash_attention_2",
+        text_config=SimpleNamespace(_attn_implementation="flash_attention_2"),
+        vision_config=SimpleNamespace(_attn_implementation="flash_attention_2"),
+    )
+    monkeypatch.setattr(
+        AutoConfig,
+        "from_pretrained",
+        classmethod(lambda cls, *a, **kw: fake_eagle_cfg),
+    )
+    seen_siglip_impl = []
+    monkeypatch.setattr(
+        SiglipVisionModel,
+        "__init__",
+        lambda self, cfg, *a, **kw: seen_siglip_impl.append(cfg._attn_implementation),
+    )
+
+    original_from_pretrained = AutoConfig.__dict__["from_pretrained"]
+    original_siglip_init = SiglipVisionModel.__init__
+
+    Patcher.clear()
+    state = gr00t_n1d5.apply_sdpa_fallback(Patcher)
+    assert state is not None
+    try:
+        assert "flash_attn" in sys.modules
+        cfg = AutoConfig.from_pretrained("dummy")
+        assert "flash_attn" not in sys.modules
+        assert cfg._attn_implementation == "sdpa"
+        assert cfg.text_config._attn_implementation == "sdpa"
+        assert cfg.vision_config._attn_implementation == "sdpa"
+
+        # modeling_eagle2_5_vl forces vision_config back to flash_attention_2
+        # before constructing SiglipVisionModel; the init hook must catch it.
+        cfg.vision_config._attn_implementation = "flash_attention_2"
+        SiglipVisionModel(cfg.vision_config)
+        assert seen_siglip_impl == ["sdpa"]
+    finally:
+        gr00t_n1d5.restore_sdpa_fallback(Patcher, state)
+
+    assert AutoConfig.__dict__["from_pretrained"] is original_from_pretrained
+    assert SiglipVisionModel.__init__ is original_siglip_init
+    assert "flash_attn" not in sys.modules
+
+
+def test_gr00t_n1d5_sdpa_fallback_is_inert_when_flash_attn_is_available(monkeypatch):
+    from transformers import utils as tf_utils
+
+    from rlinf.models.embodiment.gr00t import gr00t_n1d5
+    from rlinf.utils.patcher import Patcher
+
+    monkeypatch.setattr(tf_utils, "is_flash_attn_2_available", lambda: True)
+    Patcher.clear()
+    assert gr00t_n1d5.apply_sdpa_fallback(Patcher) is None
+
+
 def test_gr00t_npu_fused_kernel_paths_resolve_for_every_version():
     # The Patcher names replacements by string path, so a moved or renamed
     # kernel wrapper has to fail here rather than at model construction on NPU.

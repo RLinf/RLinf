@@ -992,7 +992,7 @@ EOF
     # hides ml-dtypes>=0.6's numpy>=2 requirement (0.7+ links the NumPy 2.0
     # C-API), while overriding ml-dtypes would replace TensorFlow 2.15's ~=0.2.0.
     PLATFORM_EXTRA_OVERRIDES=("numpy<2")
-    PLATFORM_EXTRA_CONSTRAINTS=("ml-dtypes<0.6")
+    PLATFORM_EXTRA_CONSTRAINTS=("ml-dtypes<0.6" "scipy<1.18" "pandas<3")
     # Either vendor builds that only exist in the image, or CUDA-only kernels:
     # resolve them, never write them into the venv.
     PLATFORM_UV_SYNC_ARGS=("--inexact")
@@ -1182,7 +1182,25 @@ configure_iluvatar() {
     # vendor Python. Keep that wheel.
     configure_vendor_torch_platform iluvatar \
         "install the vendor CoreX PyTorch for this Python before install.sh."
-    PLATFORM_VENDOR_DISTS=(torch torchvision torchaudio flash_attn triton)
+    PLATFORM_VENDOR_DISTS=(torch torchvision torchaudio flash_attn triton apex)
+    # Iluvatar GPUs have no Vulkan rasterizer; render ManiSkill via Mesa lavapipe.
+    local lvp_icd="/usr/share/vulkan/icd.d/lvp_icd.json"
+    if [ ! -f "$lvp_icd" ] && [ -f "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" ]; then
+        lvp_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    fi
+    PLATFORM_VENV_EXPORTS=(
+        "export VK_DRIVER_FILES=${lvp_icd}"
+        "export VK_ICD_FILENAMES=${lvp_icd}"
+    )
+    if [[ "$PYTHON_VERSION" == 3.12* ]]; then
+        # Skip TensorFlow during the base sync; model-specific installs that
+        # need it (e.g. openvla==0.0.3 pinning tensorflow==2.15.0, which has no
+        # cp312 wheel) use TF 2.16.1 and compatible protobuf for Ray.
+        PLATFORM_UV_SYNC_ARGS+=("--no-install-package" "tensorflow" "--no-install-package" "tensorflow_datasets")
+        RAY_COMPAT_DEPS=("protobuf==4.25.3" "googleapis-common-protos<1.75.1")
+        PLATFORM_EXCLUDE_DEPS=("tensorflow-addons")
+        PLATFORM_EXTRA_OVERRIDES+=("tensorflow==2.16.1" "tensorboard>=2.16,<2.17")
+    fi
 }
 
 configure_metax() {

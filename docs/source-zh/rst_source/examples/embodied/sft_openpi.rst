@@ -228,18 +228,18 @@ OpenPI 监督微调
    .. tab-item:: 天数智芯 CoreX
       :sync: iluvatar
 
-      OpenPI π₀.₅ SFT 已在单机 8 卡天数智芯 BI-V150 上完成 RoboTwin ``adjust_bottle`` 任务验证，默认配置 ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 使用 GPU ``0-7``。其余 RoboTwin 任务、π₀ 以及 RL 训练暂未在天数智芯平台上验证。
+      OpenPI π₀.₅ SFT 已在单机 8 卡天数智芯 BI-V150 上完成 RoboTwin ``adjust_bottle`` 任务验证，默认配置 ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 使用 GPU ``0-7``。天数智芯 CoreX 上的 LIBERO 与 ManiSkill RL 训练见 :ref:`OpenPI 强化学习 <pi0-hardware>`。
 
       **1. 安装环境**
 
-      请在已预装天数智芯 CoreX PyTorch 的宿主机或容器中执行安装，``--platform iluvatar`` 会直接复用环境中的 PyTorch。
+      .. include:: _iluvatar_container.rst
+
+      进入容器后，安装 OpenPI RoboTwin 环境：
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --model openpi --env robotwin --platform iluvatar
-         source .venv/bin/activate
 
       **2. 下载数据集并计算归一化统计**
 

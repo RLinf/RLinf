@@ -43,7 +43,7 @@ RL-finetune a VLA on ManiSkill3; OpenVLA and OpenVLA-OFT exceed 90% success on p
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA (model-dependent)
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX (model-dependent)
 
 | **You'll do:** install deps → download assets + base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · the ManiSkill assets and a base checkpoint (steps below).
@@ -91,7 +91,7 @@ The walkthrough below uses **OpenVLA / OpenVLA-OFT** with **PPO/GRPO**; switch t
 
 .. seealso::
 
-   Backend-specific ManiSkill setup is documented with each model: :ref:`OpenVLA-OFT <openvla-oft-hardware>`, :ref:`GR00T N1.5 <gr00t-hardware>`, and :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`. AMD, Ascend, and MUSA use CPU PhysX simulation while the model remains on its selected accelerator. GR00T requires a compatible checkpoint with a ``maniskill_widowx`` embodiment head, and MUSA requires the vendor simulator packages.
+   Backend-specific ManiSkill setup is documented with each model: :ref:`OpenVLA-OFT <openvla-oft-hardware>`, :ref:`GR00T N1.5 <gr00t-hardware>`, and :ref:`OpenPI π₀ / π₀.₅ <pi0-hardware>`. AMD, Ascend, MUSA, and Iluvatar use CPU PhysX simulation while the model remains on its selected accelerator. GR00T requires a compatible checkpoint with a ``maniskill_widowx`` embodiment head, and MUSA requires the vendor simulator packages.
 
 Setup and Run
 -------------

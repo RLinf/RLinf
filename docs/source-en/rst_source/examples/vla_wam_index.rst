@@ -21,14 +21,14 @@ Model recipes default to NVIDIA CUDA. AMD ROCm, Huawei Ascend CANN, Moore Thread
      - :ref:`Huawei Ascend CANN <sft-dreamzero-hardware>`
      - SFT (LeRobot datasets)
    * - :doc:`GR00T N1.5 / N1.7 <embodied/gr00t>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <gr00t-hardware>` · Intel XPU
-     - N1.5 on LIBERO · ManiSkill (all four) · N1.7 on LIBERO · ManiSkill (Intel XPU); ManiSkill requires a ``maniskill_widowx`` checkpoint
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX <gr00t-hardware>` · Intel XPU
+     - N1.5 on LIBERO (all five) · ManiSkill (AMD, Ascend, MUSA, Intel) · N1.7 on LIBERO · ManiSkill (Intel XPU); ManiSkill requires a ``maniskill_widowx`` checkpoint
    * - :doc:`LingbotVLA 1.0 <embodied/lingbotvla>`
      - :ref:`AMD ROCm <robotwin-hardware>`
      - :ref:`RoboTwin <robotwin-hardware>`
    * - :doc:`OpenPI <embodied/openpi_index>`
-     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA · :ref:`Iluvatar CoreX <sft-openpi-hardware>`
-     - LIBERO (AMD, Ascend, MUSA, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA, Iluvatar CoreX)
+     - :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX <pi0-hardware>` · Intel XPU · Kunlunxin XPU · MetaX MACA · Biren SUPA
+     - LIBERO (AMD, Ascend, MUSA, Iluvatar, Intel, Kunlunxin, MetaX) · ManiSkill (AMD, Ascend, MUSA, Iluvatar, Intel) · :ref:`RoboTwin on ROCm <robotwin-hardware>` · :doc:`SFT <embodied/sft_openpi>` (Biren SUPA, Iluvatar CoreX)
    * - :doc:`OpenVLA <embodied/maniskill>`
      - AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · MetaX MACA
      - ManiSkill

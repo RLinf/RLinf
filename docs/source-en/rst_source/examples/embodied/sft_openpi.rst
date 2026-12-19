@@ -228,18 +228,18 @@ Reference SFT configs under ``examples/sft/config/``:
    .. tab-item:: Iluvatar CoreX
       :sync: iluvatar
 
-      OpenPI SFT is verified on one node of eight Iluvatar BI-V150 GPUs for π₀.₅ on RoboTwin ``adjust_bottle``. ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` places that run on GPUs ``0-7``. Other RoboTwin tasks, π₀, and RL are untested on this hardware.
+      OpenPI SFT is verified on one node of eight Iluvatar BI-V150 GPUs for π₀.₅ on RoboTwin ``adjust_bottle``. ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` places that run on GPUs ``0-7``. For OpenPI RL on LIBERO and ManiSkill on Iluvatar CoreX, see :ref:`OpenPI RL <pi0-hardware>`.
 
       **1. Install**
 
-      Use a CoreX host or container that already includes Iluvatar CoreX PyTorch. ``--platform iluvatar`` keeps that build.
+      .. include:: _iluvatar_container.rst
+
+      Inside the container, create the OpenPI RoboTwin environment:
 
       .. code-block:: bash
 
-         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          pip install rlinf-cli
          rlinf install embodied --model openpi --env robotwin --platform iluvatar
-         source .venv/bin/activate
 
       **2. Download the dataset and compute normalization stats**
 

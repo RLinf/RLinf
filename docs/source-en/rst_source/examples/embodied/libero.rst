@@ -49,7 +49,7 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Iluvatar CoreX
 
 | **You'll do:** install deps → download the base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a downloaded base checkpoint (steps below).

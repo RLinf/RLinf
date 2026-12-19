@@ -1,7 +1,8 @@
 ARG BUILD_TARGET=embodied
 ARG TARGETARCH
 # Hardware platform for the install: nvidia (default), amd (ROCm), ascend (CANN),
-# musa (Moore Threads), kunlun (Kunlunxin), or metax (MetaX MACA).
+# musa (Moore Threads), kunlun (Kunlunxin), metax (MetaX MACA), or iluvatar
+# (Iluvatar CoreX).
 ARG PLATFORM=nvidia
 # Per-platform runtime versions. Override these for common CUDA/ROCm/CANN bumps, or
 # override the full base-image args below for a different image family/Ubuntu.
@@ -11,6 +12,7 @@ ARG ROCM_ARCHS=gfx90a;gfx942
 ARG CANN_VER=9.1.1-910b
 ARG MUSA_VER=v2.1.5-musa4.3.7
 ARG KUNLUN_VER=v1.8.1
+ARG COREX_VER=5.0.0
 ARG UBUNTU_VER=22.04
 # Reason-image only. A venv carries one flash-attention variant: FA2 and FA4
 # share the flash_attn package. FA4 backward is sm90+ and Docker builds cannot
@@ -34,6 +36,9 @@ ARG KUNLUN_BASE_IMAGE=hub.kunlunxin.com/public/kunlita/xav-rlinf:${KUNLUN_VER}
 # preinstalled, mirroring the MUSA flow. Replace the default namespace with
 # your registry's image when building.
 ARG METAX_BASE_IMAGE=cr.metax-tech.com/opensource/public-library/maca-pytorch:3.8.3.3-torch2.10-py312-ubuntu24.04-amd64
+# Iluvatar CoreX lives on the Iluvatar registry, not Docker Hub. The release
+# PyTorch tag is multi-arch (amd64/arm64) and ships CoreX PyTorch preinstalled.
+ARG ILUVATAR_BASE_IMAGE=registry.iluvatar.com.cn:10443/release/pytorch:2.10.0-${COREX_VER}_py3.12-corex.${COREX_VER}-ubuntu24.04
 
 ##################################################################################################
 # Platform base resolution (NVIDIA, AMD/ROCm, Ascend/CANN, Moore Threads/MUSA)
@@ -61,6 +66,16 @@ ENV MACA_MPS_MODE=1
 # mcPyTorch otherwise materialises 4D tensors in NHWC layout, which
 # breaks the P2P contiguity assumption in the collective layer.
 ENV PYTORCH_DEFAULT_NCHW=1
+FROM ${ILUVATAR_BASE_IMAGE} AS base-image-platform-iluvatar
+# Register CoreX and OpenMPI shared libraries so non-login shells can load
+# CoreX torch and ixsmi even when LD_LIBRARY_PATH is cleared. Drop the base
+# image's legacy /root/.pip/pip.conf so base-image controls the pip index, and
+# clear PYTHONPATH so venv packages take precedence over system site-packages
+# (venvs inherit CoreX torch via --system-site-packages).
+ENV PYTHONPATH=""
+RUN printf '/usr/local/corex/lib64\n/usr/local/openmpi/lib\n' > /etc/ld.so.conf.d/corex.conf && \
+    ldconfig && \
+    rm -f /root/.pip/pip.conf
 
 ##################################################################################################
 # Base images for different build targets — all derive from the platform base
@@ -133,7 +148,7 @@ RUN if [ "$NO_MIRROR" != "1" ]; then \
     fi
 # The runit integration package depends on the base distribution's repositories.
 RUN apt-get update && \
-    if apt-cache show runit-systemd >/dev/null 2>&1; then \
+    if apt-cache show runit-systemd 2>/dev/null | grep -q '^Filename:'; then \
         RUNIT_PKG=runit-systemd; \
     else \
         RUNIT_PKG=runit-run; \
