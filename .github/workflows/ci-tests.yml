@@ -251,6 +251,16 @@ jobs:
               - 'rlinf/runners/offline_runner.py'
               - 'examples/embodiment/config/env/d4rl*.yaml'
               - 'tests/e2e_tests/embodied/*d4rl*'
+            embodied_ogbench: &embodied_ogbench
+              - 'rlinf/algorithms/qam.py'
+              - 'rlinf/data/datasets/ogbench.py'
+              - 'rlinf/envs/sim/ogbench/**'
+              - 'rlinf/models/embodiment/qam_policy.py'
+              - 'rlinf/workers/actor/qam_policy_worker.py'
+              - 'rlinf/runners/offline_runner.py'
+              - 'examples/embodiment/config/ogbench_qam_offline.yaml'
+              - 'tests/e2e_tests/embodied/ogbench_qam.yaml'
+              - 'tests/e2e_tests/embodied/test_qam.py'
             embodied_supermimic: &embodied_supermimic
               - 'rlinf/envs/sim/g1_mimic/**'
               - 'rlinf/models/embodiment/supermimic/**'
@@ -487,6 +497,7 @@ jobs:
               - *embodied_all
               - *embodied_realworld
               - *embodied_d4rl
+              - *embodied_ogbench
               - *embodied_supermimic
               - *embodied_frankasim
               - *embodied_genesis
@@ -878,6 +889,7 @@ jobs:
               - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
             unit_cpu_only: &unit_cpu_only
+              - 'rlinf/models/embodiment/qam_policy.py'
               - 'cli/**'
               - 'rlinf/robotics/**'
               - 'rlinf/agents/**'
@@ -1100,6 +1112,7 @@ jobs:
           EMBODIED_ALL: ${{ steps.filter.outputs.embodied_all }}
           EMBODIED_REALWORLD: ${{ steps.filter.outputs.embodied_realworld }}
           EMBODIED_D4RL: ${{ steps.filter.outputs.embodied_d4rl }}
+          EMBODIED_OGBENCH: ${{ steps.filter.outputs.embodied_ogbench }}
           EMBODIED_SUPERMIMIC: ${{ steps.filter.outputs.embodied_supermimic }}
           EMBODIED_FRANKASIM: ${{ steps.filter.outputs.embodied_frankasim }}
           EMBODIED_GENESIS: ${{ steps.filter.outputs.embodied_genesis }}
@@ -1222,6 +1235,7 @@ jobs:
                   "all": all_flag("EMBODIED_ALL"),
                   "realworld": flag("EMBODIED_REALWORLD"),
                   "d4rl": flag("EMBODIED_D4RL"),
+                  "ogbench": flag("EMBODIED_OGBENCH"),
                   "supermimic": flag("EMBODIED_SUPERMIMIC"),
                   "frankasim": flag("EMBODIED_FRANKASIM"),
                   "genesis": flag("EMBODIED_GENESIS"),

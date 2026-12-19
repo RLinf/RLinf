@@ -48,6 +48,7 @@ That launches ManiSkill3 PPO MLP training on one GPU — `rlinf` detects `.venv`
 
 ## What's NEW!
 
+- [2026/12] 🔥 RLinf supports offline QAM training on OGBench AntMaze with a native PyTorch implementation. Doc: [QAM on OGBench](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/qam_ogbench.html).
 - [2026/12] 🔥 RLinf supports Iluvatar (CoreX) GPUs. See the [hardware support matrix](#hardware-support) and PR: [Iluvatar GPU support (#1966)](https://github.com/RLinf/RLinf/pull/1966).
 - [2026/12] 🔥 RLinf supports Diffusion-NFT RL training on Cosmos3-Edge with the SGLang rollout backend, reaching 98.0% held-out LIBERO-Spatial success (up from 83.4% SFT) at 1.71× rollout throughput over Hugging Face. Docs: [Cosmos3 Diffusion-NFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/diffusion_nft.html#diffusion-nft-cosmos3), [Cosmos3 SFT](https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/sft_cosmos3.html), [Cosmos3 SGLang Evaluation](https://rlinf.readthedocs.io/en/latest/rst_source/evaluations/guides/cosmos3_sglang.html).
 - [2026/12] 🔥 RLinf supports runtime elastic scaling and fault tolerance: scale worker groups up or down during a run, add Ray nodes without restarting training, and recover crashed workers, collectives, and channels automatically. Docs: [Elastic Scaling and Fault Tolerance Guide](https://rlinf.readthedocs.io/en/latest/rst_source/guides/elastic_scaling.html), [Elastic Scaling and Fault Tolerance Concepts](https://rlinf.readthedocs.io/en/latest/rst_source/concepts/elastic_scaling.html).
@@ -426,6 +427,7 @@ The components below cover simulators, real-world environments, and training alg
               <li><a href="https://arxiv.org/abs/2509.25756">SAC-Flow</a> ✅</li>
               <li><a href="https://arxiv.org/abs/2506.15799">DSRL</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/reference/algorithms/iql.html">IQL</a> ✅</li>
+              <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/qam_ogbench.html">QAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/recap.html">RECAP (CFG)</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/steam.html">STEAM</a> ✅</li>
               <li><a href="https://rlinf.readthedocs.io/en/latest/rst_source/examples/embodied/rlt.html">RLT</a> ✅</li>

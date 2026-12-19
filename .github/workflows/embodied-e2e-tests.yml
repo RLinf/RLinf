@@ -74,6 +74,36 @@ jobs:
         run: |
           rm -rf .venv ../results
 
+  embodied-ogbench-qam-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).ogbench == 'true' }}
+    runs-on: embodied
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create OGBench environment
+        run: |
+          unset UV_DEFAULT_INDEX PYTHONPATH
+          export UV_PATH=/workspace/dataset/.uv
+          export UV_LINK_MODE=symlink
+          export UV_CACHE_DIR=/workspace/dataset/.uv_cache
+          export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env ogbench
+
+      - name: QAM offline training, resume and evaluation
+        timeout-minutes: 25
+        run: |
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/embodied/ogbench_qam.yaml --check
+          mkdir -p ../results
+          .venv/bin/python -m pytest tests/e2e_tests/embodied/test_qam.py -v --basetemp=../results/qam-ci
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf .venv ../results
+
   embodied-d4rl-offline-iql-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).d4rl == 'true' || fromJSON(inputs.filters).mlp_cnn == 'true' }}
     runs-on: embodied
