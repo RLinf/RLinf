@@ -4571,6 +4571,103 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+@pytest.mark.parametrize("selected", [0, 2])
+def test_cosmos3_ppo_replays_rollout_statistics(monkeypatch, selected):
+    """The actor must score the same stochastic transition before an update."""
+    from dataclasses import dataclass
+
+    from rlinf.models.embodiment.cosmos3.tasks.rl import Cosmos3RL
+
+    @dataclass
+    class CleanTokens:
+        x0_tokens_vision: list
+        x0_tokens_action: list
+        num_vision_items_per_sample = raw_action_dim = action_valid_mask = None
+        action_domain_id = None
+
+    class Denoiser(torch.nn.Module):
+        hidden_size = 1
+
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(0.1))
+
+        def forward(self, packed_seq, **kwargs):
+            actions = packed_seq.action.tokens
+            # A different critic feature at each step exposes averaging across steps.
+            time = packed_seq.times.repeat_interleave(len(actions[0]))[:, None]
+            return {
+                "preds_vision": packed_seq.vision.tokens,
+                "preds_action": [x * self.scale for x in actions],
+                "last_hidden_state": time,
+            }
+
+    class TinyOmni(torch.nn.Module):
+        tensor_kwargs = {"device": "cpu", "dtype": torch.float32}
+        config = SimpleNamespace(
+            rectified_flow_inference_config=SimpleNamespace(num_train_timesteps=1),
+            correct_cp_gradients=False,
+        )
+
+        def __init__(self):
+            super().__init__()
+            self.net = Denoiser()
+
+        def _prepare_inference_data(self, batch, seeds, has_negative_prompt):
+            vision = [torch.zeros(1) for _ in seeds]
+            actions = [torch.zeros(5, 10) for _ in seeds]
+            clean = CleanTokens(vision, actions)
+            initial = torch.randn(len(seeds), 51)
+            zeros = torch.zeros_like(initial)
+            return [], clean, [], None, list(initial), list(zeros), list(zeros), True
+
+        def _derive_include_end_of_generation_token(self):
+            return False
+
+        def _pack_input_sequence(self, plans, tokens, clean, times, **kwargs):
+            return SimpleNamespace(
+                vision=SimpleNamespace(),
+                action=SimpleNamespace(
+                    mse_loss_indexes=torch.arange(len(times) * 5),
+                    noisy_frame_indexes=[range(5) for _ in times],
+                ),
+                times=times,
+                to_cuda=lambda: None,
+            )
+
+    class TinyPolicy(Cosmos3RL):
+        # Bypass the vendor prompt formatter and LIBERO action normalizer.
+        def native_batch(self, replay):
+            return replay
+
+        def decode_actions(self, normalized):
+            return torch.cat((normalized[:, :, :6], normalized[:, :, 9:10]), dim=-1)
+
+    cfg = OmegaConf.create(
+        {
+            "cosmos3": {"noise_level": 0.5, "value_hidden_dims": []},
+            "num_inference_steps": 4,
+            "num_action_chunks": 5,
+        }
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        policy = TinyPolicy(TinyOmni(), cfg)
+        monkeypatch.setattr(random, "randrange", lambda n: selected)
+        obs = {
+            "main_images": torch.zeros(2, 4, 4, 3, dtype=torch.uint8),
+            "task_descriptions": ["pick", "place"],
+        }
+        _, rollout = policy.predict_action_batch(obs, mode="train")
+        replay = policy(forward_inputs=rollout["forward_inputs"])
+
+    assert rollout["prev_values"].shape == (2, 1)
+    assert rollout["prev_logprobs"].shape == (2, 5, 7)
+    assert replay["values"].requires_grad and replay["logprobs"].requires_grad
+    torch.testing.assert_close(replay["logprobs"], rollout["prev_logprobs"])
+    torch.testing.assert_close(replay["values"], rollout["prev_values"].squeeze(-1))
+
+
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
 

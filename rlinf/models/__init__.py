@@ -590,6 +590,16 @@ def get_model(cfg: DictConfig):
             model, resolve_model_path(adapter.path), adapter.get("scale", 1.0)
         )
 
+    if (
+        model_type == SupportedModel.COSMOS3.value
+        and model_cfg.is_lora
+        and model_cfg.get("lora_target_scope") == "cosmos3_moe_gen"
+    ):
+        from rlinf.models.embodiment.cosmos3.modules.lora import prepare_moe_gen_lora
+
+        prepare_moe_gen_lora(model, model_cfg.lora_rank)
+        return model
+
     if model_cfg.is_lora:
         from peft import (
             LoraConfig,

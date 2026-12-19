@@ -24,7 +24,10 @@ materialized on CPU and sharded to GPU by FSDP2. Shared model defaults live in
 from __future__ import annotations
 
 import contextlib
+import copy
+import json
 import os
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -41,6 +44,46 @@ from rlinf.models.embodiment.cosmos3.cosmos3_config import (
 )
 from rlinf.models.embodiment.cosmos3.cosmos3_policy import Cosmos3Policy
 from rlinf.utils.logging import get_logger
+
+
+def _apply_ppo_checkpoint_config(cosmos_cfg, model_cfg: DictConfig) -> None:
+    """Use checkpoint architecture while retaining the RLinf recipe's runtime settings."""
+    from cosmos_framework.inference.common.config import structure_config
+    from cosmos_framework.inference.common.public_model_config import (
+        load_model_config_from_hf_config,
+    )
+
+    root = Path(str(model_cfg.model_path)).expanduser()
+    candidates = (root / "model" / "config.json", root / "config.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        raw = json.loads(path.read_text())
+        if "model" not in raw:
+            continue
+        checkpoint_model = structure_config(
+            load_model_config_from_hf_config(raw), DictConfig
+        )
+        recipe = cosmos_cfg.model.config
+        for key in (
+            "action_gen",
+            "activation_checkpointing",
+            "compile",
+            "ema",
+            "max_num_tokens_after_packing",
+            "parallelism",
+            "rectified_flow_training_config",
+        ):
+            checkpoint_model.config[key] = copy.deepcopy(getattr(recipe, key))
+        checkpoint_model.config.diffusion_expert_config.load_weights_from_pretrained = (
+            recipe.diffusion_expert_config.load_weights_from_pretrained
+        )
+        cosmos_cfg.model = checkpoint_model
+        get_logger().info("Cosmos3 PPO: loaded model architecture from %s", path)
+        return
+    raise FileNotFoundError(
+        f"WAM PPO requires checkpoint model metadata in one of {candidates}."
+    )
 
 
 def _promote_scalar_params_to_1d(model: nn.Module) -> None:
@@ -178,8 +221,8 @@ def _guard_flash_attn_namespace() -> None:
 def get_model(cfg: DictConfig, torch_dtype=None):
     """Build a trainable Cosmos3 model for SFT, actor and HF rollout.
 
-    ``torch_dtype`` is accepted only for model-builder registry signature parity;
-    cosmos sets precision from its own config, so it is unused here.
+    PPO uses ``torch_dtype`` for trainable master parameters. Other tasks
+    retain native Cosmos precision.
 
     ``checkpoint_format`` only selects how weights are read into the native
     implementation; it never changes the inference or training code.
@@ -200,11 +243,18 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     from cosmos_framework.utils.lazy_config import instantiate
 
     model_path = cfg.get("model_path")
+    is_rl = cfg.get("cosmos3", {}).get("task") == "rl"
 
     # Native architecture configs contain paths relative to cosmos-framework.
     cosmos_root = cosmos_framework_root()
     with contextlib.chdir(cosmos_root):
-        cosmos3_cfg = build_cosmos3_config(cfg)
+        if is_rl:
+            # PPO gets the backbone and tokenizer from the checkpoint. Only
+            # the native LIBERO recipe's runtime settings are needed here.
+            cosmos3_cfg = build_cosmos3_config(DictConfig({}), data_type="libero_10")
+            _apply_ppo_checkpoint_config(cosmos3_cfg, cfg)
+        else:
+            cosmos3_cfg = build_cosmos3_config(cfg)
 
         # Disable cosmos internal FSDP/CP/CFGP at any world size; RLinf FSDP owns
         # fully_shard. enable_inference_mode avoids degrees=1 re-enabling cosmos
@@ -225,6 +275,13 @@ def get_model(cfg: DictConfig, torch_dtype=None):
                 cfg.activation_checkpointing_mode
             )
         torch.backends.cudnn.benchmark = True
+        if is_rl and cfg.get("tokenizer_path"):
+            from cosmos_framework.data.generator.processors import build_processor_lazy
+            from cosmos_framework.utils.lazy_config import LazyCall
+
+            cosmos3_cfg.model.config.vlm_config.tokenizer = LazyCall(
+                build_processor_lazy
+            )(tokenizer_type=str(cfg.tokenizer_path), config_variant="hf")
 
         # Wan2.2 VAE: the cookbook injects via ${oc.env:WAN_VAE_PATH}; we build the
         # config directly, so set the local file path here instead.
@@ -232,6 +289,9 @@ def get_model(cfg: DictConfig, torch_dtype=None):
         if wan_vae_path:
             try:
                 cosmos3_cfg.model.config.tokenizer.vae_path = str(wan_vae_path)
+                if is_rl:
+                    cosmos3_cfg.model.config.tokenizer.bucket_name = ""
+                    cosmos3_cfg.model.config.tokenizer.object_store_credential_path_pretrained = ""
             except Exception:  # noqa: BLE001
                 logger.warning(
                     "Cosmos3: could not set tokenizer.vae_path=%s", wan_vae_path
@@ -297,6 +357,24 @@ def get_model(cfg: DictConfig, torch_dtype=None):
     # FSDP2 cannot shard 0-d params.
     _promote_scalar_params_to_1d(cosmos3_model)
 
+    if is_rl:
+        from rlinf.config import torch_dtype_from_precision
+        from rlinf.models.embodiment.cosmos3.tasks.rl import (
+            Cosmos3RL,
+            align_ppo_scoring,
+        )
+
+        # Reduced BF16 accumulation can select different precision at different
+        # packed token counts, changing frozen-policy PPO likelihood ratios.
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+        align_ppo_scoring(cosmos3_model.net)
+        policy = Cosmos3RL(cosmos3_model, cfg)
+        # FSDP retains FP32 trainable master weights and gathers BF16 for compute.
+        dtype = torch_dtype or torch_dtype_from_precision(cfg.get("precision", "fp32"))
+        for param in policy.parameters():
+            if param.requires_grad:
+                param.data = param.data.to(dtype=dtype)
+        return policy
     return Cosmos3ActionModel(
         cosmos3_model,
         model_cfg=cfg,
