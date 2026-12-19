@@ -490,3 +490,51 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     assert env._task_success_stats == {
         0: {"total": num_trials, "success": (num_trials + 1) // 2}
     }
+
+
+def test_libero_chunk_step_aligns_rewards_dones_and_valid_action_mask():
+    pytest.importorskip("gym")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.num_envs = 2
+    env.is_eval = False
+    env.auto_reset = True
+    env.ignore_terminations = False
+    env.skip_intermediate_renders = False
+    env.art_cluster_states = False
+
+    step_idx = {"n": 0}
+
+    def fake_step(
+        actions, auto_reset=False, _skip_obs_wrap=False, _include_history=True
+    ):
+        del actions, auto_reset, _skip_obs_wrap, _include_history
+        step_idx["n"] += 1
+        # Slot 0 succeeds on step 2 and stays true on padded steps 3-4.
+        slot0_done = step_idx["n"] >= 2
+        return (
+            {"states": torch.zeros(2, 1)},
+            torch.tensor([1.0 if slot0_done else 0.0, 0.0]),
+            torch.tensor([slot0_done, False]),
+            torch.tensor([False, False]),
+            {},
+        )
+
+    env.step = fake_step
+    env._handle_auto_reset = lambda dones, obs, infos: (obs, infos, None)
+
+    _, rewards, terminations, truncations, infos = env.chunk_step(
+        np.zeros((2, 4, 7), dtype=np.float32)
+    )
+
+    assert rewards.tolist() == [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]
+    assert terminations.tolist() == [
+        [False, True, False, False],
+        [False, False, False, False],
+    ]
+    assert not truncations.any()
+    assert infos[-1]["valid_action_mask"].tolist() == [
+        [True, True, False, False],
+        [True, True, True, True],
+    ]

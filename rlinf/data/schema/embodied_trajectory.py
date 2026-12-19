@@ -609,9 +609,14 @@ class PipelineOutput(AccumulatorOutput):
                     for batch in batches
                 )
                 for batch in batches:
-                    batch["advantages"] = normalize_from_stats(
-                        batch["advantages"], stats
-                    )
+                    normalized = normalize_from_stats(batch["advantages"], stats)
+                    loss_mask = batch.get("loss_mask")
+                    if loss_mask is not None:
+                        normalized = normalized.masked_fill(
+                            ~loss_mask.to(device=normalized.device, dtype=torch.bool),
+                            0.0,
+                        )
+                    batch["advantages"] = normalized
 
         for actor_rank, batches in batches_by_actor.items():
             for batch in batches:
@@ -654,6 +659,7 @@ class PipelineOutput(AccumulatorOutput):
                 reward_type=algorithm_cfg.reward_type,
                 loss_mask=batch.get("loss_mask"),
                 loss_mask_sum=batch.get("loss_mask_sum"),
+                valid_action_mask=batch.get("valid_action_mask"),
                 normalize_advantages=False,
                 algorithm_cfg=algorithm_cfg,
             )
@@ -745,12 +751,13 @@ class LerobotOutput(TrajectoryOutput):
 
         scope = (chunk.key.step_id, *chunk.source)
         env_rank = chunk.key.env_rank
-        rollout_epoch = self._geometry.spec(env_rank).cfg.rollout_epoch
-        expected = rollout_epoch * self._geometry.chunk_count(env_rank)
-        received = sum(
-            self._lerobot_scope(key) == scope for key in self._completed_keys
-        )
-        if received != expected:
+        expected = self._geometry.spec(
+            env_rank
+        ).cfg.rollout_epoch * self._geometry.chunk_count(env_rank)
+        if (
+            sum(self._lerobot_scope(key) == scope for key in self._completed_keys)
+            != expected
+        ):
             return
 
         shards_per_source = self._geometry.shards_per_source(env_rank)

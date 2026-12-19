@@ -1174,21 +1174,39 @@ def merge_rollout_epochs(batch: dict[str, Any], rollout_epoch: int) -> dict[str,
 
 
 def compute_trajectory_loss_mask(
-    dones: torch.Tensor, reward_type: str
+    dones: torch.Tensor,
+    reward_type: str,
+    valid_action_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the loss mask that stops each trajectory at its first done.
+
+    When ``valid_action_mask`` is provided, unexecuted padding slots inside
+    action chunks are masked out as well.
 
     Args:
         dones: Dones of shape ``[n_chunk_steps + 1, B, num_action_chunks]``.
         reward_type: ``"chunk_level"`` keeps one mask entry per chunk.
+        valid_action_mask: Optional executed-action prefix mask of shape
+            ``[n_chunk_steps, B, num_action_chunks]``.
 
     Returns:
         The loss mask and each trajectory's valid length in env steps.
     """
-    loss_mask, loss_mask_sum = compute_loss_mask(dones)
+    loss_mask, _ = compute_loss_mask(dones)
+    if valid_action_mask is not None:
+        loss_mask = loss_mask & valid_action_mask.to(
+            device=loss_mask.device, dtype=torch.bool
+        )
     if reward_type == "chunk_level":
+        num_action_chunks = loss_mask.shape[-1]
         loss_mask = loss_mask.any(dim=-1, keepdim=True)
-        loss_mask_sum = loss_mask_sum[..., -1:]
+        loss_mask_sum = (
+            loss_mask.sum(dim=0, keepdim=True).clamp_min(1) * num_action_chunks
+        ).expand_as(loss_mask)
+        return loss_mask, loss_mask_sum
+    loss_mask_sum = (
+        loss_mask.sum(dim=(0, 2), keepdim=True).clamp_min(1).expand_as(loss_mask)
+    )
     return loss_mask, loss_mask_sum
 
 
@@ -1243,9 +1261,18 @@ def preprocess_embodied_batch(
 ) -> dict[str, torch.Tensor]:
     batch = merge_rollout_epochs(batch, rollout_epoch)
 
+    valid_action_mask = batch.get("valid_action_mask", None)
     if not auto_reset and not ignore_terminations:
         loss_mask, loss_mask_sum = compute_trajectory_loss_mask(
-            batch["dones"], reward_type
+            batch["dones"], reward_type, valid_action_mask=valid_action_mask
+        )
+        batch["loss_mask"] = loss_mask
+        batch["loss_mask_sum"] = loss_mask_sum
+    elif valid_action_mask is not None:
+        loss_mask, loss_mask_sum = compute_trajectory_loss_mask(
+            torch.zeros_like(batch["dones"]),
+            reward_type,
+            valid_action_mask=valid_action_mask,
         )
         batch["loss_mask"] = loss_mask
         batch["loss_mask_sum"] = loss_mask_sum

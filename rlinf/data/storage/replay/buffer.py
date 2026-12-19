@@ -753,6 +753,8 @@ class TrajectoryReplayBuffer:
         traj_len = int(trajectory.rewards.shape[0])
 
         for field in tensor_fields:
+            if field == "valid_action_mask":
+                continue
             tensor = getattr(trajectory, field)
             if isinstance(tensor, torch.Tensor) and tensor.dim() >= 2:
                 if field in ["dones", "terminations", "truncations"]:

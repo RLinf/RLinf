@@ -146,8 +146,8 @@ class EnvTransition:
     terminations: torch.Tensor | None = None
     # Time-limit/external truncation mask, bool [B, C].
     truncations: torch.Tensor | None = None
-    # Actually executed action slots, bool [B, C]; None leaves statistics unchanged.
-    executed_mask: torch.Tensor | None = None
+    # Valid leading action slots, bool [B, C]; None means all chunk slots executed.
+    valid_action_mask: torch.Tensor | None = None
     # Expert actions for intervened slots, float [B, C, A] or [B, D].
     intervene_actions: torch.Tensor | None = None
     # Environment-side intervention mask, bool [B, C].
@@ -169,7 +169,7 @@ class EnvTransition:
             "dones",
             "terminations",
             "truncations",
-            "executed_mask",
+            "valid_action_mask",
             "intervene_actions",
             "intervene_flags",
             "rlt_switch_flags",
@@ -181,10 +181,11 @@ class EnvTransition:
         if self.trajectory_infos is not None:
             self.trajectory_infos = put_tensor_device(self.trajectory_infos, "cpu")
 
-        if self.executed_mask is not None and (
-            self.executed_mask.ndim != 2 or self.executed_mask.dtype != torch.bool
+        if self.valid_action_mask is not None and (
+            self.valid_action_mask.ndim != 2
+            or self.valid_action_mask.dtype != torch.bool
         ):
-            raise ValueError("executed_mask must be a bool tensor of shape [B, C].")
+            raise ValueError("valid_action_mask must be a bool tensor of shape [B, C].")
 
     def with_trajectory_data(
         self,
@@ -246,14 +247,43 @@ class EnvTransition:
             value is not None for value in episode_data
         ):
             raise ValueError("Cannot merge partial episode data.")
+        valid_masks = [transition.valid_action_mask for transition in transitions]
+        if any(mask is not None for mask in valid_masks):
+            filled_valid_masks = []
+            for transition, mask in zip(transitions, valid_masks):
+                if mask is not None:
+                    filled_valid_masks.append(mask)
+                else:
+                    ref = next(
+                        (
+                            tensor
+                            for tensor in (
+                                transition.dones,
+                                transition.rewards,
+                                transition.terminations,
+                                transition.truncations,
+                            )
+                            if tensor is not None
+                        ),
+                        None,
+                    )
+                    if ref is None:
+                        raise ValueError(
+                            "Cannot infer valid_action_mask shape during transition merge."
+                        )
+                    filled_valid_masks.append(torch.ones_like(ref, dtype=torch.bool))
+            merged_valid_action_mask = merge_batch_values(filled_valid_masks)
+        else:
+            merged_valid_action_mask = None
         return cls(
             **{
                 name: merge_batch_values(
                     [getattr(transition, name) for transition in transitions]
                 )
                 for name in transitions[0].__dataclass_fields__
-                if name not in {"episode_data", "trajectory_infos"}
+                if name not in {"episode_data", "trajectory_infos", "valid_action_mask"}
             },
+            valid_action_mask=merged_valid_action_mask,
             episode_data=(
                 merge_episode_data(episode_data)
                 if all(value is not None for value in episode_data)
@@ -300,13 +330,18 @@ class EnvTransition:
             return rewards
 
         terminal = self.truncations if bootstrap_type == "standard" else self.dones
-        if terminal is None or not terminal[:, -1].any():
+        if terminal is None:
             return rewards
 
-        mask = terminal[:, -1]
-        rewards[mask, -1] += gamma * bootstrap_values[mask].reshape(-1).to(
-            rewards.dtype
-        )
+        mask = terminal.any(dim=-1)
+        if not mask.any():
+            return rewards
+
+        row_indices = torch.nonzero(mask, as_tuple=False).squeeze(-1)
+        step_indices = terminal[row_indices].to(torch.int64).argmax(dim=-1)
+        rewards[row_indices, step_indices] += gamma * bootstrap_values[
+            row_indices
+        ].reshape(-1).to(rewards.dtype)
         return rewards
 
     def assign_history_rewards(
@@ -683,6 +718,8 @@ class TrajectoryStep:
     terminations: torch.Tensor | None = None
     # Combined environment/model rewards, float [B, C].
     rewards: torch.Tensor | None = None
+    # Valid leading action slots, bool [B, C]; None means all chunk slots executed.
+    valid_action_mask: torch.Tensor | None = None
     # Actor training inputs for the current chunk; leaves start with [B, ...].
     forward_inputs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
@@ -713,6 +750,7 @@ class TrajectoryStep:
             "terminations",
             "truncations",
             "rewards",
+            "valid_action_mask",
             "versions",
             "initial_dones",
             "initial_truncations",
@@ -751,8 +789,6 @@ class TrajectoryStep:
 
         This is the single conversion boundary for policy statistics,
         environment boundaries, interventions, and optional transitions.
-        An execution mask requires logprobs shaped [B, C, ...]. Models receive
-        it in forward_inputs and must also mask their recomputed statistics.
         """
         output = policy.output
         if output is None:
@@ -766,6 +802,7 @@ class TrajectoryStep:
             truncations=env.transition.truncations,
             terminations=env.transition.terminations,
             rewards=rewards,
+            valid_action_mask=env.transition.valid_action_mask,
             forward_inputs=dict(output.forward_inputs),
             trajectory_infos={
                 **output.trajectory_infos,
@@ -783,18 +820,6 @@ class TrajectoryStep:
                 else None
             ),
         )
-        if env.transition.executed_mask is not None:
-            mask = env.transition.executed_mask
-            if step.prev_logprobs is not None:
-                if step.prev_logprobs.shape[:2] != mask.shape:
-                    raise ValueError(
-                        "executed_mask requires logprobs with matching [B, C, ...] dimensions."
-                    )
-                expanded_mask = mask.reshape(
-                    *mask.shape, *((1,) * (step.prev_logprobs.ndim - 2))
-                )
-                step.prev_logprobs = step.prev_logprobs.masked_fill(~expanded_mask, 0)
-            step.forward_inputs["executed_mask"] = mask
         if env.transition.intervene_actions is not None:
             step.apply_interventions(
                 env.transition.intervene_actions,
@@ -919,6 +944,7 @@ class Trajectory:
     terminations: torch.Tensor | None = None
     truncations: torch.Tensor | None = None
     dones: torch.Tensor | None = None
+    valid_action_mask: torch.Tensor | None = None
     prev_logprobs: torch.Tensor | None = None
     prev_values: torch.Tensor | None = None
     versions: torch.Tensor | None = None
@@ -955,6 +981,22 @@ class Trajectory:
             "versions",
         ):
             setattr(trajectory, name, stack_step_field(name))
+
+        if any(step.valid_action_mask is not None for step in steps):
+            filled_masks = []
+            for step in steps:
+                if step.valid_action_mask is not None:
+                    filled_masks.append(step.valid_action_mask)
+                else:
+                    ref = step.dones if step.dones is not None else step.rewards
+                    if ref is None:
+                        raise ValueError(
+                            "Cannot infer valid_action_mask shape when stacking steps."
+                        )
+                    filled_masks.append(torch.ones_like(ref, dtype=torch.bool))
+            trajectory.valid_action_mask = (
+                torch.stack(filled_masks, dim=0).cpu().contiguous()
+            )
 
         # Boundary fields insert the state preceding every rollout epoch.
         for name, initial_name in (
@@ -1082,6 +1124,8 @@ class Trajectory:
                 }
 
         for field_name in trajectories[0].__dataclass_fields__:
+            if field_name == "valid_action_mask":
+                continue
             if not isinstance(getattr(trajectories[0], field_name), torch.Tensor):
                 continue
             values = [
@@ -1091,6 +1135,25 @@ class Trajectory:
             ]
             if values:
                 batch[field_name] = torch.cat(values, dim=1)
+        if any(trajectory.valid_action_mask is not None for trajectory in trajectories):
+            filled_masks = []
+            for trajectory in trajectories:
+                if trajectory.valid_action_mask is not None:
+                    filled_masks.append(trajectory.valid_action_mask)
+                else:
+                    ref = (
+                        trajectory.rewards
+                        if trajectory.rewards is not None
+                        else trajectory.dones[:-1]
+                        if trajectory.dones is not None
+                        else None
+                    )
+                    if ref is None:
+                        raise ValueError(
+                            "Cannot infer valid_action_mask shape in Trajectory.to_batch."
+                        )
+                    filled_masks.append(torch.ones_like(ref, dtype=torch.bool))
+            batch["valid_action_mask"] = torch.cat(filled_masks, dim=1)
         return batch
 
     def extract_intervene_traj(self, mode="any"):
@@ -1125,6 +1188,7 @@ class Trajectory:
             rewards = apply_mask(self.rewards, i)
             prev_logprobs = apply_mask(self.prev_logprobs, i)
             prev_values = apply_mask(self.prev_values, i)
+            valid_action_mask = apply_mask(self.valid_action_mask, i)
             intervene_flags = apply_mask(self.intervene_flags, i)
             forward_inputs = apply_mask_to_dict(self.forward_inputs, i)
             curr_obs = apply_mask_to_dict(self.curr_obs, i)
@@ -1148,6 +1212,7 @@ class Trajectory:
                     terminations=terminations,
                     truncations=truncations,
                     dones=dones,
+                    valid_action_mask=valid_action_mask,
                     prev_logprobs=prev_logprobs,
                     prev_values=prev_values,
                     forward_inputs=forward_inputs,
@@ -1310,6 +1375,17 @@ class LeRobotChunk:
                 "truncations must be [B, C] matching valid_action_mask, "
                 f"got {trunc.shape} vs {valid_action_mask.shape}"
             )
+            max_valid_steps = (
+                int(np.flatnonzero(valid_action_mask.any(axis=0))[-1]) + 1
+                if valid_action_mask.any()
+                else 0
+            )
+            if len(observations) < max_valid_steps:
+                raise ValueError(
+                    "LeRobot online collection with valid_action_mask requires one "
+                    f"observation per executed chunk step, got {len(observations)} "
+                    f"observations for {max_valid_steps} executed steps."
+                )
 
         intervention_flags = (
             policy_output.intervene_flags if policy_output is not None else None
@@ -1360,18 +1436,8 @@ class LeRobotChunk:
             return None
         step_observation = self.observations[step_index]
         step_info = self._step_info(step_index)
-        if self.valid_action_mask is None:
-            terminated = self._flag_at(self.terminations, step_index, env_index)
-            truncated = self._flag_at(self.truncations, step_index, env_index)
-        else:
-            valid_length = int(self.valid_action_mask[env_index].sum())
-            is_last_valid = step_index == valid_length - 1
-            terminated = is_last_valid and bool(
-                np.asarray(self.terminations[env_index]).any()
-            )
-            truncated = is_last_valid and bool(
-                np.asarray(self.truncations[env_index]).any()
-            )
+        terminated = self._flag_at(self.terminations, step_index, env_index)
+        truncated = self._flag_at(self.truncations, step_index, env_index)
         done = terminated or truncated
 
         # A shortened chunk's last observation is the next pre-action state;

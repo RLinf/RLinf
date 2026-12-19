@@ -560,3 +560,77 @@ def test_init_nft_ema_state_normalizes_wrapper_prefixes_on_both_sides():
         use_fp32=True,
     )
     assert ema_unwrapped["omni.net.w"].dtype == torch.float32
+
+
+@pytest.mark.parametrize("gather_type", ["action_level", "chunk_level"])
+@pytest.mark.parametrize("loss_form", ["dpo", "mse"])
+def test_nft_loss_masks_unexecuted_actions_with_valid_action_mask(
+    gather_type, loss_form
+):
+    velocity = torch.full((2, 4, 3), 0.11, dtype=torch.float64)
+    velocity[0, 2:, :] = 50.0
+    velocity = velocity.clone().detach().requires_grad_(True)
+    old = torch.full((2, 4, 3), 0.1, dtype=torch.float64)
+    old[0, 2:, :] = -40.0
+    inputs = {
+        "nft_xcur": torch.zeros(2, 4, 3, dtype=torch.float64),
+        "nft_x0": torch.ones(2, 4, 3, dtype=torch.float64),
+        "nft_v": old,
+        "nft_step_index": torch.tensor([1, 2]),
+        "nft_noise_level": torch.tensor([0.0, 0.0], dtype=torch.float64),
+    }
+    schedule, _ = build_nft_schedule(
+        inputs["nft_step_index"], velocity.device, velocity.dtype, num_steps=4
+    )
+    valid_action_mask = torch.tensor(
+        [[True, True, False, False], [True, True, True, True]], dtype=torch.bool
+    )
+    config = OmegaConf.create(
+        {
+            "nft_target_space": "x0",
+            "nft_gather_type": gather_type,
+            "nft_weight_mode": "adaptive",
+            "nft_loss_form": loss_form,
+            "nft_clip_ratio": 0.5 if loss_form == "mse" else None,
+        }
+    )
+
+    loss, metrics = compute_nft_loss(
+        velocity,
+        inputs,
+        torch.tensor([[1.0], [0.0]], dtype=torch.float64),
+        torch.ones((2, 1), dtype=torch.bool),
+        schedule=schedule,
+        config=config,
+        valid_action_mask=valid_action_mask,
+    )
+    loss.backward()
+
+    if loss_form == "mse":
+        assert metrics["actor/clip_frac"] == pytest.approx(0.0)
+    assert torch.equal(velocity.grad[0, 2:], torch.zeros(2, 3, dtype=torch.float64))
+    assert velocity.grad[0, :2].abs().sum().item() > 0.0
+    assert velocity.grad[1].abs().sum().item() > 0.0
+
+    # Logged NFT metrics must not be distorted by padded tail slots.
+    clean_velocity = torch.full((2, 4, 3), 0.11, dtype=torch.float64)
+    clean_old = torch.full((2, 4, 3), 0.1, dtype=torch.float64)
+    clean_inputs = {**inputs, "nft_v": clean_old}
+    clean_loss, clean_metrics = compute_nft_loss(
+        clean_velocity,
+        clean_inputs,
+        torch.tensor([[1.0], [0.0]], dtype=torch.float64),
+        torch.ones((2, 1), dtype=torch.bool),
+        schedule=schedule,
+        config=config,
+        valid_action_mask=valid_action_mask,
+    )
+    assert loss.item() == pytest.approx(clean_loss.item())
+    for key in (
+        "actor/delta_v_norm",
+        "actor/E_pos_mean",
+        "actor/E_neg_mean",
+        "actor/delta_E_mean",
+        "actor/clip_frac",
+    ):
+        assert metrics[key] == pytest.approx(clean_metrics[key])
