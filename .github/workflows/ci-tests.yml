@@ -141,6 +141,8 @@ jobs:
               - 'requirements/embodied/envs/franka.txt'
             docker_supermimic: &docker_supermimic
               - 'requirements/embodied/envs/supermimic*.txt'
+            docker_bench2dex: &docker_bench2dex
+              - 'requirements/embodied/envs/bench2dex.txt'
             docker_filter: &docker
               - *docker_all
               - *docker_reason
@@ -153,6 +155,7 @@ jobs:
               - *docker_wan
               - *docker_franka
               - *docker_supermimic
+              - *docker_bench2dex
 
             # -------------------- Embodied Sub-filters --------------------
             embodied_all: &embodied_all
@@ -297,6 +300,16 @@ jobs:
               - 'rlinf/envs/sim/isaaclab/**'
               - 'examples/embodiment/config/env/isaaclab*.yaml'
               - 'tests/e2e_tests/embodied/*isaaclab*'
+            embodied_bench2dex: &embodied_bench2dex
+              - 'rlinf/envs/sim/bench2dex/**'
+              - 'requirements/embodied/envs/bench2dex.txt'
+              # The Bench2Dex CI configs build on these recipes.
+              - 'examples/embodiment/config/bench2dex*.yaml'
+              - 'examples/embodiment/config/env/bench2dex*.yaml'
+              - 'examples/embodiment/config/model/*bench2dex*'
+              - 'evaluations/bench2dex/**'
+              - 'tests/e2e_tests/embodied/*bench2dex*'
+              - 'tests/e2e_tests/evaluations/*bench2dex*'
             embodied_metaworld: &embodied_metaworld
               - 'rlinf/envs/sim/metaworld/**'
               - 'examples/embodiment/config/env/metaworld*.yaml'
@@ -495,6 +508,7 @@ jobs:
               - *embodied_embodichain
               - *embodied_behavior
               - *embodied_isaaclab
+              - *embodied_bench2dex
               - *embodied_metaworld
               - *embodied_calvin
               - *embodied_robocasa
@@ -890,6 +904,15 @@ jobs:
               - 'toolkits/openwam/**'
               - 'examples/reward/preprocess_reward_dataset.py'
               - 'tests/unit_tests/**'
+              - 'examples/embodiment/sim_env.sh'
+              - 'examples/embodiment/run*.sh'
+              - 'evaluations/run_eval.sh'
+              - 'examples/embodiment/config/bench2dex*.yaml'
+              - 'examples/embodiment/config/env/bench2dex.yaml'
+              - 'examples/embodiment/config/model/pi05_bench2dex.yaml'
+              - 'evaluations/bench2dex/**'
+              - 'tests/e2e_tests/embodied/bench2dex*.yaml'
+              - 'tests/e2e_tests/evaluations/bench2dex*.yaml'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
               - 'rlinf/models/embodiment/base_policy.py'
@@ -1063,6 +1086,7 @@ jobs:
           DOCKER_WAN: ${{ steps.filter.outputs.docker_wan }}
           DOCKER_FRANKA: ${{ steps.filter.outputs.docker_franka }}
           DOCKER_SUPERMIMIC: ${{ steps.filter.outputs.docker_supermimic }}
+          DOCKER_BENCH2DEX: ${{ steps.filter.outputs.docker_bench2dex }}
 
           UNIT_ALL: ${{ steps.filter.outputs.unit_all }}
           UNIT_ACCEL: ${{ steps.filter.outputs.unit_accel }}
@@ -1108,6 +1132,7 @@ jobs:
           EMBODIED_EMBODICHAIN: ${{ steps.filter.outputs.embodied_embodichain }}
           EMBODIED_BEHAVIOR: ${{ steps.filter.outputs.embodied_behavior }}
           EMBODIED_ISAACLAB: ${{ steps.filter.outputs.embodied_isaaclab }}
+          EMBODIED_BENCH2DEX: ${{ steps.filter.outputs.embodied_bench2dex }}
           EMBODIED_METAWORLD: ${{ steps.filter.outputs.embodied_metaworld }}
           EMBODIED_CALVIN: ${{ steps.filter.outputs.embodied_calvin }}
           EMBODIED_ROBOCASA: ${{ steps.filter.outputs.embodied_robocasa }}
@@ -1181,6 +1206,7 @@ jobs:
                   "wan": flag("DOCKER_WAN"),
                   "franka": flag("DOCKER_FRANKA"),
                   "supermimic": flag("DOCKER_SUPERMIMIC"),
+                  "bench2dex": flag("DOCKER_BENCH2DEX"),
               },
               "unit_filters": {
                   "all": all_flag("UNIT_ALL"),
@@ -1230,6 +1256,7 @@ jobs:
                   "embodichain": flag("EMBODIED_EMBODICHAIN"),
                   "behavior": flag("EMBODIED_BEHAVIOR"),
                   "isaaclab": flag("EMBODIED_ISAACLAB"),
+                  "bench2dex": flag("EMBODIED_BENCH2DEX"),
                   "metaworld": flag("EMBODIED_METAWORLD"),
                   "calvin": flag("EMBODIED_CALVIN"),
                   "robocasa": flag("EMBODIED_ROBOCASA"),

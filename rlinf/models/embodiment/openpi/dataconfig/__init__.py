@@ -31,6 +31,9 @@ from openpi.training.config import (
 from rlinf.models.embodiment.openpi.dataconfig.behavior_dataconfig import (
     LeRobotBehaviorDataConfig,
 )
+from rlinf.models.embodiment.openpi.dataconfig.bench2dex_dataconfig import (
+    Bench2DexDataConfig,
+)
 from rlinf.models.embodiment.openpi.dataconfig.calvin_dataconfig import (
     LeRobotCalvinDataConfig,
 )
@@ -87,6 +90,15 @@ from rlinf.models.embodiment.openpi.dataconfig.yam_dataconfig import (
 )
 
 _CONFIGS = [
+    TrainConfig(
+        name="pi05_bench2dex",
+        model=pi0_config.Pi0Config(
+            pi05=True, discrete_state_input=True, max_token_len=280
+        ),
+        data=Bench2DexDataConfig(
+            repo_id="bench2dex", assets=AssetsConfig(asset_id="assets/dex2bench")
+        ),
+    ),
     TrainConfig(
         name="pi0_libero",
         model=pi0_config.Pi0Config(),
@@ -793,6 +805,7 @@ def get_openpi_config(
         repo_id: Optional LeRobot repo_id or local data path to override.
             When using a local path, the original asset_id is preserved so
             that norm_stats can still be loaded from the model checkpoint.
+        data_kwargs: Optional dataclass field overrides for ``config.data``.
     """
     if config_name not in _CONFIGS_DICT:
         closest = difflib.get_close_matches(

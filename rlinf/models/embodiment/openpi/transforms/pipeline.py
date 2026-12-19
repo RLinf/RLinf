@@ -140,6 +140,7 @@ def build_openpi_transforms(
     data_kwargs: dict[str, Any] | None = None,
     model_overrides: dict[str, Any] | None = None,
     *,
+    action_env_dim: int | None = None,
     use_model_path_assets: bool = True,
 ) -> tuple[Sequence, Sequence]:
     """Build ``(input_transforms, output_transforms)`` for ``config_name``.
@@ -154,6 +155,10 @@ def build_openpi_transforms(
     ``{assets_dir}/{asset_id}/norm_stats.json`` from the TrainConfig (after
     ``model_path`` is applied) and missing files skip normalization.
 
+    A data factory can bind its ``action_dim`` field to ``action_env_dim`` with
+    ``bind_env_action_dim`` field metadata. Data-owned normalizers replace
+    the default OpenPI normalization stage.
+
     Set ``use_model_path_assets=False`` for extra per-env pipelines so they do
     not inherit the shared checkpoint's norm stats.
     """
@@ -165,28 +170,79 @@ def build_openpi_transforms(
         str(model_path) if use_model_path_assets and model_path else None
     )
     train_config = get_openpi_config(
-        config_name, model_path=resolved_model_path, data_kwargs=data_kwargs
+        config_name,
+        model_path=resolved_model_path,
+        data_kwargs=data_kwargs,
     )
+    data_factory = train_config.data
+    if (
+        action_env_dim is not None
+        and dataclasses.is_dataclass(data_factory)
+        and any(
+            field.name == "action_dim" and field.metadata.get("bind_env_action_dim")
+            for field in dataclasses.fields(data_factory)
+        )
+    ):
+        if action_env_dim <= 0:
+            raise ValueError(
+                f"Expected a positive action_env_dim, got {action_env_dim}"
+            )
+        if (
+            data_factory.action_dim is not None
+            and int(data_factory.action_dim) != action_env_dim
+        ):
+            raise ValueError(
+                f"Expected data action_dim={action_env_dim}, got {data_factory.action_dim}"
+            )
+        if data_factory.action_dim is None:
+            data_factory = dataclasses.replace(data_factory, action_dim=action_env_dim)
     upstream_model_config = apply_openpi_model_overrides(
         train_config.model, model_overrides
     )
-    data_config = train_config.data.create(
-        train_config.assets_dirs, upstream_model_config
+    data_config = data_factory.create(train_config.assets_dirs, upstream_model_config)
+    has_input_normalizer = any(
+        isinstance(transform, transforms.Normalize)
+        for transform in data_config.data_transforms.inputs
     )
-    norm_stats = select_openpi_norm_stats(
-        data_config.norm_stats,
-        norm_stats_path=norm_stats_path_from_data_kwargs(data_kwargs),
+    has_output_normalizer = any(
+        isinstance(transform, transforms.Unnormalize)
+        for transform in data_config.data_transforms.outputs
     )
-
+    norm_stats = (
+        None
+        if has_input_normalizer and has_output_normalizer
+        else select_openpi_norm_stats(
+            data_config.norm_stats,
+            norm_stats_path=norm_stats_path_from_data_kwargs(data_kwargs),
+        )
+    )
+    input_normalizers = (
+        []
+        if has_input_normalizer
+        else [
+            transforms.Normalize(
+                norm_stats, use_quantiles=data_config.use_quantile_norm
+            )
+        ]
+    )
+    output_normalizers = (
+        []
+        if has_output_normalizer
+        else [
+            transforms.Unnormalize(
+                norm_stats, use_quantiles=data_config.use_quantile_norm
+            )
+        ]
+    )
     input_transforms = [
         transforms.InjectDefaultPrompt(None),
         *data_config.data_transforms.inputs,
-        transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+        *input_normalizers,
         *data_config.model_transforms.inputs,
     ]
     output_transforms = [
         *data_config.model_transforms.outputs,
-        transforms.Unnormalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+        *output_normalizers,
         *data_config.data_transforms.outputs,
     ]
     return input_transforms, output_transforms

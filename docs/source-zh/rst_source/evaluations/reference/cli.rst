@@ -55,6 +55,9 @@ Hydra 参数覆盖与预检
    * - ``behavior_*`` / ``behavior-*``
      - ``behavior``
      - BEHAVIOR-1K
+   * - ``bench2dex_*`` / ``bench2dex-*``
+     - ``bench2dex``
+     - Bench2Dex
    * - ``calvin_*`` / ``calvin-*``
      - ``calvin``
      - CALVIN（配置回退）
@@ -116,6 +119,9 @@ Benchmark 环境变量
    * - Benchmark
      - 环境变量
      - 说明
+   * - Bench2Dex
+     - ``BENCH2DEX_PATH``、``BENCH2DEX_ASSETS_PATH``、``BENCH2DEX_ANCHOR_DIR``、``BENCH2DEX_PI05_PATH``
+     - 详见 :doc:`../../examples/embodied/bench2dex`
    * - RoboTwin
      - ``ROBOTWIN_PATH=/path/to/RoboTwin``、``ROBOT_PLATFORM=ALOHA``
      - RoboTwin 仓库路径

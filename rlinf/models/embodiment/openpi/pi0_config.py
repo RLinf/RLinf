@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Sequence
 
 import torch
 
@@ -44,8 +45,23 @@ class Pi0Config:
     # the current frame.
     short_memory_temporal_layers: tuple[int, ...] = (3, 7, 11, 15)
     short_memory_drop_history_layer: int = 15
+    image_keys: tuple[str, ...] = model.IMAGE_KEYS
 
     def __post_init__(self):
+        if (
+            isinstance(self.image_keys, (str, bytes))
+            or not isinstance(self.image_keys, Sequence)
+            or not self.image_keys
+            or any(
+                not isinstance(key, str) or not key.strip() for key in self.image_keys
+            )
+            or len(set(self.image_keys)) != len(self.image_keys)
+        ):
+            raise ValueError(
+                "image_keys must be a nonempty sequence of unique non-empty strings, "
+                f"got {self.image_keys!r}"
+            )
+        object.__setattr__(self, "image_keys", tuple(self.image_keys))
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:
@@ -58,16 +74,8 @@ class Pi0Config:
             image = image[:, None]
             image_mask = image_mask[:, None]
         return model.Observation(
-            images={
-                "base_0_rgb": image,
-                "left_wrist_0_rgb": image,
-                "right_wrist_0_rgb": image,
-            },
-            image_masks={
-                "base_0_rgb": image_mask,
-                "left_wrist_0_rgb": image_mask,
-                "right_wrist_0_rgb": image_mask,
-            },
+            images=dict.fromkeys(self.image_keys, image),
+            image_masks=dict.fromkeys(self.image_keys, image_mask),
             state=torch.ones(batch_size, self.action_dim),
             tokenized_prompt=torch.ones(
                 batch_size, self.max_token_len, dtype=torch.long
