@@ -31,6 +31,7 @@ from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
+from rlinf.utils.fsdp_config import get_fsdp_strategy, has_root_forward_input_cast
 from rlinf.utils.metric_utils import append_to_dict
 from rlinf.utils.nested_dict_process import (
     put_tensor_device,
@@ -45,12 +46,12 @@ from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
     """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
     fsdp_cfg = actor_cfg.get("fsdp_config") or {}
-    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+    if get_fsdp_strategy(fsdp_cfg) != "fsdp":
         return False
     if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
         return False
     mp_cfg = fsdp_cfg.get("mixed_precision") or {}
-    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+    if has_root_forward_input_cast(mp_cfg):
         return False
     has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
     root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))

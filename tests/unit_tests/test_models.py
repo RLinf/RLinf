@@ -7168,6 +7168,22 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         ("actor.fsdp_config.amp_autocast.enabled", True, "amp_autocast"),
         ("actor.fsdp_config.grad_scaler.enabled", True, "grad_scaler"),
         ("actor.fsdp_config.mixed_precision.param_dtype", "bf16", "param_dtype=null"),
+        ("actor.fsdp_config.mixed_precision.output_dtype", "bf16", "output_dtype=null"),
+        (
+            "actor.fsdp_config.wrappers",
+            {"sensitive": {"module_names": ["proj"]}},
+            "wrappers",
+        ),
+        (
+            "actor.fsdp_config.mixed_precision_policies",
+            {"fp32": {"param_dtype": "fp32", "reduce_dtype": "fp32"}},
+            "mixed_precision_policies",
+        ),
+        (
+            "actor.fsdp_config.mixed_precision_rules",
+            {"sensitive": "fp32"},
+            "mixed_precision_rules",
+        ),
     ]
     for dotted_key, bad_value, match in invalid_cases:
         bad_cfg = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))

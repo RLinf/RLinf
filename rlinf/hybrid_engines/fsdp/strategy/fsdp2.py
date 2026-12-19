@@ -20,18 +20,16 @@ import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.optim import Optimizer
 
-from rlinf.config import torch_dtype_from_precision
 from rlinf.hybrid_engines.fsdp import (
     CPUOffloadPolicy,
     FSDPModule,
-    MixedPrecisionPolicy,
     OffloadPolicy,
 )
+from rlinf.hybrid_engines.fsdp.mixed_precision import shard_fsdp2
 from rlinf.hybrid_engines.fsdp.optim import unwrap_optimizers
 from rlinf.hybrid_engines.fsdp.strategy.base import FSDPStrategyBase
 from rlinf.hybrid_engines.fsdp.utils import (
     FSDPVersion,
-    apply_fsdp2_to_model,
     clip_grad_by_total_norm_,
     get_grad_norm,
 )
@@ -65,28 +63,16 @@ class FSDP2Strategy(FSDPStrategyBase):
                     )
                 return wrapped
 
-        mixed_precision_config = self.cfg.fsdp_config.mixed_precision
-        param_dtype = torch_dtype_from_precision(mixed_precision_config.param_dtype)
-        reduce_dtype = torch_dtype_from_precision(mixed_precision_config.reduce_dtype)
-        cast_forward_inputs = mixed_precision_config.get("cast_forward_inputs", True)
-
-        mp_policy = MixedPrecisionPolicy(
-            param_dtype=param_dtype,
-            reduce_dtype=reduce_dtype,
-            cast_forward_inputs=cast_forward_inputs,
-        )
-
         offload_policy = (
             CPUOffloadPolicy(pin_memory=self.cfg.fsdp_config.offload_pin_memory)
             if self.cfg.fsdp_config.cpu_offload
             else OffloadPolicy()
         )
 
-        fsdp2_model: FSDPModule = apply_fsdp2_to_model(
+        fsdp2_model: FSDPModule = shard_fsdp2(
             module=model,
             config=self.cfg.fsdp_config,
             device_mesh=device_mesh,
-            mp_policy=mp_policy,
             offload_policy=offload_policy,
             reshard_after_forward=self.cfg.fsdp_config.reshard_after_forward,
         )

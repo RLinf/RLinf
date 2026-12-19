@@ -12,31 +12,105 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Named FSDP1 wrapper boundaries and mixed precision policies."""
+"""Named FSDP1 and FSDP2 wrapper boundaries and mixed precision policies."""
 
+import warnings
 from collections import defaultdict
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from functools import partial
-from typing import Callable, Mapping
+from typing import Any, Callable, Mapping
 
 import torch
 import torch.nn as nn
 from omegaconf import DictConfig
+from packaging import version
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import MixedPrecision
 from torch.distributed.fsdp.wrap import CustomPolicy
 from torch.distributed.utils import _apply_to_tensors, _cast_forward_inputs
 from torch.utils.hooks import RemovableHandle
 
-from rlinf.hybrid_engines.fsdp.utils import (
-    _resolve_module_classes_to_wrap,
-    get_fsdp_wrap_policy,
+from rlinf.hybrid_engines.fsdp import (
+    FSDPModule,
+    MixedPrecisionPolicy,
+    OffloadPolicy,
+    fully_shard,
 )
-from rlinf.utils.fsdp_config import _parse_wrapper_config, _WrapMode, _WrapperSpec
-from rlinf.utils.fsdp_config import build_mixed_precision as build_mixed_precision
+from rlinf.hybrid_engines.fsdp.utils import (
+    get_fsdp_wrap_policy,
+    match_module_classes,
+    resolve_base_wrap_targets,
+    resolve_module_classes,
+)
+from rlinf.utils.fsdp_config import (
+    WrapMode,
+    WrapperSpec,
+    build_fsdp2_mixed_precision,
+    build_mixed_precision,
+    get_fsdp_strategy,
+    parse_wrapper_config,
+)
 from rlinf.utils.logging import get_logger
-from rlinf.utils.precision import torch_dtype_from_precision
 
 AutoWrapPolicy = Callable[..., bool]
+
+
+@dataclass(frozen=True)
+class FSDP2Plan:
+    """Resolved inside-out FSDP2 sharding units and root policy."""
+
+    units: tuple[tuple[nn.Module, MixedPrecisionPolicy], ...]
+    root_mp_policy: MixedPrecisionPolicy
+    ignored_params: frozenset[nn.Parameter] = frozenset()
+
+
+@dataclass(frozen=True)
+class _WrapConstraints:
+    """Backend-specific parameter and exclusion rules for wrapper validation."""
+
+    check_mixed_requires_grad: bool
+    ignored_label: str
+    ignored_classes: tuple[type[nn.Module], ...] = ()
+    allow_mixed_frozen_dtype: bool = False
+    ignored_params: frozenset[nn.Parameter] = frozenset()
+    ignored_classes_own_params: bool = True
+
+    def validate_params(
+        self,
+        params: list[nn.Parameter] | set[nn.Parameter],
+        owner_label: str,
+    ) -> None:
+        if not _has_uniform_dtype(params, self.allow_mixed_frozen_dtype):
+            raise ValueError(f"{owner_label} requires uniform original parameter dtype")
+        if (
+            self.check_mixed_requires_grad
+            and len({param.requires_grad for param in params}) > 1
+        ):
+            raise ValueError(
+                f"{owner_label}: mixed requires_grad needs use_orig_params=true"
+            )
+
+
+def _torch_version_at_least(min_version: str) -> bool:
+    """Return whether the installed PyTorch version is at least ``min_version``."""
+    return version.parse(torch.__version__) >= version.parse(min_version)
+
+
+def _has_uniform_dtype(
+    params: list[nn.Parameter] | set[nn.Parameter],
+    allow_mixed_frozen: bool,
+) -> bool:
+    if not params:
+        return True
+    checked = (
+        [param for param in params if param.requires_grad]
+        if allow_mixed_frozen
+        else params
+    )
+    if not checked:
+        return True
+    return len({param.dtype for param in checked}) == 1
 
 
 class _ModuleIndex:
@@ -59,15 +133,13 @@ class _ModuleIndex:
             if isinstance(tag, str):
                 self.tags[tag].add(path)
 
-    def select(self, spec: _WrapperSpec) -> set[str]:
+    def select(self, spec: WrapperSpec) -> set[str]:
         """Resolve every selector entry, rejecting typos and ambiguous aliases."""
         selected: set[str] = set()
         for target in spec.targets:
             if spec.selector == "module_classes":
-                classes = _resolve_module_classes_to_wrap(self.model, [target])
-                matches = set().union(
-                    *(self.classes.get(cls, set()) for cls in classes)
-                )
+                classes = match_module_classes(self.classes, [target])
+                matches = set().union(*(self.classes[cls] for cls in classes))
             elif spec.selector == "wrap_names":
                 matches = self.tags.get(target, set())
             elif any(char in target for char in "*?["):
@@ -97,7 +169,7 @@ def _contains_path(parent: str, path: str) -> bool:
     return path == parent or path.startswith(parent + ".")
 
 
-def _resolve_combined_scope(spec: _WrapperSpec, selected: set[str]) -> str:
+def _resolve_combined_scope(spec: WrapperSpec, selected: set[str]) -> str:
     """Find the non-root common ancestor of all selected modules."""
     ancestor = min(selected).split(".")
     while ancestor and not all(
@@ -114,11 +186,10 @@ def _resolve_combined_scope(spec: _WrapperSpec, selected: set[str]) -> str:
 
 def _validate_group_scope(
     index: _ModuleIndex,
-    spec: _WrapperSpec,
+    spec: WrapperSpec,
     scope_path: str,
     selected: set[str],
-    use_orig_params: bool,
-    ignored_classes: tuple[type[nn.Module], ...],
+    constraints: _WrapConstraints,
 ) -> None:
     """Validate full subtree ownership before suppressing inner boundaries."""
     scope = index.by_path[scope_path]
@@ -133,44 +204,32 @@ def _validate_group_scope(
             raise ValueError(
                 f"Wrapper {spec.name!r}: grouping would include unselected states at {path!r}; select the parent explicitly or include this module"
             )
-        if isinstance(module, ignored_classes):
+        if isinstance(module, constraints.ignored_classes):
             raise ValueError(
-                f"Wrapper {spec.name!r}: BatchNorm exclusion would split the requested group"
+                f"Wrapper {spec.name!r}: {constraints.ignored_label} would split the requested group"
             )
     params = list(scope.parameters())
     if not params:
         raise ValueError(f"Wrapper {spec.name!r}: group has no parameters")
-    if len({param.dtype for param in params}) != 1:
-        raise ValueError(
-            f"Wrapper {spec.name!r}: FSDP1 groups require uniform original parameter dtype"
-        )
-    if not use_orig_params and len({param.requires_grad for param in params}) != 1:
-        raise ValueError(
-            f"Wrapper {spec.name!r}: mixed requires_grad needs use_orig_params=true"
-        )
+    constraints.validate_params(params, f"Wrapper {spec.name!r}")
 
 
 def _resolve_boundaries(
     index: _ModuleIndex,
-    specs: tuple[_WrapperSpec, ...],
-    use_orig_params: bool,
-    ignored_classes: tuple[type[nn.Module], ...],
-) -> dict[nn.Module, _WrapperSpec]:
+    specs: tuple[WrapperSpec, ...],
+    constraints: _WrapConstraints,
+) -> dict[nn.Module, WrapperSpec]:
     """Resolve explicit boundaries and reject contradictory definitions."""
-    boundaries: dict[nn.Module, _WrapperSpec] = {}
+    boundaries: dict[nn.Module, WrapperSpec] = {}
     for spec in specs:
         selected = index.select(spec)
-        if spec.wrap_mode is _WrapMode.COMBINED:
+        if spec.wrap_mode is WrapMode.COMBINED:
             scope = _resolve_combined_scope(spec, selected)
-            _validate_group_scope(
-                index, spec, scope, selected, use_orig_params, ignored_classes
-            )
+            _validate_group_scope(index, spec, scope, selected, constraints)
             selected = {scope}
         for path in sorted(selected):
-            if spec.wrap_mode is _WrapMode.SUBTREE:
-                _validate_group_scope(
-                    index, spec, path, {path}, use_orig_params, ignored_classes
-                )
+            if spec.wrap_mode is WrapMode.SUBTREE:
+                _validate_group_scope(index, spec, path, {path}, constraints)
             module = index.by_path[path]
             index.require_unique_path(module)
             if type(module).forward is nn.Module.forward:
@@ -179,13 +238,18 @@ def _resolve_boundaries(
                 )
             if module in boundaries:
                 raise ValueError(f"Multiple wrapper definitions match module {path!r}")
-            if isinstance(module, ignored_classes):
+            parts = path.split(".")
+            ancestor_paths = (".".join(parts[:i]) for i in range(1, len(parts) + 1))
+            if any(
+                isinstance(index.by_path[anc], constraints.ignored_classes)
+                for anc in ancestor_paths
+            ):
                 raise ValueError(
-                    f"Module {path!r} is subject to PyTorch's BatchNorm exclusion; explicit wrappers are unsupported"
+                    f"Module {path!r} is subject to {constraints.ignored_label}; explicit wrappers are unsupported"
                 )
             boundaries[module] = spec
     for module, spec in boundaries.items():
-        if spec.wrap_mode is not _WrapMode.INDIVIDUAL and any(
+        if spec.wrap_mode is not WrapMode.INDIVIDUAL and any(
             child in boundaries for child in module.modules() if child is not module
         ):
             raise ValueError(
@@ -196,7 +260,7 @@ def _resolve_boundaries(
 
 def _collect_wrapped_modules(
     model: nn.Module,
-    boundaries: Mapping[nn.Module, _WrapperSpec],
+    boundaries: Mapping[nn.Module, WrapperSpec],
     base_policy: AutoWrapPolicy | None,
 ) -> set[nn.Module]:
     """Apply the base policy bottom-up, stopping traversal at grouped boundaries."""
@@ -205,7 +269,7 @@ def _collect_wrapped_modules(
     def visit(module: nn.Module) -> int:
         numel = sum(param.numel() for param in module.parameters())
         spec = boundaries.get(module)
-        if spec is not None and spec.wrap_mode is not _WrapMode.INDIVIDUAL:
+        if spec is not None and spec.wrap_mode is not WrapMode.INDIVIDUAL:
             wrapped.add(module)
             return numel
         if base_policy is not None and not base_policy(
@@ -238,18 +302,22 @@ def _collect_wrapped_modules(
 def _validate_parameter_owners(
     model: nn.Module,
     wrapped: set[nn.Module],
-    boundaries: Mapping[nn.Module, _WrapperSpec],
-    ignored_classes: tuple[type[nn.Module], ...],
-    use_orig_params: bool,
+    boundaries: Mapping[nn.Module, WrapperSpec],
+    constraints: _WrapConstraints,
 ) -> None:
     """Validate the parameters each final wrapper owns, excluding child wrappers."""
     owners: dict[nn.Parameter, nn.Module] = {}
     params_by_owner: dict[nn.Module, set[nn.Parameter]] = defaultdict(set)
 
     def visit(module: nn.Module, owner: nn.Module) -> None:
-        if module in wrapped or isinstance(module, ignored_classes):
+        if module in wrapped or (
+            constraints.ignored_classes_own_params
+            and isinstance(module, constraints.ignored_classes)
+        ):
             owner = module
         for param in module.parameters(recurse=False):
+            if param in constraints.ignored_params:
+                continue
             params_by_owner[owner].add(param)
             previous = owners.setdefault(param, owner)
             if previous is not owner and (
@@ -265,14 +333,7 @@ def _validate_parameter_owners(
     for owner, params in params_by_owner.items():
         spec = boundaries.get(owner)
         name = spec.name if spec is not None else type(owner).__name__
-        if len({param.dtype for param in params}) != 1:
-            raise ValueError(
-                f"FSDP wrapper {name!r} requires uniform original parameter dtype"
-            )
-        if not use_orig_params and len({param.requires_grad for param in params}) != 1:
-            raise ValueError(
-                f"FSDP wrapper {name!r}: mixed requires_grad needs use_orig_params=true"
-            )
+        constraints.validate_params(params, f"FSDP wrapper {name!r}")
 
 
 def get_mixed_precision_wrap_policy(
@@ -286,25 +347,21 @@ def get_mixed_precision_wrap_policy(
     Individual matches retain automatic child wrappers. Subtree and combined
     boundaries own their entire subtree. Resolve this plan before FSDP mutates it.
     """
-    specs = _parse_wrapper_config(config)
+    specs = parse_wrapper_config(config, expected_strategy="fsdp")
     if not specs:
         return base_policy
     index = _ModuleIndex(model)
     # PyTorch adds these boundaries itself and discards their MP overrides.
-    ignored_classes = tuple(default_mp._module_classes_to_ignore)
-    boundaries = _resolve_boundaries(
-        index, specs, config.get("use_orig_params", False), ignored_classes
+    constraints = _WrapConstraints(
+        check_mixed_requires_grad=not config.get("use_orig_params", False),
+        ignored_label="PyTorch's BatchNorm exclusion",
+        ignored_classes=tuple(default_mp._module_classes_to_ignore),
     )
+    boundaries = _resolve_boundaries(index, specs, constraints)
     wrapped = _collect_wrapped_modules(model, boundaries, base_policy)
     for module in wrapped:
         index.require_unique_path(module)
-    _validate_parameter_owners(
-        model,
-        wrapped,
-        boundaries,
-        ignored_classes,
-        config.get("use_orig_params", False),
-    )
+    _validate_parameter_owners(model, wrapped, boundaries, constraints)
     for module, spec in boundaries.items():
         get_logger().info(
             f"[FSDP] Wrapper {spec.name}: scope={index.require_unique_path(module)}, wrap_mode={spec.wrap_mode.value}, policy={spec.policy_name or 'default'}"
@@ -319,20 +376,194 @@ def get_mixed_precision_wrap_policy(
     return CustomPolicy(policy)
 
 
-def normalize_fsdp_strategy(fsdp_cfg: Mapping | None) -> str:
-    """Return the normalized FSDP strategy name from ``fsdp_config``."""
-    return str((fsdp_cfg or {}).get("strategy", "fsdp")).lower()
+def plan_fsdp2(
+    model: nn.Module,
+    config: Mapping[str, Any] | None = None,
+    mp_policy: MixedPrecisionPolicy | None = None,
+) -> FSDP2Plan:
+    """Resolve inside-out FSDP2 sharding units and per-wrapper mixed precision policies."""
+    config = config or {}
+    if mp_policy is not None:
+        root_mp_policy = mp_policy
+    elif config.get("mixed_precision") is not None:
+        root_mp_policy = build_fsdp2_mixed_precision(
+            config["mixed_precision"], ignore_buffer_dtype=True
+        )
+    else:
+        root_mp_policy = MixedPrecisionPolicy()
 
+    specs = parse_wrapper_config(config, expected_strategy="fsdp2")
+    wrap_policy_config = config.get("wrap_policy", {}) or {}
+    (
+        use_custom_wrap_policy,
+        transformer_cls_names,
+        module_classes_to_wrap,
+        no_split_names,
+    ) = resolve_base_wrap_targets(model, wrap_policy_config)
+    if not use_custom_wrap_policy and not specs and not no_split_names:
+        if not transformer_cls_names or transformer_cls_names[0] is None:
+            raise ValueError(
+                f"Model {type(model).__name__!r} has no FSDP2 wrap targets; "
+                "set _no_split_modules, _no_split_names, wrap_policy, or wrappers."
+            )
 
-def has_root_forward_input_cast(mp_cfg: Mapping | None) -> bool:
-    """Return whether root FSDP1 mixed precision enables forward input casting."""
-    cfg = mp_cfg or {}
-    if torch_dtype_from_precision(cfg.get("param_dtype", None)) is None:
-        return False
-    return (
-        cfg.get("cast_root_forward_inputs", True) is not False
-        or cfg.get("cast_forward_inputs", True) is not False
+    transformer_cls_names = set(transformer_cls_names or [])
+    custom_module_classes = tuple(resolve_module_classes(model, module_classes_to_wrap))
+    no_split_name_set = set(no_split_names or [])
+    tie_word_embeddings = getattr(
+        getattr(model, "config", None), "tie_word_embeddings", False
     )
+    # Models that read embedding weights directly opt out of per-embedding units.
+    wrap_embeddings = not tie_word_embeddings and getattr(
+        model, "_fsdp_wrap_embeddings", True
+    )
+
+    ignored_module_classes = config.get(
+        "ignored_module_classes"
+    ) or wrap_policy_config.get("ignored_module_classes")
+    ignored_classes: tuple[type[nn.Module], ...] = ()
+    ignored_params: frozenset[nn.Parameter] = frozenset()
+    if ignored_module_classes:
+        if _torch_version_at_least("2.7.0"):
+            ignored_classes = tuple(
+                resolve_module_classes(model, ignored_module_classes)
+            )
+            ignored_params = frozenset(
+                param
+                for sub in model.modules()
+                if isinstance(sub, ignored_classes)
+                for param in sub.parameters()
+            )
+        else:
+            warnings.warn(
+                "ignored_module_classes is configured but the current PyTorch version "
+                "does not support ignored_params in FSDP2 fully_shard; the setting will "
+                "be ignored. Upgrade to PyTorch >= 2.7 for this feature.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+    constraints = _WrapConstraints(
+        check_mixed_requires_grad=False,
+        ignored_label="ignored_module_classes",
+        ignored_classes=ignored_classes,
+        allow_mixed_frozen_dtype=_torch_version_at_least("2.8.0"),
+        ignored_params=ignored_params,
+        ignored_classes_own_params=False,
+    )
+    index = _ModuleIndex(model) if specs else None
+    boundaries = (
+        _resolve_boundaries(index, specs, constraints) if index is not None else {}
+    )
+
+    def is_base_target(submodule: nn.Module) -> bool:
+        return (
+            submodule.__class__.__name__ in transformer_cls_names
+            or (custom_module_classes and isinstance(submodule, custom_module_classes))
+            or (
+                no_split_name_set
+                and getattr(submodule, "_fsdp_wrap_name", None) in no_split_name_set
+            )
+            or (isinstance(submodule, nn.Embedding) and wrap_embeddings)
+        )
+
+    ordered_modules: list[nn.Module] = []
+    seen: set[nn.Module] = {model}
+
+    def visit(curr: nn.Module) -> None:
+        for child in curr.children():
+            if child in seen:
+                continue
+            seen.add(child)
+            if ignored_classes and isinstance(child, ignored_classes):
+                continue
+            spec = boundaries.get(child)
+            if spec is not None:
+                ordered_modules.append(child)
+                if spec.wrap_mode is not WrapMode.INDIVIDUAL:
+                    continue
+            elif is_base_target(child):
+                ordered_modules.append(child)
+            visit(child)
+
+    visit(model)
+
+    if index is not None:
+        wrapped = set(ordered_modules)
+        for wrapped_module in ordered_modules:
+            index.require_unique_path(wrapped_module)
+        _validate_parameter_owners(model, wrapped, boundaries, constraints)
+        for boundary_module, spec in boundaries.items():
+            get_logger().info(
+                f"[FSDP2] Wrapper {spec.name}: scope={index.require_unique_path(boundary_module)}, wrap_mode={spec.wrap_mode.value}, policy={spec.policy_name or 'default'}"
+            )
+
+    units = tuple(
+        (
+            submodule,
+            boundaries[submodule].mixed_precision
+            if submodule in boundaries
+            and boundaries[submodule].mixed_precision is not None
+            else root_mp_policy,
+        )
+        for submodule in reversed(ordered_modules)
+    )
+    return FSDP2Plan(
+        units=units,
+        root_mp_policy=root_mp_policy,
+        ignored_params=ignored_params,
+    )
+
+
+def shard_fsdp2(
+    module: nn.Module,
+    config: Mapping[str, Any] | None,
+    device_mesh: DeviceMesh,
+    mp_policy: MixedPrecisionPolicy | None = None,
+    offload_policy: OffloadPolicy | None = None,
+    reshard_after_forward: bool = True,
+) -> FSDPModule:
+    """Apply FSDP2 ``fully_shard`` inside-out using the resolved sharding plan.
+
+    Args:
+        module: The model to be sharded.
+        config: FSDP configuration mapping (supports ``wrap_policy``,
+            ``ignored_module_classes``, and per-wrapper mixed precision settings).
+        device_mesh: The device mesh to use for sharding.
+        mp_policy: Optional default mixed precision policy for the root and
+            unoverridden units. When ``None``, built from ``config["mixed_precision"]``.
+        offload_policy: Offload policy passed to ``fully_shard``.
+        reshard_after_forward: Whether child units reshard after forward.
+
+    Returns:
+        The sharded root ``FSDPModule``.
+    """
+    plan = plan_fsdp2(module, config=config, mp_policy=mp_policy)
+    offload_policy = offload_policy if offload_policy is not None else OffloadPolicy()
+
+    for submodule, unit_mp_policy in plan.units:
+        unit_kwargs = {
+            "mesh": device_mesh,
+            "mp_policy": unit_mp_policy,
+            "offload_policy": offload_policy,
+            "reshard_after_forward": reshard_after_forward,
+        }
+        if plan.ignored_params:
+            unit_ignored = plan.ignored_params.intersection(submodule.parameters())
+            if unit_ignored:
+                unit_kwargs["ignored_params"] = set(unit_ignored)
+        fully_shard(submodule, **unit_kwargs)
+
+    root_kwargs = {
+        "mesh": device_mesh,
+        "mp_policy": plan.root_mp_policy,
+        "offload_policy": offload_policy,
+        "reshard_after_forward": False,
+    }
+    if plan.ignored_params:
+        root_kwargs["ignored_params"] = set(plan.ignored_params)
+
+    return fully_shard(module, **root_kwargs)
 
 
 def resolve_mixed_precision(
@@ -447,7 +678,7 @@ def apply_mixed_precision(model: nn.Module, actor_cfg: DictConfig) -> None:
     than ``model.forward``, so callers requiring exact root parity should keep
     root input casting disabled in ``actor_cfg.fsdp_config.mixed_precision``.
     """
-    strategy = normalize_fsdp_strategy(actor_cfg.get("fsdp_config"))
+    strategy = get_fsdp_strategy(actor_cfg.get("fsdp_config"))
     if strategy != "fsdp":
         raise ValueError(
             "apply_mixed_precision only supports actor.fsdp_config.strategy='fsdp', "
