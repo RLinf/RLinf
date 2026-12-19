@@ -882,6 +882,10 @@ class EmbodiedSACFSDPPolicy(EmbodiedFSDPActor):
             cpu_offload=False,
             full_state_dict=True,
         )
+        if hasattr(self, "_target_shadow_f32"):
+            # Reseed the FP32 EMA shadow from the restored target weights.
+            for name, param in self.target_model.named_parameters():
+                self._target_shadow_f32[name].copy_(param.detach())
 
         # load replay buffer
         buffer_load_path = os.path.join(
