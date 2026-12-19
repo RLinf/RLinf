@@ -22,7 +22,6 @@ from megatron.training.training import unwrap_model
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
-from rlinf.algorithms.loss_scales import restore_source_dp_normalization
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
     get_loss_scales,
@@ -48,17 +47,14 @@ from rlinf.hybrid_engines.megatron.utils import (
     preprocess_ragged_seqs,
 )
 from rlinf.scheduler import Channel
+from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
 from rlinf.utils.distributed import (
-    compute_rollout_metrics_dynamic,
-    masked_normalization,
+    compute_unified_rollout_metrics,
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
-)
-from rlinf.utils.metric_utils import (
-    compute_dp_staleness_metrics,
 )
 from rlinf.utils.multimodal import load_multimodal_processor
 from rlinf.utils.placement import (
@@ -71,7 +67,6 @@ from rlinf.utils.utils import (
     configure_batch_sizes,
     cpu_dict,
     cpu_weight_swap,
-    validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
@@ -185,17 +180,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         ):
             self._reject_multimodal_payload()
         return result
-
-    def _restore_source_normalization(
-        self, batch: DynamicActorBatch, scale_context: dict
-    ) -> None:
-        """Retain the original source-DP loss weights after early redistribution."""
-        restore_source_dp_normalization(
-            batch,
-            scale_context,
-            parallel_state.get_data_parallel_group(),
-            self.torch_platform.current_device(),
-        )
 
     def get_forward_step_func(self, loss_ctx: Optional[MicrobatchLossContext] = None):
         """Acquire the forward step function for the model."""
@@ -400,60 +384,31 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self._payload_channels = None
         fixed_ppo_targets = self._uses_critic_model()
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
-        batch = self.compute_advantages_and_returns(batch)
-        batch["loss_scales"] = [
-            mask.to(dtype=torch.float32) for mask in batch["response_mask"]
-        ]
-        # Advantage normalization
-        if self.cfg.algorithm.normalize_advantages and not fixed_ppo_targets:
-            assert False, "not implemented in multi-agent"
-            mask = batch["response_mask"][:, -self.response_len :]
-            batch["advantages"] = masked_normalization(
-                batch["advantages"],
-                mask,
-                group=parallel_state.get_data_parallel_group(),
-            )
-
-        # metrics
         rollout_metrics_group = self.get_rollout_metrics_group(batch)
-        rollout_metrics = self._compute_rollout_metrics(batch, rollout_metrics_group)
-        staleness_metrics = compute_dp_staleness_metrics(
-            rollout_results, version, rollout_metrics_group
+        batch, rollout_metrics = prepare_actor_step_batch(
+            batch,
+            algorithm_cfg=self.cfg.algorithm,
+            task_type=self.cfg.runner.task_type,
+            device=self.torch_platform.current_device(),
+            dp_group=parallel_state.get_data_parallel_group(),
+            dp_world_size=parallel_state.get_data_parallel_world_size(),
+            rollout_batch_size=self.cfg.data.rollout_batch_size,
+            sequence_length=self.cfg.actor.model.encoder_seq_length,
+            kl_beta=self.cfg.algorithm.get("reinpp_kl_beta", 0.0),
+            kl_penalty_type=self.kl_penalty_type,
+            loss_scale_fns=self.loss_scale_fns,
+            pack_traj=self.pack_traj,
+            dp_balance_mode="none",
+            fixed_ppo_targets=fixed_ppo_targets,
+            compute_metrics_fn=lambda current: self._compute_rollout_metrics(
+                current, rollout_metrics_group
+            ),
+            metrics_group=rollout_metrics_group,
+            rollout_results=rollout_results,
+            version=version,
+            timer_ctx=self.worker_timer,
         )
         del rollout_results
-        if staleness_metrics is not None:
-            if rollout_metrics is None:
-                rollout_metrics = {}
-            rollout_metrics.update(staleness_metrics)
-
-        # pack traj
-        scale_context = {
-            "folding_scale": [],
-            "enable_scale_of_group": False,
-            "actor_global_batch_size": (
-                self.cfg.data.rollout_batch_size
-                * self.cfg.algorithm.get("group_size", 1)
-                / self.cfg.algorithm.n_minibatches
-            ),
-            "data_parallel_world_size": parallel_state.get_data_parallel_world_size(),
-        }
-        use_valid_token_scale = validate_valid_token_scale_cfg(self.cfg.algorithm)
-        if fixed_ppo_targets and self.loss_scale_fns:
-            raise ValueError(
-                "critic.use_critic_model=True cannot be combined with "
-                f"non-empty algorithm.loss_scales={self.cfg.algorithm.get('loss_scales')!r}."
-            )
-        for loss_scale_fn in self.loss_scale_fns:
-            batch = loss_scale_fn(scale_context, batch)
-        if self.pack_traj:
-            batch = DynamicRolloutResult.pack_traj_batch(scale_context, batch)
-            if fixed_ppo_targets or use_valid_token_scale:
-                # Uniform token-weighted objectives weight action tokens equally across folded turns.
-                batch["loss_scales"] = [mask.float() for mask in batch["response_mask"]]
-        self._restore_source_normalization(batch, scale_context)
-        for key in list(batch.keys()):
-            if key == "idx_to_traj" or key.startswith("extra:"):
-                batch.pop(key, None)
 
         # Must be called after batch is retrieved, which is when rollout has stopped
         # Otherwise, loading model might cause OOM
@@ -508,11 +463,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             return None
 
         rollout_metrics, total_prompt_lengths, total_decode_lengths = (
-            compute_rollout_metrics_dynamic(
+            compute_unified_rollout_metrics(
                 batch,
-                self.cfg.data.max_prompt_length,
-                self.response_len,
-                rollout_metrics_compute_data_group,
+                data_parallel_group=rollout_metrics_compute_data_group,
             )
         )
 

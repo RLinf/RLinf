@@ -19,7 +19,6 @@ import torch
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
-from rlinf.algorithms.loss_scales import restore_source_dp_normalization
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
     get_loss_scales,
@@ -49,18 +48,14 @@ from rlinf.hybrid_engines.fsdp.utils import (
     unpack_sequences,
 )
 from rlinf.scheduler import Channel
-from rlinf.utils.data_iter_utils import (
-    get_iterator_k_split,
-    get_reverse_idx,
-    split_dynamic_batch_size,
+from rlinf.utils.actor_batch_ops import (
+    prepare_actor_step_batch,
+    receive_step_groups,
+    restore_ragged_order,
+    split_ragged_microbatches,
 )
-from rlinf.utils.distributed import (
-    compute_rollout_metrics_dynamic,
-    receive_balanced_groups,
-)
-from rlinf.utils.metric_utils import (
-    compute_dp_staleness_metrics,
-)
+from rlinf.utils.data_iter_utils import get_iterator_k_split
+from rlinf.utils.distributed import compute_unified_rollout_metrics
 from rlinf.utils.multimodal import collate_vision_tensors, load_multimodal_processor
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
@@ -72,7 +67,6 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
-    validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
@@ -179,13 +173,13 @@ class MAFSDPActor(FSDPActor):
         Unlike get_batch, which receives one rollout result, this receives
         all of the step's groups and returns them as a list.
         """
-        results = receive_balanced_groups(
-            lambda: self._receive_rollout_result(channel),
+        results = receive_step_groups(
+            channel,
             self._get_num_rollout_results_per_dp(),
-            is_local=channel.is_local,
-            source_rank=(None if channel.is_local else torch.distributed.get_rank()),
+            receive_fn=lambda: self._receive_rollout_result(channel),
             dp_group=(None if channel.is_local else torch.distributed.group.WORLD),
-            balance=self.enable_dp_load_balance,
+            dp_rank=(None if channel.is_local else torch.distributed.get_rank()),
+            dp_balance_mode=("group" if self.enable_dp_load_balance else "none"),
             timer_ctx=self.worker_timer,
         )
         batch = DynamicRolloutResult.merge_batches(
@@ -202,21 +196,13 @@ class MAFSDPActor(FSDPActor):
         max_tokens_per_mbs: Optional[int] = None,
         split_num: int,
     ):
-        if enable_dynamic_batch_size:
-            iterator, _, count, indices = split_dynamic_batch_size(
-                batch,
-                cp_world_size=1,
-                vpp_world_size=1,
-                max_tokens_per_mbs=max_tokens_per_mbs,
-                microbatch_group_size_per_vp_stage=1,
-                seq_len_effective=torch.tensor(list(map(len, batch["input_ids"]))),
-            )
-            return iterator, count, indices
-        return (
-            get_iterator_k_split(batch, split_num, enforce_divisible_batch=False),
-            split_num,
-            None,
+        iterator, _, count, indices = split_ragged_microbatches(
+            batch,
+            enable_dynamic_batch_size=enable_dynamic_batch_size,
+            max_tokens_per_mbs=max_tokens_per_mbs,
+            split_num=split_num,
         )
+        return iterator, count, indices
 
     def _collate_multi_modal_inputs(
         self,
@@ -686,9 +672,7 @@ class MAFSDPActor(FSDPActor):
             rows = []
             for micro in micro_batches:
                 rows.extend(row.detach().cpu() for row in self.forward_batch(micro))
-            if dbs_indices is not None:
-                rows = [rows[i] for i in get_reverse_idx(sum(dbs_indices, []))]
-            return rows[:count]
+            return restore_ragged_order(rows, dbs_indices)[:count]
 
         recomputed_logprobs = forward_rows()
         ref_logprobs = None
@@ -852,11 +836,9 @@ class MAFSDPActor(FSDPActor):
             return None
 
         rollout_metrics, total_prompt_lengths, total_decode_lengths = (
-            compute_rollout_metrics_dynamic(
+            compute_unified_rollout_metrics(
                 batch,
-                self.cfg.data.max_prompt_length,
-                self.response_len,
-                rollout_metrics_compute_data_group,
+                data_parallel_group=rollout_metrics_compute_data_group,
             )
         )
         rollout_metrics = cpu_dict(rollout_metrics)
@@ -901,57 +883,27 @@ class MAFSDPActor(FSDPActor):
                 or "rollout_logprobs" in global_batch
             )
 
-        global_batch = self.compute_advantages_and_returns(global_batch)
-        global_batch["loss_scales"] = [
-            mask.float() for mask in global_batch["response_mask"]
-        ]
-
-        if self.cfg.algorithm.normalize_advantages:
-            raise AssertionError(
-                "normalize_advantages is not implemented in multi-agent"
-            )
-
-        rollout_metrics = self._compute_rollout_metrics(global_batch)
-        staleness_metrics = compute_dp_staleness_metrics(
-            rollout_results, version, self.get_rollout_metrics_group(global_batch)
+        metrics_group = self.get_rollout_metrics_group(global_batch)
+        global_batch, rollout_metrics = prepare_actor_step_batch(
+            global_batch,
+            algorithm_cfg=self.cfg.algorithm,
+            task_type=self.task_type,
+            device=self.torch_platform.current_device(),
+            dp_group=torch.distributed.group.WORLD,
+            dp_world_size=torch.distributed.get_world_size(),
+            rollout_batch_size=self.cfg.data.rollout_batch_size,
+            kl_beta=self.cfg.algorithm.get("reinpp_kl_beta", 0.0),
+            kl_penalty_type=self.kl_penalty_type,
+            loss_scale_fns=self.loss_scale_fns,
+            pack_traj=self.pack_traj,
+            dp_balance_mode="none",
+            compute_metrics_fn=self._compute_rollout_metrics,
+            metrics_group=metrics_group,
+            rollout_results=rollout_results,
+            version=version,
+            timer_ctx=self.worker_timer,
         )
         del rollout_results
-        if staleness_metrics is not None:
-            if rollout_metrics is None:
-                rollout_metrics = {}
-            rollout_metrics.update(staleness_metrics)
-
-        scale_context = {
-            "folding_scale": [],
-            "enable_scale_of_group": False,
-            "actor_global_batch_size": (
-                self.cfg.data.rollout_batch_size
-                * self.cfg.algorithm.get("group_size", 1)
-                / self.cfg.algorithm.n_minibatches
-            ),
-            "data_parallel_world_size": torch.distributed.get_world_size(),
-        }
-        use_valid_token_scale = validate_valid_token_scale_cfg(self.cfg.algorithm)
-        for loss_scale_fn in self.loss_scale_fns:
-            global_batch = loss_scale_fn(scale_context, global_batch)
-        if self.pack_traj:
-            global_batch = DynamicRolloutResult.pack_traj_batch(
-                scale_context, global_batch
-            )
-            if use_valid_token_scale:
-                # Uniform token-weighted objectives weight action tokens equally across folded turns.
-                global_batch["loss_scales"] = [
-                    mask.float() for mask in global_batch["response_mask"]
-                ]
-        restore_source_dp_normalization(
-            global_batch,
-            scale_context,
-            torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
-        )
-        for key in list(global_batch.keys()):
-            if key == "idx_to_traj" or key.startswith("extra:"):
-                global_batch.pop(key, None)
 
         self._load_weight_and_optimizer()
 

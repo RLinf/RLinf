@@ -64,6 +64,135 @@ class _LazyParallelState:
 parallel_state = _LazyParallelState()
 
 
+def _exchange_chunked_all_to_all(
+    outgoing: list[list[tuple[int, Any]]],
+    dp_group: ProcessGroup,
+    *,
+    chunk_bytes: int = 128 * 1024 * 1024,
+) -> dict[int, Any]:
+    """Exchange keyed Python records across DP ranks with bounded staging memory."""
+    if chunk_bytes <= 0:
+        raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes!r}.")
+
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
+    is_cpu = device == "cpu"
+
+    # Gather the full world_size x world_size byte-count matrix in a single
+    # collective so every rank derives both its receive counts and an identical
+    # global chunk-round count with no extra synchronization.
+    send_sizes = torch.tensor(
+        [len(data) for data in payloads], dtype=torch.int64, device=device
+    )
+    gathered_sizes = [torch.empty_like(send_sizes) for _ in range(world_size)]
+    torch.distributed.all_gather(gathered_sizes, send_sizes, group=dp_group)
+    size_matrix = [row.cpu().tolist() for row in gathered_sizes]
+    send_counts = size_matrix[rank]
+    recv_counts = [size_matrix[src][rank] for src in range(world_size)]
+    global_max_bytes = max(max(row) for row in size_matrix)
+
+    received: dict[int, Any] = {}
+    if global_max_bytes == 0:
+        del payloads
+        return received
+
+    # Each rank keeps its own records locally, so at most (world_size - 1) peers
+    # carry payload in any round.
+    per_peer_chunk = max(1, chunk_bytes // max(1, world_size - 1))
+    num_rounds = (global_max_bytes + per_peer_chunk - 1) // per_peer_chunk
+
+    def _pack_send_chunk(
+        src_payloads: list[bytes], counts: list[int], offset: int
+    ) -> torch.Tensor:
+        total_send = sum(counts)
+        if total_send <= 0:
+            return torch.empty(0, dtype=torch.uint8, device=device)
+        send_cpu = torch.empty(total_send, dtype=torch.uint8)
+        send_np = send_cpu.numpy()
+        pos = 0
+        for peer, chunk_len in enumerate(counts):
+            if chunk_len:
+                send_np[pos : pos + chunk_len] = np.frombuffer(
+                    src_payloads[peer],
+                    dtype=np.uint8,
+                    count=chunk_len,
+                    offset=offset,
+                )
+                pos += chunk_len
+        if is_cpu:
+            return send_cpu
+        send_tensor = send_cpu.to(device)
+        del send_cpu
+        return send_tensor
+
+    if num_rounds == 1:
+        send_tensor = _pack_send_chunk(payloads, send_counts, offset=0)
+        del payloads
+
+        recv_tensor = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+        torch.distributed.all_to_all_single(
+            recv_tensor, send_tensor, recv_counts, send_counts, group=dp_group
+        )
+        del send_tensor
+        recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
+        del recv_tensor
+        recv_view = memoryview(recv_cpu.numpy())
+        offset = 0
+        for size in recv_counts:
+            if size:
+                received.update(pickle.loads(recv_view[offset : offset + size]))
+            offset += size
+        del recv_view, recv_cpu
+        return received
+
+    recv_buffers: list[Optional[torch.Tensor]] = [
+        torch.empty(size, dtype=torch.uint8) if size else None for size in recv_counts
+    ]
+    for round_idx in range(num_rounds):
+        offset = round_idx * per_peer_chunk
+        chunk_send_counts = [
+            max(0, min(per_peer_chunk, total - offset)) for total in send_counts
+        ]
+        chunk_recv_counts = [
+            max(0, min(per_peer_chunk, total - offset)) for total in recv_counts
+        ]
+        send_tensor = _pack_send_chunk(payloads, chunk_send_counts, offset=offset)
+
+        total_recv = sum(chunk_recv_counts)
+        recv_tensor = torch.empty(total_recv, dtype=torch.uint8, device=device)
+        torch.distributed.all_to_all_single(
+            recv_tensor,
+            send_tensor,
+            chunk_recv_counts,
+            chunk_send_counts,
+            group=dp_group,
+        )
+        del send_tensor
+        if total_recv > 0:
+            recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
+            pos = 0
+            for peer, chunk_len in enumerate(chunk_recv_counts):
+                if chunk_len:
+                    recv_buffers[peer][offset : offset + chunk_len].copy_(
+                        recv_cpu[pos : pos + chunk_len]
+                    )
+                    pos += chunk_len
+            del recv_cpu
+        del recv_tensor
+    del payloads
+    for peer, buf in enumerate(recv_buffers):
+        if buf is not None:
+            received.update(pickle.loads(memoryview(buf.numpy())))
+            recv_buffers[peer] = None
+    return received
+
+
 def balance_rollout_groups(
     results: list["DynamicRolloutResult"],
     dp_group: ProcessGroup,
@@ -115,119 +244,9 @@ def balance_rollout_groups(
             owned[idx] = result
         else:
             outgoing[target].append((idx, result))
-    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
-    device = (
-        "cpu"
-        if torch.distributed.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
+    owned.update(
+        _exchange_chunked_all_to_all(outgoing, dp_group, chunk_bytes=chunk_bytes)
     )
-    is_cpu = device == "cpu"
-
-    # Gather the full world_size x world_size byte-count matrix in a single
-    # collective so every rank derives both its receive counts and an identical
-    # global chunk-round count with no extra synchronization.
-    send_sizes = torch.tensor(
-        [len(data) for data in payloads], dtype=torch.int64, device=device
-    )
-    gathered_sizes = [torch.empty_like(send_sizes) for _ in range(world_size)]
-    torch.distributed.all_gather(gathered_sizes, send_sizes, group=dp_group)
-    size_matrix = [row.cpu().tolist() for row in gathered_sizes]
-    send_counts = size_matrix[rank]
-    recv_counts = [size_matrix[src][rank] for src in range(world_size)]
-    global_max_bytes = max(max(row) for row in size_matrix)
-
-    if global_max_bytes == 0:
-        del payloads
-        return [owned[idx] for idx in partitions[rank]]
-
-    # Each rank keeps its own groups locally, so at most (world_size - 1) peers
-    # carry payload in any round.
-    per_peer_chunk = max(1, chunk_bytes // max(1, world_size - 1))
-    num_rounds = (global_max_bytes + per_peer_chunk - 1) // per_peer_chunk
-
-    def _pack_send_chunk(
-        src_payloads: list[bytes], counts: list[int], offset: int
-    ) -> torch.Tensor:
-        total_send = sum(counts)
-        if total_send <= 0:
-            return torch.empty(0, dtype=torch.uint8, device=device)
-        send_cpu = torch.empty(total_send, dtype=torch.uint8)
-        send_np = send_cpu.numpy()
-        pos = 0
-        for peer, chunk_len in enumerate(counts):
-            if chunk_len:
-                send_np[pos : pos + chunk_len] = np.frombuffer(
-                    src_payloads[peer],
-                    dtype=np.uint8,
-                    count=chunk_len,
-                    offset=offset,
-                )
-                pos += chunk_len
-        if is_cpu:
-            return send_cpu
-        send_tensor = send_cpu.to(device)
-        del send_cpu
-        return send_tensor
-
-    if num_rounds == 1:
-        send_tensor = _pack_send_chunk(payloads, send_counts, offset=0)
-        del payloads
-
-        recv_tensor = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
-        torch.distributed.all_to_all_single(
-            recv_tensor, send_tensor, recv_counts, send_counts, group=dp_group
-        )
-        del send_tensor
-        recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
-        del recv_tensor
-        recv_view = memoryview(recv_cpu.numpy())
-        offset = 0
-        for size in recv_counts:
-            if size:
-                owned.update(pickle.loads(recv_view[offset : offset + size]))
-            offset += size
-        del recv_view, recv_cpu
-        return [owned[idx] for idx in partitions[rank]]
-
-    recv_buffers: list[Optional[torch.Tensor]] = [
-        torch.empty(size, dtype=torch.uint8) if size else None for size in recv_counts
-    ]
-    for round_idx in range(num_rounds):
-        offset = round_idx * per_peer_chunk
-        chunk_send_counts = [
-            max(0, min(per_peer_chunk, total - offset)) for total in send_counts
-        ]
-        chunk_recv_counts = [
-            max(0, min(per_peer_chunk, total - offset)) for total in recv_counts
-        ]
-        send_tensor = _pack_send_chunk(payloads, chunk_send_counts, offset=offset)
-
-        total_recv = sum(chunk_recv_counts)
-        recv_tensor = torch.empty(total_recv, dtype=torch.uint8, device=device)
-        torch.distributed.all_to_all_single(
-            recv_tensor,
-            send_tensor,
-            chunk_recv_counts,
-            chunk_send_counts,
-            group=dp_group,
-        )
-        del send_tensor
-        if total_recv > 0:
-            recv_cpu = recv_tensor if is_cpu else recv_tensor.cpu()
-            pos = 0
-            for peer, chunk_len in enumerate(chunk_recv_counts):
-                if chunk_len:
-                    recv_buffers[peer][offset : offset + chunk_len].copy_(
-                        recv_cpu[pos : pos + chunk_len]
-                    )
-                    pos += chunk_len
-            del recv_cpu
-        del recv_tensor
-    del payloads
-    for peer, buf in enumerate(recv_buffers):
-        if buf is not None:
-            owned.update(pickle.loads(memoryview(buf.numpy())))
-            recv_buffers[peer] = None
     return [owned[idx] for idx in partitions[rank]]
 
 
@@ -260,89 +279,114 @@ def receive_balanced_groups(
     return results
 
 
-def compute_rollout_metrics_dynamic(
+def compute_unified_rollout_metrics(
     rollout_batch: "DynamicActorBatch",
-    max_prompt_len: int,
-    response_len: int,
     data_parallel_group: Optional[ProcessGroup] = None,
-    use_critic: bool = False,
-):
-    """Compute rollout metrics for dynamic multi-turn scenarios.
+    device: Optional[torch.device | str] = None,
+) -> tuple[dict[str, float | int], torch.Tensor, torch.Tensor]:
+    """Compute canonical rollout metrics for ragged single-turn and multi-turn batches.
 
-    Key features:
-    - Reward scores computed at TRAJECTORY level (not turn level)
-    - Uses idx_to_traj to map turns to trajectories
-    - Aggregates turn rewards to trajectory level before averaging
-    - Supports tool call metrics, eval metrics, and MAS turn metrics
+    Outputs one unified metric schema across FSDP and Megatron actors without
+    task-specific branching or deprecated key aliases:
+    - Counts: ``total_num_sequence``, ``avg_turns_per_traj``
+    - Lengths: ``prompt_length``, ``response_length``, ``total_length``,
+      ``max_prompt_length``, ``max_response_length``, ``max_total_length``,
+      ``min_response_length``, ``var_response_length``
+    - Rewards: ``reward_scores_traj``, ``reward_scores_turn``
+    - Completion & advantages: ``fraction_of_samples_properly_ended``,
+      ``advantages_mean``, ``advantages_max``, ``advantages_min``
+    - Optional critic values (when ``values`` is present): ``values_mean``,
+      ``values_max``, ``values_min``
+
+    Empty local DP ranks participate safely in all distributed collectives.
 
     Args:
-        rollout_batch: Batch containing turn-level data with idx_to_traj mapping
-        max_prompt_len: Maximum prompt length
-        response_len: Response length
-        data_parallel_group: Data parallel group for distributed training
-        use_critic: Whether using critic (unused)
+        rollout_batch: Ragged ``DynamicActorBatch`` containing ``TokenRows``
+            and per-sequence metadata.
+        data_parallel_group: Optional process group for DP-wide reduction.
+        device: Optional collective tensor device override.
 
     Returns:
-        Tuple of (rollout_metrics dict, total_prompt_lengths tensor, total_decode_lengths tensor)
+        Tuple of ``(rollout_metrics, total_prompt_lengths, total_decode_lengths)``.
     """
-    device = Worker.torch_platform.current_device()
+    distributed = data_parallel_group is not None and torch.distributed.is_initialized()
+    if device is None:
+        if distributed and torch.distributed.get_backend(data_parallel_group) == "gloo":
+            device = "cpu"
+        elif distributed:
+            device = Worker.torch_platform.current_device()
+        else:
+            device = "cpu"
 
-    # Extract basic tensors
     advantages = (
         torch.cat(rollout_batch["advantages"]).to(device=device)
         if rollout_batch["advantages"]
         else torch.empty(0, dtype=torch.float32, device=device)
     )
     mask = (
-        torch.cat(rollout_batch["response_mask"]).to(device=device)
+        torch.cat(rollout_batch["response_mask"]).to(device=device, dtype=torch.bool)
         if rollout_batch["response_mask"]
         else torch.empty(0, dtype=torch.bool, device=device)
     )
     prompt_lengths = rollout_batch["prompt_lengths"].clone().to(device=device)
     response_lengths = rollout_batch["response_lengths"].clone().to(device=device)
-    reward_scores = rollout_batch["rewards"].clone().to(device=device)
+    reward_scores = (
+        rollout_batch["rewards"].clone().to(device=device, dtype=torch.float32)
+    )
     is_end = rollout_batch["is_end"].clone().float().to(device=device)
-    idx_to_traj = rollout_batch["idx_to_traj"]
-    num_trajectories = max(idx_to_traj) + 1 if idx_to_traj else 0
-    num_seq = prompt_lengths.numel()
 
-    dp_world_size = torch.distributed.get_world_size(data_parallel_group)
+    num_seq_local = int(prompt_lengths.numel())
+    idx_to_traj = rollout_batch.get("idx_to_traj")
+    if idx_to_traj is None:
+        idx_to_traj = list(range(num_seq_local))
+    num_trajectories_local = (max(idx_to_traj) + 1) if idx_to_traj else 0
 
-    # Gather prompt/response lengths across DPs
-    prompt_lengths_list: list[list[int]] = [None for _ in range(dp_world_size)]
-    decode_lengths_list: list[list[int]] = [None for _ in range(dp_world_size)]
-    torch.distributed.all_gather_object(
-        prompt_lengths_list, prompt_lengths.tolist(), group=data_parallel_group
-    )
-    torch.distributed.all_gather_object(
-        decode_lengths_list, response_lengths.tolist(), group=data_parallel_group
-    )
+    if distributed:
+        dp_world_size = torch.distributed.get_world_size(data_parallel_group)
+        prompt_lengths_list: list[Any] = [None] * dp_world_size
+        decode_lengths_list: list[Any] = [None] * dp_world_size
+        torch.distributed.all_gather_object(
+            prompt_lengths_list, prompt_lengths.tolist(), group=data_parallel_group
+        )
+        torch.distributed.all_gather_object(
+            decode_lengths_list, response_lengths.tolist(), group=data_parallel_group
+        )
+        total_prompt_lengths = torch.tensor(
+            sum(prompt_lengths_list, []), dtype=torch.long, device=device
+        )
+        total_decode_lengths = torch.tensor(
+            sum(decode_lengths_list, []), dtype=torch.long, device=device
+        )
+    else:
+        total_prompt_lengths = prompt_lengths.to(dtype=torch.long)
+        total_decode_lengths = response_lengths.to(dtype=torch.long)
 
-    total_prompt_lengths = torch.tensor(sum(prompt_lengths_list, []), device=device)
-    total_decode_lengths = torch.tensor(sum(decode_lengths_list, []), device=device)
+    if num_trajectories_local > 0:
+        trajectory_rewards = torch.zeros(
+            num_trajectories_local, dtype=reward_scores.dtype, device=device
+        )
+        trajectory_counts = torch.zeros(
+            num_trajectories_local, dtype=torch.long, device=device
+        )
+        for turn_idx, traj_idx in enumerate(idx_to_traj):
+            trajectory_rewards[traj_idx] += reward_scores[turn_idx]
+            trajectory_counts[traj_idx] += 1
+        trajectory_rewards = trajectory_rewards / trajectory_counts.clamp(min=1).float()
+        sum_traj_rewards = trajectory_rewards.sum().detach().item()
+    else:
+        sum_traj_rewards = 0.0
 
-    # Compute trajectory-level rewards
-    trajectory_rewards = torch.zeros(
-        num_trajectories, dtype=reward_scores.dtype, device=device
-    )
-    trajectory_counts = torch.zeros(num_trajectories, dtype=torch.long, device=device)
-    for turn_idx, traj_idx in enumerate(idx_to_traj):
-        trajectory_rewards[traj_idx] += reward_scores[turn_idx]
-        trajectory_counts[traj_idx] += 1
-    trajectory_rewards = trajectory_rewards / trajectory_counts.clamp(min=1).float()
-
-    # Compute local sums
-    sum_plen = prompt_lengths.sum().detach().item()
-    sum_rlen = response_lengths.sum().detach().item()
-    sum_turn_rewards = reward_scores.sum().detach().item()
-    sum_traj_rewards = trajectory_rewards.sum().detach().item()
-    sum_end = is_end.sum().detach().item()
+    sum_plen = prompt_lengths.sum().detach().item() if num_seq_local > 0 else 0.0
+    sum_rlen = response_lengths.sum().detach().item() if num_seq_local > 0 else 0.0
+    sum_turn_rewards = reward_scores.sum().detach().item() if num_seq_local > 0 else 0.0
+    sum_end = is_end.sum().detach().item() if num_seq_local > 0 else 0.0
 
     valid_adv = torch.masked_select(advantages, mask)
-    n_valid_token = mask.sum().detach().item()
-    sum_adv = valid_adv.to(torch.float64).sum().detach().item()
+    n_valid_token = int(mask.sum().detach().item())
+    sum_adv = (
+        valid_adv.to(torch.float64).sum().detach().item() if n_valid_token > 0 else 0.0
+    )
 
-    # All-reduce basic metrics
     reduce_metrics = torch.as_tensor(
         [
             sum_plen,
@@ -351,16 +395,17 @@ def compute_rollout_metrics_dynamic(
             sum_turn_rewards,
             sum_end,
             sum_adv,
-            num_seq,
+            num_seq_local,
             n_valid_token,
-            num_trajectories,
+            num_trajectories_local,
         ],
         device=device,
-        dtype=torch.float32,
+        dtype=torch.float64,
     )
-    torch.distributed.all_reduce(
-        reduce_metrics, torch.distributed.ReduceOp.SUM, group=data_parallel_group
-    )
+    if distributed:
+        torch.distributed.all_reduce(
+            reduce_metrics, torch.distributed.ReduceOp.SUM, group=data_parallel_group
+        )
     (
         sum_plen,
         sum_rlen,
@@ -373,61 +418,140 @@ def compute_rollout_metrics_dynamic(
         num_trajectories,
     ) = reduce_metrics.tolist()
 
-    # All-reduce advantage min/max. Empty local batches contribute the
-    # neutral value for a MAX reduction and still participate in the collective.
     if valid_adv.numel() > 0:
         adv_max = torch.max(valid_adv).detach().item()
         neg_adv_min = -torch.min(valid_adv).detach().item()
     else:
         adv_max = float("-inf")
         neg_adv_min = float("-inf")
-    reduce_tensor = torch.as_tensor(
+    reduce_adv_bounds = torch.as_tensor(
         [neg_adv_min, adv_max], device=device, dtype=torch.float32
     )
-    torch.distributed.all_reduce(
-        reduce_tensor, torch.distributed.ReduceOp.MAX, group=data_parallel_group
-    )
-    neg_adv_min, adv_max = reduce_tensor.tolist()
-    adv_min = -neg_adv_min
+    if distributed:
+        torch.distributed.all_reduce(
+            reduce_adv_bounds, torch.distributed.ReduceOp.MAX, group=data_parallel_group
+        )
+    neg_adv_min, adv_max = reduce_adv_bounds.tolist()
+    if n_valid_token > 0:
+        adv_min = -neg_adv_min
+    else:
+        adv_min = 0.0
+        adv_max = 0.0
 
-    # All-reduce max lengths. Empty local batches contribute zero.
-    # ``num_seq`` holds the reduced global count by this point, so the guard
-    # must use the local tensor size instead.
-    if prompt_lengths.numel() > 0:
+    if num_seq_local > 0:
         local_max_prompt = prompt_lengths.max().item()
         local_max_response = response_lengths.max().item()
         local_max_total = (prompt_lengths + response_lengths).max().item()
     else:
-        local_max_prompt = local_max_response = local_max_total = 0
+        local_max_prompt = 0
+        local_max_response = 0
+        local_max_total = 0
     max_length_metrics = torch.as_tensor(
         [local_max_prompt, local_max_response, local_max_total],
         device=device,
         dtype=torch.float32,
     )
-    torch.distributed.all_reduce(
-        max_length_metrics, torch.distributed.ReduceOp.MAX, group=data_parallel_group
-    )
+    if distributed:
+        torch.distributed.all_reduce(
+            max_length_metrics,
+            torch.distributed.ReduceOp.MAX,
+            group=data_parallel_group,
+        )
     global_max_prompt, global_max_response, global_max_total = (
         max_length_metrics.tolist()
     )
 
-    # Build final metrics dict
-    rollout_metrics = {
+    if total_decode_lengths.numel() > 0:
+        min_rlen = int(total_decode_lengths.min().detach().item())
+        var_rlen = (
+            total_decode_lengths.float().var().detach().item()
+            if total_decode_lengths.numel() > 1
+            else 0.0
+        )
+    else:
+        min_rlen = 0
+        var_rlen = 0.0
+
+    rollout_metrics: dict[str, float | int] = {
         "total_num_sequence": num_seq,
-        "prompt_length": sum_plen / num_seq,
-        "response_length": sum_rlen / num_seq,
-        "total_length": (sum_plen + sum_rlen) / num_seq,
+        "avg_turns_per_traj": (
+            num_seq / num_trajectories if num_trajectories > 0 else 0.0
+        ),
+        "prompt_length": sum_plen / num_seq if num_seq > 0 else 0.0,
+        "response_length": sum_rlen / num_seq if num_seq > 0 else 0.0,
+        "total_length": (sum_plen + sum_rlen) / num_seq if num_seq > 0 else 0.0,
         "max_prompt_length": int(global_max_prompt),
         "max_response_length": int(global_max_response),
         "max_total_length": int(global_max_total),
-        "reward_scores_traj": sum_traj_rewards / num_trajectories,
-        "reward_scores_turn": sum_turn_rewards / num_seq,
-        "avg_turns_per_traj": num_seq / num_trajectories,
-        "fraction_of_samples_properly_ended": sum_end / num_seq,
-        "advantages_mean": sum_adv / n_valid_token,
+        "min_response_length": min_rlen,
+        "var_response_length": var_rlen,
+        "reward_scores_traj": (
+            sum_traj_rewards / num_trajectories if num_trajectories > 0 else 0.0
+        ),
+        "reward_scores_turn": sum_turn_rewards / num_seq if num_seq > 0 else 0.0,
+        "fraction_of_samples_properly_ended": (
+            sum_end / num_seq if num_seq > 0 else 0.0
+        ),
+        "advantages_mean": sum_adv / n_valid_token if n_valid_token > 0 else 0.0,
         "advantages_max": adv_max,
         "advantages_min": adv_min,
     }
+
+    if "values" in rollout_batch and rollout_batch["values"] is not None:
+        raw_values = (
+            torch.cat(rollout_batch["values"]).float().to(device=device)
+            if rollout_batch["values"]
+            else torch.empty(0, dtype=torch.float32, device=device)
+        )
+        valid_values = torch.masked_select(raw_values, mask)
+        n_values = valid_values.numel()
+        sum_values = (
+            valid_values.to(torch.float64).sum().detach().item()
+            if n_values > 0
+            else 0.0
+        )
+        reduce_value_sum = torch.as_tensor(
+            [sum_values, n_values], device=device, dtype=torch.float64
+        )
+        if distributed:
+            torch.distributed.all_reduce(
+                reduce_value_sum,
+                op=torch.distributed.ReduceOp.SUM,
+                group=data_parallel_group,
+            )
+        total_values_sum, total_values_count = reduce_value_sum.tolist()
+        mean_value = (
+            total_values_sum / total_values_count if total_values_count > 0 else 0.0
+        )
+        if n_values > 0:
+            max_value = torch.max(valid_values).detach().item()
+            neg_min_value = -torch.min(valid_values).detach().item()
+        else:
+            max_value = float("-inf")
+            neg_min_value = float("-inf")
+        reduce_value_bounds = torch.as_tensor(
+            [neg_min_value, max_value], device=device, dtype=torch.float32
+        )
+        if distributed:
+            torch.distributed.all_reduce(
+                reduce_value_bounds,
+                op=torch.distributed.ReduceOp.MAX,
+                group=data_parallel_group,
+            )
+        neg_min_value, max_value = reduce_value_bounds.tolist()
+        if total_values_count > 0:
+            min_value = -neg_min_value
+        else:
+            min_value = 0.0
+            max_value = 0.0
+        rollout_metrics.update(
+            {
+                "values_mean": mean_value,
+                "values_max": max_value,
+                "values_min": min_value,
+            }
+        )
+
     return rollout_metrics, total_prompt_lengths, total_decode_lengths
 
 

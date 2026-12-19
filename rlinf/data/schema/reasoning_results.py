@@ -1221,6 +1221,11 @@ class DynamicRolloutResult:
             # pre-merged at assembly when SessionServer handles them).
             return batch
 
+        idx_to_traj = batch["idx_to_traj"]
+        if len(set(idx_to_traj)) == len(idx_to_traj):
+            # Every trajectory has at most one sequence row, so no turns can fold.
+            return batch
+
         # calculate pack map
         traj_to_idx = {}
         for idx, traj in enumerate(batch["idx_to_traj"]):
@@ -1783,6 +1788,7 @@ class BatchResizingIterator:
         self.prefetch_micro_batch = None
         self.global_batch_done = False
         self.batches = []
+        self._batch_groups: list[list[dict[str, Any]]] = []
         self.get_batch_fn_handler = None
         self.global_batch_handler: Optional[Callable] = None
 
@@ -1803,10 +1809,57 @@ class BatchResizingIterator:
             f"Batch iterator has not finished for this global batch, only consumed {self.consumed_batch_size} sequences, expected {self.global_batch_size}"
         )
 
+    def _merge_batches(
+        self,
+        batches: list[dict[str, Any]],
+        *,
+        offset_traj_indices: bool = False,
+    ) -> dict[str, Any]:
+        """Merge dense tensor batches or ragged ``DynamicActorBatch`` chunks.
+
+        When ``offset_traj_indices`` is True, independent ragged chunks whose
+        ``idx_to_traj`` start at zero are shifted by the running trajectory
+        count so separate chunks never collide on trajectory IDs.
+        """
+        if not batches:
+            return {}
+        if isinstance(batches[0][self.batch_tensor_key], list):
+            merged = DynamicRolloutResult.merge_batches(
+                batches, adjust_traj_indices=False
+            )
+            if (
+                offset_traj_indices
+                and len(batches) > 1
+                and "idx_to_traj" in merged
+                and all("idx_to_traj" in chunk for chunk in batches)
+            ):
+                shifted: list[int] = []
+                traj_offset = 0
+                for chunk in batches:
+                    chunk_traj = chunk["idx_to_traj"]
+                    if not chunk_traj:
+                        continue
+                    base = min(chunk_traj)
+                    chunk_shifted = [idx - base + traj_offset for idx in chunk_traj]
+                    shifted.extend(chunk_shifted)
+                    traj_offset = max(chunk_shifted) + 1
+                merged["idx_to_traj"] = shifted
+            return merged
+        return RolloutResult.merge_batches(batches)
+
     def get_all_batches(self):
         """Retrieve all the batches (merged) iterated after the last call to get_all_batches."""
-        batch = RolloutResult.merge_batches(self.batches)
+        non_empty_groups = [group for group in self._batch_groups if group]
+        if non_empty_groups:
+            merged_groups = [
+                self._merge_batches(group, offset_traj_indices=False)
+                for group in non_empty_groups
+            ]
+            batch = self._merge_batches(merged_groups, offset_traj_indices=True)
+        else:
+            batch = self._merge_batches(self.batches, offset_traj_indices=False)
         self.batches = []
+        self._batch_groups = []
         return batch
 
     def prefetch_one_batch(self):
@@ -1823,10 +1876,15 @@ class BatchResizingIterator:
             micro_batch = self.prefetch_micro_batch
             self.prefetch_micro_batch = None
         else:
-            micro_batch: dict[str, torch.Tensor] = next(self.micro_batch_iter)
+            micro_batch: dict[str, Any] = next(self.micro_batch_iter)
             self.global_batch_done = False
-            self.consumed_batch_size += micro_batch[self.batch_tensor_key].shape[0]
+            self.consumed_batch_size += get_batch_size(
+                micro_batch, self.batch_tensor_key
+            )
             self.batches.append(micro_batch)
+            if not self._batch_groups:
+                self._batch_groups.append([])
+            self._batch_groups[-1].append(micro_batch)
             if self.consumed_batch_size == self.global_batch_size:
                 # A global batch has been consumed, store the global batch step history
                 self.consumed_batch_size = 0
@@ -1845,9 +1903,9 @@ class BatchResizingIterator:
         """
         self.global_batch_handler = handler
 
-    def _fill_global_batches(self, current_batch: dict[str, torch.Tensor]):
+    def _fill_global_batches(self, current_batch: dict[str, Any]):
         """Keep getting batches until the batch size is multiple of a global batch if requires_global_batch."""
-        current_batch_size = current_batch[self.batch_tensor_key].shape[0]
+        current_batch_size = get_batch_size(current_batch, self.batch_tensor_key)
         while (
             current_batch_size < self.global_batch_size
             and current_batch_size % self.global_batch_size != 0
@@ -1855,8 +1913,10 @@ class BatchResizingIterator:
             new_batch, result = self.get_batch_fn()
             if self.get_batch_fn_handler is not None:
                 new_batch = self.get_batch_fn_handler(new_batch)
-            current_batch = RolloutResult.merge_batches([current_batch, new_batch])
-            current_batch_size = current_batch[self.batch_tensor_key].shape[0]
+            current_batch = self._merge_batches(
+                [current_batch, new_batch], offset_traj_indices=True
+            )
+            current_batch_size = get_batch_size(current_batch, self.batch_tensor_key)
         return current_batch
 
     def _get_global_batches(self):
@@ -1896,6 +1956,7 @@ class BatchResizingIterator:
             except StopIteration:
                 # If both the current micro and global batch iterators are exhausted, fetch a new batch
                 self.global_batch_iter = self._get_global_batches()
+                self._batch_groups.append([])
                 global_batch = next(self.global_batch_iter)
 
             if self.global_batch_handler is not None:
