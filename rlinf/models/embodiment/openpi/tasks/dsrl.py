@@ -20,7 +20,7 @@ from typing import Any, Literal, Sequence
 import torch
 import torch.nn.functional as F
 
-from rlinf.models.embodiment.base_policy import ForwardType
+from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.modules.compact_encoders import (
     CompactMultiQHead,
     CompactStateEncoder,
@@ -40,10 +40,24 @@ class Pi0DSRLConfig:
     image_latent_dim: int = 64
     state_latent_dim: int = 64
     hidden_dims: tuple[int, ...] = (128, 128, 128)
+    architecture: str = "compact"
+    color_jitter: bool = True
 
 
 class Pi0DSRL(EnvIO, Pi0):
     """Off-policy DSRL: SAC in noise space with a frozen Pi0 decoder."""
+
+    _dsrl_no_split_modules = (
+        "GaussianPolicy",
+        "CompactMultiQHead",
+        "LightweightImageEncoder64",
+        "CompactStateEncoder",
+    )
+
+    prepare_sac_trajectories = BasePolicy.prepare_sac_trajectories
+    prepare_sac_batch = BasePolicy.prepare_sac_batch
+    select_sac_target_parameter = BasePolicy.select_sac_target_parameter
+    after_sac_actor_update = BasePolicy.after_sac_actor_update
 
     def __init__(
         self,
@@ -64,8 +78,11 @@ class Pi0DSRL(EnvIO, Pi0):
             config_name=config_name,
             state_indices=state_indices,
         )
-        cfg = dsrl_cfg or Pi0DSRLConfig()
-        self.dsrl_cfg = cfg
+        self.dsrl_cfg = dsrl_cfg or Pi0DSRLConfig()
+        self._init_dsrl_modules(self.dsrl_cfg)
+        self._mark_fsdp_wrap_names()
+
+    def _init_dsrl_modules(self, cfg: Pi0DSRLConfig) -> None:
         dsrl_dtype = torch.bfloat16
         input_dim = cfg.state_latent_dim + cfg.image_latent_dim
         self.dsrl_action_noise_net = GaussianPolicy(
@@ -96,17 +113,11 @@ class Pi0DSRL(EnvIO, Pi0):
             num_q_heads=cfg.num_q_heads,
             output_dim=1,
         ).to(dtype=dsrl_dtype)
-        self._mark_fsdp_wrap_names()
 
     @property
-    def _no_split_modules(self) -> list[str] | None:
+    def _no_split_modules(self) -> list[str]:
         names = super()._no_split_modules or []
-        return list(names) + [
-            "GaussianPolicy",
-            "CompactMultiQHead",
-            "LightweightImageEncoder64",
-            "CompactStateEncoder",
-        ]
+        return [*names, *self._dsrl_no_split_modules]
 
     def _normalize_dsrl_obs(self, obs: dict[str, Any]) -> dict[str, Any]:
         if "images" in obs:
@@ -148,6 +159,17 @@ class Pi0DSRL(EnvIO, Pi0):
         state_features = self.actor_state_encoder(states)
         return torch.cat([state_features, image_features], dim=-1)
 
+    def sac_query_reward(
+        self, rewards: torch.Tensor, terminations: torch.Tensor
+    ) -> torch.Tensor:
+        """Return the immediate query reward without changing the replay microbatch."""
+        return rewards[:, :1]
+
+    def _rollout_noise(self, env_obs, mode):
+        obs = {"images": [env_obs["main_images"]], "states": env_obs["states"]}
+        noise, logprob, _ = self.sac_forward(obs=obs, train=False, mode=mode)
+        return noise, logprob
+
     @torch.no_grad()
     def predict_action_batch(
         self,
@@ -156,10 +178,7 @@ class Pi0DSRL(EnvIO, Pi0):
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         del kwargs
-        dsrl_obs = {"images": [env_obs["main_images"]], "states": env_obs["states"]}
-        noise_actions, noise_logprob, _ = self.sac_forward(
-            obs=dsrl_obs, train=False, mode=mode
-        )
+        noise_actions, noise_logprob = self._rollout_noise(env_obs, mode)
         observation = self.env_obs_to_observation(env_obs)
         noise = noise_actions.to(dtype=torch.float32)
         if noise.shape[-1] != self.action_dim:
@@ -190,9 +209,8 @@ class Pi0DSRL(EnvIO, Pi0):
         if obs is None:
             obs = data.get("obs", data) if data is not None else kwargs.get("obs", {})
         features = self._actor_features(obs, train=train)
-        deterministic = kwargs.get("mode", "train") == "eval"
         action_noise, logprobs = self.dsrl_action_noise_net.sample(
-            features, deterministic=deterministic
+            features, deterministic=kwargs.get("mode", "train") == "eval"
         )
         dist_params = None
         if return_dist_params:

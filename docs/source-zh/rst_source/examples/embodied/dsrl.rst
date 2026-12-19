@@ -7,7 +7,7 @@ DSRL
 
    DSRL 在噪声空间中操控冻结的扩散策略。
 
-使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，仅需约 500K 可训练参数。
+使用 **DSRL（Diffusion Steering via Reinforcement Learning）** 对预训练的 **Pi0 扩散策略** 做强化学习微调。DSRL 在潜在噪声空间中训练轻量 SAC 智能体来引导冻结的 Pi0 策略，紧凑版本约需 500K 可训练参数。
 
 相关论文： `Steering Your Diffusion Policy with Latent Space Reinforcement Learning <https://arxiv.org/abs/2506.15799>`_ （CoRL 2025, Wagenmaker et al.）
 
@@ -18,12 +18,12 @@ DSRL
 1. **轻量级 SAC 智能体**：一个小型 SAC 智能体（约 500K 参数），配备紧凑的 CNN/MLP 编码器，处理观测并在潜在空间中生成噪声。
 2. **噪声注入**：生成的噪声作为初始噪声输入到 Pi0 的扩散去噪器中，替代随机采样。
 3. **冻结 VLM 主干**：预训练的 Pi0 VLM 和扩散专家模块保持冻结，保留泛化能力。
-4. **噪声空间中的 SAC 训练**：SAC 智能体在噪声空间上使用环境奖励训练，采用 10 个 Q-head 集成的 Critic 实现稳定的价值估计。
+4. **噪声空间中的 SAC 训练**：SAC 智能体在噪声空间上使用环境奖励训练，采用 10 个 Q-head 集成的 critic 实现稳定的价值估计。
 
 概览
 ----------------------------------------
 
-用一个轻量 SAC 智能体（约 50 万参数）在潜在噪声空间中操控冻结的 π₀ 扩散策略。
+DSRL 训练 SAC 智能体，为冻结的扩散策略选择初始噪声。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -36,7 +36,7 @@ DSRL
    .. grid-item-card:: 模型
       :text-align: center
 
-      π₀（冻结）
+      π₀（Compact）、π₀.₅（Reference）
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
@@ -46,10 +46,10 @@ DSRL
    .. grid-item-card:: 训练
       :text-align: center
 
-      ~500K 可训练参数
+      Reference 约 256 万个可训练参数
 
 | **你将完成：** 安装（同 π₀）→ 运行 ``rlinf train`` → 观察 ``env/success_once``。
-| **前置条件：** :doc:`安装 </rst_source/start/installation>` · 预训练的 π₀ 检查点（见 :doc:`pi0`）。
+| **前置条件：** :doc:`安装 </rst_source/start/installation>` · 预训练的 π₀ 或 π₀.₅ 检查点（见 :doc:`pi0`）。
 
 任务
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -131,6 +131,42 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
          rlinf train libero_spatial_dsrl_openpi
 
+   .. tab-item:: OpenPI π₀.₅（Reference）
+
+      **1. 安装环境**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      **2. 下载模型**
+
+      下载公开检查点及随附的归一化统计。配方使用 ``pi05_libero``，并设置 ``discrete_state_input=False``。
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir ./models/RLinf-Pi05-LIBERO-SFT
+
+      **3. 启动训练**
+
+      在 LIBERO Spatial Task0 上启动训练。同步运行器每十轮在八个有序初态上评估一次，并保存检查点。
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
+
+      :doc:`独立评估 </rst_source/evaluations/index>` 时，给 ``rlinf eval`` 传入 ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt``，其中 ``<step>`` 是保存检查点的轮次目录。
+
+      恢复训练时，通过 ``runner.resume_dir`` 指定已写完的轮次目录，并使用与存档相同的 actor 进程数。完整存档包含回放数据及各进程的查询调度状态。环境和采样随机数流不保证逐步重现。
+
+      .. dropdown:: 训练设置
+
+         每次查询执行十个动作，解码器运行四个 Euler 步。actor、critic、目标网络及温度参数使用 FP32。冻结的解码器沿用 OpenPI 精度。累计有效查询超过 500 后，每个新增有效查询对应五次更新。采集进程收到首次 actor 更新前使用高斯噪声。
+
+         保留 ``env.train.ignore_terminations=False``，并确保单回合步数可被动作块长度整除。该配方分别取 400 和 10。
+
 .. dropdown:: 进阶配置（可选）
 
    ``libero_spatial_dsrl_openpi.yaml`` 中主要的默认 DSRL、SAC 与环境超参数如下：
@@ -143,7 +179,7 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
             use_dsrl: True              # 启用 DSRL 模式
             dsrl_state_dim: 8           # 机器人本体感知维度
             dsrl_action_noise_dim: 32   # 每步噪声动作维度
-            dsrl_num_q_heads: 10        # 集成 Critic 中的 Q-head 数量
+            dsrl_num_q_heads: 10        # 集成 critic 中的 Q-head 数量
             dsrl_image_latent_dim: 64   # 图像编码器输出维度
             dsrl_state_latent_dim: 64   # 状态编码器输出维度
             dsrl_hidden_dims: [128, 128, 128]  # MLP 隐藏层维度
@@ -154,7 +190,7 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
         gamma: 0.999             # 折扣因子
         tau: 0.005               # 目标网络软更新系数
         update_epoch: 200        # 每次交互后的训练步数
-        train_actor_steps: 10    # Actor 训练延迟步数（先训练 Critic）
+        train_actor_steps: 10    # actor 训练延迟步数（先训练 critic）
         entropy_tuning:
           alpha_type: softplus
           initial_alpha: 1.0
@@ -173,6 +209,8 @@ DSRL 与 :doc:`pi0` 共用 OpenPI 环境与模型依赖。
 
 可视化与结果
 ----------------------------------------
+
+使用公开 π₀.₅ 检查点时，Reference 在 LIBERO Spatial Task 0 的同一组固定初态上，训练前和完成 2,215 次 SAC 更新后均取得 8/8。训练从第 1,415 次更新时保存的检查点恢复。
 
 运行 ``tensorboard --logdir ./logs --port 6006`` 查看 ``env/success_once`` 曲线，通过 ``env.eval.video_cfg.save_video=True`` 开启评测视频录制，完整指标和日志后端配置见 :doc:`训练指标 <../../reference/metrics>`。
 

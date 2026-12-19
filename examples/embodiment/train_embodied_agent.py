@@ -56,9 +56,9 @@ def main(cfg) -> None:
             raise ValueError(
                 "runner.use_training_pipeline=True is not supported for embodied_sac."
             )
-        from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+        from rlinf.workers.actor import get_sac_worker
 
-        actor_worker_cls = EmbodiedSACFSDPPolicy
+        actor_worker_cls = get_sac_worker(cfg)
     elif cfg.algorithm.loss_type == "rlt_ac":
         if use_training_pipeline:
             raise ValueError(

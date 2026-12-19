@@ -9462,3 +9462,1108 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
         nprocs=2,
         join=True,
     )
+
+
+def test_dsrl_reference_replay_excludes_inactive_queries_and_keeps_noise(
+    dsrl_cpu_worker,
+):
+    from rlinf.data.schema.embodied_types import Trajectory
+    from rlinf.data.storage.replay import TrajectoryReplayBuffer
+    from rlinf.data.storage.replay.env_buffer import EnvReplayBuffer
+
+    t, b, c = 4, 2, 10
+    terms = torch.zeros(t + 1, b, c, dtype=torch.bool)
+    truncs = torch.zeros_like(terms)
+    terms[2:, 0, 3:] = True  # env 0 succeeds during its second query
+    truncs[-1, 1, -1] = True  # env 1 times out after four queries
+    noise = torch.randn(t, b, 1, 32).expand(-1, -1, c, -1)
+    obs = {
+        "main_images": torch.zeros(t, b, 80, 80, 3, dtype=torch.uint8),
+        "states": torch.randn(t, b, 8),
+    }
+    trajectory = Trajectory(
+        rewards=-torch.ones(t, b, c),
+        actions=torch.zeros(t, b, c * 7),
+        prev_logprobs=torch.zeros(t, b),
+        terminations=terms,
+        truncations=truncs,
+        dones=terms | truncs,
+        curr_obs=obs,
+        next_obs=obs,
+        forward_inputs={"action": noise},
+    )
+    processed = dsrl_cpu_worker.model.prepare_sac_trajectories([trajectory])
+    assert [x.rewards.shape[0] for x in processed] == [2, 4]
+    assert processed[0].curr_obs["main_images"].shape == (2, 1, 64, 64, 3)
+    torch.testing.assert_close(processed[0].actions, noise[:2, :1, :1])
+    buffer = EnvReplayBuffer(
+        {
+            None: TrajectoryReplayBuffer(
+                cache_size=2, sample_window_size=2, auto_save=False
+            )
+        },
+        {None: 1.0},
+    )
+    buffer.add_trajectories(processed)
+    assert buffer.total_samples == 6
+    sample = buffer.sample(6)
+    assert sample["actions"].shape == (6, 1, 32)
+    assert sample["curr_obs"]["main_images"].shape == (6, 64, 64, 3)
+
+
+def _dsrl_query_budget_check(rank, world_size, rendezvous):
+    from rlinf.data.schema.embodied_types import Trajectory
+    from rlinf.data.storage.replay import TrajectoryReplayBuffer
+    from rlinf.data.storage.replay.env_buffer import EnvReplayBuffer
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
+
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=45),
+    )
+    try:
+        # Exercise the real budget planner and replay without starting Ray/FSDP.
+        worker = object.__new__(ReferenceSACFSDPPolicy)
+        worker.cfg = OmegaConf.create(
+            {
+                "algorithm": {
+                    "dsrl_utd": 5,
+                    "dsrl_warmup_transitions": 500,
+                    "train_actor_steps": 2,
+                    "replay_buffer": {"min_buffer_size": 1},
+                }
+            }
+        )
+        worker.device = torch.device("cpu")
+        worker._world_size = world_size
+        worker._pending_dsrl_queries = 0
+        worker.replay_buffer = EnvReplayBuffer(
+            {
+                None: TrajectoryReplayBuffer(
+                    cache_size=8, sample_window_size=8, auto_save=False
+                )
+            },
+            {None: 1.0},
+        )
+
+        def collect(length):
+            obs = {"states": torch.zeros(length, 1, 8)}
+            worker.replay_buffer.add_trajectories(
+                [
+                    Trajectory(
+                        rewards=-torch.ones(length, 1, 10),
+                        actions=torch.zeros(length, 1, 1, 32),
+                        curr_obs=obs,
+                        next_obs=obs,
+                    )
+                ]
+            )
+            worker._pending_dsrl_queries += length
+
+        collect(500 // world_size)
+        assert worker._training_plan() == (None, False)
+        assert worker._pending_dsrl_queries == 0
+        if rank == 0:
+            collect(1)
+        assert worker._training_plan() == (5, world_size == 1)
+        assert worker._pending_dsrl_queries == 0
+        collect(1)
+        assert worker._training_plan() == (5 * world_size, True)
+        assert worker._training_plan() == (None, True)
+
+        # A shard below the sampling gate retains pending queries on all ranks.
+        worker.cfg.algorithm.replay_buffer.min_buffer_size = 4
+        collect(1)
+        if world_size > 1:
+            assert worker._training_plan() == (None, False)
+            assert worker._pending_dsrl_queries == 1
+            if rank != 0:
+                collect(1)
+            assert worker._training_plan() == (
+                5 * (2 * world_size - 1),
+                True,
+            )
+        else:
+            assert worker._training_plan() == (5, True)
+        assert worker._pending_dsrl_queries == 0
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [1, 4])
+def test_dsrl_reference_global_query_budget(world_size, tmp_path):
+    import time
+
+    import torch.multiprocessing as mp
+
+    context = mp.spawn(
+        _dsrl_query_budget_check,
+        args=(world_size, (tmp_path / "rendezvous").as_uri()),
+        nprocs=world_size,
+        join=False,
+    )
+    deadline = time.monotonic() + 90
+    try:
+        while not context.join(timeout=1):
+            if time.monotonic() > deadline:
+                pytest.fail("DSRL CPU query-budget check timed out")
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+
+
+class _CPUFSDPBoundary(nn.Module):
+    """CPU substitute for the accelerator wrapper; execute the real policy."""
+
+    def __init__(self, policy):
+        super().__init__()
+        self.module = policy
+
+    def forward(self, *args, **kwargs):
+        return self.module(*args, **kwargs)
+
+    def clip_grad_norm_(self, max_norm):
+        return torch.nn.utils.clip_grad_norm_(self.parameters(), max_norm)
+
+    def prepare_sac_trajectories(self, trajectories):
+        return self.module.prepare_sac_trajectories(trajectories)
+
+    def prepare_sac_batch(self, batch):
+        return self.module.prepare_sac_batch(batch)
+
+    def sac_query_reward(self, rewards, terminations):
+        return self.module.sac_query_reward(rewards, terminations)
+
+    def select_sac_target_parameter(self, name):
+        return self.module.select_sac_target_parameter(name)
+
+    def after_sac_actor_update(self):
+        return self.module.after_sac_actor_update()
+
+
+def _dsrl_cpu_trajectory(steps, envs=1, end="timeout", position=9):
+    from rlinf.data.schema.embodied_types import Trajectory
+
+    terms = torch.zeros(steps + 1, envs, 10, dtype=torch.bool)
+    truncs = torch.zeros_like(terms)
+    if end == "success":
+        terms[-1, :, position:] = True
+    elif end == "timeout":
+        truncs[-1, :, -1] = True
+    obs = {
+        "main_images": torch.randint(
+            0, 256, (steps, envs, 64, 64, 3), dtype=torch.uint8
+        ),
+        "states": torch.randn(steps, envs, 8),
+    }
+    return Trajectory(
+        rewards=terms[1:].float() - 1,
+        actions=torch.zeros(steps, envs, 70),
+        terminations=terms,
+        truncations=truncs,
+        dones=terms | truncs,
+        curr_obs=obs,
+        next_obs=obs,
+        forward_inputs={
+            "action": torch.randn(steps, envs, 1, 32).expand(-1, -1, 10, -1)
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "model_kind,overrides,effective_orig_params,rejected",
+    [
+        pytest.param("reference", {}, None, False, id="supported"),
+        pytest.param(
+            "reference", {"use_orig_params": False}, None, False, id="normalized"
+        ),
+        pytest.param("reference", {"strategy": "fsdp2"}, None, True, id="fsdp2"),
+        pytest.param(
+            "reference", {"sharding_strategy": "full_shard"}, None, True, id="sharded"
+        ),
+        pytest.param("reference", {}, False, True, id="effective-false"),
+        pytest.param("compact", {"strategy": "fsdp2"}, None, False, id="compact"),
+        pytest.param(
+            "mlp",
+            {
+                "strategy": "fsdp2",
+                "sharding_strategy": "full_shard",
+                "use_orig_params": False,
+            },
+            None,
+            False,
+            id="other-sac",
+        ),
+    ],
+)
+def test_sac_reference_fsdp_config(
+    monkeypatch, model_kind, overrides, effective_orig_params, rejected
+):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_reference_dsrl_cfg
+    from rlinf.workers.actor import get_sac_worker
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="libero_spatial_dsrl_reference_openpi_pi05")
+    if model_kind == "mlp":
+        cfg.actor.model.model_type = "mlp"
+        del cfg.actor.model.openpi
+    else:
+        cfg.actor.model.openpi.dsrl_architecture = model_kind
+    cfg.actor.fsdp_config.update(overrides)
+    validate_fsdp_cfg(cfg.actor)
+    if effective_orig_params is not None:
+        # Exercise a caller that changes the effective config after normalization.
+        cfg.actor.fsdp_config.use_orig_params = effective_orig_params
+    before = OmegaConf.to_container(cfg)
+
+    if rejected:
+        with pytest.raises(ValueError) as error:
+            validate_reference_dsrl_cfg(cfg)
+        message = str(error.value)
+        assert (
+            "strategy='fsdp', sharding_strategy='no_shard', use_orig_params=True"
+            in message
+        )
+        fsdp_cfg = cfg.actor.fsdp_config
+        assert (
+            f"got strategy={fsdp_cfg.strategy!r}, "
+            f"sharding_strategy={fsdp_cfg.sharding_strategy!r}, "
+            f"use_orig_params={fsdp_cfg.use_orig_params!r}"
+        ) in message
+    else:
+        validate_reference_dsrl_cfg(cfg)
+        assert (get_sac_worker(cfg) is ReferenceSACFSDPPolicy) == (
+            model_kind == "reference"
+        )
+        if model_kind == "reference":
+            with pytest.raises(ValueError, match="synchronous"):
+                get_sac_worker(cfg, asynchronous=True)
+            assert cfg.actor.fsdp_config.use_orig_params is True
+    assert OmegaConf.to_container(cfg) == before
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        (["env.train.ignore_terminations=True"], "ignore_terminations"),
+        (["env.train.max_episode_steps=395"], "max_episode_steps"),
+    ],
+)
+def test_reference_requires_observable_episode_end(overrides, message):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_reference_dsrl_cfg
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(
+            config_name="libero_spatial_dsrl_reference_openpi_pi05", overrides=overrides
+        )
+
+    with pytest.raises(ValueError, match=message):
+        validate_reference_dsrl_cfg(cfg)
+
+
+@pytest.fixture
+def dsrl_cpu_worker(tmp_path, monkeypatch, request):
+    import copy
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        DSRLReferenceGaussianPolicy,
+        DSRLReferenceImageEncoder,
+        DSRLReferenceQEnsemble,
+        Pi0DSRLReference,
+    )
+    from rlinf.workers.actor import get_sac_worker
+
+    monkeypatch.setattr(
+        Worker,
+        "torch_platform",
+        SimpleNamespace(
+            synchronize=lambda: None,
+            empty_cache=lambda: None,
+            current_device=lambda: torch.device("cpu"),
+            is_available=lambda: False,
+            ipc_collect=lambda: None,
+        ),
+    )
+    monkeypatch.setattr(Worker, "torch_device_type", "cpu")
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(config_name="libero_spatial_dsrl_reference_openpi_pi05")
+    cfg.runner.logger.log_path = str(tmp_path)
+    cfg.actor.global_batch_size = 2
+    cfg.actor.micro_batch_size = 1
+    cfg.algorithm.replay_buffer.auto_save = False
+    cfg.algorithm.replay_buffer.cache_size = 32
+    cfg.algorithm.replay_buffer.sample_window_size = 32
+    architecture = getattr(request, "param", "reference")
+    cfg.actor.model.openpi.dsrl_architecture = architecture
+    old_threads = torch.get_num_threads()
+    old_precision = torch.get_float32_matmul_precision()
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "cpu-group").as_uri(),
+        rank=0,
+        world_size=1,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        # Keep the frozen decoder unallocated; SAC still uses Pi0DSRL.forward.
+        policy_cls = Pi0DSRLReference if architecture == "reference" else Pi0DSRL
+        with torch.device("meta"):
+            policy = policy_cls(
+                Pi0Config(pi05=True, action_horizon=10),
+                dsrl_cfg=Pi0DSRLConfig(
+                    architecture=architecture,
+                    image_latent_dim=50 if architecture == "reference" else 64,
+                ),
+            )
+        policy.requires_grad_(False)
+        if architecture == "reference":
+            policy.actor_image_encoder = DSRLReferenceImageEncoder()
+            policy.critic_image_encoder = DSRLReferenceImageEncoder()
+            policy.dsrl_action_noise_net = DSRLReferenceGaussianPolicy()
+            policy.q_head = DSRLReferenceQEnsemble()
+            policy.dsrl_updates = torch.zeros((), dtype=torch.long)
+        else:
+            from rlinf.models.embodiment.modules.compact_encoders import (
+                CompactMultiQHead,
+                CompactStateEncoder,
+                LightweightImageEncoder64,
+            )
+            from rlinf.models.embodiment.modules.gaussian_policy import GaussianPolicy
+
+            for name in ("actor_image_encoder", "critic_image_encoder"):
+                setattr(policy, name, LightweightImageEncoder64(1, 64, 64).bfloat16())
+            for name in ("actor_state_encoder", "critic_state_encoder"):
+                setattr(policy, name, CompactStateEncoder(8, 64).bfloat16())
+            policy.dsrl_action_noise_net = GaussianPolicy(
+                input_dim=128,
+                output_dim=32,
+                hidden_dims=(128, 128, 128),
+                low=None,
+                high=None,
+                action_horizon=10,
+            ).bfloat16()
+            policy.q_head = CompactMultiQHead(
+                state_dim=64,
+                image_dim=64,
+                action_dim=32,
+                hidden_dims=(128, 128, 128),
+                num_q_heads=10,
+                output_dim=1,
+            ).bfloat16()
+        worker = object.__new__(get_sac_worker(cfg))
+        worker.cfg = cfg
+        worker.device = torch.device("cpu")
+        worker.torch_dtype = (
+            torch.float32 if architecture == "reference" else torch.bfloat16
+        )
+        worker._rank, worker._world_size = 0, 1
+        worker._timer_metrics, worker._accelerator_type = {}, None
+        worker._logger = logging.getLogger("dsrl-cpu-test")
+        worker._rollout_geometry = RolloutGeometry(
+            EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
+        )
+        worker.use_dsrl = True
+        worker.enable_drq = False
+        worker._pending_dsrl_queries = worker.update_step = 0
+        worker.model = _CPUFSDPBoundary(policy)
+        worker.target_model = copy.deepcopy(worker.model).requires_grad_(False)
+        worker.target_model_initialized = True
+        worker.optimizer, worker.qf_optimizer = worker.build_optimizers(
+            worker.model,
+            cfg.actor.optim,
+            {"critic": ["critic_image_encoder", "critic_state_encoder", "q_head"]},
+            {"critic": cfg.actor.critic_optim},
+        )
+        worker.entropy_temp = EntropyTemperature(1.0, "exp", dtype=worker.torch_dtype)
+        worker.alpha_optimizer = torch.optim.Adam(
+            worker.entropy_temp.parameters(), lr=3e-4
+        )
+        worker.target_entropy = -16
+        worker.demo_buffer = None
+        worker.build_lr_schedulers()
+        worker.setup_sac_components()
+        if architecture == "compact":
+            worker._init_target_shadow()
+        yield worker
+    finally:
+        dist.destroy_process_group()
+        torch.set_num_threads(old_threads)
+        torch.set_float32_matmul_precision(old_precision)
+
+
+def _deliver_dsrl_trajectory(worker, trajectory):
+    import asyncio
+
+    class ChannelResult:
+        async def async_wait(self):
+            return trajectory
+
+    class Channel:
+        def get(self, *, async_op):
+            assert async_op
+            return ChannelResult()
+
+    asyncio.run(worker.recv_rollout_trajectories(Channel()))
+
+
+@pytest.mark.parametrize(
+    "end,position", [("success", 0), ("success", 4), ("success", 9), ("timeout", 9)]
+)
+def test_dsrl_reference_real_bellman_target(dsrl_cpu_worker, end, position):
+    worker = dsrl_cpu_worker
+    _deliver_dsrl_trajectory(
+        worker, _dsrl_cpu_trajectory(1, end=end, position=position)
+    )
+    batch = worker.replay_buffer.sample(2)
+    # Constant real Q heads make the analytic target independent of sampled noise.
+    for policy, value in [
+        (worker.model.module, 2.0),
+        (worker.target_model.module, 4.0),
+    ]:
+        with torch.no_grad():
+            for head in policy.q_head.q_heads:
+                head[-1].weight.zero_()
+                head[-1].bias.fill_(value)
+    loss, metrics = worker.forward_critic(batch)
+    expected_target = 0.0 if end == "success" else -1 + 0.999**10 * 4
+    torch.testing.assert_close(loss, torch.tensor((2 - expected_target) ** 2))
+    assert metrics["q_data"] == 2
+    loss.backward()
+    for head in worker.model.module.q_head.q_heads:
+        assert torch.isfinite(head[-1].bias.grad).all()
+    assert batch["terminations"].any().item() == (end == "success")
+
+
+def test_dsrl_reference_real_training_update_order_and_fp32(dsrl_cpu_worker):
+    from rlinf.models.embodiment.base_policy import ForwardType
+
+    worker = dsrl_cpu_worker
+    _deliver_dsrl_trajectory(worker, _dsrl_cpu_trajectory(25, envs=20))
+    assert worker.replay_buffer.total_samples == worker._pending_dsrl_queries == 500
+    assert worker.run_training() == {}
+    assert worker.update_step == worker._pending_dsrl_queries == 0
+    _deliver_dsrl_trajectory(worker, _dsrl_cpu_trajectory(1))
+    assert worker.replay_buffer.total_samples == 501
+    events, entropies, pixels = [], [], []
+    before_target = {}
+    after_critic = {}
+
+    def critic_before(optimizer, args, kwargs):
+        before_target.update(
+            {
+                n: p.detach().clone()
+                for n, p in worker.target_model.named_parameters()
+                if "critic_image_encoder" in n or "q_head" in n
+            }
+        )
+
+    def critic_after(optimizer, args, kwargs):
+        events.append("critic")
+        after_critic.update(
+            {
+                n: p.detach().clone()
+                for n, p in worker.model.named_parameters()
+                if n in before_target
+            }
+        )
+
+    def on_forward(module, args, kwargs, output):
+        kind = kwargs["forward_type"]
+        if kind == ForwardType.SAC and torch.is_grad_enabled():
+            for name, target in worker.target_model.named_parameters():
+                if name in before_target:
+                    expected = before_target[name] * 0.995 + after_critic[name] * 0.005
+                    torch.testing.assert_close(target, expected, atol=1e-7, rtol=1e-6)
+            events.append("actor_forward_after_ema")
+            entropies.append(-output[1].detach().mean())
+        if kwargs["obs"] is not None:
+            pixels.append((kind, kwargs["obs"]["dsrl_pixels"].data_ptr()))
+
+    def alpha_before(optimizer, args, kwargs):
+        assert worker.model.module.dsrl_updates.item() == worker.update_step
+        expected = worker.entropy_temp.compute_alpha().detach() * (
+            torch.stack(entropies[-2:]).mean() - worker.target_entropy
+        )
+        torch.testing.assert_close(worker.entropy_temp.base_alpha.grad, expected)
+        events.append("alpha")
+
+    worker.qf_optimizer.register_step_pre_hook(critic_before)
+    worker.qf_optimizer.register_step_post_hook(critic_after)
+    worker.model.register_forward_hook(on_forward, with_kwargs=True)
+    worker.optimizer.register_step_post_hook(lambda *args: events.append("actor_step"))
+    worker.alpha_optimizer.register_step_pre_hook(alpha_before)
+    metrics = worker.run_training()
+    assert worker.update_step == worker.model.module.dsrl_updates.item() == 5
+    assert worker._pending_dsrl_queries == 0
+    assert (
+        events
+        == [
+            "critic",
+            "actor_forward_after_ema",
+            "actor_forward_after_ema",
+            "actor_step",
+            "alpha",
+        ]
+        * 5
+    )
+    assert all(torch.isfinite(torch.tensor(value)) for value in metrics.values())
+    for optimizer in (worker.optimizer, worker.qf_optimizer, worker.alpha_optimizer):
+        assert optimizer.state
+        for param, state in optimizer.state.items():
+            assert param.dtype == torch.float32 and torch.isfinite(param).all()
+            assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.float32
+            assert state["step"].item() == 5
+    for name, param in worker.target_model.named_parameters():
+        if "critic_image_encoder" in name or "q_head" in name:
+            assert param.dtype == torch.float32
+    # Each micro-batch's critic observation is reused by actor and actor-Q.
+    for offset in range(0, len(pixels), 8):
+        assert pixels[offset + 1][1] == pixels[offset + 4][1] == pixels[offset + 5][1]
+        assert pixels[offset + 3][1] == pixels[offset + 6][1] == pixels[offset + 7][1]
+
+
+@pytest.mark.parametrize(
+    "end,query,position", [("success", 0, 0), ("success", 1, 9), ("timeout", 1, 9)]
+)
+def test_dsrl_reference_receive_cuts_first_done_inclusively(
+    dsrl_cpu_worker, end, query, position
+):
+    worker = dsrl_cpu_worker
+    trajectory = _dsrl_cpu_trajectory(4, end="none")
+    flags = trajectory.terminations if end == "success" else trajectory.truncations
+    flags[query + 1 :, :, position:] = True
+    trajectory.dones = trajectory.terminations | trajectory.truncations
+    trajectory.rewards[query + 1 :] = (
+        999  # Inactive collector padding must be discarded.
+    )
+    _deliver_dsrl_trajectory(worker, trajectory)
+    assert (
+        worker._pending_dsrl_queries == worker.replay_buffer.total_samples == query + 1
+    )
+    sample = worker.replay_buffer.sample(32)
+    assert (sample["rewards"] < 999).all()
+
+
+@pytest.mark.parametrize("dsrl_cpu_worker", ["compact"], indirect=True)
+def test_dsrl_compact_real_training_keeps_fixed_update_epoch(dsrl_cpu_worker):
+    from rlinf.models.embodiment.modules.gaussian_policy import GaussianPolicy
+
+    worker = dsrl_cpu_worker
+    OmegaConf.update(worker.cfg, "algorithm.update_epoch", 3, force_add=True)
+    assert isinstance(worker.model.module.dsrl_action_noise_net, GaussianPolicy)
+    trajectory = _dsrl_cpu_trajectory(1)
+    trajectory.actions = trajectory.forward_inputs["action"][:, :, 0].contiguous()
+    _deliver_dsrl_trajectory(worker, trajectory)
+    assert (
+        worker.replay_buffer.total_samples == 1
+    )  # Below the reference warmup threshold.
+    metrics = worker.run_training()
+    assert worker.update_step == 3
+    assert all(torch.isfinite(torch.tensor(value)) for value in metrics.values())
+
+
+@pytest.mark.parametrize("color_jitter", [False, True])
+def test_dsrl_reference_batch_hook_preserves_pixels_and_rng(
+    dsrl_cpu_worker, color_jitter
+):
+    import dataclasses
+
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        augment_pixels,
+        prepare_pixels,
+    )
+
+    model = dsrl_cpu_worker.model
+    model.module.dsrl_cfg = dataclasses.replace(
+        model.module.dsrl_cfg, color_jitter=color_jitter
+    )
+    batch = {
+        key: {
+            "main_images": torch.randint(0, 256, (2, 80, 80, 3), dtype=torch.uint8),
+            "states": torch.randn(2, 8),
+        }
+        for key in ("curr_obs", "next_obs")
+    }
+    rng = torch.get_rng_state()
+    expected = {
+        key: augment_pixels(
+            prepare_pixels(batch[key]["main_images"]), color_jitter=color_jitter
+        )
+        for key in ("curr_obs", "next_obs")
+    }
+    expected_rng = torch.get_rng_state()
+    torch.set_rng_state(rng)
+    result, augmentation_handled = model.prepare_sac_batch(batch)
+    assert result is batch and augmentation_handled
+    for key in expected:
+        assert torch.equal(result[key]["dsrl_pixels"], expected[key])
+    assert torch.equal(torch.get_rng_state(), expected_rng)
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["cpu", "fsdp1-no-shard"])
+def test_dsrl_reference_target_hook_selects_every_critic_parameter(
+    dsrl_cpu_worker, wrapped
+):
+    from torch.distributed.fsdp import FullyShardedDataParallel, ShardingStrategy
+
+    worker = dsrl_cpu_worker
+    if wrapped:
+        for model in (worker.model.module, worker.target_model.module):
+            for name in ("critic_image_encoder", "q_head"):
+                setattr(
+                    model,
+                    name,
+                    FullyShardedDataParallel(
+                        getattr(model, name),
+                        device_id=torch.device("cpu"),
+                        sharding_strategy=ShardingStrategy.NO_SHARD,
+                        use_orig_params=True,
+                    ),
+                )
+    expected_ids = {
+        id(parameter)
+        for module in (
+            worker.model.module.critic_image_encoder,
+            worker.model.module.q_head,
+        )
+        for parameter in module.parameters()
+    }
+    actual = {
+        name: parameter
+        for name, parameter in worker.model.named_parameters()
+        if worker.model.select_sac_target_parameter(name)
+    }
+    assert actual and {id(parameter) for parameter in actual.values()} == expected_ids
+    if wrapped:
+        assert all("_fsdp_wrapped_module" in name for name in actual)
+    before = {
+        name: parameter.detach().clone()
+        for name, parameter in worker.target_model.named_parameters()
+        if parameter.device.type != "meta"
+    }
+    with torch.no_grad():
+        for parameter in actual.values():
+            parameter.add_(1)
+    online = dict(worker.model.named_parameters())
+    worker.soft_update_target_model(tau=0.125)
+    for name, parameter in worker.target_model.named_parameters():
+        if name in before:
+            expected = before[name].clone()
+            if name in actual:
+                expected.mul_(0.875).add_(online[name], alpha=0.125)
+            torch.testing.assert_close(parameter, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dsrl_cpu_worker", ["compact"], indirect=True)
+def test_dsrl_compact_hooks_preserve_batch_state_and_rng(dsrl_cpu_worker):
+    worker = dsrl_cpu_worker
+    trajectories = [_dsrl_cpu_trajectory(1)]
+    batch = {"curr_obs": {"main_images": torch.zeros(2, 64, 64, 3, dtype=torch.uint8)}}
+    before_rng = torch.get_rng_state()
+    before_keys = tuple(worker.model.state_dict())
+    assert worker.model.prepare_sac_trajectories(trajectories) is trajectories
+    result, handled = worker.model.prepare_sac_batch(batch)
+    assert result is batch and not handled
+    assert all(
+        worker.model.select_sac_target_parameter(name) is None
+        for name, _ in worker.model.named_parameters()
+    )
+    worker.model.after_sac_actor_update()
+    assert tuple(worker.model.state_dict()) == before_keys
+    assert torch.equal(torch.get_rng_state(), before_rng)
+
+
+def _dsrl_reference_policy():
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        DSRLReferenceGaussianPolicy,
+        DSRLReferenceImageEncoder,
+        DSRLReferenceQEnsemble,
+        Pi0DSRLReference,
+    )
+
+    # Preserve the production module tree and wrapping names. SAC never executes
+    # the frozen decoder. One scalar per frozen weight keeps this test CPU-sized.
+    with torch.device("meta"):
+        model = Pi0DSRLReference(
+            Pi0Config(pi05=True, action_horizon=10),
+            dsrl_cfg=Pi0DSRLConfig(architecture="reference", image_latent_dim=50),
+        )
+    for name, value in list(model.named_parameters(remove_duplicate=False)):
+        owner, _, key = name.rpartition(".")
+        setattr(
+            model.get_submodule(owner),
+            key,
+            torch.nn.Parameter(torch.zeros(1, dtype=value.dtype), requires_grad=False),
+        )
+    for name, value in list(model.named_buffers()):
+        owner, _, key = name.rpartition(".")
+        setattr(model.get_submodule(owner), key, torch.zeros(1, dtype=value.dtype))
+    model.dsrl_updates = torch.zeros((), dtype=torch.long)
+    model.actor_image_encoder = DSRLReferenceImageEncoder()
+    model.critic_image_encoder = DSRLReferenceImageEncoder()
+    model.dsrl_action_noise_net = DSRLReferenceGaussianPolicy()
+    model.q_head = DSRLReferenceQEnsemble()
+    model._mark_fsdp_wrap_names()
+    return model
+
+
+def _dsrl_cpu_fsdp(**kwargs):
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    # Production requests a local accelerator and GPU state broadcast. Both CPU
+    # ranks start from the same seed. Retain every other strategy option.
+    kwargs.update(device_id=torch.device("cpu"), sync_module_states=False)
+    return FSDP(**kwargs)
+
+
+def _dsrl_fsdp_worker(cfg, policy, target):
+    from rlinf.data.schema.embodied_trajectory import RolloutGeometry
+    from rlinf.envs.layout import EnvLayout
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+    from rlinf.workers.actor.fsdp_reference_sac_policy_worker import (
+        ReferenceSACFSDPPolicy,
+    )
+
+    w = object.__new__(ReferenceSACFSDPPolicy)
+    w.cfg, w.model, w.target_model = cfg, policy, target
+    w._rollout_geometry = RolloutGeometry(
+        EnvLayout(cfg.env.train, 1, "env.train"), 1, 10, 1
+    )
+    w.use_dsrl = w.target_model_initialized = True
+    w.device, w.torch_dtype = torch.device("cpu"), torch.float32
+    w.critic_subsample_size = 0
+    w.target_update_type = "all"
+    w.entropy_temp = EntropyTemperature(1.0, "exp", dtype=torch.float32)
+    w.optimizer, w.qf_optimizer = w.build_optimizers(
+        policy,
+        cfg.actor.optim,
+        {"critic": ["critic_image_encoder", "critic_state_encoder", "q_head"]},
+        {"critic": cfg.actor.critic_optim},
+    )
+    return w
+
+
+def _check_distributed_reference(rank, world_size, rendezvous, config_dir):
+    import inspect
+    from pathlib import Path
+    from unittest.mock import patch
+
+    from hydra import compose, initialize_config_dir
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+    from rlinf.workers.actor.fsdp_sac_policy_worker import EmbodiedSACFSDPPolicy
+
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["EMBODIED_PATH"] = str(Path(config_dir).parent)
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        with initialize_config_dir(version_base="1.1", config_dir=config_dir):
+            cfg = compose(config_name="libero_spatial_dsrl_reference_openpi_pi05")
+        validate_fsdp_cfg(cfg.actor)
+        torch.manual_seed(29)
+        raw = _dsrl_reference_policy()
+        mesh = init_device_mesh("cpu", (world_size,))
+        strategy = FSDPStrategy(cfg.actor, world_size)
+        with patch(
+            "rlinf.hybrid_engines.fsdp.strategy.fsdp.FSDP", side_effect=_dsrl_cpu_fsdp
+        ):
+            live = _dsrl_fsdp_worker(
+                cfg,
+                strategy.wrap_model(copy.deepcopy(raw), mesh),
+                strategy.wrap_model(copy.deepcopy(raw).requires_grad_(False), mesh),
+            )
+        oracle = _dsrl_fsdp_worker(cfg, raw, copy.deepcopy(raw).requires_grad_(False))
+        for name in (
+            "actor_image_encoder",
+            "critic_image_encoder",
+            "dsrl_action_noise_net",
+            "q_head",
+        ):
+            assert isinstance(getattr(live.model.module, name), FSDP)
+        torch.manual_seed(103 + rank)
+        obs = {
+            "main_images": torch.randint(256, (2, 64, 64, 3), dtype=torch.uint8),
+            "states": torch.randn(2, 8),
+        }
+        batch = {
+            "curr_obs": obs,
+            "next_obs": obs.copy(),
+            "actions": torch.randn(2, 1, 32),
+            "rewards": -torch.ones(2, 10),
+            "terminations": torch.zeros(2, 10, dtype=torch.bool),
+        }
+        batch["terminations"][0, 4] = True
+        batch, _ = raw.prepare_sac_batch(batch)
+        for step in range(3):
+            for phase, optimizer_name in (
+                ("forward_critic", "qf_optimizer"),
+                ("forward_actor", "optimizer"),
+            ):
+                seed = torch.get_rng_state()
+                for worker in (oracle, live):
+                    torch.set_rng_state(seed)
+                    opt = getattr(worker, optimizer_name)
+                    opt.zero_grad()
+                    losses = []
+                    for _ in range(2):
+                        loss, *_ = inspect.unwrap(
+                            getattr(EmbodiedSACFSDPPolicy, phase)
+                        )(worker, batch)
+                        (loss / 2).backward()
+                        if worker is oracle:
+                            # NO_SHARD reduces the accumulated gradient after each
+                            # backward. Match the order of FP32 additions.
+                            for p in opt.param_groups[0]["params"]:
+                                assert p.grad is not None
+                                dist.all_reduce(p.grad)
+                                p.grad.div_(world_size)
+                        losses.append(loss.detach())
+                    loss = torch.stack(losses)
+                    if worker is oracle:
+                        reference_loss = loss.detach()
+                        next_rng = torch.get_rng_state()
+                    else:
+                        torch.testing.assert_close(loss.detach(), reference_loss)
+                        assert torch.equal(torch.get_rng_state(), next_rng)
+                actual = getattr(live, optimizer_name)
+                expected = getattr(oracle, optimizer_name)
+                grad_error = 0.0
+                for a, b in zip(
+                    actual.param_groups[0]["params"],
+                    expected.param_groups[0]["params"],
+                    strict=True,
+                ):
+                    assert a.grad is not None
+                    grad_error = max(grad_error, (a.grad - b.grad).abs().max().item())
+                assert grad_error < 2e-5
+                actual.step()
+                expected.step()
+                replicated = []
+                for a, b in zip(
+                    actual.param_groups[0]["params"],
+                    expected.param_groups[0]["params"],
+                    strict=True,
+                ):
+                    torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-5)
+                    replicated.extend((a.detach().flatten(), a.grad.flatten()))
+                    for key in ("exp_avg", "exp_avg_sq", "step"):
+                        torch.testing.assert_close(
+                            actual.state[a][key],
+                            expected.state[b][key],
+                            atol=2e-6,
+                            rtol=1e-5,
+                        )
+                        replicated.append(actual.state[a][key].flatten())
+                actual_state = torch.cat(replicated)
+                rank_zero = actual_state.clone()
+                dist.broadcast(rank_zero, src=0)
+                assert torch.equal(actual_state, rank_zero)
+                if phase == "forward_critic":
+                    for worker in (oracle, live):
+                        worker.soft_update_target_model()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_reference_fsdp_actor_and_critic_match_reduced_gradients(tmp_path, world_size):
+    from pathlib import Path
+
+    import torch.multiprocessing as mp
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    mp.spawn(
+        _check_distributed_reference,
+        args=(world_size, (tmp_path / "gloo").as_uri(), str(config_dir)),
+        nprocs=world_size,
+    )
+
+
+def test_reference_query_schedule_checkpoint(dsrl_cpu_worker, tmp_path, monkeypatch):
+    from torch.distributed.device_mesh import init_device_mesh
+
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp import FSDPStrategy
+
+    cfg = dsrl_cpu_worker.cfg
+    cfg.algorithm.replay_buffer.min_buffer_size = 32
+    validate_fsdp_cfg(cfg.actor)
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr("rlinf.hybrid_engines.fsdp.strategy.fsdp.FSDP", _dsrl_cpu_fsdp)
+    mesh = init_device_mesh("cpu", (1,))
+    strategy = FSDPStrategy(cfg.actor, 1)
+
+    def new_learner():
+        policy = _dsrl_reference_policy()
+        online = strategy.wrap_model(policy, mesh)
+        target = strategy.wrap_model(
+            _dsrl_reference_policy().requires_grad_(False), mesh
+        )
+        learner = _dsrl_fsdp_worker(cfg, online, target)
+        learner._strategy = strategy
+        learner._rank, learner._world_size = 0, 1
+        learner._logger = logging.getLogger("reference-checkpoint")
+        learner._accelerator_type, learner._timer_metrics = None, {}
+        learner.is_weight_offloaded = learner.is_optimizer_offloaded = False
+        learner.enable_drq = False
+        learner.update_step = learner._pending_dsrl_queries = 0
+        learner.demo_buffer = None
+        learner.target_entropy = -16
+        learner.alpha_optimizer = torch.optim.Adam(
+            learner.entropy_temp.parameters(), lr=3e-4
+        )
+        learner.build_lr_schedulers()
+        learner.setup_sac_components()
+        learner.soft_update_target_model(tau=1.0)
+        return learner
+
+    learner = new_learner()
+    trajectory = _dsrl_cpu_trajectory(40, envs=8)
+    for _ in range(2):
+        _deliver_dsrl_trajectory(learner, trajectory)
+        assert learner._training_plan() == (None, False)
+    assert learner.replay_buffer.total_samples == 640
+    assert learner._pending_dsrl_queries == 320
+    # Exercise nonempty Adam state for the storage round trip. Bypass only the
+    # sampling gate in this fixture; the real scheduler is tested independently.
+    learner.gradient_accumulation = 2
+    learner.buffer_dataloader_iter = iter([learner.replay_buffer.sample(2)])
+    learner.update_one_epoch()
+    learner.update_step += 1
+    ckpt = tmp_path / "global_step_2" / "actor"
+    learner.save_checkpoint(str(ckpt), 2)
+    resumed = new_learner()
+    resumed.load_checkpoint(str(ckpt))
+    assert resumed._pending_dsrl_queries == 320
+    assert resumed.replay_buffer.total_samples == 640
+    assert resumed.update_step == learner.update_step == 1
+    assert resumed.model.dsrl_updates.item() == learner.model.dsrl_updates.item() == 1
+    for name in (
+        "model",
+        "target_model",
+        "entropy_temp",
+        "optimizer",
+        "qf_optimizer",
+        "alpha_optimizer",
+        "lr_scheduler",
+        "qf_lr_scheduler",
+        "alpha_lr_scheduler",
+    ):
+        torch.testing.assert_close(
+            getattr(resumed, name).state_dict(),
+            getattr(learner, name).state_dict(),
+            rtol=0,
+            atol=0,
+        )
+    saved = torch.load(
+        ckpt / "model_state_dict/full_weights.pt", weights_only=True, map_location="cpu"
+    )
+    rollout = _dsrl_reference_policy()
+    rollout.load_state_dict(saved, strict=True)
+    assert rollout.dsrl_updates.item() == 1
+    for _ in range(2):
+        for branch in (learner, resumed):
+            _deliver_dsrl_trajectory(branch, trajectory)
+        plans = [branch._training_plan() for branch in (learner, resumed)]
+        assert plans[0] == plans[1]
+    assert plans == [(4800, True), (4800, True)]
+    schedule_dir = ckpt / "sac_components/query_schedule"
+    rank_state = schedule_dir / "rank_0.pt"
+    saved = torch.load(rank_state, weights_only=True)
+    rank_state.rename(schedule_dir / "withheld")
+    resumed._pending_dsrl_queries, resumed.update_step = 91, 7
+    with pytest.raises(FileNotFoundError):
+        resumed.load_checkpoint(str(ckpt))
+    schedule_dir.rename(ckpt / "omitted-schedule")
+    with pytest.raises(FileNotFoundError):
+        resumed.load_checkpoint(str(ckpt))
+    schedule_dir.mkdir()
+    for key in saved:
+        torch.save({k: v for k, v in saved.items() if k != key}, rank_state)
+        with pytest.raises(KeyError, match=key):
+            resumed.load_checkpoint(str(ckpt))
+    torch.save({**saved, "world_size": 2}, rank_state)
+    with pytest.raises(ValueError, match="world size"):
+        resumed.load_checkpoint(str(ckpt))
+    assert (resumed._pending_dsrl_queries, resumed.update_step) == (91, 7)
+    assert resumed.model.dsrl_updates.item() == 1
+
+
+@pytest.mark.parametrize(
+    "width,first,termination", [(7, 0, True), (16, 2, False), (32, None, False)]
+)
+def test_reference_nested_trajectory_width_and_boundaries(
+    dsrl_cpu_worker, width, first, termination
+):
+    import dataclasses
+
+    policy = dsrl_cpu_worker.model.module
+    policy.dsrl_cfg = dataclasses.replace(policy.dsrl_cfg, action_noise_dim=width)
+    trajectory = _dsrl_cpu_trajectory(3, end="open")
+    nested = torch.arange(3).reshape(3, 1, 1)
+    trajectory.trajectory_infos = {"sensor": {"capture": {"frame": nested}}}
+    trajectory.curr_obs["aux"] = {"sensor": nested}
+    trajectory.next_obs["aux"] = {"sensor": nested}
+    trajectory.forward_inputs["aux"] = {"sensor": nested}
+    noise = torch.randn(3, 1, 1, width)
+    trajectory.forward_inputs["action"] = noise.expand(-1, -1, 10, -1)
+    if first is not None:
+        flags = trajectory.terminations if termination else trajectory.truncations
+        flags[first + 1, :, -1] = True
+        trajectory.dones = trajectory.terminations | trajectory.truncations
+    kept = 3 if first is None else first + 1
+    (episode,) = policy.prepare_sac_trajectories([trajectory])
+    assert torch.equal(
+        episode.trajectory_infos["sensor"]["capture"]["frame"], nested[:kept]
+    )
+    assert torch.equal(episode.actions, noise[:kept])
+    assert torch.equal(episode.terminations, trajectory.terminations[1 : kept + 1])
+    assert torch.equal(episode.truncations, trajectory.truncations[1 : kept + 1])
+    assert trajectory.trajectory_infos["sensor"]["capture"]["frame"].shape[0] == 3
+    assert policy.prepare_sac_trajectories([]) == []
+    trajectory.forward_inputs["action"] = torch.zeros(3, 1, 10, width + 1)
+    with pytest.raises(ValueError, match=rf"T,B,H,{width}"):
+        policy.prepare_sac_trajectories([trajectory])

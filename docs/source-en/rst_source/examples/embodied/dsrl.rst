@@ -8,7 +8,7 @@ DSRL
    DSRL steers a frozen diffusion policy in noise space.
 
 Train a pre-trained **Pi0 diffusion policy** with **DSRL (Diffusion Steering via Reinforcement Learning)** in RLinf.
-DSRL steers a frozen Pi0 policy by training a lightweight SAC agent in the latent noise space, achieving RL fine-tuning with minimal trainable parameters (~500K).
+DSRL steers a frozen Pi0 policy by training a lightweight SAC agent in the latent noise space, achieving RL fine-tuning with ~500K trainable parameters in the compact variant.
 
 Paper: `Steering Your Diffusion Policy with Latent Space Reinforcement Learning <https://arxiv.org/abs/2506.15799>`_ (CoRL 2025, Wagenmaker et al.)
 
@@ -24,7 +24,7 @@ The key idea is:
 Overview
 --------
 
-Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params) in latent noise space.
+DSRL trains a SAC agent to choose the initial noise for a frozen diffusion policy.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -37,7 +37,7 @@ Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params
    .. grid-item-card:: Models
       :text-align: center
 
-      π₀ (frozen)
+      π₀ (Compact), π₀.₅ (Reference)
 
    .. grid-item-card:: Environments / Data
       :text-align: center
@@ -47,10 +47,10 @@ Steer a frozen π₀ diffusion policy with a lightweight SAC agent (~500K params
    .. grid-item-card:: Training
       :text-align: center
 
-      ~500K trainable params
+      ~2.56M trainable parameters (Reference)
 
 | **You'll do:** install (same as π₀) → run ``rlinf train`` → watch ``env/success_once``.
-| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a pretrained π₀ checkpoint (see :doc:`pi0`).
+| **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a pretrained π₀ or π₀.₅ checkpoint (see :doc:`pi0`).
 
 Tasks
 ~~~~~
@@ -132,6 +132,42 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
          rlinf train libero_spatial_dsrl_openpi
 
+   .. tab-item:: OpenPI π₀.₅ (Reference)
+
+      **1. Install**
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+
+      **2. Download**
+
+      Download the public checkpoint and its bundled normalization statistics. The recipe uses ``pi05_libero`` with ``discrete_state_input=False``.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Pi05-LIBERO-SFT --revision 45ccfcc4e28634f1576ebf78cab0fbe2fd82432d --local-dir ./models/RLinf-Pi05-LIBERO-SFT
+
+      **3. Launch**
+
+      Train on LIBERO Spatial Task0. The synchronous runner evaluates on eight ordered initial states and saves a checkpoint every ten rounds.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_dsrl_reference_openpi_pi05 -- actor.model.model_path="$PWD/models/RLinf-Pi05-LIBERO-SFT"
+
+      For :doc:`standalone evaluation </rst_source/evaluations/index>`, pass ``runner.ckpt_path=<step>/actor/model_state_dict/full_weights.pt`` to ``rlinf eval``, where ``<step>`` is the saved step directory.
+
+      To resume, pass ``runner.resume_dir`` pointing to a completed step directory and use the original number of actor ranks. A full training checkpoint includes the replay and each rank’s query schedule. Environment and sampling RNG streams are outside the resume guarantee.
+
+      .. dropdown:: Training settings
+
+         The policy executes ten actions per query and runs four Euler steps. The actor, critic, target and temperature use FP32. The frozen decoder retains its OpenPI precision. After more than 500 valid queries, the learner runs five updates per newly collected query. The rollout uses Gaussian noise until it receives the first actor update.
+
+         Keep ``env.train.ignore_terminations=False`` and choose an episode length divisible by the action chunk (400 and 10 in this recipe).
+
 .. dropdown:: Advanced configuration (optional)
 
    Key default DSRL, SAC, and environment hyperparameters in ``libero_spatial_dsrl_openpi.yaml``:
@@ -174,6 +210,8 @@ DSRL shares the OpenPI environment and model dependencies with :doc:`pi0`.
 
 Visualization and Results
 -------------------------
+
+With the public π₀.₅ checkpoint, Reference scored 8/8 on the same fixed LIBERO Spatial Task 0 starts before training and after 2,215 SAC updates. Training resumed from the checkpoint at update 1,415.
 
 Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, enable rollout video recording with ``env.eval.video_cfg.save_video=True``, and see :doc:`Training metrics <../../reference/metrics>` for all logged metrics and logger backends.
 

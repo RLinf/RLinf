@@ -11085,3 +11085,295 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+def test_dsrl_reference_network_size_and_saturated_log_probability():
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        DSRLReferenceGaussianPolicy,
+        DSRLReferenceImageEncoder,
+        DSRLReferenceQEnsemble,
+    )
+
+    actor_encoder, critic_encoder = (
+        DSRLReferenceImageEncoder(),
+        DSRLReferenceImageEncoder(),
+    )
+    actor, critic = DSRLReferenceGaussianPolicy(), DSRLReferenceQEnsemble()
+    assert (
+        sum(
+            p.numel()
+            for m in (actor_encoder, critic_encoder, actor, critic)
+            for p in m.parameters()
+        )
+        == 2562102
+    )
+    pixels = torch.randint(0, 256, (2, 3, 64, 64), dtype=torch.uint8)
+    states = torch.randn(2, 8)
+    features = torch.cat([actor_encoder(pixels), states], -1)
+    # Force tanh saturation: stable log-Jacobian must still backpropagate.
+    epsilon = torch.full((2, 32), 20.0)
+    actions, logp = actor.sample(features, epsilon=epsilon)
+    assert torch.isfinite(logp).all()
+    assert torch.equal(actions, actions[:, :1].expand_as(actions))
+    q = critic(states, critic_encoder(pixels), actions[:, 0])
+    assert q.shape == (2, 10)
+    (logp.mean() - q.mean()).backward()
+    assert all(
+        p.grad is not None and torch.isfinite(p.grad).all() for p in actor.parameters()
+    )
+
+
+def test_dsrl_reference_resize_crop_and_query_rewards():
+    from PIL import Image
+
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        augment_pixels,
+        prepare_pixels,
+        query_reward,
+    )
+
+    images = torch.randint(0, 256, (2, 80, 80, 3), dtype=torch.uint8)
+    resized = prepare_pixels(images)
+    expected = np.asarray(Image.fromarray(images[0].numpy()).resize((64, 64)))
+    np.testing.assert_array_equal(resized[0].permute(1, 2, 0).numpy(), expected)
+    assert torch.equal(
+        augment_pixels(resized, color_jitter=False, offsets=[[4, 4], [4, 4]]), resized
+    )
+    terms = torch.tensor([[False, True, False], [False, False, False]])
+    rewards = query_reward(terms)
+    torch.testing.assert_close(rewards, torch.tensor([[0.0], [-1.0]]))
+
+
+@pytest.mark.parametrize("public", [False, True], ids=["sft600", "public"])
+def test_dsrl_reference_rollout_checkpoint_profile(public, tmp_path):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_only_eval_rollout_model
+    from rlinf.models.embodiment.openpi import get_model
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(
+            config_name="libero_spatial_dsrl_reference_openpi_pi05",
+            overrides=[f"actor.model.model_path={tmp_path}"]
+            + (
+                []
+                if public
+                else [
+                    "actor.model.openpi.discrete_state_input=true",
+                    f"actor.model.openpi_data.norm_stats_path={tmp_path}/private/norm_stats.json",
+                ]
+            ),
+        )
+    model = cfg.rollout.model
+    validate_only_eval_rollout_model(model)
+    assert model == cfg.actor.model
+    assert model.openpi.dsrl_architecture == "reference"
+    assert model.openpi.config_name == "pi05_libero"
+    assert model.openpi.discrete_state_input is (not public)
+    if public:
+        assert model.openpi_data.norm_stats_path == str(
+            tmp_path / "physical-intelligence/libero/norm_stats.json"
+        )
+    else:
+        assert model.openpi_data.norm_stats_path == str(
+            tmp_path / "private/norm_stats.json"
+        )
+    # Global FP16 would cast the trainable Reference convolutions to half.
+    torch.save({}, tmp_path / "full_weights.pt")
+    with pytest.raises(ValueError, match="FP32 trainable heads"):
+        get_model(model, torch_dtype=torch.float16)
+
+
+def test_dsrl_reference_opt_in_preserves_existing_config(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRLConfig
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        old = compose(config_name="libero_spatial_dsrl_openpi_pi05")
+        new = compose(config_name="libero_spatial_dsrl_reference_openpi_pi05")
+    assert Pi0DSRLConfig().architecture == "compact"
+    assert old.actor.model.openpi.get("dsrl_architecture", "compact") == "compact"
+    assert new.actor.model.openpi.dsrl_architecture == "reference"
+    assert new.actor.model.openpi.dsrl_image_latent_dim == 50
+    assert new.algorithm.entropy_tuning.alpha_type == "exp"
+    assert new.actor.fsdp_config.mixed_precision.param_dtype is None
+
+
+@pytest.mark.parametrize("architecture", ["compact", "reference"])
+def test_dsrl_fsdp_wrap_policy_resolves_selected_architecture(architecture):
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import Pi0DSRLReference
+
+    precision = torch.get_float32_matmul_precision()
+    try:
+        # Real complete module hierarchy, without allocating the 3B backbone.
+        policy_cls = Pi0DSRLReference if architecture == "reference" else Pi0DSRL
+        with torch.device("meta"):
+            model = policy_cls(
+                Pi0Config(pi05=True, action_horizon=10),
+                dsrl_cfg=Pi0DSRLConfig(
+                    architecture=architecture,
+                    image_latent_dim=50 if architecture == "reference" else 64,
+                ),
+            )
+        policy = get_fsdp_wrap_policy(
+            model,
+            config=OmegaConf.create({"use_orig_params": True}),
+            model_type="openpi",
+        )
+        actual_classes = {type(module).__name__ for module in model.modules()}
+        assert set(model._no_split_modules) <= actual_classes
+        for child in (
+            model.actor_image_encoder,
+            model.critic_image_encoder,
+            model.dsrl_action_noise_net,
+            model.q_head,
+        ):
+            assert policy(
+                module=child,
+                recurse=False,
+                nonwrapped_numel=sum(p.numel() for p in child.parameters()),
+            )
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+
+def test_dsrl_reference_trainable_precision_and_alpha_update():
+    from rlinf.models.embodiment.modules.entropy_tunning import EntropyTemperature
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import Pi0DSRLReference
+
+    precision = torch.get_float32_matmul_precision()
+    try:
+        with torch.device("meta"):
+            model = Pi0DSRLReference(
+                Pi0Config(pi05=True, action_horizon=10),
+                dsrl_cfg=Pi0DSRLConfig(architecture="reference", image_latent_dim=50),
+            )
+        for module in (
+            model.actor_image_encoder,
+            model.critic_image_encoder,
+            model.dsrl_action_noise_net,
+            model.q_head,
+        ):
+            assert all(p.dtype == torch.float32 for p in module.parameters())
+        # The reference worker explicitly requests FP32 from the shared module.
+        temperature = EntropyTemperature(1.0, "exp", dtype=torch.float32)
+        optimizer = torch.optim.Adam(temperature.parameters(), lr=3e-4)
+        initial = temperature.base_alpha.detach().clone()
+        optimizer.zero_grad()
+        (temperature.compute_alpha() * (21.84 - (-16.0))).backward()
+        optimizer.step()
+        assert temperature.base_alpha < initial
+        state = optimizer.state[temperature.base_alpha]
+        assert state["exp_avg"].dtype == state["exp_avg_sq"].dtype == torch.float32
+        # Other SAC callers retain the dtype they requested.
+        other = EntropyTemperature(1.0, "softplus", dtype=torch.bfloat16)
+        assert other.base_alpha.dtype == torch.bfloat16
+    finally:
+        torch.set_float32_matmul_precision(precision)
+
+
+def test_sac_hook_defaults_resolve_for_existing_policy_classes():
+    from rlinf.models.embodiment.cnn_policy.cnn_policy import CNNPolicy
+    from rlinf.models.embodiment.flow_policy.flow_policy import (
+        FlowPolicy,
+        FlowStatePolicy,
+    )
+    from rlinf.models.embodiment.mlp_policy.iql_mlp_policy import IQLMLPPolicy
+    from rlinf.models.embodiment.mlp_policy.mlp_policy import MLPPolicy
+    from rlinf.models.embodiment.mlp_policy.rlt_mlp_policy import RLTMLPPolicy
+    from rlinf.models.embodiment.mlp_policy.rlt_td3_mlp_policy import RLTTD3MLPPolicy
+
+    for policy_type in (
+        MLPPolicy,
+        CNNPolicy,
+        FlowPolicy,
+        FlowStatePolicy,
+        PrefixPolicy,
+        RLTMLPPolicy,
+        RLTTD3MLPPolicy,
+        IQLMLPPolicy,
+    ):
+        for name in (
+            "prepare_sac_trajectories",
+            "prepare_sac_batch",
+            "sac_query_reward",
+            "select_sac_target_parameter",
+            "after_sac_actor_update",
+        ):
+            assert getattr(policy_type, name) is getattr(BasePolicy, name)
+    policy = MLPPolicy(4, 2, 1, add_value_head=False, add_q_head=True)
+    trajectories, batch = [], {"curr_obs": {"states": torch.ones(2, 4)}}
+    state = {name: value.clone() for name, value in policy.state_dict().items()}
+    rng = torch.get_rng_state()
+    rewards = torch.tensor([[-1.0, 0.0], [2.0, 3.0]])
+    assert torch.equal(
+        policy.sac_query_reward(rewards, rewards == 0), torch.tensor([[-1.0], [5.0]])
+    )
+    assert policy.prepare_sac_trajectories(trajectories) is trajectories
+    result, handled = policy.prepare_sac_batch(batch)
+    assert result is batch and not handled
+    assert all(
+        policy.select_sac_target_parameter(name) is None
+        for name, _ in policy.named_parameters()
+    )
+    policy.after_sac_actor_update()
+    assert torch.equal(torch.get_rng_state(), rng)
+    for name, value in policy.state_dict().items():
+        assert torch.equal(value, state[name])
+
+
+def test_reference_batched_jitter_matches_scalar_operations(monkeypatch):
+    import itertools
+
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import (
+        _hsv,
+        _rgb,
+        augment_pixels,
+    )
+
+    g = torch.Generator().manual_seed(17)
+    orders = torch.tensor(list(itertools.permutations(range(4))))
+    n = len(orders)
+    pixels = torch.randint(0, 256, (n, 3, 8, 7), generator=g, dtype=torch.uint8)
+    factors = torch.rand(n, 4, generator=g)
+    gates = torch.linspace(0.01, 0.99, n)
+    offsets = torch.randint(0, 9, (n, 2), generator=g)
+    padded = torch.nn.functional.pad(pixels, (4, 4, 4, 4), mode="replicate")
+    result = []
+    for i, (y, x) in enumerate(offsets.tolist()):
+        rgb = padded[i, :, y : y + 8, x : x + 7].float() / 255
+        if gates[i] <= 0.8:
+            a, b, c, d = factors[i]
+            for op in orders[i].tolist():
+                if op == 0:
+                    rgb = rgb + (a * 0.4 - 0.2)
+                elif op == 1:
+                    mean = rgb.mean((-2, -1), keepdim=True)
+                    rgb = (b * 0.2 + 0.9) * (rgb - mean) + mean
+                else:
+                    h, s, v = _hsv(rgb)
+                    if op == 2:
+                        s = (s * (c * 0.2 + 0.9)).clamp(0, 1)
+                    else:
+                        h = (h + (d * 0.06 - 0.03)) % 1
+                    rgb = _rgb(h, s, v)
+                rgb = rgb.clamp(0, 1)
+        result.append((rgb * 255).to(torch.uint8))
+
+    draws = iter((factors, gates))
+    monkeypatch.setattr(torch, "rand", lambda *a, **kw: next(draws))
+    keys = (orders.argsort(1) + 4 * torch.arange(n)[:, None]).flatten()
+    monkeypatch.setattr(torch, "randperm", lambda *a, **kw: keys)
+    actual = augment_pixels(pixels, offsets=offsets)
+    torch.testing.assert_close(actual, torch.stack(result), rtol=0, atol=0)
