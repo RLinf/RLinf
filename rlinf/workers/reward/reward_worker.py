@@ -287,33 +287,36 @@ class EmbodiedRewardWorker(Worker):
         if self.enable_offload:
             self.model.to(self.device)
 
-        total_last_run_count = 0
-        while True:
-            merged_data = await self.recv_from(
-                group_name=self.cfg.env.group_name,
-                channel=input_channel,
-                tag="train_reward_obs",
-                async_op=True,
-                batch_size=self.train_batch_size,
-            ).async_wait()
-            last_run = merged_data.get("last_run", None)
-            last_run_count = int(last_run.sum().item()) if last_run is not None else 0
-            rewards = self.compute_reward(observations=merged_data)
-            if isinstance(rewards, torch.Tensor):
-                rewards = rewards.contiguous()
-            self.send_to(
-                group_name=self.cfg.env.group_name,
-                channel=output_channel,
-                data=rewards,
-                tag="train_reward_obs",
-                async_op=True,
-            )
-            total_last_run_count += last_run_count
-            if total_last_run_count >= self.local_num_train_envs:
-                break
-
-        if self.enable_offload:
-            self.model.to("cpu")
+        try:
+            total_last_run_count = 0
+            while True:
+                merged_data = await self.recv_from(
+                    group_name=self.cfg.env.group_name,
+                    channel=input_channel,
+                    tag="train_reward_obs",
+                    async_op=True,
+                    batch_size=self.train_batch_size,
+                ).async_wait()
+                last_run = merged_data.get("last_run", None)
+                last_run_count = (
+                    int(last_run.sum().item()) if last_run is not None else 0
+                )
+                rewards = self.compute_reward(observations=merged_data)
+                if isinstance(rewards, torch.Tensor):
+                    rewards = rewards.contiguous()
+                self.send_to(
+                    group_name=self.cfg.env.group_name,
+                    channel=output_channel,
+                    data=rewards,
+                    tag="train_reward_obs",
+                    async_op=True,
+                )
+                total_last_run_count += last_run_count
+                if total_last_run_count >= self.local_num_train_envs:
+                    break
+        finally:
+            if self.enable_offload:
+                self.model.to("cpu")
 
     @staticmethod
     def _format_reward_output(
