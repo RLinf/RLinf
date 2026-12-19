@@ -37,7 +37,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import timedelta
 from pathlib import Path
 from typing import (
@@ -54,6 +54,7 @@ from typing import (
 import torch
 from torch.futures import Future
 
+from .codec import BinaryFrameCodec
 from .shm import SHMBufferPool, SHMTensorRef
 
 if TYPE_CHECKING:
@@ -71,6 +72,14 @@ class _PeerEndpoint(TypedDict):
     ip: str
     port: int
     uds: str | None
+
+
+class _DecoderError(Exception):
+    """Internal wrapper isolating caller decoder failures from socket I/O errors."""
+
+    def __init__(self, original: BaseException) -> None:
+        super().__init__(str(original))
+        self.original = original
 
 
 class SocketStreamIO:
@@ -185,28 +194,46 @@ class SocketStreamIO:
     def send_chunks(
         cls,
         sock: socket.socket,
-        chunks: list[bytes | memoryview],
+        chunks: Sequence[bytes | bytearray | memoryview],
     ) -> None:
         """Gather-write ``chunks`` directly via blocking ``sock.sendmsg``."""
-        views = [memoryview(c).cast("B") for c in chunks if len(c) > 0]
-        idx = 0
-        n_views = len(views)
+        views: list[memoryview] = []
+        owned_views: list[memoryview] = []
         use_sendmsg = hasattr(sock, "sendmsg")
-        while idx < n_views:
-            if use_sendmsg:
-                sent = sock.sendmsg(views[idx : idx + cls.MAX_IOV_BATCH])
-            else:
-                sent = sock.send(views[idx])
-            if sent == 0:
-                raise ConnectionError("Peer closed CPU transport socket during send.")
-            while sent > 0 and idx < n_views:
-                vlen = len(views[idx])
-                if sent >= vlen:
-                    sent -= vlen
-                    idx += 1
+        try:
+            for chunk in chunks:
+                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                if len(mv) == 0:
+                    if owned:
+                        mv.release()
+                    continue
+                views.append(mv)
+                if owned:
+                    owned_views.append(mv)
+            idx = 0
+            n_views = len(views)
+            while idx < n_views:
+                if use_sendmsg:
+                    sent = sock.sendmsg(views[idx : idx + cls.MAX_IOV_BATCH])
                 else:
-                    views[idx] = views[idx][sent:]
-                    sent = 0
+                    sent = sock.send(views[idx])
+                if sent == 0:
+                    raise ConnectionError(
+                        "Peer closed CPU transport socket during send."
+                    )
+                while sent > 0 and idx < n_views:
+                    vlen = len(views[idx])
+                    if sent >= vlen:
+                        sent -= vlen
+                        idx += 1
+                    else:
+                        sliced = views[idx][sent:]
+                        views[idx] = sliced
+                        owned_views.append(sliced)
+                        sent = 0
+        finally:
+            for mv in owned_views:
+                mv.release()
 
 
 class SocketDistWork:
@@ -396,6 +423,28 @@ class CPUTensorChannel:
 
         self._run_sync(_op)
 
+    def send_bytes_chunks(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview],
+        *,
+        dst_rank: int,
+        sync_ack: bool = False,
+    ) -> None:
+        """Send multiple byte chunks to ``dst_rank`` as a single variable-length packet."""
+        if self._group.world_size <= 1:
+            return
+
+        def _op() -> None:
+            self._group._send_bytes_chunks_to_peer(
+                chunks,
+                dst_rank=dst_rank,
+                channel_id=self._channel_id,
+                role=self._role,
+                sync_ack=sync_ack,
+            )
+
+        self._run_sync(_op)
+
     def recv_bytes(self, *, src_rank: int) -> bytearray:
         """Receive a variable-length byte buffer from ``src_rank`` in a single packet."""
         if self._group.world_size <= 1:
@@ -406,6 +455,32 @@ class CPUTensorChannel:
                 src_rank=src_rank,
                 channel_id=self._channel_id,
                 role=self._role,
+            )
+
+        return self._run_sync(_op)
+
+    def recv_bytes_decode(
+        self,
+        *,
+        src_rank: int,
+        decoder: Callable[[memoryview], Any],
+    ) -> Any:
+        """Receive a variable-length frame and decode directly from its buffer."""
+        if self._group.world_size <= 1:
+            empty_mv = memoryview(b"")
+            try:
+                return decoder(empty_mv)
+            except BaseException as exc:
+                raise _DecoderError(exc) from exc
+            finally:
+                empty_mv.release()
+
+        def _op() -> Any:
+            return self._group._recv_bytes_decode_from_peer(
+                src_rank=src_rank,
+                channel_id=self._channel_id,
+                role=self._role,
+                decoder=decoder,
             )
 
         return self._run_sync(_op)
@@ -1359,6 +1434,121 @@ class CPUTensorGroup:
                 with contextlib.suppress(KeyError, RuntimeError):
                     shm_pool.release(slot)
 
+    def _send_raw_chunks(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview],
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+        sync_ack: bool = False,
+    ) -> None:
+        """Send one or more byte chunks over SHM, streaming SHM, or inline socket."""
+        key = (dst_rank, channel_id, role)
+        sock = self._get_outgoing_socket(dst_rank, channel_id, role)
+        norm_chunks: list[bytes | bytearray | memoryview] = []
+        owned_views: list[memoryview] = []
+        nbytes = 0
+        try:
+            for chunk in chunks:
+                if isinstance(chunk, (bytes, bytearray)):
+                    clen = len(chunk)
+                    if clen > 0:
+                        norm_chunks.append(chunk)
+                        nbytes += clen
+                    continue
+                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                clen = len(mv)
+                if clen == 0:
+                    if owned:
+                        mv.release()
+                    continue
+                norm_chunks.append(mv)
+                if owned:
+                    owned_views.append(mv)
+                nbytes += clen
+
+            # Same-host payloads >= 256 KiB offload to POSIX shared memory:
+            #   - <= pool/2: single _MODE_SHM frame (one memcpy + one 1B ACK).
+            #   - >  pool/2: _MODE_SHM_STREAM (1-2 fixed SHM slots, no upper cliff).
+            same_host = self._peer_endpoints[dst_rank].get("host_id") == self._host_id
+            if same_host and nbytes >= self._shm_threshold_bytes:
+                shm_pool: SHMBufferPool | None = None
+                try:
+                    shm_pool = self._get_or_create_shm_pool()
+                except (MemoryError, OSError):
+                    shm_pool = None
+                if shm_pool is not None:
+                    if nbytes <= self._shm_pool_bytes // 2:
+                        ref: SHMTensorRef | None = None
+                        try:
+                            ref = shm_pool.put_chunks(
+                                norm_chunks, total_bytes=nbytes, dtype_name="u8"
+                            )
+                        except (MemoryError, OSError):
+                            ref = None
+                        if ref is not None:
+                            try:
+                                pool_name_b = ref.pool_name.encode("utf-8")
+                                hdr = self._PACKET_HDR.pack(
+                                    self._MODE_SHM,
+                                    0,
+                                    len(pool_name_b),
+                                    nbytes,
+                                    ref.offset,
+                                )
+                                SocketStreamIO.send_chunks(sock, [hdr, pool_name_b])
+                                ack = bytearray(1)
+                                SocketStreamIO.recv_exact_into(sock, memoryview(ack))
+                            except BaseException:
+                                self._evict_outgoing_socket(key, sock)
+                                raise
+                            finally:
+                                with contextlib.suppress(KeyError, RuntimeError):
+                                    shm_pool.release(ref)
+                            return
+                    else:
+                        stream_views: list[memoryview] = []
+                        stream_owned: list[memoryview] = []
+                        try:
+                            for c in norm_chunks:
+                                cv, c_owned = BinaryFrameCodec._as_byte_view(c)
+                                stream_views.append(cv)
+                                if c_owned:
+                                    stream_owned.append(cv)
+                            if self._send_shm_stream(
+                                sock,
+                                key,
+                                shm_pool,
+                                nbytes,
+                                self._shm_stream_chunk_bytes,
+                                stream_views[0],
+                                stream_views[1:],
+                            ):
+                                return
+                        finally:
+                            for cv in stream_owned:
+                                cv.release()
+
+            # Inline socket path (small same-host frames < 256 KiB, cross-host TCP,
+            # or SHM pool unavailable): gather-write [20B header, *chunks].
+            mode = self._MODE_INLINE_ACK if sync_ack else self._MODE_INLINE
+            hdr = self._PACKET_HDR.pack(mode, 0, 0, nbytes, 0)
+            try:
+                if nbytes == 0:
+                    SocketStreamIO.send_chunks(sock, [hdr])
+                else:
+                    SocketStreamIO.send_chunks(sock, [hdr, *norm_chunks])
+                if sync_ack:
+                    ack = bytearray(1)
+                    SocketStreamIO.recv_exact_into(sock, memoryview(ack))
+            except BaseException:
+                self._evict_outgoing_socket(key, sock)
+                raise
+        finally:
+            for mv in owned_views:
+                mv.release()
+
     def _send_raw_view(
         self,
         mv: memoryview,
@@ -1368,80 +1558,13 @@ class CPUTensorGroup:
         role: int,
         sync_ack: bool = False,
     ) -> None:
-        """Send one contiguous byte view over SHM, streaming SHM, or inline socket."""
-        key = (dst_rank, channel_id, role)
-        sock = self._get_outgoing_socket(dst_rank, channel_id, role)
-        nbytes = len(mv)
-        same_host = self._peer_endpoints[dst_rank].get("host_id") == self._host_id
-
-        # Same-host payloads >= 256 KiB offload to POSIX shared memory:
-        #   - <= pool/2: single _MODE_SHM frame (one memcpy + one 1B ACK).
-        #   - >  pool/2: _MODE_SHM_STREAM (2-slot pipelined SHM chunks, no upper cliff).
-        if same_host and nbytes >= self._shm_threshold_bytes:
-            shm_pool: SHMBufferPool | None = None
-            try:
-                shm_pool = self._get_or_create_shm_pool()
-            except (MemoryError, OSError):
-                shm_pool = None
-            if shm_pool is not None:
-                if nbytes <= self._shm_pool_bytes // 2:
-                    ref: SHMTensorRef | None = None
-                    try:
-                        ref = shm_pool.put_view(mv, dtype_name="u8", shape=(nbytes,))
-                    except (MemoryError, OSError):
-                        ref = None
-                    if ref is not None:
-                        try:
-                            pool_name_b = ref.pool_name.encode("utf-8")
-                            hdr = self._PACKET_HDR.pack(
-                                self._MODE_SHM,
-                                0,
-                                len(pool_name_b),
-                                nbytes,
-                                ref.offset,
-                            )
-                            SocketStreamIO.send_chunks(sock, [hdr, pool_name_b])
-                            ack = bytearray(1)
-                            SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-                        except BaseException:
-                            self._evict_outgoing_socket(key, sock)
-                            raise
-                        finally:
-                            with contextlib.suppress(KeyError, RuntimeError):
-                                shm_pool.release(ref)
-                        return
-                else:
-                    chunk_bytes = self._shm_stream_chunk_bytes
-                    first_take = min(chunk_bytes, nbytes)
-                    if self._send_shm_stream(
-                        sock,
-                        key,
-                        shm_pool,
-                        nbytes,
-                        chunk_bytes,
-                        mv[:first_take],
-                        (
-                            mv[off : min(off + chunk_bytes, nbytes)]
-                            for off in range(first_take, nbytes, chunk_bytes)
-                        ),
-                    ):
-                        return
-
-        # Inline socket path (small same-host frames < 256 KiB, cross-host TCP,
-        # or SHM pool unavailable): gather-write [20B header, raw view].
-        mode = self._MODE_INLINE_ACK if sync_ack else self._MODE_INLINE
-        hdr = self._PACKET_HDR.pack(mode, 0, 0, nbytes, 0)
-        try:
-            if nbytes == 0:
-                SocketStreamIO.send_chunks(sock, [hdr])
-            else:
-                SocketStreamIO.send_chunks(sock, [hdr, mv])
-            if sync_ack:
-                ack = bytearray(1)
-                SocketStreamIO.recv_exact_into(sock, memoryview(ack))
-        except BaseException:
-            self._evict_outgoing_socket(key, sock)
-            raise
+        self._send_raw_chunks(
+            [mv],
+            dst_rank=dst_rank,
+            channel_id=channel_id,
+            role=role,
+            sync_ack=sync_ack,
+        )
 
     def _send_stream_to_peer(
         self,
@@ -1743,14 +1866,122 @@ class CPUTensorGroup:
         role: int,
         sync_ack: bool = False,
     ) -> None:
-        mv = memoryview(data).cast("B")
-        self._send_raw_view(
-            mv,
+        self._send_raw_chunks(
+            [data],
             dst_rank=dst_rank,
             channel_id=channel_id,
             role=role,
             sync_ack=sync_ack,
         )
+
+    def _send_bytes_chunks_to_peer(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview],
+        *,
+        dst_rank: int,
+        channel_id: int,
+        role: int,
+        sync_ack: bool = False,
+    ) -> None:
+        self._send_raw_chunks(
+            chunks,
+            dst_rank=dst_rank,
+            channel_id=channel_id,
+            role=role,
+            sync_ack=sync_ack,
+        )
+
+    def _recv_bytes_decode_from_peer(
+        self,
+        *,
+        src_rank: int,
+        channel_id: int,
+        role: int,
+        decoder: Callable[[memoryview], Any],
+    ) -> Any:
+        """Receive one byte frame and decode directly from SHM or an uninitialized buffer."""
+
+        def _run_decoder(view: memoryview) -> Any:
+            try:
+                return decoder(view)
+            except BaseException as exc:
+                raise _DecoderError(exc) from exc
+
+        key = (src_rank, channel_id, role)
+        sock = self._get_incoming_socket(src_rank, channel_id, role)
+        try:
+            mode, pool_name_len, nbytes, shm_offset = self._recv_packet_header(
+                sock, src_rank
+            )
+            if nbytes > SocketStreamIO.MAX_FRAME_BYTES:
+                raise ValueError(
+                    f"CPU frame size {nbytes} exceeds limit {SocketStreamIO.MAX_FRAME_BYTES}."
+                )
+            if nbytes == 0:
+                self._recv_packet_into_view(
+                    sock, mode, pool_name_len, 0, shm_offset, memoryview(b"")
+                )
+                empty_mv = memoryview(b"")
+                try:
+                    return _run_decoder(empty_mv)
+                finally:
+                    empty_mv.release()
+
+            # Zero-copy SHM decode path: decode straight from the peer's mapped
+            # SHM slice under pool._lock before sending the 1B ACK, avoiding an
+            # extra 20+ MB allocation and copy on every receive.
+            if mode == self._MODE_SHM:
+                name_buf = bytearray(pool_name_len)
+                SocketStreamIO.recv_exact_into(sock, memoryview(name_buf))
+                pool_name = name_buf.decode("utf-8")
+                pool = self._get_peer_shm_pool(pool_name)
+                ref = SHMTensorRef(
+                    pool_name=pool_name,
+                    offset=shm_offset,
+                    nbytes=nbytes,
+                    dtype="u8",
+                    shape=(nbytes,),
+                )
+                try:
+                    result = pool.read_with(ref, _run_decoder)
+                except _DecoderError:
+                    SocketStreamIO.send_chunks(sock, [b"\x01"])
+                    raise
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        SocketStreamIO.send_chunks(sock, [b"\x01"])
+                    raise
+                SocketStreamIO.send_chunks(sock, [b"\x01"])
+                return result
+
+            # Streaming SHM or inline UDS/TCP path: for large frames (>= 64 KiB)
+            # use an uninitialized uint8 tensor buffer instead of bytearray(nbytes)
+            # to skip glibc calloc zero-filling pages that are immediately overwritten.
+            if nbytes >= 64 * 1024:
+                buf_owner: torch.Tensor | bytearray = torch.empty(
+                    nbytes, dtype=torch.uint8
+                )
+                mv = buf_owner.numpy().data.cast("B")
+            else:
+                buf_owner = bytearray(nbytes)
+                mv = memoryview(buf_owner)
+            try:
+                self._recv_packet_into_view(
+                    sock, mode, pool_name_len, nbytes, shm_offset, mv
+                )
+                ro_mv = mv.toreadonly()
+                try:
+                    return _run_decoder(ro_mv)
+                finally:
+                    ro_mv.release()
+            finally:
+                mv.release()
+                del buf_owner
+        except _DecoderError:
+            raise
+        except BaseException:
+            self._evict_incoming_socket(key, sock)
+            raise
 
     def _recv_bytes_from_peer(
         self,

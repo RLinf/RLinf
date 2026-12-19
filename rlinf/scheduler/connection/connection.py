@@ -2054,14 +2054,18 @@ class Connection:
     ) -> None:
         transport = self._get_ready_transport()
         channel_id = comm_id % Connection.POOL_SIZE
-        encoded = self._encode_meta(obj)
-        transport.send_bytes(encoded, channel_id=channel_id, sync_ack=sync_ack)
+        chunks, owners = self._encode_meta_chunks(obj)
+        try:
+            transport.send_bytes_chunks(
+                chunks, channel_id=channel_id, sync_ack=sync_ack
+            )
+        finally:
+            self._strict_meta_codec._release_chunks(chunks, owners)
 
     def _recv_meta_bytes(self, comm_id: int) -> Any:
         transport = self._get_ready_transport()
         channel_id = comm_id % Connection.POOL_SIZE
-        raw = transport.recv_bytes(channel_id=channel_id)
-        return self._decode_meta(raw)
+        return transport.recv_bytes_decode(self._decode_meta, channel_id=channel_id)
 
     def _recv_reply_meta_bytes(self, comm_id: int) -> Any:
         transport = self._get_ready_transport()
@@ -2074,6 +2078,26 @@ class Connection:
         channel_id = comm_id % Connection.POOL_SIZE
         encoded = self._encode_meta(obj)
         transport.send_reply_bytes(encoded, channel_id=channel_id)
+
+    @staticmethod
+    def _pickle_meta_payload(obj: Any) -> bytes:
+        import pickle
+
+        try:
+            return pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception:
+            import cloudpickle
+
+            return cloudpickle.dumps(obj)
+
+    def _encode_meta_chunks(
+        self, obj: Any
+    ) -> tuple[list[bytes | bytearray | memoryview], list[Any]]:
+        try:
+            chunks, _total_bytes, owners = self._strict_meta_codec.encode_chunks(obj)
+            return chunks, owners
+        except (TypeError, ValueError, OverflowError):
+            return [b"PKL1", self._pickle_meta_payload(obj)], []
 
     def _encode_meta(self, obj: Any) -> bytes | bytearray:
         return self._strict_meta_codec.encode_meta(obj)
@@ -2381,7 +2405,14 @@ class Connection:
         # 1. Validate contiguity (and pre-split structured payloads) BEFORE
         #    allocating send_comm_id so invalid inputs fail fast without
         #    desynchronizing send/recv sequence numbers.
-        presplit: Optional[tuple[bytes, list[torch.Tensor], list[torch.Tensor]]] = None
+        presplit: Optional[
+            tuple[
+                list[bytes | bytearray | memoryview],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[Any],
+            ]
+        ] = None
         has_accel_payload = False
         if isinstance(object, torch.Tensor):
             if self._require_contiguous:
@@ -2390,11 +2421,16 @@ class Connection:
                 object = object.contiguous()
             has_accel_payload = not object.is_cpu
         else:
-            presplit = self._wire_codec.split_payload(
+            presplit = self._wire_codec.split_payload_chunks(
                 object,
                 small_accel_inline_bytes=self._small_accel_inline_bytes,
                 require_contiguous=self._require_contiguous,
             )
+            if async_op:
+                # Snapshot non-bytes bulk buffers synchronously before handing
+                # presplit to the async worker thread so it holds only
+                # self-owning immutable bytes with no live buffer exports.
+                self._wire_codec._freeze_mutable_chunks(presplit[0], presplit[3])
             has_accel_payload = bool(presplit[2])
 
         send_comm_id = next(self._send_comm_id_iter)
@@ -2403,19 +2439,23 @@ class Connection:
         # 2. Standalone / HTTP 2-rank path (no background work queues):
         #    execute synchronously on the caller's thread.
         if not self._start_work_queues:
-            if async_op:
-                raise ValueError(
-                    f"Connection {self._name!r} was created with start_work_queues=False "
-                    "and does not support async_op=True."
+            try:
+                if async_op:
+                    raise ValueError(
+                        f"Connection {self._name!r} was created with start_work_queues=False "
+                        "and does not support async_op=True."
+                    )
+                self._atomic_send(
+                    None,
+                    object=object,
+                    comm_id=send_comm_id,
+                    options=options,
+                    piggyback_payload=piggyback_payload,
+                    presplit=presplit,
                 )
-            self._atomic_send(
-                None,
-                object=object,
-                comm_id=send_comm_id,
-                options=options,
-                piggyback_payload=piggyback_payload,
-                presplit=presplit,
-            )
+            finally:
+                if presplit is not None:
+                    self._wire_codec._release_chunks(presplit[0], presplit[3])
             return None
 
         # 3. Cluster work-queue path: map comm_id to a striped channel queue,
@@ -2455,9 +2495,13 @@ class Connection:
                 "_send_work_queues", "send", send_work, send_comm_id, send_event
             )
             return send_work
-        self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
-        send_work(None)
-        send_work.wait()
+        try:
+            self._wait_for_sync_queue_idle("_send_work_queues", "send", send_comm_id)
+            send_work(None)
+            send_work.wait()
+        finally:
+            if presplit is not None:
+                self._wire_codec._release_chunks(presplit[0], presplit[3])
         return None
 
     def try_send_inline(self, obj: Any, *, max_bytes: int = 32768) -> bool:
@@ -2474,26 +2518,34 @@ class Connection:
             or isinstance(obj, torch.Tensor)
         ):
             return False
-        skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
-            obj,
-            small_accel_inline_bytes=self._small_accel_inline_bytes,
-            require_contiguous=self._require_contiguous,
+        skeleton_chunks, cpu_tensors, accel_tensors, owners = (
+            self._wire_codec.split_payload_chunks(
+                obj,
+                small_accel_inline_bytes=self._small_accel_inline_bytes,
+                require_contiguous=self._require_contiguous,
+            )
         )
-        if cpu_tensors or accel_tensors or len(skeleton) > max_bytes:
-            return False
-        channel_id = self._next_send_comm_id % Connection.POOL_SIZE
-        sock = self._transport.get_ready_send_socket(channel_id)
-        if sock is None:
-            return False
         try:
-            if not select.select([], [sock], [], 0.0)[1]:
+            total_bytes = sum(len(chunk) for chunk in skeleton_chunks)
+            if cpu_tensors or accel_tensors or total_bytes > max_bytes:
                 return False
-        except OSError:
-            return False
-        send_comm_id = next(self._send_comm_id_iter)
-        self._next_send_comm_id = send_comm_id + 1
-        self._transport.send_bytes(skeleton, channel_id=channel_id, sync_ack=False)
-        return True
+            channel_id = self._next_send_comm_id % Connection.POOL_SIZE
+            sock = self._transport.get_ready_send_socket(channel_id)
+            if sock is None:
+                return False
+            try:
+                if not select.select([], [sock], [], 0.0)[1]:
+                    return False
+            except OSError:
+                return False
+            send_comm_id = next(self._send_comm_id_iter)
+            self._next_send_comm_id = send_comm_id + 1
+            self._transport.send_bytes_chunks(
+                skeleton_chunks, channel_id=channel_id, sync_ack=False
+            )
+            return True
+        finally:
+            self._wire_codec._release_chunks(skeleton_chunks, owners)
 
     def peek_next_recv_inline_ready(self, *, max_bytes: int = 32768) -> bool:
         """Return ``True`` when the next incoming frame is a buffered small tensor-free skeleton."""
@@ -2744,7 +2796,14 @@ class Connection:
         comm_id: int,
         options: Optional[ConnectionOptions] = None,
         piggyback_payload: Optional[Any] = None,
-        presplit: Optional[tuple[bytes, list[torch.Tensor], list[torch.Tensor]]] = None,
+        presplit: Optional[
+            tuple[
+                list[bytes | bytearray | memoryview],
+                list[torch.Tensor],
+                list[torch.Tensor],
+                list[Any],
+            ]
+        ] = None,
     ) -> None:
         self._ensure_initialized(options=options)
 
@@ -2801,30 +2860,39 @@ class Connection:
                     lease.release()
             return
 
-        # Path 2: Nested/mixed containers — split into (RLS1 skeleton,
-        # cpu_tensors, accel_tensors). Pure-scalar payloads with no tensors
-        # skip the metadata wrapper and send the raw RLS1 bytes directly.
+        # Path 2: Nested/mixed containers — split into (RLS1 gather chunks,
+        # cpu_tensors, accel_tensors). Tensor-free payloads (including those
+        # carrying large bytes blobs) skip the metadata wrapper and send the
+        # RLS1 chunks directly in one batched transfer.
+        owns_presplit = presplit is None
         if presplit is not None:
-            skeleton, cpu_tensors, accel_tensors = presplit
+            skeleton_chunks, cpu_tensors, accel_tensors, owners = presplit
         else:
-            skeleton, cpu_tensors, accel_tensors = self._wire_codec.split_payload(
-                object,
-                small_accel_inline_bytes=self._small_accel_inline_bytes,
-                require_contiguous=self._require_contiguous,
+            skeleton_chunks, cpu_tensors, accel_tensors, owners = (
+                self._wire_codec.split_payload_chunks(
+                    object,
+                    small_accel_inline_bytes=self._small_accel_inline_bytes,
+                    require_contiguous=self._require_contiguous,
+                )
             )
-        if (
-            not cpu_tensors
-            and not accel_tensors
-            and piggyback_payload is None
-            and self._net_emu_manager is None
-        ):
-            transport = self._get_ready_transport()
-            transport.send_bytes(
-                skeleton,
-                channel_id=comm_id % Connection.POOL_SIZE,
-                sync_ack=self._require_delivery_ack,
-            )
-            return
+        try:
+            if (
+                not cpu_tensors
+                and not accel_tensors
+                and piggyback_payload is None
+                and self._net_emu_manager is None
+            ):
+                transport = self._get_ready_transport()
+                transport.send_bytes_chunks(
+                    skeleton_chunks,
+                    channel_id=comm_id % Connection.POOL_SIZE,
+                    sync_ack=self._require_delivery_ack,
+                )
+                return
+            skeleton = self._wire_codec._coalesce_chunks_bytes(skeleton_chunks)
+        finally:
+            if owns_presplit:
+                self._wire_codec._release_chunks(skeleton_chunks, owners)
         # Path 3: Dual-plane transfer — send one TAG_STRUCTURED header (skeleton
         # + shapes/dtypes + optional compression metadata), stream CPU tensors
         # on the CPU plane, then route accelerator tensors on the accel plane.
@@ -2899,12 +2967,23 @@ class Connection:
     ) -> Any:
         self._ensure_initialized(options=options)
         transport = self._get_ready_transport()
-        # Fast path: bare RLS1 skeleton (no tensors, no metadata wrapper).
-        raw_meta = transport.recv_bytes(channel_id=comm_id % Connection.POOL_SIZE)
-        if len(raw_meta) >= 4 and raw_meta[:4] == self._wire_codec._SPLIT_MAGIC:
-            return self._wire_codec.reassemble_payload(raw_meta, [], [])
-        # Otherwise decode the RLF1/PKL1 header and dispatch by wire tag.
-        header = self._decode_meta(raw_meta)
+        # Fast path: decode directly from the transport's SHM slice or
+        # uninitialized recv buffer. Bare RLS1 skeletons return the object
+        # immediately; RLF1/PKL1 frames return the decoded header dict.
+        split_magic = self._wire_codec._SPLIT_MAGIC
+
+        def _decode_incoming(raw_mv: memoryview) -> tuple[bool, Any]:
+            if len(raw_mv) >= 4 and raw_mv[:4] == split_magic:
+                return True, self._wire_codec.reassemble_payload(raw_mv, [], [])
+            return False, self._decode_meta(raw_mv)
+
+        is_bare_split, decoded = transport.recv_bytes_decode(
+            _decode_incoming,
+            channel_id=comm_id % Connection.POOL_SIZE,
+        )
+        if is_bare_split:
+            return decoded
+        header = decoded
         tag = header["t"]
         has_pb = "pb" in header
         pb = header.get("pb")
@@ -3663,6 +3742,8 @@ class Connection:
         ]
         cpu_mask = list(meta["cpu_mask"])
         if not tensor_specs:
+            if self._rank == src_rank:
+                return object
             return self._wire_codec.reassemble_payload(meta["skel"], [], [])
 
         all_tensors = self._broadcast_tensor_list(

@@ -125,13 +125,13 @@ class WebSocketStream:
 
     async def send(self, data: Any) -> None:
         """Encode ``data`` as an ``RLF1`` binary frame and send it."""
-        await self._ws.send_bytes(bytes(self._codec.encode(data)))
+        await self._ws.send_bytes(self._codec.encode(data))  # type: ignore[arg-type]
 
     async def recv(self) -> Any:
         """Receive and decode the next ``RLF1`` binary frame."""
         msg = await self._ws.receive()
         if msg.type == aiohttp.WSMsgType.BINARY:
-            return self._codec.decode(bytearray(msg.data))
+            return self._codec.decode(msg.data)
         if msg.type in (
             aiohttp.WSMsgType.CLOSE,
             aiohttp.WSMsgType.CLOSING,
@@ -1026,7 +1026,7 @@ class HTTPServer:
                 if req_id is not None:
                     reply["__id__"] = req_id
                 try:
-                    encoded = bytes(self._codec.encode(reply))
+                    encoded = self._codec.encode(reply)
                 except Exception as exc:
                     err_reply: dict[str, Any] = {
                         "__err__": f"Failed to encode reply: {exc}",
@@ -1034,12 +1034,12 @@ class HTTPServer:
                     }
                     if req_id is not None:
                         err_reply["__id__"] = req_id
-                    encoded = bytes(self._codec.encode(err_reply))
+                    encoded = self._codec.encode(err_reply)
                 async with ws_send_lock:
                     if ws_broken or ws.closed or self._closed:
                         return
                     try:
-                        await ws.send_bytes(encoded)
+                        await ws.send_bytes(encoded)  # type: ignore[arg-type]
                     except (
                         ConnectionResetError,
                         aiohttp.ClientConnectionResetError,
@@ -1440,7 +1440,7 @@ class HTTPServer:
                 if verb == "POST":
                     if is_frame_req:
                         raw = await request.read()
-                        payload = self._codec.decode(bytearray(raw))
+                        payload = self._codec.decode(raw)
                     elif request.can_read_body:
                         raw = await request.read()
                         if raw:
@@ -1662,6 +1662,38 @@ class HTTPServer:
         if handler is not None:
             return _register(handler)
         return _register
+
+    def is_on_current_loop(self) -> bool:
+        """Return whether this server is running on the caller's active event loop."""
+        if self._closed or self._loop is None:
+            return False
+        try:
+            return self._loop is asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+    async def dispatch_local(self, method: str, path: str, payload: Any = None) -> Any:
+        """Invoke a registered route handler directly in-process without serialization."""
+        if self._closed or not self._started:
+            raise RPCError(503, "HTTPServer is not running.")
+        clean_path, params = self._split_path_and_query(path)
+        handler, route_params = self._resolve_route(method.upper(), clean_path, params)
+        if handler is None:
+            raise RPCError(404, f"Unknown route {method.upper()} {clean_path!r}.")
+        try:
+            result = await handler(payload, route_params)
+        except RPCError:
+            raise
+        except web.HTTPException as exc:
+            raise RPCError(int(exc.status), str(exc.text or exc.reason)) from exc
+        except Exception as exc:
+            raise RPCError(500, str(exc)) from exc
+        envelope = self._response_to_rpc_envelope(result)
+        if "__err__" in envelope:
+            raise RPCError(
+                int(envelope.get("__status__", 500)), str(envelope["__err__"])
+            )
+        return envelope["__ok__"]
 
     async def start(self) -> str:
         """Bind and start serving HTTP/WebSocket traffic; returns :attr:`url`."""
@@ -3027,7 +3059,7 @@ class HTTPClient:
             ct = (resp.content_type or "").lower()
             if ct == BinaryFrameCodec.CONTENT_TYPE:
                 raw = await resp.read()
-                return self._codec.decode(bytearray(raw))
+                return self._codec.decode(raw)
             if resp.status == 204:
                 return None
             if ct == "application/json" or ct.endswith("+json"):
