@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import torch
 import torch.nn.functional as F
@@ -53,6 +55,17 @@ def set_sdpa_attention(enabled: bool | None) -> None:
     """Enable, disable, or reset OpenPI fused SDPA attention for this process."""
     global _sdpa_attention_enabled
     _sdpa_attention_enabled = enabled if enabled is None else bool(enabled)
+
+
+@contextmanager
+def sdpa_attention_scope(enabled: bool | None) -> Iterator[None]:
+    """Restore the caller's override, including the platform default, on exit."""
+    previous = _sdpa_attention_enabled
+    set_sdpa_attention(enabled)
+    try:
+        yield
+    finally:
+        set_sdpa_attention(previous)
 
 
 def sdpa_attention_enabled() -> bool:
