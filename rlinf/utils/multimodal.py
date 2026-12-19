@@ -115,20 +115,35 @@ def get_visual_special_token_ids(config_or_processor: Any) -> list[int]:
     return sorted(token_ids)
 
 
-def get_visual_special_token_ids_from_config_file(model_path: str) -> list[int]:
-    """Read visual special token IDs offline from a local ``config.json`` if present.
+def _resolve_model_config_file(model_path: str, filename: str) -> Path | None:
+    """Resolve ``filename`` from a local checkpoint dir or offline Hub cache."""
+    if not model_path:
+        return None
+    path = Path(model_path) / filename
+    if path.is_file():
+        return path
+    if path.is_absolute() or Path(model_path).is_dir():
+        return None
+    from huggingface_hub import try_to_load_from_cache
+    from huggingface_hub.errors import HFValidationError
 
-    Model-agnostic and never triggers network downloads. Returns an empty list
-    when ``model_path`` is not a local directory with ``config.json`` or has no
-    visual special token fields.
-    """
-    config_file = Path(model_path) / "config.json"
-    if not config_file.is_file():
-        return []
     try:
-        raw = json.loads(config_file.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        cached = try_to_load_from_cache(model_path, filename)
+    except HFValidationError:
+        return None
+    return Path(cached) if isinstance(cached, str) else None
+
+
+def get_visual_special_token_ids_from_config_file(model_path: str) -> list[int]:
+    """Read visual special token IDs offline from ``config.json`` if present.
+
+    Checks local checkpoint directories first and falls back to the offline
+    HuggingFace Hub cache without triggering network downloads.
+    """
+    config_file = _resolve_model_config_file(model_path, "config.json")
+    if config_file is None:
         return []
+    raw = json.loads(config_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return []
     attrs = (
@@ -180,13 +195,10 @@ def image_processor_pixel_policy_from_config_file(
     model_path: str,
 ) -> tuple[int, int, int] | None:
     """Read ``(factor, min_pixels, max_pixels)`` offline from ``preprocessor_config.json``."""
-    cfg_path = Path(model_path) / "preprocessor_config.json"
-    if not cfg_path.is_file():
+    cfg_path = _resolve_model_config_file(model_path, "preprocessor_config.json")
+    if cfg_path is None:
         return None
-    try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return None
     if not any(
@@ -304,7 +316,11 @@ def process_single_image(
 
     merge_size = int(getattr(image_processor, "merge_size", 2))
     num_tokens = int(image_grid_thw.prod(dim=1).sum().item()) // (merge_size**2)
-    result = (pixel_values.contiguous(), image_grid_thw.contiguous(), num_tokens)
+    result = (
+        pixel_values.detach().cpu().contiguous(),
+        image_grid_thw.detach().cpu().contiguous(),
+        num_tokens,
+    )
     if use_cache:
         if cache_key in cache:
             cache.pop(cache_key, None)

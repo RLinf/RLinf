@@ -31,12 +31,10 @@ import asyncio
 import base64
 import copy
 import hashlib
-import json
 import os
 import time
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Callable, Optional
 
 from omegaconf import DictConfig
@@ -93,30 +91,12 @@ _REPORTED_HISTORY_LIMIT = 4096
 
 
 def _visual_placeholder_ids(model_path: Optional[str]) -> frozenset[int]:
-    """Read visual feature IDs from a local checkpoint or an offline Hub cache."""
+    """Read visual special token IDs from a local checkpoint or offline Hub cache."""
     if not model_path:
         return frozenset()
-    config = Path(model_path) / "config.json"
-    if not config.is_file():
-        if config.is_absolute() or Path(model_path).is_dir():
-            return frozenset()
-        from huggingface_hub import try_to_load_from_cache
-        from huggingface_hub.errors import HFValidationError
+    from rlinf.utils.multimodal import get_visual_special_token_ids_from_config_file
 
-        try:
-            cached = try_to_load_from_cache(model_path, "config.json")
-        except HFValidationError:
-            return frozenset()
-        if not isinstance(cached, str):
-            return frozenset()
-        config = Path(cached)
-
-    metadata = json.loads(config.read_text())
-    return frozenset(
-        token_id
-        for key in ("image_token_id", "video_token_id")
-        if type(token_id := metadata.get(key)) is int and token_id >= 0
-    )
+    return frozenset(get_visual_special_token_ids_from_config_file(str(model_path)))
 
 
 @dataclass(frozen=True)
@@ -381,6 +361,12 @@ class AgenticEntry:
             self._metrics.setdefault(key, 0)
 
         self._chat_entry: Optional[ChatCompletions] = self._build_chat_entry()
+        if self._chat_entry is not None:
+            from rlinf.utils.multimodal import get_visual_special_token_ids
+
+            self._visual_placeholder_ids |= frozenset(
+                get_visual_special_token_ids(self._chat_entry._tokenizer.tokenizer)
+            )
         self._setup_visual_logit_bias()
 
     def _build_chat_entry(self) -> Optional[ChatCompletions]:
@@ -424,28 +410,11 @@ class AgenticEntry:
         return chat_entry
 
     def _setup_visual_logit_bias(self) -> None:
-        """Load visual special token IDs offline when suppression is opted in."""
+        """Build visual-token logit bias when suppression is opted in."""
         self._visual_logit_bias = {}
         if not self._suppress_visual_special_tokens:
             return
-        from rlinf.utils.multimodal import (
-            get_visual_special_token_ids,
-            get_visual_special_token_ids_from_config_file,
-        )
-
-        rollout_model = self._cfg.rollout.get("model", None)
-        model_path = (
-            rollout_model.get("model_path", None) if rollout_model is not None else None
-        )
-        token_ids = (
-            get_visual_special_token_ids_from_config_file(str(model_path))
-            if model_path
-            else []
-        )
-        if not token_ids and self._chat_entry is not None:
-            token_ids = get_visual_special_token_ids(
-                self._chat_entry._tokenizer.tokenizer
-            )
+        token_ids = sorted(self._visual_placeholder_ids)
         self._visual_logit_bias = {str(token_id): -100.0 for token_id in token_ids}
         if self._visual_logit_bias:
             logger.info(
@@ -1074,8 +1043,13 @@ class AgenticEntry:
                 )
                 return None, (410, f"group {session.group_id} was discarded")
 
-            # HF counts every image/video pad as a feature slot, even in replies.
-            if is_text_mode and self._visual_placeholder_ids:
+            # HF counts every image/video pad as a feature slot, and Megatron
+            # rejects stray visual special tokens outside real image spans.
+            if (
+                is_text_mode
+                or image_hashes is not None
+                or bool(group.seen_image_hashes)
+            ) and self._visual_placeholder_ids:
                 unexpected = self._visual_placeholder_ids.intersection(output_ids)
                 if unexpected:
                     reason = (

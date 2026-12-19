@@ -177,7 +177,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
-            image_cache=self.__dict__.setdefault("_mm_image_cache", {}),
+            image_cache=self._mm_image_cache,
         )
         if (
             isinstance(result, DynamicRolloutResult)

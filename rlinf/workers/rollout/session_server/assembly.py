@@ -676,7 +676,6 @@ def receive_rollout_result(
     *,
     processor: Any = None,
     processor_factory: Optional[Callable[[], Any]] = None,
-    processor_cache: Optional[dict[str, Any]] = None,
     response_budget: Optional[int] = None,
     pixel_dtype: Any = None,
     image_cache: Any = None,
@@ -718,16 +717,9 @@ def receive_rollout_result(
         pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
     if _payload_has_chat_images(payload):
         if processor is None and processor_factory is None:
-            if processor_cache is not None and "processor" in processor_cache:
-                processor = processor_cache["processor"]
-            else:
-                from rlinf.utils.multimodal import load_multimodal_processor
+            from rlinf.utils.multimodal import load_multimodal_processor
 
-                processor = load_multimodal_processor(cfg)
-                if processor_cache is not None:
-                    processor_cache["processor"] = processor
-            if image_cache is None and processor_cache is not None:
-                image_cache = processor_cache.setdefault("image_cache", {})
+            processor = load_multimodal_processor(cfg)
         if pixel_dtype is None:
             pixel_dtype = OmegaConf.select(cfg, "actor.model.precision", default=None)
             if pixel_dtype is None:

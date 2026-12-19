@@ -159,7 +159,7 @@ class MAFSDPActor(FSDPActor):
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
-            image_cache=self.__dict__.setdefault("_mm_image_cache", {}),
+            image_cache=self._mm_image_cache,
         )
 
     def _get_num_rollout_results_per_dp(self) -> int:

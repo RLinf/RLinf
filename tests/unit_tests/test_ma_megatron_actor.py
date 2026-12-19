@@ -4552,6 +4552,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
         actor.mbridge = mbridge_flag
         actor.model = model_list
         actor._mm_processor = None
+        actor._mm_image_cache = {}
         actor._payload_channels = [_StubPayloadChannel("Payload", {9: mm_payload})]
         with pytest.raises(NotImplementedError, match="Megatron-Bridge Qwen3VLModel"):
             actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
@@ -4737,6 +4738,7 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     actor.model = [fake_vlm]
     actor._payload_channels = [payload_channel]
     actor._mm_processor = None
+    actor._mm_image_cache = {}
 
     assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
     assert isinstance(assembled, DynamicRolloutResult)
