@@ -2151,28 +2151,11 @@ def validate_embodied_cfg(cfg):
                 "algorithm.reward_type=chunk_level, got "
                 f"{algorithm_cfg.reward_type!r}."
             )
-        fsdp_cfg = cfg.actor.fsdp_config
-        if fsdp_cfg.strategy != "fsdp2":
-            raise ValueError(
-                "Expected actor.fsdp_config.strategy=fsdp2 for LingBot-VLA V2, "
-                f"got {fsdp_cfg.strategy!r}."
-            )
-        param_dtype = fsdp_cfg.mixed_precision.get("param_dtype", None)
-        if (
-            torch_dtype_from_precision(model_cfg.precision) != torch.float32
-            or torch_dtype_from_precision(param_dtype) != torch.bfloat16
-        ):
-            raise ValueError(
-                "LingBot-VLA V2 PPO keeps trainable weights in fp32 and computes "
-                "in bf16; expected actor.model.precision=fp32 and "
-                "actor.fsdp_config.mixed_precision.param_dtype=bf16, got "
-                f"{model_cfg.precision!r} and {param_dtype!r}."
-            )
-        if fsdp_cfg.mixed_precision.get("cast_forward_inputs", True):
-            raise ValueError(
-                "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
-                "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
-            )
+        from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+            validate_actor_fsdp,
+        )
+
+        validate_actor_fsdp(cfg.actor)
 
     if not only_eval:
         raw_kl_stop = algorithm_cfg.get("kl_stop")
@@ -2819,6 +2802,22 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (
             "env.train.total_num_envs // env_world_size // rollout.pipeline_stage_num must be greater than 0"
         )
+        train_layout = EnvLayout(cfg.env.train, env_world_size, "env.train")
+        actor_world_size = component_placement.get_world_size("actor")
+        if model_type == SupportedModel.LINGBOTVLAV2 and algorithm_cfg.get(
+            "recompute_logprobs", False
+        ):
+            from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_config import (
+                validate_batch_shape,
+            )
+
+            validate_batch_shape(
+                cfg,
+                train_layout,
+                rollout_world_size=component_placement.get_world_size("rollout"),
+                actor_world_size=actor_world_size,
+                stage_num=stage_num,
+            )
         train_envs_per_stage = (
             cfg.env.train.total_num_envs // env_world_size // stage_num
         )
@@ -2839,9 +2838,9 @@ def validate_embodied_cfg(cfg):
             )
         validate_env_training_cfg(
             cfg,
-            EnvLayout(cfg.env.train, env_world_size, "env.train"),
+            train_layout,
             stage_num=stage_num,
-            actor_world_size=component_placement.get_world_size("actor"),
+            actor_world_size=actor_world_size,
         )
     for rank in range(env_world_size):
         resolve_env_worker_interpreter(cfg, rank, env_world_size)

@@ -26,8 +26,8 @@ see :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`.
       :link: lingbotvlav2
       :link-type: doc
 
-      Qwen3-VL-based model with a mixture-of-experts action expert: PPO on
-      RoboTwin ``click_bell``.
+      Qwen3-VL-based model with a mixture-of-experts action expert: PPO and
+      GRPO on RoboTwin ``click_bell``.
 
 .. toctree::
    :hidden:

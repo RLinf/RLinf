@@ -7,14 +7,14 @@ LingbotVLA 2.0 强化学习
 
    LingbotVLA 2.0 框架（图片来源：`Robbyant <https://github.com/robbyant/lingbot-vla-v2>`__）。
 
-用 PPO 在 RoboTwin 2.0 上微调 `LingbotVLA 2.0 <https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin>`__ 的动作专家。RLinf **原生**\ 加载官方发布的 RoboTwin checkpoint，并以它作为训练起点。LingbotVLA 2.0 是基于 Qwen3-VL 底座的视觉-语言-动作模型：它的混合专家（MoE）动作专家通过 flow matching 在 55 维的 latent 动作空间中生成 50 步动作块，再由机器人配置映射为 RoboTwin 的 14 维关节指令。PPO 只更新动作专家，Qwen3-VL 底座和动作专家的 MoE 路由器保持冻结。
+用 PPO 或 GRPO 在 RoboTwin 2.0 上微调 `LingbotVLA 2.0 <https://huggingface.co/robbyant/lingbot-vla-v2-6b-robotwin>`__ 的动作专家。RLinf **原生**\ 加载官方发布的 RoboTwin checkpoint，并以它作为训练起点。LingbotVLA 2.0 是基于 Qwen3-VL 底座的视觉-语言-动作模型：它的混合专家（MoE）动作专家通过 flow matching 在 55 维的 latent 动作空间中生成 50 步动作块，再由机器人配置映射为 RoboTwin 的 14 维关节指令。两种算法都只更新动作专家，Qwen3-VL 底座和动作专家的 MoE 路由器保持冻结。
 
 从 Foundation Base 开始监督微调，请参阅 :doc:`LingbotVLA 2.0 SFT <sft_lingbotvlav2>`。
 
 概览
 ----------------------------------------
 
-用 PPO 训练 LingbotVLA 2.0，完成 RoboTwin 2.0 的 ``click_bell`` 任务。
+用 PPO 或 GRPO 训练 LingbotVLA 2.0，完成 RoboTwin 2.0 的 ``click_bell`` 任务。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -27,7 +27,7 @@ LingbotVLA 2.0 强化学习
    .. grid-item-card:: 算法
       :text-align: center
 
-      PPO
+      PPO / GRPO
 
    .. grid-item-card:: 任务
       :text-align: center
@@ -39,7 +39,7 @@ LingbotVLA 2.0 强化学习
 
       1 节点 · 4 GPU（48 GB）
 
-| **你将完成：** 原生安装 → 克隆 RoboTwin 与资产 → 下载检查点 → 填写模型路径 → PPO → 观察 ``env/success_once``。
+| **你将完成：** 原生安装 → 克隆 RoboTwin 与资产 → 下载检查点 → 填写模型路径 → PPO / GRPO → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · RoboTwin 仓库与资产 · LingbotVLA 2.0 与 Qwen3-VL 检查点（见下文步骤）。
 
 任务
@@ -57,6 +57,10 @@ LingbotVLA 2.0 强化学习
      - Click Bell
      - ``robotwin_click_bell_ppo_lingbotvlav2``
      - 从官方 RoboTwin checkpoint 出发，用 PPO 训练动作专家。
+   * - RoboTwin
+     - Click Bell
+     - ``robotwin_click_bell_grpo_lingbotvlav2``
+     - 每组采样 8 条轨迹，使用 GRPO 训练动作专家，无需价值头。
 
 观测与动作
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -120,27 +124,42 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
            - 配置文件
          * - PPO（Click Bell）
            - ``examples/embodiment/config/robotwin_click_bell_ppo_lingbotvlav2.yaml``
+         * - GRPO（Click Bell）
+           - ``examples/embodiment/config/robotwin_click_bell_grpo_lingbotvlav2.yaml``
          * - 模型默认配置（与评测共用）
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
-      在 ``examples/embodiment/config/model/lingbotvlav2.yaml`` 中填写空白的路径字段（训练与独立评测共用，任何路径留空时启动会报错并提示字段名）：
+      在 PPO 或 GRPO 实验配置中填写模型路径与 RoboTwin 资产目录：
 
       .. code-block:: yaml
 
-         model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-         tokenizer_path: ./Qwen3-VL-4B-Instruct
-         lingbotvlav2:
-           training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-           robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-           stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+         env:
+           train:
+             assets_path: ./RoboTwin
+           eval:
+             assets_path: ./RoboTwin
 
-      先导出 RoboTwin 路径，再启动 PPO 训练：
+         actor:
+           model:
+             model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+             tokenizer_path: ./Qwen3-VL-4B-Instruct
+             lingbotvlav2:
+               training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+               robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+               stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+      导出 RoboTwin 路径后启动 PPO 训练：
 
       .. code-block:: bash
 
          export ROBOTWIN_PATH=$PWD/RoboTwin
-         export ROBOTWIN_ASSETS_PATH=$ROBOTWIN_PATH
          rlinf train robotwin_click_bell_ppo_lingbotvlav2
+
+      GRPO 训练使用相同的 YAML 修改，然后运行：
+
+      .. code-block:: bash
+
+         rlinf train robotwin_click_bell_grpo_lingbotvlav2
 
       .. dropdown:: 进阶配置（可选）
 
@@ -148,16 +167,72 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          - **注意力后端**：PPO rollout 和评测复用前缀 KV 缓存，key 序列比 query 序列长，因此使用 ``eager``。:doc:`SFT 示例 <sft_lingbotvlav2>` 使用 ``flex_cached`` 计算整段序列。
          - **Flow-SDE PPO 与价值头预热**：rollout 在每个动作块中随机选一个去噪步按 flow-SDE 采样，其余步沿 ODE 推进。PPO 对该步解码出的 14 个 latent 坐标以 ``logprob_type: token_level`` 和 ``clip_ratio_c: 3.0`` 计算更新，配合 chunk 级奖励与 ``actor.optim.critic_warmup_steps: 20``。
          - **混合精度**：actor 以 ``fp32`` 保存可训练的动作专家权重以避免小学习率更新被舍入，FSDP2 仍以 ``bf16`` 计算，rollout 保留 ``bf16`` 权重副本。
+         - **梯度检查点**：配置默认开启 ``actor.fsdp_config.gradient_checkpointing``\ ，以降低 fp32 6B actor 的激活显存占用；显存充足时可设为 ``false``\ ，以显存换吞吐。
          - **log-prob 漂移保护**：每次更新前 actor 重新计算每个采样 SDE 步的概率。若样本在 rollout 与 actor 间的总 log-probability 差值超过 ``algorithm.max_recompute_logprob_gap: 1.0e-3``，训练停止；最大差值记录在 ``actor/rollout_train_joint_logprob_gap_max``。
-         - **评测 PPO checkpoint**：沿用上面克隆的 RoboTwin 和两条路径导出命令。将 ``PPO_CHECKPOINT_DIR`` 替换为 ``logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/`` 下保存的 ``global_step_N`` 目录路径。placement 与种子设置见 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>`。
+         - **独立评测**：按 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 的 LingbotVLA 2.0 标签页操作。在 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_eval.yaml`` 中填写 RoboTwin 资产目录、模型路径和 checkpoint 路径：
+
+           .. code-block:: yaml
+
+              cluster:
+                component_placement:
+                  rollout: 0-3  # 8 卡主机使用 0-7
+                  env: 0-3
+
+              env:
+                eval:
+                  assets_path: ./RoboTwin
+
+              runner:
+                ckpt_path: ./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
+
+              rollout:
+                model:
+                  model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
+                  tokenizer_path: ./Qwen3-VL-4B-Instruct
+                  lingbotvlav2:
+                    training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
+                    robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
+                    stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
+
+           评测 GRPO checkpoint 时使用 GRPO checkpoint 路径，并在同一 YAML 中设置 ``rollout.model.add_value_head: false``\ 。然后运行：
 
            .. code-block:: bash
 
-              export PPO_CHECKPOINT_DIR="$PWD/logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100"
-              rlinf eval robotwin_click_bell_lingbotvlav2_eval \
-                runner.ckpt_path="${PPO_CHECKPOINT_DIR}/actor/model_state_dict/full_weights.pt"
+              export ROBOTWIN_PATH=$PWD/RoboTwin
+              rlinf eval robotwin_click_bell_lingbotvlav2_eval
 
 可视化与结果
 ----------------------------------------
 
 执行 ``tensorboard --logdir ./logs --port 6006`` 启动 TensorBoard，关注任务成功率指标 ``env/success_once``。传入 ``env.eval.video_cfg.save_video=True`` 可保存评估视频，完整指标与日志后端说明见 :doc:`训练指标 <../../reference/metrics>`。
+
+训练曲线
+~~~~~~~~~~~~
+
+在 RoboTwin 的 ``click_bell`` 任务上，PPO 和 GRPO 各使用 4 张 H20 GPU 训练 100 步。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/lingbotvlav2_robotwin_click_bell_ppo_grpo_success_once.png
+   :align: center
+
+   GRPO（绿色）与 PPO（蓝色）的训练成功率（``env/success_once``）随 TensorBoard 步数的变化。浅色线为每步记录值，深色线为平滑曲线。
+
+Checkpoint 评测
+~~~~~~~~~~~~~~~~~~
+
+所有 checkpoint 使用相同的 64 个固定环境种子评测，每条轨迹最多 400 步，``rollout.model.eval_seed=0``：
+
+.. list-table:: LingbotVLA 2.0 在 RoboTwin 任务上的评测结果（n=64）
+   :header-rows: 1
+
+   * - 任务
+     - 官方权重
+     - RLinf-GRPO（第 100 步）
+     - RLinf-PPO（第 100 步）
+   * - ``click_bell``
+     - **100.00%**
+     - **100.00%**
+     - **100.00%**
+
+在当前版本下，官方权重在默认的 0.01 m 相机近裁剪面下达到 100.00%（64/64）。将 ``env.eval.camera_near`` 设为 0.1 时，同一权重的成功率为 78.13%（50/64）：腕部视角看不到夹爪手指，分数差异来自相机设置。
+
+比较 checkpoint 时，保持环境种子、worker placement、batch size 和 ``rollout.model.eval_seed`` 一致。评测的初始噪声由 ``eval_seed`` 决定，不受模型初始化影响。

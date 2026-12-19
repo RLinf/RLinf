@@ -1997,6 +1997,17 @@ jobs:
           export LINGBOT_VLA_V2_PATH="/workspace/dataset/lingbot-vla-v2"
           rlinf train tests/e2e_tests/embodied/robotwin_ppo_lingbotvlav2.yaml
 
+      - name: RoboTwin-LingBotVLA V2 GRPO test
+        timeout-minutes: 30
+        run: |
+          unset PYTHONPATH
+          export ROBOT_PLATFORM=ALOHA
+          export ROBOTWIN_PATH="/workspace/dataset/RoboTwin"
+          export ROBOTWIN_ASSETS_PATH="/workspace/dataset/RoboTwin"
+          export PYTHONPATH=${ROBOTWIN_PATH}:$PYTHONPATH
+          export LINGBOT_VLA_V2_PATH="/workspace/dataset/lingbot-vla-v2"
+          rlinf train tests/e2e_tests/embodied/robotwin_grpo_lingbotvlav2.yaml
+
       - name: Clean up
         if: always()
         run: |
