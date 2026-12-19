@@ -72,6 +72,7 @@ from rlinf.utils.utils import (
     compute_entropy_from_logits,
     cpu_dict,
     cpu_weight_swap,
+    get_current_device,
     validate_valid_token_scale_cfg,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
@@ -521,7 +522,7 @@ class MAFSDPActor(FSDPActor):
         | tuple[TokenRows, TokenRows, Optional[list[torch.Tensor]]]
     ):
         """Return probabilities and optional entropy aligned with each token row."""
-        device = self.torch_platform.current_device()
+        device = get_current_device(self)
         rows = [row.to(device) for row in m_batch["input_ids"]]
         positions = [row.to(device) for row in m_batch["position_ids"]]
         lengths = list(map(len, rows))
@@ -670,7 +671,7 @@ class MAFSDPActor(FSDPActor):
             batch,
             1,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(self),
         )
         size = self.cfg.algorithm.logprob_forward_micro_batch_size
         split_num = max(1, (len(batch["input_ids"]) + size - 1) // size)
@@ -738,7 +739,7 @@ class MAFSDPActor(FSDPActor):
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
         # batch for forward
-        device = self.torch_platform.current_device()
+        device = get_current_device(self)
         train_head_rows: Optional[list[torch.Tensor]] = None
         if self._score_centering:
             logprobs, entropy, train_head_rows = self.forward_batch(
@@ -947,7 +948,7 @@ class MAFSDPActor(FSDPActor):
             global_batch,
             scale_context,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(self),
         )
         for key in list(global_batch.keys()):
             if key == "idx_to_traj" or key.startswith("extra:"):
@@ -959,7 +960,7 @@ class MAFSDPActor(FSDPActor):
             global_batch,
             self.cfg.algorithm.n_minibatches * self.cfg.actor.micro_batch_size,
             torch.distributed.group.WORLD,
-            self.torch_platform.current_device(),
+            get_current_device(self),
         )
 
         mini_batches = get_iterator_k_split(
@@ -999,7 +1000,7 @@ class MAFSDPActor(FSDPActor):
                         batch,
                         self.cfg.algorithm,
                         task_type=self.task_type,
-                        device=self.torch_platform.current_device(),
+                        device=get_current_device(self),
                         kl_beta=self.reinpp_kl_beta,
                         kl_penalty_type=self.kl_penalty_type,
                     )

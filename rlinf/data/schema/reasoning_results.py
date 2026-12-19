@@ -29,6 +29,7 @@ from rlinf.utils.data_iter_utils import (
     split_list,
 )
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
+from rlinf.utils.utils import get_current_device
 
 if TYPE_CHECKING:
     from vllm.outputs import CompletionOutput
@@ -582,7 +583,7 @@ class RolloutResult:
 
         # when do_down_sample is enabled, there might be no valid rewards
         if self.rewards is not None and self.rewards.numel() == 0:
-            device = Worker.torch_device_type
+            device = get_current_device()
             batch = {
                 "input_ids": torch.zeros(
                     (0, training_seq_length), dtype=torch.long, device=device

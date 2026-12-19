@@ -270,6 +270,37 @@ jobs:
           pkill redis-server 2>/dev/null || true
           rm -rf code-judge/
 
+  searchr1-qwen-fsdp-ascend-test:
+    if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
+    runs-on: ascend
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Create Ascend Agentic environment
+        run: |
+          source .github/scripts/ascend_ci_workspace.sh setup
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend agentic
+
+      - name: Train SearchR1 with SGLang MA-FSDP on Ascend
+        timeout-minutes: 30
+        env:
+          HCCL_INTRA_ROCE_ENABLE: 1
+          HCCL_HOST_SOCKET_PORT_RANGE: 60000-60050
+          HCCL_NPU_SOCKET_PORT_RANGE: 61000-61050
+          RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES: 1
+        run: |
+          cd "$ASCEND_WORK_DIR"
+          unset PYTHONPATH
+          rlinf train tests/e2e_tests/agent/searchr1/qwen2.5-1.5b-fsdp-ascend.yaml
+          PATH="$PWD/.venv/bin:$PATH" ray stop
+
+      - name: Clean up
+        if: always()
+        run: |
+          bash "$GITHUB_WORKSPACE/.github/scripts/ascend_ci_workspace.sh" cleanup
+
   searchr1-qwen-grpo-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).megatron == 'true' || fromJSON(inputs.filters).fsdp == 'true' || fromJSON(inputs.filters).agent_common == 'true' || fromJSON(inputs.filters).searchr1 == 'true' }}
     runs-on: reason

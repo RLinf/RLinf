@@ -35,6 +35,17 @@ from rlinf.scheduler import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
 
 
+def get_current_device(worker: Worker | type[Worker] = Worker) -> torch.device:
+    """Use the worker's device settings, defaulting to the process-wide settings."""
+    device_type = worker.torch_device_type
+    if device_type in (None, "cpu"):
+        return torch.device("cpu")
+    current = worker.torch_platform.current_device()
+    if isinstance(current, (str, torch.device)):
+        return torch.device(current)
+    return torch.device(device_type, current)
+
+
 def clear_memory(sync=True):
     if sync:
         Worker.torch_platform.synchronize()

@@ -23,6 +23,8 @@ import numpy as np
 import torch
 from torch import distributed as dist
 
+from rlinf.utils.utils import get_current_device
+
 if TYPE_CHECKING:
     from rlinf.data.schema.actor_batch import DynamicActorBatch
 
@@ -515,13 +517,9 @@ def get_iterator_dynamic(
         min_num_micro_batch: Minimum number of micro-batches to create
         seq_len_effective: Per-row compute lengths, including backend alignment.
     """
-    from rlinf.scheduler import Worker
-
     assert dist.is_initialized()
     collective_device = (
-        "cpu"
-        if dist.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
+        "cpu" if dist.get_backend(dp_group) == "gloo" else get_current_device()
     )
     if isinstance(batch, (dict, UserDict)):
         if seq_len_effective is None:

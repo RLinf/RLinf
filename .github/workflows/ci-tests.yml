@@ -599,6 +599,7 @@ jobs:
               - 'examples/agent/rstar2/**'
               - 'tests/e2e_tests/agent/rstar2/**'
             agent_searchr1: &agent_searchr1
+              - '.github/scripts/ascend_ci_workspace.sh'
               - 'rlinf/agents/searchr1/**'
               - 'rlinf/algorithms/rewards/searchr1/**'
               - 'examples/agent/searchr1/**'

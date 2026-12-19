@@ -2233,6 +2233,17 @@ def _multi_turn_batch():
     ).to_actor_batch()
 
 
+def test_multi_turn_fsdp_respects_cpu_actor_on_accelerator_host(monkeypatch):
+    from rlinf.scheduler import Worker
+
+    monkeypatch.setattr(Worker, "torch_device_type", "cuda")
+    monkeypatch.setattr(Worker, "torch_platform", torch.cuda)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    actor = _multi_turn_actor(dynamic=True)
+    logprobs = actor.forward_batch(_multi_turn_batch())
+    assert all(row.device.type == "cpu" for row in logprobs)
+
+
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_forward_matches_individual_sequences_and_gradients(dynamic):
     import copy
