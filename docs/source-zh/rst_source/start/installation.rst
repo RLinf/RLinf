@@ -115,6 +115,8 @@
    * - ``--platform``
      - ``nvidia``\ （默认）、``amd``、``ascend``、``musa``、``kunlun``、``biren``、``metax``、``iluvatar``\ （``iluvatar`` 复用已安装的天数智芯 CoreX PyTorch；Intel XPU 使用 PyTorch XPU 环境，暂不通过 ``--platform`` 选项安装，详见 :ref:`硬件支持矩阵 <model-hardware-support>`）
 
+使用 ``agentic --platform amd`` 时，请在 ``rocm/primus`` 等 ROCm Megatron 镜像中运行安装脚本。使用镜像自带的 Python，另选一个目录创建虚拟环境，复用镜像中的 ROCm 版 PyTorch 和 Transformer Engine。如果镜像中没有所选的 rollout 引擎，脚本会发出警告，只安装 Megatron 训练环境。
+
 .. dropdown:: 更多安装参数（可选）
 
    .. list-table::
