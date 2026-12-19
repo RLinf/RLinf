@@ -22,13 +22,15 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
 from omegaconf import DictConfig, OmegaConf, open_dict
 
+from rlinf.scheduler.cluster.utils import parse_rank_config
 from rlinf.scheduler.hardware.accelerators.mps import (
+    _inventory,
     check_mps_prerequisites,
     disabled_mps_environment,
     mps_daemon,
@@ -57,6 +59,79 @@ def _resolve_group_caps(
     if not caps:
         return None
     return {cfg[side]["group_name"]: cap for side, cap in caps.items()}
+
+
+def _component_placements(cfg: DictConfig) -> dict[str, object]:
+    """Map each component name in cluster.component_placement to its raw placement spec."""
+    raw = (cfg.get("cluster") or {}).get("component_placement") or {}
+    placements: dict[str, object] = {}
+    for components, placement in raw.items():
+        for component in str(components).split(","):
+            placements[component.strip()] = placement
+    return placements
+
+
+def _parse_placement_gpus(spec: object) -> tuple[int, ...] | None:
+    """Normalize a component_placement entry to sorted GPU indices, or None for 'all'."""
+    if isinstance(spec, Mapping):
+        if spec.get("node_group") == "node":
+            return ()
+        spec = spec.get("placement")
+    if spec is None or isinstance(spec, bool):
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    text = str(spec).strip()
+    if not text:
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    gpus: set[int] = set()
+    use_all = False
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        fields = part.split(":")
+        if len(fields) > 2:
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        resource_spec = fields[0].strip()
+        if not resource_spec:
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        if resource_spec.lower() == "all":
+            use_all = True
+            continue
+        try:
+            ranks = parse_rank_config(resource_spec)
+        except (AssertionError, ValueError) as error:
+            raise ValueError(
+                f"Invalid component placement {spec!r}: {error}"
+            ) from error
+        if not ranks or any(rank < 0 for rank in ranks):
+            raise ValueError(f"Invalid component placement: {spec!r}")
+        gpus.update(ranks)
+    if use_all:
+        return None
+    if not gpus:
+        raise ValueError(f"Invalid component placement: {spec!r}")
+    return tuple(sorted(gpus))
+
+
+def _resolve_mps_gpu_indices(cfg: DictConfig) -> tuple[int, ...] | None:
+    """Resolve physical GPU indices placed for env/rollout, or None for all host GPUs."""
+    placements = _component_placements(cfg)
+    gpus: set[int] = set()
+    use_all = False
+    for side in ("env", "rollout"):
+        if side not in placements:
+            use_all = True
+            continue
+        parsed = _parse_placement_gpus(placements[side])
+        if parsed is None:
+            use_all = True
+        else:
+            gpus.update(parsed)
+    if use_all:
+        return None
+    if not gpus:
+        raise ValueError("Managed MPS requires GPU placement for env or rollout")
+    return tuple(sorted(gpus))
 
 
 def _child_launch_environment(environment: dict[str, str]) -> dict[str, str]:
@@ -168,8 +243,11 @@ def launch_config(cfg: DictConfig, training_script: Path) -> int:
             "--config-name",
             "training",
         ]
+        gpu_indices = _resolve_mps_gpu_indices(cfg) if caps else None
         with mps_session(
-            log_dir, group_caps=_resolve_group_caps(cfg, caps)
+            log_dir,
+            group_caps=_resolve_group_caps(cfg, caps),
+            gpu_indices=gpu_indices,
         ) as environment:
             returncode = _run_child(command, _child_launch_environment(environment))
     return returncode if returncode >= 0 else 128 - returncode
@@ -217,16 +295,19 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> dict:
         return json.loads(result)
 
 
-def discover_resources(directory: Path, min_percentage: int) -> dict:
+def discover_resources(
+    directory: Path, min_percentage: int, gpu_indices: Sequence[int] | None = None
+) -> dict:
     """Measure SM limits using fresh CUDA contexts in probe subprocesses.
 
     The launcher does not create CUDA contexts. Stop the owned MPS daemon
     after probing, before training starts.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    # Inspect the same physical GPU set that mps_daemon exposes regardless of shell masks.
+    devices = _inventory(gpu_indices)
+    # Inspect only the placed physical GPUs (same set mps_daemon exposes), ignoring shell masks.
     probe_env = disabled_mps_environment(directory)
-    probe_env.pop("CUDA_VISIBLE_DEVICES", None)
+    probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())
     inventory = _probe(probe_env)["devices"]
     drivers = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
@@ -238,14 +319,14 @@ def discover_resources(directory: Path, min_percentage: int) -> dict:
         (d["name"], d["sms"], tuple(d["compute_capability"])) for d in inventory
     }
     if len(signatures) != 1:
-        raise ValueError("MPS tuning currently requires homogeneous visible GPUs")
+        raise ValueError("MPS tuning currently requires homogeneous placed GPUs")
     physical_sms = inventory[0]["sms"]
     get_logger().info(
         f"MPS resource probe: {inventory[0]['name']}, "
         f"{physical_sms} SMs/GPU, {len(inventory)} GPUs, driver={driver}",
     )
     mapping = {}
-    with mps_daemon(directory) as (environment, _):
+    with mps_daemon(directory, gpu_indices=gpu_indices) as (environment, _):
         for percentage in range(min_percentage, 101):
             environment["CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"] = str(percentage)
             devices = _probe(environment, mps=True)["devices"]
@@ -388,7 +469,8 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
     """Validate enabled MPS and return either fixed caps or automatic tuning settings."""
     mps = dict(cfg.get("mps") or {})
     percentages = {side: mps.get(f"{side}_percentage") for side in FULL_CAPS}
-    if int(cfg.cluster.get("num_nodes", 1)) != 1:
+    cluster_cfg = cfg.get("cluster") or {}
+    if int(cluster_cfg.get("num_nodes", 1)) != 1:
         raise ValueError("Managed MPS requires a single node")
     names = [(cfg.get(side) or {}).get("group_name") for side in ("env", "rollout")]
     if not all(isinstance(name, str) and name.strip() for name in names):
@@ -405,6 +487,7 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
             "Managed MPS requires an in-process CUDA rollout backend; "
             "rollout.rollout_backend='sglang' is unsupported"
         )
+    _resolve_mps_gpu_indices(cfg)
     if any(value is not None for value in percentages.values()):
         return {
             side: 100
@@ -412,12 +495,22 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
             else _validate_int(f"mps.{side}_percentage", value, minimum=1, maximum=100)
             for side, value in percentages.items()
         }, None
-    env_train = (cfg.get("env") or {}).get("train") or {}
+    env_train = (cfg.get("env") or {}).get("train")
+    if not isinstance(env_train, Mapping):
+        raise ValueError(
+            "Automatic MPS tuning requires a non-null env.train config; "
+            "use fixed MPS quotas"
+        )
     if env_train.get("envs") is not None:
         raise ValueError(
             "Automatic MPS tuning requires a single-env env.train config; "
             "use fixed MPS quotas"
         )
+    _validate_int(
+        "env.train.max_steps_per_rollout_epoch",
+        env_train.get("max_steps_per_rollout_epoch"),
+        minimum=1,
+    )
     loss_type = (cfg.get("algorithm") or {}).get("loss_type")
     if loss_type in _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES:
         raise ValueError(
@@ -435,28 +528,37 @@ def validate_tuning(cfg: DictConfig) -> tuple[dict[str, int] | None, dict | None
             f"(got {rollout_backend!r}); use fixed MPS quotas for other in-process "
             "CUDA rollout backends"
         )
-    if cfg.runner.get("use_training_pipeline", False):
+    runner_cfg = cfg.get("runner") or {}
+    if runner_cfg.get("use_training_pipeline", False):
         raise ValueError(
             "Automatic MPS tuning measures synchronous rollouts; "
             "runner.use_training_pipeline requires fixed MPS quotas"
         )
-    if cfg.runner.get("only_eval", False):
+    if runner_cfg.get("only_eval", False):
         raise ValueError("Automatic MPS tuning is not supported with runner.only_eval")
     if (cfg.get("reward") or {}).get("use_reward_model", False):
         raise ValueError(
             "Automatic MPS tuning does not run compute_rewards; reward workers require fixed MPS quotas"
         )
-    if cfg.rollout.pipeline_stage_num < 2:
+    pipeline_stage_num = rollout_cfg.get("pipeline_stage_num", 1)
+    if pipeline_stage_num is None:
+        pipeline_stage_num = 1
+    if (
+        isinstance(pipeline_stage_num, bool)
+        or not isinstance(pipeline_stage_num, int)
+        or pipeline_stage_num < 2
+    ):
         raise ValueError(
             "MPS pair tuning requires at least two pipeline stages for overlap"
         )
-    placements = {}
-    for components, placement in cfg.cluster.component_placement.items():
-        for component in components.split(","):
-            placements[component.strip()] = placement
-    if placements.get("rollout") is None or placements.get("rollout") != placements.get(
-        "env"
-    ):
+    placements = _component_placements(cfg)
+    if "env" not in placements or "rollout" not in placements:
+        raise ValueError(
+            "MPS tuning requires matching env/rollout placement for colocated pairs"
+        )
+    env_gpus = _parse_placement_gpus(placements["env"])
+    rollout_gpus = _parse_placement_gpus(placements["rollout"])
+    if env_gpus == () or env_gpus != rollout_gpus:
         raise ValueError(
             "MPS tuning requires matching env/rollout placement for colocated pairs"
         )
@@ -522,7 +624,7 @@ def trial_config(cfg, directory: Path, settings: dict):
             settings["warmup_windows"] + settings["measure_windows"]
         )
         if settings.get("window_chunks") is not None:
-            num_action_chunks = (trial.actor.get("model") or {}).get(
+            num_action_chunks = ((trial.get("actor") or {}).get("model") or {}).get(
                 "num_action_chunks", 1
             )
             trial.env.train.max_steps_per_rollout_epoch = (
@@ -541,13 +643,14 @@ def trial_config(cfg, directory: Path, settings: dict):
 def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | None:
     """Return worker quotas, or None to train without MPS."""
     caps, settings = validate_tuning(cfg)
-    check_mps_prerequisites()
+    gpu_indices = _resolve_mps_gpu_indices(cfg)
+    check_mps_prerequisites(gpu_indices)
     if settings is None:
         get_logger().info(f"Using configured MPS quotas {caps}; skipping calibration")
         return caps
     num_action_chunks = _validate_int(
         "actor.model.num_action_chunks",
-        (cfg.actor.get("model") or {}).get("num_action_chunks", 1),
+        ((cfg.get("actor") or {}).get("model") or {}).get("num_action_chunks", 1),
         minimum=1,
     )
     full_chunks = cfg.env.train.max_steps_per_rollout_epoch // num_action_chunks
@@ -593,6 +696,7 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
             mps_session(
                 directory,
                 group_caps=_resolve_group_caps(config, caps) if use_mps else None,
+                gpu_indices=gpu_indices,
             ) as environment,
             (directory / "run.log").open("w") as log,
         ):
@@ -631,7 +735,9 @@ def tune_before_training(cfg, log_dir: Path, training_script: Path) -> dict | No
             f"native {native_baseline['window_s']:.3f}s; training without MPS."
         )
         return None
-    resources = discover_resources(root / "resource_probe", settings["min_percentage"])
+    resources = discover_resources(
+        root / "resource_probe", settings["min_percentage"], gpu_indices=gpu_indices
+    )
     search = search_pair(
         measure,
         mps_baseline=baseline,

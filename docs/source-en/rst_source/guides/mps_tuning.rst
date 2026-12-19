@@ -134,7 +134,7 @@ Compatibility and Constraints
 - Subprocess or CPU simulators (such as LIBERO, CALVIN, or Habitat) do not
   create a CUDA context inside the env worker process and time out during MPS
   attachment verification.
-- Automatic tuning requires homogeneous visible GPUs, matching env/rollout
+- Automatic tuning requires homogeneous placed GPUs, matching env/rollout
   placement, a single-environment ``env.train`` configuration, at least two
   rollout pipeline stages, and standard synchronous embodied rollouts with the
   HuggingFace backend.

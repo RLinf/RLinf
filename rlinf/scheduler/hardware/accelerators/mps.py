@@ -23,7 +23,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -222,7 +222,7 @@ def verify_current_process(
     )
 
 
-def check_mps_prerequisites() -> None:
+def check_mps_prerequisites(gpu_indices: Sequence[int] | None = None) -> None:
     """Verify the current host supports NVIDIA MPS before starting trials."""
     from .accelerator import AcceleratorType, AcceleratorUtil
 
@@ -241,10 +241,10 @@ def check_mps_prerequisites() -> None:
         raise RuntimeError(
             "NVIDIA MPS requires executable(s) on PATH: " + ", ".join(missing)
         )
-    _inventory()
+    _inventory(gpu_indices)
 
 
-def _inventory() -> dict[str, str]:
+def _inventory(gpu_indices: Sequence[int] | None = None) -> dict[str, str]:
     result = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader"],
         capture_output=True,
@@ -252,16 +252,34 @@ def _inventory() -> dict[str, str]:
         check=True,
         timeout=10,
     )
-    devices = {}
+    available: dict[int, tuple[str, str]] = {}
     for line in result.stdout.splitlines():
         if not line.strip():
             continue
         index, uuid, capability = (field.strip() for field in line.split(","))
+        available[int(index)] = (uuid, capability)
+    if not available:
+        raise RuntimeError("No NVIDIA GPUs available for MPS")
+    if gpu_indices is None:
+        selected = sorted(available)
+    else:
+        selected = sorted(set(gpu_indices))
+        if not selected:
+            raise ValueError("Managed MPS requires at least one GPU index")
+        missing = [idx for idx in selected if idx not in available]
+        if missing:
+            raise ValueError(
+                f"Placed GPU index(es) {missing} not found on host "
+                f"(available: {sorted(available)})"
+            )
+    devices: dict[str, str] = {}
+    for idx in selected:
+        uuid, capability = available[idx]
+        if uuid.startswith("MIG-"):
+            raise ValueError("Managed MPS does not support MIG devices")
         if float(capability) < 7:
             raise ValueError("Managed MPS requires Volta or newer NVIDIA GPUs")
-        devices[index] = uuid
-    if not devices:
-        raise RuntimeError("No NVIDIA GPUs available for MPS")
+        devices[str(idx)] = uuid
     # RLinf places workers by physical index independently of the shell's mask.
     if "MIG-" in os.environ.get("CUDA_VISIBLE_DEVICES", ""):
         raise ValueError("Managed MPS does not support MIG devices")
@@ -269,16 +287,19 @@ def _inventory() -> dict[str, str]:
 
 
 @contextmanager
-def mps_daemon(log_dir: Path) -> Iterator[tuple[dict[str, str], dict[str, str]]]:
+def mps_daemon(
+    log_dir: Path, gpu_indices: Sequence[int] | None = None
+) -> Iterator[tuple[dict[str, str], dict[str, str]]]:
     """Own a private daemon without changing os.environ.
 
     Args:
         log_dir: Directory for daemon logs.
+        gpu_indices: Optional physical GPU indices to expose; defaults to all host GPUs.
 
     Yields:
         Client environment and the physical-index to GPU UUID mapping.
     """
-    devices = _inventory()
+    devices = _inventory(gpu_indices)
     directory = Path(log_dir).resolve() / "mps"
     directory.mkdir(parents=True, exist_ok=True)
     # Reserve 24 bytes for "rlinf-mps-XXXXXXXX/pipes".
@@ -328,7 +349,10 @@ def mps_daemon(log_dir: Path) -> Iterator[tuple[dict[str, str], dict[str, str]]]
 
 @contextmanager
 def mps_session(
-    log_dir: Path, *, group_caps: dict[str, int] | None = None
+    log_dir: Path,
+    *,
+    group_caps: dict[str, int] | None = None,
+    gpu_indices: Sequence[int] | None = None,
 ) -> Iterator[dict[str, str]]:
     """Yield a child environment with worker quotas; absent caps disable MPS.
 
@@ -338,7 +362,7 @@ def mps_session(
     if not group_caps:
         yield disabled_mps_environment(log_dir)
         return
-    with mps_daemon(log_dir) as (environment, devices):
+    with mps_daemon(log_dir, gpu_indices=gpu_indices) as (environment, devices):
         session = {
             "groups": dict(group_caps),
             "devices": devices,

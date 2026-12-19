@@ -168,6 +168,9 @@ pipes = Path(os.environ["CUDA_MPS_PIPE_DIRECTORY"])
 cmd = "-d" if "-d" in sys.argv else sys.stdin.read().strip()
 with open(os.environ["FAKE_MPS_COMMANDS"], "a") as log:
     log.write(f"{pipes} {cmd}\n")
+if cmd == "-d":
+    with open(Path(os.environ["FAKE_MPS_COMMANDS"]).with_name("visible.log"), "a") as vlog:
+        vlog.write(os.environ.get("CUDA_VISIBLE_DEVICES", "") + "\n")
 if cmd == "get_server_list":
     print(1234)
 elif cmd.startswith("get_client_list") and (pipes / "client").exists():
@@ -212,7 +215,20 @@ def fake_cuda(fake_mps, monkeypatch):
     src.write_text(r"""
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+static int is_het_device(int d) {
+    if (!getenv("FAKE_CUDA_HETEROGENEOUS")) return 0;
+    char *v = getenv("CUDA_VISIBLE_DEVICES");
+    if (!v) return d == 1;
+    char *p = v;
+    for (int i = 0; i < d; ++i) {
+        p = strchr(p, ',');
+        if (!p) return 0;
+        p++;
+    }
+    return strncmp(p, "GPU-bbb", 7) == 0;
+}
 int cuInit(unsigned flags) { return 0; }
 int cuDeviceGetCount(int *c) {
     char *v = getenv("CUDA_VISIBLE_DEVICES");
@@ -223,7 +239,8 @@ int cuDeviceGet(int *d, int o) { *d = o; return 0; }
 int cuDeviceGetName(char *n, int s, int d) { snprintf(n, s, "Fake GPU"); return 0; }
 int cuDeviceGetAttribute(int *v, int a, int d) {
     char *q = getenv("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE");
-    *v = a == 16 ? (q ? (108 * atoi(q) / 200) * 2 : 108) : (a == 75 ? 8 : 0); return 0;
+    int sms = is_het_device(d) ? 80 : 108;
+    *v = a == 16 ? (q ? (sms * atoi(q) / 200) * 2 : sms) : (a == 75 ? 8 : 0); return 0;
 }
 int cuCtxCreate_v2(void **c, unsigned f, int d) {
     char *p = getenv("CUDA_MPS_PIPE_DIRECTORY"), b[4096];
@@ -589,9 +606,50 @@ def test_validate_tuning_guards(config):
         ("mps.auto_tuning.max_trials", 0, "max_trials"),
         ("mps.auto_tuning.trial_timeout_s", float("nan"), "trial_timeout_s"),
         ("mps.auto_tuning.trial_timeout_s", float("inf"), "trial_timeout_s"),
+        ("rollout.pipeline_stage_num", None, "pipeline stages"),
+        ("env.train", None, "env.train"),
+        ("env.train", {}, "max_steps_per_rollout_epoch"),
     ]:
         with pytest.raises(ValueError, match=pat):
             validate_tuning(clone(**{key: val}))
+
+    # Omitted pipeline_stage_num raises ValueError (not ConfigAttributeError); fixed quota allows env.train=None.
+    no_stage = clone()
+    del no_stage.rollout["pipeline_stage_num"]
+    with pytest.raises(ValueError, match="pipeline stages"):
+        validate_tuning(no_stage)
+    assert validate_tuning(
+        clone(**{"env.train": None, "mps.rollout_percentage": 85})
+    ) == (
+        {"env": 100, "rollout": 85},
+        None,
+    )
+
+    # Equivalent colocated placements normalize to the same GPU set; mismatched/invalid ones fail.
+    for placement in [
+        {"env": 0, "rollout": "0"},
+        {"env": "0-1", "rollout": "0,1"},
+        {"env": "0, 1", "rollout": "0,1"},
+        {"env": "1,0", "rollout": "0,1"},
+        {"env": "0-1:0-3", "rollout": "0,1"},
+        {"env": {"placement": "0-1"}, "rollout": "0,1"},
+    ]:
+        caps, settings = validate_tuning(
+            clone(**{"cluster.component_placement": placement})
+        )
+        assert caps is None and settings is not None
+
+    for placement in [
+        {"env": "0", "rollout": "1"},
+        {"env": "0", "rollout": "all"},
+        {"env": "3-1", "rollout": "3-1"},
+        {
+            "env": {"node_group": "node", "placement": "0"},
+            "rollout": {"node_group": "node", "placement": "0"},
+        },
+    ]:
+        with pytest.raises(ValueError):
+            validate_tuning(clone(**{"cluster.component_placement": placement}))
 
 
 def test_probe_ignores_visible_mask_and_long_paths(
@@ -863,3 +921,70 @@ def test_mps_host_prerequisite_guards(config, fake_mps, monkeypatch, tmp_path):
             cfg.mps.env_percentage = 80
         with pytest.raises(ValueError, match="Volta"):
             tune_before_training(cfg, tmp_path / "log", script)
+
+
+def test_gpu_placement_scoping(config, fake_mps, fake_cuda, monkeypatch, tmp_path):
+    """Probing, prerequisite checks, and MPS daemon bind only placed GPUs."""
+    monkeypatch.setenv("FAKE_CUDA_HETEROGENEOUS", "1")
+    with pytest.raises(ValueError, match="homogeneous"):
+        discover_resources(tmp_path / "all", 95)
+
+    res = discover_resources(tmp_path / "g0", 95, gpu_indices=[0])
+    assert len(res["devices"]) == 1 and res["sm_by_percentage"][100] == 108
+    visible_log = fake_mps / "visible.log"
+    assert visible_log.read_text().splitlines() == ["GPU-aaa"]
+
+    script = fake_mps / "training_scoped.py"
+    script.write_text(
+        r"""
+import json, os, sys
+from pathlib import Path
+from omegaconf import OmegaConf
+a = sys.argv
+cfg = OmegaConf.load(Path(a[a.index("--config-path") + 1]) / (a[a.index("--config-name") + 1] + ".yaml"))
+sess = json.loads(os.environ.get("RLINF_MPS_SESSION", "null"))
+if cfg.mps.get("trial", False):
+    q = sess["groups"]["Rollout"] if sess else 100
+    w = 10 + (q - 97) ** 2 / 100 if sess else 11
+    (Path(cfg.runner.logger.log_path) / "measurement.json").write_text(
+        json.dumps({"window_s": w, "service_s": {"rollout": 2, "env": 5}})
+    )
+else:
+    Path(__file__).with_suffix(".json").write_text(json.dumps({"session": sess}))
+"""
+    )
+    for fixed in (False, True):
+        visible_log.unlink(missing_ok=True)
+        cfg = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+        cfg.cluster.component_placement = {"actor,env,rollout": 0}
+        cfg.runner.logger.log_path = str(tmp_path / f"run_{fixed}")
+        if fixed:
+            cfg.mps.env_percentage = 80
+        assert launch_config(cfg, script) == 0
+        out = json.loads(script.with_suffix(".json").read_text())
+        assert out["session"]["devices"] == {"0": "GPU-aaa"}
+        assert set(visible_log.read_text().splitlines()) == {"GPU-aaa"}
+
+    monkeypatch.delenv("FAKE_CUDA_HETEROGENEOUS", raising=False)
+    smi = fake_mps / "nvidia-smi"
+    smi.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        "print('fake' if '--query-gpu=driver_version' in sys.argv else '0, GPU-aaa, 8.0\\n1, GPU-bbb, 6.1')\n"
+    )
+    smi.chmod(0o755)
+    with pytest.raises(ValueError, match="Volta"):
+        tune_before_training(config, tmp_path / "all_prevolta", script)
+
+    scoped = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+    scoped.cluster.component_placement = {"actor,env,rollout": 0}
+    scoped.mps.env_percentage = 80
+    assert tune_before_training(scoped, tmp_path / "g0_prevolta", script) == {
+        "env": 80,
+        "rollout": 100,
+    }
+
+    oob = OmegaConf.create(OmegaConf.to_container(config, resolve=False))
+    oob.cluster.component_placement = {"actor,env,rollout": 2}
+    oob.mps.env_percentage = 80
+    with pytest.raises(ValueError, match="not found on host"):
+        tune_before_training(oob, tmp_path / "oob", script)
