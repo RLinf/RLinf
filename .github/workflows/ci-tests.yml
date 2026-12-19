@@ -888,7 +888,11 @@ jobs:
               - 'toolkits/rlt/**'
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
+              # test_data.py and test_envs.py load these scripts and configs.
               - 'examples/reward/preprocess_reward_dataset.py'
+              - 'toolkits/rmbench/**'
+              - 'evaluations/rmbench/*.yaml'
+              - 'examples/sft/config/rmbench_sft_openpi_pi05.yaml'
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
@@ -990,6 +994,8 @@ jobs:
               - *toolkits_no_ci
               - 'cli/**'
               - 'toolkits/openwam/**'
+              - 'toolkits/rmbench/**'
+              - 'rlinf/envs/sim/rmbench/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
