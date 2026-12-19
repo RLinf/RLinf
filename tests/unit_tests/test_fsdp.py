@@ -8772,6 +8772,7 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     actor = _multi_turn_actor(False)
     actor._mm_processor = None
+    actor._mm_image_cache = {}
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},

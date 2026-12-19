@@ -107,6 +107,29 @@ class Collector:
         """
         yield key, item
 
+    def on_get(self, item: Any, key: Any) -> Any:
+        """Observe or transform an item when it is dequeued from the channel.
+
+        Args:
+            item: The dequeued item.
+            key: The key it was dequeued from.
+
+        Returns:
+            The item to deliver to the consumer.
+        """
+        return item
+
+    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
+        """Observe items dropped when ``remove_key`` or ``clear`` drops ``key``.
+
+        Args:
+            key: The key being removed.
+            dropped_items: Queued items dropped for ``key``.
+        """
+
+    def on_clear(self) -> None:
+        """Reset any pending collector state when ``clear(key=None)`` runs."""
+
 
 class Dispatcher:
     """Decide which consumer receives each item.

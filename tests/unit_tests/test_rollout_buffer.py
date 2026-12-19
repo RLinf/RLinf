@@ -1562,3 +1562,83 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert actual.task_name == "searchr1"
         assert actual.group_metadata().earliest_version == actual.version_start[0]
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
+
+
+def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop():
+    """Pre-filter metrics include all0, all1, and mixed groups before filtering."""
+
+    async def run():
+        worker = _make_worker(rollout_batch_size=2, reject_equal_reward=True)
+        dataloader_channel = _QueueChannel()
+        agent_output_channel = _QueueChannel()
+        rollout_channel = _QueueChannel()
+        resident = asyncio.create_task(
+            worker.run_continuously(
+                agent_output_channel, dataloader_channel, rollout_channel
+            )
+        )
+        try:
+            for _ in range(4):
+                await asyncio.wait_for(dataloader_channel._queue.get(), timeout=5)
+            # 1 all-zero group, 1 all-one group (both dropped), 2 mixed groups (buffered).
+            agent_output_channel.put(_result(group_id=0, rewards=[0.0, 0.0]))
+            agent_output_channel.put(_result(group_id=1, rewards=[1.0, 1.0]))
+            agent_output_channel.put(_result(group_id=2, rewards=[1.0, 0.0]))
+            agent_output_channel.put(_result(group_id=3, rewards=[0.0, 1.0]))
+            await asyncio.sleep(0.05)
+
+            assert worker.buffer._buffered_groups() == 2
+            metrics = worker.buffer.get_step_metrics()
+            assert metrics["finished_groups"] == 4
+            assert metrics["finished_trajectories"] == 8
+            assert metrics["finished_trajectories_per_hour"] > 0.0
+            assert metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
+            assert metrics["group_all_zero_rate"] == pytest.approx(0.25)
+            assert metrics["group_all_one_rate"] == pytest.approx(0.25)
+            assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+            assert metrics["dropped_equal_reward"] == 2
+
+            # Draining resets counters and omits conditional rates on empty windows.
+            next_metrics = worker.buffer.get_step_metrics()
+            assert next_metrics["finished_groups"] == 0
+            assert "raw_rollout_reward_mean" not in next_metrics
+            assert "group_mixed_rate" not in next_metrics
+        finally:
+            await worker.stop()
+            await asyncio.wait_for(resident, timeout=5)
+
+    asyncio.run(run())
+
+
+def test_prefilter_rollout_metrics_handle_none_rewards():
+    """Groups whose rewards contain None do not crash pre-filter metrics."""
+    buffer = RolloutBuffer(_cfg(rollout_batch_size=2), _ToyDataset(8))
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=0,
+            task_name=None,
+            earliest_version=0,
+            completion_version=0,
+            rewards=[None, None],
+            num_gen_tokens=4,
+            num_generate_calls=2,
+        )
+    )
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=1,
+            task_name=None,
+            earliest_version=0,
+            completion_version=0,
+            rewards=[0.0, None, 1.0],
+            num_gen_tokens=6,
+            num_generate_calls=3,
+        )
+    )
+    metrics = buffer.get_step_metrics()
+    assert metrics["finished_groups"] == 2
+    assert metrics["finished_trajectories"] == 5
+    assert metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
+    assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+    assert metrics["group_all_zero_rate"] == pytest.approx(0.0)
+    assert metrics["group_all_one_rate"] == pytest.approx(0.0)

@@ -23,19 +23,25 @@ conversation continues (token-in, token-out, TITO), and parsing the engine's
 text back into an assistant message and a ``chat.completion`` body.
 """
 
+import hashlib
 import json
+import re
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
+from rlinf.workers.rollout.session_server.media_store import (
+    _sniff_media_type,
+    decode_base64_image,
+)
 
 
 class ChatCheckpoint(NamedTuple):
     """The state a turn started from, for a retried request to render from.
 
-    Restoring a rollback means restoring all four at once, and the rollback
+    Restoring a rollback means restoring all fields at once, and the rollback
     that uses it consumes it: a conversation's checkpoint is None once one
     rollback has run.
     """
@@ -44,6 +50,7 @@ class ChatCheckpoint(NamedTuple):
     last_input: Optional[list[int]]
     last_output: Optional[list[int]]
     tools: Optional[list]
+    last_image_hashes: Optional[list[str]] = None
 
 
 @dataclass
@@ -51,21 +58,22 @@ class ChatConversation:
     """The server-side copy of one session's chat history.
 
     ``messages`` is the conversation as the server knows it, the assistant
-    messages it parsed itself included. ``tools`` is the tool list the
-    stored tokens were rendered under. ``checkpoint`` is the state the last
-    turn started from, kept so a retried request renders from before that
-    turn; it is None once a rollback has consumed it. The three are set
-    together once a turn has run.
+    messages it parsed itself included, with any multimodal image blocks
+    normalized to lightweight SHA-256 placeholders. ``tools`` is the tool list
+    the stored tokens were rendered under. ``checkpoint`` is the state the last
+    turn started from, kept so a retried request renders from before that turn;
+    it is None once a rollback has consumed it.
     """
 
     messages: list[dict]
     tools: Optional[list]
     checkpoint: Optional[ChatCheckpoint]
+    image_hashes: Optional[list[str]] = None
 
 
 @dataclass
 class RenderedInput:
-    """One rendered request: its token ids and the history to store.
+    """One rendered request: its compact token ids, optional images, and history.
 
     ``messages`` is the conversation as it stands after this request's
     messages, without the answer: the stored history, plus what this request
@@ -78,6 +86,9 @@ class RenderedInput:
     messages: list[dict]
     # The request repeats the last one, so the worker drops that turn.
     rollback: bool = False
+    image_bytes: Optional[list[bytes]] = None
+    image_hashes: Optional[list[str]] = None
+    image_media_types: Optional[list[str]] = None
 
 
 @dataclass
@@ -98,7 +109,11 @@ class ChatCompletions:
     body out — so the session's lifecycle stays with the worker.
     """
 
-    def __init__(self, agentic_tokenizer: AgenticTokenizer, model_name: str):
+    def __init__(
+        self,
+        agentic_tokenizer: AgenticTokenizer,
+        model_name: str,
+    ):
         """
         Args:
             agentic_tokenizer: The model family's tokenizer, already
@@ -108,6 +123,49 @@ class ChatCompletions:
         """
         self._tokenizer = agentic_tokenizer
         self._model_name = model_name
+        (
+            self._vision_start_id,
+            self._image_pad_id,
+            self._vision_end_id,
+            self._forbidden_literal_visual_ids,
+        ) = self._resolve_visual_markers()
+
+    def _resolve_visual_markers(
+        self,
+    ) -> tuple[Optional[int], Optional[int], Optional[int], frozenset[int]]:
+        """Resolve vision placeholder token IDs when present in the vocab."""
+        tokenizer = self._tokenizer.tokenizer
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        markers = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
+        resolved: list[Optional[int]] = []
+        for token_str in markers:
+            token_id = tokenizer.convert_tokens_to_ids(token_str)
+            if (
+                isinstance(token_id, int)
+                and not isinstance(token_id, bool)
+                and token_id >= 0
+                and (unk_id is None or token_id != unk_id)
+            ):
+                resolved.append(token_id)
+            else:
+                resolved.append(None)
+        if any(token_id is None for token_id in resolved) or len(set(resolved)) != 3:
+            return None, None, None, frozenset()
+        vision_start_id, image_pad_id, vision_end_id = resolved
+        forbidden = {vision_start_id, image_pad_id}
+        video_pad_id = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+        if (
+            isinstance(video_pad_id, int)
+            and not isinstance(video_pad_id, bool)
+            and video_pad_id >= 0
+            and (unk_id is None or video_pad_id != unk_id)
+        ):
+            forbidden.add(video_pad_id)
+        return vision_start_id, image_pad_id, vision_end_id, frozenset(forbidden)
+
+    def default_stop_token_ids(self) -> list[int]:
+        """Return end-of-turn stop token IDs for tokenizer-less serving."""
+        return self._tokenizer.stop_token_ids()
 
     def check_request(self, body: dict, sampling_params: dict) -> Optional[str]:
         """The request's contract with this entry, or why it is refused.
@@ -178,6 +236,92 @@ class ChatCompletions:
             overrides["stop"] = stop
         return overrides
 
+    def _reject_literal_visual_tokens_in_messages(self, messages: list[dict]) -> None:
+        """Fail fast if any plain-text field contains literal visual markers."""
+        if not self._forbidden_literal_visual_ids:
+            return
+        tokenizer = self._tokenizer.tokenizer
+        for message in messages:
+            content = message.get("content")
+            text_segments: list[str] = []
+            if isinstance(content, str) and content:
+                text_segments.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and (
+                        part.get("type") == "text" or "text" in part
+                    ):
+                        text = part.get("text")
+                        if isinstance(text, str) and text:
+                            text_segments.append(text)
+            reasoning_content = message.get("reasoning_content")
+            if isinstance(reasoning_content, str) and reasoning_content:
+                text_segments.append(reasoning_content)
+            tool_calls = message.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for call in tool_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    function = call.get("function")
+                    if not isinstance(function, dict):
+                        continue
+                    fn_name = function.get("name")
+                    if isinstance(fn_name, str) and fn_name:
+                        text_segments.append(fn_name)
+                    arguments = function.get("arguments")
+                    if isinstance(arguments, str) and arguments:
+                        text_segments.append(arguments)
+                    elif isinstance(arguments, (dict, list)):
+                        text_segments.append(json.dumps(arguments, ensure_ascii=False))
+            for text in text_segments:
+                token_ids = tokenizer.encode(text, add_special_tokens=False)
+                for token_id in token_ids:
+                    if token_id in self._forbidden_literal_visual_ids:
+                        raise ValueError(
+                            f"Literal visual special token {token_id} in message "
+                            "text is not allowed outside real image spans."
+                        )
+
+    def _validate_image_placeholders(
+        self,
+        token_ids: list[int],
+        expected_images: int,
+    ) -> None:
+        """Verify rendered tokens carry one compact ``<|image_pad|>`` per image."""
+        if expected_images == 0:
+            return
+        if (
+            self._vision_start_id is None
+            or self._image_pad_id is None
+            or self._vision_end_id is None
+        ):
+            raise ValueError(
+                "Multimodal /v1/chat/completions requests require a vision-language "
+                "tokenizer with distinct vision marker tokens "
+                "(<|vision_start|>, <|image_pad|>, <|vision_end|>)."
+            )
+        placeholder_positions = [
+            index
+            for index, token_id in enumerate(token_ids)
+            if token_id == self._image_pad_id
+        ]
+        if len(placeholder_positions) != expected_images:
+            raise ValueError(
+                f"Chat template emitted {len(placeholder_positions)} image "
+                f"placeholder(s), but messages carry {expected_images} image(s)."
+            )
+        for pos in placeholder_positions:
+            if (
+                pos == 0
+                or pos + 1 >= len(token_ids)
+                or token_ids[pos - 1] != self._vision_start_id
+                or token_ids[pos + 1] != self._vision_end_id
+            ):
+                raise ValueError(
+                    f"Image placeholder at token index {pos} is not bracketed by "
+                    "<|vision_start|> and <|vision_end|>."
+                )
+
     def render(
         self,
         conversation: Optional[ChatConversation],
@@ -185,25 +329,49 @@ class ChatCompletions:
         messages: list[dict],
         tools: Optional[list],
     ) -> RenderedInput:
-        """The input ids for this request, per the TITO rules.
+        """The compact token ids for this request, per the TITO rules.
 
         A request that continues the stored conversation renders only its new
         messages on top of the previous turn's tokens. A retry of the last
         request rolls back instead: the returned ``rollback`` tells the
         worker to drop that turn from the training data, and the retried
         request renders from the checkpoint. A request that changes the tool
-        list, or any other request, re-renders the whole conversation and
-        starts a new segment.
+        list, rewrites or folds earlier messages (including collapsing old
+        screenshots), or any other request, re-renders the whole conversation
+        and starts a new segment.
+
+        Multimodal turns emit compact single-token ``<|image_pad|>``
+        placeholders so native SGLang 0.5.22 (``SGLANG_MM_AVOID_RETOKENIZE`` +
+        ``mm_preprocess_cache``) and read-side assembly handle vision expansion.
 
         Args:
             conversation: The session's stored conversation, None before its
                 first turn.
-            last_tokens: The previous turn's input and output ids.
+            last_tokens: The previous turn's compact input and output ids.
             messages: The request's messages.
             tools: The request's tools, or None.
         """
+        (
+            canonical_messages,
+            template_messages,
+            all_image_hashes,
+            blobs_by_hash,
+            media_types_by_hash,
+            per_message_image_hashes,
+        ) = _extract_and_normalize_messages(messages)
+        has_images = bool(all_image_hashes) or (
+            conversation is not None and bool(conversation.image_hashes)
+        )
+        if has_images and self._forbidden_literal_visual_ids:
+            self._reject_literal_visual_tokens_in_messages(canonical_messages)
+
         stored = conversation.messages if conversation is not None else []
         stored_tools = conversation.tools if conversation is not None else None
+        stored_image_hashes = (
+            list(conversation.image_hashes)
+            if conversation is not None and conversation.image_hashes
+            else []
+        )
         rollback = False
         # The stored tokens were rendered under the stored tool list, and a
         # checkpoint's tokens under its own, so a request whose tools differ
@@ -213,8 +381,8 @@ class ChatCompletions:
             and conversation is not None
             and conversation.checkpoint is not None
             and stored
-            and len(messages) == len(stored) - 1
-            and _match_prefix(messages, stored[:-1]) is not None
+            and len(canonical_messages) == len(stored) - 1
+            and _match_prefix(canonical_messages, stored[:-1]) is not None
         ):
             # The request repeats itself, so the client never used the last
             # turn's answer. Render from before that turn, under the tool
@@ -229,33 +397,89 @@ class ChatCompletions:
             last_tokens = list(checkpoint.last_input or []) + list(
                 checkpoint.last_output or []
             )
+            stored_image_hashes = (
+                list(checkpoint.last_image_hashes)
+                if checkpoint.last_image_hashes
+                else []
+            )
         if (
             _tools_equal(tools, stored_tools)
             and stored
-            and len(messages) > len(stored)
-            and _match_prefix(messages, stored) is not None
+            and len(canonical_messages) > len(stored)
+            and _match_prefix(canonical_messages, stored) is not None
         ):
-            suffix = messages[len(stored) :]
+            suffix_canonical = canonical_messages[len(stored) :]
+            suffix_template = template_messages[len(stored) :]
+            suffix_image_hashes = [
+                image_hash
+                for msg_hashes in per_message_image_hashes[len(stored) :]
+                for image_hash in msg_hashes
+            ]
             clear_thinking = self._tokenizer.chat_template_kwargs.get(
                 "clear_thinking", False
             )
-            if not (clear_thinking and _has_user_message(suffix)):
-                return RenderedInput(
-                    self._tokenizer.build_native_tool_response(
-                        list(last_tokens), suffix
-                    ),
-                    messages=[*stored, *suffix],
-                    rollback=rollback,
-                )
-        return RenderedInput(
+            if not (clear_thinking and _has_user_message(suffix_canonical)):
+                try:
+                    input_ids = self._tokenizer.build_native_tool_response(
+                        list(last_tokens), suffix_template
+                    )
+                    combined_hashes = stored_image_hashes + suffix_image_hashes
+                    self._validate_image_placeholders(input_ids, len(combined_hashes))
+                except ValueError:
+                    # A chat template that rewrites earlier messages on this
+                    # suffix (for example Qwen3.5 stripping thinking on a new
+                    # non-tool user query) falls back cleanly to a full render.
+                    if suffix_image_hashes and self._image_pad_id is None:
+                        raise
+                else:
+                    combined_bytes = (
+                        [blobs_by_hash[image_hash] for image_hash in combined_hashes]
+                        if combined_hashes
+                        else None
+                    )
+                    combined_media_types = (
+                        [
+                            media_types_by_hash[image_hash]
+                            for image_hash in combined_hashes
+                        ]
+                        if combined_hashes
+                        else None
+                    )
+                    return RenderedInput(
+                        input_ids=input_ids,
+                        messages=[*stored, *suffix_canonical],
+                        rollback=rollback,
+                        image_bytes=combined_bytes,
+                        image_hashes=combined_hashes or None,
+                        image_media_types=combined_media_types,
+                    )
+
+        raw_ids = list(
             self._tokenizer.apply_chat_template(
-                _template_messages(messages),
+                template_messages,
                 tools=tools,
                 add_generation_prompt=True,
                 tokenize=True,
                 return_dict=False,
-            ),
-            messages=list(messages),
+            )
+        )
+        if all_image_hashes:
+            self._validate_image_placeholders(raw_ids, len(all_image_hashes))
+            image_bytes = [blobs_by_hash[image_hash] for image_hash in all_image_hashes]
+            image_media_types = [
+                media_types_by_hash[image_hash] for image_hash in all_image_hashes
+            ]
+            return RenderedInput(
+                input_ids=raw_ids,
+                messages=list(canonical_messages),
+                rollback=rollback,
+                image_bytes=image_bytes,
+                image_hashes=list(all_image_hashes),
+                image_media_types=image_media_types,
+            )
+        return RenderedInput(
+            input_ids=raw_ids,
+            messages=list(canonical_messages),
             rollback=rollback,
         )
 
@@ -425,6 +649,7 @@ class ChatCompletions:
         else:
             finish_reason = "stop"
         output_ids = result["output_ids"]
+        prompt_tokens = result.get("prompt_tokens") or len(input_ids)
         return {
             "id": f"chatcmpl-{uuid.uuid4().hex}",
             "object": "chat.completion",
@@ -438,9 +663,9 @@ class ChatCompletions:
                 }
             ],
             "usage": {
-                "prompt_tokens": len(input_ids),
+                "prompt_tokens": prompt_tokens,
                 "completion_tokens": len(output_ids),
-                "total_tokens": len(input_ids) + len(output_ids),
+                "total_tokens": prompt_tokens + len(output_ids),
                 "prompt_tokens_details": {
                     "cached_tokens": result.get("cached_tokens", 0)
                 },
@@ -512,31 +737,216 @@ def _template_messages(messages: list[dict]) -> list[dict]:
     return converted
 
 
+def _decode_chat_image_payload(raw_url: Any) -> tuple[bytes, str]:
+    """Decode one base64 / data-URI image payload from an OpenAI content block."""
+    if isinstance(raw_url, (bytes, bytearray)):
+        if not raw_url:
+            raise ValueError("Image payload bytes must be non-empty.")
+        raw_bytes = bytes(raw_url)
+        return raw_bytes, _sniff_media_type(raw_bytes)
+    return decode_base64_image(raw_url)
+
+
+def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
+    """Return ``(is_image_part, raw_value)`` for one OpenAI content part."""
+    part_type = part.get("type")
+    if part_type == "image_url" or "image_url" in part:
+        image_url = part.get("image_url")
+        if isinstance(image_url, dict):
+            return True, image_url.get("url")
+        return True, image_url
+    if part_type == "image" or "image" in part:
+        return True, part.get("image")
+    return False, None
+
+
+def _extract_and_normalize_messages(
+    messages: list[dict],
+) -> tuple[
+    list[dict],
+    list[dict],
+    list[str],
+    dict[str, bytes],
+    dict[str, str],
+    list[list[str]],
+]:
+    """Normalize incoming OpenAI messages for history matching and templating.
+
+    Returns:
+        Tuple of ``(canonical_messages, template_messages, all_image_hashes,
+        blobs_by_hash, media_types_by_hash, per_message_image_hashes)``.
+        ``canonical_messages`` replaces base64 image payloads with compact
+        SHA-256 placeholders so stored chat histories stay small and prefix
+        comparison is O(1) per image. ``template_messages`` carries parsed
+        tool-call arguments and lightweight image markers suitable for
+        HuggingFace chat templates.
+    """
+    canonical_messages: list[dict] = []
+    template_messages: list[dict] = []
+    all_image_hashes: list[str] = []
+    blobs_by_hash: dict[str, bytes] = {}
+    media_types_by_hash: dict[str, str] = {}
+    per_message_image_hashes: list[list[str]] = []
+
+    for message in messages:
+        content = message.get("content")
+        msg_hashes: list[str] = []
+        if isinstance(content, list):
+            canonical_parts: list[dict] = []
+            template_parts: list[dict] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    raise ValueError(
+                        f"Message content items must be objects, got {type(part).__name__}."
+                    )
+                is_image, raw_value = _extract_image_raw_value(part)
+                if is_image:
+                    raw_bytes, media_type = _decode_chat_image_payload(raw_value)
+                    digest = hashlib.sha256(raw_bytes).hexdigest()
+                    blobs_by_hash.setdefault(digest, raw_bytes)
+                    media_types_by_hash.setdefault(digest, media_type)
+                    msg_hashes.append(digest)
+                    all_image_hashes.append(digest)
+                    canonical_parts.append({"type": "image_hash", "sha256": digest})
+                    template_parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": ""},
+                        }
+                    )
+                elif part.get("type") == "text" or "text" in part:
+                    text_part = {"type": "text", "text": str(part.get("text") or "")}
+                    canonical_parts.append(text_part)
+                    template_parts.append(text_part)
+                else:
+                    canonical_parts.append(part)
+                    template_parts.append(part)
+            canonical_msg = {**message, "content": canonical_parts}
+            template_msg = {**message, "content": template_parts}
+        else:
+            canonical_msg = dict(message)
+            template_msg = dict(message)
+
+        canonical_messages.append(canonical_msg)
+        template_messages.append(template_msg)
+        per_message_image_hashes.append(msg_hashes)
+
+    return (
+        canonical_messages,
+        _template_messages(template_messages),
+        all_image_hashes,
+        blobs_by_hash,
+        media_types_by_hash,
+        per_message_image_hashes,
+    )
+
+
+def _normalize_content_tokens(content: Any) -> list[tuple[str, str]]:
+    """Collapse OpenAI text/list content into canonical ``(kind, value)`` tokens.
+
+    Adjacent text chunks are merged so ``"hello"`` and
+    ``[{"type": "text", "text": "hello"}]`` compare equal.
+    """
+    if content is None or content == "":
+        return []
+    if isinstance(content, str):
+        return [("text", content)]
+    if not isinstance(content, list):
+        return [("other", repr(content))]
+    tokens: list[tuple[str, str]] = []
+    for part in content:
+        if not isinstance(part, dict):
+            tokens.append(("other", repr(part)))
+            continue
+        part_type = part.get("type")
+        if part_type == "image_hash":
+            tokens.append(("image_hash", str(part.get("sha256") or "")))
+        elif part_type == "text" or "text" in part:
+            text = str(part.get("text") or "")
+            if not text:
+                continue
+            if tokens and tokens[-1][0] == "text":
+                tokens[-1] = ("text", tokens[-1][1] + text)
+            else:
+                tokens.append(("text", text))
+        else:
+            tokens.append(("other", json.dumps(part, sort_keys=True)))
+    return tokens
+
+
+def _extract_assistant_content_and_reasoning(
+    message: dict,
+) -> tuple[list[tuple[str, str]], Optional[str], bool]:
+    """Extract normalized content tokens and reasoning from an assistant message.
+
+    Recognizes both explicit ``reasoning_content`` fields and leading
+    ``<think>...</think>`` wrappers that OpenAI clients (such as OSWorld's
+    official ``QwenAgent``) prepend when echoing assistant history.
+
+    Returns:
+        ``(content_tokens, reasoning_text_or_none, had_think_wrapper)``.
+    """
+    tokens = _normalize_content_tokens(message.get("content"))
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        return tokens, reasoning, False
+    if len(tokens) == 1 and tokens[0][0] == "text":
+        match = re.match(r"^\s*<think>(.*?)</think>\s*", tokens[0][1], re.DOTALL)
+        if match is not None:
+            inner_reasoning = match.group(1).strip()
+            remainder = tokens[0][1][match.end() :]
+            rem_tokens = [("text", remainder)] if remainder else []
+            return rem_tokens, (inner_reasoning or None), True
+    return tokens, (reasoning if reasoning else None), False
+
+
 def _match_prefix(request_messages: list[dict], stored: list[dict]) -> Optional[int]:
     """Where the request stops matching the stored conversation.
 
     Returns the length of the matching prefix when ``request_messages``
     starts with ``stored``, else None. A message's content counts as
     matching when both sides carry none (None, missing, and "" all mean no
-    content). Tool-call arguments compare by their parsed JSON; an
-    assistant's reasoning_content counts as matching when the request omits
-    it or sends it empty, so a client that clears history thinking still
-    continues the conversation.
+    content), and single/multi-part pure-text lists match equivalent strings.
+    Multimodal images compare by their SHA-256 placeholder hash. Tool-call
+    arguments compare by their parsed JSON; an assistant's reasoning_content
+    counts as matching when the request omits it, sends an empty
+    ``<think></think>`` shell, or embeds the matching reasoning inside a
+    leading ``<think>...</think>`` block.
     """
     if len(request_messages) < len(stored):
         return None
     for request, saved in zip(request_messages, stored):
         if request.get("role") != saved.get("role"):
             return None
-        if (request.get("content") or "") != (saved.get("content") or ""):
-            return None
         if not _tool_calls_equal(request.get("tool_calls"), saved.get("tool_calls")):
             return None
         if request.get("role") == "assistant":
-            request_reasoning = request.get("reasoning_content")
-            if request_reasoning and request_reasoning != saved.get(
-                "reasoning_content"
+            req_tokens, req_reasoning, req_wrapped = (
+                _extract_assistant_content_and_reasoning(request)
+            )
+            saved_tokens, saved_reasoning, _ = _extract_assistant_content_and_reasoning(
+                saved
+            )
+            if req_tokens != saved_tokens:
+                # Clients that wrap content with "<think>\n\n</think>\n\n" may
+                # strip leading newlines from content before concatenating.
+                if not (
+                    req_wrapped
+                    and len(req_tokens) == 1
+                    and len(saved_tokens) == 1
+                    and req_tokens[0][0] == "text"
+                    and saved_tokens[0][0] == "text"
+                    and req_tokens[0][1].lstrip("\n") == saved_tokens[0][1].lstrip("\n")
+                ):
+                    return None
+            if req_reasoning and (
+                not saved_reasoning or req_reasoning.strip() != saved_reasoning.strip()
             ):
+                return None
+        else:
+            if _normalize_content_tokens(
+                request.get("content")
+            ) != _normalize_content_tokens(saved.get("content")):
                 return None
     return len(stored)
 
