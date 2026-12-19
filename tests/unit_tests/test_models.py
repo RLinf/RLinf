@@ -2594,6 +2594,41 @@ def test_qwen_vl_linear_patch_embed_is_left_alone_on_nvidia(monkeypatch):
     assert model[0].forward.__func__ is _QwenVisionPatchEmbed.forward
 
 
+def test_qwen3_5_patch_embed_is_rebound_on_rocm_with_matching_grads(monkeypatch):
+    modeling = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5VisionConfig,
+    )
+
+    from rlinf.models.embodiment.qwen_vl.linear_patch_embed import (
+        patch_vision_patch_embed,
+    )
+    from rlinf.scheduler import AcceleratorType
+
+    torch.manual_seed(0)
+    config = Qwen3_5VisionConfig(
+        hidden_size=8, in_channels=3, patch_size=4, temporal_patch_size=2
+    )
+    conv = modeling.Qwen3_5VisionPatchEmbed(config)
+    linear = copy.deepcopy(conv)
+    patches = torch.randn(7, 3 * 2 * 4 * 4)
+
+    monkeypatch.setattr(Worker, "accelerator_type", AcceleratorType.AMD_GPU)
+    assert patch_vision_patch_embed(torch.nn.Sequential(linear)) == 1
+
+    outputs, grads = [], []
+    for module in (conv, linear):
+        x = patches.clone().requires_grad_(True)
+        out = module(x)
+        (out * torch.arange(out.numel()).view_as(out)).sum().backward()
+        outputs.append(out)
+        grads.append((x.grad, module.proj.weight.grad, module.proj.bias.grad))
+
+    torch.testing.assert_close(outputs[1], outputs[0])
+    for linear_grad, conv_grad in zip(grads[1], grads[0]):
+        torch.testing.assert_close(linear_grad, conv_grad)
+
+
 _WAN_NPU_PATCHES = "rlinf.envs.sim.world_model.backend.npu_patches"
 
 
