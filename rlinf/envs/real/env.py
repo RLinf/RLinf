@@ -371,6 +371,14 @@ class RealWorldEnv(gym.Env):
         obs = self._wrap_obs(raw_obs)
         step_reward = self._calc_step_reward(_reward)
         success_current_step = np.isclose(step_reward, 1.0)
+        if "success" in infos:
+            # A reported success, true or false, overrides the reward: dense
+            # rewards never reach 1.0, and an operator may rate a 1.0 a failure.
+            reported = np.asarray(infos["success"], dtype=bool)
+            has_report = np.asarray(infos.get("_success", True), dtype=bool)
+            success_current_step = np.where(
+                has_report, reported, success_current_step
+            )
         intervene_flag = np.zeros(self.num_envs, dtype=bool)
         if "intervene_action" in infos:
             for env_id in range(self.num_envs):

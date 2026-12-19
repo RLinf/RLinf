@@ -27,6 +27,7 @@ from .lekiwi import LeKiwiConfig, LeKiwiRobot
 from .piper import PiperConfig, PiperRobot
 from .r2 import R2Config, R2Robot
 from .so101 import SO101Config, SO101Robot
+from .tianji import TianjiConfig, TianjiRobot
 from .turtle2 import Turtle2Config, Turtle2Robot
 from .ur5e import UR5eConfig, UR5eRobot
 
@@ -51,6 +52,8 @@ __all__ = [
     "R2Robot",
     "SO101Config",
     "SO101Robot",
+    "TianjiConfig",
+    "TianjiRobot",
     "Turtle2Config",
     "Turtle2Robot",
     "UR5eConfig",

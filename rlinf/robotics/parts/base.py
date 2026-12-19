@@ -190,6 +190,11 @@ class Connection(ABC, metaclass=ConnectionMeta):
     #: Whether the metaclass should consume placement arguments.
     _TAKES_PLACEMENT: ClassVar[bool] = True
 
+    #: Calls a hosted connection's worker runs at once. Raise it only for a
+    #: thread-safe connection whose blocking calls, such as a reset, must not
+    #: hold up others, such as a stop.
+    HOSTED_MAX_CONCURRENCY: ClassVar[int] = 1
+
     #: Information needed to rebuild this connection on another node.
     _remote_info: Optional[RemoteInfo] = None
 
