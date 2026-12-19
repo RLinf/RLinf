@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any, Optional
 import torch
 import torch.nn as nn
 
+from rlinf.models.embodiment.modules.kv_reuse import reuse_kv_projections
+
 from ..utils import data_pipeline as data_pipeline_utils
 from ..utils import state as state_utils
 from ..utils import vlm_preprocess as vlm_input_utils
@@ -689,57 +691,60 @@ def run_rollout_flowmatching(
         step_logprobs: list[torch.Tensor] = []
         num_timestep_buckets = int(getattr(head, "num_timestep_buckets", 1000))
 
-        for step in range(num_steps):
-            t_continuous = step / float(max(1, num_steps))
-            t_bucket = int(t_continuous * num_timestep_buckets)
+        with reuse_kv_projections(head.model, num_calls=num_steps):
+            for step in range(num_steps):
+                t_continuous = step / float(max(1, num_steps))
+                t_bucket = int(t_continuous * num_timestep_buckets)
 
-            t_bucket_index = torch.full(
-                size=(batch_size,),
-                fill_value=t_bucket,
-                device=actions_t.device,
-            )
-            t_bucket_indices.append(t_bucket_index)
+                t_bucket_index = torch.full(
+                    size=(batch_size,),
+                    fill_value=t_bucket,
+                    device=actions_t.device,
+                )
+                t_bucket_indices.append(t_bucket_index)
 
-            pred_velocity = _predict_velocity(
-                policy,
-                head=head,
-                action_head_inputs=action_head_inputs,
-                actions_t=actions_t,
-                state_t=state,
-                t_bucket_index=t_bucket_index,
-            )
-            mean_next = actions_t + dt * pred_velocity
+                pred_velocity = _predict_velocity(
+                    policy,
+                    head=head,
+                    action_head_inputs=action_head_inputs,
+                    actions_t=actions_t,
+                    state_t=state,
+                    t_bucket_index=t_bucket_index,
+                )
+                mean_next = actions_t + dt * pred_velocity
 
-            if sample_actions:
-                if step_std is None:
-                    raise RuntimeError(
-                        "Internal error: missing step_std for sampled transition."
-                    )
-                active_step_mask = denoise_inds[:, step].eq(step)
-                if bool(active_step_mask.any()):
-                    dist_step = build_gaussian(mean_next, step_std.expand_as(mean_next))
-                    sampled_actions = dist_step.rsample()
-                    active_step_mask_3d = active_step_mask.view(-1, 1, 1)
-                    next_actions_preclip = torch.where(
-                        active_step_mask_3d,
-                        sampled_actions,
-                        mean_next,
-                    )
-                    if calculate_logprobs:
-                        logprob_step = dist_step.log_prob(next_actions_preclip)
-                        logprob_step = torch.where(
-                            active_step_mask_3d,
-                            logprob_step,
-                            torch.zeros_like(logprob_step),
+                if sample_actions:
+                    if step_std is None:
+                        raise RuntimeError(
+                            "Internal error: missing step_std for sampled transition."
                         )
-                        step_logprobs.append(logprob_step)
+                    active_step_mask = denoise_inds[:, step].eq(step)
+                    if bool(active_step_mask.any()):
+                        dist_step = build_gaussian(
+                            mean_next, step_std.expand_as(mean_next)
+                        )
+                        sampled_actions = dist_step.rsample()
+                        active_step_mask_3d = active_step_mask.view(-1, 1, 1)
+                        next_actions_preclip = torch.where(
+                            active_step_mask_3d,
+                            sampled_actions,
+                            mean_next,
+                        )
+                        if calculate_logprobs:
+                            logprob_step = dist_step.log_prob(next_actions_preclip)
+                            logprob_step = torch.where(
+                                active_step_mask_3d,
+                                logprob_step,
+                                torch.zeros_like(logprob_step),
+                            )
+                            step_logprobs.append(logprob_step)
+                    else:
+                        next_actions_preclip = mean_next
                 else:
                     next_actions_preclip = mean_next
-            else:
-                next_actions_preclip = mean_next
 
-            actions_t = next_actions_preclip
-            chain_actions.append(actions_t)
+                actions_t = next_actions_preclip
+                chain_actions.append(actions_t)
 
     prev_logprobs: Optional[torch.Tensor] = None
     if calculate_logprobs:
