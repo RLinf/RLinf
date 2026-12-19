@@ -4358,6 +4358,15 @@ def test_the_bench_check_passes_a_healthy_robot(fake_robot_type):
     assert _run_bench(fake_robot_type()) == 0
 
 
+def test_the_bench_check_loads_an_external_robot(monkeypatch, fake_robot_type):
+    extension = ModuleType("bench_robot_extension")
+    extension.register = fake_robot_type
+    monkeypatch.setitem(sys.modules, extension.__name__, extension)
+    monkeypatch.setenv("RLINF_EXT_MODULE", extension.__name__)
+
+    assert _run_bench("BenchFake") == 0
+
+
 def test_the_bench_check_catches_an_observation_that_was_never_declared(
     fake_robot_type,
 ):
