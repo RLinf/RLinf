@@ -17,15 +17,17 @@ hydra:
 cluster:
   num_nodes: 1
   component_placement:
-    actor,env,rollout: 0-1
+    actor: 0
+    env,rollout: 0-1
 
 runner:
+  type: embodied
   task_type: embodied
   logger:
-    log_path: /workspace/results/isaaclab_sapg_mlp
+    log_path: ../results/isaaclab_sapg_mlp
     project_name: rlinf
     experiment_name: "isaaclab_allegro_sapg_mlp"
-    logger_backends: ["tensorboard"]
+    logger_backends: null
 
   max_epochs: 3
   max_steps: -1
@@ -59,6 +61,7 @@ algorithm:
   # SAPG drives exploration through a per-block entropy term in the policy
   # loss, not a global entropy bonus, so the standard bonus stays 0.
   entropy_bonus: 0
+  adaptive_kl_threshold: 0.016
 
   clip_ratio_high: 0.2
   clip_ratio_low: 0.2
@@ -122,6 +125,7 @@ actor:
   training_backend: fsdp
   micro_batch_size: 32
   global_batch_size: 64
+  shuffle_group_size: 4
   seed: 42
   enable_offload: false
 

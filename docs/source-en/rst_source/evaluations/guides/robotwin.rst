@@ -181,7 +181,9 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
            rollout.model.lingbotvlav2.robot_config_path=./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml \
            rollout.model.lingbotvlav2.stats_path=./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      Default placement uses 2 GPUs (``rollout: 0``, ``env: 1``). Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package (see :doc:`../../examples/embodied/lingbotvlav2`).
+      Default placement uses 2 GPUs (``rollout: 0``, ``env: 1``) with ``total_num_envs: 2``. Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package (see :doc:`../../examples/embodied/lingbotvlav2`).
+
+      For an SFT checkpoint, follow :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`.
 
 .. note::
 
@@ -224,7 +226,10 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0
+        - LingbotVLA 2.0 (released / PPO)
+      * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
+        - ``click_bell``
+        - LingbotVLA 2.0 (SFT)
 
    If ``evaluations/robotwin/<config>.yaml`` does not exist, ``rlinf eval`` falls back to ``examples/embodiment/config/`` only for eval-ready configs defining ``rollout.model``. The bundled ``eval_seeds.json`` covers **22 tasks**; to evaluate a training-only config, adapt it per :doc:`../reference/configuration`.
 
@@ -232,7 +237,9 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
 
 .. dropdown:: Evaluation Configuration
 
-   RoboTwin evaluation runs one trajectory per pre-filtered **success seed** in ``eval_seeds.json`` (150–320 seeds per task across 22 tasks) and reports ``eval/success_once``. On startup, ``success_seeds`` are shuffled and partitioned across env workers without overlap. With default settings (``total_num_envs: 128``, ``rollout_epoch: 1``, ``use_fixed_reset_state_ids: True``), one epoch covers ~128 trajectories; set ``use_fixed_reset_state_ids: False`` so ``auto_reset`` rotates to subsequent seeds.
+   RoboTwin evaluation draws from the pre-filtered **success seeds** in ``eval_seeds.json`` (150–320 seeds per task across 22 tasks) and reports ``eval/success_once``. On startup, RoboTwin shuffles the seeds and partitions them across env workers without overlap.
+
+   With fixed reset states, the number of seeds covered is set by ``env.eval.total_num_envs``. Set ``use_fixed_reset_state_ids: False`` so ``auto_reset`` rotates to subsequent seeds.
 
    **Seed counts and step limits**
 
@@ -344,6 +351,6 @@ The terminal prints ``eval/success_once``; logs and videos go to ``logs/<timesta
    * - GPU out of memory
      - Set ``env.enable_offload: True`` and ``rollout.enable_offload: True``, or lower ``env.eval.total_num_envs``.
    * - Incomplete seed coverage
-     - Default 128 envs with ``use_fixed_reset_state_ids: True`` covers only a subset of seeds; see :ref:`Evaluation Configuration <robotwin-eval-config>`.
+     - Fixed reset states cover a subset of seeds. See :ref:`Evaluation Configuration <robotwin-eval-config>`.
    * - EGL rendering errors
      - ``rlinf eval`` uses EGL by default; on hosts without EGL, export ``MUJOCO_GL=osmesa`` and ``PYOPENGL_PLATFORM=osmesa``.

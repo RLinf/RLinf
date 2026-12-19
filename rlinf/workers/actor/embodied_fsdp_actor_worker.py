@@ -14,7 +14,9 @@
 
 import math
 from collections import defaultdict
+from contextlib import nullcontext
 from functools import cached_property
+from itertools import chain
 from typing import Any, Callable, Iterator
 
 import numpy as np
@@ -71,6 +73,7 @@ from rlinf.utils.utils import (
     compute_trajectory_loss_mask,
     masked_mean,
 )
+from rlinf.workers.actor.update_kl_probe import UpdateKLProbe
 
 
 def _reshape_recompute_logprob_gap(
@@ -105,9 +108,6 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         super().__init__(cfg.actor, self._world_size, self._rank)
         self.cfg = cfg
         self._pool_env_names: list[str | None] = []
-        self._ppo_compat = bool(cfg.actor.model.get("ppo_compat", False))
-        if self._ppo_compat and self._world_size != 1:
-            raise ValueError("This PPO recipe requires one actor per run.")
         self._env_group_name = cfg.env.group_name
         self.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
         self._rollout_group_name = cfg.rollout.group_name
@@ -147,6 +147,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             // self._world_size
         )
         self.update_epoch = self.cfg.algorithm.get("update_epoch", 1)
+
+        self._update_kl_probe = None
+        kl_stop = self.cfg.algorithm.get("kl_stop") or {}
+        if kl_stop.get("enabled", False):
+            self._update_kl_probe = UpdateKLProbe(
+                self._score_update_kl_probe,
+                target_kl=kl_stop["target_kl"],
+                group=torch.distributed.group.WORLD,
+                cache_prefix=kl_stop.get("cache_prefix", False),
+            )
 
         self._sync_weight_comm_options = (
             self.weight_syncer.comm_options if self.weight_syncer is not None else None
@@ -236,6 +246,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             model_dict = torch.load(self.cfg.runner.ckpt_path)
             model.load_state_dict(model_dict)
 
+        if self._update_kl_probe is not None:
+            self._update_kl_probe.configure_capture(model.select_replay_cache)
         return model
 
     def get_rollout_sync_version(self) -> int:
@@ -693,36 +705,40 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self._training_round += 1
         batch_size_per_rank = self.cfg.actor.global_batch_size // self._world_size
         pool_rows = [pool["prev_logprobs"].shape[0] for pool in self.rollout_batches]
-        if self._ppo_compat:
-            (rows,) = pool_rows
-            if rows < batch_size_per_rank:
-                raise ValueError(
-                    f"Expected at least {batch_size_per_rank} rollout rows, got {rows}."
-                )
-            steps = self.cfg.env.train.max_steps_per_rollout_epoch
-            width = rows // steps
-            time_major = torch.arange(rows).reshape(steps, width)
-            groups = time_major.T.reshape(-1, 4)
-            g.manual_seed(self.cfg.actor.seed + self._training_round)
-            order = groups[torch.randperm(len(groups), generator=g)].flatten()
-            self.rollout_batches = [select_nested_rows(self.rollout_batches[0], order)]
-            full_batches, remainder = divmod(rows, batch_size_per_rank)
-            self._global_batch_plan = [
-                [batch_size_per_rank] for _ in range(full_batches)
-            ]
-            self._global_batch_plan[-1][0] += remainder
-            return
-        assert sum(pool_rows) % batch_size_per_rank == 0, (
-            f"Expected the {sum(pool_rows)} samples on each actor to fill whole "
-            f"global batches of {batch_size_per_rank}."
-        )
+        num_global_batches, remainder = divmod(sum(pool_rows), batch_size_per_rank)
+        if not num_global_batches or (
+            remainder and not self.cfg.actor.get("allow_larger_last_batch", False)
+        ):
+            raise ValueError(
+                f"Expected the {sum(pool_rows)} samples on each actor to fill whole "
+                f"global batches of {batch_size_per_rank}."
+            )
         if self.cfg.actor.get("mix_envs", True):
-            orders = [torch.randperm(rows, generator=g) for rows in pool_rows]
-            num_global_batches = sum(pool_rows) // batch_size_per_rank
+            group_size = self.cfg.actor.get("shuffle_group_size", 1)
+            if group_size > 1:
+                (rows,) = pool_rows
+                g.manual_seed(self.cfg.actor.seed + self._rank + self._training_round)
+                steps = self._rollout_geometry.chunk_count(0)
+                indices = torch.arange(rows).view(steps, -1).T.flatten()
+                # Shuffle group starts, then discard offsets beyond the short tail.
+                starts = (
+                    torch.randperm(math.ceil(rows / group_size), generator=g)
+                    * group_size
+                )
+                offsets = (
+                    starts[:, None] + torch.arange(min(group_size, rows))
+                ).flatten()
+                orders = [indices[offsets[offsets < rows]]]
+            else:
+                orders = [torch.randperm(rows, generator=g) for rows in pool_rows]
+            # A larger final batch is supported for single-env runs only.
+            if remainder:
+                pool_rows[0] -= remainder
             plan = [
                 [rows // num_global_batches for rows in pool_rows]
                 for _ in range(num_global_batches)
             ]
+            plan[-1][0] += remainder
             cursor = 0
             for pool_index, rows in enumerate(pool_rows):
                 for _ in range(rows % num_global_batches):
@@ -1101,6 +1117,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         return loss
 
+    @torch.no_grad()
+    def _score_update_kl_probe(self, forward_inputs: Any) -> dict[str, Any]:
+        with (
+            torch.random.fork_rng(
+                devices=[self.device], device_type=self.torch_device_type
+            ),
+            self.amp_context,
+        ):
+            return self.model(forward_inputs=forward_inputs, denoise_probe="score")
+
     @Worker.timer("run_training")
     def run_training(self) -> None:
         """
@@ -1115,21 +1141,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self._order_training_batch()
 
         metrics = {}
-        if self._ppo_compat:
-            (pool,) = self.rollout_batches
-            value_stats = self.model.value_stats
-            value_stats.update(pool["prev_values"])
-            value_stats.update(pool["returns"])
-            for key in ("prev_values", "returns"):
-                normalized = value_stats.normalize(pool[key].to(self.device))
-                pool[key] = normalized.cpu()
-            append_to_dict(
-                metrics,
-                {
-                    "normalization/obs_count": self.model.obs_stats.count.item(),
-                    "normalization/value_count": value_stats.count.item(),
-                },
-            )
+        if self.cfg.actor.model.get("normalize_values", False):
+            stats = self.model.value_stats
+            for pool in self.rollout_batches:
+                for key in ("prev_values", "returns"):
+                    stats.update(pool[key], world_size=self._world_size)
+            for pool in self.rollout_batches:
+                for key in ("prev_values", "returns"):
+                    pool[key] = stats.normalize(pool[key].to(self.device)).cpu()
+            append_to_dict(metrics, {"normalization/value_count": stats.count.item()})
         if self.cfg.algorithm.get("recompute_logprobs", False):
             for pool, env_name in zip(
                 self.rollout_batches, self._pool_env_names, strict=True
@@ -1137,60 +1157,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 append_to_dict(
                     metrics, self.recompute_prev_logprobs(pool, env_name=env_name)
                 )
-        update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        for _ in range(update_epoch):
-            kl_batches = []
-            # See PPO paper for details. https://arxiv.org/abs/1707.06347
-            for micro_batch_entries in self._global_batch_entries():
-                global_batch_rows = sum(
-                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+        self._run_policy_updates(metrics)
+
+        if self.cfg.actor.model.get("normalize_observations", False):
+            stats = self.model.obs_stats
+            for pool in self.rollout_batches:
+                states = pool["forward_inputs"]["states"]
+                stats.update(
+                    states[..., : stats.mean.numel()], world_size=self._world_size
                 )
-                self.optimizer.zero_grad()
-                kl_start = len(metrics.get("actor/gaussian_kl", []))
-                kl_weights = []
-                for idx, (env_name, batch) in enumerate(micro_batch_entries):
-                    if self._ppo_compat:
-                        kl_weights.append(batch["prev_logprobs"].shape[0])
-                    self.train_micro_batch(
-                        micro_batch=batch,
-                        metrics=metrics,
-                        is_last=(idx + 1) == len(micro_batch_entries),
-                        global_batch_rows=global_batch_rows,
-                        env_name=env_name,
-                    )
-                    # avoid gpu memory leak
-                    micro_batch_entries[idx] = None
-                    del batch
-
-                if self._ppo_compat:
-                    kl_batches.append(
-                        np.average(
-                            metrics["actor/gaussian_kl"][kl_start:], weights=kl_weights
-                        )
-                    )
-                self.torch_platform.empty_cache()
-
-                grad_norm, lr_list = self.optimizer_step()
-                data = self.build_optimizer_step_metrics(grad_norm, lr_list)
-                append_to_dict(metrics, data)
-            if self._ppo_compat:
-                kl = float(np.mean(kl_batches))
-                threshold = self.cfg.algorithm.get("adaptive_kl_threshold", 0.016)
-                if not np.isfinite(kl):
-                    raise FloatingPointError(f"Expected finite Gaussian KL, got {kl}.")
-                for group in self.optimizer.param_groups:
-                    if kl > 2 * threshold:
-                        group["lr"] = max(group["lr"] / 1.5, 1e-6)
-                    elif kl < threshold / 2:
-                        group["lr"] = min(group["lr"] * 1.5, 1e-2)
-        if self._ppo_compat:
-            obs_stats = self.model.obs_stats
-            obs_stats.update(
-                pool["forward_inputs"]["states"][..., : obs_stats.mean.numel()]
-            )
-        else:
+            append_to_dict(metrics, {"normalization/obs_count": stats.count.item()})
+        if self.cfg.algorithm.get("adaptive_kl_threshold") is None:
             self.lr_scheduler.step()
-        self.optimizer.zero_grad()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
@@ -1223,6 +1201,83 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         """Extra keyword arguments forwarded to the policy loss."""
         return {}
 
+    def _step_adaptive_lr(self, kl: float, threshold: float) -> None:
+        """Adjust the learning rate using the mean Gaussian KL across actor ranks."""
+        if self._world_size > 1:
+            total = torch.tensor(kl, device=self.device)
+            torch.distributed.all_reduce(total)
+            kl = total.item() / self._world_size
+        if not math.isfinite(kl):
+            raise FloatingPointError(f"Expected finite Gaussian KL, got {kl}.")
+        for group in self.optimizer.param_groups:
+            if kl > 2 * threshold:
+                group["lr"] = max(group["lr"] / 1.5, 1e-6)
+            elif kl < threshold / 2:
+                group["lr"] = min(group["lr"] * 1.5, 1e-2)
+
+    def _run_policy_updates(self, metrics: dict[str, list[float]]) -> None:
+        threshold = OmegaConf.select(self.cfg, "algorithm.adaptive_kl_threshold")
+        epoch_kl = []
+        kl_probe = self._update_kl_probe
+        if kl_probe is not None:
+            kl_probe.begin_round(self.cfg.actor.global_batch_size // self._world_size)
+
+        try:
+            updates_used = 0
+            self.optimizer.zero_grad()
+            global_batches = chain.from_iterable(
+                self._global_batch_entries() for _ in range(self.update_epoch)
+            )
+            for micro_batch_entries in global_batches:
+                global_batch_rows = sum(
+                    batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
+                )
+                if threshold is not None:
+                    weights = [
+                        batch["prev_logprobs"].shape[0]
+                        for _, batch in micro_batch_entries
+                    ]
+                for idx, (env_name, batch) in enumerate(micro_batch_entries):
+                    self.train_micro_batch(
+                        micro_batch=batch,
+                        metrics=metrics,
+                        is_last=(idx + 1) == len(micro_batch_entries),
+                        global_batch_rows=global_batch_rows,
+                        env_name=env_name,
+                        kl_probe=kl_probe
+                        if kl_probe is not None and kl_probe.needs_reference
+                        else None,
+                    )
+                    # Drop device tensors before staging the next microbatch.
+                    micro_batch_entries[idx] = None
+                    del batch
+
+                if kl_probe is not None and updates_used == 0:
+                    with self.worker_timer("update_kl_reference"):
+                        kl_probe.finish_reference()
+
+                self.finish_global_batch(metrics, kl_probe=kl_probe)
+                updates_used += 1
+                if threshold is not None:
+                    batch_kl = metrics["actor/gaussian_kl"][-len(weights) :]
+                    epoch_kl.append(np.average(batch_kl, weights=weights))
+                    if len(epoch_kl) == len(self._global_batch_plan):
+                        self._step_adaptive_lr(float(np.mean(epoch_kl)), threshold)
+                        epoch_kl.clear()
+                if kl_probe is not None and kl_probe.stopped:
+                    break
+
+            if kl_probe is not None:
+                append_to_dict(
+                    metrics,
+                    kl_probe.round_metrics(
+                        updates_used, len(self._global_batch_plan) * self.update_epoch
+                    ),
+                )
+        finally:
+            if kl_probe is not None:
+                kl_probe.end_round()
+
     def train_micro_batch(
         self,
         micro_batch: dict[str, torch.Tensor],
@@ -1231,6 +1286,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         is_last: bool,
         global_batch_rows: int | None = None,
         env_name: str | None = None,
+        kl_probe: UpdateKLProbe | None = None,
     ) -> None:
         """Accumulate the gradient of one micro-batch.
 
@@ -1241,11 +1297,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             global_batch_rows: Rows in the global batch; defaults to
                 ``gradient_accumulation`` micro-batches of this size.
             env_name: Optional ``actor.model.envs`` key for this micro-batch.
+            kl_probe: Probe capturing the reference statistics for this batch.
         """
         micro_batch_rows = micro_batch["prev_logprobs"].shape[0]
         if global_batch_rows is None:
             global_batch_rows = micro_batch_rows * self.gradient_accumulation
-        host_inputs = dict(micro_batch["forward_inputs"]) if self._ppo_compat else None
+        adaptive_kl = self.cfg.algorithm.get("adaptive_kl_threshold") is not None
+        if adaptive_kl:
+            # Device staging replaces the tensors in the input dictionary.
+            host_inputs = dict(micro_batch["forward_inputs"])
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
         advantages = micro_batch["advantages"]
@@ -1256,7 +1316,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_mask_ratio = micro_batch.get("loss_mask_ratio", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
-        kwargs: dict[str, Any] = {}
+        kwargs: dict[str, Any] = (
+            kl_probe.capture_kwargs.copy() if kl_probe is not None else {}
+        )
         if env_name is not None:
             kwargs["env_name"] = env_name
         if SupportedModel(self.cfg.actor.model.model_type) in [
@@ -1281,8 +1343,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         ]:
             kwargs["prev_logprobs"] = prev_logprobs
 
-        if self._ppo_compat:
-            kwargs.update(compute_action_distribution=True, normalized_values=True)
+        if adaptive_kl:
+            kwargs["compute_action_distribution"] = True
+        if self.cfg.actor.model.get("normalize_values", False):
+            kwargs["normalized_values"] = True
+        if self.cfg.algorithm.loss_type == "ppo_gaussian":
+            kwargs["compute_action_means"] = True
         compute_values = self.cfg.algorithm.adv_type == "gae"
         compute_entropy = (
             self.cfg.algorithm.entropy_bonus > 0
@@ -1298,6 +1364,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 use_cache=False,
                 **kwargs,
             )
+
+        if kl_probe is not None:
+            kl_probe.capture_reference(output_dict.pop("denoise_probe"), loss_mask)
 
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.GR00T,
@@ -1336,7 +1405,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 "log_logprob_diagnostics", False
             ),
         )
-        if self._ppo_compat:
+        if self.cfg.algorithm.loss_type == "ppo_gaussian":
             loss_kwargs.update(
                 action_means=output_dict["action_means"],
                 critic_coef=self.cfg.algorithm.get("critic_coef", 4.0),
@@ -1345,7 +1414,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_kwargs.update(self.extra_loss_kwargs(micro_batch, output_dict))
 
         loss, metrics_data = policy_loss(**loss_kwargs)
-        if self._ppo_compat:
+        if adaptive_kl:
             with torch.no_grad():
                 mean = output_dict["action_means"].detach()
                 logstd = output_dict["action_logstd"].detach()
@@ -1414,9 +1483,21 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if hasattr(self.model, "set_global_step"):
             self.model.set_global_step(global_step)
 
-    def finish_global_batch(self, metrics: dict[str, list[float]]) -> None:
+    def finish_global_batch(
+        self,
+        metrics: dict[str, list[float]],
+        *,
+        kl_probe: UpdateKLProbe | None = None,
+    ) -> None:
+        """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
-        metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
-        append_to_dict(metrics, metric_data)
+        with (
+            self.worker_timer("update_kl_probe")
+            if kl_probe is not None
+            else nullcontext(),
+            kl_probe.check() if kl_probe is not None else nullcontext(),
+        ):
+            metric_data = self.build_optimizer_step_metrics(grad_norm, lr_list)
+            append_to_dict(metrics, metric_data)

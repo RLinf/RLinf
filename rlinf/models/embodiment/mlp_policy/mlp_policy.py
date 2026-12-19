@@ -18,6 +18,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from omegaconf import DictConfig
 from torch.distributions.normal import Normal
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
@@ -36,10 +37,19 @@ class RunningMoments(nn.Module):
         self.register_buffer("count", torch.ones((), dtype=torch.float64))
 
     @torch.no_grad()
-    def update(self, samples: torch.Tensor) -> None:
+    def update(self, samples: torch.Tensor, *, world_size: int = 1) -> None:
+        """Merge equal-sized actor shards into the running population."""
         samples = samples.to(self.mean)
         variance, mean = torch.var_mean(samples, dim=0, correction=0)
-        count = samples.shape[0]
+        count = samples.shape[0] * world_size
+        if world_size > 1:
+            global_mean = mean.clone()
+            torch.distributed.all_reduce(global_mean)
+            global_mean.div_(world_size)
+            variance.add_((mean - global_mean).square())
+            torch.distributed.all_reduce(variance)
+            variance.div_(world_size)
+            mean = global_mean
         total = self.count + count
         weight = (count / total).to(self.mean)
         delta = mean - self.mean
@@ -76,7 +86,10 @@ class MLPPolicy(nn.Module, BasePolicy):
         self.action_dim = action_dim
         self.num_action_chunks = num_action_chunks
         self.torch_compile_enabled = False
-        self.ppo_compat = False
+        self.shared_actor_critic = False
+        self.clip_actions = False
+        self.obs_stats = None
+        self.value_stats = None
         # default setting
         self.independent_std = True
         self.final_tanh = False
@@ -234,11 +247,16 @@ class MLPPolicy(nn.Module, BasePolicy):
 
         return action, chunk_logprobs, None
 
-    def configure_ppo_compat(self, observation_dim: int) -> None:
-        """Use a shared ELU actor-critic and normalize its inputs and targets."""
-        self.ppo_compat = True
-        self.obs_stats = RunningMoments(observation_dim)
-        self.value_stats = RunningMoments(self.num_action_chunks)
+    def configure_actor_critic(self, cfg: DictConfig) -> None:
+        """Configure optional MLP features independently of the PPO objective."""
+        self.clip_actions = cfg.get("clip_actions", False)
+        if cfg.get("normalize_observations", False):
+            self.obs_stats = RunningMoments(cfg.obs_dim)
+        if cfg.get("normalize_values", False):
+            self.value_stats = RunningMoments(self.num_action_chunks)
+        self.shared_actor_critic = cfg.get("shared_actor_critic", False)
+        if not self.shared_actor_critic:
+            return
         self.backbone = nn.Sequential(
             nn.Linear(self.obs_dim, 512),
             nn.ELU(),
@@ -253,15 +271,18 @@ class MLPPolicy(nn.Module, BasePolicy):
             self.actor_logstd.zero_()
 
     def _normalize_policy_obs(self, states: torch.Tensor) -> torch.Tensor:
-        return self.obs_stats.normalize(states) if self.ppo_compat else states
+        return (
+            self.obs_stats.normalize(states) if self.obs_stats is not None else states
+        )
 
     def _value_prediction(
         self, states: torch.Tensor, *, normalized: bool = False
     ) -> torch.Tensor:
-        if self.ppo_compat:
-            values = self.value_head(self.backbone(states))
-            return values if normalized else self.value_stats.denormalize(values)
-        return self.value_head(states)
+        features = self.backbone(states) if self.shared_actor_critic else states
+        values = self.value_head(features)
+        if self.value_stats is not None and not normalized:
+            return self.value_stats.denormalize(values)
+        return values
 
     def default_forward(
         self,
@@ -390,6 +411,7 @@ class MLPPolicy(nn.Module, BasePolicy):
         calculate_logprobs=True,
         calculate_values=True,
         return_obs=True,
+        return_action_distribution=False,
         mode="train",
         **kwargs,
     ):
@@ -400,11 +422,9 @@ class MLPPolicy(nn.Module, BasePolicy):
             env_obs["states"],
             mode=mode,
             calculate_values=calculate_values,
-            distribution=forward_inputs
-            if self.ppo_compat and mode == "train"
-            else None,
+            distribution=forward_inputs if return_action_distribution else None,
         )
-        if self.ppo_compat:
+        if self.clip_actions:
             chunk_actions = chunk_actions.clamp(-1, 1)
         forward_inputs.update(action=action, model_action=action)
         if return_obs:
@@ -415,6 +435,8 @@ class MLPPolicy(nn.Module, BasePolicy):
             "prev_values": chunk_values,
             "forward_inputs": forward_inputs,
         }
+        if "episode_masks" in env_obs:
+            result["episode_masks"] = env_obs["episode_masks"]
         return chunk_actions, result
 
     def sac_q_forward(self, obs, actions, shared_feature=None, detach_encoder=False):
@@ -526,8 +548,15 @@ class MLPPolicy(nn.Module, BasePolicy):
             self._eager_generate_actions = self._generate_actions
 
         def generate_actions_func(
-            states: torch.Tensor, mode: str, calculate_values: bool
+            states: torch.Tensor,
+            mode: str,
+            calculate_values: bool,
+            distribution: dict[str, torch.Tensor] | None = None,
         ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            if distribution is not None:
+                return self._eager_generate_actions(
+                    states, mode, calculate_values, distribution=distribution
+                )
             expected_batch_size = (
                 train_batch_size if mode == "train" else eval_batch_size
             )

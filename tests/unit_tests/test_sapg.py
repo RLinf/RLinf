@@ -522,6 +522,45 @@ def test_dex_hand_retains_terminal_states_and_counts_actual_success(
     )
 
 
+@pytest.mark.parametrize("normalize_values", [False, True])
+@pytest.mark.parametrize("adaptive_kl", [False, True])
+def test_ppo_value_normalization_and_distribution_are_independent(
+    normalize_values, adaptive_kl
+):
+    from omegaconf import OmegaConf
+
+    from rlinf.models.embodiment.mlp_policy import get_model
+
+    model = get_model(
+        OmegaConf.create(
+            {
+                "model_type": "mlp_policy",
+                "obs_dim": 3,
+                "action_dim": 2,
+                "num_action_chunks": 1,
+                "add_value_head": True,
+                "normalize_values": normalize_values,
+            }
+        )
+    )
+    assert model.obs_stats is None and not model.shared_actor_critic
+    assert (model.value_stats is not None) == normalize_values
+    if normalize_values:
+        model.value_stats.update(torch.full((8, 1), 3.0))
+    actions, result = model.predict_action_batch(
+        {"states": torch.zeros(8, 3)}, return_action_distribution=adaptive_kl
+    )
+    inputs = result["forward_inputs"]
+    torch.testing.assert_close(actions.flatten(1), inputs["action"])
+    assert ("old_action_mean" in inputs) == adaptive_kl
+    assert ("old_action_logstd" in inputs) == adaptive_kl
+    output = model(forward_inputs=inputs, normalized_values=normalize_values)
+    expected = output["values"]
+    if normalize_values:
+        expected = model.value_stats.denormalize(expected)
+    torch.testing.assert_close(expected, result["prev_values"])
+
+
 @pytest.mark.parametrize("model_type", ["mlp_policy", "sapg_mlp_policy"])
 def test_aligned_ppo_tracks_raw_actions_and_normalized_values(model_type):
     from omegaconf import OmegaConf
@@ -535,7 +574,10 @@ def test_aligned_ppo_tracks_raw_actions_and_normalized_values(model_type):
             "action_dim": 2,
             "num_action_chunks": 1,
             "add_value_head": True,
-            "ppo_compat": True,
+            "normalize_values": True,
+            "normalize_observations": True,
+            "shared_actor_critic": True,
+            "clip_actions": True,
             "sapg": {"num_blocks": 2, "embd_size": 16},
         }
     )
@@ -546,7 +588,9 @@ def test_aligned_ppo_tracks_raw_actions_and_normalized_values(model_type):
     with torch.no_grad():
         model.actor_mean.weight.zero_()
         model.actor_mean.bias.fill_(5.0)
-    commands, result = model.predict_action_batch({"states": obs}, mode="train")
+    commands, result = model.predict_action_batch(
+        {"states": obs}, mode="train", return_action_distribution=True
+    )
     inputs = result["forward_inputs"]
     assert torch.any(inputs["action"] > 1.0)
     assert commands.abs().max() <= 1.0
@@ -564,31 +608,84 @@ def test_aligned_ppo_tracks_raw_actions_and_normalized_values(model_type):
     assert model.obs_stats.count.item() == 13
 
 
-def test_aligned_sapg_replaces_follower_timeout_bootstrap():
+@pytest.mark.parametrize(
+    ("auto_reset", "bootstrap_type", "has_values", "expected"),
+    [
+        (True, "standard", True, [8.92, 1.0, 8.92]),
+        (True, "always", True, [8.92, 8.92, 8.92]),
+        (False, "standard", True, [1.0, 1.0, 8.92]),
+        (False, "always", True, [1.0, 1.0, 8.92]),
+        (True, "standard", False, [1.0, 1.0, 8.92]),
+    ],
+)
+def test_sapg_relabels_only_collected_bootstraps(
+    auto_reset, bootstrap_type, has_values, expected
+):
+    from omegaconf import OmegaConf
+
+    from rlinf.data.schema.embodied_trajectory import (
+        JoinedChunk,
+        RolloutGeometry,
+        RolloutOutput,
+    )
+    from rlinf.data.schema.embodied_types import (
+        EnvPart,
+        EnvTransition,
+        PolicyOutput,
+        PolicyPart,
+        Trajectory,
+        TrajectoryKey,
+        TrajectorySource,
+    )
+    from rlinf.envs.layout import EnvLayout
+
     codes = build_sapg_exploration(2, 2, embd_size=4).embedding
-    states = torch.cat((torch.zeros(2, 1), codes), dim=-1).unsqueeze(0)
-    timeout = torch.tensor([[[False], [False]], [[True], [False]]])
-    batch = {
-        "forward_inputs": {"states": states},
-        "next_obs": {"states": torch.zeros(1, 2, 1)},
-        "dones": timeout,
-        "truncations": timeout.clone(),
-        "rewards": torch.tensor([[[2.98], [1.0]]]),
-        "prev_values": torch.zeros(2, 2, 1),
-        "returns": torch.zeros(1, 2, 1),
-        "advantages": torch.zeros(1, 2, 1),
-    }
+    # One timeout, one natural termination and one continuing transition.
+    obs = torch.zeros(3, 1)
+    states = torch.cat((obs, codes[0].expand(3, -1)), dim=-1)
+    key = TrajectoryKey(0, 0, 0, 0, 0)
+    sources = [TrajectorySource(key, 3)]
+    policy = PolicyPart(
+        sources=sources,
+        obs={"states": obs},
+        output=PolicyOutput(forward_inputs={"states": states}, prev_values=obs),
+    )
+    env = EnvPart(
+        sources=sources,
+        transition=EnvTransition(
+            rewards=torch.ones_like(obs),
+            dones=torch.tensor([[True], [True], [False]]),
+            truncations=torch.tensor([[True], [False], [False]]),
+        ),
+        initial_transition=EnvTransition(dones=torch.zeros_like(obs, dtype=torch.bool)),
+        next_obs={"states": obs},
+        bootstrap_values=torch.full_like(obs, 2.0) if has_values else None,
+        final_prev_values=obs,
+    )
+    cfg = OmegaConf.create(
+        {
+            "algorithm": {"gamma": 0.99, "bootstrap_type": bootstrap_type},
+            "rollout": {"collect_transitions": True},
+            "train": {
+                "auto_reset": auto_reset,
+                "rollout_epoch": 1,
+                "max_steps_per_rollout_epoch": 1,
+                "max_episode_steps": 1,
+            },
+        }
+    )
+    geometry = RolloutGeometry(EnvLayout(cfg.train, 1, "env.train"), 1, 1, 3)
+    output = RolloutOutput(cfg, geometry)
+    chunk = JoinedChunk(key=key, source=(0, 0), policy=policy, env=env)
+    batch = Trajectory.to_batch([shard for _, shard in output.emit(chunk)])
+    rewards = batch["rewards"]
+    batch["returns"] = rewards.clone()
+    batch["advantages"] = rewards.clone()
 
     def score_values(states):
-        return (2.0 + 6.0 * sapg_block_ids(states, codes)).unsqueeze(-1)
+        assert (sapg_block_ids(states, codes) == 1).all()
+        return torch.full_like(states[..., :1], 8.0)
 
-    relabel_sapg_batch(
-        batch,
-        torch.tensor([0]),
-        codes[-1],
-        0.99,
-        score_values,
-        replace_timeout_bootstrap=True,
-    )
-    torch.testing.assert_close(batch["returns"][0, -1, 0], torch.tensor(8.92))
-    torch.testing.assert_close(batch["returns"][0, 0, 0], torch.tensor(0.0))
+    relabel_sapg_batch(batch, torch.arange(3), codes[-1], 0.99, score_values)
+    torch.testing.assert_close(batch["returns"][:, :3], rewards)
+    torch.testing.assert_close(batch["returns"][0, 3:, 0], torch.tensor(expected))

@@ -90,6 +90,7 @@ class SAPGMLPPolicy(MLPPolicy):
     def preprocess_env_obs(self, env_obs: dict, mode: str = "train") -> dict:
         """Attach fixed block codes for rollout routing and replay."""
         raw = env_obs["states"].to(self.block_codes.device)
+        obs = {}
         if mode == "eval":
             codes = self.block_codes[-1:].expand(raw.shape[0], -1)
         else:
@@ -100,8 +101,11 @@ class SAPGMLPPolicy(MLPPolicy):
                 )
             # RLinf routes contiguous slices of the rollout batch to actors.
             # Interleave blocks so each aligned slice sees every policy.
-            codes = self.block_codes.repeat(raw.shape[0] // self.num_blocks, 1)
-        return {"states": torch.cat([raw, codes.to(raw)], dim=-1)}
+            block_ids = torch.arange(raw.shape[0], device=raw.device) % self.num_blocks
+            codes = self.block_codes[block_ids]
+            obs["episode_masks"] = {"leader": block_ids == self.num_blocks - 1}
+        obs["states"] = torch.cat([raw, codes.to(raw)], dim=-1)
+        return obs
 
     def _preprocess_action_obs(self, env_obs, mode):
         return self.preprocess_env_obs(env_obs, mode=mode)

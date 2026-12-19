@@ -121,7 +121,6 @@ class EmbodiedSAPGFSDPActor(EmbodiedFSDPActor):
             codes[-1],
             gamma,
             self._score_leader_values,
-            replace_timeout_bootstrap=self._ppo_compat,
         )
 
     def _score_leader_values(self, states: torch.Tensor) -> torch.Tensor:

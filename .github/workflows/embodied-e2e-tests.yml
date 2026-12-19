@@ -1009,27 +1009,25 @@ jobs:
 
       - name: Create embodied environment
         run: |
-          unset UV_DEFAULT_INDEX
+          unset UV_DEFAULT_INDEX PYTHONPATH
           export UV_PATH=/workspace/dataset/.uv
-          export UV_LINK_MODE=symlink
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export ISAAC_LAB_PATH=/workspace/dataset/IsaacLab
-          bash requirements/install.sh embodied --env isaaclab
+          pip install -U --pre rlinf-cli
+          rlinf install embodied --env isaaclab
 
       - name: IsaacLab SAPG MLP test
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
           source /workspace/dataset/isaac-sim-5.1/setup_conda_env.sh
-          bash tests/e2e_tests/embodied/run.sh isaaclab_sapg_mlp
+          rlinf train tests/e2e_tests/embodied/isaaclab_sapg_mlp.yaml
 
       - name: Clean up
         if: always()
         run: |
-          rm -rf .venv
+          rm -rf .venv ../results/isaaclab_sapg_mlp
 
   embodied-gr00t-isaaclab-test:
     if: ${{ fromJSON(inputs.filters).all == 'true' || fromJSON(inputs.filters).isaaclab == 'true' || fromJSON(inputs.filters).gr00t == 'true' }}

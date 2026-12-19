@@ -83,7 +83,7 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
             q_head_type=cfg.get("q_head_type", "default"),
         )
 
-    if cfg.get("ppo_compat", False):
-        model.configure_ppo_compat(cfg.obs_dim)
+    if isinstance(model, MLPPolicy):
+        model.configure_actor_critic(cfg)
 
     return model

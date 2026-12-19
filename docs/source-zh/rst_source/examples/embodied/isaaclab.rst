@@ -205,45 +205,60 @@ IsaacLab 强化学习
 用 SAPG 训练 MLP
 ----------------
 
-这个示例用 SAPG 训练以状态向量为输入的 MLP，让 Allegro Hand 调整方块朝向。模型从随机权重开始学习。同步训练包含六个探索块，评估使用最后一个块；仿真运行在 NVIDIA GPU 上。算法背景见 `SAPG 论文 <https://arxiv.org/abs/2407.20230>`__。
+用 `SAPG <https://arxiv.org/abs/2407.20230>`__ 从头训练 MLP，让 Allegro Hand 调整方块朝向。MLP 根据 124 个状态值输出 16 个关节控制量。训练时使用 6 个探索块，评估时只用最后一个块。
 
-先安装仿真依赖，再准备 Isaac Sim 5.1.0。将 `<isaac_sim>` 换成实际安装目录。
+.. tab-set::
 
-.. code:: bash
+   .. tab-item:: NVIDIA CUDA
 
-   bash requirements/install.sh embodied --env isaaclab
-   source .venv/bin/activate
-   export ISAAC_PATH=<isaac_sim>
-   source "$ISAAC_PATH/setup_conda_env.sh"
-   export EMBODIED_PATH=$PWD/examples/embodiment
+      **1. 安装**
 
-在仓库根目录启动单卡训练：
+      在仓库根目录安装 IsaacLab 依赖。
 
-.. code:: bash
+      .. code-block:: bash
 
-   python examples/embodiment/train_embodied_agent.py \
-      --config-dir "$EMBODIED_PATH/config" \
-      --config-name isaaclab_allegro_sapg_mlp
+         pip install rlinf-cli
+         rlinf install embodied --env isaaclab
 
-默认配置使用 24,576 个环境（六个探索块、每块 4,096 个环境），每轮采样八步，总计 101,726 次更新（约 200 亿环境步），并配置 ``sapg.embd_size=32``、``reward_coef=0.01``、``lr=5e-4``、``global_batch_size=98304`` 与 ``micro_batch_size=8192``。观测包含 124 个状态值，动作包含 16 个关节控制量。通过 ``cluster.component_placement`` 选择 GPU。环境数量需满足探索块和 rollout 分片的整除要求。
+      **2. 准备 Isaac Sim**
 
-以下双卡测试覆盖回合结束后的重置、继续采样和评估：
+      按上文步骤将 Isaac Sim 5.1.0 解压到 ``./isaac_sim`` 目录。每次打开新终端后，先运行这条命令初始化仿真环境。
 
-.. code:: bash
+      .. code-block:: bash
 
-   export REPO_PATH=$PWD
-   bash tests/e2e_tests/embodied/run.sh isaaclab_sapg_mlp
+         source ./isaac_sim/setup_conda_env.sh
 
-测试运行三轮，使用 48 个训练环境和 12 个评估环境，回合长度限制为 16 步。短测试用于检查训练流程；学习效果实验应使用前面的训练配置。
+      **3. 启动训练**
 
-若远端 USD 资产检查超时，可以使用本地资产镜像。镜像根目录下须有 ``Isaac/`` 子目录，包含 Allegro Hand、DexCube、Grid 资产及其依赖。在训练命令后添加以下参数：
+      用双卡快速检查训练、回合重置和评估流程。唯一的 actor 在 GPU 0 上运行。GPU 0 和 GPU 1 各运行一个环境 worker 和一个 rollout worker。
 
-.. code:: bash
+      .. code-block:: bash
 
-   env.train.init_params.asset_root=<asset_root> \
-   env.eval.init_params.asset_root=<asset_root>
+         rlinf train tests/e2e_tests/embodied/isaaclab_sapg_mlp.yaml
 
-示例将 ``ppo_compat`` 设为 true，使用参考 PPO 的共享 ELU actor-critic、观测与价值归一化，以及按 KL 调节学习率，并对齐至 IsaacLab 下的 24,576 环境全量 Allegro Hand 配方。
+      测试运行 3 轮，使用 48 个训练环境和 12 个评估环境，每个回合最多 16 步。
+
+      完整训练使用单卡配置。
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp
+
+      每轮从 24,576 个环境中各采样 8 步，每个探索块分配 4,096 个环境。完整训练约需 200 亿环境步。调整 GPU 配置后，训练环境须均分给各个 rollout 分片，每个分片内的环境还要均分给 6 个探索块。
+
+      .. dropdown:: PPO 训练选项
+
+         各项可以单独配置。示例用 ``actor.model.shared_actor_critic`` 让 actor 和 critic 共享主干网络。观测归一化和价值归一化分别由 ``actor.model.normalize_observations`` 和 ``actor.model.normalize_values`` 控制。
+
+         示例按 KL 阈值 ``algorithm.adaptive_kl_threshold=0.016`` 调节学习率，用 ``actor.shuffle_group_size=4`` 将样本按每组 4 条打乱。完整训练还设置了 ``actor.allow_larger_last_batch=true``，将剩余样本并入最后一个批次。
+
+      如果检查远程 USD 资产超时，可改用本地镜像。镜像的 ``Isaac/`` 子目录须包含 Allegro Hand、DexCube、Grid 及其依赖。将环境变量 ``ASSET_ROOT`` 设为镜像根目录后，运行以下命令。
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp \
+            env.train.init_params.asset_root="$ASSET_ROOT" \
+            env.eval.init_params.asset_root="$ASSET_ROOT"
 
 .. note::
 

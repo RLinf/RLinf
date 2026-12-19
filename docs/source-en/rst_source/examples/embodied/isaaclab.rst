@@ -207,60 +207,80 @@ Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, e
 Train an MLP with SAPG
 ----------------------
 
-Train a state-based MLP on Allegro Hand cube reorientation with
-`SAPG <https://arxiv.org/abs/2407.20230>`__. This synchronous recipe uses six
-exploration blocks, evaluates the final block, and runs simulation on NVIDIA GPUs.
+Train an MLP from scratch to reorient a cube with Allegro Hand using
+`SAPG <https://arxiv.org/abs/2407.20230>`__. The policy takes 124 state values
+and outputs 16 joint commands. It trains with six exploration blocks and uses
+the last block for evaluation.
 
-Install the simulator dependencies and initialize Isaac Sim 5.1.0. Replace
-`<isaac_sim>` with its installation directory.
+.. tab-set::
 
-.. code:: bash
+   .. tab-item:: NVIDIA CUDA
 
-   bash requirements/install.sh embodied --env isaaclab
-   source .venv/bin/activate
-   export ISAAC_PATH=<isaac_sim>
-   source "$ISAAC_PATH/setup_conda_env.sh"
-   export EMBODIED_PATH=$PWD/examples/embodiment
+      **1. Install**
 
-Start the single-GPU recipe from the repository root:
+      From the repository root, install the IsaacLab dependencies.
 
-.. code:: bash
+      .. code-block:: bash
 
-   python examples/embodiment/train_embodied_agent.py \
-      --config-dir "$EMBODIED_PATH/config" \
-      --config-name isaaclab_allegro_sapg_mlp
+         pip install rlinf-cli
+         rlinf install embodied --env isaaclab
 
-The model starts from random weights. The default configuration uses 24,576
-environments (six blocks of 4,096), eight steps per rollout, and 101,726 updates
-(~20B environment steps), with ``sapg.embd_size=32``, ``reward_coef=0.01``,
-``lr=5e-4``, ``global_batch_size=98304``, and ``micro_batch_size=8192``.
-Observations contain 124 state values; actions contain 16 joint commands.
-Set ``cluster.component_placement`` to select GPUs. Environment counts must
-divide evenly across exploration blocks and rollout partitions.
+      **2. Prepare Isaac Sim**
 
-Run the two-GPU test to exercise episode boundaries and evaluation:
+      Unpack Isaac Sim 5.1.0 into ``./isaac_sim`` as shown above. Run this
+      command in each new terminal before launching IsaacLab.
 
-.. code:: bash
+      .. code-block:: bash
 
-   export REPO_PATH=$PWD
-   bash tests/e2e_tests/embodied/run.sh isaaclab_sapg_mlp
+         source ./isaac_sim/setup_conda_env.sh
 
-This test runs three iterations with 48 training environments, 12 evaluation
-environments and a maximum episode length of 16 steps. It checks the training path; use the training
-recipe for learning experiments.
+      **3. Launch**
 
-If the remote USD availability check times out, use a local mirror containing
-the ``Isaac/`` subtree with Allegro Hand, DexCube and Grid assets and all their
-dependencies. Add these overrides to the training command:
+      For a quick check of training, episode resets and evaluation, use two
+      GPUs. GPU 0 hosts the only actor. GPUs 0 and 1 each run one environment
+      worker and one rollout worker.
 
-.. code:: bash
+      .. code-block:: bash
 
-   env.train.init_params.asset_root=<asset_root> \
-   env.eval.init_params.asset_root=<asset_root>
+         rlinf train tests/e2e_tests/embodied/isaaclab_sapg_mlp.yaml
 
-The recipe sets ``ppo_compat`` to use the reference PPO's shared ELU actor-critic,
-observation and value normalization, and adaptive KL learning rate, aligned with
-the full 24,576-environment Allegro Hand setup on IsaacLab.
+      The test runs three iterations with 48 training environments, 12
+      evaluation environments and a 16-step episode limit.
+
+      For the full training run, use the single-GPU recipe.
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp
+
+      Each rollout collects eight steps from 24,576 environments (4,096 per
+      block). The full run takes about 20 billion environment steps. If you
+      change GPU placement, split the training environments evenly across
+      rollout partitions and the six blocks within each partition.
+
+      .. dropdown:: PPO training options
+
+         You can tune each option independently. The MLP shares a backbone
+         between the actor and critic (``actor.model.shared_actor_critic``).
+         Use ``actor.model.normalize_observations`` and
+         ``actor.model.normalize_values`` to control observation and value
+         normalization separately.
+
+         The recipe adjusts the learning rate using
+         ``algorithm.adaptive_kl_threshold=0.016`` and shuffles samples in
+         groups of four (``actor.shuffle_group_size=4``). The full recipe sets
+         ``actor.allow_larger_last_batch=true`` to include leftover samples
+         in the last batch.
+
+      If the USD asset check times out, use a local mirror. Its ``Isaac/``
+      subtree must contain Allegro Hand, DexCube and Grid assets and their
+      dependencies. Set ``ASSET_ROOT`` to the mirror's root directory.
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp \
+            env.train.init_params.asset_root="$ASSET_ROOT" \
+            env.eval.init_params.asset_root="$ASSET_ROOT"
 
 .. note::
 

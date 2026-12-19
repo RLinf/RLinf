@@ -10,7 +10,10 @@ num_action_chunks: 1
 
 precision: "32"
 add_value_head: True
-ppo_compat: True
+shared_actor_critic: true
+normalize_observations: true
+normalize_values: true
+clip_actions: true
 
 is_lora: False
 lora_rank: 32

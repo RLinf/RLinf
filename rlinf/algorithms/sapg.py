@@ -12,13 +12,38 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Adapted from https://github.com/jayeshs999/sapg
+# Commit e96efaef69755e82e8e921febf2184d622fd73fe
+#
+# MIT License
+#
+# Copyright (c) 2024 Jayesh Singla
+# Copyright (c) 2019 Denys88 (rl_games)
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
 from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
 
 
-# SAPG utilities adapted from jayeshs999/sapg; see NOTICE for the MIT license.
 def create_sinusoidal_encoding(
     values: torch.Tensor, dim: int, n: float = 100.0
 ) -> torch.Tensor:
@@ -243,8 +268,6 @@ def relabel_sapg_batch(
     leader_code: torch.Tensor,
     gamma: float,
     score_values: Callable[[torch.Tensor], torch.Tensor],
-    *,
-    replace_timeout_bootstrap: bool = False,
 ) -> None:
     """Append leader copies of selected follower transitions to a rollout.
 
@@ -264,15 +287,11 @@ def relabel_sapg_batch(
     ).chunk(2, dim=0)
     dones = batch["dones"][1:, followers]
     rewards = batch["rewards"][:, followers]
-    if replace_timeout_bootstrap:
-        truncated = batch["truncations"][1:, followers].squeeze(-1)
-        if truncated.any():
-            behavior_codes = states[:, followers, -leader_code.numel() :]
-            behavior_next = torch.cat((raw_next_states, behavior_codes), dim=-1)
-            behavior_values = score_values(
-                behavior_next[truncated].unsqueeze(0)
-            ).squeeze(0)
-            rewards[truncated] += gamma * (next_values[truncated] - behavior_values)
+    if "bootstrap_mask" in batch:
+        # Replace only the behavior value already included by the collector.
+        mask = batch.pop("bootstrap_mask")[:, followers]
+        behavior_values = batch.pop("bootstrap_values")[:, followers]
+        rewards[mask] += gamma * (next_values[mask] - behavior_values[mask])
     returns = sapg_one_step_returns(rewards, next_values, dones, gamma)
 
     def append_selected(fields: dict) -> None:

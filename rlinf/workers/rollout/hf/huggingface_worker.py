@@ -246,6 +246,11 @@ class MultiStepRolloutWorker(Worker):
                 torch.device(f"{self.torch_device_type}:{self.device}")
             )
 
+        if self.cfg.rollout.get("match_actor_precision", False):
+            from rlinf.hybrid_engines.fsdp.mixed_precision import apply_mixed_precision
+
+            apply_mixed_precision(self.hf_model, self.cfg.actor)
+
         self.prefix_runtime = PrefixRolloutRuntime.build(
             self.cfg, self.hf_model, device=f"{self.torch_device_type}:{self.device}"
         )
@@ -531,8 +536,7 @@ class MultiStepRolloutWorker(Worker):
 
             AsyncRouteWork wrapping the async channel put operations.
         """
-        from rlinf.scheduler import build_send_key, split_batch
-        from rlinf.scheduler.collective import AsyncRouteWork
+        from rlinf.scheduler import AsyncRouteWork, build_send_key, split_batch
 
         assert tag in self.batch_router, (
             f"{tag=} need to be already in the batch_router"
@@ -678,6 +682,12 @@ class MultiStepRolloutWorker(Worker):
             kwargs = self.hf_model.rollout_action_kwargs(
                 "eval" if self.enable_dagger else mode, kwargs
             )
+
+        if (
+            mode == "train"
+            and self.algorithm_cfg.get("adaptive_kl_threshold") is not None
+        ):
+            kwargs = {**kwargs, "return_action_distribution": True}
 
         only_save_expert = self.algorithm_cfg.get("dagger", {}).get(
             "only_save_expert", True
@@ -1240,10 +1250,13 @@ class MultiStepRolloutWorker(Worker):
         self,
         actions: torch.Tensor,
         diagnostics: dict[str, Any] | None,
+        episode_masks: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor | ActionPayload:
         """Build optional runtime feedback without changing plain action transport."""
         if self.prefix_runtime is not None:
             return self.prefix_runtime.action_payload(actions, diagnostics)
+        if episode_masks:
+            return ActionPayload(actions=actions, episode_masks=episode_masks)
         return actions.detach().cpu().contiguous()
 
     def _serve_policy_inputs(
@@ -1305,6 +1318,7 @@ class MultiStepRolloutWorker(Worker):
             )
             if not policy_input.requires_inference:
                 actions = policy_input.external_actions
+                result = {}
                 forward_inputs = None
                 policy_output = None
             else:
@@ -1317,10 +1331,7 @@ class MultiStepRolloutWorker(Worker):
                 forward_inputs = result.get("forward_inputs")
                 policy_output = self._build_policy_output(actions, result)
             payload = self._build_action_payload(
-                actions,
-                result.get("rollout_infos")
-                if policy_input.requires_inference
-                else None,
+                actions, result.get("rollout_infos"), result.get("episode_masks")
             )
             if single_reply_group:
                 direct_actions = payload

@@ -129,6 +129,9 @@ actor:
   training_backend: fsdp
   micro_batch_size: 8192
   global_batch_size: 98304
+  shuffle_group_size: 4
+  # Fold the extra leader samples into the final update.
+  allow_larger_last_batch: true
   seed: 42
   enable_offload: false
 
