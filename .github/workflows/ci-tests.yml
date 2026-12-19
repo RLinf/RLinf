@@ -780,7 +780,6 @@ jobs:
               - 'rlinf/models/embodiment/base_policy.py'
               - 'rlinf/models/embodiment/modules/**'
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/embodiment/openpi_cfg/**'
               - 'rlinf/models/embodiment/value_model/**'
               - 'requirements/embodied/models/openpi.txt'
               - 'examples/offline_rl/config/**'

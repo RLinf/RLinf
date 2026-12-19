@@ -92,6 +92,12 @@ class _RLInfOpenPITransforms:
         self.num_action_chunks = int(model_cfg.get("num_action_chunks"))
         self.action_dim = int(model_cfg.get("action_dim"))
         openpi_cfg = model_cfg.get("openpi", {})
+        openpi_task = str(openpi_cfg.get("task", "sft") or "sft").lower()
+        if openpi_task == "cfg":
+            raise ValueError(
+                "ApxInf rollout does not support OpenPI CFG guidance "
+                "(openpi.task='cfg'); use rollout_backend='huggingface'."
+            )
         config_name = str(openpi_cfg.get("config_name", "pi05_libero"))
         data_kwargs = model_cfg.get("openpi_data", None)
         train_config = get_openpi_config(
