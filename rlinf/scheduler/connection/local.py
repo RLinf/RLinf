@@ -216,7 +216,7 @@ class LocalConnection:
     def _send_chunks(
         cls,
         sock: socket.socket,
-        chunks: Sequence[bytes | memoryview],
+        chunks: Sequence[bytes | bytearray | memoryview],
         *,
         deadline: float | None = None,
     ) -> None:

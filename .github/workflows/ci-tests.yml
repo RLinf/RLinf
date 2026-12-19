@@ -179,6 +179,7 @@ jobs:
               - 'rlinf/workers/env/env_worker.py'
               - 'rlinf/workers/env/rtc_env_worker.py'
               - 'rlinf/workers/actor/embodied_fsdp_actor_worker.py'
+              - 'rlinf/workers/actor/update_kl_probe.py'
               - 'rlinf/workers/actor/async_ppo_fsdp_worker.py'
               - 'rlinf/workers/actor/fsdp_actor_worker_pipeline.py'
               - 'rlinf/workers/rollout/hf/__init__.py'
