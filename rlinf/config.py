@@ -1852,6 +1852,152 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+_KL_CLIP_MODELS = (SupportedModel.OPENPI,)
+
+
+def _validate_kl_clip_target_value(target_kl: Any) -> float:
+    if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
+        raise ValueError(
+            f"Expected a finite positive algorithm.kl_clip_target, got {target_kl!r}."
+        )
+    return float(target_kl)
+
+
+def _resolve_openpi_kl_clip_fields(model_cfg: Any) -> tuple[str, Any, bool, bool, Any]:
+    openpi_cfg = model_cfg.get("openpi") or {}
+    noise_method = str(openpi_cfg.get("noise_method", "flow_ode"))
+    noise_level = openpi_cfg.get("noise_level", 0.0)
+    joint_logprob = bool(openpi_cfg.get("joint_logprob", False))
+    is_nft = bool(openpi_cfg.get("is_nft", False))
+    num_steps = openpi_cfg.get("num_steps", None)
+    if num_steps is None:
+        num_steps = model_cfg.get("num_steps", None)
+    return noise_method, noise_level, joint_logprob, is_nft, num_steps
+
+
+def _validate_kl_clip_cfg(
+    cfg: DictConfig, model_type: Optional[SupportedModel | str], only_eval: bool
+) -> None:
+    algorithm = cfg.get("algorithm") or {}
+    target_kl = algorithm.get("kl_clip_target")
+    if only_eval or target_kl is None:
+        return
+    _validate_kl_clip_target_value(target_kl)
+
+    if cfg.runner.get("use_training_pipeline", False):
+        raise ValueError(
+            "algorithm.kl_clip_target requires runner.use_training_pipeline=False, "
+            f"got {cfg.runner.get('use_training_pipeline')!r}."
+        )
+    actor = cfg.get("actor") or {}
+    training_backend = actor.get("training_backend")
+    if training_backend != "fsdp":
+        raise ValueError(
+            "algorithm.kl_clip_target requires actor.training_backend='fsdp', "
+            f"got {training_backend!r}."
+        )
+    rollout = cfg.get("rollout") or {}
+    rollout_backend = rollout.get("rollout_backend") or "huggingface"
+    if rollout_backend != "huggingface":
+        raise ValueError(
+            "algorithm.kl_clip_target requires rollout.rollout_backend='huggingface', "
+            f"got {rollout_backend!r}."
+        )
+    loss_type = algorithm.get("loss_type")
+    loss_spec = _get_policy_loss_spec(loss_type)
+    if loss_spec is None or not loss_spec.supports_kl_clip:
+        raise ValueError(
+            "algorithm.kl_clip_target requires a policy loss with supports_kl_clip=True, "
+            f"got algorithm.loss_type={loss_type!r}."
+        )
+    logprob_type = algorithm.get("logprob_type")
+    if logprob_type != "chunk_level":
+        raise ValueError(
+            "algorithm.kl_clip_target requires algorithm.logprob_type='chunk_level', "
+            f"got {logprob_type!r}."
+        )
+    reward_type = algorithm.get("reward_type")
+    if reward_type != "chunk_level":
+        raise ValueError(
+            "algorithm.kl_clip_target requires algorithm.reward_type='chunk_level', "
+            f"got {reward_type!r}."
+        )
+    if algorithm.get("recompute_logprobs", False):
+        raise ValueError(
+            "algorithm.kl_clip_target requires algorithm.recompute_logprobs=False, "
+            f"got {algorithm.get('recompute_logprobs')!r}."
+        )
+    if model_type not in _KL_CLIP_MODELS:
+        supported = ", ".join(m.value for m in _KL_CLIP_MODELS)
+        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
+        raise ValueError(
+            f"algorithm.kl_clip_target currently only supports {supported}, "
+            f"got model_type={got!r}."
+        )
+
+    actor_model_cfg = actor.get("model")
+    rollout_model_override = rollout.get("model")
+    if actor_model_cfg is None:
+        actor_model_cfg = OmegaConf.create({})
+    elif not OmegaConf.is_config(actor_model_cfg):
+        actor_model_cfg = OmegaConf.create(actor_model_cfg)
+    if rollout_model_override is None:
+        rollout_model_override = OmegaConf.create({})
+    elif not OmegaConf.is_config(rollout_model_override):
+        rollout_model_override = OmegaConf.create(rollout_model_override)
+    merged_rollout_model_cfg = OmegaConf.merge(actor_model_cfg, rollout_model_override)
+    for role, model_cfg in (
+        ("actor", actor_model_cfg),
+        ("rollout", merged_rollout_model_cfg),
+    ):
+        noise_method, noise_level, joint_logprob, is_nft, num_steps = (
+            _resolve_openpi_kl_clip_fields(model_cfg)
+        )
+        if noise_method != "flow_sde":
+            raise ValueError(
+                f"algorithm.kl_clip_target requires {role}.model.openpi.noise_method='flow_sde', "
+                f"got {noise_method!r}."
+            )
+        if type(noise_level) not in (int, float) or not 0 < noise_level < float("inf"):
+            raise ValueError(
+                f"algorithm.kl_clip_target requires a finite positive "
+                f"{role}.model.openpi.noise_level, got {noise_level!r}."
+            )
+        if joint_logprob:
+            raise ValueError(
+                f"algorithm.kl_clip_target requires {role}.model.openpi.joint_logprob=False."
+            )
+        if is_nft:
+            raise ValueError(
+                f"algorithm.kl_clip_target requires {role}.model.openpi.is_nft=False."
+            )
+        if num_steps is not None and (
+            isinstance(num_steps, bool) or int(num_steps) < 1
+        ):
+            raise ValueError(
+                f"algorithm.kl_clip_target requires {role} num_steps >= 1, got {num_steps!r}."
+            )
+
+    actor_fields = _resolve_openpi_kl_clip_fields(actor_model_cfg)
+    rollout_fields = _resolve_openpi_kl_clip_fields(merged_rollout_model_cfg)
+    if float(actor_fields[1]) != float(rollout_fields[1]):
+        raise ValueError(
+            "algorithm.kl_clip_target requires matching actor and rollout "
+            f"openpi.noise_level, got actor={actor_fields[1]!r} and "
+            f"rollout={rollout_fields[1]!r}."
+        )
+    if (
+        actor_fields[4] is not None
+        and rollout_fields[4] is not None
+        and int(actor_fields[4]) != int(rollout_fields[4])
+    ):
+        raise ValueError(
+            "algorithm.kl_clip_target requires matching actor and rollout "
+            f"denoise num_steps, got actor={actor_fields[4]!r} and "
+            f"rollout={rollout_fields[4]!r}."
+        )
+
+
 _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
 
 
@@ -2071,6 +2217,7 @@ def validate_embodied_cfg(cfg):
         validate_openwam_eval_cfg(cfg)
 
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
+    _validate_kl_clip_cfg(cfg, model_type, only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -4972,6 +5119,20 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
+    only_eval = cfg.runner.get("only_eval", False) or cfg.runner.task_type in {
+        "embodied_eval",
+        "reasoning_eval",
+    }
+    algorithm_cfg = cfg.get("algorithm", None) or {}
+    if (
+        not only_eval
+        and cfg.runner.task_type != "embodied"
+        and algorithm_cfg.get("kl_clip_target") is not None
+    ):
+        raise ValueError(
+            "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
+            f"got {cfg.runner.task_type!r}."
+        )
     _validate_lm_head_chunk_size(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
@@ -5001,7 +5162,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
-
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)
     elif cfg.runner.task_type == "embodied_eval":

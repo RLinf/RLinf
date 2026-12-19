@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import random
 from typing import Any, Literal, Sequence
 
@@ -190,6 +191,30 @@ class Pi0RL(EnvIO, Pi0):
     def set_global_step(self, global_step: int) -> None:
         self.global_step = int(global_step)
 
+    def validate_transition_stats_support(self) -> None:
+        """Require one stochastic Flow-SDE transition per action chunk."""
+        cfg = self.rl_cfg
+        if cfg.noise_method != "flow_sde":
+            raise ValueError(
+                "OpenPI transition statistics require noise_method='flow_sde', "
+                f"got {cfg.noise_method!r}."
+            )
+        if not (math.isfinite(cfg.noise_level) and cfg.noise_level > 0):
+            raise ValueError(
+                "OpenPI transition statistics require a finite positive noise_level, "
+                f"got {cfg.noise_level!r}."
+            )
+        if cfg.joint_logprob:
+            raise ValueError(
+                "OpenPI transition statistics require joint_logprob=False."
+            )
+        if cfg.is_nft:
+            raise ValueError("OpenPI transition statistics require is_nft=False.")
+        if self.num_steps < 1:
+            raise ValueError(
+                f"OpenPI transition statistics require num_steps >= 1, got {self.num_steps!r}."
+            )
+
     def _build_prefix_cache_for_actor(
         self,
         observation: Observation,
@@ -229,6 +254,7 @@ class Pi0RL(EnvIO, Pi0):
         rng: torch.Generator | None = None,
         art_anchor_noise: torch.Tensor | None = None,
         env_name: str | None = None,
+        return_transition_stats: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Sample action chunks; ``art_anchor_noise`` adds ``art_anchor`` in ART train mode."""
@@ -254,6 +280,7 @@ class Pi0RL(EnvIO, Pi0):
             compute_values=compute_values,
             art_anchor_noise=art_anchor_noise,
             env_name=env_name,
+            return_transition_stats=return_transition_stats,
         )
         # Match OpenPI: stash raw env obs so the actor can re-transform.
         result["forward_inputs"].update(_clone_replay_obs(repacked))
@@ -268,6 +295,7 @@ class Pi0RL(EnvIO, Pi0):
         compute_values: bool,
         art_anchor_noise: torch.Tensor | None = None,
         env_name: str | None = None,
+        return_transition_stats: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         rl_cfg = self.rl_cfg
         device = self.device
@@ -317,6 +345,7 @@ class Pi0RL(EnvIO, Pi0):
         chains = [noise]
         log_probs: list[torch.Tensor] = []
         suffix_values: list[torch.Tensor] = []
+        transition_stats = None
         x_t = noise
 
         if rl_cfg.joint_logprob:
@@ -327,11 +356,8 @@ class Pi0RL(EnvIO, Pi0):
             )
 
         for idx in range(num_steps):
-            method = (
-                rl_cfg.noise_method
-                if idx == int(denoise_inds[0, idx].item())
-                else "flow_ode"
-            )
+            selected = idx == int(denoise_inds[0, idx].item())
+            method = rl_cfg.noise_method if selected else "flow_ode"
             t_val = float(timesteps[idx].item())
             t_tensor = torch.full((B,), t_val, device=device, dtype=torch.float32)
             suffix_act = self.run_suffix(
@@ -351,6 +377,10 @@ class Pi0RL(EnvIO, Pi0):
                 num_steps=num_steps,
                 noise_std=noise_std,
             )
+            if return_transition_stats and selected:
+                transition_stats = self._transition_stats(
+                    x_t_mean, x_t_std, env_dim=env_dim
+                )
             x_t_prev = x_t
             step_noise = torch.randn(
                 x_t.shape, device=device, dtype=torch.float32, generator=rng
@@ -420,11 +450,25 @@ class Pi0RL(EnvIO, Pi0):
                     env_dim=env_dim,
                 )
 
-        return actions, {
+        result: dict[str, Any] = {
             "prev_logprobs": log_probs_picked,
             "prev_values": prev_values,
             "forward_inputs": forward_inputs,
             "model_actions": x_0,
+        }
+        if return_transition_stats:
+            result["transition_stats"] = transition_stats
+        return actions, result
+
+    def _transition_stats(
+        self, mean: torch.Tensor, std: torch.Tensor, *, env_dim: int
+    ) -> dict[str, torch.Tensor]:
+        return {
+            "mean": mean[:, : self.action_chunk, :env_dim]
+            .detach()
+            .float()
+            .contiguous(),
+            "std": std[:, : self.action_chunk, :env_dim].detach().float().contiguous(),
         }
 
     def _art_anchor(
@@ -613,11 +657,12 @@ class Pi0RL(EnvIO, Pi0):
         forward_inputs: dict[str, torch.Tensor] | _DenoiseProbeInputs,
         *,
         env_name: str | None = None,
+        return_transition_stats: bool = False,
         denoise_probe: Literal["capture", "score"] | None = None,
         replay_cache: ReplayCache = "observation",
         **kwargs,
     ) -> dict[str, Any]:
-        """Score the stored chain, optionally collecting or scoring a KL probe."""
+        """Score the stored chain, optionally collecting transition stats or a KL probe."""
         rl_cfg = self.rl_cfg
         if denoise_probe is not None and rl_cfg.joint_logprob:
             raise ValueError(
@@ -646,6 +691,12 @@ class Pi0RL(EnvIO, Pi0):
             if denoise_probe == "capture" and replay_cache == "vision":
                 with torch.no_grad():
                     image_features = self.embed_images(observation)
+        rollout_steps = chains.shape[1] - 1
+        if return_transition_stats and rollout_steps != self.num_steps:
+            raise ValueError(
+                f"Expected {self.num_steps} denoise steps in actor replay, "
+                f"got {rollout_steps} from rollout."
+            )
         B = chains.shape[0]
         device = chains.device
 
@@ -750,6 +801,10 @@ class Pi0RL(EnvIO, Pi0):
             "values": values.float(),
             "entropy": entropy.float(),
         }
+        if return_transition_stats:
+            result["transition_stats"] = self._transition_stats(
+                x_t_mean, x_t_std, env_dim=env_dim
+            )
         if probe_stats is not None:
             result["denoise_probe"] = {
                 **probe_stats,

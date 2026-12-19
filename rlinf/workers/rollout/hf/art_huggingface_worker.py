@@ -38,6 +38,8 @@ class ARTMultiStepRolloutWorker(MultiStepRolloutWorker):
         mode: Literal["train", "eval"] = "train",
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
+        *,
+        collect_transition_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         if mode == "eval":
             return super().predict(
@@ -45,6 +47,7 @@ class ARTMultiStepRolloutWorker(MultiStepRolloutWorker):
                 mode=mode,
                 policy_kwargs=policy_kwargs,
                 dagger_beta=dagger_beta,
+                collect_transition_stats=collect_transition_stats,
             )
         with self.worker_timer("predict"), torch.no_grad():
             actions, result = self.hf_model.predict_action_batch(
