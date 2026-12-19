@@ -248,6 +248,12 @@ def validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
         raise ValueError(
             "LingBot-VLA V2 SFT does not support data.val_data_paths; keep it null."
         )
+    vision_lr_multiplier = model_cfg.get("vision_lr_multiplier", 1.0)
+    if float(vision_lr_multiplier) <= 0:
+        raise ValueError(
+            "LingBot-VLA V2 SFT requires actor.model.vision_lr_multiplier > 0, "
+            f"got {vision_lr_multiplier!r}."
+        )
     if cfg.actor.get("enable_offload", False):
         raise ValueError(
             "LingBot-VLA V2 SFT does not support actor.enable_offload=true."
@@ -361,17 +367,32 @@ def build_vla_policy(
         apply_lingbot_qwen3_vl_patch,
     )
 
+    sft_ckpt_path = OmegaConf.select(config, "lingbotvlav2.sft_ckpt_path", default=None)
     full_model_config = None
     if not enable_alignment_heads:
-        full_model_config = deepcopy(model_config)
+        if not sft_ckpt_path:
+            full_model_config = deepcopy(model_config)
         model_config.align_params = {}
 
     horizon = int(model_config.n_action_steps)
     latent_dim = int(model_config.max_action_dim)
     if config.num_action_chunks != horizon:
         raise ValueError("num_action_chunks must match the V2 checkpoint horizon")
-    if config.action_dim != 14 or model_config.max_state_dim != 55:
-        raise ValueError("This V2 adapter requires RoboTwin 14D controls and 55D state")
+    pad_action_dim = int(
+        OmegaConf.select(config, "lingbotvlav2.pad_action_dim", default=0)
+    )
+    decoded_action_dim = int(config.action_dim) - pad_action_dim
+    if pad_action_dim < 0 or decoded_action_dim <= 0:
+        raise ValueError(
+            "Expected 0 <= lingbotvlav2.pad_action_dim < action_dim "
+            f"{config.action_dim}, got {pad_action_dim}."
+        )
+    if decoded_action_dim > latent_dim or model_config.max_state_dim != 55:
+        raise ValueError(
+            f"Expected decoded action dim <= max_action_dim={latent_dim} "
+            f"and max_state_dim=55, got {decoded_action_dim} and "
+            f"max_state_dim={model_config.max_state_dim}."
+        )
 
     apply_lingbot_qwen3_vl_patch()
     apply_lingbot_qwen2_patch()
@@ -392,14 +413,26 @@ def build_vla_policy(
             full_policy = LingbotVlaV2Policy(full_model_config, eval=True)
         return set(full_policy.state_dict()) - set(vla_model.state_dict())
 
-    load_vla_checkpoint(
-        vla_model,
-        checkpoint_dir,
-        strict=enable_alignment_heads,
-        allowed_extra_keys_fn=(
-            None if enable_alignment_heads else _disabled_alignment_keys
-        ),
-    )
+    if sft_ckpt_path:
+        state = torch.load(
+            str(Path(sft_ckpt_path).expanduser()),
+            map_location="cpu",
+            mmap=True,
+            weights_only=True,
+        )
+        vla_model.load_state_dict(
+            {k.removeprefix("vla_model."): v for k, v in state.items()},
+            strict=True,
+        )
+    else:
+        load_vla_checkpoint(
+            vla_model,
+            checkpoint_dir,
+            strict=enable_alignment_heads,
+            allowed_extra_keys_fn=(
+                None if enable_alignment_heads else _disabled_alignment_keys
+            ),
+        )
     # No-grad inference kernels can have different numerical reductions.
     # The source package exposes a common differentiable MoE backend.
     vla_model.set_moe_forward_backend("differentiable")

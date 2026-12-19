@@ -7156,6 +7156,7 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         ("actor.model.is_lora", True, "is_lora"),
         ("actor.model.precision", "bf16", "precision=fp32"),
         ("data.val_data_paths", "/tmp/val.txt", "val_data_paths"),
+        ("actor.model.vision_lr_multiplier", 0.0, "vision_lr_multiplier"),
         ("actor.enable_offload", True, "enable_offload"),
         ("actor.fsdp_config.strategy", "fsdp", "strategy=fsdp2"),
         ("actor.fsdp_config.sharding_strategy", "hybrid_shard", "full_shard"),
@@ -7174,6 +7175,106 @@ def test_lingbotvlav2_sft_config_validation(monkeypatch):
         OmegaConf.update(bad_cfg, dotted_key, bad_value)
         with pytest.raises(ValueError, match=match):
             validate_sft_cfg(bad_cfg)
+
+    with initialize_config_dir(
+        config_dir=str(root / "examples/sft/config"), version_base="1.1"
+    ):
+        real_cfg = compose(config_name="realworld_r2_sft_lingbotvlav2")
+    OmegaConf.resolve(real_cfg)
+    assert real_cfg.actor.model.action_dim == 16
+    assert real_cfg.actor.model.enable_alignment_heads is False
+    assert real_cfg.actor.model.vision_lr_multiplier == 0.1
+    assert real_cfg.actor.model.enable_expert_lr_multiplier is False
+    assert real_cfg.actor.model.lingbotvlav2.data_name == "r2"
+    assert (
+        real_cfg.actor.model.lingbotvlav2.robot_config_root == "/path/to/robot_configs"
+    )
+    validate_sft_cfg(real_cfg)
+    validate_fsdp_cfg(real_cfg.actor)
+    assert real_cfg.actor.model.is_sft is True
+
+
+def test_lingbotvlav2_action_model_real_robot_observations_and_padding():
+    from rlinf.models.embodiment.lingbotvlav2.lingbotvlav2_action_model import (
+        LingbotVLAV2ActionModel,
+    )
+
+    model = LingbotVLAV2ActionModel.__new__(LingbotVLAV2ActionModel)
+    torch.nn.Module.__init__(model)
+    model._dummy = torch.nn.Parameter(torch.zeros(1))
+    model.config = OmegaConf.create({"action_dim": 19})
+    model.image_size = 8
+    model.horizon = 4
+    model.latent_dim = 6
+    model.num_steps = 2
+    model.noise_level = 0.3
+    model.env_state_dim = 16
+    model.pad_action_dim = 3
+    model.decoded_action_dim = 16
+    model.value_head = None
+
+    seen_raw = []
+
+    class FakeTransform:
+        org_features = {"states": ["state"], "actions": ["actions"]}
+        images = [
+            "observation.images.camera_top",
+            "observation.images.camera_wrist_left",
+            "observation.images.camera_wrist_right",
+        ]
+        key_mapping = {
+            "observation.images.camera_top": {"origin_keys": "image"},
+            "observation.images.camera_wrist_left": {
+                "origin_keys": "extra_view_image-0"
+            },
+            "observation.images.camera_wrist_right": {
+                "origin_keys": "extra_view_image-1"
+            },
+        }
+
+        def apply(self, raw, policy_eval=True):
+            seen_raw.append(raw)
+            mask = torch.tensor([True, True, True, True, False, False])
+            return {
+                "images": torch.zeros(3, 8, 8),
+                "img_masks": torch.ones(3, dtype=torch.bool),
+                "lang_tokens": torch.ones(4, dtype=torch.long),
+                "lang_masks": torch.ones(4, dtype=torch.bool),
+                "state": torch.zeros(6),
+                "image_grid_thw": torch.ones(3, 3, dtype=torch.long),
+                "state_joint_mask": mask,
+                "action_joint_mask": mask,
+            }
+
+        def unapply(self, item):
+            return {"actions": torch.ones(4, 16)}
+
+    model.transform = FakeTransform()
+    env_obs = {
+        "states": torch.arange(32, dtype=torch.float32).reshape(2, 16),
+        "main_images": torch.zeros((2, 12, 12, 3), dtype=torch.uint8),
+        "extra_view_images": torch.zeros((2, 2, 12, 12, 3), dtype=torch.uint8),
+        "task_descriptions": ["twist cube", "place cube"],
+    }
+    prepared = model.prepare_observations(env_obs)
+    assert len(seen_raw) == 2
+    assert set(seen_raw[0]) == {
+        "task",
+        "state",
+        "image",
+        "extra_view_image-0",
+        "extra_view_image-1",
+    }
+    assert tuple(seen_raw[0]["image"].shape) == (3, 8, 8)
+
+    model.decoded_action_dim = 4
+    model._prefix = lambda inputs: (None, None, None, torch.zeros(2, 4))
+    model._velocity = lambda latent, time, inputs, context: torch.zeros_like(latent)
+    actions, info = model._sample_actions(prepared, mode="eval")
+    assert tuple(actions.shape) == (2, 4, 19)
+    assert torch.all(actions[..., :16] == 1.0)
+    assert torch.all(actions[..., 16:] == 0.0)
+    assert tuple(info["prev_logprobs"].shape) == (2, 16)
 
 
 @pytest.mark.parametrize("future_images", [{}, {"future_pil_images": None}])

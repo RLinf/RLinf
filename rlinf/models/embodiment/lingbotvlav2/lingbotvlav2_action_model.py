@@ -57,7 +57,8 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
     A training rollout takes the flow-SDE transition at one random denoising
     step per sample and the ODE elsewhere; evaluation uses the ODE throughout.
     PPO scores that step on the latent coordinates the robot transform decodes
-    into the 14 RoboTwin controls.
+    into robot controls: RoboTwin's 14 by default, or a real robot's, as the
+    robot config and ``lingbotvlav2.env_state_dim``/``pad_action_dim`` set.
     """
 
     _no_split_modules = ["Qwen2DecoderLayer", "Qwen3VLTextDecoderLayer"]
@@ -115,6 +116,12 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         self.enable_alignment_heads = bool(
             OmegaConf.select(config, "enable_alignment_heads", default=True)
         )
+        # RoboTwin by default: 14D states in, 14D controls out. A real robot
+        # sets its own state width and appends zeroed channels the robot
+        # config does not map, such as R2's base velocity.
+        self.env_state_dim = int(config.lingbotvlav2.get("env_state_dim", 14))
+        self.pad_action_dim = int(config.lingbotvlav2.get("pad_action_dim", 0))
+        self.decoded_action_dim = int(config.action_dim) - self.pad_action_dim
         self.vla_model, self.horizon, self.latent_dim = build_vla_policy(
             model_config,
             config,
@@ -160,7 +167,14 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
             norm_stats_path=config.lingbotvlav2.stats_path,
         )
         if self.transform.actions_convert_from_state:
-            raise ValueError("RoboTwin V2 needs direct qpos action commands")
+            raise ValueError("V2 here needs direct joint-position action commands")
+        for category in ("states", "actions"):
+            columns = self.transform.org_features[category]
+            if len(columns) != 1:
+                raise ValueError(
+                    f"Expected one raw {category} column in robot_config_path, "
+                    f"got {columns}."
+                )
         for name, module in self.named_modules():
             module._fsdp_wrap_name = name.rsplit(".", 1)[-1]
         self.vla_model.model.qwenvl_with_expert.qwen_expert.model.norm._fsdp_wrap_name = "expert_final_norm"
@@ -188,26 +202,41 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         from torchvision.transforms.v2 import Resize
 
         states = env_obs["states"]
-        wrists = env_obs["wrist_images"]
-        if states.ndim != 2 or states.shape[-1] != 14:
-            raise ValueError("RoboTwin states must be [batch, 14]")
-        if wrists.shape[1] != 2:
-            raise ValueError("V2 RoboTwin requires both wrist cameras")
+        # Simulators report wrist_images; real-world envs report the views
+        # other than the main camera, sorted by name, as extra_view_images.
+        wrists = env_obs.get("wrist_images")
+        if wrists is None:
+            wrists = env_obs.get("extra_view_images")
+        if states.ndim != 2 or states.shape[-1] != self.env_state_dim:
+            raise ValueError(
+                f"Expected states [batch, {self.env_state_dim}], "
+                f"got {tuple(states.shape)}."
+            )
+        if wrists is None or wrists.shape[1] != 2:
+            raise ValueError(
+                "V2 needs two wrist cameras in wrist_images or extra_view_images, "
+                f"got {None if wrists is None else tuple(wrists.shape)}."
+            )
         resize = Resize((self.image_size, self.image_size))
         prepared = []
+        state_key = self.transform.org_features["states"][0]
         for index in range(len(states)):
             raw = {
                 "task": env_obs["task_descriptions"][index],
-                "observation.state": states[index].detach().float().cpu(),
+                state_key: states[index].detach().float().cpu(),
             }
-            for key, frame in (
-                ("observation.images.cam_high", env_obs["main_images"][index]),
-                ("observation.images.cam_left_wrist", wrists[index, 0]),
-                ("observation.images.cam_right_wrist", wrists[index, 1]),
-            ):
+            frames = (env_obs["main_images"][index], wrists[index, 0], wrists[index, 1])
+            for image_feature, frame in zip(self.transform.images, frames, strict=True):
+                key = (
+                    self.transform.key_mapping[image_feature]["origin_keys"]
+                    if image_feature in self.transform.key_mapping
+                    else image_feature
+                )
                 frame = torch.as_tensor(frame).detach().cpu()
                 if frame.ndim != 3 or frame.shape[-1] != 3:
-                    raise ValueError("RoboTwin images must be HWC RGB")
+                    raise ValueError(
+                        f"Expected HWC RGB images, got {tuple(frame.shape)}."
+                    )
                 raw[key] = resize(frame.permute(2, 0, 1).float())
             prepared.append(self.transform.apply(raw, policy_eval=True))
         keys = (
@@ -336,8 +365,12 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         for index in range(len(x)):
             item = {key: value[index].cpu() for key, value in prepared.items()}
             item["actions"] = x[index].float().cpu()
-            physical.append(self.transform.unapply(item)["action"])
+            physical.append(
+                self.transform.unapply(item)[self.transform.org_features["actions"][0]]
+            )
         actions = torch.stack(physical).float()
+        if self.pad_action_dim:
+            actions = torch.nn.functional.pad(actions, (0, self.pad_action_dim))
         if actions.shape != (shape[0], self.horizon, self.config.action_dim):
             raise ValueError(f"Unexpected V2 robot action shape {actions.shape}")
         if not torch.isfinite(actions).all():
@@ -355,9 +388,9 @@ class LingbotVLAV2ActionModel(nn.Module, BasePolicy):
         """Keep the latent coordinates the robot transform decodes into controls."""
         masks = inputs["action_joint_mask"]
         mask = masks[0]
-        if not (masks == mask).all() or int(mask.sum()) != self.config.action_dim:
+        if not (masks == mask).all() or int(mask.sum()) != self.decoded_action_dim:
             raise ValueError(
-                f"Expected one action_joint_mask with {self.config.action_dim} "
+                f"Expected one action_joint_mask with {self.decoded_action_dim} "
                 f"decoded coordinates, got sums {masks.sum(-1).tolist()}."
             )
         return latent[..., mask]
