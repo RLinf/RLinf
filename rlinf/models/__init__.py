@@ -22,6 +22,7 @@ from rlinf.config import (
     DIFFUSION_MODELS,
     EMBODIED_MODEL,
     MODEL_OBS_CONTRACT,
+    SFT_MODELS,
     ObsContract,
     SupportedModel,
     torch_dtype_from_precision,
@@ -126,6 +127,11 @@ def register_model(
         raise TypeError("model_builder must be callable.")
     if validate_env_cfg is not None and not callable(validate_env_cfg):
         raise TypeError("validate_env_cfg must be callable.")
+    if category not in ("embodied", "diffusion", "sft"):
+        raise ValueError(
+            f"Unsupported model category {category!r}; "
+            "expected 'embodied', 'diffusion', or 'sft'."
+        )
     if not force and model_type in _MODEL_REGISTRY:
         raise ValueError(
             f"Model type `{model_type}` is already registered. "
@@ -138,10 +144,16 @@ def register_model(
         _MODEL_ENV_CFG_VALIDATORS.pop(model_type, None)
     SupportedModel.register(model_type, force=force)
     model_kind = SupportedModel(model_type)
+    if force:
+        EMBODIED_MODEL.discard(model_kind)
+        DIFFUSION_MODELS.discard(model_kind)
+        SFT_MODELS.discard(model_kind)
     if category == "embodied":
         EMBODIED_MODEL.add(model_kind)
     elif category == "diffusion":
         DIFFUSION_MODELS.add(model_kind)
+    else:
+        SFT_MODELS.add(model_kind)
     MODEL_OBS_CONTRACT[model_kind] = obs_contract
 
 

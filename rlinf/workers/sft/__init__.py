@@ -11,3 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""SFT execution workers and local CPU extension verification helpers."""
+
+from rlinf.workers.sft.testing import verify_sft_extension
+
+__all__ = [
+    "verify_sft_extension",
+]

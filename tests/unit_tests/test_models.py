@@ -11085,3 +11085,110 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+def test_register_model_category_sft_allows_embodied_eval_and_rejects_unknown(
+    monkeypatch,
+):
+    import rlinf.config as cfg_mod
+    from rlinf.config import (
+        EMBODIED_MODEL,
+        SFT_MODELS,
+        SupportedModel,
+        validate_embodied_cfg,
+    )
+    from rlinf.models import _MODEL_REGISTRY, register_model
+
+    model_name = "_unit_test_ext_sft_policy"
+    bad_name = "_unit_test_bad_cat"
+    monkeypatch.setattr(SupportedModel, "models", dict(SupportedModel.models))
+    try:
+        # Invalid category must fail BEFORE mutating global registries.
+        with pytest.raises(ValueError, match="Unsupported model category"):
+            register_model(
+                bad_name,
+                lambda cfg, dtype=None: torch.nn.Linear(2, 2),
+                category="bogus",
+                force=True,
+            )
+        assert bad_name not in _MODEL_REGISTRY
+        assert bad_name not in SupportedModel.models
+
+        # Re-registering with force=True across categories cleans up old category sets.
+        register_model(
+            model_name,
+            lambda cfg, dtype=None: torch.nn.Linear(2, 2),
+            category="embodied",
+            force=True,
+        )
+        assert SupportedModel(model_name) in EMBODIED_MODEL
+
+        register_model(
+            model_name,
+            lambda cfg, dtype=None: torch.nn.Linear(2, 2),
+            category="sft",
+            force=True,
+        )
+        model_kind = SupportedModel(model_name)
+        assert model_kind in SFT_MODELS
+        assert model_kind not in EMBODIED_MODEL
+
+        # Prove validate_embodied_cfg(eval_cfg) actually passes line 2083 (SFT_MODELS)
+        # by verifying execution reaches _validate_rollout_precision_cfg immediately after.
+        reached_after_model_check = []
+
+        class _SentinelReached(RuntimeError):
+            pass
+
+        def _record_and_stop(cfg, mt, only_eval):
+            reached_after_model_check.append((mt, only_eval))
+            raise _SentinelReached()
+
+        monkeypatch.setattr(
+            cfg_mod, "_validate_rollout_precision_cfg", _record_and_stop
+        )
+        eval_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied_eval", "only_eval": True},
+                "rollout": {
+                    "rollout_backend": "huggingface",
+                    "model": {
+                        "model_type": model_name,
+                        "model_path": "/tmp/dummy",
+                        "precision": "fp32",
+                        "num_action_chunks": 1,
+                    },
+                },
+                "env": {"eval": {"env_type": "maniskill", "total_num_envs": 1}},
+                "cluster": {"num_nodes": 1, "component_placement": {"rollout": 0}},
+            }
+        )
+        with pytest.raises(_SentinelReached):
+            validate_embodied_cfg(eval_cfg)
+        assert reached_after_model_check == [(model_kind, True)]
+
+        train_cfg = OmegaConf.create(
+            {
+                "runner": {"task_type": "embodied", "only_eval": False},
+                "actor": {
+                    "model": {
+                        "model_type": model_name,
+                        "model_path": "/tmp/dummy",
+                        "precision": "fp32",
+                    }
+                },
+                "rollout": {"rollout_backend": "huggingface", "model": {}},
+                "algorithm": {"loss_type": "actor_critic", "adv_type": "gae"},
+                "env": {"train": {"env_type": "maniskill", "total_num_envs": 1}},
+            }
+        )
+        with pytest.raises(
+            AssertionError, match="is not supported by the embodied runner"
+        ):
+            validate_embodied_cfg(train_cfg)
+    finally:
+        _MODEL_REGISTRY.pop(model_name, None)
+        _MODEL_REGISTRY.pop(bad_name, None)
+        if model_name in SupportedModel.models:
+            EMBODIED_MODEL.discard(SupportedModel.models[model_name])
+            SFT_MODELS.discard(SupportedModel.models[model_name])
