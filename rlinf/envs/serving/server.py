@@ -38,6 +38,7 @@ import copy
 import inspect
 import json
 import logging
+import math
 import sys
 import time
 import uuid
@@ -360,7 +361,6 @@ class EnvServer:
 
         self._slots: list[_SlotState] = []
         self._leases: dict[str, _LeaseRecord] = {}
-        self._cancelled_groups: dict[str, float] = {}
         self._lease_gen: int = 0
         self._warm_sandboxes: list[Sandbox] = []
         self._allowed_methods: set[str] = set()
@@ -540,7 +540,7 @@ class EnvServer:
         except KeyError:
             manifest_preview = None
         if manifest_preview is not None and manifest_preview.mode == "session":
-            resolved_num_slots = max(1, total_num_envs // shard_count)
+            resolved_num_slots = max(1, math.ceil(total_num_envs / shard_count))
             total_slots = shard_count * resolved_num_slots
             num_envs_per_slot = 1
         else:
@@ -1235,10 +1235,41 @@ class EnvServer:
         _, slots = self._resolve_owned_lease_locked(lease_id, slot_id)
         return slots
 
+    def _slot_reset_cancelled(self, slot: _SlotState, lease_id: str) -> bool:
+        """Return whether ``lease_id`` lost ``slot`` before or during reset."""
+        return slot.releasing or slot.owner_lease_id != lease_id
+
+    def _raise_if_slot_reset_cancelled(self, slot: _SlotState, lease_id: str) -> None:
+        if self._slot_reset_cancelled(slot, lease_id):
+            raise RPCError(
+                409,
+                f"Lease {lease_id!r} was cancelled or expired during reset.",
+            )
+
+    async def _release_slot_after_revoked_reset(
+        self, slot: _SlotState, lease_id: str
+    ) -> None:
+        """Close an episode opened by a reset that finished after lease teardown."""
+        if not self._slot_reset_cancelled(slot, lease_id):
+            return
+        env_obj = slot.env
+        if env_obj is not None and _EnvInspector.has_custom_on_release(env_obj):
+            try:
+                await self._invoke_slot_hook(slot, env_obj, "on_release")
+            except Exception as exc:
+                logger.warning(
+                    "EnvServer(%s) slot %d on_release() after revoked reset failed: %r",
+                    self.name,
+                    slot.slot_id,
+                    exc,
+                )
+        self._raise_if_slot_reset_cancelled(slot, lease_id)
+
     async def _call_slot_reset(
         self,
         slot: _SlotState,
         *,
+        lease_id: str,
         seed: Any,
         options: Any,
         env_ids: Any,
@@ -1255,12 +1286,20 @@ class EnvServer:
                 extra_kwargs=extra_kwargs,
             )
             if inspect.iscoroutinefunction(reset_fn):
+                self._raise_if_slot_reset_cancelled(slot, lease_id)
                 if is_start is not None:
                     slot.env.is_start = bool(is_start)
                 res = await _await_or_interrupt(reset_fn(**call_kw))
+                # Async reset can reopen after teardown's on_release(); close again
+                # if this lease was cancelled while reset was in flight.
+                await self._release_slot_after_revoked_reset(slot, lease_id)
             else:
 
                 def _do_reset() -> Any:
+                    # Run on slot.executor so this check serializes with teardown
+                    # on_release(): either reset never starts, or on_release runs
+                    # after reset and closes whatever reset opened.
+                    self._raise_if_slot_reset_cancelled(slot, lease_id)
                     if is_start is not None:
                         slot.env.is_start = bool(is_start)
                     return reset_fn(**call_kw)
@@ -1276,7 +1315,9 @@ class EnvServer:
             raise RPCError(
                 400, f"Slot {slot.slot_id} is not initialized; call reset() first."
             )
+        self._raise_if_slot_reset_cancelled(slot, lease_id)
         await slot.sandbox.reset()
+        self._raise_if_slot_reset_cancelled(slot, lease_id)
         slot.step_count = 0
         slot.last_options = dict(options) if isinstance(options, Mapping) else None
         instruction = (
@@ -1381,6 +1422,19 @@ class EnvServer:
         group_id = body.get("group_id")
         seed = body.get("seed")
         options = body.get("options") if "options" in body else body.get("task")
+        opt_group_id = options.get("group_id") if isinstance(options, Mapping) else None
+        if (
+            group_id is not None
+            and opt_group_id is not None
+            and str(group_id) != str(opt_group_id)
+        ):
+            raise RPCError(
+                400,
+                f"Conflicting group_id ({group_id!r}) and options['group_id'] "
+                f"({opt_group_id!r}) in /reset.",
+            )
+        if group_id is None and opt_group_id is not None:
+            group_id = opt_group_id
         env_ids = body.get("env_ids")
         is_start = body.get("is_start")
         extra_kwargs = dict(body.get("kwargs") or {})
@@ -1392,16 +1446,6 @@ class EnvServer:
         while True:
             resize_work: list[_SlotTeardown] = []
             async with self._lease_lock:
-                if group_id is not None:
-                    gid_str = str(group_id)
-                    cancelled_at = self._cancelled_groups.get(gid_str)
-                    if cancelled_at is not None:
-                        if time.monotonic() - cancelled_at < 60.0:
-                            raise RPCError(
-                                409,
-                                f"Group {gid_str!r} was cancelled; rejecting late /reset.",
-                            )
-                        self._cancelled_groups.pop(gid_str, None)
                 existing = self._leases.get(lease_id)
                 if existing is not None:
                     if slot_id is not None and existing.slot_ids != [slot_id]:
@@ -1569,13 +1613,35 @@ class EnvServer:
                                     f"Lease {lease_id!r} was cancelled or expired during reset.",
                                 )
 
+                reset_options = options
+                spec_meta = (
+                    self._meta.get("spec") if isinstance(self._meta, Mapping) else None
+                )
+                if (
+                    isinstance(spec_meta, Mapping)
+                    and spec_meta.get("group_pinned")
+                    and group_id is not None
+                    and (
+                        reset_options is None
+                        or (
+                            isinstance(reset_options, Mapping)
+                            and reset_options.get("group_id") is None
+                        )
+                    )
+                ):
+                    reset_options = {
+                        **dict(reset_options or {}),
+                        "group_id": str(group_id),
+                    }
+
                 if is_batch_lease or len(target_slots) > 1:
                     results = await asyncio.gather(
                         *(
                             self._call_slot_reset(
                                 s,
+                                lease_id=lease_id,
                                 seed=(seed + idx if isinstance(seed, int) else seed),
-                                options=options,
+                                options=reset_options,
                                 env_ids=env_ids,
                                 is_start=is_start,
                                 extra_kwargs=extra_kwargs,
@@ -1589,8 +1655,9 @@ class EnvServer:
                 else:
                     obs, info = await self._call_slot_reset(
                         target_slots[0],
+                        lease_id=lease_id,
                         seed=seed,
-                        options=options,
+                        options=reset_options,
                         env_ids=env_ids,
                         is_start=is_start,
                         extra_kwargs=extra_kwargs,
@@ -1614,8 +1681,8 @@ class EnvServer:
 
             # Re-verify lease ownership in case cancel_group() or TTL reaping revoked
             # this lease while slot initialization or reset was awaiting I/O.
-            revoked_envs: list[tuple[_SlotState, Any]] = []
-            revoked = False
+            # Sync reset serializes with teardown on slot.executor; async reset
+            # re-checks after env.reset() and releases again if the lease was revoked.
             async with self._lease_lock:
                 current = self._leases.get(lease_id)
                 if (
@@ -1623,25 +1690,11 @@ class EnvServer:
                     or current.generation != lease_gen
                     or any(s.owner_lease_id != lease_id for s in target_slots)
                 ):
-                    revoked = True
-                    for s in target_slots:
-                        if (
-                            s.releasing
-                            and s.env is not None
-                            and _EnvInspector.has_custom_on_release(s.env)
-                        ):
-                            revoked_envs.append((s, s.env))
-                else:
-                    current.last_heartbeat = time.monotonic()
-
-            if revoked:
-                for s, env_obj in revoked_envs:
-                    with contextlib.suppress(Exception):
-                        await self._invoke_slot_hook(s, env_obj, "on_release")
-                raise RPCError(
-                    409,
-                    f"Lease {lease_id!r} was cancelled or expired during reset.",
-                )
+                    raise RPCError(
+                        409,
+                        f"Lease {lease_id!r} was cancelled or expired during reset.",
+                    )
+                current.last_heartbeat = time.monotonic()
         finally:
             _release_inflight()
 
@@ -2245,13 +2298,6 @@ class EnvServer:
         cancelled = 0
         cancel_work: list[_SlotTeardown] = []
         async with self._lease_lock:
-            now = time.monotonic()
-            self._cancelled_groups[group_id] = now
-            if len(self._cancelled_groups) > 4096:
-                cutoff = now - 60.0
-                self._cancelled_groups = {
-                    k: v for k, v in self._cancelled_groups.items() if v > cutoff
-                }
             matching = [
                 lid for lid, rec in self._leases.items() if rec.group_id == group_id
             ]

@@ -58,11 +58,19 @@ import gymnasium as gym
 import numpy as np
 import ray
 import torch
-import yaml
 from omegaconf import DictConfig, OmegaConf
 from PIL import Image
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from rlinf.envs.sim.robodojo.utils import (
+    UNSTABLE_RESET_ATTEMPTS,
+)
+from rlinf.envs.sim.robodojo.utils import (
+    create_curobo_configs as _create_curobo_configs,
+)
+from rlinf.envs.sim.robodojo.utils import (
+    is_unstable_scene as _is_unstable_scene,
+)
 from rlinf.envs.utils import (
     center_crop_image,
     list_of_dict_to_dict_of_list,
@@ -74,67 +82,6 @@ __all__ = ["RoboDojoEnv"]
 
 _NATIVE_ACTION_LABELS = ("left_arm", "right_arm", "left_gripper", "right_gripper")
 _ALOHA_ACTION_LABELS = ("left_arm", "left_gripper", "right_arm", "right_gripper")
-
-# Saved layouts occasionally fail RoboDojo's settle check: an object drifts past
-# its 4 cm / 5 degree threshold, differently on each replay of the same layout.
-# The official evaluator abandons such a layout and continues; here the reset is
-# retried instead, otherwise UnStableError reaches the worker and ends the run.
-UNSTABLE_RESET_ATTEMPTS = 8
-
-
-def _is_unstable_scene(exc: BaseException) -> bool:
-    """Whether a bridge error is the runtime's layout settle failure.
-
-    A single in-process slot raises ``UnStableError`` itself; a remote slot
-    re-raises it as a ``RuntimeError`` that carries the traceback text.
-    """
-    return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
-
-
-def _curobo_config_resolves(config: Path) -> bool:
-    """Whether a curobo config's asset root and URDF exist on this machine."""
-    try:
-        kinematics = yaml.safe_load(config.read_text())["robot_cfg"]["kinematics"]
-        asset_root = kinematics["asset_root_path"]
-        urdf_path = kinematics["urdf_path"]
-    except (OSError, KeyError, TypeError, yaml.YAMLError):
-        return False
-    return os.path.isdir(asset_root) and os.path.isfile(urdf_path)
-
-
-def _create_curobo_configs(assets_path: str) -> None:
-    """Make each robot's ``curobo.yml`` readable by the runtime.
-
-    The dataset publishes ``curobo_tmp.yml`` templates whose ``${ASSETS_PATH}``
-    placeholder the runtime does not expand, while the runtime opens
-    ``curobo.yml`` directly. Render a missing file, and rerender one whose paths
-    do not resolve (for example after moving the asset tree); keep a usable file
-    because it may carry local edits.
-    """
-    for robot in sorted((Path(assets_path) / "Assets" / "Robots").iterdir()):
-        if not robot.is_dir():
-            continue
-        config = robot / "curobo.yml"
-        if config.is_file() and _curobo_config_resolves(config):
-            continue
-        template = robot / "curobo_tmp.yml"
-        if not template.is_file():
-            raise FileNotFoundError(
-                f"{robot} has no usable curobo.yml and no curobo_tmp.yml "
-                "template; the RoboDojo runtime cannot build its motion planner."
-            )
-        content = template.read_text().replace("${ASSETS_PATH}", assets_path)
-        temporary = config.with_name(f".{config.name}.{os.getpid()}.tmp")
-        temporary.write_text(content)
-        if config.exists():
-            os.replace(temporary, config)
-        else:
-            try:
-                os.link(temporary, config)
-            except FileExistsError:
-                pass
-            finally:
-                temporary.unlink()
 
 
 @ray.remote(

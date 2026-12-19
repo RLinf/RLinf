@@ -2516,10 +2516,23 @@ class Connection:
             if sock is None:
                 return False
             try:
+                fd = sock.fileno()
+                if fd < 0:
+                    return False
                 if hasattr(select, "poll"):
-                    poller = select.poll()
-                    poller.register(sock.fileno(), select.POLLOUT)
-                    if not poller.poll(0):
+                    poller_cache = getattr(self, "_inline_pollers", None)
+                    if poller_cache is None:
+                        poller_cache = {}
+                        self._inline_pollers = poller_cache
+                    poller = poller_cache.get(fd)
+                    if poller is None:
+                        if len(poller_cache) >= Connection.POOL_SIZE:
+                            poller_cache.clear()
+                        poller = select.poll()
+                        poller.register(fd, select.POLLOUT)
+                        poller_cache[fd] = poller
+                    events = poller.poll(0)
+                    if not events or not (events[0][1] & select.POLLOUT):
                         return False
                 elif not select.select([], [sock], [], 0.0)[1]:
                     return False

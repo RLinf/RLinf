@@ -23,10 +23,11 @@ from IPC frames.
 from __future__ import annotations
 
 import argparse
-import errno
+import faulthandler
 import logging
 import os
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -40,7 +41,6 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
-import yaml
 
 from rlinf.envs.robot_use.base import to_plain_dict
 from rlinf.envs.robot_use.overlay import draw_coord_ruler
@@ -56,6 +56,11 @@ from rlinf.envs.robot_use.robodojo.tools import (
     crop_robodojo_zoom,
     project_robodojo_pixel_to_3d,
     translate_tool_cmd_to_macro_action,
+)
+from rlinf.envs.sim.robodojo.utils import (
+    UNSTABLE_RESET_ATTEMPTS,
+    create_curobo_configs,
+    is_unstable_scene,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,8 +88,6 @@ def encode_rgb_to_png_b64(image: Any, *, compress_level: int = 1) -> str:
     return _encode_rgb_to_png_b64(image, compress_level=compress_level)
 
 
-UNSTABLE_RESET_ATTEMPTS = 8
-
 _PASSTHROUGH_ENV_VARS = (
     "CUDA_VISIBLE_DEVICES",
     "CUDA_MPS_PIPE_DIRECTORY",
@@ -97,6 +100,7 @@ _PASSTHROUGH_ENV_VARS = (
     "ISAAC_PATH",
     "EXP_PATH",
     "CARB_APP_PATH",
+    "ROBODOJO_CUROBO_CUDA_GRAPH",
 )
 
 _AUTHKEY_ENV_VAR = "RLINF_ROBODOJO_COHORT_AUTHKEY"
@@ -110,79 +114,6 @@ def resolve_visible_gpu_selector(gpu_id: int) -> str:
         if 0 <= int(gpu_id) < len(tokens):
             return tokens[int(gpu_id)]
     return str(int(gpu_id))
-
-
-def is_unstable_scene(exc: BaseException) -> bool:
-    """Return whether a bridge error is RoboDojo's layout settle failure."""
-    return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
-
-
-def _curobo_config_resolves(config: Path) -> bool:
-    try:
-        kinematics = yaml.safe_load(config.read_text())["robot_cfg"]["kinematics"]
-        asset_root = kinematics["asset_root_path"]
-        urdf_path = kinematics["urdf_path"]
-    except (OSError, KeyError, TypeError, yaml.YAMLError):
-        return False
-    return os.path.isdir(asset_root) and os.path.isfile(urdf_path)
-
-
-def create_curobo_configs(assets_path: str) -> None:
-    """Ensure every robot's ``curobo.yml`` resolves against ``assets_path``.
-
-    Skips unrelated directories without a cuRobo config/template, uses atomic
-    ``os.replace`` (compatible with NFS/Lustre/FUSE), and tolerates read-only
-    asset mounts when ``curobo.yml`` already exists because
-    ``RLinf/RoboDojo@dev/cohort-runtime`` resolves ``${ASSETS_PATH}`` in memory.
-    """
-    robots_dir = Path(assets_path) / "Assets" / "Robots"
-    if not robots_dir.is_dir():
-        return
-    for robot in sorted(robots_dir.iterdir()):
-        if not robot.is_dir():
-            continue
-        config = robot / "curobo.yml"
-        template = robot / "curobo_tmp.yml"
-        if not config.is_file() and not template.is_file():
-            continue
-        if config.is_file() and _curobo_config_resolves(config):
-            continue
-        if not template.is_file():
-            if config.is_file():
-                logger.warning(
-                    "RoboDojo robot %s has curobo.yml with unresolved paths and no "
-                    "curobo_tmp.yml template; relying on runtime path resolution.",
-                    robot,
-                )
-                continue
-            raise FileNotFoundError(
-                f"{robot} has no usable curobo.yml and no curobo_tmp.yml "
-                "template; the RoboDojo runtime cannot build its motion planner."
-            )
-        content = template.read_text().replace("${ASSETS_PATH}", assets_path)
-        temporary = config.with_name(f".{config.name}.{os.getpid()}.tmp")
-        try:
-            temporary.write_text(content)
-            os.replace(temporary, config)
-        except OSError as exc:
-            try:
-                if temporary.exists():
-                    temporary.unlink()
-            except OSError:
-                pass
-            if config.is_file() and exc.errno in (
-                errno.EROFS,
-                errno.EACCES,
-                errno.EPERM,
-            ):
-                logger.warning(
-                    "Cannot rewrite %s on read-only mount (%s); relying on runtime "
-                    "in-memory asset path resolution.",
-                    config,
-                    exc,
-                )
-                continue
-            raise
 
 
 def build_robodojo_runtime_env_vars(
@@ -390,6 +321,43 @@ class RoboDojoCohortProcess:
                 pass
         return list(self._slot_states)
 
+    def _read_progress_scores(self) -> list[float]:
+        """Read normalized ``[0.0, 1.0]`` milestone progress scores from RewardManager.
+
+        Reads the already-evaluated staged progress state (``_score_for_env`` /
+        ``get_score``) without mutating RewardManager or invoking extra PhysX
+        queries. Tasks without ``get_score()`` stages (e.g. ``general_pickup``)
+        naturally return ``0.0``.
+        """
+        scores = [0.0] * self._num_envs
+        native = getattr(self.cohort, "_backend", None)
+        env = getattr(native, "env", None) if native is not None else None
+        rm = getattr(env, "reward_manager", None) if env is not None else None
+        if rm is None:
+            return scores
+        if hasattr(rm, "_score_for_env"):
+            for i in range(self._num_envs):
+                try:
+                    raw = float(rm._score_for_env(i, 1.0))
+                except Exception:
+                    raw = 0.0
+                if np.isfinite(raw):
+                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
+            return scores
+        if hasattr(rm, "get_score"):
+            try:
+                raw_list = rm.get_score()
+            except Exception:
+                return scores
+            for i in range(min(self._num_envs, len(raw_list))):
+                try:
+                    raw = float(raw_list[i])
+                except (TypeError, ValueError):
+                    raw = 0.0
+                if np.isfinite(raw):
+                    scores[i] = min(max(raw / 100.0, 0.0), 1.0)
+        return scores
+
     def _capture_sensor_cache(self, results: list[dict[str, Any]]) -> None:
         """Cache clean RGB frames and depth/calibration per live slot inside this actor."""
         native = getattr(self.cohort, "_backend", None)
@@ -559,6 +527,7 @@ class RoboDojoCohortProcess:
 
         results = self.cohort.step_macro(macro_actions)
         self._capture_sensor_cache(results)
+        progress_scores = self._read_progress_scores()
 
         for slot_idx, item in enumerate(results):
             if actions[slot_idx] is None:
@@ -581,6 +550,9 @@ class RoboDojoCohortProcess:
             item["remaining_native_budget"] = self._slot_remaining_budget[slot_idx]
             item["budget_left_pct"] = budget_left_pct
             item["cameras"] = list(self._slot_cameras[slot_idx])
+            p_score = float(progress_scores[slot_idx])
+            item["progress_score"] = p_score
+            item["task_score"] = float(p_score * 100.0)
             item["feedback"] = build_robodojo_feedback(
                 outcome=str(item.get("outcome") or "stopped"),
                 prev_state=prev_states[slot_idx],
@@ -649,6 +621,8 @@ class SubprocessCohortClient:
     simulator venv) without requiring Ray.
     """
 
+    _SIGUSR1_FLUSH_WAIT_S = 0.3
+
     def __init__(
         self,
         *,
@@ -663,7 +637,10 @@ class SubprocessCohortClient:
         startup_timeout_s: float = 300.0,
         request_timeout_s: float = 300.0,
     ) -> None:
+        self._task_name = str(task_config.get("task_name", ""))
+        self._startup_timeout_s = float(startup_timeout_s)
         self._request_timeout_s = float(request_timeout_s)
+        self._warmed_up = False
         self._lock = threading.Lock()
         self._closed = False
         self._proc: subprocess.Popen[bytes] | None = None
@@ -738,6 +715,7 @@ class SubprocessCohortClient:
             )
             remaining = max(1.0, deadline - time.monotonic())
             if not self._conn.poll(remaining):
+                self._dump_hung_child_tracebacks_locked("init()", startup_timeout_s)
                 raise CohortProcessError(
                     f"RoboDojo cohort child init timed out after {startup_timeout_s:.1f}s"
                 )
@@ -759,6 +737,39 @@ class SubprocessCohortClient:
             except OSError:
                 pass
 
+    def _dump_hung_child_tracebacks_locked(self, phase: str, timeout_s: float) -> None:
+        """Ask a timed-out cohort child to dump all-thread tracebacks via SIGUSR1."""
+        proc = self._proc
+        if proc is None or proc.poll() is not None:
+            return
+        task_name = getattr(self, "_task_name", "") or "unknown"
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is None:
+            logger.warning(
+                "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
+                "during %s.",
+                proc.pid,
+                task_name,
+                timeout_s,
+                phase,
+            )
+            return
+        logger.warning(
+            "RoboDojo cohort process pid=%s (task=%s) timed out after %.1fs "
+            "during %s; requesting SIGUSR1 traceback dump before kill.",
+            proc.pid,
+            task_name,
+            timeout_s,
+            phase,
+        )
+        try:
+            proc.send_signal(sigusr1)
+        except OSError:
+            return
+        flush_wait_s = float(getattr(self, "_SIGUSR1_FLUSH_WAIT_S", 0.3))
+        if flush_wait_s > 0.0:
+            time.sleep(flush_wait_s)
+
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         with self._lock:
             if self._closed or self._conn is None:
@@ -769,13 +780,26 @@ class SubprocessCohortClient:
                 raise CohortProcessError(
                     f"RoboDojo cohort process exited unexpectedly (code={rc})"
                 )
+            is_cold_reset = method == "reset_macro" and not getattr(
+                self, "_warmed_up", True
+            )
+            timeout_s = (
+                max(
+                    self._request_timeout_s,
+                    float(getattr(self, "_startup_timeout_s", self._request_timeout_s)),
+                )
+                if is_cold_reset
+                else self._request_timeout_s
+            )
+            phase = f"{method}()[cold]" if is_cold_reset else f"{method}()"
             try:
                 self._conn.send((method, args, kwargs))
-                if not self._conn.poll(self._request_timeout_s):
+                if not self._conn.poll(timeout_s):
+                    self._dump_hung_child_tracebacks_locked(phase, timeout_s)
                     self._terminate_locked()
                     raise CohortProcessError(
                         f"RoboDojo cohort process timed out after "
-                        f"{self._request_timeout_s:.1f}s during {method}()"
+                        f"{timeout_s:.1f}s during {phase}"
                     )
                 status, payload = self._conn.recv()
             except CohortProcessError:
@@ -786,6 +810,8 @@ class SubprocessCohortClient:
                     f"RoboDojo cohort process IPC failed during {method}(): {exc}"
                 ) from exc
             if status == "ok":
+                if method == "reset_macro":
+                    self._warmed_up = True
                 return payload
             exc_type, msg = payload
             if exc_type == "UnStableError":
@@ -870,8 +896,24 @@ class SubprocessCohortClient:
             self._terminate_locked()
 
 
+def _register_hang_dump_signal_handler() -> None:
+    """Enable faulthandler and bind SIGUSR1 to dump all-thread tracebacks on hang."""
+    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    try:
+        faulthandler.enable(file=target, all_threads=True)
+    except (OSError, RuntimeError, ValueError, AttributeError):
+        pass
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        try:
+            faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            pass
+
+
 def _worker_main(socket_path: str) -> None:
     """Main-thread IPC loop for one ``RoboDojoCohortProcess`` child worker."""
+    _register_hang_dump_signal_handler()
     authkey_hex = os.environ.pop(_AUTHKEY_ENV_VAR, "")
     if not authkey_hex:
         raise RuntimeError(f"Missing {_AUTHKEY_ENV_VAR} for cohort worker")
@@ -885,6 +927,8 @@ def _worker_main(socket_path: str) -> None:
         init_kw = dict(msg[1])
         try:
             worker = RoboDojoCohortProcess(**init_kw)
+            # Re-register after Isaac Sim / Kit init in case it overwrote SIGUSR1.
+            _register_hang_dump_signal_handler()
             conn.send(("ok", True))
         except Exception as exc:
             conn.send(("err", f"{type(exc).__name__}: {exc}"))

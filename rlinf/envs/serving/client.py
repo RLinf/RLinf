@@ -658,7 +658,11 @@ class EnvClient(Generic[EnvT]):
         self._root_client._child_views.add(child)
         return child
 
-    def _candidate_reset_urls(self, *, group_id: str | None = None) -> list[str]:
+    def _is_group_pinned(self) -> bool:
+        spec = self._meta.get("spec") if isinstance(self._meta, Mapping) else None
+        return bool(isinstance(spec, Mapping) and spec.get("group_pinned"))
+
+    def _candidate_reset_urls(self, *, group_id: Any = None) -> list[str]:
         if self._bound_url is not None and (
             self._local_slot_id is not None or self._lease_active
         ):
@@ -666,12 +670,7 @@ class EnvClient(Generic[EnvT]):
         urls = self._unique_shard_urls()
         if not urls:
             raise RuntimeError("No EnvServer shard URLs available.")
-        spec = self._meta.get("spec") if isinstance(self._meta, Mapping) else None
-        if (
-            isinstance(spec, Mapping)
-            and spec.get("group_pinned")
-            and group_id is not None
-        ):
+        if self._is_group_pinned() and group_id is not None:
             gid_str = str(group_id)
             try:
                 shard_idx = int(gid_str) % len(urls)
@@ -705,12 +704,47 @@ class EnvClient(Generic[EnvT]):
         options: dict[str, Any] | None = None,
         env_ids: Any = None,
         batch_size: int | None = None,
-        group_id: str | None = None,
+        group_id: str | int | None = None,
         is_start: bool | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
-        """Reset this client's bound slot (acquiring a slot on first reset)."""
+        """Reset this client's bound slot (acquiring a slot on first reset).
+
+        ``group_id`` may be supplied either as the top-level ``group_id``
+        argument or inside ``options["group_id"]`` (if both are provided, their
+        ``str()`` values must match). For ``group_pinned`` environments, the
+        effective ``group_id`` drives deterministic shard routing and is
+        propagated into ``options["group_id"]`` when omitted there.
+        """
         await self.connect()
+        opt_group_id = options.get("group_id") if isinstance(options, Mapping) else None
+        if (
+            group_id is not None
+            and opt_group_id is not None
+            and str(group_id) != str(opt_group_id)
+        ):
+            raise ValueError(
+                f"Conflicting group_id ({group_id!r}) and options['group_id'] "
+                f"({opt_group_id!r}) in EnvClient.reset()."
+            )
+        effective_group_id = group_id if group_id is not None else opt_group_id
+        effective_options = options
+        if (
+            self._is_group_pinned()
+            and effective_group_id is not None
+            and (
+                effective_options is None
+                or (
+                    isinstance(effective_options, Mapping)
+                    and effective_options.get("group_id") is None
+                )
+            )
+        ):
+            effective_options = {
+                **dict(effective_options or {}),
+                "group_id": str(effective_group_id),
+            }
+
         effective_is_start = (
             is_start if is_start is not None else self._pending_is_start
         )
@@ -720,20 +754,20 @@ class EnvClient(Generic[EnvT]):
             payload["slot_id"] = self._local_slot_id
         if seed is not None:
             payload["seed"] = seed
-        if options is not None:
-            payload["options"] = options
+        if effective_options is not None:
+            payload["options"] = effective_options
         if env_ids is not None:
             payload["env_ids"] = env_ids
         if batch_size is not None:
             payload["batch_size"] = int(batch_size)
-        if group_id is not None:
-            payload["group_id"] = group_id
+        if effective_group_id is not None:
+            payload["group_id"] = effective_group_id
         if effective_is_start is not None:
             payload["is_start"] = bool(effective_is_start)
         if kwargs:
             payload["kwargs"] = kwargs
 
-        candidates = self._candidate_reset_urls(group_id=group_id)
+        candidates = self._candidate_reset_urls(group_id=effective_group_id)
         last_409: RPCError | None = None
         reply: dict[str, Any] | None = None
         chosen_url = candidates[0]
@@ -1098,18 +1132,23 @@ class EnvClient(Generic[EnvT]):
         if http is None:
             self._lease_active = False
             self._maybe_leased_url = None
+            if self._requested_slot_id is None:
+                self._assigned_slot_id = None
+                self._bound_url = None
             return 0
-        reply = await http.post(
-            "/release",
-            {"lease_id": self._lease_id},
-            timeout_s=min(15.0, self._timeout_s),
-        )
-        self._lease_active = False
-        self._maybe_leased_url = None
-        if self._requested_slot_id is None:
-            self._assigned_slot_id = None
-            self._bound_url = None
-        return int(reply.get("released", 0))
+        try:
+            reply = await http.post(
+                "/release",
+                {"lease_id": self._lease_id},
+                timeout_s=min(15.0, self._timeout_s),
+            )
+            return int(reply.get("released", 0))
+        finally:
+            self._lease_active = False
+            self._maybe_leased_url = None
+            if self._requested_slot_id is None:
+                self._assigned_slot_id = None
+                self._bound_url = None
 
     async def _cleanup_owned_resources(self) -> None:
         if not self._root_owner:

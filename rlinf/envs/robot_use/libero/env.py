@@ -94,12 +94,38 @@ def _detect_local_egl_device_ids() -> list[int]:
 
 
 def _parse_egl_device_ids(raw: Any) -> list[int]:
-    if raw is None:
-        return _detect_local_egl_device_ids()
-    if isinstance(raw, str):
-        parts = [p.strip() for p in raw.split(",") if p.strip()]
-        return [int(p) for p in parts]
-    return [int(x) for x in raw]
+    if raw is not None:
+        if isinstance(raw, str):
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            return [int(p) for p in parts]
+        return [int(x) for x in raw]
+
+    # Respect an already-configured EGL device binding (e.g. set by
+    # NvidiaGPUManager, container runtime, or caller environment).
+    preset_mujoco = os.environ.get("MUJOCO_EGL_DEVICE_ID", "").strip()
+    if preset_mujoco:
+        return []
+    preset_egl = os.environ.get("EGL_DEVICE_ID", "").strip()
+    if preset_egl:
+        return [int(preset_egl)] if preset_egl.isdigit() else []
+
+    # When CUDA_VISIBLE_DEVICES is set, restrict auto-detection to assigned GPUs
+    # instead of binding rendering to unassigned physical devices on the host.
+    if "CUDA_VISIBLE_DEVICES" in os.environ:
+        visible_raw = os.environ["CUDA_VISIBLE_DEVICES"].strip()
+        if not visible_raw:
+            return []
+        tokens = [tok.strip() for tok in visible_raw.split(",") if tok.strip()]
+        if not tokens or any(not tok.isdigit() for tok in tokens):
+            return []
+        cuda_ids = [int(tok) for tok in tokens]
+        detected = _detect_local_egl_device_ids()
+        if detected:
+            detected_set = set(detected)
+            return [gid for gid in cuda_ids if gid in detected_set]
+        return cuda_ids
+
+    return _detect_local_egl_device_ids()
 
 
 class LiberoEpisodeBackend:
@@ -238,6 +264,7 @@ class LiberoEpisodeBackend:
         from rlinf.envs.sim.libero.utils import (
             get_benchmark_overridden,
             import_libero_module,
+            repoint_libero_config,
         )
 
         for required_key in ("task_suite_name", "task_id", "trial_id"):
@@ -250,13 +277,7 @@ class LiberoEpisodeBackend:
         l_base = importlib.import_module(l_envs.__name__.rsplit(".", 1)[0])
         OffScreenRenderEnv = l_envs.OffScreenRenderEnv
 
-        installed_root = os.path.dirname(os.path.abspath(l_base.__file__))
-        try:
-            configured_root = l_base.get_libero_path("benchmark_root")
-        except Exception:
-            configured_root = None
-        if configured_root != installed_root:
-            l_base.set_libero_default_path(installed_root)
+        repoint_libero_config(l_base)
         bddl_root = l_base.get_libero_path("bddl_files")
 
         suite_name = str(self._spec["task_suite_name"])

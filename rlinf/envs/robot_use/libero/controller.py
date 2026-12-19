@@ -36,34 +36,13 @@ LIBERO_SCHEMA: dict[str, tuple[str, ...]] = {
     "arm": ("x", "y", "z", "roll", "pitch", "yaw"),
     "gripper": ("width",),
 }
-SCHEMA = LIBERO_SCHEMA
-DECIMAL_N = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}
-POS_DELTA_M = 0.05
-ROT_DELTA_RAD = 0.5
-GRIP_RATE = 0.25
-GRIP_SPAN_CM = 8.0
-LEAD_S = 0.04
-SPAN_M = 0.015
-SPAN_RAD = 0.15
-DECOUPLE_DAMPING = 0.1
-DECOUPLE_MAX = 0.5
-DECOUPLE_JOINT_MARGIN_RAD = 0.2
-DECOUPLE_ROT_ERR_RAD = 0.1
-POS_TOL_M = 0.003
-ROT_TOL_RAD = 0.02
-REST_MPS = 0.03
-REST_RADPS = 0.15
-GRIP_STILL_M = 0.0005
-GRIP_TOL_CM = 0.5
-PROGRESS_M = 0.001
-PROGRESS_RAD = 0.005
-BLOCKED_STEP_N = 2
-STALL_STEP_N = 6
-MAX_ACTION_STEP_N = 100
+_DECIMAL_N = {"x": 1, "y": 1, "z": 1, "roll": 2, "pitch": 2, "yaw": 2, "width": 1}
 
 
 def native_grip_direction(
-    opening: float, opening_target: float | None, grip_rate: float = GRIP_RATE
+    opening: float,
+    opening_target: float | None,
+    grip_rate: float | None = None,
 ) -> float:
     """Return the Panda command that walks the gripper opening toward its target.
 
@@ -72,9 +51,10 @@ def native_grip_direction(
     """
     if opening_target is None:
         return 0.0
-    if opening > opening_target + grip_rate / 2:
+    rate = MotionController.GRIP_RATE if grip_rate is None else grip_rate
+    if opening > opening_target + rate / 2:
         return 1.0
-    if opening < opening_target - grip_rate / 2:
+    if opening < opening_target - rate / 2:
         return -1.0
     return 0.0
 
@@ -88,12 +68,19 @@ def pd_offsets(
     """Return clipped OSC offsets from the lead/PD law."""
     error = np.concatenate([position_error, rotation_error])
     twist = np.concatenate([linear_velocity, angular_velocity])
-    span = np.array([SPAN_M] * 3 + [SPAN_RAD] * 3)
-    return np.clip((error - LEAD_S * twist) / span, -1.0, 1.0)
+    span = np.array([MotionController.SPAN_M] * 3 + [MotionController.SPAN_RAD] * 3)
+    return np.clip((error - MotionController.LEAD_S * twist) / span, -1.0, 1.0)
 
 
 class ActionProgress:
     """Reached and blocked/stall stopping for one macro action."""
+
+    POS_TOL_M = 0.003
+    ROT_TOL_RAD = 0.02
+    PROGRESS_M = 0.001
+    PROGRESS_RAD = 0.005
+    BLOCKED_STEP_N = 2
+    STALL_STEP_N = 6
 
     def __init__(self) -> None:
         self.least_pos_err = math.inf
@@ -113,15 +100,15 @@ class ActionProgress:
     ) -> str | None:
         """Return ``reached`` or ``stopped``, or None while the arm continues."""
         is_at_rest = is_slow and fingers_done and opening_reached
-        arm_reached = pos_err < POS_TOL_M and rot_err < ROT_TOL_RAD
+        arm_reached = pos_err < self.POS_TOL_M and rot_err < self.ROT_TOL_RAD
         if is_at_rest and (arm_reached or self.is_stopping):
             return "stopped" if self.is_stopping else "reached"
         if self.is_stopping:
             return None
         if (
             arm_reached
-            or pos_err < self.least_pos_err - PROGRESS_M
-            or rot_err < self.least_rot_err - PROGRESS_RAD
+            or pos_err < self.least_pos_err - self.PROGRESS_M
+            or rot_err < self.least_rot_err - self.PROGRESS_RAD
         ):
             self.least_pos_err = min(self.least_pos_err, pos_err)
             self.least_rot_err = min(self.least_rot_err, rot_err)
@@ -130,8 +117,8 @@ class ActionProgress:
             self.stall_step_n += 1
             self.slow_stall_step_n = self.slow_stall_step_n + 1 if is_slow else 0
         if not arm_reached and (
-            self.slow_stall_step_n >= BLOCKED_STEP_N
-            or self.stall_step_n >= STALL_STEP_N
+            self.slow_stall_step_n >= self.BLOCKED_STEP_N
+            or self.stall_step_n >= self.STALL_STEP_N
         ):
             self.is_stopping = True
             if is_at_rest:
@@ -159,10 +146,10 @@ def _robosuite_env(env: Any) -> Any:
 def _round_state(values: dict[str, float]) -> dict[str, dict[str, float]]:
     return {
         part: {
-            name: round(float(values[name]), DECIMAL_N[name]) + 0.0
+            name: round(float(values[name]), _DECIMAL_N[name]) + 0.0
             for name in quantities
         }
-        for part, quantities in SCHEMA.items()
+        for part, quantities in LIBERO_SCHEMA.items()
     }
 
 
@@ -195,7 +182,7 @@ def measure_quantities(
     tool_pos, tool_quat, gap = _tool(observation)
     pos_cm = base_rot.T @ (tool_pos - base_pos) * 100.0
     rpy = matrix_to_rpy(base_rot.T @ transform.quat2mat(tool_quat))
-    values = dict(zip(SCHEMA["arm"], [*pos_cm, *rpy]))
+    values = dict(zip(LIBERO_SCHEMA["arm"], [*pos_cm, *rpy]))
     values["width"] = gap * 100.0
     return values
 
@@ -222,6 +209,22 @@ class MotionController:
         (-65.0, 65.0),
         (-20.0, 95.0),
     )
+    POS_DELTA_M = 0.05
+    ROT_DELTA_RAD = 0.5
+    GRIP_RATE = 0.25
+    GRIP_SPAN_CM = 8.0
+    LEAD_S = 0.04
+    SPAN_M = 0.015
+    SPAN_RAD = 0.15
+    DECOUPLE_DAMPING = 0.1
+    DECOUPLE_MAX = 0.5
+    DECOUPLE_JOINT_MARGIN_RAD = 0.2
+    DECOUPLE_ROT_ERR_RAD = 0.1
+    REST_MPS = 0.03
+    REST_RADPS = 0.15
+    GRIP_STILL_M = 0.0005
+    GRIP_TOL_CM = 0.5
+    MAX_ACTION_STEP_N = 100
 
     def __init__(
         self, scene: Any, observation: dict[str, np.ndarray], cmd: dict[str, Any]
@@ -294,7 +297,7 @@ class MotionController:
         self.width_target = (
             None
             if opening_target is None
-            else GRIP_SPAN_CM * (opening_target + 1.0) / 2.0
+            else self.GRIP_SPAN_CM * (opening_target + 1.0) / 2.0
         )
         self.observation = observation
         self.pos, self.quat, self.gap = _tool(observation)
@@ -307,7 +310,7 @@ class MotionController:
         """Step until reached, stopped, done, budget, or the action cap."""
         actions: list[list[float]] = []
         rewards: list[float] = []
-        steps = min(MAX_ACTION_STEP_N, max(int(budget), 0))
+        steps = min(self.MAX_ACTION_STEP_N, max(int(budget), 0))
         for _ in range(steps):
             native = np.concatenate([self._arm_offsets(), [self._grip_direction()]])
             self.observation, reward, task_done, _info = self.scene.step(native)
@@ -340,8 +343,8 @@ class MotionController:
             self.pos_target - self.pos, rot_err, self.vel, self.ang_vel
         )
         if (
-            np.linalg.norm(rot_err) > DECOUPLE_ROT_ERR_RAD
-            or self._joint_margin() < DECOUPLE_JOINT_MARGIN_RAD
+            np.linalg.norm(rot_err) > self.DECOUPLE_ROT_ERR_RAD
+            or self._joint_margin() < self.DECOUPLE_JOINT_MARGIN_RAD
         ):
             return offsets
         return self._decouple(offsets)
@@ -370,18 +373,18 @@ class MotionController:
         )
         block_inertia = np.zeros((6, 6))
         block_inertia[:3, :3], block_inertia[3:, 3:] = lambda_pos, lambda_ori
-        scale = np.array([POS_DELTA_M] * 3 + [ROT_DELTA_RAD] * 3)
+        scale = np.array([self.POS_DELTA_M] * 3 + [self.ROT_DELTA_RAD] * 3)
         coupling = np.linalg.solve(lambda_full, block_inertia) * (
             scale[None, :] / scale[:, None]
         )
         coupling_inverse = np.linalg.solve(
-            coupling.T @ coupling + DECOUPLE_DAMPING**2 * np.eye(6), coupling.T
+            coupling.T @ coupling + self.DECOUPLE_DAMPING**2 * np.eye(6), coupling.T
         )
         twist = np.concatenate([self.vel, self.ang_vel])
         decoupled = coupling_inverse @ offsets + float(ctrl.kd[0] / ctrl.kp[0]) * (
             np.eye(6) - coupling_inverse
         ) @ (twist / scale)
-        correction = np.clip(decoupled - offsets, -DECOUPLE_MAX, DECOUPLE_MAX)
+        correction = np.clip(decoupled - offsets, -self.DECOUPLE_MAX, self.DECOUPLE_MAX)
         return np.clip(offsets + correction, -1.0, 1.0)
 
     def _grip_direction(self) -> float:
@@ -390,7 +393,7 @@ class MotionController:
             if self.opening_target is None
             else float(self.gripper.current_action[0])
         )
-        return native_grip_direction(opening, self.opening_target)
+        return native_grip_direction(opening, self.opening_target, self.GRIP_RATE)
 
     def _velocity(self) -> tuple[np.ndarray, np.ndarray]:
         sim = self.scene.sim
@@ -414,18 +417,18 @@ class MotionController:
         rot_err = float(np.linalg.norm(transform.quat2axisangle(rotation)))
         pos_err = float(np.linalg.norm(self.pos_target - self.pos))
         is_slow = (
-            np.linalg.norm(self.vel) < REST_MPS
-            and np.linalg.norm(self.ang_vel) < REST_RADPS
+            np.linalg.norm(self.vel) < self.REST_MPS
+            and np.linalg.norm(self.ang_vel) < self.REST_RADPS
         )
         fingers_done = (
             self.width_target is None
-            or abs(self.gap - previous_gap) < GRIP_STILL_M
-            or abs(self.gap * 100.0 - self.width_target) < GRIP_TOL_CM
+            or abs(self.gap - previous_gap) < self.GRIP_STILL_M
+            or abs(self.gap * 100.0 - self.width_target) < self.GRIP_TOL_CM
         )
         opening = float(self.gripper.current_action[0])
         opening_reached = (
             self.opening_target is None
-            or abs(opening - self.opening_target) < GRIP_RATE / 2
+            or abs(opening - self.opening_target) < self.GRIP_RATE / 2
         )
         was_stopping = self.progress.is_stopping
         outcome = self.progress.update(

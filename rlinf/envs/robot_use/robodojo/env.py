@@ -63,7 +63,6 @@ def _load_seed_map(seeds_path: Optional[str]) -> dict[str, list[int]]:
 class _SharedPoolEntry:
     pool: RoboDojoGroupCohortPool
     refcount: int = 0
-    start_lock: Optional[asyncio.Lock] = None
     start_task: Optional[asyncio.Task[None]] = None
 
 
@@ -142,6 +141,16 @@ class _SharedCohortPoolRegistry:
                     max_actor_respawns=int(cfg_dict.get("max_actor_respawns", 3)),
                     startup_timeout_s=float(cfg_dict.get("startup_timeout_s", 300.0)),
                     request_timeout_s=float(cfg_dict.get("request_timeout_s", 300.0)),
+                    open_barrier_timeout_s=(
+                        float(cfg_dict["open_barrier_timeout_s"])
+                        if cfg_dict.get("open_barrier_timeout_s") is not None
+                        else None
+                    ),
+                    curobo_cuda_graph=(
+                        None
+                        if cfg_dict.get("curobo_cuda_graph") is None
+                        else bool(cfg_dict.get("curobo_cuda_graph"))
+                    ),
                     actor_factory=actor_factory,
                 )
                 entry = _SharedPoolEntry(pool=pool, refcount=0)
@@ -174,7 +183,11 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
 
     Advertises ``group_pinned = True`` via :meth:`static_spec` so ``EnvClient``
     routes all trajectories of the same GRPO ``group_id`` deterministically to
-    the same shard.
+    the same shard (honoring either top-level ``reset(group_id=...)`` or
+    ``options["group_id"]`` and propagating it consistently). Pass an optional
+    per-attempt ``options["group_token"]`` when reusing bounded ``group_id``
+    indices across steps and wanting immediate fail-fast for late siblings of
+    an aborted group.
     """
 
     EMBODIMENT = "robodojo"
@@ -195,9 +208,9 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
         self._owns_registry_ref = False
         self._pool_key: Optional[str] = None
         self._shared_entry: Optional[_SharedPoolEntry] = None
+        self._start_task: Optional[asyncio.Task[None]] = None
         if pool is not None:
             self._pool = pool
-            self._start_lock: Optional[asyncio.Lock] = None
         else:
             key, entry = _SHARED_POOL_REGISTRY.acquire(
                 self._cfg,
@@ -208,8 +221,6 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             self._shared_entry = entry
             self._pool = entry.pool
             self._owns_registry_ref = True
-            self._start_lock = None
-            self._start_task: Optional[asyncio.Task[None]] = None
         self._active_session_id: Optional[str] = None
         self._release_generation: int = 0
         self._closed = False
@@ -313,6 +324,8 @@ class RoboDojoRobotUseEnv(RobotUseEnv):
             "remaining_native_budget": res.get("remaining_native_budget"),
             "budget_left_pct": res.get("budget_left_pct"),
             "env_end_reason": res.get("env_end_reason"),
+            "progress_score": float(res.get("progress_score", 0.0)),
+            "task_score": float(res.get("task_score", 0.0)),
             "timing": res.get("timing"),
         }
         return obs, reward, terminated, truncated, info

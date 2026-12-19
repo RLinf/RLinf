@@ -881,6 +881,7 @@ jobs:
               - 'cli/**'
               - 'rlinf/robotics/**'
               - 'rlinf/agents/**'
+              - 'rlinf/envs/robot_use/**'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/async_agent_runner.py'
@@ -989,6 +990,7 @@ jobs:
               - *scheduler
               - *toolkits_no_ci
               - 'cli/**'
+              - 'rlinf/envs/robot_use/**'
               - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'

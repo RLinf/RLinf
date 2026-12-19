@@ -63,6 +63,23 @@ def import_libero_module(module_name: str) -> ModuleType:
                 )
 
 
+def repoint_libero_config(libero_module: ModuleType) -> None:
+    """Point LIBERO's cached config at the package that is actually installed.
+
+    LIBERO writes absolute paths into a config file under ``$HOME`` the first
+    time it is imported and afterwards only reads it back, so a config left by
+    another venv on the same machine silently redirects asset and init-state
+    lookups to directories this venv does not have.
+    """
+    installed_root = os.path.dirname(os.path.abspath(libero_module.__file__))
+    try:
+        configured_root = libero_module.get_libero_path("benchmark_root")
+    except Exception:
+        configured_root = None
+    if configured_root != installed_root:
+        libero_module.set_libero_default_path(installed_root)
+
+
 def get_libero_image(
     obs: dict[str, np.ndarray], *, is_libero_mem: bool = False
 ) -> np.ndarray:

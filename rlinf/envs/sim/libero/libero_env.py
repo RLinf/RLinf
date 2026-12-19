@@ -22,7 +22,6 @@ import re
 import sys
 from collections import deque
 from collections.abc import Callable, Iterable
-from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 import gym
@@ -41,6 +40,9 @@ from rlinf.envs.sim.libero.utils import (
     quat2axisangle,
     record_completed_episode_task_stats,
 )
+from rlinf.envs.sim.libero.utils import (
+    repoint_libero_config as _repoint_libero_config,
+)
 from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
@@ -53,23 +55,6 @@ if TYPE_CHECKING:
     from libero.libero.benchmark import Benchmark
 
     from rlinf.scheduler import WorkerInfo
-
-
-def _repoint_libero_config(libero_module: ModuleType) -> None:
-    """Point LIBERO's cached config at the package that is actually installed.
-
-    LIBERO writes absolute paths into a config file under ``$HOME`` the first
-    time it is imported and afterwards only reads it back, so a config left by
-    another venv on the same machine silently redirects asset and init-state
-    lookups to directories this venv does not have.
-    """
-    installed_root = os.path.dirname(os.path.abspath(libero_module.__file__))
-    try:
-        configured_root = libero_module.get_libero_path("benchmark_root")
-    except Exception:
-        configured_root = None
-    if configured_root != installed_root:
-        libero_module.set_libero_default_path(installed_root)
 
 
 logger = get_logger()
