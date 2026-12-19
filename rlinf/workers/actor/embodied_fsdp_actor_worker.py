@@ -344,6 +344,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             assert not self.is_weight_offloaded, (
                 "weight should be offloaded in sync_model_to_rollout"
             )
+            # Drop GPU tensor references before offload clears the allocator cache.
+            del state_dict
             self.offload_param_and_grad(True)
 
     def _prepare_sglang_patch_state(
