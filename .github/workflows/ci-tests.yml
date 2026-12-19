@@ -878,6 +878,9 @@ jobs:
               - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_cluster_openpi.yaml'
             unit_cpu_only: &unit_cpu_only
+              - 'examples/embodiment/config/hybrid_engines/vllm_omni*.yaml'
+              - 'examples/embodiment/config/libero_*_ppo_openpi_pi05_vllm_omni.yaml'
+              - 'tests/e2e_tests/embodied/libero_spatial_ppo_openpi_pi05_vllm_omni_ci.yaml'
               - 'cli/**'
               - 'rlinf/robotics/**'
               - 'rlinf/agents/**'
