@@ -7732,6 +7732,46 @@ def test_multi_turn_shared_registry_keeps_dense_reasoning_layout(adv_type):
     torch.testing.assert_close(advantages, expected[:, None].expand(4, 8))
 
 
+def test_reasoning_gae_ends_each_response_at_its_last_token():
+    from rlinf.algorithms.registry import calculate_adv_and_returns
+
+    gamma, gae_lambda = 0.9, 0.8
+    rewards = torch.tensor([1.0, 2.0])
+    lengths = [3, 5]
+    mask = torch.zeros(2, 6, dtype=torch.bool)
+    for row, length in enumerate(lengths):
+        mask[row, :length] = True
+    values = torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]).repeat(1, 2)
+    # The critic's outputs on padding must not leak into the targets.
+    values[~mask] = 7.0
+
+    advantages, returns = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=rewards,
+        loss_mask=mask,
+        values=values,
+        gamma=gamma,
+        gae_lambda=gae_lambda,
+        normalize_advantages=False,
+    )
+
+    for row, length in enumerate(lengths):
+        # GAE over the unpadded response, with the reward on its last token.
+        expected = torch.zeros(length)
+        next_value, gae = 0.0, 0.0
+        for t in reversed(range(length)):
+            reward = rewards[row] if t == length - 1 else 0.0
+            delta = reward + gamma * next_value - values[row, t]
+            gae = delta + gamma * gae_lambda * gae
+            expected[t] = gae
+            next_value = values[row, t]
+        torch.testing.assert_close(advantages[row, :length], expected)
+        torch.testing.assert_close(
+            returns[row, :length], expected + values[row, :length]
+        )
+
+
 def test_multi_turn_batch_preserves_real_lengths_through_merge_and_split():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
