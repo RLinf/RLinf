@@ -4571,6 +4571,145 @@ def test_phyai_gateway_auto_launch_config_validation(phyai_example_cfg):
     validate_embodied_cfg(phyai_example_cfg)
 
 
+def test_dagger_worker_uses_model_training_window_and_default_chunk(tmp_path):
+    from rlinf.data.datasets.dagger.dataset import RollingLeRobotDataset
+    from rlinf.workers.actor.async_fsdp_dagger_policy_worker import (
+        AsyncEmbodiedDAGGERFSDPPolicy,
+    )
+
+    worker = object.__new__(AsyncEmbodiedDAGGERFSDPPolicy)
+    worker.cfg = OmegaConf.create(
+        {
+            "actor": {"model": {"num_action_chunks": 10, "num_frames": 17}},
+            "algorithm": {"dagger": {"online_lerobot": {"data_path": str(tmp_path)}}},
+        }
+    )
+    worker._build_lerobot_dataset()
+    assert type(worker.dataset) is RollingLeRobotDataset
+    assert worker.dataset.chunk_size == 10
+    assert worker.dataset.action_sequence_keys == ["actions"]
+
+    worker.cfg.algorithm.dagger.online_lerobot.video_window_size = (
+        "${actor.model.num_frames}"
+    )
+    worker._build_lerobot_dataset()
+    assert worker.dataset.chunk_size == 16
+    assert worker.dataset.video_window_size == 17
+    assert worker.dataset.action_sequence_keys == ["actions", "expert_executed"]
+    assert worker.cfg.actor.model.num_action_chunks == 10
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("task", "dager"), ("action_mode", "wam")],
+)
+def test_cosmos3_rejects_invalid_modes(key, value):
+    from rlinf.models.embodiment.cosmos3 import get_model as get_cosmos3_model
+
+    with pytest.raises(ValueError, match=rf"{key}.*{value}"):
+        get_cosmos3_model(OmegaConf.create({"task": "dagger", key: value}))
+
+
+@pytest.mark.parametrize("dual_view", [False, True])
+def test_cosmos3_dagger_joint_policy_round_trip(monkeypatch, dual_view):
+    """Exercise the installed Cosmos action APIs without loading model weights."""
+    from rlinf.models.embodiment.cosmos3 import _guard_flash_attn_namespace
+    from rlinf.models.embodiment.cosmos3.cosmos3_action_model import Cosmos3ActionModel
+
+    # The delayed-env tests stub imageio, but Cosmos imports imageio.v3.
+    if isinstance(sys.modules.get("imageio"), MagicMock):
+        monkeypatch.delitem(sys.modules, "imageio")
+    _guard_flash_attn_namespace()
+    pytest.importorskip("cosmos_framework")
+    from cosmos_framework.data.generator.action.action_processing import ActionProcessor
+
+    class StubOmni(torch.nn.Linear):
+        def _encode_vision_item(self, state):
+            return state
+
+    cfg = {
+        "task": "dagger",
+        "resolution": None,
+        "seed": 123,
+        "num_frames": 17,
+        "num_action_chunks": 10,
+        "shift": 7.0,
+        "sft_cfg_dropout_rate": 0.0,
+    }
+    omni = StubOmni(1, 1)
+    omni.tensor_kwargs = {}
+    omni.tensor_kwargs_fp32 = {}
+    omni.config = SimpleNamespace(max_action_dim=64)
+    omni.input_video_key = "video"
+    omni.input_caption_key = "ai_caption"
+    omni.vlm_tokenizer = MagicMock()
+    omni.vlm_tokenizer.apply_chat_template.return_value = [1, 2]
+    model = Cosmos3ActionModel(omni, model_cfg=cfg, ema_enabled=False)
+    video = torch.zeros(1, 17, 3, 256, 256, dtype=torch.uint8)
+    actions = torch.zeros(1, 16, 7)
+    actions[..., 0] = 0.2
+    actions[..., 4] = 0.1
+    actions[..., 6] = 1
+    batch = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"],
+            "vision_images": video,
+            **({"vision_wrist_images": video} if dual_view else {}),
+            "actions": actions,
+            "expert_executed": torch.ones(1, 16, dtype=torch.bool),
+        }
+    )
+    assert batch["mode"] == ["policy"]
+    assert batch["text_token_ids"][0][0].tolist() == [1, 2]
+    assert batch["video"][0][0].shape[1] == 17
+    assert batch["sequence_plan"][0].condition_frame_indexes_vision == [0]
+    assert batch["sequence_plan"][0].condition_frame_indexes_action == []
+    assert batch["action"][0][0].shape == (16, omni.config.max_action_dim)
+
+    def sample(inputs, **kwargs):
+        assert inputs["mode"] == batch["mode"]
+        assert inputs["video"][0][0].shape[1] == 17
+        assert inputs["sequence_plan"][0].condition_frame_indexes_vision == [0]
+        messages = omni.vlm_tokenizer.apply_chat_template.call_args.args[0]
+        assert inputs["ai_caption"] == [messages[0]["content"]]
+        assert kwargs["shift"] == cfg["shift"]
+        assert kwargs["seed"] == [cfg["seed"]]
+        # Feed the supervised target through the sampler's native output conversion.
+        prediction = ActionProcessor.postprocess_action(
+            batch["action"][0][0], inputs["action_processing_record"][0]
+        )
+        return {"action": [prediction]}
+
+    omni.generate_samples_from_batch = sample
+    obs = {"main_images": video[:, 0], "task_descriptions": ["open the drawer"]}
+    if dual_view:
+        obs["wrist_images"] = video[:, 0]
+    predicted, info = model.predict_action_batch(obs, mode="train")
+    torch.testing.assert_close(predicted, actions[:, :10])
+    assert info["forward_inputs"]["model_action"].shape == (
+        1,
+        16 * omni.config.max_action_dim,
+    )
+
+    # The last action in a mixed window still determines the final video frame.
+    executed = torch.ones(3, 16, dtype=torch.bool)
+    executed[1, -1] = False
+    executed[2] = False
+    clip = video.expand(3, -1, -1, -1, -1)
+    mixed = model.prepare_lerobot_sft_batch(
+        {
+            "task": ["open the drawer"] * 3,
+            "vision_images": clip,
+            **({"vision_wrist_images": clip} if dual_view else {}),
+            "actions": actions.expand(3, -1, -1),
+            "expert_executed": executed,
+        }
+    )
+    assert [v.shape[1] for (v,) in mixed["video"]] == [17, 1, 1]
+    for (target,) in mixed["action"][1:]:
+        torch.testing.assert_close(target, mixed["action"][0][0])
+
+
 def test_cosmos3_weight_mapping_matches_wrapped_trainable_parameters():
     from rlinf.models.embodiment.cosmos3.weight_mapping import actor_to_sglang_key
 
@@ -10388,6 +10527,15 @@ def test_cosmos3_action_codec_validation_and_1d_array():
     }
     with pytest.raises(ValueError, match="matching shapes"):
         Cosmos3ActionCodec.prepare_images(obs_mismatch, 1, 16, 16)
+
+    # Ordinary inference uses the first frame of each camera for each environment.
+    frames = np.arange(4, dtype=np.uint8).reshape(2, 2, 1, 1, 1)
+    main = np.tile(frames, (1, 1, 8, 8, 3))
+    obs = {"main_images": main, "wrist_images": main + 10}
+    images = Cosmos3ActionCodec.prepare_images(obs, 2, 16, 8)
+    np.testing.assert_array_equal(
+        images, np.concatenate([main[:, 0], main[:, 0] + 10], axis=2)
+    )
 
 
 def test_cosmos3_action_model_load_state_dict_normalizes_wrapper_prefixes(monkeypatch):

@@ -93,7 +93,7 @@ class RollingLeRobotDataset(Dataset):
             ``require_all_intervene`` is active, logical frames are the
             intervene-valid subset, so ``window_size=1000`` always means
             "the last 1000 usable samples" regardless of intervene density.
-            Without intervene filtering logical == physical, so the behavior
+            Without filtering logical == physical, so the behavior
             is equivalent to a physical-frame window.  Analogous to
             ``TrajectoryReplayBuffer.sample_window_size`` in
             :mod:`rlinf.data.storage.replay.buffer` but counted in frames instead of
@@ -102,6 +102,9 @@ class RollingLeRobotDataset(Dataset):
             an in-memory Arrow store for training reads.
         fps: Dataset frame rate used when auto-generating ``delta_timestamps``.
             Defaults to ``10``.
+        video_window_size: If specified, expose only starts with a full video
+            window and action chunk in the same episode. The default keeps
+            the current image and allows padded action chunks.
     """
 
     def __init__(
@@ -120,12 +123,18 @@ class RollingLeRobotDataset(Dataset):
         window_size: int | None = None,
         in_memory_mode: bool = False,
         fps: int = 10,
+        video_window_size: int | None = None,
     ) -> None:
         if not in_memory_mode:
             raise ValueError(
                 "RollingLeRobotDataset now supports only in_memory_mode=True. "
                 "Archived LeRobot shards must be loaded into memory before training."
             )
+        if video_window_size is not None and video_window_size < 1:
+            raise ValueError(
+                f"Expected a positive video_window_size, got {video_window_size}"
+            )
+        self.video_window_size = video_window_size
         self.root_dir = Path(root_dir)
         self.chunk_size = chunk_size
         self.keys = keys
@@ -139,10 +148,8 @@ class RollingLeRobotDataset(Dataset):
         self._window_physical_start: int = 0
         self._window_valid_slice_lo: int = 0
         self._valid_physical_indices: list[int] | None = None
-        self._valid_physical_set: set[int] | None = None
-        if self.require_all_intervene:
+        if self.require_all_intervene or video_window_size is not None:
             self._valid_physical_indices = []
-            self._valid_physical_set = set()
         # Serializes in-memory index growth vs __getitem__/__getitems__.
         self._rolling_access_lock = threading.RLock()
 
@@ -213,17 +220,9 @@ class RollingLeRobotDataset(Dataset):
     def _update_window_sampling_bounds(self) -> None:
         """Recompute window slice offsets so ``window_size`` caps **logical** frames.
 
-        *Logical frames* are the frames actually exposed by ``__len__`` /
-        ``__getitem__``: when ``require_all_intervene`` is active they are the
-        intervene-valid subset; otherwise every physical frame is logical.
-
-        Without intervene filtering (``_valid_physical_indices is None``),
-        physical == logical, so ``_window_physical_start`` is set to
-        ``max(0, total_physical - window_size)`` exactly as before.
-
-        With intervene filtering, the last ``window_size`` entries of
-        ``_valid_physical_indices`` are kept, making the user-facing dataset
-        length deterministic (``min(num_valid, window_size)``).
+        When filtering for intervention or complete clips, keep the last
+        ``window_size`` entries in the list of eligible start indices.
+        Otherwise every physical frame is a valid start.
         """
         n = self._num_physical_frames()
         if not self._window_enabled():
@@ -280,6 +279,7 @@ class RollingLeRobotDataset(Dataset):
             action_sequence_keys=self._shard_cache_action_keys,
             fps=self._shard_cache_fps,
             image_transforms=self.image_transforms,
+            video_window_size=self.video_window_size,
         )
 
     def append_episode_to_memory(self, path: str | Path, ep_frames: list[dict]) -> None:
@@ -330,33 +330,9 @@ class RollingLeRobotDataset(Dataset):
 
             self._cumulative_lengths[-1] += added_frames
             self._total_episodes += 1
-            if self.require_all_intervene and self._valid_physical_indices is not None:
-                assert self._valid_physical_set is not None
-                ep_ds = prepared_episode["dataset"]
-                if self.intervene_flag_key not in ep_ds.column_names:
-                    logger.warning(
-                        "[RollingLeRobotDataset] require_all_intervene=True but "
-                        "column %r missing in appended in-memory episode; keeping "
-                        "all %d chunk starts for this episode.",
-                        self.intervene_flag_key,
-                        added_frames,
-                    )
-                    valid_locals = range(old_len, old_len + added_frames)
-                else:
-                    flags = _hf_column_to_numpy_bool_1d(ep_ds, self.intervene_flag_key)
-                    assert int(flags.shape[0]) == added_frames
-                    deltas = np.arange(max(1, int(self.chunk_size)), dtype=np.int64)
-                    offsets = np.arange(added_frames, dtype=np.int64)[:, None]
-                    raw = offsets + deltas[None, :]
-                    in_episode = raw < added_frames
-                    step_ok = np.ones_like(in_episode, dtype=np.bool_)
-                    step_ok[in_episode] = flags[raw[in_episode]]
-                    valid_offsets = np.nonzero(step_ok.all(axis=1))[0]
-                    valid_locals = (old_len + int(offset) for offset in valid_offsets)
-                for local_i in valid_locals:
-                    gidx = physical_base + int(local_i)
-                    self._valid_physical_indices.append(gidx)
-                    self._valid_physical_set.add(gidx)
+            self._append_episode_indices(
+                prepared_episode["dataset"], physical_base + old_len
+            )
 
             self._update_window_sampling_bounds()
             self._evict_stale_shards()
@@ -385,6 +361,9 @@ class RollingLeRobotDataset(Dataset):
             return 0
         n_evicted = 0
         for ds_idx, path in enumerate(self._sub_datasets):
+            # A short episode may leave the writable shard with no eligible starts.
+            if self.video_window_size and ds_idx == len(self._sub_datasets) - 1:
+                break
             shard_end = self._cumulative_lengths[ds_idx + 1]
             if shard_end <= self._window_physical_start:
                 if self._in_memory_shards.pop(path, None) is not None:
@@ -398,13 +377,55 @@ class RollingLeRobotDataset(Dataset):
             )
         return n_evicted
 
+    @staticmethod
+    def _num_episode_starts(
+        num_frames: int, video_window_size: int | None, chunk_size: int = 1
+    ) -> int:
+        if video_window_size is None:
+            return num_frames
+        return max(0, num_frames - max(chunk_size, video_window_size) + 1)
+
+    def _append_episode_indices(self, episode: Any, physical_start: int) -> None:
+        """Index eligible chunk starts identically for live and restored data."""
+        if self._valid_physical_indices is None:
+            return
+        count = self._num_episode_starts(
+            len(episode), self.video_window_size, self.chunk_size
+        )
+        if self.require_all_intervene:
+            if self.intervene_flag_key in episode.column_names:
+                flags = _hf_column_to_numpy_bool_1d(episode, self.intervene_flag_key)
+                deltas = np.arange(max(1, int(self.chunk_size)), dtype=np.int64)
+                offsets = np.arange(count, dtype=np.int64)[:, None]
+                raw = offsets + deltas[None, :]
+                in_episode = raw < len(episode)
+                step_ok = np.ones_like(in_episode, dtype=np.bool_)
+                step_ok[in_episode] = flags[raw[in_episode]]
+                valid_offsets = np.nonzero(step_ok.all(axis=1))[0]
+                self._valid_physical_indices.extend(
+                    (physical_start + valid_offsets).tolist()
+                )
+                return
+            logger.warning(
+                "[RollingLeRobotDataset] require_all_intervene=True but "
+                "column %r missing in appended in-memory episode; keeping "
+                "all %d chunk starts for this episode.",
+                self.intervene_flag_key,
+                count,
+            )
+        self._valid_physical_indices.extend(
+            range(physical_start, physical_start + count)
+        )
+
     # ------------------------------------------------------------------
     # Archived shard resume
     # ------------------------------------------------------------------
 
     @staticmethod
-    def archived_shard_info(path: str | Path) -> dict[str, Any] | None:
-        """Return basic metadata for a finalized LeRobot shard, or ``None``."""
+    def archived_shard_info(
+        path: str | Path, *, video_window_size: int | None = None
+    ) -> dict[str, Any] | None:
+        """Return shard metadata, counting complete clips when a video window is set."""
         path = Path(path)
         info_path = path / "meta" / "info.json"
         data_dir = path / "data"
@@ -426,6 +447,7 @@ class RollingLeRobotDataset(Dataset):
 
         frames_by_file: dict[Path, int] = {}
         episode_ids = set()
+        total_starts = 0
         for episode in episodes:
             try:
                 episode_id = int(episode["episode_index"])
@@ -443,6 +465,9 @@ class RollingLeRobotDataset(Dataset):
                     return None
                 frames_by_file[parquet_path] = (
                     frames_by_file.get(parquet_path, 0) + episode_frames
+                )
+                total_starts += RollingLeRobotDataset._num_episode_starts(
+                    episode_frames, video_window_size
                 )
             except (
                 ArithmeticError,
@@ -470,7 +495,7 @@ class RollingLeRobotDataset(Dataset):
             or info.get("total_frames", num_frames) != num_frames
         ):
             return None
-        return {"num_episodes": len(episodes), "num_frames": num_frames}
+        return {"num_episodes": len(episodes), "num_frames": total_starts}
 
     def _load_archived_shard_store(
         self, path: str | Path
@@ -481,47 +506,6 @@ class RollingLeRobotDataset(Dataset):
         for ep_frames in shard_episodes:
             store.add_episode(ep_frames)
         return path, store
-
-    def _append_valid_indices_for_store(
-        self, store: InMemoryArrowStore, physical_base: int
-    ) -> None:
-        """Add intervene-filtered indices for one attached in-memory store."""
-        if not self.require_all_intervene or self._valid_physical_indices is None:
-            return
-
-        assert self._valid_physical_set is not None
-        for ep_ds, ep_from, ep_to in zip(
-            store._episode_datasets,
-            store._ep_from,
-            store._ep_to,
-            strict=True,
-        ):
-            if self.intervene_flag_key not in ep_ds.column_names:
-                logger.warning(
-                    "[RollingLeRobotDataset] require_all_intervene=True but "
-                    "column %r missing in appended in-memory episode; keeping "
-                    "all %d chunk starts for this episode.",
-                    self.intervene_flag_key,
-                    int(ep_to) - int(ep_from),
-                )
-                valid_locals = range(int(ep_from), int(ep_to))
-            else:
-                flags = _hf_column_to_numpy_bool_1d(ep_ds, self.intervene_flag_key)
-                added_frames = int(ep_to) - int(ep_from)
-                assert int(flags.shape[0]) == added_frames
-                deltas = np.arange(max(1, int(self.chunk_size)), dtype=np.int64)
-                offsets = np.arange(added_frames, dtype=np.int64)[:, None]
-                raw = offsets + deltas[None, :]
-                in_episode = raw < added_frames
-                step_ok = np.ones_like(in_episode, dtype=np.bool_)
-                step_ok[in_episode] = flags[raw[in_episode]]
-                valid_offsets = np.nonzero(step_ok.all(axis=1))[0]
-                valid_locals = (int(ep_from) + int(offset) for offset in valid_offsets)
-
-            for local_i in valid_locals:
-                gidx = int(physical_base) + int(local_i)
-                self._valid_physical_indices.append(gidx)
-                self._valid_physical_set.add(gidx)
 
     def load_archived_shards_staged(
         self, paths: Sequence[str | Path], num_workers: int = 0
@@ -575,9 +559,8 @@ class RollingLeRobotDataset(Dataset):
             self._in_memory_shards = {}
             self._cumulative_lengths = [0]
             self._total_episodes = 0
-            if self.require_all_intervene:
-                self._valid_physical_indices = []
-                self._valid_physical_set = set()
+            if self._valid_physical_indices is not None:
+                self._valid_physical_indices.clear()
 
             for path, store in ordered_items:
                 num_frames = int(len(store))
@@ -589,7 +572,9 @@ class RollingLeRobotDataset(Dataset):
                 self._in_memory_shards[path] = store
                 self._cumulative_lengths.append(physical_base + num_frames)
                 self._total_episodes += int(store.num_episodes)
-                self._append_valid_indices_for_store(store, physical_base)
+                if self._valid_physical_indices is not None:
+                    for start, episode in store.iter_episodes():
+                        self._append_episode_indices(episode, physical_base + start)
 
             self._update_window_sampling_bounds()
             self._evict_stale_shards()

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import bisect
 from collections import deque
+from collections.abc import Iterator
 from typing import Any, Callable
 
 import numpy as np
@@ -51,6 +52,9 @@ class InMemoryArrowStore:
         fps: Frames per second used for the ``timestamp`` metadata column.
         image_transforms: Optional callable applied to image tensors after
             ``hf_transform_to_torch`` converts PIL → float32 ``[C,H,W]``.
+        video_window_size: Optional number of frames to return per camera as
+            ``vision_images``, ``vision_wrist_images``, etc. Each clip starts at
+            the current frame and stays within a single episode.
     """
 
     def __init__(
@@ -59,7 +63,9 @@ class InMemoryArrowStore:
         action_sequence_keys: list[str] | None = None,
         fps: int = 10,
         image_transforms: Callable | None = None,
+        video_window_size: int | None = None,
     ) -> None:
+        self._video_window_size = video_window_size
         self._chunk_size = chunk_size
         self._fps = max(fps, 1)
         self._image_transforms = image_transforms
@@ -154,6 +160,8 @@ class InMemoryArrowStore:
         image_keys = self._image_keys
         if hf_features is None:
             hf_features, image_keys = self._infer_hf_features(ep_frames[0])
+            if "expert_executed" not in self._delta_indices:
+                hf_features.pop("expert_executed", None)
 
         ep_idx = len(self._ep_from) if episode_index is None else int(episode_index)
         base = self._total_frames if base is None else int(base)
@@ -247,6 +255,10 @@ class InMemoryArrowStore:
         """Number of episodes stored in this shard."""
         return len(self._episode_datasets)
 
+    def iter_episodes(self) -> Iterator[tuple[int, Any]]:
+        """Yield each episode's start offset and Arrow dataset in append order."""
+        return zip(self._ep_from, self._episode_datasets, strict=True)
+
     def __getitem__(self, local_idx: int) -> dict[str, Any]:
         """Fetch one sample with a chunk window identical to LeRobot's output.
 
@@ -268,13 +280,23 @@ class InMemoryArrowStore:
         local_frame = local_idx - ep_start
 
         ep_ds = self._episode_datasets[ep_idx]
-        item: dict[str, Any] = ep_ds[local_frame]
+        if self._video_window_size:
+            window = ep_ds[local_frame : local_frame + self._video_window_size]
+            item = {key: values[0] for key, values in window.items()}
+            for key in self._image_keys:
+                frames = window[key]
+                if self._image_transforms is not None:
+                    frames = [self._image_transforms(frame) for frame in frames]
+                clip = torch.stack(frames)
+                item[key] = clip[0]
+                item[f"vision_{key}s"] = clip
+        else:
+            item = ep_ds[local_frame]
+            if self._image_transforms is not None:
+                for k in self._image_keys:
+                    if k in item:
+                        item[k] = self._image_transforms(item[k])
         item["task"] = self._tasks.get(int(item["task_index"].item()), "")
-
-        if self._image_transforms is not None:
-            for k in self._image_keys:
-                if k in item:
-                    item[k] = self._image_transforms(item[k])
 
         if self._delta_indices:
             query_indices = {
@@ -296,6 +318,14 @@ class InMemoryArrowStore:
                 for key, q_idxs in query_indices.items()
                 if key in self._hf_features and key not in self._image_keys
             }
+            # Legacy shards record expert labels but not who acted.
+            if (
+                "expert_executed" in query_indices
+                and "expert_executed" not in query_result
+            ):
+                query_result["expert_executed"] = torch.zeros_like(
+                    padding["expert_executed_is_pad"]
+                )
             item = {**item, **padding}
             for k, v in query_result.items():
                 item[k] = v

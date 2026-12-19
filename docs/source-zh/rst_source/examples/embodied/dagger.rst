@@ -7,7 +7,7 @@ DAgger
 
    一个 DAgger 训练循环。
 
-**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。本页介绍 RLinf 中基于模拟器的具身 DAgger 工作流，支持 MLP 和 Pi0 模型，以及 **同步** 和 **异步** 两种训练流程。
+**DAgger** （Dataset Aggregation）是一种模仿学习算法：它让学生策略与环境交互，再让专家策略对访问到的状态重新标注，并持续聚合这些带专家标签的轨迹用于后续训练。RLinf 的 MLP 和 Pi0 示例支持同步与异步 DAgger，下面的 Cosmos3-Edge LIBERO-10 示例使用异步训练和在线 LeRobot 数据采集。
 
 真实世界中 Franka 的 HG-DAgger 全流程请参考 :doc:`hg-dagger`。
 
@@ -27,7 +27,7 @@ DAgger
    .. grid-item-card:: 模型
       :text-align: center
 
-      MLP · π₀
+      MLP · π₀ · Cosmos3-Edge
 
    .. grid-item-card:: 环境 / 数据
       :text-align: center
@@ -64,6 +64,9 @@ DAgger
    * - π₀
      - LIBERO-Spatial（在线 LeRobot）
      - ``libero_spatial_dagger_openpi_lerobot.yaml``
+   * - Cosmos3-Edge
+     - LIBERO-10（异步，在线 LeRobot）
+     - ``libero_10_dagger_cosmos3.yaml``
 
 DAgger 工作原理
 ----------------------------------------
@@ -197,6 +200,45 @@ DAgger 工作原理
 
          # 同步模式（异步模式追加 --async）
          rlinf train maniskill_dagger_mlp
+
+   .. tab-item:: LIBERO-10（Cosmos3-Edge）
+      :sync: cosmos3-libero
+
+      在 RLinf 仓库中安装 Cosmos3 和 LIBERO 环境。
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model cosmos3 --env libero && source .venv/bin/activate
+
+      按 :doc:`sft_cosmos3` 准备 PyTorch Distributed Checkpoint（DCP）格式的 Cosmos3-Edge 基座权重、tokenizer 和 Wan2.2 VAE。选取两份 LIBERO SFT 权重，用 ``ckpt_path`` 初始化学生模型，用 ``expert_ckpt_path`` 加载专家模型。专家模型负责重新标注学生采集的轨迹。
+
+      在 ``examples/embodiment/config/libero_10_dagger_cosmos3.yaml`` 中填写下列路径。学生和专家默认共用同一个 DCP 目录。为在线采集的 LeRobot 数据指定一个可写目录。
+
+      .. code-block:: yaml
+
+         runner:
+           ckpt_path: /path/to/student/actor/model_state_dict/full_weights.pt
+           expert_ckpt_path: /path/to/expert/actor/model_state_dict/full_weights.pt
+         actor:
+           model:
+             model_path: /path/to/Cosmos3-Edge-DCP
+             tokenizer_path: /path/to/Cosmos3-Edge
+             wan_vae_path: /path/to/Wan2.2_VAE.pth
+             action_stats_path: null
+         algorithm:
+           dagger:
+             online_lerobot:
+               data_path: /path/to/dataset
+
+      保留 ``action_stats_path: null`` 即可使用 ``cosmos-framework`` 自带的 LIBERO 动作归一化统计。运行以下命令启动单节点异步训练。
+
+      .. code-block:: bash
+
+         rlinf train --async libero_10_dagger_cosmos3
+
+      默认每 100 个训练步在 LIBERO-10 上评估一次学生模型。在 TensorBoard 中查看 ``eval/success_once`` 成功率曲线。
 
 .. dropdown:: 在线 LeRobot DAgger
 

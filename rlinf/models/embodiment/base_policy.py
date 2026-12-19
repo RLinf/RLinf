@@ -120,6 +120,9 @@ class BasePolicy(ABC):
             f"{self.__class__.__name__} does not support DAgger SFT training."
         )
 
+    def on_optimizer_step(self, step: int, *, restored: bool = False) -> None:
+        """Advance model state after an optimizer update, or restore its step on resume."""
+
     def prepare_for_inference(self, device: Any) -> None:
         """Prepare the policy instance on ``device`` before rollout inference."""
         del device
