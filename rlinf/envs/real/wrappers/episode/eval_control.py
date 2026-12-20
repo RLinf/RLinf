@@ -54,14 +54,21 @@ class KeyboardEvalControlWrapper(KeyboardSession):
             self._last_obs = observe()
         return self._last_obs
 
-    def reset(
+    def _reset_to_idle(
         self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
     ) -> tuple[Any, dict[str, Any]]:
-        # Reset first, then wait for explicit operator confirmation.
+        """Home the robot and discard keys pressed during reset."""
         obs, info = self.env.reset(seed=seed, options=options)
         self.drain()
         self._holding_until_reset = False
+        self._running = False
         self._last_obs = obs
+        return obs, info
+
+    def reset(
+        self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
+    ) -> tuple[Any, dict[str, Any]]:
+        obs, info = self._reset_to_idle(seed=seed, options=options)
         # Emit a heartbeat while the homed robot waits for the start signal.
         if self._hold_fn() is not None:
             self.log(

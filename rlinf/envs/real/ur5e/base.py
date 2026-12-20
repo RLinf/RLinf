@@ -16,7 +16,9 @@
 
 import copy
 import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Optional
 
 import cv2
@@ -269,6 +271,35 @@ class URCollectionEnv(gym.Env):
             )
         self.observation_space = gym.spaces.Dict(spaces)
         self._base_observation_space = copy.deepcopy(self.observation_space)
+
+    def episode_wrappers(
+        self, cfg: Mapping[str, Any]
+    ) -> tuple[Callable[[gym.Env], gym.Env], ...]:
+        """Gate online takeover without changing demonstration or evaluation controls."""
+        if self.config.is_dummy:
+            return ()
+        from rlinf.envs.real.wrappers.teleop.config import (
+            is_toggle_spacemouse,
+            resolve_teleop_devices,
+        )
+
+        devices = resolve_teleop_devices(
+            cfg, supported=self.TELEOP, default=self.TELEOP_DEFAULT
+        )
+        if not any(map(is_toggle_spacemouse, devices)):
+            return ()
+        if (
+            cfg.get("keyboard_reward_wrapper")
+            or not cfg.get("auto_reset")
+            or cfg.get("ignore_terminations")
+        ):
+            raise ValueError(
+                "UR5e takeover requires keyboard_reward_wrapper=null, "
+                "auto_reset=true and ignore_terminations=false."
+            )
+        from .wrappers import UR5eDaggerControl
+
+        return (partial(UR5eDaggerControl, device=cfg.get("keyboard_device")),)
 
     def action_parts(self) -> tuple[ActionPart, ...]:
         """Describe Cartesian arm increments and the optional gripper signal."""

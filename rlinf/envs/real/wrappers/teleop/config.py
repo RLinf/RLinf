@@ -205,6 +205,14 @@ def resolve_teleop_devices(
     return [entry for _, entry in entries]
 
 
+def is_toggle_spacemouse(entry: str | Mapping[str, Any]) -> bool:
+    """Check whether a resolved SpaceMouse entry enables button takeover."""
+    return (
+        isinstance(entry, Mapping)
+        and entry.get("spacemouse", {}).get("toggle_intervention") is True
+    )
+
+
 def validate_smooth_intervention(cfg: Mapping[str, Any]) -> None:
     """Check that the teleop stack can supply actions while inference is paused."""
     devices = resolve_teleop_devices(cfg, supported=TeleopDevice.names())
@@ -215,8 +223,13 @@ def validate_smooth_intervention(cfg: Mapping[str, Any]) -> None:
                 "smooth_intervene with SO-101 leader requires "
                 "env.train.so101_episode_wrapper=hg_dagger"
             )
+    elif names == ["spacemouse"]:
+        if not is_toggle_spacemouse(devices[0]):
+            raise ValueError(
+                "smooth_intervene with spacemouse requires toggle_intervention=true"
+            )
     elif not names or any(name != "pico" for name in names):
         raise ValueError(
-            "smooth_intervene requires PICO teleop or one SO-101 leader "
+            "smooth_intervene requires PICO teleop, a toggle-enabled SpaceMouse or one SO-101 leader "
             f"with the hg_dagger episode wrapper, got {names!r}"
         )

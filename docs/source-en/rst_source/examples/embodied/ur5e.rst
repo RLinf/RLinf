@@ -2,7 +2,7 @@ UR5e Setup and Control
 ======================
 
 Collect SpaceMouse demonstrations on a UR5e, fine-tune OpenPI π₀.₅,
-and evaluate the trained policy on the robot.
+evaluate the policy, and correct its actions online with HG-DAgger.
 
 Overview
 --------
@@ -23,14 +23,14 @@ Overview
    .. grid-item-card:: Workflow
       :text-align: center
 
-      LeRobot collection · OpenPI π₀.₅ SFT and evaluation
+      LeRobot collection · OpenPI π₀.₅ SFT · Evaluation · HG-DAgger
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      Linux robot workstation · NVIDIA GPU for SFT and evaluation
+      Linux robot workstation · NVIDIA GPU for training and inference
 
-| **Prerequisites:** Connect the devices above and a physical keyboard to the Linux robot workstation. Connect the Robotiq gripper by USB–RS485 and make the UR5e controller reachable from the workstation. Use an NVIDIA GPU on each host that runs SFT or evaluation. See :doc:`Installation </rst_source/start/installation>` for system prerequisites.
+| **Prerequisites:** Connect the devices above and a physical keyboard to the Linux robot workstation. Connect the Robotiq gripper by USB–RS485 and make the UR5e controller reachable from the workstation. See :doc:`Installation </rst_source/start/installation>` for system prerequisites.
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -233,6 +233,36 @@ Setup and Run
       **c** for success, or **b** for failure. Either outcome ends the
       episode and returns the TCP to its reset pose. Restore the task
       objects before the next trial. Press Ctrl-C to exit.
+
+   .. tab-item:: 4. Online HG-DAgger
+
+      Set up a :doc:`two-node Ray cluster <../../guides/multi_node>`. Rank 0 trains
+      the action expert. Rank 1 runs the policy and controls the UR5e. Use the
+      same paths for the SFT checkpoint and normalization statistics on both nodes.
+
+      In ``examples/embodiment/config/realworld_ur5e_hg_dagger_openpi.yaml``,
+      reuse the hardware and task settings from evaluation. If needed, set
+      ``env.train.keyboard_device`` to the keyboard path on rank 1. The gripper
+      opens before the arm returns home. Check the reset path and launch on rank 0.
+
+      .. code-block:: bash
+
+         rlinf train --async realworld_ur5e_hg_dagger_openpi \
+           actor.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
+           actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
+
+      On the keyboard, press **a** to start the policy. Press the left SpaceMouse button to take over.
+      The right button toggles the gripper during takeover. Press the left
+      button again to return control. The arm holds its position until the
+      policy supplies the next action chunk.
+
+      Press **b** to discard a failure or **c** to mark success. The arm resets
+      and waits for **a**.
+
+      Every 100 control steps, the collector sends completed successful episodes
+      to rank 0 for storage in ``online_lerobot``. TensorBoard's
+      ``train/lerobot_dataset/logical_samples`` counts 10-step training windows
+      where you controlled every non-padding step.
 
 Results and Troubleshooting
 ---------------------------

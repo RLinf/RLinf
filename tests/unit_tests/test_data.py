@@ -5116,6 +5116,13 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
         )
 
 
+def test_smooth_intervention_requires_toggle_spacemouse():
+    from rlinf.envs.real.wrappers.teleop.config import validate_smooth_intervention
+
+    with pytest.raises(ValueError, match="toggle_intervention=true"):
+        validate_smooth_intervention({"teleop": "spacemouse"})
+
+
 @pytest.mark.parametrize("wrapper", ["hg_dagger", "start_end"])
 def test_smooth_intervention_requires_hg_dagger_for_so101_leader(wrapper):
     cfg = _config()

@@ -7726,22 +7726,25 @@ def test_data_collector_stop_propagates_teardown_exception():
         asyncio.run(run_and_stop())
 
 
+_UR_TEST_CONFIG = {
+    "ee_pose_limit_min": [-0.5, -0.5, 0.0, -np.pi, -np.pi, -np.pi],
+    "ee_pose_limit_max": [0.5, 0.5, 0.8, np.pi, np.pi, np.pi],
+    "reset_ee_pose": [0.4, 0.05, 0.3, 0.0, 0.0, np.pi / 2],
+    "reset_duration": 0.001,
+    "step_frequency": 1000.0,
+    "enable_camera_player": False,
+}
+
+
 def _ur_collection_env(hardware=None, **overrides):
     """Build a local UR collection env against caller-installed SDK fakes."""
     from rlinf.envs.real.ur5e import URCollectionEnv
     from rlinf.robotics import UR5eConfig
 
-    config = {
-        "ee_pose_limit_min": [-0.5, -0.5, 0.0, -np.pi, -np.pi, -np.pi],
-        "ee_pose_limit_max": [0.5, 0.5, 0.8, np.pi, np.pi, np.pi],
-        "reset_ee_pose": [0.4, 0.05, 0.3, 0.0, 0.0, np.pi / 2],
-        "reset_duration": 0.001,
-        "step_frequency": 1000.0,
-        "enable_camera_player": False,
-    }
-    config.update(overrides)
     hardware = hardware or UR5eConfig(node_rank=0, robot_ip="192.0.2.40")
-    return URCollectionEnv(config, robot_info=_robot_info(hardware))
+    return URCollectionEnv(
+        _UR_TEST_CONFIG | overrides, robot_info=_robot_info(hardware)
+    )
 
 
 @pytest.fixture
@@ -8374,3 +8377,153 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             assert opened["state"]["gripper_position"][0] == pytest.approx(0.085)
         finally:
             env.close()
+
+
+def test_ur_hg_dagger_requires_episode_termination(ur_collection_env):
+    env, _ = ur_collection_env
+    with pytest.raises(ValueError, match="ignore_terminations=false"):
+        env.episode_wrappers(
+            {
+                "teleop": [{"spacemouse": {"toggle_intervention": True}}],
+                "auto_reset": True,
+                "ignore_terminations": True,
+            }
+        )
+
+
+@pytest.fixture
+def ur_hg_dagger(monkeypatch):
+    from hydra import compose, initialize_config_dir
+    from robot_mocks import mocked_sdks
+
+    from rlinf.envs.real import RealWorldEnv
+    from rlinf.robotics import UR5eConfig
+
+    _mock_keyboard(monkeypatch, [[], ["a"]])
+    monkeypatch.setenv("EMBODIED_PATH", str(_ROOT / "examples/embodiment"))
+    with initialize_config_dir(
+        config_dir=str(_ROOT / "examples/embodiment/config"), version_base="1.1"
+    ):
+        cfg = compose(config_name="realworld_ur5e_hg_dagger_openpi")
+
+    cfg.env.train.override_cfg.update(
+        _UR_TEST_CONFIG | {"camera_names": {"MOCK0001": "main"}}
+    )
+    hardware = cfg.cluster.node_groups[1].hardware.configs[0]
+    hardware.update(
+        robot_ip="192.0.2.40",
+        node_rank=0,
+        camera_serials=["MOCK0001"],
+        camera_resolution=[64, 48],
+    )
+    worker = SimpleNamespace(
+        rank=0,
+        cluster_node_rank=None,
+        hardware_infos=[_robot_info(UR5eConfig(**OmegaConf.to_container(hardware)))],
+    )
+    with (
+        mocked_sdks() as made,
+        closing(RealWorldEnv(cfg.env.train, 1, 0, 1, worker)) as env,
+    ):
+        yield env, made["pyspacemouse"], cfg
+
+
+def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
+    from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
+    from rlinf.utils.env_helpers.smooth_intervene import SmoothInterveneController
+
+    env, sdk, cfg = ur_hg_dagger
+    robot = env.env.envs[0]
+    (mouse,) = robot.get_wrapper_attr("device").group.devices
+    keys = robot.get_wrapper_attr("listener").batches
+    controller = SmoothInterveneController.from_cfg(
+        cfg, stage_num=1, enable_train=True, train_num_envs_per_stage=1
+    )
+    count = cfg.actor.model.num_action_chunks
+    accumulator = LeRobotEpisodeAccumulator(
+        num_envs=1, num_action_chunks=count, action_dim=7, only_success=True
+    )
+    policy = np.zeros((1, count, 7), dtype=np.float32)
+
+    def tap(left, right):
+        for buttons in ((left, right), (0, 0)):
+            sdk.buttons = buttons
+            deadline = time.monotonic() + 1
+            while tuple(mouse.get_observation()["buttons"]) != buttons:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+
+    def chunk(actions, *, key=None, at_boundary=None, expert_steps=0, skip=False):
+        nonlocal observation
+        if key:
+            keys.append([key])
+        obs, _, term, trunc, infos = env.chunk_step(np.asarray(actions))
+        accumulator.append_chunk_episode_data(
+            policy_output=None,
+            initial_observation=observation,
+            chunk_actions=actions,
+            obs_list=obs,
+            terminations=term,
+            truncations=trunc,
+            infos_list=infos,
+            valid_action_mask=infos[-1].get("valid_action_mask"),
+        )
+        observation = obs[-1]
+        flags = infos[-1].get("final_info", infos[-1])["intervene_flag"]
+        assert flags[0].tolist() == [i < expert_steps for i in range(count)]
+        if at_boundary:
+            tap(*at_boundary)
+        assert controller.on_chunk_done(0, flags, term | trunc, env=env) == skip
+
+    tap(1, 1)
+    observation, _ = env.reset()
+    # The initial reset must return before A, just like later automatic resets.
+    chunk(policy)
+    assert not accumulator.pending_frames
+    tap(0, 1)
+    chunk(policy, at_boundary=(1, 1), skip=True)
+    assert robot.unwrapped.get_gripper_open()
+    chunk(policy, expert_steps=count, skip=True)
+    assert not robot.unwrapped.get_gripper_open()
+    hold = controller.build_external_policy_input(
+        0, env=env, obs=observation
+    ).external_actions
+    assert not hold.any()
+
+    # A release after the inference decision must suppress stale policy actions.
+    policy[..., 0] = 0.3
+    policy[..., -1] = 1
+    sdk.twist = (0.8, 0, 0, 0, 0, 0)
+    pose = robot.unwrapped.get_tcp_pose()
+    tap(1, 0)
+    tap(0, 1)
+    chunk(policy)
+    np.testing.assert_allclose(robot.unwrapped.get_tcp_pose(), pose)
+    assert not robot.unwrapped.get_gripper_open()
+    sdk.twist = (0,) * 6
+    tap(1, 1)
+    chunk(policy, key="c", expert_steps=1)
+    (episode,) = accumulator.drain_episodes()
+    assert len(episode) == 3 * count + 1
+    assert all(not frame["actions"].any() for frame in episode[2 * count : -1])
+    assert sum(frame["intervene_flag"].item() for frame in episode) == count + 1
+    assert episode[-1]["done"].item() and episode[-1]["actions"][-1] > 0
+
+    # Neither idle input nor the discarded episode may leak into the archive.
+    tap(1, 1)
+    chunk(hold, skip=True)
+    chunk(hold, key="a")
+    assert not accumulator.pending_frames
+    chunk(policy)
+    tap(1, 0)
+    chunk(policy, key="b", expert_steps=1)
+    assert not accumulator.pending_frames and not accumulator.drain_episodes()
+
+    # A release already queued at the boundary must allow fresh policy actions.
+    chunk(hold, key="a")
+    tap(1, 0)
+    chunk(policy, expert_steps=count, at_boundary=(1, 0))
+    chunk(policy, key="c")
+    (second,) = accumulator.drain_episodes()
+    assert len(second) == count + 1
+    np.testing.assert_allclose(second[-1]["actions"], policy[0, 0])
