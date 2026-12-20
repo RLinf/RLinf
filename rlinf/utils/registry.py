@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional, Union
 ClassLoader = Callable[[], type]
 _RegistryEntry = Union[type, ClassLoader, tuple[str, str]]
 
-_LOADED_EXT_CACHE: Optional[tuple[str, Any]] = None
+_LOADED_EXT_CACHE: Optional[tuple[tuple[str, ...], tuple[Any, ...]]] = None
 _MISSING = object()
 
 
@@ -35,25 +35,30 @@ def load_extension_module() -> None:
     zero-lock cache after initial loading completes.
     """
     global _LOADED_EXT_CACHE
-    ext_name = os.environ.get("RLINF_EXT_MODULE", "").strip()
-    if not ext_name:
+    ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+    if not ext_spec:
+        return
+    module_names = tuple(m.strip() for m in ext_spec.split(",") if m.strip())
+    if not module_names:
         return
     cached = _LOADED_EXT_CACHE
     if (
         cached is not None
-        and cached[0] == ext_name
-        and sys.modules.get(ext_name) is cached[1]
+        and cached[0] == module_names
+        and all(
+            sys.modules.get(name) is mod for name, mod in zip(module_names, cached[1])
+        )
     ):
         return
     from rlinf.scheduler.cluster.utils import (
-        _LOADING_EXT_MODULES,
+        _LOADED_EXT_MODULES,
         load_user_extension_module,
     )
 
     load_user_extension_module()
-    mod = sys.modules.get(ext_name)
-    if mod is not None and mod not in _LOADING_EXT_MODULES:
-        _LOADED_EXT_CACHE = (ext_name, mod)
+    loaded_mods = tuple(sys.modules.get(name) for name in module_names)
+    if all(mod is not None and mod in _LOADED_EXT_MODULES for mod in loaded_mods):
+        _LOADED_EXT_CACHE = (module_names, loaded_mods)
 
 
 def load_class_by_path(module_name: str, class_name: str) -> type:

@@ -15,19 +15,21 @@
 # Override of Ray's NPUAcceleratorManager
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/npu.py
 
+import importlib.abc
 import logging
 import os
+import sys
+import threading
 from dataclasses import dataclass
+from functools import cache
 from typing import TYPE_CHECKING, Optional
-
-from ray._private.accelerators.npu import NPUAcceleratorManager
 
 from .accelerator import AcceleratorManager, AcceleratorType, ProfileConfig
 
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from ...collective import CollectiveGroupOptions
+    from ...connection import ConnectionOptions
 
 
 @AcceleratorManager.register_profiling_config(AcceleratorType.NPU)
@@ -118,22 +120,19 @@ def install_npu_sdpa_mask_cast() -> bool:
     return True
 
 
-def install_npu_fused_rotary() -> bool:
-    """Serve HF Llama's rotary embedding from ``npu_rotary_mul`` (3x faster).
+_LLAMA_ROTARY_MODULE_NAME = "transformers.models.llama.modeling_llama"
 
-    Module-level, so every Llama-family model built afterwards picks it up.
-    Idempotent; returns whether the patch is installed.
-    """
-    import torch
 
-    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+def _patch_llama_rotary_module(modeling_llama, torch_npu) -> bool:
+    """Replace ``modeling_llama.apply_rotary_pos_emb`` with the fused NPU op."""
+    original = getattr(modeling_llama, "apply_rotary_pos_emb", None)
+    if original is None:
+        logger.warning(
+            "Skipping NPU fused rotary patch: %s has no apply_rotary_pos_emb.",
+            getattr(modeling_llama, "__name__", _LLAMA_ROTARY_MODULE_NAME),
+        )
         return False
-    try:
-        import torch_npu
-        from transformers.models.llama import modeling_llama
-    except ImportError:
-        return False
-    if getattr(modeling_llama.apply_rotary_pos_emb, "_rlinf_npu_fused", False):
+    if getattr(original, "_rlinf_npu_fused", False):
         return True
 
     def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
@@ -150,6 +149,143 @@ def install_npu_fused_rotary() -> bool:
     return True
 
 
+class _LlamaRotaryPatchLoader(importlib.abc.Loader):
+    """Loader wrapper that applies the NPU fused rotary patch right after exec."""
+
+    def __init__(self, wrapped_loader, torch_npu):
+        self._wrapped_loader = wrapped_loader
+        self._torch_npu = torch_npu
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped_loader, name)
+
+    def create_module(self, spec):
+        create = getattr(self._wrapped_loader, "create_module", None)
+        if create is not None:
+            return create(spec)
+        return None
+
+    def exec_module(self, module):
+        try:
+            self._wrapped_loader.exec_module(module)
+            _patch_llama_rotary_module(module, self._torch_npu)
+        finally:
+            module.__loader__ = self._wrapped_loader
+            spec = getattr(module, "__spec__", None)
+            if spec is not None:
+                spec.loader = self._wrapped_loader
+
+
+class _LlamaRotaryPatchFinder(importlib.abc.MetaPathFinder):
+    """Deferred import hook that patches HF Llama rotary only when imported.
+
+    Installing this hook during worker startup avoids cold-importing the entire
+    ``transformers`` package on every Ray worker (e.g. scheduler, comm, or env
+    workers that never instantiate a Llama-family model). Kept on ``sys.meta_path``
+    so ``importlib.reload`` re-applies the patch as well.
+    """
+
+    def __init__(self, torch_npu):
+        self._torch_npu = torch_npu
+        self._local = threading.local()
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname != _LLAMA_ROTARY_MODULE_NAME or getattr(
+            self._local, "in_progress", False
+        ):
+            return None
+        self._local.in_progress = True
+        try:
+            meta_path = list(sys.meta_path)
+            try:
+                start = meta_path.index(self) + 1
+            except ValueError:
+                start = 0
+            for finder in meta_path[start:]:
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is None:
+                    continue
+                spec = find_spec(fullname, path, target)
+                if (
+                    spec is not None
+                    and spec.loader is not None
+                    and hasattr(spec.loader, "exec_module")
+                ):
+                    spec.loader = _LlamaRotaryPatchLoader(spec.loader, self._torch_npu)
+                    return spec
+            return None
+        finally:
+            self._local.in_progress = False
+
+
+def install_npu_fused_rotary() -> bool:
+    """Serve HF Llama's rotary embedding from ``npu_rotary_mul`` (3x faster).
+
+    Module-level, so every Llama-family model built afterwards picks it up.
+    Idempotent; returns whether the patch is installed.
+    """
+    import torch
+
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        return False
+    try:
+        import torch_npu
+        from transformers.models.llama import modeling_llama
+    except ImportError:
+        return False
+    return _patch_llama_rotary_module(modeling_llama, torch_npu)
+
+
+def install_npu_fused_rotary_lazy() -> bool:
+    """Install the NPU fused rotary patch immediately if loaded, or lazily on import.
+
+    Avoids eagerly importing ``transformers`` on workers that never use HF Llama
+    models while guaranteeing that any subsequent import of
+    ``transformers.models.llama.modeling_llama`` receives the fused rotary patch.
+    """
+    import torch
+
+    if not (hasattr(torch, "npu") and torch.npu.is_available()):
+        return False
+    try:
+        import torch_npu
+    except ImportError:
+        return False
+
+    existing = sys.modules.get(_LLAMA_ROTARY_MODULE_NAME)
+    if existing is not None:
+        return _patch_llama_rotary_module(existing, torch_npu)
+
+    if any(isinstance(finder, _LlamaRotaryPatchFinder) for finder in sys.meta_path):
+        return True
+
+    sys.meta_path.insert(0, _LlamaRotaryPatchFinder(torch_npu))
+    return True
+
+
+@cache
+def _probe_npu_tensor_ipc() -> bool:
+    """Return whether the active torch_npu + CANN runtime exports native NPU IPC handles."""
+    try:
+        import torch
+        import torch.multiprocessing.reductions as mp_reductions
+        import torch_npu  # noqa: F401
+    except ImportError:
+        return False
+    if not hasattr(torch.UntypedStorage, "_share_npu_"):
+        return False
+    if not torch.npu.is_available():
+        return False
+    try:
+        probe = torch.empty((1,), dtype=torch.uint8, device="npu")
+        rebuild_fn, _ = mp_reductions.reduce_tensor(probe)
+        # Native NPU IPC returns a handle rebuilder (e.g. rebuild_npu_tensor);
+        # torch._utils.* rebuilders fall back to pickling the full tensor bytes.
+        return getattr(rebuild_fn, "__module__", "") != "torch._utils"
+    except Exception:
+        return False
+
+
 @AcceleratorManager.register_manager(AcceleratorType.NPU)
 class AscendNPUManager(AcceleratorManager):
     """Utility Class for Ascend NPU."""
@@ -157,7 +293,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_num_devices():
         """Get the number of Ascend NPU devices on the node."""
-        return NPUAcceleratorManager.get_current_node_num_accelerators()
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
+
+            return NPUAcceleratorManager.get_current_node_num_accelerators()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return 0
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.device_count()
+            return 0
 
     @staticmethod
     def get_accelerator_type():
@@ -167,7 +315,19 @@ class AscendNPUManager(AcceleratorManager):
     @staticmethod
     def get_accelerator_model():
         """Get the model of the Ascend NPU."""
-        return NPUAcceleratorManager.get_current_node_accelerator_type()
+        try:
+            from ray._private.accelerators.npu import NPUAcceleratorManager
+
+            return NPUAcceleratorManager.get_current_node_accelerator_type()
+        except ImportError:
+            try:
+                import torch
+                import torch_npu  # noqa: F401
+            except ImportError:
+                return None
+            if hasattr(torch, "npu") and torch.npu.is_available():
+                return torch.npu.get_device_name(0)
+            return None
 
     @staticmethod
     def get_accelerator_env_var(visible_accelerators: list[str]) -> dict[str, str]:
@@ -211,6 +371,11 @@ class AscendNPUManager(AcceleratorManager):
         return "hccl"
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether native NPU tensor IPC handles are supported."""
+        return _probe_npu_tensor_ipc()
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 
@@ -227,7 +392,7 @@ class AscendNPUManager(AcceleratorManager):
 
         # torch.cuda.ipc_collect() exists for inter-process CUDA tensor cleanup;
         # torch_npu doesn't expose it (NPU has no equivalent IPC mechanism).
-        # Scheduler call sites (collective_group, utils.utils) invoke
+        # Scheduler call sites (AccelPlane, utils.utils) invoke
         # `Worker.torch_platform.ipc_collect()` unconditionally, so attach a
         # no-op when missing instead of guarding every call site.
         if not hasattr(torch.npu, "ipc_collect"):
@@ -241,11 +406,11 @@ class AscendNPUManager(AcceleratorManager):
 
     @staticmethod
     def setup_worker_torch() -> None:
-        """Install the fused-kernel SDPA and rotary-embedding routes."""
+        """Install the fused-kernel SDPA and lazy rotary-embedding routes."""
         install_npu_sdpa_mask_cast()
-        install_npu_fused_rotary()
+        install_npu_fused_rotary_lazy()
 
     @staticmethod
-    def get_accel_pg_options(options: Optional["CollectiveGroupOptions"]):
+    def get_accel_pg_options(options: Optional["ConnectionOptions"]):
         """Get the accelerator CCL process group options."""
         return None

@@ -47,7 +47,7 @@ RL-fine-tune π₀ / π₀.₅ on LIBERO, ManiSkill, MetaWorld, and CALVIN with 
 
       NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <pi0-hardware>` (π₀ / π₀.₅, LIBERO · ManiSkill)
 
-| **You'll do:** install → download an SFT checkpoint → pick a config → launch ``run_embodiment.sh`` → watch ``env/success_once``.
+| **You'll do:** install → download an SFT checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a π₀ / π₀.₅ SFT checkpoint (steps below).
 
 Tasks
@@ -119,7 +119,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -190,7 +191,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_spatial_ppo_openpi
+         rlinf train libero_spatial_ppo_openpi
 
       Pass ``libero_spatial_ppo_openpi_quickstart`` on smaller GPU setups. For standalone evaluation, see :doc:`evaluation <../../evaluations/index>`.
 
@@ -202,7 +203,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -267,7 +269,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       For standalone evaluation, see :doc:`evaluation <../../evaluations/index>` (or :doc:`RTC <../../guides/rtc>` for π₀.₅ inference latency hiding).
 
@@ -284,7 +286,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env libero && source .venv/bin/activate
 
       **2. Download**
 
@@ -304,7 +307,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on AMD ROCm**
 
@@ -312,7 +315,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform amd --rocm 6.4 embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -322,7 +326,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: Huawei Ascend CANN
       :sync: ascend
@@ -337,7 +341,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env libero && source .venv/bin/activate
 
       .. include:: _ascend_torch.rst
 
@@ -359,7 +364,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on Huawei Ascend CANN**
 
@@ -367,7 +372,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform ascend embodied --model openpi --env maniskill_libero && source .venv/bin/activate
 
       Configure CPU simulation:
 
@@ -377,7 +383,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
    .. tab-item:: Moore Threads MUSA
       :sync: musa
@@ -392,7 +398,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash requirements/install.sh --platform musa embodied --model openpi --env libero && source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install --platform musa embodied --model openpi --env libero && source .venv/bin/activate
 
       If a Transformers model path requests ``attn_implementation: flash_attention_2`` and Transformers cannot detect the vendor package, select ``sdpa`` instead.
 
@@ -414,7 +421,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh libero_10_ppo_openpi_pi05
+         rlinf train libero_10_ppo_openpi_pi05
 
       **ManiSkill on Moore Threads MUSA**
 
@@ -434,7 +441,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh maniskill_ppo_openpi_pi05
+         rlinf train maniskill_ppo_openpi_pi05
 
 .. dropdown:: Advanced configuration (optional)
 
@@ -474,6 +481,57 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    **Alternative evaluation script**
 
    For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
+
+.. _openpi-rollout-precision:
+
+.. dropdown:: Align rollout and actor FSDP mixed precision (optional)
+
+   Training OpenPI with FP32 master weights and BF16 compute under ``hybrid_engines/openpi_fsdp`` keeps optimizer updates stable while lowering compute cost (see :doc:`../../extending/new_model_fsdp`). Without alignment, the unsharded Hugging Face rollout model stays in uniform FP32 and either hits a BF16/FP32 dtype mismatch during forward or drifts numerically from the actor. Enable ``rollout.match_actor_precision: true`` so rollout mirrors each actor FSDP1 wrapper's parameter, buffer, and input dtypes before weight sync (see :doc:`../../extending/weight_syncer`).
+
+   Prerequisites:
+
+   - Training only (unsupported when ``runner.only_eval=True`` or ``runner.task_type=embodied_eval``).
+   - Match rollout and actor model storage precision (``fp32`` below).
+   - Keep ``actor.fsdp_config.amp_autocast.enabled``, ``actor.fsdp_config.mixed_precision.cast_forward_inputs``, and ``actor.fsdp_config.mixed_precision.cast_root_forward_inputs`` disabled (already ``false`` in ``hybrid_engines/openpi_fsdp``).
+   - For bucket weight sync, keep ``weight_syncer.bucket.bucket_dtype`` set to ``null`` or ``fp32``.
+
+   In configs that inherit ``base/embodied_rl``, add ``hybrid_engines/openpi_fsdp@actor.fsdp_config`` right after it. In standalone configs that list ``hybrid_engines/fsdp@actor.fsdp_config`` directly (such as ``libero_10_grpo_openpi_pi05.yaml``), replace that line in place so it stays before ``_self_`` and any Hydra override entries:
+
+   .. code-block:: yaml
+
+      defaults:
+        # ...
+        - hybrid_engines/openpi_fsdp@actor.fsdp_config
+        - _self_  # keep if present; place openpi_fsdp before _self_ and override entries
+
+      rollout:
+        match_actor_precision: true
+        model:
+          precision: fp32
+
+      actor:
+        model:
+          precision: fp32
+          openpi:
+            embed_dtype: bf16
+        fsdp_config:
+          use_orig_params: true
+          mixed_precision:
+            param_dtype: bf16
+            reduce_dtype: fp32
+            buffer_dtype: fp32
+          wrappers:
+            state_projection:        # π₀ only
+              module_names: [state_proj]
+            value_head:              # PPO only
+              module_names: [value_head]
+          mixed_precision_rules:
+            state_projection: fp32   # π₀ only
+            value_head: fp32         # PPO only
+
+   ``actor.model.openpi.embed_dtype: bf16`` keeps backbone activations in BF16 while master weights stay in FP32. ``hybrid_engines/openpi_fsdp`` already defines the ``fp32`` policy and base wrapper rules (projections, norms, and vision embeddings).
+
+   For π₀.₅, remove both ``state_projection`` entries; when ``add_value_head`` is disabled (such as GRPO), remove both ``value_head`` entries. Omit empty ``wrappers`` and ``mixed_precision_rules`` blocks if neither applies.
 
 Visualization and Results
 -------------------------

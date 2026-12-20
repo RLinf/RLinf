@@ -35,10 +35,12 @@ Fine-tune official OpenPI π₀ / π₀.₅ base weights in FP32 with BF16 compu
    .. grid-item-card:: Hardware
       :text-align: center
 
-      1+ GPUs (80 GB recommended; 48 GB with ``gradient_checkpointing``)
+      NVIDIA CUDA · 1+ GPUs (80 GB recommended; 48 GB with ``gradient_checkpointing``) · :ref:`Iluvatar CoreX <sft-openpi-hardware>`
 
-| **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``run_vla_sft.sh`` → evaluate directly.
+| **You'll do:** install → download LeRobot v2.0/v2.1 dataset & compute ``norm_stats.json`` → convert official JAX base weights to FP32 → launch ``rlinf train`` → evaluate directly.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · ``gsutil`` (or ``gcloud``) for downloading official JAX checkpoints · a LeRobot v2.0 / v2.1 dataset (JSONL metadata + ``data/``; LeRobot v3.0 Parquet metadata is not supported directly).
+
+.. _sft-openpi-hardware:
 
 Setup and Run
 -------------
@@ -71,6 +73,10 @@ Reference SFT configs under ``examples/sft/config/``:
      - ``robotwin_adjust_bottle_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_aloha_robotwin``
+   * - RoboTwin π₀.₅
+     - ``robotwin_adjust_bottle_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_aloha_robotwin``
    * - Real-world Franka π₀
      - ``realworld_bin_relocation_sft_openpi.yaml``
      - ``model/pi0``
@@ -94,7 +100,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. Download dataset and compute normalization stats**
@@ -139,13 +146,13 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          # π₀.₅ (FP32 master weights, openpi_cosine, EMA=0.999 enabled by default)
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
+         rlinf train libero_sft_openpi_pi05 \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
          # π₀
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi \
+         rlinf train libero_sft_openpi \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
@@ -157,7 +164,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior
          source .venv/bin/activate
 
       **2. Download dataset and prepare FP32 base weights**
@@ -176,7 +184,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
+         rlinf train behavior_sft_openpi_pi05 \
            data.train_data_paths="${BEHAVIOR_DATA_DIR}" \
            data.behavior_dataset_root="${BEHAVIOR_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
@@ -192,7 +200,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin
          source .venv/bin/activate
 
       **2. Download dataset**
@@ -210,11 +219,67 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
+         rlinf train robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
            actor.model.model_path=./pi0_base_openpi
 
       Update the task folder in ``actor.model.openpi_data.norm_stats_path`` when switching RoboTwin tasks.
+
+   .. tab-item:: Iluvatar CoreX
+      :sync: iluvatar
+
+      OpenPI SFT is verified on one node of eight Iluvatar BI-V150 GPUs for π₀.₅ on RoboTwin ``adjust_bottle``. ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` places that run on GPUs ``0-7``. Other RoboTwin tasks, π₀, and RL are untested on this hardware.
+
+      **1. Install**
+
+      Use a CoreX host or container that already includes Iluvatar CoreX PyTorch. ``--platform iluvatar`` keeps that build.
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin --platform iluvatar
+         source .venv/bin/activate
+
+      **2. Download the dataset and compute normalization stats**
+
+      Compute normalization stats with ``pi05_aloha_robotwin``, the same ``config_name`` this run trains with:
+
+      .. code-block:: bash
+
+         hf download RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data \
+           --repo-type dataset --local-dir ./robotwin-adjust-bottle-data
+         ROBOTWIN_DATA_DIR="$(realpath ./robotwin-adjust-bottle-data)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_aloha_robotwin \
+           --repo-id "${ROBOTWIN_DATA_DIR}"
+
+      **3. Convert π₀.₅ weights**
+
+      Download ``pi05_base`` and convert it with ``--action-horizon 50``:
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+           --input-model ./checkpoints/jax/pi05_base \
+           --input-norm-stats "${ROBOTWIN_DATA_DIR}/norm_stats.json" \
+           --output-model ./pi05_base_openpi \
+           --output-norm-stats ./pi05_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json \
+           --action-dim 32 \
+           --action-horizon 50 \
+           --max-token-len 200
+
+      **4. Launch**
+
+      If fewer than 8 GPUs are available, override ``cluster.component_placement`` and keep ``global_batch_size`` divisible by ``micro_batch_size × GPUs``:
+
+      .. code-block:: bash
+
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05 \
+           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
+           actor.model.model_path=./pi05_base_openpi
 
    .. tab-item:: Custom LeRobot Dataset
       :sync: custom-lerobot
@@ -224,7 +289,8 @@ Reference SFT configs under ``examples/sft/config/``:
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. Register data config and compute normalization stats**
@@ -242,7 +308,7 @@ Reference SFT configs under ``examples/sft/config/``:
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh custom_sft_openpi \
+         rlinf train custom_sft_openpi \
            data.train_data_paths="${CUSTOM_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
@@ -308,11 +374,11 @@ Visualization and Results
 
 - **Monitor training**: Run ``tensorboard --logdir ./logs --port 6006`` to track ``train/loss``, ``train/grad_norm``, and ``train/learning_rate`` (see :doc:`Training metrics <../../reference/metrics>`).
 - **Evaluate SFT checkpoints directly**: OpenPI evaluation loads ``./logs/<timestamp>-<config>/<experiment_name>/checkpoints/global_step_<N>`` directly (resolving ``full_weights.pt``, i.e. EMA weights when enabled) without converting to ``model.safetensors``.
-- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False`). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
+- **Match training metadata**: Keep ``openpi.task: eval`` and match ``config_name``, action chunk length, and ``discrete_state_input`` to training (for example, LIBERO π₀.₅ SFT trains with ``discrete_state_input: False``). Pass normalization stats with ``++rollout.model.openpi_data.norm_stats_path=...`` so Hydra accepts the override even when the eval YAML omits the block:
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./logs/<timestamp>-libero_sft_openpi_pi05/<experiment_name>/checkpoints/global_step_30000 \
      ++rollout.model.openpi.discrete_state_input=False \
      ++rollout.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
@@ -333,11 +399,13 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - Real-world Franka
       * - ``pi05_dualarx5_tcp_rot6d``
         - Real-world Dual ARX X5
+      * - ``pi05_ur5e``
+        - Real-world UR5e
       * - ``pi05_yam_joint``
         - Real-world Dual YAM
       * - ``pi05_so101_joint``
         - Real-world SO-101
-      * - ``pi0_aloha_robotwin``
+      * - ``pi0_aloha_robotwin`` · ``pi05_aloha_robotwin``
         - RoboTwin (ALOHA)
       * - ``pi05_behavior``
         - BEHAVIOR-1K (streaming loader)
@@ -349,3 +417,5 @@ To export a standalone OpenPI deployment directory, inspect ``python -m rlinf.ut
         - CALVIN
       * - ``pi05_dexjoco``
         - DexJoCo WaterPlant
+      * - ``pi0_custom``
+        - Custom LeRobot
