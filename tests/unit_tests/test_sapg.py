@@ -388,6 +388,18 @@ def test_sapg_entropy_and_bounds_use_rollout_loss_weights():
     torch.testing.assert_close(loss, torch.tensor(expected))
 
 
+@pytest.fixture
+def sapg_train_cfg():
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+
+    config = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    cfg = OmegaConf.load(config / "isaaclab_allegro_sapg_mlp.yaml")
+    cfg.actor.model = OmegaConf.load(config / "model/sapg_mlp_policy.yaml")
+    return cfg
+
+
 @pytest.mark.parametrize(
     ("key", "value", "message"),
     [
@@ -398,24 +410,38 @@ def test_sapg_entropy_and_bounds_use_rollout_loss_weights():
         ("actor.model.sapg.embedding_end", 50.0, "distinct exploration codes"),
     ],
 )
-def test_sapg_rejects_configs_that_change_the_algorithm(key, value, message):
-    from pathlib import Path
-
+def test_sapg_rejects_configs_that_change_the_algorithm(
+    sapg_train_cfg, key, value, message
+):
     from omegaconf import OmegaConf
 
     from rlinf.config import _validate_sapg_train_cfg
 
-    root = Path(__file__).resolve().parents[2]
-    cfg = OmegaConf.load(
-        root / "examples/embodiment/config/isaaclab_allegro_sapg_mlp.yaml"
-    )
-    cfg.actor.model = OmegaConf.load(
-        root / "examples/embodiment/config/model/sapg_mlp_policy.yaml"
-    )
+    cfg = sapg_train_cfg
     OmegaConf.update(cfg, key, value)
     # Invalid algorithm settings must fail before hardware placement is needed.
     with pytest.raises(ValueError, match=message):
         _validate_sapg_train_cfg(cfg, cfg.actor.model, None)
+
+
+def test_sapg_checks_terminal_batches_without_aggregation(sapg_train_cfg):
+    from types import SimpleNamespace
+
+    from rlinf.config import _validate_sapg_train_cfg
+
+    cfg = sapg_train_cfg
+    cfg.actor.model.sapg.off_policy_ratio = 0
+    cfg.actor.global_batch_size = 12
+    cfg.actor.micro_batch_size = 4
+    placement = SimpleNamespace(
+        get_world_size={"actor": 1, "rollout": 1, "env": 2}.__getitem__
+    )
+    # The rollout batch fits six blocks, but each final input has only nine rows.
+    cfg.env.train.total_num_envs = 18
+    with pytest.raises(ValueError, match="6 blocks across 2 routing partitions"):
+        _validate_sapg_train_cfg(cfg, cfg.actor.model, placement)
+    cfg.env.train.total_num_envs = 24
+    _validate_sapg_train_cfg(cfg, cfg.actor.model, placement)
 
 
 @pytest.mark.parametrize("horizon", [16, 300, 600])

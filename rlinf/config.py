@@ -2136,13 +2136,12 @@ def _validate_sapg_train_cfg(
     rollout_partitions = (
         cfg.rollout.pipeline_stage_num * component_placement.get_world_size("rollout")
     )
-    partitions = (
-        math.lcm(
-            rollout_partitions, geometry.source_count * geometry.shards_per_source(0)
-        )
-        if off_blocks
-        else rollout_partitions
-    )
+    # Terminal value inference can run separately for each environment source,
+    # even when the rollout policy batches several sources for action sampling.
+    source_partitions = geometry.source_count
+    if off_blocks:
+        source_partitions *= geometry.shards_per_source(0)
+    partitions = math.lcm(rollout_partitions, source_partitions)
     env_count = cfg.env.train.total_num_envs
     if env_count % (num_blocks * partitions):
         raise ValueError(
