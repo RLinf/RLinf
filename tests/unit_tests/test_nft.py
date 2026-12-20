@@ -560,3 +560,88 @@ def test_init_nft_ema_state_normalizes_wrapper_prefixes_on_both_sides():
         use_fp32=True,
     )
     assert ema_unwrapped["omni.net.w"].dtype == torch.float32
+
+
+def test_flux3_nft_action_shapes_masks_and_gradients():
+    generator = torch.Generator().manual_seed(91)
+    batch_size, chunk_size, action_dim = 2, 3, 2
+    num_steps = 4
+    x0 = torch.randn(
+        batch_size,
+        chunk_size,
+        action_dim,
+        generator=generator,
+        dtype=torch.float64,
+    )
+    joint_x0 = torch.cat(
+        [
+            torch.randn(batch_size, 5, generator=generator, dtype=torch.float64),
+            x0.reshape(batch_size, -1),
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(
+        joint_x0[:, 5:].reshape(batch_size, chunk_size, action_dim), x0
+    )
+
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(19)
+        xcur, step_indices = resample_nft_inputs(x0, num_steps=num_steps)
+    schedule, timesteps = build_nft_schedule(
+        step_indices,
+        xcur.device,
+        xcur.dtype,
+        num_steps=num_steps,
+        ndim=xcur.ndim,
+    )
+    torch.testing.assert_close(
+        schedule,
+        torch.tensor([1.0, 0.75, 0.5, 0.25, 0.0], dtype=torch.float64),
+    )
+    assert timesteps.shape == (batch_size, 1, 1)
+    torch.testing.assert_close(
+        timesteps,
+        schedule[step_indices].reshape(batch_size, 1, 1),
+        rtol=0,
+        atol=1e-12,
+    )
+
+    old_velocity = torch.randn_like(xcur)
+    velocity = torch.randn_like(xcur, requires_grad=True)
+    reference_velocity = velocity.detach().clone().requires_grad_()
+    inputs = {
+        "nft_xcur": xcur,
+        "nft_x0": x0,
+        "nft_v": old_velocity,
+        "nft_step_index": step_indices,
+        "nft_noise_level": torch.full((batch_size,), 0.5, dtype=torch.float64),
+    }
+    advantages = torch.tensor([[1.0], [-0.25]], dtype=torch.float64)
+    mask = torch.tensor([[True, False, True], [False, True, True]], dtype=torch.bool)
+    config = OmegaConf.create(
+        {
+            "adv_type": "grpo",
+            "adv_clip_max": 0.5,
+            "nft_beta": 1.0,
+            "nft_clip_ratio": 0.1,
+            "nft_energy_reduction": "mean",
+            "nft_gather_type": "action_level",
+            "nft_loss_form": "mse",
+            "nft_target_space": "x0",
+            "nft_weight_mode": "constant",
+            "nft_weight_scale": 1.0,
+        }
+    )
+    loss, _ = compute_nft_loss(
+        velocity, inputs, advantages, mask, schedule=schedule, config=config
+    )
+    expected = _reference_nft_loss(
+        reference_velocity, inputs, advantages, mask, config, schedule
+    )
+    torch.testing.assert_close(loss, expected)
+    loss.backward()
+    expected.backward()
+    torch.testing.assert_close(velocity.grad, reference_velocity.grad)
+    assert torch.count_nonzero(velocity.grad[~mask]) == 0
+    assert torch.count_nonzero(velocity.grad[mask]) > 0
+    assert old_velocity.grad is None

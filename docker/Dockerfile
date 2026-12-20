@@ -67,6 +67,7 @@ ENV PYTORCH_DEFAULT_NCHW=1
 ##################################################################################################
 FROM base-image-platform-${PLATFORM} AS base-image-reason
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-maniskill_libero
+FROM base-image-platform-${PLATFORM} AS base-image-embodied-libero-flux3_action
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-behavior-openvlaoft
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-behavior-openpi
 FROM base-image-platform-${PLATFORM} AS base-image-embodied-metaworld
@@ -286,6 +287,16 @@ RUN link_assets
 
 # Set default env
 RUN echo "source ${UV_PATH}/openvla/bin/activate" >> ~/.bashrc
+
+##################################################################################################
+# Embodied: Libero / Flux3 Action
+##################################################################################################
+FROM embodied-common-image AS embodied-libero-flux3_action-image
+
+RUN bash requirements/install.sh ${INSTALL_MIRROR_OPTION} --platform ${RLINF_PLATFORM} embodied --venv flux3_action --model flux3_action --env libero
+
+# Set default env
+RUN echo "source ${UV_PATH}/flux3_action/bin/activate" >> ~/.bashrc
 
 FROM embodied-common-image AS embodied-behavior-openvlaoft-image
 

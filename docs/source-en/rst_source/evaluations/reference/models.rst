@@ -34,6 +34,9 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - Cosmos3
      - ``cosmos3``
      - ``libero_spatial_cosmos3_edge_eval_sglang``, ``libero_spatial_cosmos3_nano_eval_sglang``, ``libero_spatial_cosmos3_nano_eval_hf``
+   * - FLUX 3 Action
+     - ``flux3_action``
+     - ``libero_spatial_flux3_action_eval_hf``
    * - MolmoAct2
      - ``molmoact2``
      - ``libero_spatial_molmoact2_eval``, ``libero_object_molmoact2_eval``, ``libero_goal_molmoact2_eval``, ``libero_10_molmoact2_eval``
@@ -49,6 +52,19 @@ Eval configs compose model presets from ``examples/embodiment/config/model/`` vi
    * - OpenWAM
      - ``openwam``
      - ``libero_spatial_openwam_eval``, ``libero_object_openwam_eval``, ``libero_goal_openwam_eval``, ``libero_10_openwam_eval``
+
+FLUX 3 Action Requirements
+--------------------------
+
+FLUX 3 Action evaluation supports NVIDIA GPUs with Hugging Face rollout. The installer selects Python 3.12 by default and pins ``black-forest-labs/flux-action`` to commit ``9dfd562a51a7d6f47be732bbbdd33260ae3fe786``:
+
+.. code-block:: bash
+
+   rlinf install embodied --model flux3_action --env libero
+
+Set ``rollout.model.model_path`` in ``evaluations/libero/libero_spatial_flux3_action_eval_hf.yaml`` to a native, unquantized ``JointSingleSeq`` policy directory or Hugging Face repo ID. The checkpoint must already match LIBERO's end-effector action semantics and the configured rotation and gripper layout. If the available checkpoint uses DROID or SO-101 joint commands, first fine-tune it on the target embodiment with :doc:`../../extending/new_model_sft`; do not truncate action channels to make the dimensions match.
+
+Model weights and datasets are not distributed with RLinf. The upstream code, weights, and datasets have separate licenses; review each one before downloading or using the assets.
 
 Rollout Backends
 ----------------

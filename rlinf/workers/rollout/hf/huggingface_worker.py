@@ -661,6 +661,7 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.CFG_MODEL,
             SupportedModel.MOLMOACT2,
             SupportedModel.COSMOS3,
+            SupportedModel.FLUX3_ACTION,
             SupportedModel.PSI0,
             SupportedModel.LINGBOTVLAV2,
         ]:

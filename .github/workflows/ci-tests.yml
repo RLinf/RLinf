@@ -131,6 +131,8 @@ jobs:
               - 'requirements/embodied/models/gr00t*.txt'
             docker_fastwam: &docker_fastwam
               - 'requirements/embodied/models/fastwam.txt'
+            docker_flux3_action: &docker_flux3_action
+              - 'requirements/embodied/models/flux3_action.txt'
             docker_ascend: &docker_ascend
               - 'requirements/embodied/models/ascend/**'
             docker_opensora: &docker_opensora
@@ -148,6 +150,7 @@ jobs:
               - *docker_openpi
               - *docker_gr00t
               - *docker_fastwam
+              - *docker_flux3_action
               - *docker_ascend
               - *docker_opensora
               - *docker_wan
@@ -454,6 +457,12 @@ jobs:
               - 'rlinf/models/embodiment/evo1/**'
               - 'requirements/embodied/models/evo1.txt'
               - 'examples/embodiment/config/model/*evo1*'
+            embodied_flux3_action: &embodied_flux3_action
+              - 'rlinf/models/embodiment/flux3_action/**'
+              - 'requirements/embodied/models/flux3_action.txt'
+              - 'examples/embodiment/config/model/flux3_action.yaml'
+              - 'examples/embodiment/config/*flux3_action*.yaml'
+              - 'evaluations/libero/*flux3_action*.yaml'
             embodied_abot: &embodied_abot
               - 'rlinf/models/embodiment/abot_m0/**'
               - 'requirements/embodied/models/abot.txt'
@@ -515,6 +524,7 @@ jobs:
               - *embodied_starvla
               - *embodied_lingbot
               - *embodied_evo1
+              - *embodied_flux3_action
               - *embodied_abot
               - *embodied_molmoact2
               - *embodied_mlp_cnn
@@ -712,6 +722,13 @@ jobs:
               - 'tests/e2e_tests/sft/*cosmos3*'
               - 'tests/e2e_tests/evaluations/libero_spatial_cosmos3_eval_sglang.yaml'
               - 'evaluations/libero/*cosmos3*'
+            sft_flux3_action: &sft_flux3_action
+              - 'rlinf/models/embodiment/flux3_action/**'
+              - 'rlinf/data/datasets/flux3_action/**'
+              - 'requirements/embodied/models/flux3_action.txt'
+              - 'examples/embodiment/config/model/flux3_action.yaml'
+              - 'examples/sft/config/*flux3_action*'
+              - 'evaluations/libero/*flux3_action*'
             sft_dreamzero: &sft_dreamzero
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/data/datasets/dreamzero/**'
@@ -755,6 +772,7 @@ jobs:
               - *sft_openwam
               - *sft_fastwam
               - *sft_cosmos3
+              - *sft_flux3_action
               - *sft_dreamzero
               - *sft_openpi
               - *sft_vlm
@@ -848,6 +866,7 @@ jobs:
               - 'rlinf/models/embodiment/prefix_features.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/cosmos3/**'
+              - 'rlinf/models/embodiment/flux3_action/**'
               - 'rlinf/models/embodiment/sglang_adapter.py'
               - 'rlinf/models/embodiment/dreamzero/**'
               - 'rlinf/models/embodiment/openpi/**'
@@ -872,6 +891,10 @@ jobs:
               - 'examples/embodiment/config/supermimic*.yaml'
               - 'evaluations/supermimic/*.yaml'
               - 'examples/embodiment/config/*cosmos3*.yaml'
+              - 'examples/embodiment/config/model/flux3_action.yaml'
+              - 'examples/embodiment/config/*flux3_action*.yaml'
+              - 'examples/sft/config/*flux3_action*.yaml'
+              - 'evaluations/libero/*flux3_action*.yaml'
               - 'examples/embodiment/config/libero_object_0_art_openpi.yaml'
               - 'examples/embodiment/config/libero_object_0_art_cluster_openpi.yaml'
               - 'examples/embodiment/config/libero_spatial_0_art_openpi.yaml'
@@ -1057,6 +1080,7 @@ jobs:
           DOCKER_OPENPI: ${{ steps.filter.outputs.docker_openpi }}
           DOCKER_GR00T: ${{ steps.filter.outputs.docker_gr00t }}
           DOCKER_FASTWAM: ${{ steps.filter.outputs.docker_fastwam }}
+          DOCKER_FLUX3_ACTION: ${{ steps.filter.outputs.docker_flux3_action }}
           DOCKER_ASCEND: ${{ steps.filter.outputs.docker_ascend }}
           DOCKER_OPENSORA: ${{ steps.filter.outputs.docker_opensora }}
           DOCKER_WAN: ${{ steps.filter.outputs.docker_wan }}
@@ -1090,6 +1114,7 @@ jobs:
           SFT_OPENWAM: ${{ steps.filter.outputs.sft_openwam }}
           SFT_FASTWAM: ${{ steps.filter.outputs.sft_fastwam }}
           SFT_COSMOS3: ${{ steps.filter.outputs.sft_cosmos3 }}
+          SFT_FLUX3_ACTION: ${{ steps.filter.outputs.sft_flux3_action }}
           SFT_DREAMZERO: ${{ steps.filter.outputs.sft_dreamzero }}
           SFT_OPENPI: ${{ steps.filter.outputs.sft_openpi }}
           SFT_VLM: ${{ steps.filter.outputs.sft_vlm }}
@@ -1128,6 +1153,7 @@ jobs:
           EMBODIED_STARVLA: ${{ steps.filter.outputs.embodied_starvla }}
           EMBODIED_LINGBOT: ${{ steps.filter.outputs.embodied_lingbot }}
           EMBODIED_EVO1: ${{ steps.filter.outputs.embodied_evo1 }}
+          EMBODIED_FLUX3_ACTION: ${{ steps.filter.outputs.embodied_flux3_action }}
           EMBODIED_ABOT: ${{ steps.filter.outputs.embodied_abot }}
           EMBODIED_MOLMOACT2: ${{ steps.filter.outputs.embodied_molmoact2 }}
           EMBODIED_MLP_CNN: ${{ steps.filter.outputs.embodied_mlp_cnn }}
@@ -1175,6 +1201,7 @@ jobs:
                   "openpi": flag("DOCKER_OPENPI"),
                   "gr00t": flag("DOCKER_GR00T"),
                   "fastwam": flag("DOCKER_FASTWAM"),
+                  "flux3_action": flag("DOCKER_FLUX3_ACTION"),
                   "ascend": flag("DOCKER_ASCEND"),
                   "opensora": flag("DOCKER_OPENSORA"),
                   "wan": flag("DOCKER_WAN"),
@@ -1211,6 +1238,7 @@ jobs:
                   "openwam": flag("SFT_OPENWAM"),
                   "fastwam": flag("SFT_FASTWAM"),
                   "cosmos3": flag("SFT_COSMOS3"),
+                  "flux3_action": flag("SFT_FLUX3_ACTION"),
                   "dreamzero": flag("SFT_DREAMZERO"),
                   "openpi": flag("SFT_OPENPI"),
                   "vlm": flag("SFT_VLM"),
@@ -1250,6 +1278,7 @@ jobs:
                   "starvla": flag("EMBODIED_STARVLA"),
                   "lingbot": flag("EMBODIED_LINGBOT"),
                   "evo1": flag("EMBODIED_EVO1"),
+                  "flux3_action": flag("EMBODIED_FLUX3_ACTION"),
                   "abot": flag("EMBODIED_ABOT"),
                   "molmoact2": flag("EMBODIED_MOLMOACT2"),
                   "mlp_cnn": flag("EMBODIED_MLP_CNN"),

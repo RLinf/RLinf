@@ -34,6 +34,9 @@
    * - Cosmos3
      - ``cosmos3``
      - ``libero_spatial_cosmos3_edge_eval_sglang``、``libero_spatial_cosmos3_nano_eval_sglang``、``libero_spatial_cosmos3_nano_eval_hf``
+   * - FLUX 3 Action
+     - ``flux3_action``
+     - ``libero_spatial_flux3_action_eval_hf``
    * - MolmoAct2
      - ``molmoact2``
      - ``libero_spatial_molmoact2_eval``、``libero_object_molmoact2_eval``、``libero_goal_molmoact2_eval``、``libero_10_molmoact2_eval``
@@ -49,6 +52,19 @@
    * - OpenWAM
      - ``openwam``
      - ``libero_spatial_openwam_eval``、``libero_object_openwam_eval``、``libero_goal_openwam_eval``、``libero_10_openwam_eval``
+
+FLUX 3 Action 使用要求
+----------------------
+
+FLUX 3 Action 评测支持 NVIDIA GPU 和 Hugging Face 推理后端。安装器默认选择 Python 3.12，并将 ``black-forest-labs/flux-action`` 固定到提交 ``9dfd562a51a7d6f47be732bbbdd33260ae3fe786``：
+
+.. code-block:: bash
+
+   rlinf install embodied --model flux3_action --env libero
+
+将 ``evaluations/libero/libero_spatial_flux3_action_eval_hf.yaml`` 中的 ``rollout.model.model_path`` 设为原生、未量化的 ``JointSingleSeq`` 策略目录或 Hugging Face 仓库 ID。checkpoint 必须已经与 LIBERO 末端执行器动作语义以及配置中的旋转、夹爪格式匹配。如果现有 checkpoint 使用 DROID 或 SO-101 关节动作，先按照 :doc:`../../extending/new_model_sft` 在目标 embodiment 数据上微调，不能靠截断动作通道凑齐维度。
+
+模型权重和数据集不随 RLinf 分发。上游代码、权重和数据集分别适用各自的许可证，下载或使用前需要逐一确认。
 
 推理后端
 --------

@@ -75,6 +75,12 @@ class FSDPVlaSftWorker(FSDPSftWorker):
             )
 
             return build_cosmos3_sft_dataloader(self.cfg, data_paths, eval_dataset)
+        elif model_type == SupportedModel.FLUX3_ACTION:
+            from rlinf.data.datasets.flux3_action import build_flux3_sft_dataloader
+
+            return build_flux3_sft_dataloader(
+                self.cfg, self._world_size, self._rank, data_paths, eval_dataset
+            )
         elif model_type == SupportedModel.OPENWAM:
             from rlinf.data.datasets.openwam import build_openwam_sft_dataloader
 
