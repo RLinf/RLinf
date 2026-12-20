@@ -418,6 +418,21 @@ def test_sapg_rejects_configs_that_change_the_algorithm(key, value, message):
         _validate_sapg_train_cfg(cfg, cfg.actor.model, None)
 
 
+@pytest.mark.parametrize("horizon", [16, 300, 600])
+def test_dex_hand_timeout_matches_configured_horizon(horizon):
+    import math
+
+    from rlinf.envs.sim.isaaclab.tasks.dex_hand import _hand_episode_length_s
+
+    step_dt = 4 * (1 / 120)  # Allegro decimation and physics time step.
+    seconds = _hand_episode_length_s(horizon, step_dt)
+    # Mirror DirectRLEnv.max_episode_length and InHandManipulationEnv._get_dones.
+    max_length = math.ceil(seconds / step_dt)
+    elapsed = torch.arange(1, horizon + 1)
+    timeouts = elapsed >= max_length - 1
+    assert elapsed[timeouts].tolist() == [horizon]
+
+
 @pytest.mark.parametrize("success_count", [0.0, 2.0])
 def test_dex_hand_retains_terminal_states_and_counts_actual_success(
     monkeypatch, success_count

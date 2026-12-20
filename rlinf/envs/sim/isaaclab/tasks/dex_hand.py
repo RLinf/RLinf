@@ -67,6 +67,12 @@ _ISAAC_SIM_PYTHON_SUBDIRS = [
 ]
 
 
+def _hand_episode_length_s(max_episode_steps: int, step_dt: float) -> float:
+    # DirectRLEnv increments the counter before InHandManipulationEnv tests
+    # it against max_episode_length - 1. Keep that timeout aligned with RLinf.
+    return (max_episode_steps + 1) * step_dt
+
+
 class _ExternalResetMixin:
     """Let RLinf retain terminal observations and own environment resets."""
 
@@ -172,10 +178,9 @@ class IsaaclabDexHandEnv(IsaaclabBaseEnv):
                 setattr(isaac_env_cfg.sim.physx, name, int(capacity))
             isaac_env_cfg.seed = self.seed
             isaac_env_cfg.scene.num_envs = self.cfg.init_params.num_envs
-            isaac_env_cfg.episode_length_s = (
-                self.cfg.max_episode_steps
-                * isaac_env_cfg.sim.dt
-                * isaac_env_cfg.decimation
+            isaac_env_cfg.episode_length_s = _hand_episode_length_s(
+                self.cfg.max_episode_steps,
+                isaac_env_cfg.sim.dt * isaac_env_cfg.decimation,
             )
 
             from gymnasium.envs.registration import load_env_creator
