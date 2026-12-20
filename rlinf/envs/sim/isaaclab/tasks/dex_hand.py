@@ -31,6 +31,7 @@ from __future__ import annotations
 import os
 import sys
 from dataclasses import replace
+from pathlib import Path
 
 import gymnasium as gym
 import torch
@@ -71,6 +72,53 @@ def _hand_episode_length_s(max_episode_steps: int, step_dt: float) -> float:
     # DirectRLEnv increments the counter before InHandManipulationEnv tests
     # it against max_episode_length - 1. Keep that timeout aligned with RLinf.
     return (max_episode_steps + 1) * step_dt
+
+
+def _hand_asset_args(asset_root: str | None) -> str:
+    """Set the mirror before Kit extensions import IsaacLab's asset constants."""
+    if not asset_root:
+        return ""
+    # AppLauncher splits kit_args on whitespace. Keep each setting a single token.
+    if "://" in asset_root:
+        root = asset_root.rstrip("/")
+        if any(c.isspace() for c in root):
+            raise ValueError("Use a URL-encoded IsaacLab asset root.")
+    else:
+        path = Path(asset_root).expanduser().resolve()
+        root = path.as_uri() if any(c.isspace() for c in str(path)) else path.as_posix()
+    return (
+        "--/app/settings/persistent=false "
+        f"--/persistent/isaac/asset_root/cloud={root} "
+        f"--/persistent/isaac/asset_root/default={root}"
+    )
+
+
+def _resolve_hand_assets(cfg, asset_root: str, ground_path: str) -> None:
+    """Rebase USD paths already captured by the task registry onto a local mirror."""
+    root = Path(asset_root).expanduser().resolve() / "Isaac"
+    # InHandManipulationEnv constructs its own GroundPlaneCfg inside _setup_scene.
+    # Unlike the other spawners, its path must be set at Kit startup.
+    grid = root / "Environments/Grid/default_environment.usd"
+    if not grid.is_file():
+        raise FileNotFoundError(f"Missing IsaacLab ground plane: {grid}")
+    if ground_path not in (grid.as_posix(), grid.as_uri()):
+        raise RuntimeError(
+            f"IsaacLab resolved the ground plane to {ground_path!r}, expected {grid}."
+        )
+    for spawn in (
+        cfg.robot_cfg.spawn,
+        cfg.object_cfg.spawn,
+        *cfg.goal_object_cfg.markers.values(),
+    ):
+        _, separator, relative = spawn.usd_path.rpartition("/Isaac/")
+        if not separator:
+            raise ValueError(f"Expected an Isaac asset path, got {spawn.usd_path!r}.")
+        local = root / relative
+        if not local.is_file():
+            raise FileNotFoundError(
+                f"Missing IsaacLab asset in the local mirror: {local}"
+            )
+        spawn.usd_path = local.as_posix()
 
 
 class _ExternalResetMixin:
@@ -151,22 +199,30 @@ class IsaaclabDexHandEnv(IsaaclabBaseEnv):
             # namespace, while the parent keeps RLinf's assigned visibility.
             device = f"cuda:{self.worker_info.accelerator_rank}"
             os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-            launcher = AppLauncher(
-                headless=True, enable_cameras=False, multi_gpu=False, device=device
-            )
             asset_root = self.cfg.init_params.get("asset_root")
-            if asset_root:
-                import carb
-
-                carb.settings.get_settings().set(
-                    "/persistent/isaac/asset_root/cloud", asset_root
-                )
+            launcher = AppLauncher(
+                headless=True,
+                enable_cameras=False,
+                multi_gpu=False,
+                device=device,
+                kit_args=_hand_asset_args(asset_root),
+            )
             from isaaclab_tasks.utils import load_cfg_from_registry
 
             task_id = ISAACLAB_TASK_ID_MAP.get(
                 self.isaaclab_env_id, self.isaaclab_env_id
             )
             isaac_env_cfg = load_cfg_from_registry(task_id, "env_cfg_entry_point")
+            if asset_root and "://" not in asset_root:
+                from isaaclab.sim.spawners.from_files import GroundPlaneCfg
+
+                _resolve_hand_assets(
+                    isaac_env_cfg, asset_root, GroundPlaneCfg().usd_path
+                )
+                print(
+                    f"[IsaacLab] Local hand USD: {isaac_env_cfg.robot_cfg.spawn.usd_path}",
+                    flush=True,
+                )
             isaac_env_cfg.sim.device = device
             for name, capacity in self.cfg.init_params.get(
                 "physx_capacities", {}

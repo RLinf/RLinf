@@ -444,6 +444,48 @@ def test_sapg_checks_terminal_batches_without_aggregation(sapg_train_cfg):
     _validate_sapg_train_cfg(cfg, cfg.actor.model, placement)
 
 
+@pytest.mark.parametrize("folder", ["mirror", "local mirror"])
+def test_dex_hand_resolves_cached_asset_paths_before_scene_creation(tmp_path, folder):
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.isaaclab.tasks.dex_hand import (
+        _hand_asset_args,
+        _resolve_hand_assets,
+    )
+
+    root = tmp_path / folder
+    cloud = "https://example.org/Assets/Isaac/5.1/Isaac"
+    hand = "Robots/WonikRobotics/AllegroHand/allegro_hand_instanceable.usd"
+    cube = "Props/Blocks/DexCube/dex_cube_instanceable.usd"
+    grid = "Environments/Grid/default_environment.usd"
+    for relative in (hand, cube, grid):
+        file = root / "Isaac" / relative
+        file.parent.mkdir(parents=True)
+        file.touch()
+
+    assert _hand_asset_args(None) == ""
+    args = dict(option.split("=", 1) for option in _hand_asset_args(str(root)).split())
+    assert args["--/app/settings/persistent"] == "false"
+    mirror = args["--/persistent/isaac/asset_root/cloud"]
+    assert mirror in (root.resolve().as_posix(), root.resolve().as_uri())
+    robot = SimpleNamespace(usd_path=f"{cloud}/{hand}")
+    obj = SimpleNamespace(usd_path=f"{cloud}/{cube}")
+    goal = SimpleNamespace(usd_path=f"{cloud}/{cube}")
+    cfg = SimpleNamespace(
+        robot_cfg=SimpleNamespace(spawn=robot),
+        object_cfg=SimpleNamespace(spawn=obj),
+        goal_object_cfg=SimpleNamespace(markers={"goal": goal}),
+    )
+    with pytest.raises(RuntimeError, match="ground plane"):
+        _resolve_hand_assets(cfg, str(root), f"{cloud}/{grid}")
+    _resolve_hand_assets(cfg, str(root), f"{mirror}/Isaac/{grid}")
+    assert robot.usd_path == (root / "Isaac" / hand).resolve().as_posix()
+    assert obj.usd_path == goal.usd_path == (root / "Isaac" / cube).resolve().as_posix()
+    (root / "Isaac" / cube).unlink()
+    with pytest.raises(FileNotFoundError, match="dex_cube_instanceable.usd"):
+        _resolve_hand_assets(cfg, str(root), f"{mirror}/Isaac/{grid}")
+
+
 @pytest.mark.parametrize("horizon", [16, 300, 600])
 def test_dex_hand_timeout_matches_configured_horizon(horizon):
     import math
