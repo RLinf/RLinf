@@ -77,12 +77,12 @@ class RolloutBuffer:
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
         self._step_finished_groups = 0
+        self._step_scored_groups = 0
         self._step_finished_trajectories = 0
         self._step_raw_reward_sum = 0.0
         self._step_raw_reward_count = 0
-        self._step_all_zero_groups = 0
+        self._step_equal_reward_groups = 0
         self._step_mixed_groups = 0
-        self._step_all_one_groups = 0
         self._step_raw_gen_tokens = 0
         self._step_raw_generate_calls = 0
         self._step_admission_wait: dict[str, float] = {
@@ -287,11 +287,12 @@ class RolloutBuffer:
             return
         self._step_raw_reward_sum += float(sum(scored))
         self._step_raw_reward_count += len(scored)
-        if all(reward == 0.0 for reward in scored):
-            self._step_all_zero_groups += 1
-        elif all(reward == 1.0 for reward in scored):
-            self._step_all_one_groups += 1
-        elif not rewards_all_equal(scored):
+        if len(scored) != len(rewards):
+            return
+        self._step_scored_groups += 1
+        if rewards_all_equal(scored):
+            self._step_equal_reward_groups += 1
+        else:
             self._step_mixed_groups += 1
 
     def record_result(self, result: Any, metadata: GroupMetadata) -> int:
@@ -488,15 +489,12 @@ class RolloutBuffer:
             metrics["raw_rollout_reward_mean"] = (
                 self._step_raw_reward_sum / self._step_raw_reward_count
             )
-        if self._step_finished_groups > 0:
-            metrics["group_all_zero_rate"] = (
-                self._step_all_zero_groups / self._step_finished_groups
+        if self._step_scored_groups > 0:
+            metrics["group_equal_reward_rate"] = (
+                self._step_equal_reward_groups / self._step_scored_groups
             )
             metrics["group_mixed_rate"] = (
-                self._step_mixed_groups / self._step_finished_groups
-            )
-            metrics["group_all_one_rate"] = (
-                self._step_all_one_groups / self._step_finished_groups
+                self._step_mixed_groups / self._step_scored_groups
             )
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
@@ -504,12 +502,12 @@ class RolloutBuffer:
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
         self._step_finished_groups = 0
+        self._step_scored_groups = 0
         self._step_finished_trajectories = 0
         self._step_raw_reward_sum = 0.0
         self._step_raw_reward_count = 0
-        self._step_all_zero_groups = 0
+        self._step_equal_reward_groups = 0
         self._step_mixed_groups = 0
-        self._step_all_one_groups = 0
         self._step_raw_gen_tokens = 0
         self._step_raw_generate_calls = 0
         self._step_admission_wait = {

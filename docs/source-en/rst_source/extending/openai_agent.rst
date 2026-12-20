@@ -33,13 +33,15 @@ Enable the Session Server, select the model family in ``agentloop.agentic_tokeni
    session_server:
      enable: true
    agentloop:
-     agentic_tokenizer: qwen     # glm47 for GLM-4.7; default for no tool parsing
+     agentic_tokenizer: qwen     # qwen35 for Qwen3.5; glm47 for GLM-4.7; default for no tool parsing
    rollout:
      sglang:
-       tool_call_parser: qwen25  # glm47 for GLM-4.7; omit for default
+       tool_call_parser: qwen25  # qwen3_coder for Qwen3.5; glm47 for GLM-4.7; omit for default
 
 - Responses use OpenAI's ``chat.completion`` format, parsing reasoning into ``reasoning_content`` (for models with reasoning markers such as Qwen3 and GLM-4.7) and tool calls into ``tool_calls``.
 - Set ``agentic_tokenizer: default`` for other models to render messages without tool-call parsing. Leaving ``agentloop.agentic_tokenizer`` unset causes chat requests to return HTTP 500.
+- Multimodal chat agents can send base64 ``data:`` URLs in ``image_url`` user message parts (using ``<|vision_start|><|image_pad|><|vision_end|>`` markers in the chat template). Under the default ``session_server.merge_continuous_turns: "auto"``, consecutive turns merge into one training sequence; rewriting or dropping earlier messages starts a separate sequence.
+- For vision-language families beyond Qwen-VL, register a ``(preprocessor_cfg: dict) -> Callable[[bytes], int]`` builder with ``rlinf.utils.multimodal.register_image_token_estimator`` (or through ``RLINF_EXT_MODULE``) to enable pre-flight visual length checks.
 
 2. Drive a Session with AsyncOpenAI
 -----------------------------------
@@ -156,3 +158,7 @@ Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <
         - Any value (unsupported)
       * - ``chat_template_kwargs``
         - Different from configured values
+      * - ``image_url``
+        - ``http`` / ``https`` URLs (use base64 ``data:`` URLs)
+      * - ``messages``
+        - Literal visual special tokens in a multimodal conversation

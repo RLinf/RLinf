@@ -24,12 +24,7 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
-import atexit
 import math
-import os
-import pickle
-import shutil
-import uuid
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -43,7 +38,6 @@ from rlinf.scheduler import (
     PeerCommunicationError,
     register_collector,
 )
-from rlinf.scheduler.channel import ChannelContext
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.utils.logging import get_logger
 
@@ -60,10 +54,8 @@ __all__ = [
     "PayloadPart",
     "PayloadDiscard",
     "GroupPayload",
-    "OffloadedGroupPayload",
     "PayloadCollector",
     "PayloadWriter",
-    "load_group_payload",
     "estimate_payload_bytes",
     "extract_topk_logprobs",
     "routing_key_for",
@@ -90,9 +82,7 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Token ids sent to the engine (full turn prompt in token-ID
-            mode, caller-supplied per-turn delta token ids in TITO multimodal
-            mode, or ``[]`` in text-only multimodal mode).
+        input_ids: Compact token ids sent to the engine for this turn.
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.
@@ -108,8 +98,7 @@ class PayloadPart:
         rewards: Group rewards, on the finalize part only.
         verdicts: Verdicts indexed by traj_index, on the finalize part only:
             kept lengths, continuity flags, the agent's per-turn is_end flags,
-            and each
-            trajectory's slice of the training extra fields.
+            and each trajectory's slice of the training extra fields.
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
@@ -118,15 +107,13 @@ class PayloadPart:
             ``session_server.topk_log_probs > 0``.
         topk_logprobs: Optional per-token top-K logprobs from the sampler
             (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
-        delta_text: Incremental prompt text for this turn when using
-            multimodal or text streaming sessions, else None.
-        image_data: Base64-encoded images introduced on this turn only,
-            else None.
-        output_text: Decoded text returned by the engine for this turn,
-            stored when ``delta_text`` is set.
-        prompt_tokens: Engine-reported prompt token count for this turn, when
-            available. Used on the read side to verify multimodal
-            re-tokenization alignment.
+        prompt_tokens: Engine-reported expanded prompt token count for this
+            turn, when available. Used on the read side to verify multimodal
+            placeholder expansion parity.
+        image_hashes: Ordered SHA-256 hex digests of images referenced by this
+            turn's prompt, else None.
+        new_images: Raw image bytes first seen on this turn within the group,
+            hoisted into :attr:`GroupPayload.image_blobs` by the collector.
     """
 
     group_id: int
@@ -145,9 +132,6 @@ class PayloadPart:
     verify: Optional[dict] = None
     topk_ids: Optional[list[list[int]]] = None
     topk_logprobs: Optional[list[list[float]]] = None
-    delta_text: Optional[str] = None
-    image_data: Optional[list[str]] = None
-    output_text: Optional[str] = None
     prompt_tokens: Optional[int] = None
     image_hashes: Optional[list[str]] = None
     new_images: Optional[dict[str, bytes]] = None
@@ -180,131 +164,20 @@ class GroupPayload:
     image_blobs: Optional[dict[str, bytes]] = None
 
 
-@dataclass
-class OffloadedGroupPayload:
-    """Reference to a :class:`GroupPayload` offloaded to disk above the memory threshold.
-
-    When ``shared`` is True, the consumer loads and unlinks ``path`` directly;
-    when ``shared`` is False, :meth:`PayloadCollector.on_get` materializes and
-    unlinks the file on the channel worker before sending it across nodes.
-    """
-
-    group_id: int
-    path: str
-    nbytes: int
-    shared: bool = True
-
-
-def _unlink_quietly(path: str) -> None:
-    """Remove an offloaded payload file if it still exists."""
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-
-
-def load_group_payload(raw: GroupPayload | OffloadedGroupPayload) -> GroupPayload:
-    """Materialize a fetched payload item, unlinking offloaded files on read.
-
-    Args:
-        raw: Either an in-memory :class:`GroupPayload` or an
-            :class:`OffloadedGroupPayload` pointing to an offloaded file.
-
-    Returns:
-        The deserialized :class:`GroupPayload`.
-    """
-    if isinstance(raw, GroupPayload):
-        return raw
-    if not isinstance(raw, OffloadedGroupPayload):
-        raise TypeError(
-            f"Expected GroupPayload or OffloadedGroupPayload, got {type(raw).__name__}."
-        )
-    try:
-        with open(raw.path, "rb") as handle:
-            payload = pickle.load(handle)
-    finally:
-        _unlink_quietly(raw.path)
-    if not isinstance(payload, GroupPayload):
-        raise TypeError(
-            f"Offloaded payload file {raw.path!r} held {type(payload).__name__}, "
-            "expected GroupPayload."
-        )
-    return payload
-
-
 @register_collector("payload")
 class PayloadCollector(Collector):
-    """Accumulate a group's parts on the payload channel with optional disk offload.
+    """Accumulate a group's parts on the payload channel.
 
     Parts are accumulated per key and held until the finalize part (``last``)
     arrives, at which point the group's parts (and hoisted deduplicated
-    ``image_blobs``) are emitted as one :class:`GroupPayload` (or an
-    :class:`OffloadedGroupPayload` once queued in-memory bytes exceed the
-    configured threshold) and the key's pending state is dropped. A
-    :class:`PayloadDiscard` drops the key's pending state and emits nothing.
+    ``image_blobs``) are emitted as one :class:`GroupPayload` and the key's
+    pending state is dropped. A :class:`PayloadDiscard` drops the key's
+    pending state and emits nothing.
     """
 
-    DEFAULT_OFFLOAD_THRESHOLD_BYTES = 8 * 1024**3
-
     def __init__(self) -> None:
-        """Initialize with no pending groups and disk offload disabled."""
+        """Initialize with no pending groups."""
         self._pending: dict[Any, list[PayloadPart]] = {}
-        self._pending_bytes: dict[Any, int] = {}
-        self._queued_mem_bytes: dict[Any, list[int]] = {}
-        self._total_queued_mem_bytes: int = 0
-        self._run_offload_dir: Optional[str] = None
-        self._offload_threshold_bytes: int = self.DEFAULT_OFFLOAD_THRESHOLD_BYTES
-        self._offload_shared_fs: bool = True
-
-    def setup(self, ctx: ChannelContext) -> None:
-        """Configure optional threshold-based disk offload from ``ctx.options``."""
-        options = ctx.options or {}
-        offload_dir = options.get("payload_offload_dir")
-        threshold = options.get(
-            "payload_offload_threshold_bytes",
-            self.DEFAULT_OFFLOAD_THRESHOLD_BYTES,
-        )
-        self._offload_threshold_bytes = int(threshold)
-        self._offload_shared_fs = bool(options.get("payload_offload_shared_fs", True))
-        if offload_dir:
-            run_id = str(options.get("payload_offload_run_id") or uuid.uuid4().hex[:12])
-            safe_name = str(ctx.name).replace(os.sep, "_")
-            self._run_offload_dir = os.path.join(str(offload_dir), run_id, safe_name)
-            os.makedirs(self._run_offload_dir, exist_ok=True)
-            atexit.register(self._cleanup_offload_dir)
-
-    def _cleanup_offload_dir(self) -> None:
-        """Remove this shard's run-scoped offload directory on process exit."""
-        if self._run_offload_dir is not None:
-            shutil.rmtree(self._run_offload_dir, ignore_errors=True)
-            parent = os.path.dirname(self._run_offload_dir)
-            try:
-                os.rmdir(parent)
-            except OSError:
-                pass
-
-    def _offload_payload(
-        self, group_payload: GroupPayload, nbytes: int
-    ) -> OffloadedGroupPayload:
-        """Atomically write ``group_payload`` to the shard offload directory."""
-        assert self._run_offload_dir is not None
-        os.makedirs(self._run_offload_dir, exist_ok=True)
-        filename = f"group_{group_payload.group_id}_{uuid.uuid4().hex[:8]}.pkl"
-        final_path = os.path.join(self._run_offload_dir, filename)
-        tmp_path = f"{final_path}.tmp"
-        try:
-            with open(tmp_path, "wb") as handle:
-                pickle.dump(group_payload, handle, protocol=pickle.HIGHEST_PROTOCOL)
-            os.replace(tmp_path, final_path)
-        except BaseException:
-            _unlink_quietly(tmp_path)
-            raise
-        return OffloadedGroupPayload(
-            group_id=group_payload.group_id,
-            path=final_path,
-            nbytes=nbytes,
-            shared=self._offload_shared_fs,
-        )
 
     def collect(self, item: Any, key: Any) -> Iterator[tuple[Any, Any]]:
         """Fold one part into its key's state.
@@ -315,8 +188,8 @@ class PayloadCollector(Collector):
             key: The key the item was put under.
 
         Yields:
-            ``(key, GroupPayload | OffloadedGroupPayload)`` when the item
-            finalizes the group; nothing otherwise.
+            ``(key, GroupPayload)`` when the item finalizes the group; nothing
+            otherwise.
 
         Raises:
             TypeError: If the item is neither a PayloadPart nor a
@@ -324,7 +197,6 @@ class PayloadCollector(Collector):
         """
         if isinstance(item, PayloadDiscard):
             self._pending.pop(key, None)
-            self._pending_bytes.pop(key, None)
             return
         if not isinstance(item, PayloadPart):
             raise TypeError(
@@ -333,68 +205,21 @@ class PayloadCollector(Collector):
             )
         parts = self._pending.setdefault(key, [])
         parts.append(item)
-        self._pending_bytes[key] = self._pending_bytes.get(
-            key, 0
-        ) + _estimate_part_bytes(item)
         if item.last:
             del self._pending[key]
-            group_bytes = self._pending_bytes.pop(key, 0)
             image_blobs: dict[str, bytes] = {}
             for part in parts:
                 if part.new_images:
                     image_blobs.update(part.new_images)
                     part.new_images = None
-            group_payload = GroupPayload(
-                group_id=item.group_id,
-                parts=parts,
-                image_blobs=image_blobs or None,
+            yield (
+                key,
+                GroupPayload(
+                    group_id=item.group_id,
+                    parts=parts,
+                    image_blobs=image_blobs or None,
+                ),
             )
-            if (
-                self._run_offload_dir is not None
-                and self._total_queued_mem_bytes + group_bytes
-                > self._offload_threshold_bytes
-            ):
-                yield key, self._offload_payload(group_payload, group_bytes)
-            else:
-                self._queued_mem_bytes.setdefault(key, []).append(group_bytes)
-                self._total_queued_mem_bytes += group_bytes
-                yield key, group_payload
-
-    def on_get(self, item: Any, key: Any) -> Any:
-        """Update in-memory byte accounting and materialize non-shared offloads."""
-        if isinstance(item, GroupPayload):
-            sizes = self._queued_mem_bytes.get(key)
-            if sizes:
-                removed = sizes.pop(0)
-                self._total_queued_mem_bytes = max(
-                    0, self._total_queued_mem_bytes - removed
-                )
-                if not sizes:
-                    del self._queued_mem_bytes[key]
-            return item
-        if isinstance(item, OffloadedGroupPayload) and not item.shared:
-            return load_group_payload(item)
-        return item
-
-    def on_remove_key(self, key: Any, dropped_items: list[Any]) -> None:
-        """Release accounting and unlink any offloaded files dropped with ``key``."""
-        self._pending.pop(key, None)
-        self._pending_bytes.pop(key, None)
-        sizes = self._queued_mem_bytes.pop(key, None)
-        if sizes:
-            self._total_queued_mem_bytes = max(
-                0, self._total_queued_mem_bytes - sum(sizes)
-            )
-        for item in dropped_items:
-            if isinstance(item, OffloadedGroupPayload):
-                _unlink_quietly(item.path)
-
-    def on_clear(self) -> None:
-        """Reset pending and queued byte accounting on full channel clear."""
-        self._pending.clear()
-        self._pending_bytes.clear()
-        self._queued_mem_bytes.clear()
-        self._total_queued_mem_bytes = 0
 
 
 class PayloadWriter:
@@ -736,12 +561,6 @@ def _estimate_part_bytes(part: PayloadPart) -> int:
         nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
     if part.topk_logprobs is not None:
         nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
-    if part.delta_text is not None:
-        nbytes += len(part.delta_text)
-    if part.output_text is not None:
-        nbytes += len(part.output_text)
-    if part.image_data is not None:
-        nbytes += sum(len(img) for img in part.image_data)
     if part.new_images is not None:
         nbytes += sum(len(blob) for blob in part.new_images.values())
     return nbytes + _PART_OVERHEAD_BYTES
@@ -809,11 +628,6 @@ def create_payload_channels(
     num_shards: int = 1,
     producer: Any = None,
     node_rank: Optional[int] = None,
-    *,
-    offload_dir: Optional[str] = None,
-    offload_threshold_bytes: Optional[int] = None,
-    offload_shared_fs: bool = True,
-    offload_run_id: Optional[str] = None,
 ) -> list[Channel]:
     """Create the payload channels that sit beside one session server.
 
@@ -832,26 +646,12 @@ def create_payload_channels(
             resolve the node when ``node_rank`` is None.
         node_rank: Explicit node for the channels; takes precedence over
             ``producer``.
-        offload_dir: Optional root directory for threshold-based disk offload.
-        offload_threshold_bytes: Per-shard in-memory byte threshold above which
-            finished groups are offloaded to ``offload_dir``.
-        offload_shared_fs: When True, pass file references over the channel and
-            let the consumer read and unlink directly; when False, load and
-            unlink on the channel worker during ``on_get``.
-        offload_run_id: Run-scoped subdirectory name under ``offload_dir``.
 
     Returns:
         The channels indexed by shard.
     """
     if num_shards < 1:
         raise ValueError(f"num_shards must be >= 1, got {num_shards}.")
-    hook_options: dict[str, Any] = {}
-    if offload_dir is not None:
-        hook_options["payload_offload_dir"] = offload_dir
-        hook_options["payload_offload_shared_fs"] = offload_shared_fs
-        hook_options["payload_offload_run_id"] = offload_run_id or uuid.uuid4().hex[:12]
-        if offload_threshold_bytes is not None:
-            hook_options["payload_offload_threshold_bytes"] = offload_threshold_bytes
     channels = []
     for shard in range(num_shards):
         shard_name = name if num_shards == 1 else f"{name}_{shard}"
@@ -861,7 +661,6 @@ def create_payload_channels(
                 collector=PayloadCollector,
                 producers=None if producer is None else [producer],
                 node_rank=node_rank,
-                hook_options=hook_options or None,
             )
         )
     return channels

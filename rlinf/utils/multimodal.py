@@ -21,12 +21,16 @@ import inspect
 import io
 import json
 import math
-from collections.abc import MutableMapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
 from omegaconf import DictConfig, OmegaConf
+
+from rlinf.utils.logging import get_logger
+
+logger = get_logger()
 
 
 def load_multimodal_processor(cfg: DictConfig) -> Any:
@@ -168,72 +172,96 @@ def get_visual_special_token_ids_from_config_file(model_path: str) -> list[int]:
     return sorted(token_ids)
 
 
-def image_processor_pixel_policy(image_processor: Any) -> tuple[int, int, int]:
-    """Return ``(factor, min_pixels, max_pixels)`` for patch-merged image processors."""
-    patch_size = int(getattr(image_processor, "patch_size", 14))
-    merge_size = int(getattr(image_processor, "merge_size", 2))
-    factor = patch_size * merge_size
-    size = getattr(image_processor, "size", None) or {}
-    min_pixels = int(
-        size["shortest_edge"]
-        if "shortest_edge" in size
-        else getattr(image_processor, "min_pixels", 56 * 56)
-    )
-    max_pixels = int(
-        size["longest_edge"]
-        if "longest_edge" in size
-        else getattr(image_processor, "max_pixels", 28 * 28 * 1280)
-    )
-    if factor <= 0 or not 0 < min_pixels <= max_pixels:
+ImageTokenEstimator = Callable[[bytes], int]
+ImageTokenEstimatorBuilder = Callable[[dict[str, Any]], ImageTokenEstimator | None]
+IMAGE_TOKEN_ESTIMATOR_REGISTRY: dict[str, ImageTokenEstimatorBuilder] = {}
+
+
+def _int_or_default(value: Any, default: int) -> int:
+    return default if value is None else int(value)
+
+
+def register_image_token_estimator(
+    *processor_types: str,
+) -> Callable[[ImageTokenEstimatorBuilder], ImageTokenEstimatorBuilder]:
+    """Register a visual-token estimator builder for HF processor type names.
+
+    Builders receive a parsed ``preprocessor_config.json`` dict (or
+    ``image_processor.to_dict()``) and return a lightweight
+    ``(image_bytes: bytes) -> int`` callable, or ``None`` if disabled.
+    Out-of-tree VLM families can register via ``RLINF_EXT_MODULE``'s
+    ``register()`` hook without modifying RLinf source files.
+    """
+    if not processor_types or any(
+        not isinstance(name, str) or not name for name in processor_types
+    ):
         raise ValueError(
-            f"Invalid image pixel policy: factor={factor}, min={min_pixels}, max={max_pixels}."
+            "register_image_token_estimator requires one or more non-empty "
+            "processor type names."
         )
-    return factor, min_pixels, max_pixels
+
+    def _decorator(
+        builder: ImageTokenEstimatorBuilder,
+    ) -> ImageTokenEstimatorBuilder:
+        for name in processor_types:
+            IMAGE_TOKEN_ESTIMATOR_REGISTRY[name] = builder
+        return builder
+
+    return _decorator
 
 
-def image_processor_pixel_policy_from_config_file(
-    model_path: str,
-) -> tuple[int, int, int] | None:
-    """Read ``(factor, min_pixels, max_pixels)`` offline from ``preprocessor_config.json``."""
-    cfg_path = _resolve_model_config_file(model_path, "preprocessor_config.json")
-    if cfg_path is None:
+def resolve_image_token_id(processor_or_tokenizer: Any) -> int:
+    """Resolve the single image placeholder token ID from a HF processor or tokenizer."""
+    tokenizer = getattr(processor_or_tokenizer, "tokenizer", processor_or_tokenizer)
+    unk_id = getattr(tokenizer, "unk_token_id", None)
+    for obj in (processor_or_tokenizer, tokenizer):
+        token_id = getattr(obj, "image_token_id", None)
+        if _is_valid_token_id(token_id, unk_id):
+            return token_id
+    convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
+    if callable(convert_fn):
+        candidates: list[str] = []
+        image_token = getattr(processor_or_tokenizer, "image_token", None)
+        if isinstance(image_token, str) and image_token:
+            candidates.append(image_token)
+        candidates.append("<|image_pad|>")
+        for token_str in candidates:
+            token_id = convert_fn(token_str)
+            if _is_valid_token_id(token_id, unk_id):
+                return token_id
+    raise ValueError(
+        "Unable to resolve image_token_id from multimodal processor or tokenizer."
+    )
+
+
+def get_image_placeholder_token_id_from_config_file(model_path: str) -> int | None:
+    """Read ``image_token_id`` offline from ``config.json`` if present."""
+    config_file = _resolve_model_config_file(model_path, "config.json")
+    if config_file is None:
         return None
-    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = json.loads(config_file.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         return None
-    if not any(
-        key in raw
-        for key in ("patch_size", "merge_size", "min_pixels", "max_pixels", "size")
-    ):
-        return None
-    patch_size = int(raw.get("patch_size", 14))
-    merge_size = int(raw.get("merge_size", 2))
-    factor = patch_size * merge_size
-    size = raw.get("size")
-    size_map = size if isinstance(size, dict) else {}
-    min_pixels = int(
-        size_map["shortest_edge"]
-        if "shortest_edge" in size_map
-        else raw.get("min_pixels", 56 * 56)
-    )
-    max_pixels = int(
-        size_map["longest_edge"]
-        if "longest_edge" in size_map
-        else raw.get("max_pixels", 28 * 28 * 1280)
-    )
-    if factor <= 0 or not 0 < min_pixels <= max_pixels:
-        return None
-    return factor, min_pixels, max_pixels
+    sources = [raw]
+    for subkey in ("vision_config", "text_config"):
+        sub = raw.get(subkey)
+        if isinstance(sub, dict):
+            sources.append(sub)
+    for source in sources:
+        val = source.get("image_token_id")
+        if _is_valid_token_id(val):
+            return val
+    return None
 
 
-def estimate_image_visual_tokens(
+def _estimate_qwen_vl_image_tokens(
     image_bytes: bytes,
     *,
     factor: int,
     min_pixels: int,
     max_pixels: int,
 ) -> int:
-    """Compute merged visual token count from an image header and pixel policy."""
+    """Compute Qwen-VL merged visual token count from an image header."""
     from PIL import Image
 
     with Image.open(io.BytesIO(image_bytes)) as opened:
@@ -253,12 +281,113 @@ def estimate_image_visual_tokens(
     return (h_bar // factor) * (w_bar // factor)
 
 
+@register_image_token_estimator(
+    "Qwen2VLImageProcessor",
+    "Qwen2VLImageProcessorFast",
+    "Qwen2VLImageProcessorPil",
+    "Qwen3VLImageProcessor",
+    "Qwen3VLImageProcessorFast",
+)
+def _build_qwen_vl_image_token_estimator(
+    preprocessor_cfg: dict[str, Any],
+) -> ImageTokenEstimator | None:
+    """Build a Qwen-VL smart-resize visual token estimator from preprocessor config."""
+    patch_size = _int_or_default(preprocessor_cfg.get("patch_size"), 14)
+    merge_size = _int_or_default(preprocessor_cfg.get("merge_size"), 2)
+    factor = patch_size * merge_size
+    size = preprocessor_cfg.get("size")
+    if isinstance(size, Mapping):
+        min_raw = size.get("shortest_edge")
+        max_raw = size.get("longest_edge")
+    else:
+        min_raw = getattr(size, "shortest_edge", None)
+        max_raw = getattr(size, "longest_edge", None)
+    if min_raw is None:
+        min_raw = preprocessor_cfg.get("min_pixels")
+    if max_raw is None:
+        max_raw = preprocessor_cfg.get("max_pixels")
+    min_pixels = _int_or_default(min_raw, 56 * 56)
+    max_pixels = _int_or_default(max_raw, 28 * 28 * 1280)
+    if factor <= 0 or not 0 < min_pixels <= max_pixels:
+        return None
+
+    def _estimate(image_bytes: bytes) -> int:
+        return _estimate_qwen_vl_image_tokens(
+            image_bytes,
+            factor=factor,
+            min_pixels=min_pixels,
+            max_pixels=max_pixels,
+        )
+
+    return _estimate
+
+
+def _preprocessor_config_dict(source: Any) -> tuple[dict[str, Any] | None, str]:
+    """Normalize a checkpoint path, config dict, or HF processor into a config dict."""
+    if isinstance(source, (str, Path)):
+        model_path = str(source)
+        cfg_path = _resolve_model_config_file(model_path, "preprocessor_config.json")
+        if cfg_path is None:
+            return None, model_path
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return (raw if isinstance(raw, dict) else None), model_path
+    if isinstance(source, dict):
+        return source, "<dict>"
+    image_processor = getattr(source, "image_processor", source)
+    to_dict = getattr(image_processor, "to_dict", None)
+    if callable(to_dict):
+        raw = to_dict()
+        if isinstance(raw, dict):
+            raw = dict(raw)
+            raw.setdefault("image_processor_type", type(image_processor).__name__)
+            if image_processor is not source:
+                raw.setdefault("processor_class", type(source).__name__)
+            return raw, type(source).__name__
+    return None, type(source).__name__
+
+
+def build_image_token_estimator(source: Any) -> ImageTokenEstimator | None:
+    """Resolve a registered visual-token estimator from a model path, config dict, or processor.
+
+    Checks ``image_processor_type`` and ``processor_class`` against
+    :data:`IMAGE_TOKEN_ESTIMATOR_REGISTRY`. Returns ``None`` cleanly for text-only
+    checkpoints (no ``preprocessor_config.json``) or unregistered vision processors
+    (logging a warning with registration instructions).
+    """
+    raw, source_label = _preprocessor_config_dict(source)
+    if raw is None:
+        return None
+    proc_type = raw.get("image_processor_type")
+    if isinstance(proc_type, str) and proc_type:
+        builder = IMAGE_TOKEN_ESTIMATOR_REGISTRY.get(proc_type)
+        if builder is not None:
+            return builder(raw)
+    proc_class = raw.get("processor_class")
+    if isinstance(proc_class, str) and proc_class:
+        builder = IMAGE_TOKEN_ESTIMATOR_REGISTRY.get(proc_class)
+        if builder is not None:
+            return builder(raw)
+    unrecognized = proc_type or proc_class
+    if isinstance(unrecognized, str) and unrecognized:
+        logger.warning(
+            "No visual token estimator registered for image processor %r "
+            "(source=%s); pre-flight visual prompt length estimation is "
+            "disabled. Register one with "
+            "rlinf.utils.multimodal.register_image_token_estimator(%r) "
+            "(or via RLINF_EXT_MODULE for out-of-tree models).",
+            unrecognized,
+            source_label,
+            unrecognized,
+        )
+    return None
+
+
 def process_single_image(
     image_bytes: bytes,
     processor: Any,
     *,
     dtype: torch.dtype | None = None,
-    device: str | None = "cpu",
+    device: str | None = None,
     cache: MutableMapping[
         tuple[str, torch.dtype | None, str | None],
         tuple[torch.Tensor, torch.Tensor, int],
@@ -282,14 +411,12 @@ def process_single_image(
     from PIL import Image
 
     image_processor = getattr(processor, "image_processor", processor)
-    _factor, min_pixels, max_pixels = image_processor_pixel_policy(image_processor)
     with Image.open(io.BytesIO(image_bytes)) as opened:
         rgb = opened.convert("RGB")
     try:
         kwargs: dict[str, Any] = {
             "images": [rgb],
             "return_tensors": "pt",
-            "size": {"shortest_edge": min_pixels, "longest_edge": max_pixels},
         }
         preprocess_fn = getattr(image_processor, "preprocess", image_processor)
         params = inspect.signature(preprocess_fn).parameters
@@ -335,16 +462,16 @@ def process_single_image(
 def build_mm_token_type_ids(
     seq_len: int, image_spans: Sequence[Sequence[int]]
 ) -> torch.Tensor:
-    """Build 1D uint8 ``mm_token_type_ids`` (0=text, 1=image) for real spans.
+    """Build 1D int64 ``mm_token_type_ids`` (0=text, 1=image) for real spans.
 
     Args:
         seq_len: Total token sequence length.
         image_spans: Half-open ``[start, end)`` spans of image pad tokens.
 
     Returns:
-        1D ``torch.uint8`` tensor of shape ``(seq_len,)``.
+        1D ``torch.long`` tensor of shape ``(seq_len,)``.
     """
-    token_types = torch.zeros(seq_len, dtype=torch.uint8)
+    token_types = torch.zeros(seq_len, dtype=torch.long)
     for start, end in image_spans:
         if not (0 <= start < end <= seq_len):
             raise ValueError(

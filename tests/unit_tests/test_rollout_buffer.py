@@ -1593,8 +1593,7 @@ def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop()
             assert metrics["finished_trajectories"] == 8
             assert metrics["finished_trajectories_per_hour"] > 0.0
             assert metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
-            assert metrics["group_all_zero_rate"] == pytest.approx(0.25)
-            assert metrics["group_all_one_rate"] == pytest.approx(0.25)
+            assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
             assert metrics["group_mixed_rate"] == pytest.approx(0.5)
             assert metrics["dropped_equal_reward"] == 2
 
@@ -1602,6 +1601,7 @@ def test_prefilter_rollout_metrics_capture_all_groups_before_equal_reward_drop()
             next_metrics = worker.buffer.get_step_metrics()
             assert next_metrics["finished_groups"] == 0
             assert "raw_rollout_reward_mean" not in next_metrics
+            assert "group_equal_reward_rate" not in next_metrics
             assert "group_mixed_rate" not in next_metrics
         finally:
             await worker.stop()
@@ -1624,21 +1624,46 @@ def test_prefilter_rollout_metrics_handle_none_rewards():
             num_generate_calls=2,
         )
     )
+    # Partial-None groups (like [1.0, None]) still contribute valid rewards to
+    # raw_rollout_reward_mean, but are excluded from scored-group rate metrics
+    # so they match rewards_all_equal's full-group semantics.
     buffer.record_completed_group(
         GroupMetadata(
             group_id=1,
             task_name=None,
             earliest_version=0,
             completion_version=0,
-            rewards=[0.0, None, 1.0],
+            rewards=[1.0, None],
             num_gen_tokens=6,
             num_generate_calls=3,
         )
     )
+    # Fully scored continuous-reward groups (equal vs mixed) split 50/50.
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=2,
+            task_name=None,
+            earliest_version=0,
+            completion_version=0,
+            rewards=[2.5, 2.5],
+            num_gen_tokens=4,
+            num_generate_calls=2,
+        )
+    )
+    buffer.record_completed_group(
+        GroupMetadata(
+            group_id=3,
+            task_name=None,
+            earliest_version=0,
+            completion_version=0,
+            rewards=[0.0, 1.0],
+            num_gen_tokens=4,
+            num_generate_calls=2,
+        )
+    )
     metrics = buffer.get_step_metrics()
-    assert metrics["finished_groups"] == 2
-    assert metrics["finished_trajectories"] == 5
-    assert metrics["raw_rollout_reward_mean"] == pytest.approx(0.5)
+    assert metrics["finished_groups"] == 4
+    assert metrics["finished_trajectories"] == 8
+    assert metrics["raw_rollout_reward_mean"] == pytest.approx(1.4)
+    assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
     assert metrics["group_mixed_rate"] == pytest.approx(0.5)
-    assert metrics["group_all_zero_rate"] == pytest.approx(0.0)
-    assert metrics["group_all_one_rate"] == pytest.approx(0.0)

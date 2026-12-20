@@ -33,8 +33,8 @@ from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
 from rlinf.workers.rollout.session_server.media_store import (
-    _sniff_media_type,
     decode_base64_image,
+    sniff_media_type,
 )
 
 
@@ -162,6 +162,11 @@ class ChatCompletions:
         ):
             forbidden.add(video_pad_id)
         return vision_start_id, image_pad_id, vision_end_id, frozenset(forbidden)
+
+    @property
+    def image_placeholder_id(self) -> Optional[int]:
+        """Single image placeholder token ID when present in the vocab."""
+        return self._image_pad_id
 
     def default_stop_token_ids(self) -> list[int]:
         """Return end-of-turn stop token IDs for tokenizer-less serving."""
@@ -743,7 +748,7 @@ def _decode_chat_image_payload(raw_url: Any) -> tuple[bytes, str]:
         if not raw_url:
             raise ValueError("Image payload bytes must be non-empty.")
         raw_bytes = bytes(raw_url)
-        return raw_bytes, _sniff_media_type(raw_bytes)
+        return raw_bytes, sniff_media_type(raw_bytes)
     return decode_base64_image(raw_url)
 
 

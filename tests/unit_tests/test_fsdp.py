@@ -8732,7 +8732,7 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
 def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_device):
     """MAFSDPActor._receive_rollout_result skips AutoProcessor on text payloads
     and lazily loads it once when a multimodal GroupDelivery arrives."""
-    import base64
+    import hashlib
     import io
 
     from PIL import Image
@@ -8742,20 +8742,20 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
 
     load_calls: list[tuple[str, bool]] = []
 
+    class _FakeImageProcessor:
+        merge_size = 2
+
+        def __call__(self, *, images, return_tensors="pt", device=None):
+            del return_tensors
+            assert device == image_device
+            return {
+                "pixel_values": torch.ones((len(images), 3), dtype=torch.float32),
+                "image_grid_thw": torch.tensor([[1, 2, 2]] * len(images)),
+            }
+
     class _FakeProcessor:
-        def __call__(
-            self, *, text, images=None, return_tensors="pt", padding=True, **kw
-        ):
-            if image_device is None:
-                assert "images_kwargs" not in kw
-            else:
-                assert kw["images_kwargs"] == {"device": image_device}
-            toks = [ord(ch) for ch in text[0]]
-            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
-            if images:
-                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
-                out["image_grid_thw"] = torch.tensor([[1, 2, 2]] * len(images))
-            return out
+        image_token_id = 65
+        image_processor = _FakeImageProcessor()
 
     fake_proc = _FakeProcessor()
     import transformers
@@ -8806,9 +8806,10 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
         def get(self):
             return self._item
 
-    def _make_group(group_id: int, **turn_kwargs) -> GroupPayload:
+    def _make_group(group_id: int, *, image_blobs=None, **turn_kwargs) -> GroupPayload:
         return GroupPayload(
             group_id=group_id,
+            image_blobs=image_blobs,
             parts=[
                 PayloadPart(
                     group_id=group_id,
@@ -8868,15 +8869,15 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
     # 2. Multimodal GroupDelivery lazily loads AutoProcessor once and applies cfg.data.pixel_dtype.
     buf = io.BytesIO()
     Image.new("RGB", (4, 4), color=(1, 2, 3)).save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    img_bytes = buf.getvalue()
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
     mm_payload = _make_group(
         2,
-        input_ids=[],
+        image_blobs={img_hash: img_bytes},
+        input_ids=[65, 66],
         output_ids=[99],
         logprobs=[-0.2],
-        delta_text="AB",
-        image_data=[img_b64],
-        output_text="ok",
+        image_hashes=[img_hash],
         prompt_tokens=2,
     )
     actor._payload_channels = [_PayloadCh({2: mm_payload})]

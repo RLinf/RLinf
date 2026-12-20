@@ -33,13 +33,11 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.scheduler import Channel
 from rlinf.workers.rollout.session_server.multimodal_assembly import (
-    assemble_multimodal_trajectory,
     expand_segment_multimodal_inputs,
 )
 from rlinf.workers.rollout.session_server.payload import (
     GroupPayload,
     PayloadPart,
-    load_group_payload,
     payload_channel_for,
 )
 
@@ -66,8 +64,8 @@ _COMPARED_FIELDS = (
 )
 
 
-def _payload_has_chat_images(payload: GroupPayload) -> bool:
-    """Return True when the group payload carries token-ID multimodal image blobs or hashes."""
+def _payload_has_images(payload: GroupPayload) -> bool:
+    """Return True when the group payload carries multimodal image blobs or hashes."""
     if payload.image_blobs:
         return True
     return any(not part.last and bool(part.image_hashes) for part in payload.parts)
@@ -145,24 +143,19 @@ def assemble_group_payload(
     merge_continuous_turns: str | bool = "auto",
     processor: Any = None,
     processor_factory: Optional[Callable[[], Any]] = None,
-    response_budget: Optional[int] = None,
     pixel_dtype: Any = None,
     image_processor_device: Optional[str] = None,
     image_cache: Any = None,
 ) -> DynamicRolloutResult:
     """Assemble one group's parts into a `DynamicRolloutResult`.
 
-    For token-ID payloads, when ``merge_continuous_turns`` resolves to False
-    (default for pure text and always forced when a ``verify`` record is
-    present), each generate call produces one sequence. When it resolves to
-    True (default for span-aligned multimodal groups, or opt-in for pure text),
-    consecutive turns with ``continues_prev=True`` are merged into one
-    continuous segment with an exact interleaved ``response_mask``, aligned
-    ``rollout_logprobs``, and reconstructed ``multi_modal_inputs``.
-
-    When a group carries multimodal / text-mode ``delta_text`` parts,
-    delegates per-trajectory folding to
-    :func:`~rlinf.workers.rollout.session_server.multimodal_assembly.assemble_multimodal_trajectory`.
+    When ``merge_continuous_turns`` resolves to False (default for pure text
+    and always forced when a ``verify`` record is present), each generate call
+    produces one sequence. When it resolves to True (default for multimodal
+    groups and folded trajectories, or opt-in for pure text), consecutive turns
+    with ``continues_prev=True`` are merged into one continuous segment with an
+    exact interleaved ``response_mask``, aligned ``rollout_logprobs``, and
+    reconstructed ``multi_modal_inputs``.
 
     Args:
         payload: The group's emitted container: the per-turn parts, the
@@ -172,20 +165,18 @@ def assemble_group_payload(
         expect_topk: Whether the result must carry per-token top-K candidate
             ids and logprobs; when False, top-K fields are still assembled if
             recorded consistently across all trained turns.
-        merge_continuous_turns: ``"auto"`` (merge span-aligned multimodal
-            groups, keep text per-turn), ``True`` (merge continuous segments
-            for both text and multimodal), or ``False`` (one sequence per turn).
+        merge_continuous_turns: ``"auto"`` (merge multimodal / folded groups,
+            keep plain text per-turn), ``True`` (merge continuous segments for
+            both text and multimodal), or ``False`` (one sequence per turn).
         processor: HuggingFace multimodal processor used for multimodal
-            read-side assembly.
+            read-side placeholder expansion.
         processor_factory: Optional lazy factory for loading ``processor``
             only when a group actually contains images.
-        response_budget: Optional episode token budget forwarded to
-            ``IncrementalEpisodeTokens`` when assembling ``delta_text`` turns.
-        pixel_dtype: Optional target dtype (or precision string) for assembled
-            ``pixel_values`` tensors.
+        pixel_dtype: Optional target dtype (or precision string/int) for
+            assembled ``pixel_values`` tensors.
         image_processor_device: Device for image preprocessing during replay.
             Leave unset to keep the processor default.
-        image_cache: Optional LRU cache for CPU image preprocessing.
+        image_cache: Optional CPU LRU cache for image preprocessing.
 
     Returns:
         The assembled result, without group identity — the caller sets it
@@ -213,15 +204,17 @@ def assemble_group_payload(
     for part in parts:
         turns_by_traj.setdefault(part.traj_index, []).append(part)
 
-    any_delta_multimodal = any(part.delta_text is not None for part in parts)
-    has_chat_images = _payload_has_chat_images(payload)
+    has_images = _payload_has_images(payload)
+    any_folded = any(
+        bool(verdict.get("fold_trajectory")) for verdict in verdicts.values()
+    )
     image_blobs = payload.image_blobs or {}
-    if has_chat_images and image_cache is None:
+    if has_images and image_cache is None:
         image_cache = {}
     if finalize.verify is not None:
         do_merge = False
     elif merge_continuous_turns == "auto":
-        do_merge = has_chat_images
+        do_merge = has_images or any_folded
     else:
         do_merge = bool(merge_continuous_turns)
 
@@ -234,9 +227,7 @@ def assemble_group_payload(
     rollout_topk_logprobs: Optional[list[list[list[float]]]] = (
         [] if expect_topk else None
     )
-    response_mask: Optional[list[list[bool]]] = (
-        [] if (any_delta_multimodal or do_merge) else None
-    )
+    response_mask: Optional[list[list[bool]]] = [] if do_merge else None
     multi_modal_inputs: list[Optional[dict[str, Any]]] = []
     is_end: list[bool] = []
     rewards: list[Any] = []
@@ -268,88 +259,9 @@ def assemble_group_payload(
             f"extra_fields_train names: {sorted(names)} vs "
             f"{sorted(declared_fields)}"
         )
-        traj_is_multimodal = any(part.delta_text is not None for part in traj_parts)
         trained_parts = [part for part in traj_parts if part.turn_index not in dropped]
-        if traj_is_multimodal:
-            if any(part.delta_text is None for part in traj_parts):
-                raise ValueError(
-                    f"trajectory {traj_index} of group {payload.group_id} mixes "
-                    "multimodal delta_text turns with token-ID turns"
-                )
-            for dropped_index in sorted(dropped):
-                if int(dropped_index) < len(traj_parts) - 1:
-                    raise ValueError(
-                        f"trajectory {traj_index} of group {payload.group_id} "
-                        f"dropped non-final turn {dropped_index} in stateless "
-                        "multimodal mode"
-                    )
-            if not trained_parts:
-                continue
-            is_tito_traj = bool(trained_parts[0].input_ids)
-            needs_processor = (not is_tito_traj) or any(
-                bool(part.image_data) for part in trained_parts
-            )
-            if needs_processor and processor is None and processor_factory is not None:
-                processor = processor_factory()
-            seq = assemble_multimodal_trajectory(
-                payload.group_id,
-                traj_index,
-                trained_parts,
-                kept_lens,
-                ended,
-                finalize.rewards[traj_index],
-                return_logprobs,
-                processor,
-                response_budget=response_budget,
-                pixel_dtype=pixel_dtype,
-                image_processor_device=image_processor_device,
-                expect_topk=rollout_topk_ids is not None,
-            )
-            for name, values in traj_fields.items():
-                assert len(values) == 1, (
-                    f"extra_fields_train {name!r} of multimodal trajectory "
-                    f"{traj_index} in group {payload.group_id} covers "
-                    f"{len(values)} sequences, expected 1"
-                )
-                extra_fields_train.setdefault(name, []).append(values[0])
-            idx_to_traj.append(traj_index)
-            input_ids.append(seq["input_ids"])
-            prompt_lengths.append(seq["prompt_length"])
-            response_lengths.append(seq["response_length"])
-            assert response_mask is not None
-            response_mask.append(seq["response_mask"])
-            if return_logprobs:
-                assert rollout_logprobs is not None
-                rollout_logprobs.append(seq["rollout_logprobs"])
-            if seq["rollout_topk_ids"] is not None:
-                if rollout_topk_ids is None:
-                    assert len(idx_to_traj) == 1, (
-                        f"group {payload.group_id} has inconsistent topk_ids "
-                        "presence across trajectories"
-                    )
-                    rollout_topk_ids = []
-                    rollout_topk_logprobs = []
-                assert rollout_topk_logprobs is not None
-                rollout_topk_ids.append(seq["rollout_topk_ids"])
-                rollout_topk_logprobs.append(seq["rollout_topk_logprobs"])
-            elif rollout_topk_ids is not None:
-                raise AssertionError(
-                    f"trajectory {traj_index} of group {payload.group_id} is "
-                    "missing topk_ids / topk_logprobs"
-                )
-            multi_modal_inputs.append(seq["multi_modal_inputs"])
-            is_end.append(seq["is_end"])
-            rewards.append(seq["reward"])
-            version_start.append(seq["version_start"])
-            version_end.append(seq["version_end"])
+        if not trained_parts:
             continue
-
-        for name, values in traj_fields.items():
-            assert len(values) == len(trained_parts), (
-                f"extra_fields_train {name!r} of trajectory {traj_index} in "
-                f"group {payload.group_id} covers {len(values)} turns, the "
-                f"payload holds {len(trained_parts)} non-dropped turns"
-            )
 
         trained_turns: list[tuple[PayloadPart, int]] = []
         previous: PayloadPart | None = None
@@ -370,7 +282,7 @@ def assemble_group_payload(
             trained_turns.append((part, kept))
 
         if (
-            has_chat_images
+            has_images
             and processor is None
             and processor_factory is not None
             and any(part.image_hashes for part, _ in trained_turns)
@@ -379,6 +291,17 @@ def assemble_group_payload(
 
         if not do_merge:
             for name, values in traj_fields.items():
+                if (
+                    verdict.get("fold_trajectory")
+                    and len(values) == 1
+                    and len(trained_parts) > 1
+                ):
+                    values = [values[0]] * len(trained_parts)
+                assert len(values) == len(trained_parts), (
+                    f"extra_fields_train {name!r} of trajectory {traj_index} in "
+                    f"group {payload.group_id} covers {len(values)} turns, the "
+                    f"payload holds {len(trained_parts)} non-dropped turns"
+                )
                 extra_fields_train.setdefault(name, []).extend(values)
             for part, kept in trained_turns:
                 response_ids = part.output_ids[:kept]
@@ -398,7 +321,7 @@ def assemble_group_payload(
                     )
                     turn_logprobs = list(part.logprobs[:kept])
                 mm_inputs: Optional[dict[str, Any]] = None
-                if has_chat_images:
+                if has_images:
                     (
                         seq_ids,
                         turn_prompt_len,
@@ -453,8 +376,14 @@ def assemble_group_payload(
 
         # Unified continuous-segment assembly (shared by text and multimodal).
         segments = _split_continuous_segments(trained_turns, continues_prev)
+        for name, values in traj_fields.items():
+            assert len(values) in (len(segments), len(trained_parts)), (
+                f"extra_fields_train {name!r} of trajectory {traj_index} in "
+                f"group {payload.group_id} covers {len(values)} entries, "
+                f"expected {len(segments)} segment(s) or {len(trained_parts)} turn(s)"
+            )
         turn_cursor = 0
-        for segment in segments:
+        for seg_idx, segment in enumerate(segments):
             first_part, _ = segment[0]
             last_part, last_kept = segment[-1]
             seq_ids = last_part.input_ids + last_part.output_ids[:last_kept]
@@ -518,7 +447,7 @@ def assemble_group_payload(
                     )
 
             seg_mm_inputs: Optional[dict[str, Any]] = None
-            if has_chat_images:
+            if has_images:
                 (
                     seq_ids,
                     seg_prompt_len,
@@ -540,6 +469,18 @@ def assemble_group_payload(
                 assert expanded_seg_mask is not None
                 seg_mask = expanded_seg_mask
                 seg_response_len = len(seq_ids) - seg_prompt_len
+            elif (
+                any_folded
+                and last_part.prompt_tokens is not None
+                and last_part.prompt_tokens > 0
+                and len(last_part.input_ids) != last_part.prompt_tokens
+            ):
+                raise ValueError(
+                    f"Group {last_part.group_id} traj {last_part.traj_index} turn "
+                    f"{last_part.turn_index}: prompt length "
+                    f"{len(last_part.input_ids)} disagrees with engine "
+                    f"prompt_tokens={last_part.prompt_tokens}."
+                )
             idx_to_traj.append(traj_index)
             input_ids.append(seq_ids)
             prompt_lengths.append(seg_prompt_len)
@@ -571,9 +512,19 @@ def assemble_group_payload(
             rewards.append(finalize.rewards[traj_index])
             version_start.append(min(p.version_start for p, _ in segment))
             version_end.append(max(p.weight_version for p, _ in segment))
-            last_turn_pos = turn_cursor + len(segment) - 1
             for name, values in traj_fields.items():
-                extra_fields_train.setdefault(name, []).append(values[last_turn_pos])
+                if len(values) == len(segments):
+                    seg_val = values[seg_idx]
+                else:
+                    seg_vals = values[turn_cursor : turn_cursor + len(segment)]
+                    seg_val = seg_vals[0]
+                    if any(val != seg_val for val in seg_vals[1:]):
+                        raise ValueError(
+                            f"extra_fields_train {name!r} varies across turns "
+                            f"folded into one continuous segment of trajectory "
+                            f"{traj_index} in group {payload.group_id}: {seg_vals!r}"
+                        )
+                extra_fields_train.setdefault(name, []).append(seg_val)
             turn_cursor += len(segment)
 
     for name, values in extra_fields_train.items():
@@ -676,17 +627,15 @@ def receive_rollout_result(
     *,
     processor: Any = None,
     processor_factory: Optional[Callable[[], Any]] = None,
-    response_budget: Optional[int] = None,
     pixel_dtype: Any = None,
     image_cache: Any = None,
 ) -> RolloutResult | DynamicRolloutResult:
     """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
 
     Inline results pass through unchanged. For a :class:`GroupDelivery`, the
-    payload is fetched from its payload channel (materializing and unlinking
-    any offloaded file), removed from that key, assembled into a
-    :class:`DynamicRolloutResult`, and verified when the finalize part carries
-    a verify record.
+    payload is fetched from its payload channel, removed from that key,
+    assembled into a :class:`DynamicRolloutResult`, and verified when the
+    finalize part carries a verify record.
     """
     result = channel.get()
     if not isinstance(result, GroupDelivery):
@@ -697,11 +646,10 @@ def receive_rollout_result(
         "session server is enabled."
     )
     payload_channel = payload_channel_for(result.payload_ref.locator, payload_channels)
-    raw_payload = payload_channel.get(key=result.payload_ref.key)
+    payload = payload_channel.get(key=result.payload_ref.key)
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
-    payload = load_group_payload(raw_payload)
     rollout_cfg = cfg.get("rollout", None)
     return_logprobs = (
         bool(rollout_cfg.return_logprobs)
@@ -715,7 +663,7 @@ def receive_rollout_result(
     )
     if pixel_dtype is None:
         pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
-    if _payload_has_chat_images(payload):
+    if _payload_has_images(payload):
         if processor is None and processor_factory is None:
             from rlinf.utils.multimodal import load_multimodal_processor
 
@@ -736,7 +684,6 @@ def receive_rollout_result(
         merge_continuous_turns=merge_setting,
         processor=processor,
         processor_factory=processor_factory,
-        response_budget=response_budget,
         pixel_dtype=pixel_dtype,
         image_processor_device=OmegaConf.select(cfg, "data.image_processor_device"),
         image_cache=image_cache,

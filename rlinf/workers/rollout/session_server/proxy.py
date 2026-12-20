@@ -522,12 +522,13 @@ class HttpSessionProxy(SessionProxy):
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
     ) -> dict:
-        """Run one multimodal / text generate call on a session.
+        """Run one incremental multimodal / text generate call on a session.
 
-        Send only this turn's text and new images. Pass the new text's
-        ``input_ids`` on every turn to preserve sampled IDs in the history.
-        With ``rollout.detokenize=True``, you can omit them on every turn to
-        forward accumulated text instead.
+        Send only this turn's incremental ``text`` and new ``image_data``. Pass
+        the new text's compact ``input_ids`` when available; otherwise the
+        session server encodes ``text`` with the model tokenizer so every turn
+        runs through the same Token-In-Token-Out (TITO) pipeline without
+        re-tokenizing earlier replies.
         """
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}
