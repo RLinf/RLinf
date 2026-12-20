@@ -44,30 +44,35 @@ class VlaSftDataloaderRegistration:
 
 _VLA_SFT_DATALOADER_REGISTRY: dict[str, VlaSftDataloaderRegistration] = {}
 _REGISTRY_LOCK = threading.RLock()
-_LOADED_EXT_CACHE: Optional[tuple[str, Any]] = None
+_LOADED_EXT_CACHE: Optional[tuple[tuple[str, ...], tuple[Any, ...]]] = None
 
 
 def _load_ext_module_if_configured() -> None:
     global _LOADED_EXT_CACHE
-    ext_name = os.environ.get("RLINF_EXT_MODULE", "").strip()
-    if not ext_name:
+    ext_spec = os.environ.get("RLINF_EXT_MODULE", "").strip()
+    if not ext_spec:
+        return
+    module_names = tuple(m.strip() for m in ext_spec.split(",") if m.strip())
+    if not module_names:
         return
     cached = _LOADED_EXT_CACHE
     if (
         cached is not None
-        and cached[0] == ext_name
-        and sys.modules.get(ext_name) is cached[1]
+        and cached[0] == module_names
+        and all(
+            sys.modules.get(name) is mod for name, mod in zip(module_names, cached[1])
+        )
     ):
         return
     from rlinf.scheduler.cluster.utils import (
-        _LOADING_EXT_MODULES,
+        _LOADED_EXT_MODULES,
         load_user_extension_module,
     )
 
     load_user_extension_module()
-    mod = sys.modules.get(ext_name)
-    if mod is not None and mod not in _LOADING_EXT_MODULES:
-        _LOADED_EXT_CACHE = (ext_name, mod)
+    loaded_mods = tuple(sys.modules.get(name) for name in module_names)
+    if all(mod is not None and mod in _LOADED_EXT_MODULES for mod in loaded_mods):
+        _LOADED_EXT_CACHE = (module_names, loaded_mods)
 
 
 def _extract_model_type_key(
@@ -219,6 +224,24 @@ def _build_lingbotvla_dataloader(
     return build_lingbot_sft_dataloader(cfg, world_size, rank, data_paths)
 
 
+def _build_lingbotvlav2_dataloader(
+    cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
+) -> tuple[Any, Any]:
+    from rlinf.data.datasets.lingbotvlav2 import build_lingbotvlav2_sft_dataloader
+
+    return build_lingbotvlav2_sft_dataloader(
+        cfg, world_size, rank, data_paths, eval_dataset
+    )
+
+
+def _validate_lingbotvlav2_sft_cfg(cfg: DictConfig) -> None:
+    from rlinf.models.embodiment.lingbotvlav2.utils import (
+        validate_lingbotvlav2_sft_cfg,
+    )
+
+    validate_lingbotvlav2_sft_cfg(cfg)
+
+
 def _build_dreamzero_dataloader(
     cfg: DictConfig, world_size: int, rank: int, data_paths: Any, eval_dataset: bool
 ) -> tuple[Any, Any]:
@@ -297,6 +320,11 @@ def _register_builtin_vla_sft_dataloaders() -> None:
     register_vla_sft_dataloader(
         "lingbotvla",
         _build_lingbotvla_dataloader,
+    )
+    register_vla_sft_dataloader(
+        "lingbotvlav2",
+        _build_lingbotvlav2_dataloader,
+        validate_cfg=_validate_lingbotvlav2_sft_cfg,
     )
     register_vla_sft_dataloader(
         "dreamzero",

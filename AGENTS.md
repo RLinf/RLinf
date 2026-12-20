@@ -13,13 +13,14 @@ RLinf is a distributed reinforcement learning framework for embodied and agentic
 
 ## Setup and commands
 
-`requirements/install.sh` builds a uv virtual environment (`.venv` unless `--venv` says otherwise) for one target: `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
+Install the `rlinf-cli` launcher once, then use `rlinf install` (backed by `requirements/install.sh`) to build a uv virtual environment (`.venv` unless `--venv` says otherwise) for `embodied`, `agentic`, or `docs`. `--platform` selects a non-NVIDIA accelerator (`amd`, `ascend`, `musa`, `kunlun`, `biren`).
 
 ```bash
-bash requirements/install.sh embodied --model <model> --env <env>
-bash requirements/install.sh agentic --engine sglang            # or vllm
-bash requirements/install.sh --no-flash-attn embodied --env dummy  # the unit-test CI environment
-bash requirements/install.sh docs --venv .docs-venv
+pip install rlinf-cli
+rlinf install embodied --model <model> --env <env>
+rlinf install agentic --engine sglang            # or vllm
+rlinf install --no-flash-attn embodied --env dummy  # the unit-test CI environment
+rlinf install docs --venv .docs-venv
 ```
 
 Lint runs through pre-commit: Ruff lint and format, plus Conventional Commit and sign-off checks on the commit message.
@@ -37,10 +38,11 @@ pytest tests/unit_tests/test_worker.py; ray stop
 pytest --doctest-modules rlinf/scheduler
 ```
 
-Embodied end-to-end tests need GPUs and model assets. `<config>` is a file name in `tests/e2e_tests/embodied/` without `.yaml`; the optional second argument is the render backend (default `egl`). Use `run_async.sh` for async configs.
+End-to-end tests need GPUs and model assets and run directly through `rlinf` without manual venv activation (each e2e YAML declares its own `runner.type`; pass `--venv <dir>` for non-default venvs, `MUJOCO_GL=osmesa PYOPENGL_PLATFORM=osmesa` for OSMesa, and `RLINF_ROBOT_MOCKS=1` for mock robot configs):
 
 ```bash
-REPO_PATH=$(pwd) bash tests/e2e_tests/embodied/run.sh <config>
+rlinf train tests/e2e_tests/embodied/<config>.yaml
+rlinf eval tests/e2e_tests/evaluations/<config>.yaml
 ```
 
 Docs must build in both languages with no new warnings. The docs check builds both the way Read the Docs does and checks the changed pages:
@@ -51,7 +53,7 @@ python3 .agents/skills/docs/check.py
 
 ## Repository map
 
-- `rlinf/scheduler/` – `Cluster`, `Worker` and `WorkerGroup`, channels, collectives, placement, and the hardware and accelerator layer.
+- `rlinf/scheduler/` – `Cluster`, `Worker` and `WorkerGroup`, channels, connections, transport, placement, and the hardware and accelerator layer.
 - `rlinf/workers/` – actor (FSDP, Megatron), critic, rollout (HF, SGLang, vLLM), env, reward, inference, agent, and SFT workers.
 - `rlinf/runners/` – training and evaluation loops, one per task family (embodied sync and async, reasoning, agent, SFT, offline RL).
 - `rlinf/algorithms/` – advantage, loss, and reward registries.
@@ -72,7 +74,7 @@ python3 .agents/skills/docs/check.py
 - **Registration is per process.** A registry entry made in the driver does not reach Ray workers. In-tree components register at module import; out-of-tree code registers through `RLINF_EXT_MODULE` (see `extending/new_model_fsdp.rst`).
 - **Package layout.** Every directory under `rlinf/` has an `__init__.py` (`tests/unit_tests/check_missing_init.py`), and every Python file starts with the Apache-2.0 header `# Copyright <year> The RLinf Authors.` (Ruff `CPY001`).
 - **Ruff scopes.** Docstring rules (`D`) apply only to `rlinf/scheduler/`, and annotation rules (`ANN`) only to `rlinf/robotics/` and `rlinf/envs/real/`. Public APIs everywhere still need Google-style docstrings and type hints.
-- **Comments and docstrings.** Keep them short, direct, and written for someone reading the current code. State the contract, invariants, ownership, and any non-obvious reason; do not narrate the implementation, repeat the signature, hedge with defensive disclaimers, or advertise the design. Leave out corner cases a caller never meets and the history of a fix (what broke, how it was found, what was tried); that belongs in the commit message or PR description. A corner case earns a comment only when the code would otherwise look wrong or invite a "simplification" that reintroduces the bug, and then one sentence says why.
+- **Comments and docstrings.** Keep them short, direct, and written for someone reading the current code. Module docstrings state what the module does rather than listing what it does not import or internal mechanics. State the contract, invariants, ownership, and any non-obvious reason; do not narrate the implementation, repeat the signature, hedge with defensive disclaimers, or advertise the design. On core hot paths and multi-stage routines (such as send/recv, codec loops, handshakes, and cross-device IPC or barriers), include brief phase comments explaining what each block does, the routing conditions, and lifecycle or concurrency invariants. Leave out corner cases a caller never meets and the history of a fix (what broke, how it was found, what was tried); that belongs in the commit message or PR description. A corner case earns a comment only when the code would otherwise look wrong or invite a "simplification" that reintroduces the bug, and then one sentence says why.
 - **CI path filters.** `.github/workflows/ci-tests.yml` maps paths to test jobs, and its `filter-coverage-test` job fails when a changed `.py`, test, or root `.yaml` file matches no filter. When you add or move files, add them to the filter whose tests exercise them. The `CI Test` workflow, including unit tests, runs only on non-draft PRs labeled `run-ci`; lint and the PR title check run on every PR.
 - **Config YAML.** Values are static: no computed or dynamic values, and as few references to other fields as possible. Code never overwrites a field a user can set; derive values in `rlinf/config.py`. Start a new config from the closest current one on `main`.
 - **Logging and errors.** Use `self.log_info`, `self.log_warning`, and `self.log_error` in a `Worker` and `rlinf.utils.logging.get_logger()` elsewhere; never `print`. Assertion and exception messages say what was expected and what was found, not just the failed condition.
@@ -97,7 +99,7 @@ Each extension point is a registry or an enum. Register the component, select it
 
 - `tests/unit_tests/` has one file per component, named for it (`test_worker.py`, `test_placement.py`, `test_robotics.py`, and so on). Add cases to the file of the component you change. A new file needs a new component; a file named after a fix, symptom, platform, or single function belongs in the component's file.
 - Test through the contract a caller uses. A value visible only inside an implementation, such as a unit conversion or a wire format, is tested at the layer that owns it.
-- Avoid mocks in unit tests unless forced by hardware limits, external vendor SDKs/remote services, or fault cases that cannot be triggered reliably on real objects. Robot fakes live in `tests/robot_mocks/`, and e2e configs whose names contain `mock` run real-world envs against them. Prefer real objects, real process groups, and real Ray workers; a test built mostly on mocks proves only the mock wiring and hides real runtime regressions (mismatched signatures, deadlocks, missing fast-failover, platform-specific imports). Never weaken product code (for example replacing direct member access with `getattr` or adding guard branches) so a mock or stub test passes; construct the real object or satisfy its contract in the test.
+- Avoid mocks in unit tests unless forced by hardware limits, external vendor SDKs/remote services, or fault cases that cannot be triggered reliably on real objects. Robot fakes live in `tests/robot_mocks/`, and e2e configs whose names contain `mock` run real-world envs against them. Prefer real objects, real process groups, and real Ray workers; a test built mostly on mocks proves only the mock wiring and hides real runtime regressions (mismatched signatures, deadlocks, missing fast-failover, platform-specific imports). Never weaken product code by adding defensive `hasattr` or `getattr(..., default)` probes or guard branches on RLinf's own classes/attributes so a mock, stub, or partial-init test passes; construct the real object or satisfy its full contract in the test, and reserve `hasattr`/`getattr` for optional third-party or runtime-version APIs.
 - Mark a test that hosts parts in real scheduler workers with `@pytest.mark.placement`.
 - Delete a test when you cannot name the change that would make it fail.
 - New user-facing behavior needs a unit or e2e test. If the test needs GPUs, assets, or hardware that CI lacks, say so in the PR and ask the maintainers.
@@ -106,6 +108,9 @@ Each extension point is a registry or an enum. Register the component, select it
 
 - Preserve behavior before simplifying. Trace the full call path and compare every affected backend, driver, environment, and task with the baseline; a difference is intentional only when it is named, documented, and tested. Before calling a field vestigial, check its builders, defaults, serialization, and runtime consumers.
 - Prefer small, explicit abstractions with one responsibility and one stable name. Avoid parallel vocabularies, convenience APIs that hide ownership, and dynamic machinery that a direct constructor or method can express. Use a registry when independently developed components must extend a central factory.
+- Fix root causes instead of stacking patches. When a component accumulates repeated edge-case patches or defensive workarounds, step back and fix the underlying abstraction, ownership, or boundary rather than layering another patch.
+- Prefer explicit structure over heuristics. Never rely on brittle string parsing, error-message substring matching, magic prefixes, or ad-hoc heuristics where an explicit data structure, protocol field, enum, or existing authoritative parser applies.
+- Keep public APIs intuitive, minimal, and pragmatic. Expose only parameters and methods a caller actually decides; keep internal buffer sizes, thresholds, and implementation knobs private with sensible defaults. Unify one operation under a clear name that handles common input types and sync/async call styles automatically rather than splitting parallel per-format methods, avoid artificial sandbox restrictions or mandatory registration boilerplate on internal training-framework paths (keep the fast path automatic and fall back cleanly for rare custom objects), and keep lightweight standalone entry points decoupled from heavy optional runtimes (`torch`, `ray`, simulators) unless the called path needs them.
 - Design invalid states out of the API. Make ownership, lifecycle order, partial-failure rollback, and reconnect behavior explicit; give each resource one owner and make cleanup idempotent.
 - Keep the common local path direct. Introduce remote placement, process boundaries, and shared resources only when the task needs them, and keep the same API in local and remote configurations. Public names, accepted types, and return types must be discoverable from type hints and docstrings.
 - Judge an abstraction by how it composes with existing components, not by its smallest example.
@@ -114,7 +119,7 @@ Each extension point is a registry or an enum. Register the component, select it
 ## Commits, PRs, and writing
 
 - Commit subjects follow Conventional Commits (`<type>(<scope>): <description>`, imperative, about 72 characters). Every commit carries a `Signed-off-by:` trailer (`git commit -s`), which certifies the [DCO](DCO) for the human author; use that person's Git identity, never an agent's.
-- PR titles are stricter than commit subjects: the description after `: ` is at most 50 characters, starts with a lowercase letter, has no trailing period, and is plain ASCII. The `create-pr` skill fills `.github/PULL_REQUEST_TEMPLATE.md` and checks both title and body with `python3 .agents/skills/create-pr/lint_pr.py lint --title "<title>" --body-file <body.md>`. Include the commands you ran and their results; a change that can move training curves needs curves.
+- PR titles are stricter than commit subjects: the description after `: ` is at most 50 characters, starts with a lowercase letter, has no trailing period, and is plain ASCII. Keep each PR focused on one clear scope (split unrelated subsystems into follow-up PRs). The `create-pr` skill fills `.github/PULL_REQUEST_TEMPLATE.md` and checks both title and body with `python3 .agents/skills/create-pr/lint_pr.py lint --title "<title>" --body-file <body.md>`. Include the commands you ran and their results; a change that can move training curves needs curves.
 - All project writing—docs, PR descriptions, review comments, and commit messages—follows [english.md](.agents/skills/docs/rules/english.md) and [chinese.md](.agents/skills/docs/rules/chinese.md). Write in plain, readable language: state directly what the code or feature does, expects, or changes; avoid stiff jargon, defensive hedging, exhaustive caveats, and repeated negative-contrast framing (such as "this is not A, not B, but C"). Name a file, class, or function only where the reader acts on it or needs it to find the change. Change the English and Chinese docs together, and write Chinese natively instead of directly translating English sentence by sentence.
 
 ## Skills

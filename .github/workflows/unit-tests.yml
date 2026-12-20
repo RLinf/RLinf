@@ -23,7 +23,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
@@ -38,10 +39,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py runs only its GPU subset below.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -61,7 +62,11 @@ jobs:
               [ $code -eq 0 ] || exit $code
           done
           code=0
-          pytest tests/unit_tests/test_scaling.py -k "gpu or test_is_nccl_pg_and_force_unregister_on_real_process_groups" || code=$?
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+          code=0
+          pytest tests/unit_tests/test_scheduler_spec.py -k "gpu" || code=$?
           ray stop --force
           [ $code -eq 0 ] || exit $code
 
@@ -150,7 +155,8 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform amd --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -165,10 +171,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py runs only its GPU subset below.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py run only their GPU subsets below.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -188,7 +194,11 @@ jobs:
               [ $code -eq 0 ] || exit $code
           done
           code=0
-          pytest tests/unit_tests/test_scaling.py -k "gpu or test_is_nccl_pg_and_force_unregister_on_real_process_groups" || code=$?
+          pytest tests/unit_tests/test_scaling.py -k "gpu" || code=$?
+          ray stop --force
+          [ $code -eq 0 ] || exit $code
+          code=0
+          pytest tests/unit_tests/test_scheduler_spec.py -k "gpu" || code=$?
           ray stop --force
           [ $code -eq 0 ] || exit $code
 
@@ -207,7 +217,8 @@ jobs:
       - name: Create CANN environment and install dependencies
         run: |
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend --no-flash-attn embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend --no-flash-attn embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0" qdrant-client fastapi uvicorn
 
@@ -223,10 +234,10 @@ jobs:
           source .venv/bin/activate
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py's GPU cases are skipped on Ascend.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on Ascend.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -266,7 +277,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --env dummy
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --env dummy
           source .venv/bin/activate
           uv pip install "transformers<=5.9.0"
 
@@ -285,10 +297,10 @@ jobs:
           target_files=()
           no_ray_files=()
           ray_files=()
-          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py's GPU cases are skipped on MUSA.
+          # Pure-CPU suites run on unit-tests-cpu; test_scaling.py and test_scheduler_spec.py's GPU cases are skipped on MUSA.
           for file in tests/unit_tests/test_*.py; do
               case "$(basename "$file")" in
-                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_session_server.py|test_world_model_env.py)
+                  test_agent_loop.py|test_agentic_tokenizer.py|test_channel_recovery.py|test_checkpoint_cleanup.py|test_ckpt_convertor.py|test_cli.py|test_data.py|test_diffusion_art.py|test_envs.py|test_geniesim_env.py|test_libero.py|test_ma_megatron_actor.py|test_nft.py|test_peer_whitelist.py|test_placement.py|test_real_env.py|test_robodojo.py|test_robot_autoconfig.py|test_robotics.py|test_rollout_buffer.py|test_scaling.py|test_scheduler_spec.py|test_session_server.py|test_world_model_env.py)
                       continue
                       ;;
               esac
@@ -341,7 +353,8 @@ jobs:
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 40
@@ -372,7 +385,8 @@ jobs:
           export UV_LOCK_TIMEOUT=7200
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
-          python3 -m rlinf.cli install --platform amd embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform amd embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 40
@@ -401,7 +415,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -433,7 +448,8 @@ jobs:
           export UV_PATH=/workspace/dataset/.uv
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           export UV_PYTHON_INSTALL_DIR=/workspace/dataset/.uv_python
-          python3 -m rlinf.cli install --platform musa embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform musa embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60
@@ -463,7 +479,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model openvla --env maniskill_libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla --env maniskill_libero
 
       - name: OpenVLA accelerator unit test
         timeout-minutes: 60
@@ -491,7 +508,8 @@ jobs:
         run: |
           export LIBERO_ASSET_PATH=/workspace/dataset/LIBERO/libero/libero/assets
           source .github/scripts/ascend_ci_workspace.sh setup
-          python3 -m rlinf.cli install --platform ascend embodied --model openvla-oft --env libero
+          pip install -U --pre rlinf-cli
+          rlinf install --platform ascend embodied --model openvla-oft --env libero
 
       - name: OpenVLA-OFT accelerator unit test
         timeout-minutes: 60

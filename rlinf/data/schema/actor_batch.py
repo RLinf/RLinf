@@ -14,7 +14,7 @@
 
 """The multi-turn actor batch shared by Megatron and FSDP."""
 
-from typing import TypeAlias, TypedDict
+from typing import Any, Optional, TypeAlias, TypedDict
 
 import torch
 
@@ -38,6 +38,7 @@ class DynamicActorBatch(TypedDict, total=False):
     ref_logprobs: TokenRows
     rollout_topk_ids: TokenRows
     rollout_topk_logprobs: TokenRows
+    multi_modal_inputs: list[Optional[dict[str, Any]]]
     values: TokenRows
     returns: TokenRows
     advantages: TokenRows
@@ -47,6 +48,21 @@ class DynamicActorBatch(TypedDict, total=False):
     rewards: torch.Tensor
     is_end: torch.Tensor
     idx_to_traj: list[int]
+
+
+_EMPTY_TOKEN_ROW_DTYPES: dict[str, torch.dtype] = {
+    "input_ids": torch.long,
+    "position_ids": torch.long,
+    "attention_mask": torch.bool,
+    "response_mask": torch.bool,
+    "rollout_logprobs": torch.float32,
+    "recomputed_logprobs": torch.float32,
+    "ref_logprobs": torch.float32,
+    "values": torch.float32,
+    "returns": torch.float32,
+    "advantages": torch.float32,
+    "loss_scales": torch.float32,
+}
 
 
 def pad_actor_batch_rows(
@@ -73,6 +89,8 @@ def pad_actor_batch_rows(
     for key, value in batch.items():
         if key == "idx_to_traj":
             value.extend([0] * missing)
+        elif key == "multi_modal_inputs":
+            value.extend([None] * missing)
         elif isinstance(value, list):
             if key in ("rollout_topk_ids", "rollout_topk_logprobs"):
                 trailing_shape = next(
@@ -83,11 +101,24 @@ def pad_actor_batch_rows(
                     ),
                     (0,),
                 )
+                if value:
+                    for _ in range(missing):
+                        value.append(value[0].new_zeros((0, *trailing_shape)))
+                elif missing > 0:
+                    dtype = torch.long if key == "rollout_topk_ids" else torch.float32
+                    for _ in range(missing):
+                        value.append(torch.zeros((0, *trailing_shape), dtype=dtype))
+            elif value:
+                template = value[0]
                 for _ in range(missing):
-                    value.append(value[0].new_zeros((0, *trailing_shape)))
-            else:
+                    row = template.new_zeros((1, *template.shape[1:]))
+                    if key == "attention_mask":
+                        row.fill_(True)
+                    value.append(row)
+            elif missing > 0:
+                dtype = _EMPTY_TOKEN_ROW_DTYPES.get(key, torch.float32)
                 for _ in range(missing):
-                    row = value[0].new_zeros((1, *value[0].shape[1:]))
+                    row = torch.zeros((1,), dtype=dtype)
                     if key == "attention_mask":
                         row.fill_(True)
                     value.append(row)

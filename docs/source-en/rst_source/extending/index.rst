@@ -22,6 +22,9 @@ Which Guide Should I Read?
    * - New GPU or NPU accelerator backend
      - ``AcceleratorManager`` + ``install.sh --platform``
      - :doc:`Accelerator Backend <new_accelerator>`
+   * - New custom env or sandbox backend
+     - ``Env`` / ``VectorEnv`` / ``Sandbox`` + ``EnvServer``
+     - :doc:`Custom Environments and Sandboxes <env_server>`
    * - New physics simulator
      - ``SupportedEnvType`` + ``get_env_cls()``
      - :doc:`Simulator Env <new_env>`
