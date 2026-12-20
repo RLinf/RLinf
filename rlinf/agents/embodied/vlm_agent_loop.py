@@ -73,45 +73,59 @@ class _EpisodeTimingStats:
 
     def add(
         self,
-        env_name: str,
+        bucket: str,
         *,
         open_s: float,
         gen_s: float,
         env_s: float,
         sim_s: float,
         turns: int,
+        success: bool = False,
+        progress: float = 0.0,
     ) -> Optional[str]:
         acc = self._acc.setdefault(
-            env_name,
-            dict.fromkeys(("open_s", "gen_s", "env_s", "sim_s", "turns", "n"), 0.0),
+            bucket,
+            dict.fromkeys(
+                ("open_s", "gen_s", "env_s", "sim_s", "turns", "succ", "prog", "n"),
+                0.0,
+            ),
         )
         acc["open_s"] += open_s
         acc["gen_s"] += gen_s
         acc["env_s"] += env_s
         acc["sim_s"] += sim_s
         acc["turns"] += turns
+        acc["succ"] += 1.0 if success else 0.0
+        acc["prog"] += float(progress)
         acc["n"] += 1
         if acc["n"] < self._log_every:
             return None
         n, t = acc["n"], max(acc["turns"], 1.0)
         msg = (
-            f"[episode_timing] {env_name}: episodes={int(n)} "
+            f"[episode_timing] {bucket}: episodes={int(n)} "
+            f"succ={acc['succ'] / n:.3f} prog={acc['prog'] / n:.3f} "
             f"turns/ep={acc['turns'] / n:.1f} open/ep={acc['open_s'] / n:.1f}s "
             f"episode={(acc['open_s'] + acc['gen_s'] + acc['env_s']) / n:.0f}s | per turn: "
             f"gen={acc['gen_s'] / t:.2f}s env={acc['env_s'] / t:.2f}s "
             f"sim={acc['sim_s'] / t:.2f}s "
             f"barrier+rpc={(acc['env_s'] - acc['sim_s']) / t:.2f}s"
         )
-        self._acc[env_name] = dict.fromkeys(acc, 0.0)
+        self._acc[bucket] = dict.fromkeys(acc, 0.0)
         return msg
 
 
 def _sum_timing(timing: Any) -> float:
     if not isinstance(timing, dict):
         return 0.0
+    if isinstance(timing.get("total_s"), (int, float)):
+        total = float(timing["total_s"])
+        enc = timing.get("encode_s")
+        if isinstance(enc, (int, float)):
+            total += float(enc)
+        return total
     total = 0.0
-    for value in timing.values():
-        if isinstance(value, (int, float)):
+    for key, value in timing.items():
+        if key != "total_s" and isinstance(value, (int, float)):
             total += float(value)
     return total
 
@@ -804,14 +818,21 @@ class EmbodiedVLMAgentLoopWorker(MultiAgentLoopWorker):
             raise GroupDiscarded("embodied_episode_zero_turns")
 
         timing_stats = getattr(self, "_episode_timing", None)
+        timing_bucket = (
+            f"{env_name}/{spec['task_name']}"
+            if env_name == "robodojo" and spec.get("task_name")
+            else env_name
+        )
         timing_msg = (
             timing_stats.add(
-                env_name,
+                timing_bucket,
                 open_s=open_s,
                 gen_s=gen_s,
                 env_s=env_s,
                 sim_s=sim_s,
                 turns=env_turns,
+                success=episode_success,
+                progress=1.0 if episode_success else float(best_progress_score),
             )
             if timing_stats is not None
             else None
