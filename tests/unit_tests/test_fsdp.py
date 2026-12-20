@@ -1919,6 +1919,26 @@ def test_ppo_sampler_keeps_short_groups_and_final_batch(
             assert order[start : start + len(group)] == group.tolist()
 
 
+def test_ppo_adaptive_kl_excludes_invalid_actions_and_empty_batches(monkeypatch):
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import _gaussian_kl_stats
+
+    actor = _embodied_actor(OmegaConf.create(_embodied_env(2)))
+    kl = torch.tensor([[1.0, 2.0, 100.0, 100.0], [100.0, 100.0, 100.0, 100.0]])
+    mask = torch.tensor([[True, False], [False, False]])
+    valid = _gaussian_kl_stats(kl, mask)
+    empty = _gaussian_kl_stats(kl, torch.zeros_like(mask))
+    assert actor._mean_gaussian_kl([empty]) is None
+    assert actor._mean_gaussian_kl([valid, empty]) == pytest.approx(3.0)
+    # A second rank contributes three valid rows to the first global batch.
+    actor._world_size = 2
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda stats: stats.add_(torch.tensor([[5.0, 3.0], [0.0, 0.0]])),
+    )
+    assert actor._mean_gaussian_kl([valid, empty]) == pytest.approx(2.0)
+
+
 def test_ppo_adaptive_lr_is_independent_of_sampling_and_normalization():
     actor = _embodied_actor(OmegaConf.create(_embodied_env(2)))
     actor.optimizer = torch.optim.SGD([nn.Parameter(torch.zeros(()))], lr=0.001)

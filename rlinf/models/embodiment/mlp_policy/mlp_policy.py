@@ -30,26 +30,49 @@ from rlinf.models.embodiment.modules.value_head import ValueHead
 class RunningMoments(nn.Module):
     """Track per-feature population moments with checkpointed buffers."""
 
-    def __init__(self, size: int):
+    def __init__(self, size: int, *, per_feature_count: bool = False):
         super().__init__()
         self.register_buffer("mean", torch.zeros(size))
         self.register_buffer("variance", torch.ones(size))
-        self.register_buffer("count", torch.ones((), dtype=torch.float64))
+        shape = (size,) if per_feature_count else ()
+        self.register_buffer("count", torch.ones(shape, dtype=torch.float64))
 
     @torch.no_grad()
-    def update(self, samples: torch.Tensor, *, world_size: int = 1) -> None:
-        """Merge equal-sized actor shards into the running population."""
+    def update(
+        self,
+        samples: torch.Tensor,
+        *,
+        mask: torch.Tensor | None = None,
+        world_size: int = 1,
+    ) -> None:
+        """Merge valid samples, including ranks with no valid rows."""
         samples = samples.to(self.mean)
-        variance, mean = torch.var_mean(samples, dim=0, correction=0)
-        count = samples.shape[0] * world_size
+        if mask is None:
+            count = torch.full_like(self.count, samples.shape[0])
+        else:
+            mask = mask.to(device=samples.device, dtype=torch.bool)
+            if mask.ndim == 1:
+                mask = mask.unsqueeze(-1)
+            if self.count.ndim == 0:
+                # A single observation represents all actions in its chunk.
+                mask = mask.any(dim=-1, keepdim=True)
+            else:
+                mask = mask.expand_as(samples)
+            count = mask.sum(dim=0, dtype=self.count.dtype).reshape_as(self.count)
+            samples = samples.masked_fill(~mask, 0)
+        summed = samples.sum(dim=0)
         if world_size > 1:
-            global_mean = mean.clone()
-            torch.distributed.all_reduce(global_mean)
-            global_mean.div_(world_size)
-            variance.add_((mean - global_mean).square())
-            torch.distributed.all_reduce(variance)
-            variance.div_(world_size)
-            mean = global_mean
+            torch.distributed.all_reduce(count)
+            torch.distributed.all_reduce(summed)
+        divisor = count.clamp_min(1).to(self.mean)
+        mean = summed / divisor
+        centered = samples - mean
+        if mask is not None:
+            centered.masked_fill_(~mask, 0)
+        squared = centered.square_().sum(dim=0)
+        if world_size > 1:
+            torch.distributed.all_reduce(squared)
+        variance = squared / divisor
         total = self.count + count
         weight = (count / total).to(self.mean)
         delta = mean - self.mean
@@ -255,7 +278,9 @@ class MLPPolicy(nn.Module, BasePolicy):
         if cfg.get("normalize_observations", False):
             self.obs_stats = RunningMoments(cfg.obs_dim)
         if cfg.get("normalize_values", False):
-            self.value_stats = RunningMoments(self.num_action_chunks)
+            self.value_stats = RunningMoments(
+                self.num_action_chunks, per_feature_count=self.num_action_chunks > 1
+            )
         self.shared_actor_critic = cfg.get("shared_actor_critic", False)
         if not self.shared_actor_critic:
             return

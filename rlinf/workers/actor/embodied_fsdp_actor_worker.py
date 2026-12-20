@@ -95,6 +95,16 @@ def _reshape_recompute_logprob_gap(
     return logprob_gap
 
 
+def _gaussian_kl_stats(kl: torch.Tensor, mask: torch.Tensor | None) -> torch.Tensor:
+    """Sum joint KL over valid actions and count the contributing rollout rows."""
+    if mask is None:
+        return torch.stack((kl.sum(), kl.new_tensor(len(kl))))
+    mask = mask.reshape(len(kl), -1).bool()
+    per_action = kl.reshape(len(kl), mask.shape[1], -1).sum(dim=-1)
+    total = per_action.masked_fill(~mask, 0).sum()
+    return torch.stack((total, mask.any(dim=-1).sum()))
+
+
 class EmbodiedFSDPActor(FSDPModelManager, Worker):
     """FSDP-backed actor worker for embodied RL policy training.
 
@@ -1145,11 +1155,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             stats = self.model.value_stats
             for pool in self.rollout_batches:
                 for key in ("prev_values", "returns"):
-                    stats.update(pool[key], world_size=self._world_size)
+                    stats.update(
+                        pool[key],
+                        mask=pool.get("loss_mask"),
+                        world_size=self._world_size,
+                    )
             for pool in self.rollout_batches:
                 for key in ("prev_values", "returns"):
                     pool[key] = stats.normalize(pool[key].to(self.device)).cpu()
-            append_to_dict(metrics, {"normalization/value_count": stats.count.item()})
+            append_to_dict(
+                metrics, {"normalization/value_count": stats.count.mean().item()}
+            )
         if self.cfg.algorithm.get("recompute_logprobs", False):
             for pool, env_name in zip(
                 self.rollout_batches, self._pool_env_names, strict=True
@@ -1164,7 +1180,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             for pool in self.rollout_batches:
                 states = pool["forward_inputs"]["states"]
                 stats.update(
-                    states[..., : stats.mean.numel()], world_size=self._world_size
+                    states[..., : stats.mean.numel()],
+                    mask=pool.get("loss_mask"),
+                    world_size=self._world_size,
                 )
             append_to_dict(metrics, {"normalization/obs_count": stats.count.item()})
         if self.cfg.algorithm.get("adaptive_kl_threshold") is None:
@@ -1201,12 +1219,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         """Extra keyword arguments forwarded to the policy loss."""
         return {}
 
+    def _mean_gaussian_kl(self, batches: list[torch.Tensor]) -> float | None:
+        """Average global batch means, ignoring batches with no valid samples."""
+        stats = torch.stack(batches)
+        if self._world_size > 1:
+            torch.distributed.all_reduce(stats)
+        totals, counts = stats.unbind(dim=-1)
+        valid = counts > 0
+        if not valid.any():
+            return None
+        return (totals[valid] / counts[valid]).mean().item()
+
     def _step_adaptive_lr(self, kl: float, threshold: float) -> None:
         """Adjust the learning rate using the mean Gaussian KL across actor ranks."""
-        if self._world_size > 1:
-            total = torch.tensor(kl, device=self.device)
-            torch.distributed.all_reduce(total)
-            kl = total.item() / self._world_size
         if not math.isfinite(kl):
             raise FloatingPointError(f"Expected finite Gaussian KL, got {kl}.")
         for group in self.optimizer.param_groups:
@@ -1232,13 +1257,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 global_batch_rows = sum(
                     batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
                 )
-                if threshold is not None:
-                    weights = [
-                        batch["prev_logprobs"].shape[0]
-                        for _, batch in micro_batch_entries
-                    ]
+                batch_kl = []
                 for idx, (env_name, batch) in enumerate(micro_batch_entries):
-                    self.train_micro_batch(
+                    kl_stats = self.train_micro_batch(
                         micro_batch=batch,
                         metrics=metrics,
                         is_last=(idx + 1) == len(micro_batch_entries),
@@ -1248,6 +1269,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         if kl_probe is not None and kl_probe.needs_reference
                         else None,
                     )
+                    if kl_stats is not None:
+                        batch_kl.append(kl_stats)
                     # Drop device tensors before staging the next microbatch.
                     micro_batch_entries[idx] = None
                     del batch
@@ -1259,10 +1282,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 self.finish_global_batch(metrics, kl_probe=kl_probe)
                 updates_used += 1
                 if threshold is not None:
-                    batch_kl = metrics["actor/gaussian_kl"][-len(weights) :]
-                    epoch_kl.append(np.average(batch_kl, weights=weights))
-                    if len(epoch_kl) == len(self._global_batch_plan):
-                        self._step_adaptive_lr(float(np.mean(epoch_kl)), threshold)
+                    epoch_kl.append(torch.stack(batch_kl).sum(dim=0))
+                    complete = len(epoch_kl) == len(self._global_batch_plan)
+                    if complete or (kl_probe is not None and kl_probe.stopped):
+                        kl = self._mean_gaussian_kl(epoch_kl)
+                        if kl is not None and complete:
+                            self._step_adaptive_lr(kl, threshold)
+                        append_to_dict(metrics, {"actor/gaussian_kl": kl or 0.0})
                         epoch_kl.clear()
                 if kl_probe is not None and kl_probe.stopped:
                     break
@@ -1287,7 +1313,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         global_batch_rows: int | None = None,
         env_name: str | None = None,
         kl_probe: UpdateKLProbe | None = None,
-    ) -> None:
+    ) -> torch.Tensor | None:
         """Accumulate the gradient of one micro-batch.
 
         Args:
@@ -1298,6 +1324,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 ``gradient_accumulation`` micro-batches of this size.
             env_name: Optional ``actor.model.envs`` key for this micro-batch.
             kl_probe: Probe capturing the reference statistics for this batch.
+
+        Returns:
+            Gaussian KL sum and valid row count when adaptive scheduling is enabled.
         """
         micro_batch_rows = micro_batch["prev_logprobs"].shape[0]
         if global_batch_rows is None:
@@ -1414,6 +1443,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_kwargs.update(self.extra_loss_kwargs(micro_batch, output_dict))
 
         loss, metrics_data = policy_loss(**loss_kwargs)
+        kl_stats = None
         if adaptive_kl:
             with torch.no_grad():
                 mean = output_dict["action_means"].detach()
@@ -1425,7 +1455,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 kl = log_ratio + 0.5 * (
                     (-2 * log_ratio).expm1() + normalized_delta.square()
                 )
-                metrics_data["actor/gaussian_kl"] = kl.sum(dim=-1).mean().item()
+                kl_stats = _gaussian_kl_stats(kl.float(), loss_mask)
                 host_inputs["old_action_mean"].copy_(mean)
                 host_inputs["old_action_logstd"].copy_(logstd)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
@@ -1474,6 +1504,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         metrics_data["actor/total_loss"] = loss.detach().item()
         append_to_dict(metrics, metrics_data)
+        return kl_stats
 
     def set_global_step(self, global_step: int) -> None:
         """

@@ -537,6 +537,31 @@ def test_dex_hand_retains_terminal_states_and_counts_actual_success(
     )
 
 
+def test_ppo_normalization_ignores_masked_observations_and_actions():
+    from rlinf.models.embodiment.mlp_policy.mlp_policy import RunningMoments
+
+    mask = torch.tensor([[True, True], [True, False], [False, False]])
+    samples = torch.tensor([[1.0, 2.0], [3.0, 4.0], [100.0, 100.0]])
+    obs = RunningMoments(2)
+    obs.update(samples, mask=mask)
+    reference = RunningMoments(2)
+    reference.update(samples[:2])
+    torch.testing.assert_close(obs.state_dict(), reference.state_dict())
+
+    values = RunningMoments(2, per_feature_count=True)
+    values.update(samples, mask=mask)
+    for column in range(2):
+        reference = RunningMoments(1)
+        reference.update(samples[mask[:, column], column].unsqueeze(-1))
+        for key, actual in values.state_dict().items():
+            torch.testing.assert_close(
+                actual[column], reference.state_dict()[key].squeeze()
+            )
+    before = {key: value.clone() for key, value in values.state_dict().items()}
+    values.update(samples, mask=torch.zeros_like(mask))
+    torch.testing.assert_close(values.state_dict(), before)
+
+
 @pytest.mark.parametrize("normalize_values", [False, True])
 @pytest.mark.parametrize("adaptive_kl", [False, True])
 def test_ppo_value_normalization_and_distribution_are_independent(
