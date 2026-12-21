@@ -1,7 +1,7 @@
 Environment Server and Sandboxes
 ================================
 
-RLinf separates environment execution from training with an HTTP environment server and three independent isolation layers: separate Python virtual environments, subprocess hosting, and session sandboxes. This split keeps conflicting simulator packages out of the training stack, keeps slow-starting simulators warm across runs, scales single-scene CPU simulators across worker processes, and contains untrusted agent tasks. This page explains how client handles map to hosted instances and parallel environments, how the three isolation layers combine, and how instance ownership coordinates rollouts with training updates.
+RLinf separates environment execution from training with an HTTP environment server and a two-level isolation model: an outer Python virtual environment isolates dependencies for the server process, and each hosted environment chooses an execution mode—in-process, subprocess hosting, or a session sandbox—based on the workload. This split keeps conflicting simulator packages out of the training stack, keeps slow-starting simulators warm across runs, scales single-scene CPU simulators across worker processes, and contains untrusted agent tasks. This page explains how client handles map to hosted instances and parallel environments, how the two isolation levels work together, and how instance ownership coordinates rollouts with training updates.
 
 Unified Client-Server Runtime
 -----------------------------
@@ -32,23 +32,25 @@ Three execution patterns cover every environment family under this single model:
 
 Across multiple nodes, a cluster server launches one shard per node behind a single head URL. Clients read the global instance table from the head once on connect, then use ``client[i]`` to exchange tensors directly with the shard that owns that instance, keeping the head node off the data path.
 
-Three Independent Isolation Layers
-----------------------------------
+Two-Level Isolation Model
+-------------------------
 
-Different workloads need different boundaries: a simulator may need its own Python packages, a physics engine may require a dedicated OS process main thread, and a coding agent may need a filesystem or container sandbox. RLinf splits isolation into three independent layers that act at different scopes and combine as needed.
+Different workloads need different boundaries: conflicting Python packages sit at the server level, whereas runtime isolation inside the server depends on whether the workload is a trusted script, a physics simulator, or an untrusted agent. RLinf separates isolation into two levels: an outer Python virtual environment for the server process, and a per-environment execution mode chosen inside the server.
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_isolation_layers.svg
    :align: center
    :width: 100%
-   :alt: Three independent isolation layers: Python environment at server scope, subprocess hosting at instance scope with single-layer forwarding, and session sandboxes
+   :alt: Two-level isolation model: outer Python virtual environment separating EnvServer from training, and inner execution mode selecting in-process, subprocess hosting, or a session sandbox
 
-   Three independent isolation layers and the single-subprocess-layer guarantee.
+   Outer dependency isolation via Python virtual environment, and three per-environment execution modes inside the server.
 
-**Python environment selection** applies to the whole server process. When simulator dependencies conflict with the training environment, RLinf launches the server directly inside the target virtual environment and hands its URL straight to the client, so traffic never proxies through the caller process.
+**Level 1: Python virtual environment (server process).** When simulator packages conflict with the training environment, RLinf launches the server directly inside the target virtual environment and hands its URL straight to the client, so traffic never proxies through the caller process.
 
-**Subprocess hosting** applies per hosted instance. Each instance runs on the main thread of a persistent child process over local IPC, isolating thread-unsafe simulators such as MuJoCo OpenGL/EGL or single-threaded C++ engines. This layer also supports CPU thread limits, core pinning, RPC timeouts, and freeing GPU memory by restarting the child process. RLinf enforces at most one subprocess layer: when an environment already manages its own worker processes (such as BatchVectorEnv), the server forwards process settings directly to those workers instead of nesting another subprocess.
+**Level 2: Execution mode (per hosted environment).** Inside that server process, each environment uses one of three execution modes:
 
-**Session sandboxes** apply per active task session to contain untrusted shell commands and file writes, or to run tasks in custom OCI images; leave sandboxing off for trusted Python tasks and GPU simulators. Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing.
+- **In-process (default):** Trusted Python tasks and GPU simulators that do not need memory offload run directly inside the server process with minimal overhead.
+- **Subprocess hosting (simulators):** Thread-unsafe simulators (such as MuJoCo OpenGL/EGL or single-threaded C++ engines) and GPU simulators that free memory by restarting run in a dedicated child process over local IPC, with CPU thread limits, core pinning, and RPC timeout termination. When a simulator already manages parallel worker processes (such as BatchVectorEnv), the server keeps the wrapper in-process and forwards those process settings straight to the workers so runtime stays at most one subprocess layer.
+- **Session sandbox (agent tasks):** Untrusted shell commands, file writes, or custom OCI images run inside a per-session sandbox (not combined with single-instance subprocess hosting). Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing.
 
 .. list-table::
    :header-rows: 1

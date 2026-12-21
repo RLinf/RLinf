@@ -3,7 +3,7 @@ Serve and Isolate Environments
 
 Use this guide to isolate simulators in separate Python virtual environments, run thread-unsafe tasks in child processes, contain agent tasks in sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
 
-Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and isolation layers work, see :doc:`../concepts/env_server`.
+Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and two-level isolation work, see :doc:`../concepts/env_server`.
 
 Install and Verify Environments
 -------------------------------
@@ -141,7 +141,7 @@ Training runs close env workers on both normal and failed exits and release resi
 See Also
 --------
 
-- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and isolation layers.
+- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and two-level isolation.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
 - :doc:`../extending/new_env` to add a custom Python task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

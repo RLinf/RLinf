@@ -141,7 +141,7 @@
 相关页面
 --------
 
-- 查看客户端与实例对应关系、并行模式与三层隔离机制，见 :doc:`../concepts/env_server`。
+- 查看客户端与实例对应关系、并行模式与两级隔离结构，见 :doc:`../concepts/env_server`。
 - 查看传输通道协商与跨机性能数据，见 :doc:`../concepts/http_transport`。
 - 查看如何新增单实例任务、多进程 CPU 模拟器、批量 GPU 模拟器或接入 OpenEnv 服务，见 :doc:`../extending/new_env`。
 - 查看如何实现自定义沙箱后端，见 :doc:`../extending/new_sandbox`。
