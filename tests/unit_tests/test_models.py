@@ -1789,6 +1789,7 @@ def test_batch_invariant_linear_validation(monkeypatch):
         cuda_w_bf16 = torch.randn(3, 4, device="cuda", dtype=torch.bfloat16)
         cuda_b_bf16 = torch.randn(3, device="cuda", dtype=torch.bfloat16)
         cuda_w_fp64 = torch.randn(3, 4, device="cuda", dtype=torch.float64)
+        cuda_b_fp64 = torch.randn(3, device="cuda", dtype=torch.float64)
     else:
         monkeypatch.setattr(torch.version, "cuda", "12.4")
         cuda_dev = torch.device("cuda", 0)
@@ -2635,12 +2636,15 @@ def test_openpi_siglip_vit_train_eval_parity_with_fast_path_disabled():
 
 @_requires_batch_invariant_cuda
 @pytest.mark.parametrize("pi05", [True, False])
-def test_openpi_pi0_and_pi0rl_batch_invariant_gpu_parity(pi05):
+def test_openpi_pi0_and_pi0rl_batch_invariant_gpu_parity(pi05, monkeypatch):
     pytest.importorskip("triton")
+    from rlinf.models.embodiment.openpi.modules import utils as openpi_utils
     from rlinf.models.embodiment.openpi.modules.model import Observation
     from rlinf.models.embodiment.openpi.pi0 import Pi0
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
     from rlinf.models.embodiment.openpi.tasks.rl import Pi0RL, Pi0RLConfig
+
+    monkeypatch.setattr(openpi_utils, "_torch_compile_enabled", True)
 
     torch.manual_seed(0)
     cfg = Pi0Config(

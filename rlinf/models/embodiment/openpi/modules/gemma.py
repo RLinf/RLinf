@@ -346,7 +346,14 @@ class Attention(nn.Module):
         v = torch.cat([v for v in v_parts if v is not None], dim=1)
 
         # Apply RoPE
-        rope = _apply_rope_pytorch if self.pytorch_numerics else _apply_rope
+        if self.pytorch_numerics:
+            rope = _apply_rope_pytorch
+        elif self.batch_invariant_attention:
+            # Keep RoPE eager so TorchInductor does not emit different kernels
+            # for 1-head keys under no_grad rollout vs grad-enabled training.
+            rope = _apply_rope_eager
+        else:
+            rope = _apply_rope
         q = rope(q, positions=positions)
         k = rope(k, positions=positions)
 
