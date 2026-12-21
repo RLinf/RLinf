@@ -295,8 +295,13 @@ jobs:
               - 'tests/e2e_tests/evaluations/*behavior*'
             embodied_isaaclab: &embodied_isaaclab
               - 'rlinf/envs/sim/isaaclab/**'
+              - 'rlinf/models/embodiment/go2_policy/**'
+              - 'examples/embodiment/go2_abc/**'
               - 'examples/embodiment/config/env/isaaclab*.yaml'
+              - 'examples/embodiment/config/isaaclab_go2_*_ppo.yaml'
+              - 'examples/embodiment/config/model/*go2*'
               - 'tests/e2e_tests/embodied/*isaaclab*'
+              - 'tests/e2e_tests/embodied/*go2*'
             embodied_metaworld: &embodied_metaworld
               - 'rlinf/envs/sim/metaworld/**'
               - 'examples/embodiment/config/env/metaworld*.yaml'
@@ -880,6 +885,9 @@ jobs:
             unit_cpu_only: &unit_cpu_only
               - 'cli/**'
               - 'rlinf/robotics/**'
+              - 'rlinf/models/embodiment/go2_policy/**'
+              - 'examples/embodiment/go2_abc/**'
+              - 'tests/fixtures/go2_control_reference.json'
               - 'rlinf/agents/**'
               - 'rlinf/workers/agent/**'
               - 'rlinf/workers/rollout_buffer/**'
@@ -991,6 +999,7 @@ jobs:
               - 'cli/**'
               - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
+              - 'tests/fixtures/go2_control_reference.json'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
               - 'docker/README.md'

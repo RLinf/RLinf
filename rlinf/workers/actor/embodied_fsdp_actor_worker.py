@@ -39,6 +39,7 @@ from rlinf.data.storage.lerobot import resolve_lerobot_repo_id
 from rlinf.data.storage.replay import EnvReplayBuffer, TrajectoryReplayBuffer
 from rlinf.envs.layout import EnvSpec
 from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+from rlinf.hybrid_engines.fsdp.optim import adapt_learning_rate
 from rlinf.hybrid_engines.weight_syncer import WeightSyncer
 from rlinf.models import get_model
 from rlinf.models.embodiment.base_policy import ForwardType
@@ -1147,6 +1148,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if kl_probe is not None:
             kl_probe.begin_round(self.cfg.actor.global_batch_size // self._world_size)
 
+        desired_kl = OmegaConf.select(self.cfg, "algorithm.desired_kl")
         try:
             updates_used = 0
             self.optimizer.zero_grad()
@@ -1154,6 +1156,8 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 self._global_batch_entries() for _ in range(self.update_epoch)
             )
             for micro_batch_entries in global_batches:
+                if desired_kl is not None:
+                    self._ppo_kl_sum = torch.zeros(2, device=self.device)
                 global_batch_rows = sum(
                     batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
                 )
@@ -1270,6 +1274,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         if kl_probe is not None:
             kl_probe.capture_reference(output_dict.pop("denoise_probe"), loss_mask)
+        if OmegaConf.select(self.cfg, "algorithm.desired_kl") is not None:
+            if "kl_divergence" not in output_dict:
+                raise ValueError(
+                    "algorithm.desired_kl requires the policy to return a "
+                    "kl_divergence tensor for its sampled actions"
+                )
+            kl = output_dict["kl_divergence"].detach().reshape(micro_batch_rows)
+            count = micro_batch_rows
+            if loss_mask is not None:
+                valid = loss_mask.reshape(micro_batch_rows, -1).any(dim=-1)
+                kl = kl.masked_fill(~valid, 0)
+                count = valid.sum()
+            self._ppo_kl_sum[0] += kl.sum()
+            self._ppo_kl_sum[1] += count
 
         if SupportedModel(self.cfg.actor.model.model_type) in [
             SupportedModel.GR00T,
@@ -1373,6 +1391,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     ) -> None:
         """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
+        desired_kl = OmegaConf.select(self.cfg, "algorithm.desired_kl")
+        if desired_kl is not None:
+            torch.distributed.all_reduce(self._ppo_kl_sum)
+            kl = (self._ppo_kl_sum[0] / self._ppo_kl_sum[1].clamp_min(1)).item()
+            adapt_learning_rate(self.optimizer, kl, desired_kl)
+            append_to_dict(metrics, {"actor/analytic_kl": kl})
         grad_norm, lr_list = self.optimizer_step()
         self.optimizer.zero_grad()
         with (
