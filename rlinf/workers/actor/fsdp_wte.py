@@ -55,6 +55,7 @@ def push_fsdp_weights(
             bucket.pop(BucketWeightSyncer._TOTAL_BUCKETS_KEY, None)
             bucket.pop(BucketWeightSyncer._SYNCER_VERSION_KEY, None)
             yield convert(bucket) if convert else bucket
+            del bucket
             sent += 1
 
     client.sync_buckets(buckets(), str(version))

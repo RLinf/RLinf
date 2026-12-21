@@ -23,6 +23,7 @@ import time
 import uuid
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     import aiohttp
@@ -70,8 +71,18 @@ class WteHttpClient:
         self.nccl_lib_path = nccl_lib_path
         self.device_index = device_index
         self._uncertain_update: Optional[str] = None
+        # Legacy receivers bind start/finish IDs but reject them on chunks.
+        self._active_update_id: Optional[str] = None
         self._chunk_update_id: Optional[str] = None
         self._session = requests.Session()
+        endpoint = urlsplit(self.base_url)
+        if endpoint.scheme == "http" and endpoint.hostname in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        }:
+            self._session.trust_env = False
+        self._tls_context: Optional[ssl.SSLContext] = None
         self._wte_initialized = False
         self._nccl_sender: Any = None
 
@@ -119,6 +130,8 @@ class WteHttpClient:
             verify = settings["verify"]
             if verify is False:
                 tls = False
+            elif self._tls_context is not None:
+                tls = self._tls_context
             else:
                 ca = requests.certs.where() if verify is True else verify
                 if ca and os.path.isdir(ca):
@@ -131,6 +144,7 @@ class WteHttpClient:
                         tls.load_cert_chain(*cert)
                     else:
                         tls.load_cert_chain(cert)
+                self._tls_context = tls
         remaining = min(self.timeout, deadline - time.monotonic())
         if remaining <= 0:
             raise TimeoutError(f"Weight transfer deadline expired before {path}")
@@ -333,10 +347,15 @@ class WteHttpClient:
                 "Keep inference paused, restore the receiver, then reconnect with a new client."
             )
         update_id = payload.get("update_id")
+        if self._active_update_id is not None and update_id != self._active_update_id:
+            raise ValueError(f"Already updating {self._active_update_id!r}")
         response = None
         try:
             response = self._post("/start_weight_update", payload)
             self._chunk_update_id = self._resolve_chunk_update_id(update_id, response)
+            self._active_update_id = (
+                None if response.get("outcome") == "COMMITTED" else update_id
+            )
             return response
         except requests.RequestException as exc:
             # Only a rejected start can skip abort. The status request runs after start.
@@ -465,7 +484,7 @@ class WteHttpClient:
         return self._end_update("/abort_weight_update", {}, update_id)
 
     def _end_update(self, path: str, payload: dict, update_id: Optional[str]) -> dict:
-        active = self._chunk_update_id
+        active = self._active_update_id
         if update_id is None:
             update_id = active
         elif active is not None and update_id != active:
@@ -480,6 +499,7 @@ class WteHttpClient:
             raise
         finally:
             self._chunk_update_id = None
+            self._active_update_id = None
 
     # ------------------------------------------------------------------
     # High-level sync helpers

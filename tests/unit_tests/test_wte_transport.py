@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline unit tests for RLinf's unified HTTP + Native WTE rollout stack.
+"""Tests for managed vLLM processes and WTE weight updates.
 
 GPU cases skip when the required CUDA devices are unavailable.
 """
@@ -1050,7 +1050,7 @@ def test_nccl_init_failure_restores_trainer_device():
 @pytest.mark.parametrize("method", ["finish_weight_update", "abort_weight_update"])
 def test_default_end_binds_and_clears_named_session(method):
     client = WteHttpClient("http://receiver")
-    client._chunk_update_id = "named"
+    client._active_update_id = client._chunk_update_id = "named"
     with patch.object(
         client._session, "post", return_value=_mock_json_response({})
     ) as send:
@@ -1061,7 +1061,7 @@ def test_default_end_binds_and_clears_named_session(method):
 
 def test_failed_abort_blocks_reuse():
     client = WteHttpClient("http://receiver")
-    client._chunk_update_id = "named"
+    client._active_update_id = client._chunk_update_id = "named"
     with patch.object(client._session, "post", side_effect=requests.Timeout):
         with pytest.raises(ValueError, match="active update"):
             client.abort_weight_update("other")
@@ -1095,3 +1095,100 @@ def test_packed_bucket_keeps_wire_order_and_checks_layout(monkeypatch):
     monkeypatch.setattr(nccl_sender, "_PACKED_BUFFER_BYTES", 4)
     with pytest.raises(ValueError, match="exceeds"):
         nccl_sender._pack_bucket([a, b])
+
+
+def test_legacy_named_session_uses_default_finish_id():
+    client = WteHttpClient("http://legacy")
+    with (
+        patch.object(client, "_get", return_value={"weight_version": "1"}),
+        patch.object(client, "_post", return_value={"update_id": "ours"}) as post,
+    ):
+        client.start_weight_update(update_id="ours")
+        assert client.weight_update_payload({}) == {"update_info": {}}
+        with pytest.raises(ValueError, match="Already updating"):
+            client.start_weight_update(update_id="other")
+        client.finish_weight_update()
+        post.assert_called_with("/finish_weight_update", {"update_id": "ours"})
+        client.start_weight_update()
+        client.abort_weight_update()
+        post.assert_called_with("/abort_weight_update", {})
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_runner_keeps_inference_closed_after_failed_transfer(interrupt):
+    from rlinf.runners.vllm_wte_runner import VLLMWTERunner
+
+    actor, rollout, session = MagicMock(), MagicMock(), MagicMock()
+    rollout.init_worker.return_value.wait.return_value = ["http://receiver"]
+    runner = VLLMWTERunner(actor, rollout, session)
+    runner.init_workers()
+    session.set_loaded_versions.reset_mock()
+    if interrupt:
+        actor.push_weights.return_value.wait.side_effect = RuntimeError("partial")
+    else:
+        actor.push_weights.return_value.wait.return_value = [2]
+        rollout.loaded_version.return_value.wait.return_value = [0]
+    with pytest.raises(RuntimeError, match="partial|Expected version"):
+        runner.update_weights(1)
+    assert runner.version == 0
+    rollout.resume.assert_not_called()
+    session.set_loaded_versions.assert_not_called()
+    with pytest.raises(RuntimeError, match="incomplete update"):
+        runner.complete({})
+    session.complete.assert_not_called()
+
+
+def test_watchdog_stops_service_after_worker_death(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import psutil
+
+    from rlinf.workers.rollout.vllm import _watchdog
+
+    marker = tmp_path / "pid"
+    server = (
+        "import os, time, pathlib; "
+        f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid())); "
+        "time.sleep(60)"
+    )
+    command = [
+        sys.executable,
+        "-S",
+        str(Path(_watchdog.__file__)),
+        "PARENT",
+        sys.executable,
+        "-S",
+        "-c",
+        server,
+    ]
+    # Use a short-lived parent independent of the test runner.
+    parent_code = (
+        f"import os, subprocess, time; args={command!r}; "
+        "args[3]=str(os.getpid()); "
+        "p=subprocess.Popen(args, start_new_session=True, stdout=subprocess.DEVNULL); "
+        "print(p.pid, flush=True); time.sleep(60)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-S", "-c", parent_code], stdout=subprocess.PIPE
+    ) as parent:
+        pgid = int(parent.stdout.readline())
+        try:
+            deadline = time.monotonic() + 8
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            service = psutil.Process(int(marker.read_text()))
+            parent.kill()
+            parent.wait(timeout=5)
+            while service.is_running() and service.status() != psutil.STATUS_ZOMBIE:
+                if time.monotonic() > deadline:
+                    pytest.fail("Service survived the death of its owner")
+                time.sleep(0.05)
+        finally:
+            parent.kill()
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 from rlinf.scheduler import WorkerGroup
@@ -49,37 +50,43 @@ class VLLMWTERunner:
         self.actor = actor
         self.rollout = rollout
         self.session = session
+        self._lock = threading.Lock()
         self.version = 0
         self._ready = False
 
     def init_workers(self) -> str:
         """Start from the same on-disk checkpoint on both sides."""
-        (url,) = self.rollout.init_worker().wait()
-        self.actor.init_worker(url).wait()
-        self.session.set_backend_endpoints(server_urls=[url]).wait()
-        self.session.set_loaded_versions({0: self.version}).wait()
-        self._ready = True
-        return url
+        with self._lock:
+            if self._ready or self.version:
+                raise RuntimeError("Create a new runner to restore a checkpoint")
+            (url,) = self.rollout.init_worker().wait()
+            self.actor.init_worker(url).wait()
+            self.session.set_backend_endpoints(server_urls=[url]).wait()
+            self.session.set_loaded_versions({0: self.version}).wait()
+            self._ready = True
+            return url
 
     def update_weights(self, version: int) -> int:
         """Push a full checkpoint, validate the receiver, then publish it."""
-        if not self._ready or version <= self.version:
-            raise ValueError("Expected a ready server and an increasing version")
-        self._ready = False
-        self.rollout.pause().wait()
-        (count,) = self.actor.push_weights(version).wait()
-        (loaded,) = self.rollout.loaded_version().wait()
-        if loaded != version:
-            raise RuntimeError(f"Expected version {version}, receiver has {loaded}")
-        self.rollout.resume().wait()
-        self.session.set_loaded_versions({0: loaded}).wait()
-        self.version = loaded
-        self._ready = True
-        return count
+        with self._lock:
+            if not self._ready or version <= self.version:
+                raise ValueError("Expected a ready server and an increasing version")
+            self._ready = False
+            self.rollout.pause().wait()
+            (count,) = self.actor.push_weights(version).wait()
+            (loaded,) = self.rollout.loaded_version().wait()
+            if loaded != version:
+                raise RuntimeError(f"Expected version {version}, receiver has {loaded}")
+            self.session.set_loaded_versions({0: loaded}).wait()
+            self.rollout.resume().wait()
+            self.version = loaded
+            self._ready = True
+            return count
 
     def complete(self, request: dict) -> tuple[int, dict]:
         """Run one synchronous request at a published version."""
-        if not self._ready:
-            raise RuntimeError("Inference unavailable during an incomplete update")
-        (result,) = self.session.complete(request).wait()
-        return result
+        with self._lock:
+            if not self._ready:
+                raise RuntimeError("Inference unavailable during an incomplete update")
+            (result,) = self.session.complete(request).wait()
+            return result
