@@ -97,8 +97,8 @@ class RMBenchEnv:
             "episodes": cfg.rollout_epoch,
             "max_episode_steps": cfg.max_episode_steps,
             "record_video": cfg.video_cfg.save_video,
-            "short_memory": OmegaConf.to_container(cfg.short_memory, resolve=True)
-            if cfg.get("short_memory") is not None
+            "short_memory": OmegaConf.to_container(short_memory, resolve=True)
+            if short_memory is not None
             else None,
         }
         self._connection, child = Pipe()
@@ -146,30 +146,27 @@ class RMBenchEnv:
             self.close()
             raise
 
+    def _worker_exit_error(self, action: str) -> RuntimeError:
+        process = self._process
+        self.close()
+        returncode = process.returncode if process is not None else None
+        return RuntimeError(
+            f"RMBench simulator exited unexpectedly during {action} "
+            f"(exit code {returncode})."
+        )
+
     def _recv(self, action: str) -> Any:
         try:
             return self._connection.recv()
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            process = self._process
-            self.close()
-            returncode = process.returncode if process is not None else None
-            raise RuntimeError(
-                f"RMBench simulator exited unexpectedly during {action} "
-                f"(exit code {returncode})."
-            ) from exc
+            raise self._worker_exit_error(action) from exc
 
     def _request(self, command: str, payload: Any = None) -> Any:
         try:
             self._connection.send((command, payload))
-            return self._connection.recv()
         except (EOFError, BrokenPipeError, ConnectionResetError) as exc:
-            process = self._process
-            self.close()
-            returncode = process.returncode if process is not None else None
-            raise RuntimeError(
-                f"RMBench simulator exited unexpectedly during {command!r} "
-                f"(exit code {returncode})."
-            ) from exc
+            raise self._worker_exit_error(repr(command)) from exc
+        return self._recv(repr(command))
 
     def reset(self) -> tuple[dict[str, Any], dict[str, Any]]:
         """Reset to the next scene accepted by the RMBench expert."""

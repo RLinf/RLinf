@@ -97,7 +97,7 @@ def _embedded_image_stats(images: list[bytes]) -> dict[str, np.ndarray]:
     samples = []
     for index in sample_indices(len(images)):
         with Image.open(BytesIO(images[index])) as image:
-            array = np.asarray(image).transpose(2, 0, 1)
+            array = np.asarray(image.convert("RGB")).transpose(2, 0, 1)
             samples.append(auto_downsample_height_width(array))
     stats = get_feature_stats(np.stack(samples), axis=(0, 2, 3), keepdims=True)
     return {
@@ -129,16 +129,16 @@ def write_embedded_episode(
     num_frames = next(iter(lengths.values()))
     episode_index = metadata.total_episodes
     frame_indices = np.arange(num_frames, dtype=np.int64)
-    if metadata.get_task_index(task) is None:
+    task_index = metadata.get_task_index(task)
+    if task_index is None:
         metadata.add_task(task)
+        task_index = metadata.get_task_index(task)
     columns = {
         **columns,
         "index": frame_indices + metadata.total_frames,
         "frame_index": frame_indices,
         "episode_index": np.full(num_frames, episode_index, dtype=np.int64),
-        "task_index": np.full(
-            num_frames, metadata.get_task_index(task), dtype=np.int64
-        ),
+        "task_index": np.full(num_frames, task_index, dtype=np.int64),
         "timestamp": (frame_indices / metadata.fps).astype(np.float32),
     }
     stats = compute_episode_stats(columns, metadata.features)

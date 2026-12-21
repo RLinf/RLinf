@@ -890,6 +890,7 @@ jobs:
               - 'toolkits/openwam/**'
               # test_data.py and test_envs.py load these scripts and configs.
               - 'examples/reward/preprocess_reward_dataset.py'
+              - 'rlinf/envs/sim/rmbench/**'
               - 'toolkits/rmbench/**'
               - 'evaluations/rmbench/*.yaml'
               - 'examples/sft/config/rmbench_sft_openpi_pi05.yaml'

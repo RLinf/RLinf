@@ -8771,10 +8771,8 @@ def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
     )
     raw = rgb_buf.getvalue()
     assert raw[:2] == b"\xff\xd8"
-    other_com = (
-        b"\xff\xfe" + len(b"OTHER\x00").__add__(2).to_bytes(2, "big") + b"OTHER\x00"
-    )
-    xpl_com = b"\xff\xfe" + len(b"XPL-RGB1").__add__(2).to_bytes(2, "big") + b"XPL-RGB1"
+    other_com = b"\xff\xfe" + (len(b"OTHER\x00") + 2).to_bytes(2, "big") + b"OTHER\x00"
+    xpl_com = b"\xff\xfe" + (len(b"XPL-RGB1") + 2).to_bytes(2, "big") + b"XPL-RGB1"
     marked = raw[:2] + other_com + xpl_com + raw[2:]
     assert _rgb_image(marked) == marked
 
@@ -8940,9 +8938,7 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
         buf = BytesIO()
         Image.new("RGB", (4, 4), color=color).save(buf, format="JPEG", quality=95)
         raw = buf.getvalue()
-        xpl_com = (
-            b"\xff\xfe" + len(b"XPL-RGB1").__add__(2).to_bytes(2, "big") + b"XPL-RGB1"
-        )
+        xpl_com = b"\xff\xfe" + (len(b"XPL-RGB1") + 2).to_bytes(2, "big") + b"XPL-RGB1"
         return raw[:2] + xpl_com + raw[2:]
 
     def _write_episode(

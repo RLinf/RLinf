@@ -31,6 +31,8 @@ if TYPE_CHECKING:
 
 logger = get_logger()
 FPS = 15
+ACTION_DIM = 14
+VAL_EPISODES_PER_TASK = 5
 CAMERAS = {
     "cam_high": "cam_head",
     "cam_left_wrist": "cam_left_wrist",
@@ -43,8 +45,8 @@ JOINT_FIELDS = (
     "right_ee_joint_states",
 )
 FEATURES = {
-    "observation.state": {"dtype": "float32", "shape": (14,), "names": None},
-    "action": {"dtype": "float32", "shape": (14,), "names": None},
+    "observation.state": {"dtype": "float32", "shape": (ACTION_DIM,), "names": None},
+    "action": {"dtype": "float32", "shape": (ACTION_DIM,), "names": None},
     **{
         f"observation.images.{camera}": {
             "dtype": "image",
@@ -106,9 +108,10 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
     task_episodes: list[tuple[Path, list[Path]]] = []
     for task in tasks:
         paths = sorted(task.glob("*.hdf5"))
-        if len(paths) <= 5:
+        if len(paths) <= VAL_EPISODES_PER_TASK:
             raise ValueError(
-                f"Expected more than 5 episodes in {task}, found {len(paths)}."
+                f"Expected more than {VAL_EPISODES_PER_TASK} episodes in {task}, "
+                f"found {len(paths)}."
             )
         task_episodes.append((task, paths))
     config = get_openpi_config("pi05_rmbench")
@@ -130,12 +133,26 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
         for split in ("train", "val")
     }
     for _, paths in tqdm.tqdm(task_episodes, desc="Preparing RMBench tasks"):
-        val_indices = set(np.random.default_rng(42).permutation(len(paths))[:5])
+        val_indices = set(
+            np.random.default_rng(42).permutation(len(paths))[:VAL_EPISODES_PER_TASK]
+        )
         for index, path in enumerate(paths):
             with h5py.File(path, "r") as episode:
                 fps = episode["additional_info/frequency"][()]
+                if fps != FPS:
+                    raise ValueError(f"Expected {FPS} Hz in {path}, got {fps} Hz.")
                 states = _read_joints(episode["state"])
                 actions = _read_joints(episode["action"])
+                frames = len(states)
+                if (
+                    not frames
+                    or states.shape != (frames, ACTION_DIM)
+                    or actions.shape != (frames, ACTION_DIM)
+                ):
+                    raise ValueError(
+                        f"Expected aligned, nonempty {ACTION_DIM}D states and actions "
+                        f"in {path}, got {states.shape} and {actions.shape}."
+                    )
                 prompt = json.loads(episode["instructions"][()])[0]
                 images = {
                     f"observation.images.{camera}": [
@@ -144,18 +161,6 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
                     ]
                     for camera, source in CAMERAS.items()
                 }
-            if fps != FPS:
-                raise ValueError(f"Expected {FPS} Hz in {path}, got {fps} Hz.")
-            frames = len(states)
-            if (
-                not frames
-                or states.shape != (frames, 14)
-                or actions.shape != (frames, 14)
-            ):
-                raise ValueError(
-                    f"Expected aligned, nonempty 14D states and actions in {path}, "
-                    f"got {states.shape} and {actions.shape}."
-                )
             split = "val" if index in val_indices else "train"
             write_embedded_episode(
                 metadata[split],

@@ -13,6 +13,8 @@
 # limitations under the License.
 
 
+"""Subprocess worker hosting an RMBench SAPIEN/CuRobo simulator instance."""
+
 import ctypes
 import json
 import os
@@ -189,11 +191,12 @@ class RMBenchSimulator:
                 main_history[0, i] = head
                 wrist_history[0, i, 0] = left_wrist
                 wrist_history[0, i, 1] = right_wrist
+            frame_mask = np.arange(n) >= missing
             observation["history"] = {
                 "main_images": main_history,
                 "wrist_images": wrist_history,
-                "frame_mask": (np.arange(n) >= missing)[None],
-                "time_offsets": self.offsets[None],
+                "frame_mask": frame_mask[None],
+                "time_offsets": np.where(frame_mask, self.offsets, 0.0)[None],
             }
         return observation
 

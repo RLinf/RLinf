@@ -166,7 +166,7 @@ def test_rmbench_screens_seeds_and_steps_episode(
         history = obs["history"]
         np.testing.assert_array_equal(history["main_images"][0, :, 0, 0, 0], [0, 2, 4])
         np.testing.assert_array_equal(history["frame_mask"], [[False, True, True]])
-        np.testing.assert_allclose(history["time_offsets"][0, 1:], [-1.0, 0.0])
+        np.testing.assert_allclose(history["time_offsets"][0], [0.0, -1.0, 0.0])
     else:
         assert "history" not in obs
     assert task.observation_calls == (4 if use_history or record_video else 2)
@@ -1539,7 +1539,7 @@ def test_rmbench_training_and_eval_configs_compose(monkeypatch):
 
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("REPO_PATH", str(root))
-    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/sft"))
 
     with initialize_config_dir(
         config_dir=str(root / "examples/sft/config"), version_base=None
@@ -1554,6 +1554,7 @@ def test_rmbench_training_and_eval_configs_compose(monkeypatch):
     assert sft_cfg.data.short_memory.num_frames == 8
     assert sft_cfg.data.short_memory.stride == 53
 
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
     with initialize_config_dir(
         config_dir=str(root / "evaluations/rmbench"), version_base=None
     ):
