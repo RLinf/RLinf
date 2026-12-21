@@ -167,7 +167,9 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 
          rlinf train robotwin_click_bell_grpo_lingbotvlav2
 
-      在 Hanging Mug 的 GRPO 配置中填入相同的路径。每条轨迹最多 900 步（``max_episode_steps: 900``），每批采样 4 轮（``rollout_epoch: 4``），共收集 256 条轨迹（``global_batch_size: 256``）。
+      在 Hanging Mug 的 GRPO 配置中填入相同的路径。每条轨迹最多 900 步（``max_episode_steps: 900``）。每个训练步用 64 个环境（``total_num_envs: 64``）采样 4 轮（``rollout_epoch: 4``），共收集 256 条轨迹。
+
+      actor 的优化器每次更新使用的全局批次包含 256 个动作块样本（``actor.global_batch_size: 256``）。
 
       RLinf 为 22 个 RoboTwin 任务提供了种子列表，其中不含 ``hanging_mug``。保留 ``seeds_path: null`` 即可自动使用随机种子。
 
