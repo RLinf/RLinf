@@ -101,7 +101,7 @@ algorithm
 
 .. dropdown:: Off-Policy 修正与多 Minibatch 切分
 
-   异步训练或 rollout 与训练引擎存在数值差异时，采样分布会偏离 actor 当前权重。同时启用 ``importance_sampling_fix`` 与 ``recompute_logprobs`` 后，actor 会先原地重算旧 policy 对数概率，再按截断后的重要性权重和可选双边区间稳定更新。
+   异步训练或 rollout 与训练引擎存在数值差异时，采样分布会偏离 actor 当前权重。同时启用 ``importance_sampling_fix`` 与 ``recompute_logprobs`` 后，会在训练前重算旧 policy 对数概率（异步训练等未预计算场景下由 actor 原地重算，同步训练仍沿用独立的 inference 阶段），再按截断后的重要性权重和可选双边区间稳定更新。
 
    - **后端支持**：在动态变长多轮 rollout 场景（``agentloop.is_dynamic_rollout_batch: True``）下，``algorithm.importance_sampling_fix: True`` 仅支持 Megatron actor（``actor.training_backend: megatron``）。
    - **按组切分 minibatch**：``algorithm.n_minibatches > 1`` 且各 DP rank 上组数不少于 ``n_minibatches`` 时，Megatron 会把同一 GRPO 组及同一轨迹拆分出的多段样本保留在同一个 minibatch 内，并保持各轨迹权重一致。
@@ -203,7 +203,7 @@ rollout
 
 .. dropdown:: 投机解码（MTP）
 
-   在带有原生 Multi-Token Prediction（MTP）头的模型（如 ``model_type: qwen3_5`` 对应的 Qwen3.5 / Qwen3.8 系列）上开启 SGLang 投机解码，可直接用 checkpoint 自带的 MTP 权重加速 rollout。在 ``model_type: qwen3_5`` 搭配 Megatron 后端时，保持 ``actor.model.load_mtp: False`` 可仅在 rollout 侧使用冻结 MTP 权重，不在 Megatron 中加载或训练 MTP 层（共卡显存卸载时会自动备份到 CPU 以保留冻结权重）；设为 ``True`` 时，Megatron actor 会同步训练并更新 rollout 侧的 MTP 层。
+   在带有原生 Multi-Token Prediction（MTP）头的模型（如 ``model_type: qwen3_5`` 对应的 Qwen3.5 / Qwen3.8 系列）上开启 SGLang 投机解码，可直接用 checkpoint 自带的 MTP 权重加速 rollout。在 ``qwen3_5`` 搭配 Megatron 后端时，保持 ``actor.model.load_mtp: False`` 可仅在 rollout 侧使用冻结 MTP 权重，不在 Megatron 中加载或训练 MTP 层；设为 ``True`` 时，Megatron actor 会同步训练并更新 rollout 侧的 MTP 层。
 
    .. code:: yaml
 
@@ -231,7 +231,7 @@ rollout
       * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
         - SGLang draft 参数（``qwen3_5`` 搭配 Megatron 时 RLinf 默认 ``1`` / ``1`` / ``2``，其余场景沿用 SGLang 默认值）：依次为每轮 draft 步数、每步 top-k 候选数与单次验证预测的 draft token 总数。
       * - ``actor.model.load_mtp``
-        - 在 ``qwen3_5`` 搭配 Megatron 时是否加载、训练 MTP 层并同步至 rollout（默认 ``False``，仅使用冻结 MTP 权重）。
+        - 在 ``qwen3_5`` 搭配 Megatron 时是否加载、训练 MTP 层并同步至 rollout（默认 ``False`` 仅使用冻结 MTP 权重；共卡启用 CUDA 图卸载时需 SGLang 支持 ``enable_draft_weights_cpu_backup`` 或开启 ``enable_weights_cpu_backup: True``）。
 
 **vLLM 后端（``rollout.vllm``）：**
 

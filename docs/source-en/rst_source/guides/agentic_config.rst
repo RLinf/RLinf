@@ -106,7 +106,7 @@ documented in :doc:`basic_config`.
 
 .. dropdown:: Off-Policy Correction and Minibatch Grouping
 
-   In asynchronous training, or when rollout weights lag behind or differ numerically from the training engine, sampled trajectories can drift from the current actor policy. Enabling ``importance_sampling_fix`` with ``recompute_logprobs: True`` recomputes old-policy log-probs in place and stabilizes updates with clipped importance weights and optional two-sided token filtering.
+   In asynchronous training, or when rollout weights lag behind or differ numerically from the training engine, sampled trajectories can drift from the current actor policy. Enabling ``importance_sampling_fix`` with ``recompute_logprobs: True`` recomputes old-policy log-probs (in place on the actor when not already precomputed, notably in asynchronous training, while synchronous runs keep their separate inference phase) and stabilizes updates with clipped importance weights and optional two-sided token filtering.
 
    - **Backend support**: Under dynamic multi-turn rollout batches (``agentloop.is_dynamic_rollout_batch: True``), ``algorithm.importance_sampling_fix: True`` supports Megatron actors (``actor.training_backend: megatron``) only.
    - **Group-preserving minibatches**: When ``algorithm.n_minibatches > 1`` and each DP rank holds at least ``n_minibatches`` groups, Megatron keeps each GRPO group (and multi-turn segments of the same trajectory) inside the same minibatch with equal trajectory weighting across DP ranks.
@@ -210,7 +210,7 @@ rollout
 
 .. dropdown:: Speculative Decoding (MTP)
 
-   Enable SGLang speculative decoding on models with native Multi-Token Prediction (MTP) heads (including ``model_type: qwen3_5`` checkpoints such as Qwen3.5 and Qwen3.8) to speed up rollout with the checkpoint's MTP weights. On ``model_type: qwen3_5`` with Megatron, keep ``actor.model.load_mtp: False`` to run rollout-only frozen MTP weights without loading or training MTP layers in Megatron (frozen draft weights are backed up to CPU automatically across collocated offload/reload), or set ``True`` to train and sync MTP layers from Megatron.
+   Enable SGLang speculative decoding on models with native Multi-Token Prediction (MTP) heads (including ``model_type: qwen3_5`` checkpoints such as Qwen3.5 and Qwen3.8) to speed up rollout with the checkpoint's MTP weights. On ``qwen3_5`` with Megatron, keep ``actor.model.load_mtp: False`` to run rollout-only frozen MTP weights without loading or training MTP layers in Megatron, or set ``True`` to train and sync MTP layers from Megatron.
 
    .. code:: yaml
 
@@ -238,7 +238,7 @@ rollout
       * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
         - SGLang draft schedule (RLinf defaults ``1`` / ``1`` / ``2`` on ``qwen3_5`` with Megatron; otherwise SGLang defaults): draft steps, top-k candidates per step, and total draft tokens proposed per verification pass.
       * - ``actor.model.load_mtp``
-        - Load, train, and sync MTP layers from the Megatron actor on ``qwen3_5`` (default ``False`` keeps frozen rollout-only MTP weights).
+        - Load, train, and sync MTP layers from the Megatron actor on ``qwen3_5`` (default ``False`` keeps frozen rollout-only MTP weights; under collocated offload/reload with CUDA graphs enabled, this requires an SGLang build supporting ``enable_draft_weights_cpu_backup`` or ``enable_weights_cpu_backup: True``).
 
 **vLLM backend (``rollout.vllm``):**
 

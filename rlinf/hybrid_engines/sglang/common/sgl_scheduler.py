@@ -305,7 +305,7 @@ class Scheduler(_Scheduler):
     def _resolve_required_draft_model(self):
         """Resolve draft model; raise when a weight-bearing spec algorithm lacks one."""
         draft_model = self._resolve_draft_model(self.draft_worker)
-        if draft_model is None:
+        if draft_model is None and self.cfg is not None:
             sglang_cfg = self.cfg.rollout.get("sglang")
             raw_alg = (
                 sglang_cfg.get("speculative_algorithm")
@@ -646,8 +646,8 @@ class Scheduler(_Scheduler):
         # spans nodes. Both values are logged.
         self.model_instance_id = model_instance_id
         self.weight_reload = weight_reload
+        self.cfg = config
         if weight_reload == "sync":
-            self.cfg = config
             self._actor_group_name = self.cfg.actor.group_name
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode

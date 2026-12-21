@@ -7287,30 +7287,47 @@ class TestSGLang0522Compatibility:
                 assert cpu_sched._draft_model is draft_model
                 assert cpu_sched._sync_draft_model is None
 
-                # Fail fast when a weight-bearing spec algorithm's draft_worker lacks a draft model,
-                # while allowing draftless NGRAM to resolve to None.
-                cpu_sched.draft_worker = SimpleNamespace()
-                cpu_sched.cfg = OmegaConf.create(
-                    {
-                        "rollout": {
-                            "sync_mtp": False,
-                            "sglang": {"speculative_algorithm": "NEXTN"},
+                # Under weight_reload='cpu' without pre-populated self.cfg,
+                # draftless NGRAM resolves cleanly to None while unmapped NEXTN raises.
+                for alg, should_raise in (("NGRAM", False), ("NEXTN", True)):
+                    fresh_sched = object.__new__(Scheduler)
+                    fresh_sched._draft_model = None
+                    fresh_sched._sync_draft_model = None
+                    fresh_sched._tp_world = lambda: (1, 0)
+                    fresh_sched.draft_worker = SimpleNamespace()
+                    fresh_sched.tp_worker = SimpleNamespace(
+                        worker=SimpleNamespace(
+                            model_runner=SimpleNamespace(model=target_model)
+                        )
+                    )
+                    cfg_alg = OmegaConf.create(
+                        {
+                            "rollout": {
+                                "sync_mtp": False,
+                                "sglang": {"speculative_algorithm": alg},
+                            }
                         }
-                    }
-                )
-                with pytest.raises(
-                    AttributeError, match="Unable to locate draft model"
-                ):
-                    cpu_sched._resolve_required_draft_model()
-                cpu_sched.cfg = OmegaConf.create(
-                    {
-                        "rollout": {
-                            "sync_mtp": False,
-                            "sglang": {"speculative_algorithm": "NGRAM"},
-                        }
-                    }
-                )
-                assert cpu_sched._resolve_required_draft_model() is None
+                    )
+                    if should_raise:
+                        with pytest.raises(
+                            AttributeError, match="Unable to locate draft model"
+                        ):
+                            fresh_sched.init_rlinf_worker(
+                                parent_address=None,
+                                weight_reload="cpu",
+                                placement=None,
+                                config=cfg_alg,
+                                model_instance_id=0,
+                            )
+                    else:
+                        fresh_sched.init_rlinf_worker(
+                            parent_address=None,
+                            weight_reload="cpu",
+                            placement=None,
+                            config=cfg_alg,
+                            model_instance_id=0,
+                        )
+                        assert fresh_sched._draft_model is None
         finally:
             if use_stubs:
                 if prev_sched_mod is None:
