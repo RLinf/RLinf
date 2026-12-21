@@ -6962,7 +6962,6 @@ class TestSGLang0522Compatibility:
         ):
             fake_sa_mod = types.ModuleType("sglang.srt.server_args")
             fake_sa_mod.ServerArgs = server_args_cls
-            monkeypatch.setitem(sys.modules, "sglang.srt.server_args", fake_sa_mod)
 
             worker = object.__new__(SGLangWorker)
             worker.weight_reload = weight_reload
@@ -7002,7 +7001,9 @@ class TestSGLang0522Compatibility:
                 }
             )
             worker._cfg_rollout = worker._cfg.rollout
-            return worker._build_server_args()
+            with monkeypatch.context() as scoped:
+                scoped.setitem(sys.modules, "sglang.srt.server_args", fake_sa_mod)
+                return worker._build_server_args()
 
         # Inference-only MTP under memory saver auto-enables draft CPU backup and auto load_format.
         built = _build(_ServerArgsWithDraftBackup)
