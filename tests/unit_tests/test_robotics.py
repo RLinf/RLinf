@@ -10162,6 +10162,11 @@ def test_go2_readonly_never_creates_motion_client(go2_sdk):
         base.send_action({"velocity": [0, 0, 0]})
         with pytest.raises(PermissionError, match="read-only"):
             base.send_action({"velocity": [0.3, 0, 0]})
+        assert base.diagnose().healthy
+        with pytest.raises(ValueError):
+            base.send_action({"velocity": [0.5, 0, 0]})
+        assert base.diagnose().healthy
+        assert base.get_observation()["joint_position"].shape == (12,)
     finally:
         base.disconnect()
     assert not any(e[0] in ("client", "move", "stop") for e in go2_sdk.events)
@@ -10380,14 +10385,15 @@ def test_go2_stop_before_next_watchdog_poll_preserves_expiry(
     action = {"velocity": [0.3, 0, 0]}
     base.send_action(action)
     # Keep watchdog out until the explicit stop has completed.
-    with base._lock:
+    with base._go2_lock:
         now += base.command_timeout + 0.001
         if stop_with == "reset":
             base.reset()
         else:
             base.send_action({"velocity": [0, 0, 0]})
-    with pytest.raises(RuntimeError, match="reconnect"):
+    with pytest.raises(RuntimeError, match="Command or state timed out"):
         base.send_action(action)
+    assert "Command or state timed out" in base.diagnose().error_message
     assert sum(e[0] == "move" for e in go2_sdk.events) == 1
 
 
@@ -10396,7 +10402,7 @@ def test_go2_state_resuming_between_watchdog_polls_preserves_active_fault(
 ):
     base = connect_go2(state_timeout=0.04)
     action = {"velocity": [0.1, 0, 0]}
-    with base._lock:  # Deliver both samples before allowing another watchdog poll.
+    with base._go2_lock:  # Deliver both samples before allowing another watchdog poll.
         time.sleep(0.06)
         go2_sdk.publish()
         base.send_action(action)  # The first gap was while idle.
@@ -10414,9 +10420,12 @@ def test_go2_watchdog_stops_without_another_step_and_latches(go2_sdk, connect_go
     go2_sdk.stopped.clear()
     base.send_action({"velocity": [0.3, 0, 0]})
     assert go2_sdk.stopped.wait(1), "Watchdog failed to request StopMove"
+    original_fault = base.diagnose().error_message
+    assert "Command or state timed out" in original_fault
     base.reset()
-    with pytest.raises(RuntimeError, match="reconnect"):
+    with pytest.raises(RuntimeError, match="Command or state timed out"):
         base.send_action({"velocity": [0.3, 0, 0]})
+    assert base.diagnose().error_message == original_fault
     assert sum(e[0] == "move" for e in go2_sdk.events) == 1
 
 
@@ -10574,9 +10583,12 @@ def test_go2_stale_state_stops_motion_even_when_command_is_recent(go2_sdk, conne
     assert go2_sdk.stopped.wait(1)
     with pytest.raises(TimeoutError, match="expired"):
         base.get_observation()
+    prior_fault = base.diagnose().error_message
+    assert "action failed" not in prior_fault
     go2_sdk.publish()
     with pytest.raises(RuntimeError, match="reconnect"):
         base.send_action({"velocity": [0.3, 0, 0]})
+    assert base.diagnose().error_message == prior_fault
 
 
 def test_go2_missing_initial_state_rolls_back_connection(go2_sdk):
@@ -10671,6 +10683,19 @@ def test_go2_registration_defers_hardware_until_first_reset(go2_sdk, monkeypatch
 
     with pytest.raises((AssertionError, ValueError), match="max_episode_steps"):
         make(max_episode_steps=0)
+    for bad_limit in (0, -1, True, 1.5):
+        raw = gym.make(
+            "rlinf.envs.real.go2:Go2DriveEnv-v1",
+            override_cfg={"is_dummy": True},
+        ).unwrapped
+        wrapped = object.__new__(gym.wrappers.TimeLimit)
+        gym.Wrapper.__init__(wrapped, raw)
+        wrapped._max_episode_steps = bad_limit
+        from rlinf.envs.real.go2.drive import Go2DriveWrappers
+
+        with pytest.raises(ValueError, match="max_episode_steps must be a positive"):
+            Go2DriveWrappers(wrapped)
+        raw.close()
     with make(max_episode_steps=1):
         pass
     assert go2_sdk.events == []
@@ -11008,11 +11033,12 @@ def test_go2_sport_conflicts_only_include_potential_motion_commands(
     from toolkits.realworld_check import check_go2_sport as run
 
     commands = [
-        ["-m", "examples.embodiment.go2_abc.deploy", "--frames", "go2_frames.py"],
         ["-m", "toolkits.realworld_check.check_go2_lowstate", "--interface", "eth0"],
         ["-m", "toolkits.realworld_check.check_go2_sport", "--readonly"],
+        ["-m", "toolkits.realworld_check.check_go2_sport", "--dry-run"],
         ["-m", "toolkits.realworld_check.check_go2_sport", "--direction", "left"],
-        ["go2_move.py", "-m", "examples.embodiment.go2_abc.deploy"],
+        ["go2_move.py", "--interface", "eth0"],
+        ["-m", "custom_go2_controller"],
     ]
     for pid, command in enumerate(commands, 20):
         process = tmp_path / str(pid)
@@ -11025,7 +11051,95 @@ def test_go2_sport_conflicts_only_include_potential_motion_commands(
         run, "Path", lambda value: tmp_path if value == "/proc" else path_type(value)
     )
     monkeypatch.setattr(run.os, "getpid", lambda: 100)
-    assert sorted(run.competing_processes()) == [23, 24]
+    assert sorted(run.competing_processes()) == [23, 24, 25]
+
+
+def test_go2_readonly_env_stays_usable_after_rejected_nonzero_step(go2_sdk):
+    from rlinf.envs.real.go2 import Go2DriveEnv
+    from rlinf.robotics import Go2Config
+
+    config = Go2Config(
+        node_rank=0, interface="fake-go2", enable_motion=False, state_timeout=0.05
+    )
+    info = (
+        RobotDiscovery.registry["UnitreeGo2"]
+        .discovery_cls.enumerate(0, [config])
+        .infos[0]
+    )
+    env = Go2DriveEnv({"step_frequency": 100}, robot_info=info)
+    try:
+        obs, _ = env.reset()
+        assert env.observation_space.contains(obs)
+        with pytest.raises(PermissionError, match="read-only"):
+            env.step(np.array([0.1, 0.0, 0.0], dtype=np.float32))
+        time.sleep(0.07)
+        with pytest.raises(TimeoutError, match="expired"):
+            env.reset()
+        go2_sdk.publish()
+        obs, _ = env.reset()
+        assert env.observation_space.contains(obs)
+        go2_sdk.publish()
+        obs, _, _, _, _ = env.step(np.zeros(3, dtype=np.float32))
+        assert env.observation_space.contains(obs)
+    finally:
+        env.close()
+
+
+def test_go2_base_attributes_do_not_collide_with_worker_host():
+    import ast
+    import inspect
+
+    from rlinf.scheduler import Worker
+
+    def assigned_self_attrs(cls: type) -> set[str]:
+        tree = ast.parse(inspect.getsource(cls))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            targets = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+            for target in targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    names.add(target.attr)
+        return names
+
+    worker_surface = set(dir(Worker)) | assigned_self_attrs(Worker)
+    collisions = sorted(assigned_self_attrs(Go2Base) & worker_surface)
+    assert collisions == [], f"Go2Base overwrites Worker state: {collisions}"
+
+
+@pytest.mark.placement
+@pytest.mark.parametrize("enable_motion", [False, True])
+def test_go2_remote_worker_preserves_worker_lock_and_thread(monkeypatch, enable_motion):
+    from robot_mocks import mocked_sdks
+
+    from rlinf.robotics import Go2Robot
+
+    monkeypatch.setenv("CATCH_SYSTEM_FAILURE", "1")
+    with mocked_sdks():
+        robot = Go2Robot.build(
+            interface="fake-go2",
+            node_rank=0,
+            enable_motion=enable_motion,
+        )
+        try:
+            robot.connect()
+            assert robot.diagnose().healthy
+            obs = robot.get_observation()
+            assert obs["base"]["joint_position"].shape == (12,)
+            velocity = [0.1, 0.0, 0.0] if enable_motion else [0.0, 0.0, 0.0]
+            robot.send_action({"base": {"velocity": velocity}})
+            robot.reset()
+            assert robot.diagnose().healthy
+        finally:
+            robot.disconnect()
+        assert not robot.is_connected
 
 
 @pytest.mark.parametrize(

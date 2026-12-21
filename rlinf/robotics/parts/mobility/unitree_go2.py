@@ -100,7 +100,7 @@ class Go2Base(MobileBase):
         self.command_timeout = command_timeout
         self.state_timeout = state_timeout
         self.rpc_timeout = rpc_timeout
-        self._lock = threading.RLock()
+        self._go2_lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._dds = ExitStack()
         self._state_lock = threading.Lock()
@@ -108,8 +108,8 @@ class Go2Base(MobileBase):
         self._received_at = 0.0
         self._state_gap = False
         self._ready = threading.Event()
-        self._shutdown = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._watchdog_shutdown = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
         self._subscriber: Any = None
         self._client: Any = None
         self._move_client: Any = None
@@ -117,7 +117,8 @@ class Go2Base(MobileBase):
         self._deadline: float | None = None
         self._retry_stop_at: float | None = None
         self._fault: str | None = None
-        self._logger = get_logger()
+        self._stop_fault: str | None = None
+        self._go2_logger = get_logger()
 
     @property
     def observation_features(self) -> Features:
@@ -167,8 +168,9 @@ class Go2Base(MobileBase):
         self._dds.enter_context(go2_dds_session(self.interface))
         try:
             self._ready.clear()
-            self._shutdown.clear()
+            self._watchdog_shutdown.clear()
             self._fault = None
+            self._stop_fault = None
             self._retry_stop_at = None
             self._deadline = None
             self._subscriber = ChannelSubscriber("rt/lowstate", LowState_)
@@ -183,10 +185,10 @@ class Go2Base(MobileBase):
                 self._stop()
                 # One writer preserves DDS command order across the two timeout settings.
                 self._move_client = copy.copy(self._client)
-                self._thread = threading.Thread(
+                self._watchdog_thread = threading.Thread(
                     target=self._watchdog, name="go2-command-watchdog", daemon=True
                 )
-                self._thread.start()
+                self._watchdog_thread.start()
             return self._subscriber
         except BaseException:
             self._cleanup()
@@ -202,6 +204,9 @@ class Go2Base(MobileBase):
                 or now - self._received_at > self.state_timeout
             )
 
+    def _active_fault(self) -> str | None:
+        return self._stop_fault or self._fault
+
     def _stop(self) -> None:
         if self._fault is None and self._motion_expired(time.monotonic()):
             self._fault = "Command or state timed out; reconnect before motion."
@@ -214,17 +219,22 @@ class Go2Base(MobileBase):
                 raise RuntimeError(f"StopMove returned {code}")
         except KeyboardInterrupt as exc:
             detail = str(exc) or type(exc).__name__
-            self._fault = (
+            self._stop_fault = (
                 f"StopMove unconfirmed ({detail}); use the remote emergency stop."
             )
+            if self._fault is None:
+                self._fault = self._stop_fault
             self._retry_stop_at = time.monotonic() + 0.2
             raise
         except Exception as exc:
-            self._fault = (
+            self._stop_fault = (
                 f"StopMove unconfirmed ({exc}); use the remote emergency stop."
             )
+            if self._fault is None:
+                self._fault = self._stop_fault
             self._retry_stop_at = time.monotonic() + 0.2
-            raise RuntimeError(self._fault) from exc
+            raise RuntimeError(self._stop_fault) from exc
+        self._stop_fault = None
         self._deadline = None
         # A pending Move can publish after a successful StopMove.
         self._retry_stop_at = time.monotonic() + 0.2 if self._move_in_flight else None
@@ -232,12 +242,13 @@ class Go2Base(MobileBase):
     def _trip(self, reason: str, *, retry_now: bool = False) -> None:
         if self._retry_stop_at is not None and not retry_now:
             return
-        self._fault = reason
+        if self._fault is None:
+            self._fault = reason
         self._stop()
 
     def _watchdog(self) -> None:
-        while not self._shutdown.wait(0.02):
-            with self._lock:
+        while not self._watchdog_shutdown.wait(0.02):
+            with self._go2_lock:
                 now = time.monotonic()
                 try:
                     if self._retry_stop_at is not None:
@@ -249,36 +260,37 @@ class Go2Base(MobileBase):
                             "Command or state timed out; reconnect before motion."
                         )
                 except Exception:
-                    self._logger.exception(
+                    self._go2_logger.exception(
                         "Go2 stop unconfirmed; use remote emergency stop"
                     )
 
     def diagnose(self) -> HealthStatus:
         """Report a latched motion fault until the operator reconnects."""
-        with self._lock:
-            if self._fault is not None:
+        with self._go2_lock:
+            fault = self._active_fault()
+            if fault is not None:
                 return HealthStatus(
                     healthy=False,
                     level=FaultLevel.UNRECOVERABLE_FAULT,
-                    error_message=self._fault,
+                    error_message=fault,
                 )
             return super().diagnose()
 
     def clear_errors(self) -> bool:
         """A motion fault can only be cleared by reconnecting."""
-        with self._lock:
-            return self._fault is None
+        with self._go2_lock:
+            return self._active_fault() is None
 
     def reset(self) -> None:
         """Request StopMove after pending sends; faults remain latched until reconnect."""
-        with self._send_lock, self._lock:
+        with self._send_lock, self._go2_lock:
             self._stop()
 
     def get_observation(self) -> Observation:
         """Read a copied recent state; stale reception trips the motion latch."""
         if not self.is_connected:
             raise RuntimeError("Connect Go2 before reading observations.")
-        with self._lock:
+        with self._go2_lock:
             with self._state_lock:
                 expired = time.monotonic() - self._received_at > self.state_timeout or (
                     self._deadline is not None and self._state_gap
@@ -289,8 +301,10 @@ class Go2Base(MobileBase):
                     else {k: v.copy() for k, v in self._state.items()}
                 )
             if reading is None or expired:
-                self._trip("Go2 state reception expired; reconnect before motion.")
-                raise TimeoutError(self._fault)
+                reason = "Go2 state reception expired; reconnect before motion."
+                if self.enable_motion is True:
+                    self._trip(reason)
+                raise TimeoutError(self._stop_fault or reason)
             return reading
 
     def send_action(self, action: Action) -> Observation:
@@ -300,7 +314,7 @@ class Go2Base(MobileBase):
         if not self.is_connected:
             raise RuntimeError("Connect Go2 before sending actions.")
         with self._send_lock:
-            if self._shutdown.is_set() or self._move_client is not move_client:
+            if self._watchdog_shutdown.is_set() or self._move_client is not move_client:
                 raise RuntimeError(
                     "Go2 connection is closing; no actions are permitted."
                 )
@@ -317,7 +331,7 @@ class Go2Base(MobileBase):
                     raise ValueError(
                         "Expected finite velocity (3,) within [0.3, 0.3, 0.5]."
                     )
-                with self._lock:
+                with self._go2_lock:
                     if not np.any(velocity):
                         self._stop()
                         return {"velocity": velocity}
@@ -325,8 +339,9 @@ class Go2Base(MobileBase):
                         raise PermissionError(
                             "Go2 is read-only; enable_motion is false."
                         )
-                    if self._fault is not None:
-                        raise RuntimeError(self._fault)
+                    fault = self._active_fault()
+                    if fault is not None:
+                        raise RuntimeError(fault)
                     now = time.monotonic()
                     if self._deadline is not None and now >= self._deadline:
                         raise TimeoutError(
@@ -337,7 +352,7 @@ class Go2Base(MobileBase):
                             self._state_gap = False
                         elif self._state_gap:
                             raise TimeoutError(
-                                "Go2 state reception expired before dispatch."
+                                "Go2 state reception expired before dispatch; reconnect before motion."
                             )
                         state_deadline = self._received_at + self.state_timeout
                     expires = min(
@@ -347,49 +362,62 @@ class Go2Base(MobileBase):
                         expires = min(expires, self._deadline)
                     # Expire an unmatched Move at the first 100-ms SDK2 discovery poll.
                     if now >= expires:
-                        raise TimeoutError("Go2 Move expired before dispatch.")
+                        raise TimeoutError(
+                            "Go2 Move expired before dispatch; reconnect before motion."
+                        )
                     move_client.SetTimeout(min(expires - now, self.rpc_timeout, 0.1))
                     self._deadline = expires
                     self._move_in_flight = True
                 if time.monotonic() >= expires:
-                    raise TimeoutError("Go2 Move expired before dispatch.")
+                    raise TimeoutError(
+                        "Go2 Move expired before dispatch; reconnect before motion."
+                    )
                 code = move_client.Move(*(float(v) for v in velocity))
-                with self._lock:
+                with self._go2_lock:
                     if (
-                        self._fault is not None
+                        self._active_fault() is not None
                         or self._deadline is None
                         or time.monotonic() >= expires
                     ):
                         raise TimeoutError(
-                            "Go2 Move expired or stopped during dispatch."
+                            "Go2 Move expired or stopped during dispatch; reconnect before motion."
                         )
                     if code != 0:
                         raise RuntimeError(f"Move send returned {code}.")
                     self._move_in_flight = False
                     self._deadline = command_deadline
                 return {"velocity": velocity}
-            except BaseException:
+            except BaseException as exc:
                 # A prior watchdog stop may have preceded a stalled SDK write.
-                with self._lock:
+                with self._go2_lock:
                     had_pending_move = self._move_in_flight
                     self._move_in_flight = False
-                    self._trip(
-                        "Go2 action failed; reconnect before motion.",
-                        retry_now=had_pending_move,
-                    )
+                    if self.enable_motion is True:
+                        reason = (
+                            str(exc)
+                            if isinstance(exc, TimeoutError) and str(exc)
+                            else "Go2 action failed; reconnect before motion."
+                        )
+                        self._trip(
+                            reason,
+                            retry_now=had_pending_move,
+                        )
                 raise
 
     def _cleanup(self) -> None:
         # Let the watchdog cover an in-flight write until its final stop has run.
-        with self._send_lock, self._lock:
-            self._shutdown.set()
+        with self._send_lock, self._go2_lock:
+            self._watchdog_shutdown.set()
         try:
             try:
-                if self._thread is not None and self._thread.is_alive():
-                    self._thread.join()
+                if (
+                    self._watchdog_thread is not None
+                    and self._watchdog_thread.is_alive()
+                ):
+                    self._watchdog_thread.join()
             finally:
-                self._thread = None
-                with self._lock:
+                self._watchdog_thread = None
+                with self._go2_lock:
                     self._stop()
         finally:
             try:

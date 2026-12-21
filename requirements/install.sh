@@ -4294,10 +4294,14 @@ install_go2_sport_env() {
     local sdk_source=https://github.com/unitreerobotics/unitree_sdk2_python.git@814556d15970dd2ecf1c9984e845ca02ab07e206
     local sdk_ref="${sdk_source##*@}"
     local sdk_dir
+    local pre_existing_sdk=0
+    if [ -n "${UNITREE_SDK2_PATH:-}" ] && [ -d "${UNITREE_SDK2_PATH}" ]; then
+        pre_existing_sdk=1
+    fi
     sdk_dir=$(clone_or_reuse_repo UNITREE_SDK2_PATH "$VENV_DIR/unitree_sdk2_python" \
         "${sdk_source%@*}")
-    if [ -n "${UNITREE_SDK2_PATH:-}" ]; then
-        if [ "$(git -C "$sdk_dir" rev-parse HEAD)" != "$sdk_ref" ]; then
+    if [ "$pre_existing_sdk" -eq 1 ]; then
+        if [ "$(git -C "$sdk_dir" rev-parse HEAD 2>/dev/null || true)" != "$sdk_ref" ]; then
             echo "UNITREE_SDK2_PATH must point to Unitree SDK2 commit $sdk_ref." >&2
             return 1
         fi

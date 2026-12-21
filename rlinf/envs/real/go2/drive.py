@@ -78,5 +78,10 @@ class Go2DriveWrappers(gym.Wrapper, gym.utils.RecordConstructorArgs):
         gym.utils.RecordConstructorArgs.__init__(self)
         drive = env.unwrapped
         if isinstance(env, gym.wrappers.TimeLimit):
-            drive.episode_limit = min(drive.episode_limit, env.spec.max_episode_steps)
+            limit = env._max_episode_steps
+            if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+                raise ValueError(
+                    f"max_episode_steps must be a positive integer, got {limit}."
+                )
+            drive.episode_limit = min(drive.episode_limit, limit)
         super().__init__(build_stack(env, drive.spec.kwargs.get("env_cfg") or {}))

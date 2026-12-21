@@ -100,10 +100,7 @@ def competing_processes() -> list[int]:
                 continue
             scripts = [a for a in argv[1:] if a.endswith(".py")]
             modules = [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-m"]
-            if argv[1:3] in (
-                ["-m", "examples.embodiment.go2_abc.deploy"],
-                ["-m", "toolkits.realworld_check.check_go2_lowstate"],
-            ):
+            if argv[1:3] == ["-m", "toolkits.realworld_check.check_go2_lowstate"]:
                 continue
             if argv[1:3] == ["-m", "toolkits.realworld_check.check_go2_sport"] and (
                 "--readonly" in argv or "--dry-run" in argv
