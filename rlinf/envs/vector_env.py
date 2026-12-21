@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import numbers
+import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -117,21 +118,23 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
             rpc_timeout_s: Optional per-call RPC timeout in seconds.
             daemon: Whether worker subprocesses are created as daemon processes.
         """
+        if num_envs is not None:
+            if isinstance(num_envs, bool):
+                raise TypeError(f"Expected int num_envs, got bool ({num_envs!r}).")
+            num_envs = operator.index(num_envs)
         if callable(env_fns):
             if num_envs is None or num_envs <= 0:
                 raise ValueError(
                     f"Expected num_envs > 0 when passing a single factory, got {num_envs!r}."
                 )
-            factories: list[Callable[[], EnvT]] = [
-                env_fns for _ in range(int(num_envs))
-            ]
+            factories: list[Callable[[], EnvT]] = [env_fns for _ in range(num_envs)]
         else:
             factories = list(env_fns)
             if not factories:
                 raise ValueError(
                     "Expected at least one environment factory in env_fns."
                 )
-            if num_envs is not None and int(num_envs) != len(factories):
+            if num_envs is not None and num_envs != len(factories):
                 raise ValueError(
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
@@ -200,12 +203,13 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         target_ids = self.group.normalize_indices(env_ids)
         kwargs: dict[str, Any] = {}
         if seed is not None:
-            if isinstance(seed, bool):
+            if isinstance(seed, (bool, str, bytes, bytearray)):
                 raise TypeError(
                     f"Expected seed to be an integer or sequence of integers, got {seed!r}."
                 )
             if isinstance(seed, (int, numbers.Integral)):
-                kwargs["seed"] = per_env([int(seed) + idx for idx in target_ids])
+                base_seed = operator.index(seed)
+                kwargs["seed"] = per_env([base_seed + idx for idx in target_ids])
             else:
                 seed_list = list(seed)
                 if len(seed_list) != len(target_ids):
@@ -215,6 +219,10 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     )
                 kwargs["seed"] = per_env(seed_list)
         if options is not None:
+            if isinstance(options, (str, bytes, bytearray)):
+                raise TypeError(
+                    f"Expected options to be a dict or sequence of dicts, got {type(options).__name__}."
+                )
             if isinstance(options, Mapping):
                 kwargs["options"] = dict(options)
             else:
@@ -245,6 +253,11 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         """Scatter ``actions`` across all instances in parallel and batch step outputs."""
         from .sandbox.process.group import per_env
 
+        if isinstance(actions, (Mapping, str, bytes, bytearray)):
+            raise TypeError(
+                "BatchVectorEnv.step() expects a per-env sequence of length "
+                f"{self.num_envs}, got {type(actions).__name__}."
+            )
         action_list = list(actions)
         if len(action_list) != self.num_envs:
             raise ValueError(

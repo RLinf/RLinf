@@ -237,6 +237,17 @@ class EnvCLI:
         if os.environ.get("_RLINF_ENV_CLI_DELEGATED") == "1":
             return None
         explicit_venv: Path | None = args.venv
+
+        if explicit_venv is None and args.env_command != "serve":
+            try:
+                import aiohttp  # noqa: F401
+                import msgpack  # noqa: F401
+                import yaml  # noqa: F401
+
+                return None
+            except ImportError:
+                pass
+
         resolved_root = RecipeCatalog.find_repo_root(repo_root)
 
         def _resolve_default_venv() -> tuple[Path, Path | None]:
@@ -278,14 +289,7 @@ class EnvCLI:
                             resolved_venv = fallback_venv.resolve()
                             break
         else:
-            try:
-                import aiohttp  # noqa: F401
-                import msgpack  # noqa: F401
-                import yaml  # noqa: F401
-
-                return None
-            except ImportError:
-                target_python, resolved_venv = _resolve_default_venv()
+            target_python, resolved_venv = _resolve_default_venv()
 
         if cls._current_python_is(target_python):
             return None
@@ -338,17 +342,16 @@ class EnvCLI:
         err_stream: TextIO,
     ) -> int:
         """Dispatch ``rlinf env <install|doctor|list|remove|serve>``."""
-        delegated_rc = cls._maybe_delegate_to_venv(
-            args,
-            raw_env_args=raw_env_args,
-            repo_root=repo_root,
-            stream=stream,
-            err_stream=err_stream,
-        )
-        if delegated_rc is not None:
-            return delegated_rc
-
         try:
+            delegated_rc = cls._maybe_delegate_to_venv(
+                args,
+                raw_env_args=raw_env_args,
+                repo_root=repo_root,
+                stream=stream,
+                err_stream=err_stream,
+            )
+            if delegated_rc is not None:
+                return delegated_rc
             return cls._dispatch(
                 args,
                 raw_env_args=raw_env_args,

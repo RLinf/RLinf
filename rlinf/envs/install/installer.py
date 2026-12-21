@@ -46,6 +46,7 @@ from ..sandbox import (
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
+    VenvSandbox,
 )
 from .manifest import EnvManifest
 
@@ -206,7 +207,11 @@ class EnvInstaller:
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
-        install_venv_deps = resolved_sandbox.name == "venv" and len(manifest.deps) > 0
+        install_venv_deps = (
+            isinstance(resolved_sandbox, VenvSandbox)
+            and resolved_sandbox.python is None
+            and len(manifest.deps) > 0
+        )
         if install_venv_deps:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 

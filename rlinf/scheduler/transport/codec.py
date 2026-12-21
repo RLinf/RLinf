@@ -2078,8 +2078,95 @@ class BinaryFrameCodec:
         return b"".join(chunks)
 
     _SCAN_FAST_SCALARS: ClassVar[frozenset[type]] = frozenset(
-        (int, float, str, bytes, bytearray, memoryview, bool, type(None))
+        (
+            int,
+            float,
+            str,
+            bytes,
+            bytearray,
+            memoryview,
+            bool,
+            type(None),
+            *((_np.ndarray,) if _np is not None else ()),
+        )
     )
+
+    @classmethod
+    def _scan_accelerator_tensor(
+        cls,
+        value: Any,
+        tensor_cls: type[Any],
+        fast_scalars: frozenset[type],
+    ) -> bool:
+        """Recursively scan ``value`` for non-CPU, non-meta tensors without closure cycles."""
+        _type = type
+        vtype = _type(value)
+        if vtype in fast_scalars:
+            return False
+        if vtype is tensor_cls or isinstance(value, tensor_cls):
+            return value.device.type not in ("cpu", "meta")
+        if vtype is list:
+            if not value or (len(value) > 4 and set(map(_type, value)) <= fast_scalars):
+                return False
+            return any(
+                cls._scan_accelerator_tensor(item, tensor_cls, fast_scalars)
+                for item in value
+            )
+        if vtype is dict:
+            if not value:
+                return False
+            keys_scalar = set(map(_type, value.keys())) <= fast_scalars
+            vals_scalar = set(map(_type, value.values())) <= fast_scalars
+            if keys_scalar and vals_scalar:
+                return False
+            if not keys_scalar and any(
+                cls._scan_accelerator_tensor(k, tensor_cls, fast_scalars)
+                for k in value.keys()
+            ):
+                return True
+            return (not vals_scalar) and any(
+                cls._scan_accelerator_tensor(v, tensor_cls, fast_scalars)
+                for v in value.values()
+            )
+        if vtype is OrderedDict:
+            if value.__dict__ and cls._scan_accelerator_tensor(
+                value.__dict__, tensor_cls, fast_scalars
+            ):
+                return True
+            return any(
+                cls._scan_accelerator_tensor(k, tensor_cls, fast_scalars)
+                or cls._scan_accelerator_tensor(v, tensor_cls, fast_scalars)
+                for k, v in value.items()
+            )
+        if vtype is tuple or vtype is set or isinstance(value, (list, tuple, set)):
+            return any(
+                cls._scan_accelerator_tensor(item, tensor_cls, fast_scalars)
+                for item in value
+            )
+        if isinstance(value, dict):
+            return any(
+                cls._scan_accelerator_tensor(k, tensor_cls, fast_scalars)
+                or cls._scan_accelerator_tensor(v, tensor_cls, fast_scalars)
+                for k, v in value.items()
+            )
+        if not isinstance(value, type):
+            field_names = cls._wire_struct_fields(value)
+            if field_names is not None:
+                seen_fields: set[str] = set()
+                for field_name in field_names:
+                    if hasattr(value, field_name):
+                        seen_fields.add(field_name)
+                        if cls._scan_accelerator_tensor(
+                            getattr(value, field_name), tensor_cls, fast_scalars
+                        ):
+                            return True
+                if dataclasses.is_dataclass(value) and hasattr(value, "__dict__"):
+                    for k, v in value.__dict__.items():
+                        if k not in seen_fields and cls._scan_accelerator_tensor(
+                            v, tensor_cls, fast_scalars
+                        ):
+                            return True
+        return False
 
     @classmethod
     def contains_accelerator_tensor(cls, obj: Any) -> bool:
@@ -2090,56 +2177,9 @@ class BinaryFrameCodec:
         torch_mod = _loaded_torch()
         if torch_mod is None:
             return False
-        tensor_cls = torch_mod.Tensor
-        fast_scalars = cls._SCAN_FAST_SCALARS
-        _type = type
-
-        def _scan(value: Any) -> bool:
-            vtype = _type(value)
-            if vtype in fast_scalars:
-                return False
-            if vtype is tensor_cls or isinstance(value, tensor_cls):
-                return value.device.type not in ("cpu", "meta")
-            if vtype is list:
-                if not value or (
-                    len(value) > 4 and set(map(_type, value)) <= fast_scalars
-                ):
-                    return False
-                return any(_scan(item) for item in value)
-            if vtype is dict:
-                if not value:
-                    return False
-                keys_scalar = set(map(_type, value.keys())) <= fast_scalars
-                vals_scalar = set(map(_type, value.values())) <= fast_scalars
-                if keys_scalar and vals_scalar:
-                    return False
-                if not keys_scalar and any(_scan(k) for k in value.keys()):
-                    return True
-                return (not vals_scalar) and any(_scan(v) for v in value.values())
-            if vtype is OrderedDict:
-                if value.__dict__ and _scan(value.__dict__):
-                    return True
-                return any(_scan(k) or _scan(v) for k, v in value.items())
-            if vtype is tuple or vtype is set or isinstance(value, (list, tuple, set)):
-                return any(_scan(item) for item in value)
-            if isinstance(value, dict):
-                return any(_scan(k) or _scan(v) for k, v in value.items())
-            if not isinstance(value, type):
-                field_names = cls._wire_struct_fields(value)
-                if field_names is not None:
-                    seen_fields: set[str] = set()
-                    for field_name in field_names:
-                        if hasattr(value, field_name):
-                            seen_fields.add(field_name)
-                            if _scan(getattr(value, field_name)):
-                                return True
-                    if dataclasses.is_dataclass(value) and hasattr(value, "__dict__"):
-                        for k, v in value.__dict__.items():
-                            if k not in seen_fields and _scan(v):
-                                return True
-            return False
-
-        return _scan(obj)
+        return cls._scan_accelerator_tensor(
+            obj, torch_mod.Tensor, cls._SCAN_FAST_SCALARS
+        )
 
     def split_payload_chunks(
         self,

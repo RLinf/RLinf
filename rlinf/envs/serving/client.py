@@ -693,7 +693,22 @@ class EnvClient(Generic[EnvT]):
                 for seed_url in self._seed_urls:
                     http = self._get_http_client(seed_url)
                     info = await http.get("/health", timeout_s=self._timeout_s)
-                    env_name = str(info.get("env_name", env_name))
+                    shard_env_name = str(info.get("env_name") or "")
+                    if (
+                        expected_env_name is not None
+                        and shard_env_name != expected_env_name
+                    ):
+                        raise ValueError(
+                            f"Expected environment {expected_env_name!r}, got "
+                            f"{shard_env_name!r} at {seed_url}."
+                        )
+                    if env_name and shard_env_name and shard_env_name != env_name:
+                        raise ValueError(
+                            f"Expected environment {env_name!r}, got "
+                            f"{shard_env_name!r} at {seed_url}."
+                        )
+                    if shard_env_name:
+                        env_name = shard_env_name
                     methods.update(info.get("methods") or ())
                     if isinstance(info.get("meta"), Mapping):
                         meta.update(info["meta"])
@@ -1078,15 +1093,34 @@ class EnvClient(Generic[EnvT]):
             "/fork", payload, timeout_s=self._timeout_s
         )
         fallback_url = (self._bound_url or self.url).rstrip("/")
+        table_by_key = {
+            (str(e["url"]).rstrip("/"), int(e["env_index"])): e for e in self._env_table
+        }
         branches: list[EnvClient[EnvT]] = []
         for item in reply["branches"]:
+            branch_url = str(item.get("url") or fallback_url).rstrip("/")
+            branch_idx = int(item["env_index"])
+            branch_num_envs = int(item.get("num_envs", 1))
+            matched = table_by_key.get((branch_url, branch_idx))
+            branch_entry: EnvEndpointInfo = (
+                EnvEndpointInfo(**matched)
+                if matched is not None
+                else EnvEndpointInfo(
+                    url=branch_url,
+                    env_index=branch_idx,
+                    global_index=int(item.get("global_index", branch_idx)),
+                    num_envs=branch_num_envs,
+                    seed_offset=int(item.get("seed_offset", 0)),
+                    total_num_processes=int(item.get("total_num_processes", 1)),
+                )
+            )
             branch: EnvClient[EnvT] = EnvClient._from_bound_env(
-                shard_url=str(item.get("url") or fallback_url).rstrip("/"),
-                local_env_index=int(item["env_index"]),
-                bound_env_num_envs=int(item.get("num_envs", 1)),
+                shard_url=branch_url,
+                local_env_index=branch_idx,
+                bound_env_num_envs=branch_num_envs,
                 lease_id=str(item["lease_id"]),
                 parent=self,
-                env_table=self._env_table,
+                env_table=[branch_entry],
                 lease_active=True,
                 endpoints=dict(item.get("endpoints") or {}),
             )

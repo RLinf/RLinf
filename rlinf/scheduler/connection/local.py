@@ -73,6 +73,10 @@ class LocalConnection:
     _MODE_ACK: ClassVar[int] = 3
     _FLAG_PLAIN: ClassVar[int] = 0
     _FLAG_ACCEL: ClassVar[int] = 1
+    _FLAG_IPC_ACK: ClassVar[int] = 2
+    _VALID_FLAGS: ClassVar[frozenset[int]] = frozenset(
+        (_FLAG_PLAIN, _FLAG_ACCEL, _FLAG_ACCEL | _FLAG_IPC_ACK)
+    )
     _ACK_SHM: ClassVar[int] = 1
     _ACK_IPC: ClassVar[int] = 2
     _ACK_SHM_FRAME: ClassVar[bytes] = _HEADER_STRUCT.pack(_MODE_ACK, _ACK_SHM, 0, 0, 0)
@@ -195,9 +199,9 @@ class LocalConnection:
     def _deadline_from_timeout(timeout: float | None, *, op: str) -> float | None:
         if timeout is None:
             return None
-        if timeout < 0:
+        if timeout <= 0:
             raise ValueError(
-                f"Expected LocalConnection {op} timeout >= 0, got {timeout!r}."
+                f"Expected LocalConnection {op} timeout > 0 or None, got {timeout!r}."
             )
         return time.monotonic() + timeout
 
@@ -459,6 +463,11 @@ class LocalConnection:
                 f"Unknown LocalConnection wire mode {mode!r}; expected "
                 f"{self._MODE_INLINE}, {self._MODE_SHM}, or {self._MODE_ACK}."
             )
+        if flags not in self._VALID_FLAGS:
+            raise RuntimeError(
+                f"Unknown LocalConnection frame flags {flags!r}; expected one of "
+                f"{sorted(self._VALID_FLAGS)}."
+            )
         if nbytes > self._MAX_FRAME_BYTES:
             raise ValueError(
                 f"LocalConnection frame size {nbytes} exceeds limit "
@@ -500,17 +509,100 @@ class LocalConnection:
                         self._recv_exact_into(sock, mv, deadline=deadline)
                 finally:
                     mv.release()
-        payload = self._codec.decode(dst)
-
-        # Phase 3: unpack accelerator IPC tensors when flagged.
+        # Phase 3: decode payload and unpack accelerator tensors. When the
+        # header flags IPC ACK ownership, guard both outer decode and IPC
+        # unpack under _ack_on_exit so any failure still unblocks the sender.
         if flags == self._FLAG_PLAIN:
-            return mode, payload
-        if flags == self._FLAG_ACCEL:
-            return mode, self._recv_with_accel(sock, payload, deadline=deadline)
-        raise RuntimeError(
-            f"Unknown LocalConnection frame flags {flags!r}; expected "
-            f"{self._FLAG_PLAIN} or {self._FLAG_ACCEL}."
-        )
+            return mode, self._codec.decode(dst)
+        with (
+            self._ack_on_exit(sock, self._ACK_IPC_FRAME)
+            if (flags & self._FLAG_IPC_ACK)
+            else contextlib.nullcontext()
+        ):
+            payload = self._codec.decode(dst)
+            return mode, self._recv_with_accel(payload)
+
+    def _pack_device_group(
+        self,
+        dev: torch.device,
+        group: list[tuple[int, torch.Tensor]],
+        *,
+        use_ipc: bool,
+        keepalive_slabs: list[torch.Tensor],
+    ) -> tuple[tuple[str, str, Any, Any], bool]:
+        """Pack one device's tensors into an IPC handle, CPU fallback, or empty spec.
+
+        Keeping slab construction in this helper ensures no local slab binding
+        in :meth:`_send_with_accel` survives ``keepalive_slabs.clear()``.
+        """
+        import torch
+
+        from ..transport.accel_plane import AccelPlane
+
+        dev_str = str(dev)
+        if len(group) == 1:
+            pos, tensor = group[0]
+            if tensor.numel() == 0:
+                spec = (
+                    pos,
+                    0,
+                    0,
+                    self._codec.dtype_to_wire_name(tensor.dtype),
+                    list(tensor.shape),
+                )
+                return ("empty", dev_str, None, [spec]), False
+            if use_ipc:
+                AccelPlane.sync_current_stream(dev)
+                try:
+                    handle = AccelPlane.pack_ipc_tensor(tensor)
+                except RuntimeError:
+                    pass
+                else:
+                    return ("ipc", dev_str, handle, pos), True
+            return ("cpu", dev_str, tensor.cpu().contiguous(), pos), False
+
+        specs: list[tuple[int, int, int, str, list[int]]] = []
+        offset = 0
+        for pos, tensor in group:
+            nbytes = tensor.numel() * tensor.element_size()
+            if nbytes > 0:
+                offset = (offset + 15) & ~15
+            specs.append(
+                (
+                    pos,
+                    offset,
+                    nbytes,
+                    self._codec.dtype_to_wire_name(tensor.dtype),
+                    list(tensor.shape),
+                )
+            )
+            offset += nbytes
+
+        if offset == 0:
+            return ("empty", dev_str, None, specs), False
+
+        slab = torch.empty(offset, dtype=torch.uint8, device=dev)
+        for (_, tensor), (_, off, nbytes, _, _) in zip(group, specs):
+            if nbytes == 0:
+                continue
+            src_u8 = torch.empty(0, dtype=torch.uint8, device=dev).set_(
+                tensor.untyped_storage(),
+                int(tensor.storage_offset()) * int(tensor.element_size()),
+                (nbytes,),
+                (1,),
+            )
+            slab[off : off + nbytes].copy_(src_u8)
+
+        if use_ipc:
+            AccelPlane.sync_current_stream(dev)
+            try:
+                handle = AccelPlane.pack_ipc_tensor(slab)
+            except RuntimeError:
+                pass
+            else:
+                keepalive_slabs.append(slab)
+                return ("ipc_slab", dev_str, handle, specs), True
+        return ("cpu_slab", dev_str, slab.cpu(), specs), False
 
     def _send_with_accel(
         self,
@@ -519,8 +611,6 @@ class LocalConnection:
         *,
         deadline: float | None = None,
     ) -> None:
-        import torch
-
         from ..transport.accel_plane import AccelPlane
 
         # Phase 1: split payload into MessagePack skeleton, CPU tensors/arrays,
@@ -538,84 +628,39 @@ class LocalConnection:
 
         # Phase 2: coalesce multiple tensors per device into one 16B-aligned
         # uint8 slab so N tensors on the same GPU pay only ONE IPC handle export
-        # and ONE stream sync instead of N.
+        # and ONE stream sync instead of N. Non-IPC accelerators route directly
+        # to CPU SHM without pickling device storages.
         by_device: dict[torch.device, list[tuple[int, torch.Tensor]]] = {}
         for pos, tensor in enumerate(accel_tensors):
             by_device.setdefault(tensor.device, []).append((pos, tensor))
 
+        use_ipc = AccelPlane.supports_native_ipc()
         accel_batches: list[tuple[str, str, Any, Any]] = []
         used_ipc_devs: set[torch.device] = set()
-        # Keep packed slabs alive until receiver ACKs IPC copy completion.
         keepalive_slabs: list[torch.Tensor] = []
 
         for dev, group in by_device.items():
-            dev_str = str(dev)
-            if len(group) == 1:
-                pos, tensor = group[0]
-                AccelPlane.sync_current_stream(dev)
-                try:
-                    handle = AccelPlane.pack_ipc_tensor(tensor)
-                except RuntimeError:
-                    accel_batches.append(
-                        ("cpu", dev_str, tensor.cpu().contiguous(), pos)
-                    )
-                else:
-                    accel_batches.append(("ipc", dev_str, handle, pos))
-                    used_ipc_devs.add(dev)
-                continue
-
-            specs: list[tuple[int, int, int, str, list[int]]] = []
-            offset = 0
-            for pos, tensor in group:
-                nbytes = tensor.numel() * tensor.element_size()
-                if nbytes > 0:
-                    offset = (offset + 15) & ~15
-                specs.append(
-                    (
-                        pos,
-                        offset,
-                        nbytes,
-                        self._codec.dtype_to_wire_name(tensor.dtype),
-                        list(tensor.shape),
-                    )
-                )
-                offset += nbytes
-
-            if offset == 0:
-                accel_batches.append(("empty_batch", dev_str, None, specs))
-                continue
-
-            slab = torch.empty(offset, dtype=torch.uint8, device=dev)
-            for (_, tensor), (_, off, nbytes, _, _) in zip(group, specs):
-                if nbytes == 0:
-                    continue
-                src_u8 = torch.empty(0, dtype=torch.uint8, device=dev).set_(
-                    tensor.untyped_storage(),
-                    int(tensor.storage_offset()) * int(tensor.element_size()),
-                    (nbytes,),
-                    (1,),
-                )
-                slab[off : off + nbytes].copy_(src_u8)
-            AccelPlane.sync_current_stream(dev)
-            try:
-                handle = AccelPlane.pack_ipc_tensor(slab)
-            except RuntimeError:
-                accel_batches.append(("cpu_batch", dev_str, slab.cpu(), specs))
-            else:
-                keepalive_slabs.append(slab)
-                accel_batches.append(("ipc_batch", dev_str, handle, specs))
+            entry, dev_used_ipc = self._pack_device_group(
+                dev,
+                group,
+                use_ipc=use_ipc,
+                keepalive_slabs=keepalive_slabs,
+            )
+            accel_batches.append(entry)
+            if dev_used_ipc:
                 used_ipc_devs.add(dev)
 
         if used_ipc_devs:
             self._used_accel_ipc_devs.update(str(dev) for dev in used_ipc_devs)
 
-        # Phase 3: transmit envelope (CPU tensors/arrays still use SHM) and hold
-        # exported GPU storages until the receiver copies and reclaims IPC handles.
+        # Phase 3: transmit envelope (encoding IPC ACK requirement in header flags)
+        # and hold exported storages until the receiver copies and reclaims IPC handles.
+        flags = self._FLAG_ACCEL | (self._FLAG_IPC_ACK if used_ipc_devs else 0)
         try:
             self._send_encoded_payload(
                 sock,
                 (skeleton, cpu_tensors, len(accel_tensors), accel_batches),
-                flags=self._FLAG_ACCEL,
+                flags=flags,
                 deadline=deadline,
             )
             if used_ipc_devs:
@@ -626,65 +671,63 @@ class LocalConnection:
                 with contextlib.suppress(Exception):
                     AccelPlane.ipc_collect(dev)
 
-    def _recv_with_accel(
-        self,
-        sock: socket.socket,
-        envelope: Any,
-        *,
-        deadline: float | None = None,
-    ) -> Any:
+    def _recv_with_accel(self, envelope: Any) -> Any:
         import torch
 
         from ..transport.accel_plane import AccelPlane
 
-        del deadline
         skeleton, cpu_tensors, num_accel, accel_batches = envelope
         accel_by_pos: dict[int, torch.Tensor] = {}
         used_ipc_devs: set[str] = set()
-        has_ipc = any(kind in ("ipc", "ipc_batch") for kind, _, _, _ in accel_batches)
-        with (
-            self._ack_on_exit(sock, self._ACK_IPC_FRAME)
-            if has_ipc
-            else contextlib.nullcontext()
-        ):
-            try:
-                for kind, dev_str, item, meta in accel_batches:
-                    if kind == "ipc":
-                        used_ipc_devs.add(dev_str)
-                        accel_by_pos[meta] = AccelPlane.unpack_ipc_tensor(item, dev_str)
-                    elif kind == "cpu":
-                        accel_by_pos[meta] = item.to(dev_str)
-                    elif kind in ("ipc_batch", "cpu_batch", "empty_batch"):
-                        if kind == "ipc_batch":
-                            used_ipc_devs.add(dev_str)
-                            owned_slab = AccelPlane.unpack_ipc_tensor(item, dev_str)
-                        elif kind == "cpu_batch":
-                            owned_slab = item.to(dev_str)
+        try:
+            for kind, dev_str, item, meta in accel_batches:
+                if kind == "ipc":
+                    used_ipc_devs.add(dev_str)
+                    accel_by_pos[meta] = AccelPlane.unpack_ipc_tensor(item, dev_str)
+                elif kind == "cpu":
+                    accel_by_pos[meta] = item.to(dev_str)
+                elif kind == "ipc_slab":
+                    used_ipc_devs.add(dev_str)
+                    slices = [
+                        (off, nbytes, dtype_name, shape)
+                        for _, off, nbytes, dtype_name, shape in meta
+                    ]
+                    unpacked = AccelPlane.unpack_ipc_slab(item, dev_str, slices)
+                    for (pos, _, _, _, _), tensor in zip(meta, unpacked):
+                        accel_by_pos[pos] = tensor
+                elif kind == "cpu_slab":
+                    target_dev = torch.device(dev_str)
+                    for pos, off, nbytes, dtype_name, shape in meta:
+                        dtype = self._codec.wire_name_to_dtype(dtype_name)
+                        if nbytes == 0:
+                            accel_by_pos[pos] = torch.empty(
+                                shape, dtype=dtype, device=target_dev
+                            )
                         else:
-                            owned_slab = None
-                        for pos, off, nbytes, dtype_name, shape in meta:
-                            dtype = self._codec.wire_name_to_dtype(dtype_name)
-                            if nbytes == 0 or owned_slab is None:
-                                accel_by_pos[pos] = torch.empty(
-                                    shape, dtype=dtype, device=dev_str
-                                )
-                            else:
-                                accel_by_pos[pos] = (
-                                    owned_slab[off : off + nbytes]
-                                    .view(dtype)
-                                    .reshape(shape)
-                                )
-                    else:
-                        raise RuntimeError(
-                            f"Unknown LocalConnection accelerator entry kind {kind!r}."
+                            accel_by_pos[pos] = (
+                                item[off : off + nbytes]
+                                .view(dtype)
+                                .reshape(shape)
+                                .to(target_dev, non_blocking=True)
+                            )
+                    AccelPlane.sync_current_stream(target_dev)
+                elif kind == "empty":
+                    for pos, _, _, dtype_name, shape in meta:
+                        dtype = self._codec.wire_name_to_dtype(dtype_name)
+                        accel_by_pos[pos] = torch.empty(
+                            shape, dtype=dtype, device=dev_str
                         )
-            finally:
-                # Reclaim remote IPC blocks BEFORE _ack_on_exit signals the
-                # sender so the producer can safely release storage or exit.
-                self._used_accel_ipc_devs.update(used_ipc_devs)
-                for dev_str in used_ipc_devs:
-                    with contextlib.suppress(Exception):
-                        AccelPlane.ipc_collect(dev_str)
+                else:
+                    raise RuntimeError(
+                        f"Unknown LocalConnection accelerator entry kind {kind!r}."
+                    )
+        finally:
+            # Reclaim remote IPC blocks BEFORE _recv_next_frame's _ack_on_exit
+            # signals the sender so the producer can release storage safely.
+            self._used_accel_ipc_devs.update(used_ipc_devs)
+            for dev_str in used_ipc_devs:
+                with contextlib.suppress(Exception):
+                    AccelPlane.ipc_collect(dev_str)
 
         accel_tensors = [accel_by_pos[i] for i in range(int(num_accel))]
         return self._codec.reassemble_payload(skeleton, cpu_tensors, accel_tensors)
@@ -696,16 +739,11 @@ class LocalConnection:
             obj: Payload to transmit. NumPy arrays and CPU tensors above the
                 internal threshold travel over POSIX shared memory; accelerator
                 tensors travel over device IPC handles.
-            timeout: Optional end-to-end timeout in seconds (``>= 0``), or
+            timeout: Optional end-to-end timeout in seconds (``> 0``), or
                 ``None`` to block.
-
-        Raises:
-            TimeoutError: If the send or copy-done handshake exceeds ``timeout``.
         """
         sock = self._require_socket()
         deadline = self._deadline_from_timeout(timeout, op="send")
-        if deadline is not None and deadline <= time.monotonic():
-            raise TimeoutError("LocalConnection send timed out.")
         try:
             if BinaryFrameCodec.contains_accelerator_tensor(obj):
                 self._send_with_accel(sock, obj, deadline=deadline)
@@ -722,10 +760,11 @@ class LocalConnection:
         """Receive the next payload sent by the peer.
 
         Returned arrays and tensors are owned by the receiver so they remain
-        valid after subsequent messages or after the peer process exits.
+        valid after subsequent messages or after the peer process exits. Use
+        :meth:`poll` with ``timeout=0.0`` to check readiness without blocking.
 
         Args:
-            timeout: Optional end-to-end timeout in seconds (``>= 0``), or
+            timeout: Optional end-to-end timeout in seconds (``> 0``), or
                 ``None`` to block.
 
         Returns:

@@ -578,10 +578,10 @@ class EnvServer(Generic[EnvT]):
         shard_count = 1
         if cluster is not None:
             if resolved_placement is None and slices["has_env_placement"]:
-                from rlinf.utils.placement import EmbodiedComponentPlacement
+                from rlinf.utils.placement import HybridComponentPlacement
 
-                resolved_placement = EmbodiedComponentPlacement(
-                    slices["cfg"], cluster
+                resolved_placement = HybridComponentPlacement(
+                    _EnvInspector.to_cfg_obj(slices["cfg"]), cluster
                 ).get_strategy("env")
             if resolved_placement is not None:
                 shard_count = max(1, len(resolved_placement.get_placement(cluster)))
@@ -993,7 +993,12 @@ class EnvServer(Generic[EnvT]):
                     entry.num_envs = int(entry_meta["num_envs"])
                     self._env_sizes = tuple(e.num_envs for e in self._envs)
                     self._num_envs = sum(self._env_sizes)
-                    self._meta = {**entry_meta, "num_envs": self._num_envs}
+                    self._meta = {
+                        **entry_meta,
+                        "num_envs": self._num_envs,
+                        "device": entry_meta["device"]
+                        or (str(self._device) if self._device is not None else None),
+                    }
         if set_sandbox:
             if entry.sandbox is not None and entry.sandbox is not sandbox:
                 displaced_sb = entry.sandbox

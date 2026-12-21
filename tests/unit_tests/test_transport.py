@@ -4415,14 +4415,14 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
     #    container-subclass accelerator tensor preservation.
     a, b = LocalConnection.pair()
     try:
-        # Negative timeout rejected; timeout=0.0 raises TimeoutError (not BlockingIOError).
+        # Non-positive timeouts rejected on send/recv (poll/wait allow timeout=0.0).
         with pytest.raises(ValueError):
             a.recv(timeout=-0.1)
         with pytest.raises(ValueError):
             a.send("x", timeout=-0.1)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(ValueError):
             a.recv(timeout=0.0)
-        with pytest.raises(TimeoutError):
+        with pytest.raises(ValueError):
             a.send("x", timeout=0.0)
 
         # Pipelined peer message sent before large SHM send is buffered, not consumed as ACK.
@@ -4441,7 +4441,7 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert np.array_equal(recv_big_holder[0], big_a)
         assert a.poll(timeout=0.0) is True
         assert LocalConnection.wait([a], timeout=0.0) == [a]
-        assert a.recv(timeout=0.0) == "pipelined-hello"
+        assert a.recv(timeout=5.0) == "pipelined-hello"
 
         # Simultaneous bidirectional large SHM sends complete without deadlock or corruption.
         big_1 = np.full(128 * 1024, 17, dtype=np.uint8)
@@ -4503,6 +4503,37 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         a._wait_ack(a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0)
         assert b._sock.gettimeout() is None
 
+        # Outer decode failure on a _FLAG_IPC_ACK frame still sends _ACK_IPC_FRAME
+        # so a blocking sender waiting in _wait_ack(_ACK_IPC) never deadlocks.
+        corrupt_body = b"NOT_RLF1_BODY"
+        corrupt_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_INLINE,
+            LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
+            0,
+            len(corrupt_body),
+            0,
+        )
+        LocalConnection._send_chunks(a._sock, [corrupt_hdr, corrupt_body])
+        with pytest.raises(ValueError, match="Invalid binary frame magic"):
+            b.recv(timeout=5.0)
+        a._wait_ack(a._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0)
+
+        # BinaryFrameCodec.contains_accelerator_tensor allocates zero cyclic GC objects.
+        import gc
+
+        sample_np = ("call", ("step", (np.zeros((4, 4), dtype=np.float32),), {}))
+        gc.collect()
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for _ in range(200):
+                assert BinaryFrameCodec.contains_accelerator_tensor(sample_np) is False
+            leaked_cycles = gc.collect()
+        finally:
+            if was_enabled:
+                gc.enable()
+        assert leaked_cycles == 0
+
         # Accelerator tensors in container subclasses, sets, OrderedDict attrs,
         # dict keys, and dataclass extra attrs preserve device across LocalConnection.
         if torch.cuda.is_available():
@@ -4549,11 +4580,53 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
                 assert next(iter(e_set)).device.type == "cuda"
                 assert e_box.extra_gpu.device.type == "cuda"
 
-                # Blocking GPU IPC recv must NOT leak the 5s ACK timeout onto the socket.
+                # Coalesced multi-tensor GPU IPC unpacks into independent storages
+                # (small reward tensor must NOT pin the multi-MiB frame slab in VRAM),
+                # and empty GPU tensors need no IPC ACK.
                 p_sub.send(("make_mixed_gpu", 3))
                 tag_blk, gpu_blk = p_sub.recv()
                 assert tag_blk == "ok" and gpu_blk["gpu"].device.type == "cuda"
+                assert gpu_blk["gpu_f"].untyped_storage().nbytes() == (
+                    gpu_blk["gpu_f"].numel() * gpu_blk["gpu_f"].element_size()
+                )
                 assert p_sub._sock is not None and p_sub._sock.gettimeout() is None
+
+                empty_gpu = torch.empty((0, 4), dtype=torch.float32, device="cuda:0")
+                p_sub.send(("echo", empty_gpu), timeout=5.0)
+                tag_e, empty_out = p_sub.recv(timeout=5.0)
+                assert tag_e == "ok" and empty_out.device.type == "cuda"
+                assert tuple(empty_out.shape) == (0, 4)
+
+                # Non-IPC accelerator fallback routes directly via CPU SHM without
+                # invoking pack_ipc_tensor or requiring an IPC ACK.
+                from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+                orig_supports = AccelPlane.supports_native_ipc
+                orig_pack = AccelPlane.pack_ipc_tensor
+                pack_called = False
+
+                def _fail_pack(*_a: Any, **_kw: Any) -> Any:
+                    nonlocal pack_called
+                    pack_called = True
+                    raise AssertionError(
+                        "pack_ipc_tensor must not run when unsupported"
+                    )
+
+                AccelPlane.supports_native_ipc = classmethod(lambda _cls: False)  # type: ignore[assignment]
+                AccelPlane.pack_ipc_tensor = classmethod(_fail_pack)  # type: ignore[assignment]
+                try:
+                    t_big = torch.arange(1024, dtype=torch.float32, device="cuda:0")
+                    t_small = torch.tensor([9.5], dtype=torch.float32, device="cuda:0")
+                    p_sub.send(("echo", {"big": t_big, "small": t_small}), timeout=5.0)
+                    tag_cpu, out_cpu = p_sub.recv(timeout=5.0)
+                    assert tag_cpu == "ok" and not pack_called
+                    assert out_cpu["big"].device.type == "cuda"
+                    assert out_cpu["small"].device.type == "cuda"
+                    assert out_cpu["small"].untyped_storage().nbytes() == 4
+                    assert torch.equal(out_cpu["big"].cpu(), t_big.cpu())
+                finally:
+                    AccelPlane.supports_native_ipc = orig_supports  # type: ignore[assignment]
+                    AccelPlane.pack_ipc_tensor = orig_pack  # type: ignore[assignment]
 
                 # Tight timeout after header arrival still delivers IPC ACK cleanly.
                 p_sub.send(("make_mixed_gpu", 7))

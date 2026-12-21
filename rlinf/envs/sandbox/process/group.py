@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import multiprocessing
 import numbers
+import operator
 import pickle
 import time
 import traceback
@@ -428,8 +429,8 @@ class ProcessEnvGroup(Generic[EnvT]):
         if isinstance(index, bool):
             raise TypeError(f"Expected int worker index, got bool ({index!r}).")
         try:
-            idx = int(index)
-        except (TypeError, ValueError) as exc:
+            idx = operator.index(index)
+        except TypeError as exc:
             raise TypeError(
                 f"Expected int worker index, got {type(index).__name__}."
             ) from exc
@@ -454,10 +455,12 @@ class ProcessEnvGroup(Generic[EnvT]):
         """Validate and normalize worker indices (``None`` selects all workers)."""
         if ids is None:
             return list(range(len(self._env_fns)))
-        if isinstance(ids, bool):
-            raise TypeError(f"Expected int or iterable of worker indices, got {ids!r}.")
+        if isinstance(ids, (bool, str, bytes, bytearray)):
+            raise TypeError(
+                f"Expected int or iterable of worker indices, got {type(ids).__name__} ({ids!r})."
+            )
         if isinstance(ids, (int, numbers.Integral)):
-            return [self._normalize_index(int(ids))]
+            return [self._normalize_index(operator.index(ids))]
         return [self._normalize_index(i) for i in ids]
 
     def on(self, ids: int | numbers.Integral | Iterable[int]) -> _GroupSubset[EnvT]:

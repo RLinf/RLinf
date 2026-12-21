@@ -4843,3 +4843,99 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
             await sb.close()
 
     asyncio.run(_check_local_sandbox_env())
+
+    # 8. EnvClient.fork() binds each branch to a single-entry env_table,
+    #    EnvServer preserves configured device across reset(), and connect()
+    #    validates expected_env_name on every seed shard.
+    async def _check_fork_device_and_seed_validation():
+        async with (
+            EnvServer(CounterEnv, num_envs=4, name="fork_a", device="cpu") as srv_a,
+            EnvServer(CounterEnv, num_envs=1, name="fork_b", device="cpu") as srv_b,
+        ):
+            async with srv_a.client() as root:
+                await root[0].reset(seed=5)
+                assert srv_a.meta["device"] == "cpu"
+                async with srv_a.client() as second:
+                    assert str(second.device) == "cpu"
+
+                b0, b1 = await root[0].fork(2)
+                assert len(b0) == 1 and len(b1) == 1
+                assert b0[0] is b0 and b1[0] is b1
+                assert b0.envs[0]["env_index"] == b0.env_index
+                assert b1.envs[0]["env_index"] == b1.env_index
+                obs_b0, *_ = await b0[0].step(3)
+                assert obs_b0 == {"pos": 8}
+
+            mixed = EnvClient([srv_a.url, srv_b.url])
+            try:
+                with pytest.raises(
+                    ValueError, match="Expected environment 'fork_b', got 'fork_a'"
+                ):
+                    await mixed.connect(expected_env_name="fork_b")
+                with pytest.raises(
+                    ValueError, match="Expected environment 'fork_a', got 'fork_b'"
+                ):
+                    await mixed.connect()
+            finally:
+                await mixed.close()
+
+    asyncio.run(_check_fork_device_and_seed_validation())
+
+    # 9. ProcessEnvGroup & BatchVectorEnv reject float/str/dict/bool boundary misuse.
+    with BatchVectorEnv(_MinimalEnv, num_envs=2, in_process=True) as bv_strict:
+        with pytest.raises(TypeError):
+            _ = bv_strict.group[0.9]  # type: ignore[index]
+        with pytest.raises(TypeError):
+            _ = bv_strict.group["0"]  # type: ignore[index]
+        with pytest.raises(TypeError):
+            bv_strict.group.on("01")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            bv_strict.reset(seed="42")  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            bv_strict.step({"arm": 1, "gripper": 2})
+    with pytest.raises(TypeError):
+        BatchVectorEnv(_MinimalEnv, num_envs=True, in_process=True)  # type: ignore[arg-type]
+
+    # 10. EnvInstaller.resolve_plan skips uv venv creation when VenvSandbox(python=...)
+    #     supplies an explicit interpreter; EnvCLI returns exit code 2 on bad --venv.
+    from rlinf.cli.env import EnvCLI
+
+    dep_manifest = tmp_path / "dep_explicit_py.yaml"
+    dep_manifest.write_text(
+        "name: dep_explicit_py\nmode: session\nsandbox: venv\ndeps:\n  - packaging\n",
+        encoding="utf-8",
+    )
+    plan_explicit = installer.resolve_plan(
+        dep_manifest, sandbox=VenvSandbox(python=sys.executable)
+    )
+    assert plan_explicit.install_venv_deps is False
+
+    import argparse
+    import io
+
+    cli_parser = argparse.ArgumentParser()
+    EnvCLI.register_subparser(cli_parser.add_subparsers(dest="cmd", required=True))
+
+    out_buf, err_buf = io.StringIO(), io.StringIO()
+    bad_venv_args = cli_parser.parse_args(
+        ["env", "list", "--dir", str(tmp_path), "--venv", str(tmp_path / "missing_v")]
+    )
+    rc_bad = EnvCLI.handle(
+        bad_venv_args,
+        raw_env_args=["list"],
+        repo_root=tmp_path,
+        stream=out_buf,
+        err_stream=err_buf,
+    )
+    assert rc_bad == 2 and "error:" in err_buf.getvalue()
+
+    out_list, err_list = io.StringIO(), io.StringIO()
+    ok_list_args = cli_parser.parse_args(["env", "list", "--dir", str(tmp_path)])
+    rc_list = EnvCLI.handle(
+        ok_list_args,
+        raw_env_args=["list"],
+        repo_root=tmp_path,
+        stream=out_list,
+        err_stream=err_list,
+    )
+    assert rc_list == 0 and "libero" in out_list.getvalue()
