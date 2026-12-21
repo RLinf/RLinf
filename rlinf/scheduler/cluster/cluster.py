@@ -953,17 +953,17 @@ class Cluster:
                 merged_env_vars,
                 self._runtime_code_sync_strip_roots,
             )
-        mps_env_vars = {}
+        worker_accel_env_vars = {}
         if len(nodes) == 1:
-            mps_env_vars = AcceleratorUtil.get_mps_worker_env_vars(
+            worker_accel_env_vars = AcceleratorUtil.get_worker_env_vars(
                 node.accelerator_type, merged_env_vars
             )
-            if mps_env_vars:
-                merged_env_vars.update(mps_env_vars)
+            if worker_accel_env_vars:
+                merged_env_vars.update(worker_accel_env_vars)
         explicit_env_keys = (
             set(env_vars.keys())
             | set(cfg_node_env_vars.keys())
-            | set(mps_env_vars.keys())
+            | set(worker_accel_env_vars.keys())
         )
         runtime_env_vars = {
             key: value

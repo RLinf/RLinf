@@ -34,15 +34,13 @@ from rlinf.scheduler.hardware.accelerators.accelerator import (
     AcceleratorType,
     AcceleratorUtil,
 )
-from rlinf.scheduler.hardware.accelerators.mps import (
-    SESSION_ENV,
-    disabled_mps_environment,
-    mps_session,
-    worker_environment,
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
+    MPS_SESSION_ENV,
+    NvidiaGPUManager,
 )
-from rlinf.scheduler.hardware.accelerators.nvidia_gpu import NvidiaGPUManager
 from rlinf.scheduler.worker.worker import Worker
 from toolkits.auto_mps_tuning.measurement import run_mps
+from toolkits.auto_mps_tuning.mps import disabled_mps_environment, mps_session
 from toolkits.auto_mps_tuning.tuning import (
     discover_resources,
     launch_config,
@@ -198,7 +196,7 @@ elif cmd.startswith("get_client_list") and (pipes / "client").exists():
     )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     monkeypatch.setenv("FAKE_MPS_COMMANDS", str(tmp_path / "commands.log"))
-    monkeypatch.delenv(SESSION_ENV, raising=False)
+    monkeypatch.delenv(MPS_SESSION_ENV, raising=False)
     monkeypatch.delenv("RAY_ADDRESS", raising=False)
     for k in [k for k in os.environ if k.startswith("CUDA_MPS_")]:
         monkeypatch.delenv(k)
@@ -262,26 +260,28 @@ int cuCtxDestroy_v2(void *c) {
 
 
 def test_worker_routing_and_cluster_allocate(fake_mps, monkeypatch):
-    assert SESSION_ENV == Cluster.get_full_env_var_name(ClusterEnvVar.MPS_SESSION)
+    assert MPS_SESSION_ENV == Cluster.get_full_env_var_name(ClusterEnvVar.MPS_SESSION)
     assert "RAY_ADDRESS" not in disabled_mps_environment(fake_mps)
 
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1")
     previous = dict(os.environ)
     with mps_session(fake_mps, group_caps={"Env": 80}) as base_env:
         assert dict(os.environ) == previous and "RAY_ADDRESS" not in base_env
-        sess = json.loads(base_env[SESSION_ENV])
+        sess = json.loads(base_env[MPS_SESSION_ENV])
         pipes = Path(sess["pipe_directory"])
         no_cuda = {k: v for k, v in base_env.items() if k != "CUDA_VISIBLE_DEVICES"}
-        assert worker_environment(base_env) == {}
-        assert worker_environment({**no_cuda, "GROUP_NAME": "Env"}) == {}
+        assert NvidiaGPUManager.get_worker_env_vars(base_env) == {}
         assert (
-            worker_environment(
+            NvidiaGPUManager.get_worker_env_vars({**no_cuda, "GROUP_NAME": "Env"}) == {}
+        )
+        assert (
+            NvidiaGPUManager.get_worker_env_vars(
                 {**no_cuda, "GROUP_NAME": "Env", "CUDA_VISIBLE_DEVICES": ""}
             )
             == {}
         )
         assert (
-            AcceleratorUtil.get_mps_worker_env_vars(
+            AcceleratorUtil.get_worker_env_vars(
                 AcceleratorType.NO_ACCEL,
                 {**no_cuda, "GROUP_NAME": "Env", "CUDA_VISIBLE_DEVICES": "0"},
             )
@@ -290,7 +290,7 @@ def test_worker_routing_and_cluster_allocate(fake_mps, monkeypatch):
 
         for group, active in (("Env", True), ("Actor", False)):
             env = {**base_env, "GROUP_NAME": group, "CUDA_VISIBLE_DEVICES": "1,0"}
-            ov = AcceleratorUtil.get_mps_worker_env_vars(AcceleratorType.NV_GPU, env)
+            ov = AcceleratorUtil.get_worker_env_vars(AcceleratorType.NV_GPU, env)
             env.update(ov)
             assert bool(ov) is active
             if active:
@@ -301,21 +301,21 @@ def test_worker_routing_and_cluster_allocate(fake_mps, monkeypatch):
                 for k, v in env.items():
                     w.setenv(k, v)
                 assert NvidiaGPUManager.get_visible_devices() == [1, 0]
-                Worker.verify_mps_client(
+                Worker.verify_accelerator_runtime(
                     SimpleNamespace(_accelerator_type=AcceleratorType.NV_GPU)
                 )
-                Worker.verify_mps_client(
+                Worker.verify_accelerator_runtime(
                     SimpleNamespace(_accelerator_type=AcceleratorType.NO_ACCEL)
                 )
 
         with monkeypatch.context() as w:
-            w.setenv(SESSION_ENV, base_env[SESSION_ENV])
+            w.setenv(MPS_SESSION_ENV, base_env[MPS_SESSION_ENV])
             w.setenv("GROUP_NAME", "Env")
             w.setenv("CUDA_MPS_PIPE_DIRECTORY", str(fake_mps / "missing"))
             with pytest.raises(
                 RuntimeError, match="missing an active CUDA_MPS_PIPE_DIRECTORY"
             ):
-                AcceleratorUtil.verify_mps_client(AcceleratorType.NV_GPU)
+                AcceleratorUtil.verify_worker_runtime(AcceleratorType.NV_GPU)
 
         # Cluster.allocate single-node & accelerator guards + explicit_env_keys.
         cap = {}
@@ -375,13 +375,13 @@ def test_worker_routing_and_cluster_allocate(fake_mps, monkeypatch):
     assert dict(os.environ) == previous and not pipes.exists()
 
     with monkeypatch.context() as w:
-        w.setenv(SESSION_ENV, "not-json")
+        w.setenv(MPS_SESSION_ENV, "not-json")
         w.setenv("CUDA_VISIBLE_DEVICES", "1,0")
         assert NvidiaGPUManager.get_visible_devices() == [1, 0]
 
 
 def test_daemon_shutdown_errors_and_client_drain(fake_mps, monkeypatch, caplog):
-    import rlinf.scheduler.hardware.accelerators.mps as mps_mod
+    import toolkits.auto_mps_tuning.mps as mps_mod
 
     orig_run = subprocess.run
     for exc, msg, fails in (
@@ -409,7 +409,7 @@ def test_daemon_shutdown_errors_and_client_drain(fake_mps, monkeypatch, caplog):
             )
             with pytest.raises(RuntimeError, match="boom") if fails else nullcontext():
                 with mps_session(fake_mps, group_caps={"Env": 80}) as env:
-                    pipes = Path(json.loads(env[SESSION_ENV])["pipe_directory"])
+                    pipes = Path(json.loads(env[MPS_SESSION_ENV])["pipe_directory"])
                     if fails:
                         raise RuntimeError("boom")
             assert msg in caplog.text and not pipes.parent.exists()
@@ -425,7 +425,7 @@ def test_daemon_shutdown_errors_and_client_drain(fake_mps, monkeypatch, caplog):
     proc = None
     try:
         with mps_session(fake_mps, group_caps={"Env": 80}) as env:
-            pipes = Path(json.loads(env[SESSION_ENV])["pipe_directory"])
+            pipes = Path(json.loads(env[MPS_SESSION_ENV])["pipe_directory"])
             c_env = dict(os.environ, CUDA_MPS_PIPE_DIRECTORY=str(pipes))
             proc = subprocess.Popen(
                 [sys.executable, "-c", code],
@@ -462,7 +462,8 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
             return SimpleNamespace(wait=wait)
 
         return SimpleNamespace(
-            verify_mps_client=lambda: h(f"v:{name}"), stop=lambda: h(f"s:{name}", fail)
+            verify_accelerator_runtime=lambda: h(f"v:{name}"),
+            stop=lambda: h(f"s:{name}", fail),
         )
 
     def runner_cls(**kw):
@@ -495,7 +496,7 @@ def test_run_mps_dispatch_and_teardown(monkeypatch, outcome):
             is_initialized=lambda: True, shutdown=lambda: events.append("ray")
         ),
     )
-    monkeypatch.setenv(SESSION_ENV, "{}")
+    monkeypatch.setenv(MPS_SESSION_ENV, "{}")
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     prev_sigint = signal.getsignal(signal.SIGINT)
     cfg = OmegaConf.create({"mps": {"enabled": False, "managed": True}})
@@ -651,6 +652,26 @@ def test_validate_tuning_guards(config):
         with pytest.raises(ValueError):
             validate_tuning(clone(**{"cluster.component_placement": placement}))
 
+    # Fixed MPS mode also rejects node_group: node on either env or rollout.
+    for placement, quota_key in [
+        (
+            {"env": {"node_group": "node", "placement": "0"}, "actor,rollout": 0},
+            "mps.rollout_percentage",
+        ),
+        (
+            {"env": {"node_group": "node", "placement": "0"}, "actor,rollout": "all"},
+            "mps.rollout_percentage",
+        ),
+        (
+            {"actor,env": 0, "rollout": {"node_group": "node", "placement": "0"}},
+            "mps.env_percentage",
+        ),
+    ]:
+        with pytest.raises(ValueError, match="no GPU placement"):
+            validate_tuning(
+                clone(**{"cluster.component_placement": placement, quota_key: 80})
+            )
+
 
 def test_probe_ignores_visible_mask_and_long_paths(
     fake_mps, fake_cuda, monkeypatch, tmp_path
@@ -665,7 +686,7 @@ def test_probe_ignores_visible_mask_and_long_paths(
     dp = disabled_mps_environment(long_log)["CUDA_MPS_PIPE_DIRECTORY"]
     assert len(os.fsencode(dp)) <= 90 and not Path(dp).exists()
     with mps_session(long_log, group_caps={"Env": 80}) as env:
-        pipes = Path(json.loads(env[SESSION_ENV])["pipe_directory"])
+        pipes = Path(json.loads(env[MPS_SESSION_ENV])["pipe_directory"])
         assert len(os.fsencode(str(pipes))) <= 90 and pipes.is_dir()
     assert not pipes.parent.exists()
 
@@ -783,7 +804,7 @@ def test_launch_config_signal_cleanup(config, fake_mps, tmp_path, sig, pg):
         f"    with events.open('a') as f: print(tag, file=f)\n"
         f"sys.modules['ray'] = SimpleNamespace(is_initialized=lambda: True, shutdown=lambda: log('ray'))\n"
         f"grp = SimpleNamespace(\n"
-        f"    verify_mps_client=lambda: SimpleNamespace(wait=lambda: None),\n"
+        f"    verify_accelerator_runtime=lambda: SimpleNamespace(wait=lambda: None),\n"
         f"    stop=lambda: SimpleNamespace(wait=lambda: log('aux', 0.15)),\n"
         f")\n"
         f"def runner_cls(**_kw):\n"

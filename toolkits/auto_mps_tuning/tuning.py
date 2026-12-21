@@ -29,15 +29,15 @@ from pathlib import Path
 from omegaconf import DictConfig, OmegaConf, open_dict
 
 from rlinf.scheduler.cluster.utils import parse_rank_config
-from rlinf.scheduler.hardware.accelerators.mps import (
-    _inventory,
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import wait_for_mps_clients
+from rlinf.utils.logging import get_logger
+from toolkits.auto_mps_tuning.mps import (
     check_mps_prerequisites,
     disabled_mps_environment,
+    gpu_inventory,
     mps_daemon,
     mps_session,
-    wait_for_clients,
 )
-from rlinf.utils.logging import get_logger
 
 FULL_CAPS = {"rollout": 100, "env": 100}
 _UNSUPPORTED_AUTO_TUNING_LOSS_TYPES = frozenset(
@@ -125,6 +125,11 @@ def _resolve_mps_gpu_indices(cfg: DictConfig) -> tuple[int, ...] | None:
         parsed = _parse_placement_gpus(placements[side])
         if parsed is None:
             use_all = True
+        elif not parsed:
+            raise ValueError(
+                f"Managed MPS requires GPU placement for both env and rollout; "
+                f"{side} has no GPU placement"
+            )
         else:
             gpus.update(parsed)
     if use_all:
@@ -283,7 +288,7 @@ def _probe(environment: dict[str, str], *, mps: bool = False) -> dict:
                 raise subprocess.TimeoutExpired(command, 60)
             result = process.stdout.readline()
             if result and mps:
-                wait_for_clients(environment, {process.pid})
+                wait_for_mps_clients(environment, {process.pid})
             # EOF releases the probe's CUDA contexts after client verification.
             _, stderr = process.communicate(timeout=60)
         except BaseException:
@@ -304,7 +309,7 @@ def discover_resources(
     after probing, before training starts.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    devices = _inventory(gpu_indices)
+    devices = gpu_inventory(gpu_indices)
     # Inspect only the placed physical GPUs (same set mps_daemon exposes), ignoring shell masks.
     probe_env = disabled_mps_environment(directory)
     probe_env["CUDA_VISIBLE_DEVICES"] = ",".join(devices.values())

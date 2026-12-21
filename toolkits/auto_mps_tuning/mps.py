@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run-local NVIDIA MPS lifecycle and pre-CUDA worker selection."""
+"""Run-local NVIDIA MPS daemon lifecycle and host prerequisite checks."""
 
-import fcntl
 import hashlib
 import json
 import os
@@ -27,9 +26,15 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from rlinf.scheduler.hardware.accelerators.accelerator import (
+    AcceleratorType,
+    AcceleratorUtil,
+)
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import (
+    MPS_SESSION_ENV,
+    mps_control,
+)
 from rlinf.utils.logging import get_logger
-
-SESSION_ENV = "RLINF_MPS_SESSION"
 
 # Linux sockaddr_un.sun_path is 108 bytes including NUL; keep CUDA_MPS_PIPE_DIRECTORY
 # at or below 90 bytes so libcuda/MPS control socket suffixes always fit.
@@ -48,33 +53,9 @@ def _short_temp_dir(reserve_bytes: int) -> Path:
     return Path("/tmp")
 
 
-def _control(environment: dict[str, str], command: str) -> str:
-    """Serialize daemon commands, with a timeout for each control subprocess."""
-    pipes = Path(environment["CUDA_MPS_PIPE_DIRECTORY"])
-    with (pipes / "control.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        return subprocess.run(
-            ["nvidia-cuda-mps-control"],
-            input=command + "\n",
-            text=True,
-            capture_output=True,
-            env=environment,
-            check=True,
-            timeout=60 if command == "quit" else 30,
-        ).stdout.strip()
-
-
 def _pids(output: str) -> set[int]:
     """Parse the PID list returned by an MPS control command."""
     return {int(line) for line in output.splitlines() if line.strip().isdigit()}
-
-
-def _active_clients(environment: dict[str, str]) -> set[int]:
-    """Return client PIDs currently attached to servers of this private MPS daemon."""
-    clients: set[int] = set()
-    for server in _pids(_control(environment, "get_server_list")):
-        clients |= _pids(_control(environment, f"get_client_list {server}"))
-    return clients
 
 
 def _env_pipe_pids(pipe_dir: str, *, exclude: set[int]) -> set[int]:
@@ -116,10 +97,10 @@ def _lingering_client_pids(
     environment: dict[str, str], *, exclude: set[int]
 ) -> set[int]:
     """Return attached MPS clients and child processes holding this daemon's pipe."""
-    servers = _pids(_control(environment, "get_server_list"))
+    servers = _pids(mps_control(environment, "get_server_list"))
     attached: set[int] = set()
     for server in servers:
-        attached |= _pids(_control(environment, f"get_client_list {server}"))
+        attached |= _pids(mps_control(environment, f"get_client_list {server}"))
     env_holders = _env_pipe_pids(
         environment["CUDA_MPS_PIPE_DIRECTORY"],
         exclude=exclude | servers,
@@ -178,73 +159,8 @@ def _drain_clients(environment: dict[str, str]) -> None:
     _wait_clients_empty(environment, _CLIENT_SHUTDOWN_KILL_S, exclude=exclude)
 
 
-def wait_for_clients(
-    environment: dict[str, str], expected: set[int], timeout_s: float = 30
-) -> None:
-    """Wait for existing CUDA contexts to attach until all expected clients appear."""
-    deadline = time.monotonic() + timeout_s
-    missing = expected.copy()
-    while missing:
-        missing -= _active_clients(environment)
-        if not missing:
-            return
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"CUDA clients {sorted(missing)} did not attach to MPS")
-        time.sleep(min(_CLIENT_POLL_INTERVAL_S, remaining))
-
-
-def verify_current_process(
-    environment: dict[str, str] | None = None,
-    *,
-    pid: int | None = None,
-    timeout_s: float = 30,
-) -> None:
-    """Verify this process attached to an active MPS session when its group is selected."""
-    env = os.environ if environment is None else environment
-    raw_session = env.get(SESSION_ENV)
-    if not raw_session:
-        return
-    session = json.loads(raw_session)
-    group = env.get("GROUP_NAME")
-    if group not in session.get("groups", {}):
-        return
-    pipe_dir = env.get("CUDA_MPS_PIPE_DIRECTORY")
-    if not pipe_dir or not Path(pipe_dir).is_dir():
-        raise RuntimeError(
-            f"MPS worker group {group!r} is missing an active "
-            f"CUDA_MPS_PIPE_DIRECTORY ({pipe_dir!r})"
-        )
-    wait_for_clients(
-        dict(env),
-        {os.getpid() if pid is None else pid},
-        timeout_s=timeout_s,
-    )
-
-
-def check_mps_prerequisites(gpu_indices: Sequence[int] | None = None) -> None:
-    """Verify the current host supports NVIDIA MPS before starting trials."""
-    from .accelerator import AcceleratorType, AcceleratorUtil
-
-    accel_type = AcceleratorUtil.get_accelerator_type()
-    if accel_type != AcceleratorType.NV_GPU:
-        raise RuntimeError(
-            f"NVIDIA MPS requires NVIDIA GPUs ({AcceleratorType.NV_GPU.value}), "
-            f"but detected accelerator type {accel_type!r}"
-        )
-    missing = [
-        binary
-        for binary in ("nvidia-smi", "nvidia-cuda-mps-control")
-        if shutil.which(binary) is None
-    ]
-    if missing:
-        raise RuntimeError(
-            "NVIDIA MPS requires executable(s) on PATH: " + ", ".join(missing)
-        )
-    _inventory(gpu_indices)
-
-
-def _inventory(gpu_indices: Sequence[int] | None = None) -> dict[str, str]:
+def gpu_inventory(gpu_indices: Sequence[int] | None = None) -> dict[str, str]:
+    """Query physical GPU UUIDs for the selected indices and validate Volta+/non-MIG."""
     result = subprocess.run(
         ["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader"],
         capture_output=True,
@@ -286,6 +202,39 @@ def _inventory(gpu_indices: Sequence[int] | None = None) -> dict[str, str]:
     return devices
 
 
+def check_mps_prerequisites(gpu_indices: Sequence[int] | None = None) -> None:
+    """Verify the current host supports NVIDIA MPS before starting trials."""
+    accel_type = AcceleratorUtil.get_accelerator_type()
+    if accel_type != AcceleratorType.NV_GPU:
+        raise RuntimeError(
+            f"NVIDIA MPS requires NVIDIA GPUs ({AcceleratorType.NV_GPU.value}), "
+            f"but detected accelerator type {accel_type!r}"
+        )
+    missing = [
+        binary
+        for binary in ("nvidia-smi", "nvidia-cuda-mps-control")
+        if shutil.which(binary) is None
+    ]
+    if missing:
+        raise RuntimeError(
+            "NVIDIA MPS requires executable(s) on PATH: " + ", ".join(missing)
+        )
+    gpu_inventory(gpu_indices)
+
+
+def disabled_mps_environment(log_dir: Path) -> dict[str, str]:
+    """Isolate native trials and fallback training from inherited MPS daemons."""
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("CUDA_MPS_") and key != MPS_SESSION_ENV
+    }
+    digest = hashlib.sha256(os.fsencode(str(Path(log_dir).resolve()))).hexdigest()[:12]
+    name = f"rlinf-mps-disabled-{digest}"
+    environment["CUDA_MPS_PIPE_DIRECTORY"] = str(_short_temp_dir(len(name)) / name)
+    return environment
+
+
 @contextmanager
 def mps_daemon(
     log_dir: Path, gpu_indices: Sequence[int] | None = None
@@ -299,7 +248,7 @@ def mps_daemon(
     Yields:
         Client environment and the physical-index to GPU UUID mapping.
     """
-    devices = _inventory(gpu_indices)
+    devices = gpu_inventory(gpu_indices)
     directory = Path(log_dir).resolve() / "mps"
     directory.mkdir(parents=True, exist_ok=True)
     # Reserve 24 bytes for "rlinf-mps-XXXXXXXX/pipes".
@@ -326,14 +275,14 @@ def mps_daemon(
             timeout=10,
         )
         started = True
-        _control(environment, f"start_server -uid {os.getuid()}")
+        mps_control(environment, f"start_server -uid {os.getuid()}")
         yield environment, devices
     finally:
         try:
             if started:
                 try:
                     _drain_clients(environment)
-                    _control(environment, "quit")
+                    mps_control(environment, "quit")
                 except subprocess.TimeoutExpired:
                     get_logger().warning(
                         "MPS daemon shutdown timed out; it will exit when remaining "
@@ -370,63 +319,5 @@ def mps_session(
             "log_directory": environment["CUDA_MPS_LOG_DIRECTORY"],
         }
         child_environment = disabled_mps_environment(log_dir)
-        child_environment[SESSION_ENV] = json.dumps(session)
+        child_environment[MPS_SESSION_ENV] = json.dumps(session)
         yield child_environment
-
-
-def disabled_mps_environment(log_dir: Path) -> dict[str, str]:
-    """Isolate native trials and fallback training from inherited MPS daemons."""
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith("CUDA_MPS_") and key != SESSION_ENV
-    }
-    digest = hashlib.sha256(os.fsencode(str(Path(log_dir).resolve()))).hexdigest()[:12]
-    name = f"rlinf-mps-disabled-{digest}"
-    environment["CUDA_MPS_PIPE_DIRECTORY"] = str(_short_temp_dir(len(name)) / name)
-    return environment
-
-
-def worker_environment(environment: dict[str, str]) -> dict[str, str]:
-    """Return overrides applied by Cluster.allocate before the worker imports CUDA."""
-    raw_session = environment.get(SESSION_ENV)
-    if not raw_session:
-        return {}
-    session = json.loads(raw_session)
-    group = environment.get("GROUP_NAME")
-    if group not in session["groups"]:
-        return {}
-    raw_visible = environment.get("CUDA_VISIBLE_DEVICES", "").strip()
-    if not raw_visible:
-        return {}
-    visible = [item.strip() for item in raw_visible.split(",") if item.strip()]
-    return {
-        "CUDA_MPS_PIPE_DIRECTORY": session["pipe_directory"],
-        "CUDA_VISIBLE_DEVICES": ",".join(
-            session["devices"][index] for index in visible
-        ),
-        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(session["groups"][group]),
-        "CUDA_MPS_LOG_DIRECTORY": session["log_directory"],
-    }
-
-
-def visible_device_indices(visible: str) -> list[int]:
-    """Resolve worker visibility using the managed session's physical GPU IDs.
-
-    Args:
-        visible: Comma-separated GPU UUIDs or physical indices, in CUDA order.
-
-    Returns:
-        Physical indices in the same order, without querying the driver.
-    """
-    devices = json.loads(os.environ[SESSION_ENV])["devices"]
-    indices = {uuid: index for index, uuid in devices.items()}
-    try:
-        return [
-            int(indices.get(item.strip(), item.strip())) for item in visible.split(",")
-        ]
-    except ValueError as error:
-        raise ValueError(
-            f"Invalid MPS visible devices: {visible}; expected physical indices "
-            "or GPU UUIDs from the managed session"
-        ) from error

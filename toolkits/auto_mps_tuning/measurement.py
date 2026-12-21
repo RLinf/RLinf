@@ -27,7 +27,7 @@ from omegaconf import DictConfig
 
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler.cluster.cluster import Cluster
-from rlinf.scheduler.hardware.accelerators.mps import SESSION_ENV
+from rlinf.scheduler.hardware.accelerators.nvidia_gpu import MPS_SESSION_ENV
 from rlinf.scheduler.worker.worker_group import WorkerGroup
 from rlinf.utils.logging import get_logger
 
@@ -87,9 +87,9 @@ def run_mps(
         else:
             runner = runner_cls(**runner_kwargs)
         runner.init_workers()
-        if os.environ.get(SESSION_ENV):
+        if os.environ.get(MPS_SESSION_ENV):
             for group in (rollout, env):
-                group.verify_mps_client().wait()
+                group.verify_accelerator_runtime().wait()
         runner.run()
     finally:
         teardown_started = True

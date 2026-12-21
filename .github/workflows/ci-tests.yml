@@ -477,7 +477,7 @@ jobs:
               - 'requirements/embodied/models/ascend/**'
             embodied_mps: &embodied_mps
               - 'toolkits/auto_mps_tuning/**'
-              - 'rlinf/scheduler/hardware/accelerators/mps.py'
+              - 'rlinf/scheduler/hardware/accelerators/nvidia_gpu.py'
               - 'examples/embodiment/config/*mps*.yaml'
               - 'tests/e2e_tests/embodied/maniskill_ppo_mlp_mps.yaml'
 

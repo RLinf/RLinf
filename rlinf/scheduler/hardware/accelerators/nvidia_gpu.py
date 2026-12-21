@@ -16,13 +16,18 @@
 # https://github.com/ray-project/ray/blob/161849364a784442cc659fb9780f1a6adee85fce/python/ray/_private/accelerators/nvidia_gpu.py
 
 import ctypes
+import fcntl
+import json
 import logging
 import os
 import shlex
+import subprocess
+import time
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Optional
 
 from omegaconf import ListConfig
@@ -41,6 +46,121 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _nv_profiling_active: bool = False
+
+# ---------------------------------------------------------------------------
+# Lightweight NVIDIA MPS worker-side runtime hooks
+# ---------------------------------------------------------------------------
+
+MPS_SESSION_ENV = "RLINF_MPS_SESSION"
+_MPS_CLIENT_POLL_INTERVAL_S = 0.1
+
+
+def mps_control(environment: dict[str, str], command: str) -> str:
+    """Serialize nvidia-cuda-mps-control commands against a private pipe directory."""
+    pipes = Path(environment["CUDA_MPS_PIPE_DIRECTORY"])
+    with (pipes / "control.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return subprocess.run(
+            ["nvidia-cuda-mps-control"],
+            input=command + "\n",
+            text=True,
+            capture_output=True,
+            env=environment,
+            check=True,
+            timeout=60 if command == "quit" else 30,
+        ).stdout.strip()
+
+
+def _parse_mps_pids(output: str) -> set[int]:
+    return {int(line) for line in output.splitlines() if line.strip().isdigit()}
+
+
+def wait_for_mps_clients(
+    environment: dict[str, str], expected: set[int], timeout_s: float = 30
+) -> None:
+    """Wait until all expected client PIDs appear on the private MPS server."""
+    deadline = time.monotonic() + timeout_s
+    missing = expected.copy()
+    while missing:
+        clients: set[int] = set()
+        for server in _parse_mps_pids(mps_control(environment, "get_server_list")):
+            clients |= _parse_mps_pids(
+                mps_control(environment, f"get_client_list {server}")
+            )
+        missing -= clients
+        if not missing:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"CUDA clients {sorted(missing)} did not attach to MPS")
+        time.sleep(min(_MPS_CLIENT_POLL_INTERVAL_S, remaining))
+
+
+def _mps_worker_environment(environment: dict[str, str]) -> dict[str, str]:
+    """Return pre-CUDA MPS overrides for a worker when its group is opted in."""
+    raw_session = environment.get(MPS_SESSION_ENV)
+    if not raw_session:
+        return {}
+    session = json.loads(raw_session)
+    group = environment.get("GROUP_NAME")
+    if group not in session["groups"]:
+        return {}
+    raw_visible = environment.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw_visible:
+        return {}
+    visible = [item.strip() for item in raw_visible.split(",") if item.strip()]
+    return {
+        "CUDA_MPS_PIPE_DIRECTORY": session["pipe_directory"],
+        "CUDA_VISIBLE_DEVICES": ",".join(
+            session["devices"][index] for index in visible
+        ),
+        "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE": str(session["groups"][group]),
+        "CUDA_MPS_LOG_DIRECTORY": session["log_directory"],
+    }
+
+
+def _mps_visible_device_indices(visible: str) -> list[int]:
+    """Resolve worker GPU UUIDs or physical indices using the managed MPS session."""
+    devices = json.loads(os.environ[MPS_SESSION_ENV])["devices"]
+    indices = {uuid: index for index, uuid in devices.items()}
+    try:
+        return [
+            int(indices.get(item.strip(), item.strip())) for item in visible.split(",")
+        ]
+    except ValueError as error:
+        raise ValueError(
+            f"Invalid MPS visible devices: {visible}; expected physical indices "
+            "or GPU UUIDs from the managed session"
+        ) from error
+
+
+def _verify_mps_process(
+    environment: dict[str, str] | None = None,
+    *,
+    pid: int | None = None,
+    timeout_s: float = 30,
+) -> None:
+    """Verify this worker attached to an active MPS session when its group is opted in."""
+    env = os.environ if environment is None else environment
+    raw_session = env.get(MPS_SESSION_ENV)
+    if not raw_session:
+        return
+    session = json.loads(raw_session)
+    group = env.get("GROUP_NAME")
+    if group not in session.get("groups", {}):
+        return
+    pipe_dir = env.get("CUDA_MPS_PIPE_DIRECTORY")
+    if not pipe_dir or not Path(pipe_dir).is_dir():
+        raise RuntimeError(
+            f"MPS worker group {group!r} is missing an active "
+            f"CUDA_MPS_PIPE_DIRECTORY ({pipe_dir!r})"
+        )
+    wait_for_mps_clients(
+        dict(env),
+        {os.getpid() if pid is None else pid},
+        timeout_s=timeout_s,
+    )
+
 
 # ---------------------------------------------------------------------------
 # EGL rendering device
@@ -465,30 +585,22 @@ class NvidiaGPUManager(AcceleratorManager):
         try:
             return [int(v.strip()) for v in visible_devices.split(",")]
         except ValueError:
-            from .mps import SESSION_ENV, visible_device_indices
-
-            if os.environ.get(SESSION_ENV):
-                return visible_device_indices(visible_devices)
+            if os.environ.get(MPS_SESSION_ENV):
+                return _mps_visible_device_indices(visible_devices)
             raise ValueError(
                 f"Invalid visible device IDs: {visible_devices}. "
                 "Please ensure they are integers separated by commas."
             )
 
     @staticmethod
-    def get_mps_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
-        """Return pre-CUDA MPS environment overrides when an MPS session is active."""
-        from .mps import SESSION_ENV, worker_environment
-
-        if not env_vars.get(SESSION_ENV):
-            return {}
-        return worker_environment(env_vars)
+    def get_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-CUDA worker environment overrides when an MPS session is active."""
+        return _mps_worker_environment(env_vars)
 
     @staticmethod
-    def verify_mps_client() -> None:
+    def verify_worker_runtime() -> None:
         """Verify this NVIDIA worker attached to an active MPS session if selected."""
-        from .mps import verify_current_process
-
-        verify_current_process()
+        _verify_mps_process()
 
     @staticmethod
     def get_ccl_backend():

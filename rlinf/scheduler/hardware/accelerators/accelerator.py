@@ -325,17 +325,17 @@ class AcceleratorManager:
         return profiling_cfg.check()
 
     # ------------------------------------------------------------------
-    # MPS API — no-op defaults, overridden per accelerator type.
+    # Worker runtime hooks — no-op defaults, overridden per accelerator.
     # ------------------------------------------------------------------
 
     @staticmethod
-    def get_mps_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
-        """Return pre-CUDA MPS environment overrides for a worker, if applicable."""
+    def get_worker_env_vars(env_vars: dict[str, str]) -> dict[str, str]:
+        """Return pre-init accelerator environment overrides for a worker."""
         return {}
 
     @staticmethod
-    def verify_mps_client() -> None:
-        """Verify the current worker attached to an active MPS session. No-op by default."""
+    def verify_worker_runtime() -> None:
+        """Verify accelerator runtime setup on the current worker. No-op by default."""
 
 
 @Hardware.register(is_default_hw=True)
@@ -575,18 +575,20 @@ class AcceleratorUtil:
         return contextlib.nullcontext()
 
     @staticmethod
-    def get_mps_worker_env_vars(
+    def get_worker_env_vars(
         accelerator_type: AcceleratorType, env_vars: dict[str, str]
     ) -> dict[str, str]:
-        """Return pre-CUDA MPS environment overrides for the given accelerator."""
+        """Return pre-init accelerator environment overrides for the given accelerator."""
         if accelerator_type in AcceleratorManager.manager_register:
             return AcceleratorManager.manager_register[
                 accelerator_type
-            ].get_mps_worker_env_vars(env_vars)
+            ].get_worker_env_vars(env_vars)
         return {}
 
     @staticmethod
-    def verify_mps_client(accelerator_type: AcceleratorType) -> None:
-        """Verify MPS client attachment for the given accelerator."""
+    def verify_worker_runtime(accelerator_type: AcceleratorType) -> None:
+        """Verify accelerator runtime setup for the given accelerator."""
         if accelerator_type in AcceleratorManager.manager_register:
-            AcceleratorManager.manager_register[accelerator_type].verify_mps_client()
+            AcceleratorManager.manager_register[
+                accelerator_type
+            ].verify_worker_runtime()
