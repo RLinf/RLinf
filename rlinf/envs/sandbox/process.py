@@ -94,6 +94,19 @@ class ProcessSandbox(Sandbox):
     def daemon(self) -> bool:
         return self._process_cfg.daemon
 
+    @classmethod
+    def from_process_config(cls, cfg: ProcessConfig) -> ProcessSandbox:
+        """Construct an unstarted :class:`ProcessSandbox` from a :class:`ProcessConfig`."""
+        return cls(
+            start_method=cfg.start_method,
+            offload=cfg.offload,
+            rpc_timeout_s=cfg.rpc_timeout_s,
+            num_threads=cfg.num_threads,
+            cpu_affinity=cfg.cpu_affinity,
+            env_vars=cfg.env_vars,
+            daemon=cfg.daemon,
+        )
+
     def with_offload(
         self,
         offload: OffloadMode | str = OffloadMode.PROCESS_RESPAWN,

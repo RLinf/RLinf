@@ -55,7 +55,7 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EnvMode, EnvPhase, EvalResult, ShardConfig
 from ..install.manifest import EnvManifest
-from ..process import OffloadMode
+from ..process import OffloadMode, ProcessConfig
 from ..registry import EnvRegistry
 from ..sandbox import (
     LeaseSpec,
@@ -70,11 +70,7 @@ from .inspector import (
     _EnvInspector,
     _YamlConfigLoader,
 )
-from .process import (
-    IsolatedVenvProcess,
-    build_isolated_subprocess_env,
-    resolve_python_executable,
-)
+from .process import IsolatedVenvProcess
 
 if TYPE_CHECKING:
     import torch
@@ -131,6 +127,7 @@ class _HostedEnv:
     releasing: bool = False
     inflight_ops: int = 0
     step_count: int = 0
+    phase: EnvPhase = EnvPhase.ROLLOUT
     last_options: dict[str, Any] | None = None
     sandbox_task: dict[str, Any] | None = None
     is_forked: bool = False
@@ -420,6 +417,7 @@ class EnvServer(Generic[EnvT]):
             dict(shard_cfg.wrapper_cfg) if shard_cfg.wrapper_cfg is not None else None
         )
 
+        self._explicit_sandbox_override: bool = sandbox is not None
         self._sandbox_blueprint, self._sandbox_caps = SandboxRegistry.resolve_with_caps(
             manifest, override=sandbox
         )
@@ -448,7 +446,7 @@ class EnvServer(Generic[EnvT]):
         self._isolated_proc: IsolatedVenvProcess | None = None
         self._external_url: str | None = None
         self._external_envs: list[dict[str, Any]] | None = None
-        self._cluster_workers: Any = None
+        self._cluster_manager: Any = None
         self._cluster_envs: list[dict[str, Any]] | None = None
 
         self._envs: list[_HostedEnv] = []
@@ -467,6 +465,7 @@ class EnvServer(Generic[EnvT]):
         self._reaper_task: asyncio.Task[None] | None = None
         self._warm_refill_task: asyncio.Task[int] | None = None
         self._pending_teardowns: set[asyncio.Task[None]] = set()
+        self._close_task: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
 
@@ -688,42 +687,28 @@ class EnvServer(Generic[EnvT]):
             shard_num_envs = envs_per_shard
             total_instances = shard_count * envs_per_shard
 
-        sandbox_override: Sandbox | None = None
+        # Inherit top-level env.process when the split does not override it.
+        if (
+            split_dict_mutable.get("process") is None
+            and slices.get("env_process") is not None
+        ):
+            split_dict_mutable["process"] = copy.deepcopy(slices["env_process"])
+
+        sandboxes = SandboxRegistry.parse_named_configs(slices["sandboxes"])
         sandbox_ref = split_dict_mutable.get("sandbox") or slices.get("env_sandbox")
-        sandboxes_root = slices["sandboxes"]
-        if sandbox_ref is not None:
-            if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
-                raise ValueError(
-                    f"Expected env.{split}.sandbox to be a sandbox name defined under "
-                    f"top-level 'sandboxes:', got {sandbox_ref!r}."
-                )
-            ref = sandbox_ref.strip()
-            if not isinstance(sandboxes_root, Mapping) or ref not in sandboxes_root:
-                known = (
-                    sorted(sandboxes_root)
-                    if isinstance(sandboxes_root, Mapping)
-                    else []
-                )
-                raise ValueError(
-                    f"env.{split}.sandbox references unknown sandbox {ref!r}; declare "
-                    f"it under top-level 'sandboxes:' (defined: {known})."
-                )
-            sandbox_override = SandboxRegistry.from_config(
-                sandboxes_root[ref], path=f"sandboxes.{ref}"
-            )
+        sandbox_override = SandboxRegistry.resolve_named_ref(
+            sandbox_ref, sandboxes, path=f"env.{split}"
+        )
 
         raw_warm = split_dict_mutable.get("warm_size")
         if raw_warm is None:
             raw_warm = slices.get("env_warm_size")
         warm_size = int(raw_warm) if raw_warm is not None else 0
-        wrapper_cfg: dict[str, Any] = {}
-        if split == "train" and slices["delay_sampler"]:
-            wrapper_cfg["delay_sampler"] = slices["delay_sampler"]
-        if split_dict_mutable.get("video_cfg"):
-            wrapper_cfg["video_cfg"] = split_dict_mutable["video_cfg"]
-            wrapper_cfg["video_sub_dir"] = split
-        if split_dict_mutable.get("data_collection"):
-            wrapper_cfg["data_collection"] = split_dict_mutable["data_collection"]
+        wrapper_cfg = _EnvInspector.build_wrapper_cfg(
+            split_dict_mutable,
+            delay_sampler=slices["delay_sampler"] if split == "train" else None,
+            video_sub_dir=split,
+        )
 
         python_override = split_dict_mutable.get("python") or slices.get("env_python")
         split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
@@ -801,7 +786,7 @@ class EnvServer(Generic[EnvT]):
     def target_python(self) -> str | None:
         """Isolated venv Python executable if it differs from the current interpreter."""
         if self._python is not None:
-            py_exec = resolve_python_executable(self._python)
+            py_exec = IsolatedVenvProcess.resolve_python(self._python)
         else:
             candidate = self._env_dir / "envs" / self._manifest.name / "bin" / "python"
             if not candidate.is_file():
@@ -1028,6 +1013,7 @@ class EnvServer(Generic[EnvT]):
         enable_offload = bool(
             _EnvInspector.cfg_get(self._env_cfg, "enable_offload", False)
         )
+        proc_cfg = ProcessConfig.from_cfg(self._env_cfg)
         sb = self._sandbox_blueprint
         caps = self._sandbox_caps
         mode = _EnvInspector.resolve_sandbox_mode(
@@ -1035,17 +1021,23 @@ class EnvServer(Generic[EnvT]):
         )
         if sb is None:
             if enable_offload and _EnvInspector.supports_state_offload(factory):
-                return (
-                    ProcessSandbox(
-                        offload=OffloadMode.PROCESS_RESPAWN,
-                        rpc_timeout_s=120.0,
-                        daemon=False,
-                    ),
-                    "host",
-                    ProcessSandbox.probe(),
+                auto_sb = (
+                    ProcessSandbox.from_process_config(proc_cfg)
+                    if proc_cfg is not None
+                    else ProcessSandbox()
                 )
+                if auto_sb.offload is OffloadMode.NONE:
+                    auto_sb = auto_sb.with_offload(OffloadMode.PROCESS_RESPAWN)
+                return auto_sb, "host", ProcessSandbox.probe()
             return None, "none", None
 
+        if (
+            mode == "host"
+            and isinstance(sb, ProcessSandbox)
+            and proc_cfg is not None
+            and not self._explicit_sandbox_override
+        ):
+            sb = ProcessSandbox.from_process_config(proc_cfg)
         if (
             mode == "host"
             and enable_offload
@@ -1363,8 +1355,8 @@ class EnvServer(Generic[EnvT]):
                     )
             if td.env_to_release is not None:
                 # Drain any active RPC on this slot before running warm-slot cleanup.
-                await td.entry.wait_inflight_idle()
-                if not self._closed:
+                drained = await td.entry.wait_inflight_idle(timeout_s=5.0)
+                if drained and not self._closed:
                     try:
                         await self._invoke_env_hook(
                             td.entry, td.env_to_release, "on_release"
@@ -1557,6 +1549,25 @@ class EnvServer(Generic[EnvT]):
             entry.begin_inflight()
         return rec, entries
 
+    def _resolve_single_env_locked(
+        self,
+        lease_id: str,
+        env_index: int | None,
+        *,
+        operation: str,
+    ) -> tuple[_LeaseRecord, _HostedEnv]:
+        """Validate lease ownership for a single-slot route and mark the slot in-flight."""
+        rec, entries = self._resolve_owned_lease_locked(lease_id, env_index)
+        if len(entries) != 1:
+            raise RPCError(
+                400,
+                f"{operation} targets a single environment instance; lease {lease_id!r} "
+                f"owns {len(entries)} instances, so pass an explicit env_index.",
+            )
+        entry = entries[0]
+        entry.begin_inflight()
+        return rec, entry
+
     async def _call_env_reset(
         self,
         entry: _HostedEnv,
@@ -1654,6 +1665,13 @@ class EnvServer(Generic[EnvT]):
             return result
         return ActionContext.to_numpy(raw_actions)
 
+    @property
+    def _effective_phase(self) -> str:
+        if not self._envs:
+            return self._phase.value
+        phases = {e.phase.value for e in self._envs}
+        return next(iter(phases)) if len(phases) == 1 else "mixed"
+
     async def _handle_health(self) -> dict[str, Any]:
         return {
             "status": "ok",
@@ -1667,7 +1685,7 @@ class EnvServer(Generic[EnvT]):
             "envs": self.env_descriptors(),
             "methods": sorted(self._allowed_methods),
             "meta": dict(self._meta),
-            "phase": self._phase.value,
+            "phase": self._effective_phase,
         }
 
     async def _handle_state(self) -> dict[str, Any]:
@@ -2068,16 +2086,16 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/prepare_actions"
+            )
         try:
-            entry = entries[0]
             prepared = await self._prepare_entry_actions(
                 entry, raw_actions, raw_context
             )
             return {"actions": prepared}
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_chunk_step(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2090,9 +2108,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/chunk_step"
+            )
         try:
-            entry = entries[0]
             if entry.env is None:
                 raise RPCError(
                     400,
@@ -2121,8 +2140,7 @@ class EnvServer(Generic[EnvT]):
             entry.step_count += 1
             return {"result": result}
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_exec(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2139,9 +2157,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/exec"
+            )
         try:
-            entry = entries[0]
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
                 raise RPCError(
@@ -2156,8 +2175,7 @@ class EnvServer(Generic[EnvT]):
             )
             return res.to_dict()
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_put_file(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2174,9 +2192,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/put_file"
+            )
         try:
-            entry = entries[0]
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
                 raise RPCError(
@@ -2189,8 +2208,7 @@ class EnvServer(Generic[EnvT]):
                 raise RPCError(400, str(exc)) from exc
             return {"ok": True}
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_get_file(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2202,9 +2220,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/get_file"
+            )
         try:
-            entry = entries[0]
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
                 raise RPCError(
@@ -2219,8 +2238,7 @@ class EnvServer(Generic[EnvT]):
                 raise RPCError(404, str(exc)) from exc
             return {"content": content}
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_evaluate(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2232,9 +2250,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/evaluate"
+            )
         try:
-            entry = entries[0]
             eval_fn = (
                 _EnvInspector.resolve_method(entry.env, "evaluate")
                 if entry.env is not None
@@ -2266,8 +2285,7 @@ class EnvServer(Generic[EnvT]):
                 return EvalResult.from_dict(dict(raw)).to_dict()
             return EvalResult(reward=float(raw), success=float(raw) > 0.0).to_dict()
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     async def _handle_fork(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2285,6 +2303,12 @@ class EnvServer(Generic[EnvT]):
             parent_rec, parent_entries = self._resolve_owned_lease_locked(
                 lease_id, env_index
             )
+            if len(parent_entries) != 1:
+                raise RPCError(
+                    400,
+                    f"/fork targets a single environment instance; lease {lease_id!r} "
+                    f"owns {len(parent_entries)} instances, so pass an explicit env_index.",
+                )
             parent_entry = parent_entries[0]
             parent_gen = parent_rec.generation
             parent_env = parent_entry.env
@@ -2493,9 +2517,10 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
+            _, entry = self._resolve_single_env_locked(
+                lease_id, env_index, operation="/rpc"
+            )
         try:
-            entry = entries[0]
             if entry.env is None:
                 raise RPCError(
                     400,
@@ -2515,8 +2540,7 @@ class EnvServer(Generic[EnvT]):
                     result = await self._await_or_interrupt(result)
             return {"result": result}
         finally:
-            for e in entries:
-                e.end_inflight()
+            entry.end_inflight()
 
     def _select_controlled_envs_locked(
         self,
@@ -2557,12 +2581,13 @@ class EnvServer(Generic[EnvT]):
             target_envs = self._select_controlled_envs_locked(
                 lease_id, env_index, allow_releasing=True
             )
+            env_snapshots = [
+                entry.env for entry in target_envs if entry.env is not None
+            ]
 
         stopped = 0
-        for entry in target_envs:
-            if entry.env is None:
-                continue
-            stop_fn = _EnvInspector.resolve_method(entry.env, "request_stop")
+        for env_obj in env_snapshots:
+            stop_fn = _EnvInspector.resolve_method(env_obj, "request_stop")
             if callable(stop_fn):
                 if inspect.iscoroutinefunction(stop_fn):
                     await stop_fn()
@@ -2649,7 +2674,10 @@ class EnvServer(Generic[EnvT]):
                 target_envs = [e for e in self._envs if not e.releasing]
                 self._phase = phase
             for entry in target_envs:
+                entry.phase = phase
                 entry.begin_inflight()
+            if self._envs and all(e.phase == phase for e in self._envs):
+                self._phase = phase
             snapshots = [
                 (e, e.env, e.sandbox, e.sandbox_mode, e.sandbox_caps)
                 for e in target_envs
@@ -2754,22 +2782,11 @@ class EnvServer(Generic[EnvT]):
     def _serialized_num_envs(self) -> int | list[int]:
         return list(self._env_sizes) if self._is_vector_mode else self._num_envs
 
-    def write_launch_spec(
-        self,
-        spec_path: Path,
-        *,
-        ready_path: Path | None = None,
-        announce_banner: bool = False,
-        unlink_spec: bool = False,
-    ) -> None:
-        """Write a JSON launch specification for ``python -m rlinf.envs.serving.process``."""
-        spec_data = {
-            "manifest": self._manifest.to_dict(
-                strict_loader=True, context="Isolated venv EnvServer"
-            ),
+    def _build_launch_spec(self, *, context: str) -> dict[str, Any]:
+        """Build the JSON-serializable launch payload shared by isolated venvs and Ray shards."""
+        return {
+            "manifest": self._manifest.to_dict(strict_loader=True, context=context),
             "num_envs": self._serialized_num_envs(),
-            "host": self._host,
-            "port": self._port,
             "python": self._python,
             "sandbox": (
                 self._sandbox_blueprint.to_config()
@@ -2783,9 +2800,24 @@ class EnvServer(Generic[EnvT]):
             "device": str(self._device) if self._device is not None else None,
             "lease_ttl_s": self._lease_ttl_s,
             "seed_offset": self._seed_offset,
+            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
+        }
+
+    def write_launch_spec(
+        self,
+        spec_path: Path,
+        *,
+        ready_path: Path | None = None,
+        announce_banner: bool = False,
+        unlink_spec: bool = False,
+    ) -> None:
+        """Write a JSON launch specification for ``python -m rlinf.envs.serving.process``."""
+        spec_data = {
+            **self._build_launch_spec(context="Isolated venv EnvServer"),
+            "host": self._host,
+            "port": self._port,
             "total_num_processes": self._total_num_processes,
             "worker_info": _EnvInspector.serialize_worker_info(self._worker_info),
-            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
             "ready_file": str(ready_path) if ready_path is not None else None,
             "announce_banner": announce_banner,
             "unlink_spec": unlink_spec,
@@ -2797,7 +2829,7 @@ class EnvServer(Generic[EnvT]):
     ) -> dict[str, str]:
         """Build the environment dict for launching this server in an isolated interpreter."""
         py_path = target_python if target_python is not None else self.target_python
-        return build_isolated_subprocess_env(
+        return IsolatedVenvProcess.build_env(
             py_path,
             manifest_env_vars=self._manifest.env_vars,
         )
@@ -2826,119 +2858,28 @@ class EnvServer(Generic[EnvT]):
 
     async def _start_cluster_shards(self) -> None:
         """Launch one ``EnvServerShardWorker`` per Ray placement rank with head discovery."""
-        from rlinf.scheduler import NodePlacementStrategy
+        from .cluster import ClusterShardManager
 
-        from .cluster import EnvServerShardWorker
-
-        shard_spec = {
-            "manifest": self._manifest.to_dict(
-                strict_loader=True, context="Cluster EnvServer"
-            ),
-            "num_envs": self._serialized_num_envs(),
-            "python": self._python,
-            "sandbox": (
-                self._sandbox_blueprint.to_config()
-                if self._sandbox_blueprint is not None
-                else None
-            ),
-            "dir": str(self._env_dir),
-            "warm_size": self._warm_size,
-            "env_cfg": _EnvInspector.to_plain_data(self._env_cfg),
-            "compression": self._compression,
-            "device": str(self._device) if self._device is not None else None,
-            "lease_ttl_s": self._lease_ttl_s,
-            "seed_offset": self._seed_offset,
-            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
-        }
         assert self._cluster is not None
-        placement = self._placement or NodePlacementStrategy(
-            list(range(self._cluster.num_nodes))
-        )
-        group_name = f"env_server_{self.name}_{uuid.uuid4().hex[:8]}"
-        workers_cls: Any = EnvServerShardWorker
-        workers: Any = workers_cls.create_group(shard_spec).launch(
+        manager = ClusterShardManager()
+        self._cluster_manager = manager
+        head_http = await manager.start(
+            env_name=self._manifest.name,
+            mode=self._manifest.mode.value,
+            shard_spec=self._build_launch_spec(context="Cluster EnvServer"),
             cluster=self._cluster,
-            name=group_name,
-            placement_strategy=placement,
-        )
-        self._cluster_workers = workers
-        try:
-            shard_infos = await asyncio.to_thread(lambda: workers.start_shard().wait())
-        except BaseException:
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(lambda: workers.stop_shard().wait())
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(workers.shutdown)
-            self._cluster_workers = None
-            raise
-
-        shard_infos.sort(key=lambda item: int(item["rank"]))
-        all_envs: list[dict[str, Any]] = []
-        shard_urls: list[str] = []
-        methods_union: set[str] = set()
-        for info in shard_infos:
-            all_envs.extend(info["envs"])
-            if info["url"] not in shard_urls:
-                shard_urls.append(str(info["url"]).rstrip("/"))
-            methods_union.update(info["methods"])
-            if info.get("meta"):
-                self._meta = dict(info["meta"])
-        self._cluster_envs = all_envs
-        self._allowed_methods = methods_union
-        self._env_sizes = tuple(int(e.get("num_envs", 1)) for e in all_envs)
-        self._num_envs = sum(self._env_sizes)
-        self._capacity = len(all_envs)
-        self._meta["num_envs"] = self._num_envs
-
-        head_http = HTTPServer(
+            placement=self._placement,
             host=self._host,
             port=self._port,
             compression=self._compression,
-            device=None,
+            default_phase=self._phase.value,
         )
-
-        async def _head_health() -> dict[str, Any]:
-            import aiohttp
-
-            active_total = 0
-            warm_total = 0
-            timeout = aiohttp.ClientTimeout(total=2.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-
-                async def _query(url: str) -> tuple[int, int]:
-                    try:
-                        async with session.get(f"{url}/health") as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                return (
-                                    int(data.get("active_envs", 0)),
-                                    int(data.get("warm_count", 0)),
-                                )
-                    except Exception:
-                        pass
-                    return 0, 0
-
-                counts = await asyncio.gather(*(_query(u) for u in shard_urls))
-                for active_n, warm_n in counts:
-                    active_total += active_n
-                    warm_total += warm_n
-            return {
-                "status": "ok",
-                "env_name": self._manifest.name,
-                "mode": self._manifest.mode.value,
-                "num_envs": self._num_envs,
-                "env_sizes": list(self._env_sizes),
-                "capacity": len(all_envs),
-                "active_envs": active_total,
-                "warm_count": warm_total,
-                "envs": list(all_envs),
-                "methods": sorted(self._allowed_methods),
-                "meta": dict(self._meta),
-                "phase": self._phase.value,
-            }
-
-        head_http.get("/health", _head_health)
-        await head_http.start()
+        self._cluster_envs = manager.envs
+        self._allowed_methods = set(manager.methods)
+        self._meta = dict(manager.meta)
+        self._env_sizes = tuple(int(e.get("num_envs", 1)) for e in manager.envs)
+        self._num_envs = sum(self._env_sizes)
+        self._capacity = len(manager.envs)
         self._http_server = head_http
 
     async def start(self) -> EnvServer[EnvT]:
@@ -2950,29 +2891,31 @@ class EnvServer(Generic[EnvT]):
 
         self._lease_lock = asyncio.Lock()
 
-        if self._cluster is not None:
-            await self._start_cluster_shards()
-            self._started = True
-            return self
-
-        target_py = self.target_python
-        if target_py is not None:
-            self._external_url = await self._start_isolated_venv_subprocess(target_py)
-            self._started = True
-            return self
-
-        self._envs = [
-            _HostedEnv(
-                env_index=idx,
-                num_envs=size,
-                seed_offset=self._seed_offset + idx,
-                total_num_processes=self._total_num_processes,
-                device=self._device,
-            )
-            for idx, size in enumerate(self._env_sizes)
-        ]
-
         try:
+            if self._cluster is not None:
+                await self._start_cluster_shards()
+                self._started = True
+                return self
+
+            target_py = self.target_python
+            if target_py is not None:
+                self._external_url = await self._start_isolated_venv_subprocess(
+                    target_py
+                )
+                self._started = True
+                return self
+
+            self._envs = [
+                _HostedEnv(
+                    env_index=idx,
+                    num_envs=size,
+                    seed_offset=self._seed_offset + idx,
+                    total_num_processes=self._total_num_processes,
+                    device=self._device,
+                )
+                for idx, size in enumerate(self._env_sizes)
+            ]
+
             if self._is_vector_mode:
                 for entry in self._envs:
                     await self._ensure_env_instance(entry)
@@ -3015,10 +2958,12 @@ class EnvServer(Generic[EnvT]):
 
     async def close(self) -> None:
         """Idempotently shut down HTTP server, workers, sandboxes, and hosted envs."""
-        if self._closed:
-            return
-        self._closed = True
+        if self._close_task is None:
+            self._closed = True
+            self._close_task = asyncio.create_task(self._close_impl())
+        await asyncio.shield(self._close_task)
 
+    async def _close_impl(self) -> None:
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -3031,6 +2976,12 @@ class EnvServer(Generic[EnvT]):
                 await self._warm_refill_task
             self._warm_refill_task = None
 
+        if self._cluster_manager is not None:
+            manager = self._cluster_manager
+            self._cluster_manager = None
+            self._http_server = None
+            await manager.close()
+
         if self._http_server is not None:
             srv = self._http_server
             self._http_server = None
@@ -3042,30 +2993,39 @@ class EnvServer(Generic[EnvT]):
             self._isolated_proc = None
             await asyncio.to_thread(proc_owner.terminate_sync)
 
-        if self._cluster_workers is not None:
-            workers = self._cluster_workers
-            self._cluster_workers = None
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(lambda: workers.stop_shard().wait())
-            with contextlib.suppress(Exception):
-                await asyncio.to_thread(workers.shutdown)
+        # Drain any in-flight lease teardowns before closing remaining slots so
+        # no slot ever runs two overlapping teardowns concurrently.
+        while self._pending_teardowns:
+            await asyncio.gather(*list(self._pending_teardowns), return_exceptions=True)
 
         close_work: list[_EnvTeardown] = []
-        for entry in self._envs:
-            td = self._detach_env_locked(
-                entry,
-                close_env=True,
-                hold_physical=True,
-                allow_recycle=False,
-            )
-            if td is not None:
-                close_work.append(td)
+        if self._lease_lock is not None:
+            async with self._lease_lock:
+                for entry in self._envs:
+                    td = self._detach_env_locked(
+                        entry,
+                        close_env=True,
+                        hold_physical=True,
+                        allow_recycle=False,
+                    )
+                    if td is not None:
+                        close_work.append(td)
+        else:
+            for entry in self._envs:
+                td = self._detach_env_locked(
+                    entry,
+                    close_env=True,
+                    hold_physical=True,
+                    allow_recycle=False,
+                )
+                if td is not None:
+                    close_work.append(td)
         if close_work:
             await self._finalize_detached_envs(close_work)
         while self._pending_teardowns:
             await asyncio.gather(*list(self._pending_teardowns), return_exceptions=True)
         for entry in self._envs:
-            entry.shutdown_executor()
+            await asyncio.to_thread(entry.shutdown_executor)
         self._envs.clear()
         self._leases.clear()
 

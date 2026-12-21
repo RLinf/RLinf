@@ -1507,7 +1507,7 @@ class LiberoEnv(gym.Env):
         """Adapt policy action chunks for LIBERO controllers."""
         from rlinf.config import SupportedModel
 
-        chunk_actions = context.to_numpy(raw_chunk_actions)
+        chunk_actions = context.to_numpy(raw_chunk_actions, copy=True)
         model_type = SupportedModel(context.model_type)
         if model_type == SupportedModel.OPENWAM:
             return cls._openwam_eef10_to_libero7(chunk_actions)

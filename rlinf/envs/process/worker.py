@@ -45,81 +45,6 @@ logger = logging.getLogger(__name__)
 EnvT = TypeVar("EnvT")
 _ItemT = TypeVar("_ItemT")
 
-_SIGUSR1_FLUSH_WAIT_S: float = 0.2
-
-_BUILTIN_ERRORS: dict[str, type[Exception]] = {
-    "AttributeError": AttributeError,
-    "FileNotFoundError": FileNotFoundError,
-    "IndexError": IndexError,
-    "KeyError": KeyError,
-    "NotImplementedError": NotImplementedError,
-    "RuntimeError": RuntimeError,
-    "TypeError": TypeError,
-    "ValueError": ValueError,
-}
-
-
-def _register_hang_dump_signal_handler() -> None:
-    """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
-    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
-    with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
-        faulthandler.enable(file=target, all_threads=True)
-    sigusr1 = getattr(signal, "SIGUSR1", None)
-    if sigusr1 is not None:
-        with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
-            faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
-
-
-def _dump_hung_child_tracebacks(
-    proc: BaseProcess,
-    *,
-    label: str,
-    action: str,
-    timeout_s: float | None,
-) -> None:
-    """Ask a timed-out child process to dump all-thread tracebacks via SIGUSR1 before kill."""
-    pid = proc.pid
-    if pid is None or not proc.is_alive():
-        return
-    sigusr1 = getattr(signal, "SIGUSR1", None)
-    if sigusr1 is None:
-        logger.warning("%s pid=%s timed out %s.", label, pid, action)
-        return
-    logger.warning(
-        "%s pid=%s timed out %s (timeout=%ss); requesting SIGUSR1 traceback dump before kill.",
-        label,
-        pid,
-        action,
-        timeout_s,
-    )
-    try:
-        os.kill(pid, sigusr1)
-    except OSError:
-        return
-    time.sleep(_SIGUSR1_FLUSH_WAIT_S)
-
-
-def _build_remote_error(
-    label: str,
-    method_name: str,
-    exc_type_name: str,
-    message: str,
-    remote_tb: str,
-) -> Exception:
-    """Reconstruct a remote worker exception with its original traceback."""
-    exc_cls = _BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
-    return exc_cls(
-        f"{label} raised {exc_type_name} in {method_name}(): {message}\n{remote_tb}"
-    )
-
-
-def _reap_exitcode(proc: BaseProcess) -> int | None:
-    """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
-    if proc.exitcode is None:
-        with contextlib.suppress(Exception):
-            proc.join(timeout=0.05)
-    return proc.exitcode
-
 
 class _CloudpickleBox:
     """Picklable wrapper for ``env_fn`` closures passed to ``spawn`` workers."""
@@ -216,6 +141,84 @@ class _SyncAsyncRunner:
 
 class _ProcessWorker:
     """Child-side RPC worker loop executing method calls on one environment instance."""
+
+    _SIGUSR1_FLUSH_WAIT_S: ClassVar[float] = 0.2
+    _BUILTIN_ERRORS: ClassVar[dict[str, type[Exception]]] = {
+        "AttributeError": AttributeError,
+        "FileNotFoundError": FileNotFoundError,
+        "IndexError": IndexError,
+        "KeyError": KeyError,
+        "NotImplementedError": NotImplementedError,
+        "RuntimeError": RuntimeError,
+        "TypeError": TypeError,
+        "ValueError": ValueError,
+    }
+
+    @staticmethod
+    def register_hang_dump_signal_handler() -> None:
+        """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
+        target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+        with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+            faulthandler.enable(file=target, all_threads=True)
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is not None:
+            with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+                faulthandler.register(
+                    sigusr1, file=target, all_threads=True, chain=False
+                )
+
+    @classmethod
+    def dump_hung_child_tracebacks(
+        cls,
+        proc: BaseProcess,
+        *,
+        label: str,
+        action: str,
+        timeout_s: float | None,
+    ) -> None:
+        """Ask a timed-out child process to dump all-thread tracebacks via SIGUSR1 before kill."""
+        pid = proc.pid
+        if pid is None or not proc.is_alive():
+            return
+        sigusr1 = getattr(signal, "SIGUSR1", None)
+        if sigusr1 is None:
+            logger.warning("%s pid=%s timed out %s.", label, pid, action)
+            return
+        logger.warning(
+            "%s pid=%s timed out %s (timeout=%ss); requesting SIGUSR1 traceback dump before kill.",
+            label,
+            pid,
+            action,
+            timeout_s,
+        )
+        try:
+            os.kill(pid, sigusr1)
+        except OSError:
+            return
+        time.sleep(cls._SIGUSR1_FLUSH_WAIT_S)
+
+    @classmethod
+    def build_remote_error(
+        cls,
+        label: str,
+        method_name: str,
+        exc_type_name: str,
+        message: str,
+        remote_tb: str,
+    ) -> Exception:
+        """Reconstruct a remote worker exception with its original traceback."""
+        exc_cls = cls._BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
+        return exc_cls(
+            f"{label} raised {exc_type_name} in {method_name}(): {message}\n{remote_tb}"
+        )
+
+    @staticmethod
+    def reap_exitcode(proc: BaseProcess) -> int | None:
+        """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
+        if proc.exitcode is None:
+            with contextlib.suppress(Exception):
+                proc.join(timeout=0.05)
+        return proc.exitcode
 
     def __init__(
         self,
@@ -364,7 +367,7 @@ class _ProcessWorker:
 
     def serve(self) -> None:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
-        _register_hang_dump_signal_handler()
+        self.register_hang_dump_signal_handler()
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
         except ImportError:
@@ -381,7 +384,7 @@ class _ProcessWorker:
             if self._process_cfg is not None:
                 self._process_cfg.apply_in_child(before_init=False)
             # Re-register after simulator init in case native runtimes reset SIGUSR1.
-            _register_hang_dump_signal_handler()
+            self.register_hang_dump_signal_handler()
             ready_payload = (
                 self._collect_ready_metadata() if self._send_metadata else None
             )
@@ -514,6 +517,34 @@ class _ProcessPool(Generic[EnvT]):
     def __len__(self) -> int:
         return len(self._env_fns)
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    @property
+    def supports_offload(self) -> bool:
+        return self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
+
+    @property
+    def is_offloaded(self) -> bool:
+        return self._offloaded
+
+    @property
+    def has_saved_state(self) -> bool:
+        return self._saved_states is not None
+
+    @property
+    def in_process(self) -> bool:
+        return self._in_process
+
+    @property
+    def offload_mode(self) -> OffloadMode:
+        return self._process_cfg.offload
+
+    @property
+    def process_config(self) -> ProcessConfig:
+        return self._process_cfg
+
     def normalize_index(self, index: int) -> int:
         if isinstance(index, bool):
             raise TypeError(f"Expected int worker index, got bool ({index!r}).")
@@ -578,7 +609,7 @@ class _ProcessPool(Generic[EnvT]):
                 )
             except TimeoutError as exc:
                 for _, idx, proc in pending.values():
-                    _dump_hung_child_tracebacks(
+                    _ProcessWorker.dump_hung_child_tracebacks(
                         proc,
                         label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
@@ -590,7 +621,7 @@ class _ProcessPool(Generic[EnvT]):
             ready = LocalConnection.wait(pending.keys(), timeout=timeout)
             if not ready:
                 for _, idx, proc in pending.values():
-                    _dump_hung_child_tracebacks(
+                    _ProcessWorker.dump_hung_child_tracebacks(
                         proc,
                         label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
@@ -610,7 +641,7 @@ class _ProcessPool(Generic[EnvT]):
                     )
                     tag, payload = conn.recv(timeout=recv_timeout)
                 except TimeoutError as exc:
-                    _dump_hung_child_tracebacks(
+                    _ProcessWorker.dump_hung_child_tracebacks(
                         proc,
                         label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
@@ -629,7 +660,7 @@ class _ProcessPool(Generic[EnvT]):
                     ConnectionResetError,
                     OSError,
                 ) as exc:
-                    exitcode = _reap_exitcode(proc)
+                    exitcode = _ProcessWorker.reap_exitcode(proc)
                     err = RuntimeError(
                         f"{self._LABEL_PREFIX} {idx} terminated unexpectedly "
                         f"during {method_name}() (exitcode={exitcode})."
@@ -640,18 +671,19 @@ class _ProcessPool(Generic[EnvT]):
                     break
                 except Exception as exc:
                     first_error = first_error or exc
-                    continue
+                    fault_reason = f"worker {idx} receive error during {method_name}()"
+                    break
 
                 if tag == ok_tag:
                     results[pos] = payload
                 elif tag == "error" and ok_tag == "ok":
                     exc_name, msg, tb = payload
-                    first_error = first_error or _build_remote_error(
+                    first_error = first_error or _ProcessWorker.build_remote_error(
                         f"{self._LABEL_PREFIX} {idx}", method_name, exc_name, msg, tb
                     )
                 elif tag == "fatal":
                     exc_name, msg, tb = payload
-                    first_error = first_error or _build_remote_error(
+                    first_error = first_error or _ProcessWorker.build_remote_error(
                         f"{self._LABEL_PREFIX} {idx}", method_name, exc_name, msg, tb
                     )
                     fault_reason = f"worker {idx} failed fatally during {method_name}()"
@@ -881,7 +913,7 @@ class _ProcessPool(Generic[EnvT]):
                     EOFError,
                     OSError,
                 ) as exc:
-                    exitcode = _reap_exitcode(self._procs[idx])
+                    exitcode = _ProcessWorker.reap_exitcode(self._procs[idx])
                     err = RuntimeError(
                         f"{self._LABEL_PREFIX} {idx} closed connection while "
                         f"{send_action} (exitcode={exitcode})."

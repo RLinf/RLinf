@@ -73,8 +73,12 @@ class ActionContext:
         return str(self.model_type) == "openpi"
 
     @staticmethod
-    def to_numpy(raw_chunk_actions: Any) -> Any:
-        """Convert CPU/GPU PyTorch tensors (including bfloat16) to contiguous NumPy arrays."""
+    def to_numpy(raw_chunk_actions: Any, *, copy: bool = False) -> Any:
+        """Convert CPU/GPU PyTorch tensors (including bfloat16) to contiguous NumPy arrays.
+
+        Pass ``copy=True`` before mutating the returned array in place so
+        in-process callers' tensors and read-only buffers are never aliased.
+        """
         import sys
 
         if "torch" in sys.modules:
@@ -83,7 +87,14 @@ class ActionContext:
                 tensor = raw_chunk_actions.detach().cpu().contiguous()
                 if tensor.dtype == torch.bfloat16:
                     tensor = tensor.float()
-                return tensor.numpy()
+                arr = tensor.numpy()
+                return arr.copy() if copy else arr
+        if "numpy" in sys.modules:
+            np_mod = sys.modules["numpy"]
+            if isinstance(raw_chunk_actions, np_mod.ndarray):
+                if copy or not raw_chunk_actions.flags.writeable:
+                    return raw_chunk_actions.copy()
+                return raw_chunk_actions
         return raw_chunk_actions
 
     def to_dict(self) -> dict[str, Any]:
@@ -169,6 +180,7 @@ class Env(ABC):
     """
 
     physical: ClassVar[bool] = False
+    supports_state_offload: ClassVar[bool] = True
 
     @abstractmethod
     def reset(

@@ -4485,8 +4485,9 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         assert np.array_equal(received_shm, big_shm)
         assert b._sock is not None and b._sock.gettimeout() is None
 
-        # An exception during SHM attach/copy still delivers _ACK_SHM_FRAME so
-        # a blocking sender waiting in _wait_ack never deadlocks.
+        # An exception during SHM attach/copy closes the receiver so a blocking
+        # sender waiting in _wait_ack unblocks immediately with EOFError rather
+        # than deadlocking or receiving a false-positive completion ACK.
         bad_pool = b"rlinf_missing_shm_pool_ack_test"
         bad_hdr = LocalConnection._HEADER_STRUCT.pack(
             LocalConnection._MODE_SHM,
@@ -4499,12 +4500,19 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
         LocalConnection._send_chunks(a._sock, [bad_hdr, bad_pool])
         with pytest.raises(FileNotFoundError):
             b.recv(timeout=5.0)
-        # Sender's _wait_ack observes the completion ACK instead of deadlocking.
-        a._wait_ack(a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0)
-        assert b._sock.gettimeout() is None
+        assert b.closed
+        with pytest.raises(EOFError):
+            a._wait_ack(
+                a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a.close()
+        b.close()
 
-        # Outer decode failure on a _FLAG_IPC_ACK frame still sends _ACK_IPC_FRAME
-        # so a blocking sender waiting in _wait_ack(_ACK_IPC) never deadlocks.
+    # Outer decode failure on a _FLAG_IPC_ACK frame closes the receiver so a
+    # blocking sender waiting in _wait_ack(_ACK_IPC) unblocks with EOFError.
+    a_err, b_err = LocalConnection.pair()
+    try:
         corrupt_body = b"NOT_RLF1_BODY"
         corrupt_hdr = LocalConnection._HEADER_STRUCT.pack(
             LocalConnection._MODE_INLINE,
@@ -4513,13 +4521,22 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             len(corrupt_body),
             0,
         )
-        LocalConnection._send_chunks(a._sock, [corrupt_hdr, corrupt_body])
+        assert a_err._sock is not None
+        LocalConnection._send_chunks(a_err._sock, [corrupt_hdr, corrupt_body])
         with pytest.raises(ValueError, match="Invalid binary frame magic"):
-            b.recv(timeout=5.0)
-        a._wait_ack(a._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0)
-
-        # Dual-ACK frame (_MODE_SHM + _FLAG_IPC_ACK) failing during SHM attach
-        # still delivers _ACK_SHM followed by _ACK_IPC in sender order.
+            b_err.recv(timeout=5.0)
+        assert b_err.closed
+        with pytest.raises(EOFError):
+            a_err._wait_ack(
+                a_err._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a_err.close()
+        b_err.close()
+    # Dual-ACK frame (_MODE_SHM + _FLAG_IPC_ACK) failing during SHM attach
+    # closes the receiver so the sender's _wait_ack unblocks with EOFError.
+    a_dual, b_dual = LocalConnection.pair()
+    try:
         dual_bad_pool = b"rlinf_missing_shm_pool_dual_ack_test"
         dual_bad_hdr = LocalConnection._HEADER_STRUCT.pack(
             LocalConnection._MODE_SHM,
@@ -4528,13 +4545,21 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             64,
             0,
         )
-        LocalConnection._send_chunks(a._sock, [dual_bad_hdr, dual_bad_pool])
+        assert a_dual._sock is not None
+        LocalConnection._send_chunks(a_dual._sock, [dual_bad_hdr, dual_bad_pool])
         with pytest.raises(FileNotFoundError):
-            b.recv(timeout=5.0)
-        a._wait_ack(a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0)
-        a._wait_ack(a._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0)
-        assert b._sock.gettimeout() is None
+            b_dual.recv(timeout=5.0)
+        assert b_dual.closed
+        with pytest.raises(EOFError):
+            a_dual._wait_ack(
+                a_dual._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0
+            )
+    finally:
+        a_dual.close()
+        b_dual.close()
 
+    a, b = LocalConnection.pair()
+    try:
         # BinaryFrameCodec.contains_accelerator_tensor allocates zero cyclic GC objects.
         import gc
 
@@ -5649,3 +5674,113 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         assert tr1._aborted is False
     finally:
         tr1.close()
+
+
+def test_local_connection_timeout_poisoning_uuid_mapping_and_writable_no_torch_decode():
+    """Verify LocalConnection stream poisoning on mid-frame timeout, no false-positive ACK,
+    physical UUID device resolution, and writable compressed ndarray decode without torch."""
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. Pre-byte-0 idle recv timeout stays resumable; mid-frame timeout poisons the stream.
+    parent, child = LocalConnection.pair()
+    try:
+        with pytest.raises(TimeoutError):
+            parent.recv(timeout=0.05)
+        assert not parent.closed
+        child.send({"ok": 42})
+        assert parent.recv(timeout=2.0) == {"ok": 42}
+
+        # Send a truncated 16-byte header (inline mode expecting 1024 payload bytes, no body)
+        # so parent times out mid-frame and poisons itself instead of leaving stream desynced.
+        hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_INLINE, LocalConnection._FLAG_PLAIN, 0, 1024, 0
+        )
+        assert child._sock is not None
+        child._sock.sendall(hdr)
+        with pytest.raises(TimeoutError):
+            parent.recv(timeout=0.05)
+        assert parent.closed
+        with pytest.raises(OSError, match="closed"):
+            parent.recv(timeout=0.05)
+    finally:
+        parent.close()
+        child.close()
+
+    # 2. Failed SHM frame read closes the receiver instead of emitting a fake _ACK_SHM_FRAME.
+    p2, c2 = LocalConnection.pair()
+    try:
+        # Send SHM header claiming a 16-byte pool name, but send no pool name bytes.
+        bad_shm_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM, LocalConnection._FLAG_PLAIN, 16, 128, 0
+        )
+        assert c2._sock is not None
+        c2._sock.sendall(bad_shm_hdr)
+        with pytest.raises(TimeoutError):
+            p2.recv(timeout=0.05)
+        assert p2.closed
+        # Peer must observe EOF, never a fake completion ACK.
+        assert c2._sock.recv(16) == b""
+    finally:
+        p2.close()
+        c2.close()
+
+    # 3. Physical UUID mapping resolves local device ordinal and rejects invisible IPC UUID.
+    p3, c3 = LocalConnection.pair()
+    try:
+        p3._uuid_to_local_dev = {"gpu-uuid-phys-1": torch.device("cuda:0")}
+        assert p3._resolve_recv_device(
+            "cuda:1", "gpu-uuid-phys-1", require_exact_ipc=True
+        ) == torch.device("cuda:0")
+        with pytest.raises(RuntimeError, match="not visible to this process"):
+            p3._resolve_recv_device(
+                "cuda:1", "gpu-uuid-missing", require_exact_ipc=True
+            )
+    finally:
+        p3.close()
+        c3.close()
+
+    # 4. Compressed ndarray decode without torch imported returns a writable NumPy array.
+    script = "\n".join(
+        [
+            "import sys, numpy as np",
+            "class _BlockTorch:",
+            "    def find_spec(self, fullname, path, target=None):",
+            "        if fullname == 'torch' or fullname.startswith('torch.'):",
+            "            raise ImportError('torch intentionally blocked')",
+            "        return None",
+            "sys.meta_path.insert(0, _BlockTorch())",
+            "from rlinf.scheduler.transport.codec import BinaryFrameCodec",
+            "arr = np.arange(1024, dtype=np.float32).reshape(32, 32)",
+            "raw = None",
+            "for name in ('zstd', 'lz4'):",
+            "    try:",
+            "        codec = BinaryFrameCodec(compression=name)",
+            "        raw = codec.encode({'act': arr})",
+            "        break",
+            "    except RuntimeError:",
+            "        continue",
+            "if raw is None:",
+            "    # Exercise the exact no-torch compressed decode branch even if neither",
+            "    # system/python lz4 nor zstd is installed in a minimal test image.",
+            "    import zlib",
+            "    codec = BinaryFrameCodec(compression='none')",
+            "    codec._compress = lambda chunk, owner: (zlib.compress(bytes(chunk)), None)",
+            "    codec._decompress_to_bytes = lambda mv, name, raw_nbytes: zlib.decompress(bytes(mv))",
+            "    codec.compression = 'lz4'",
+            "    raw = codec.encode({'act': arr})",
+            "out = codec.decode(raw)['act']",
+            "assert 'torch' not in sys.modules",
+            "assert out.flags.writeable, 'decoded ndarray must be writable'",
+            "out[0, 0] = -99.0",
+            "assert float(out[0, 0]) == -99.0",
+            "print('WRITABLE_DECODE_OK')",
+        ]
+    )
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "WRITABLE_DECODE_OK" in res.stdout

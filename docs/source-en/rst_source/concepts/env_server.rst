@@ -1,7 +1,9 @@
 Environment Server and Sandboxes
 ================================
 
-RLinf separates environment execution from training through an HTTP environment server, an optional Python virtual environment for dependency isolation, and a unified sandbox boundary that serves both single-instance and batched environments. This split keeps conflicting simulator packages out of the training stack, keeps slow-starting simulators warm across runs, isolates thread-unsafe or GPU-offloaded engines in child processes, and contains untrusted agent code in restricted workspaces or containers. This page explains how client handles map to hosted instances and parallel environments, how the virtual environment and unified sandbox boundary work, and how instance ownership coordinates rollouts with training updates.
+RLinf separates environment execution from training behind an HTTP environment server, an optional Python virtual environment for package isolation, and a unified sandbox boundary shared by single-instance and batched environments. This separation keeps conflicting simulator dependencies out of the training stack, keeps slow-starting engines warm across runs, isolates thread-unsafe or offloaded simulators in child processes, and contains untrusted agent code in restricted workspaces or containers.
+
+This page covers how client handles map to hosted instances and parallel environments, how the virtual environment and sandbox layers compose, and how lease ownership coordinates rollouts with training updates.
 
 Unified Client-Server Runtime
 -----------------------------
@@ -20,7 +22,7 @@ Every active client handle exclusively occupies one hosted instance on the serve
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_client_server.svg
    :align: center
    :width: 100%
-   :alt: Client handles mapping one-to-one to hosted instances across single-instance tasks, multi-process BatchVectorEnv CPU simulators, and native batched GPU simulators
+   :alt: Client handles mapping one-to-one to hosted instances across single-instance tasks, multi-process CPU simulators, and native batched GPU simulators
 
    One-to-one mapping between client handles and hosted instances across the three parallelization patterns.
 
@@ -40,7 +42,7 @@ RLinf separates package dependencies from runtime isolation with two orthogonal 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_isolation_layers.svg
    :align: center
    :width: 100%
-   :alt: Environment isolation model showing an optional target Python virtual environment around the server and three runtime modes: in-process, hosted in ProcessSandbox, or injected workspace and container sandboxes
+   :alt: Environment isolation model showing an optional target Python virtual environment around the server and three runtime modes: in-process, hosted child-process sandbox, or injected workspace and container sandboxes
 
    Optional dependency isolation via a target Python virtual environment, and the unified runtime sandbox boundary inside the server.
 
@@ -48,9 +50,9 @@ RLinf separates package dependencies from runtime isolation with two orthogonal 
 
 **Runtime sandbox (hosted vs. injected).** Inside the server, any environment runs in one of three ways, chosen automatically from whether a sandbox is attached and whether the environment's constructor accepts a ``sandbox`` argument:
 
-- **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators that manage their own worker pool run directly inside the server process with minimal overhead.
-- **Hosted inside a sandbox:** When a sandbox is attached and the environment does not ask for a ``sandbox`` argument, the server runs the entire environment inside a hosting sandbox such as ``process``. Each hosted instance gets a dedicated child process over local shared-memory and CUDA IPC, supporting main-thread rendering, CPU thread caps, core pinning, RPC timeout termination, and respawn-based GPU memory offload—with no sandbox code inside the environment itself.
-- **Injected into an environment:** When the environment declares a ``sandbox`` parameter in its constructor, the server keeps the environment's own logic and grading on the trusted server side and hands it an isolated command and file sandbox (``local``, ``nono``, ``bwrap``, or ``container``). Untrusted agent commands run inside the sandbox while hidden test suites and reward computation stay outside where the agent cannot inspect or tamper with them.
+- **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators with their own worker pool run directly inside the server process.
+- **Hosted inside a sandbox:** When a sandbox is attached and the environment constructor omits ``sandbox``, the server runs the entire environment inside a hosting sandbox (such as ``process``), providing child-process isolation, CPU/thread tuning, timeouts, and respawn offload without modifying environment code.
+- **Injected into an environment:** When the constructor declares ``sandbox``, the server keeps grading and episode logic on the trusted side and passes an isolated command/file sandbox (``local``, ``nono``, ``bwrap``, or ``container``) for untrusted agent execution.
 
 Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing, or if an environment is paired with an incompatible sandbox type.
 

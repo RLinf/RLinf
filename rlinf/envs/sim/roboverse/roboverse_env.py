@@ -560,7 +560,7 @@ class RoboVerseEnv(gym.Env):
     @staticmethod
     def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
         """Adapt OpenPI gripper actions for RoboVerse environments."""
-        chunk_actions = context.to_numpy(raw_chunk_actions)
+        chunk_actions = context.to_numpy(raw_chunk_actions, copy=True)
         if context.is_openpi:
             chunk_actions[..., -1] = np.where(chunk_actions[..., -1] < 0.0, 1.0, 0.0)
         return chunk_actions

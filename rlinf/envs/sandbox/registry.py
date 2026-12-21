@@ -149,6 +149,65 @@ class SandboxRegistry:
             ) from exc
 
     @classmethod
+    def parse_named_configs(cls, sandboxes_cfg: Any) -> dict[str, Sandbox]:
+        """Validate a top-level ``sandboxes:`` mapping into typed :class:`Sandbox` blueprints."""
+        if sandboxes_cfg is None:
+            return {}
+        if not isinstance(sandboxes_cfg, Mapping):
+            raise ValueError(
+                "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
+                f"got {sandboxes_cfg!r}."
+            )
+        resolved: dict[str, Sandbox] = {}
+        for name, entry in sandboxes_cfg.items():
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError(
+                    f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
+                )
+            clean_name = name.strip()
+            if clean_name in resolved:
+                raise ValueError(
+                    f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
+                )
+            container: Any = entry
+            try:
+                from omegaconf import OmegaConf
+
+                if OmegaConf.is_config(entry):
+                    container = OmegaConf.to_container(entry, resolve=True)
+            except ImportError:
+                pass
+            resolved[clean_name] = cls.from_config(
+                container, path=f"sandboxes.{clean_name}"
+            )
+        return resolved
+
+    @classmethod
+    def resolve_named_ref(
+        cls,
+        sandbox_ref: Any,
+        sandboxes: Mapping[str, Sandbox],
+        *,
+        path: str = "env",
+    ) -> Sandbox | None:
+        """Resolve an ``env.<split>.sandbox`` reference against parsed ``sandboxes:``."""
+        if sandbox_ref is None:
+            return None
+        if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
+            raise ValueError(
+                f"Expected {path}.sandbox to be a sandbox name defined under top-level "
+                f"'sandboxes:', got {sandbox_ref!r}."
+            )
+        ref = sandbox_ref.strip()
+        if ref not in sandboxes:
+            known = sorted(sandboxes)
+            raise ValueError(
+                f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
+                f"top-level 'sandboxes:' (defined: {known})."
+            )
+        return sandboxes[ref].clone()
+
+    @classmethod
     def list_sandboxes(cls) -> list[str]:
         """Return sorted names of all registered sandbox classes."""
         cls._ensure_loaded()

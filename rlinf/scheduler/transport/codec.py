@@ -1008,7 +1008,7 @@ class _FrameBlobSource(_BlobSource):
                 raw_nbytes,
             )
             return np_mod.frombuffer(
-                raw_bytes,
+                bytearray(raw_bytes),
                 dtype=dtype,
                 count=count,
                 offset=0,

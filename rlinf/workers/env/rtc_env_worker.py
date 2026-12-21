@@ -33,7 +33,6 @@ from rlinf.data.schema.embodied_types import (
     RTCActionResponse,
     RTCRequest,
 )
-from rlinf.envs import ActionContext, SyncEnvClient
 from rlinf.envs.layout import EnvLayout
 from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel
@@ -222,24 +221,10 @@ class RTCEnvWorker(EnvWorker):
 
     def _prepare_rtc_actions(self, rtc_response: RTCActionResponse):
         """Prepare and optionally rewrite gripper actions from an RTC response."""
-        ctx = ActionContext(
-            model_type=str(self.model_cfg.model_type),
-            num_action_chunks=int(self.model_cfg.num_action_chunks),
-            action_dim=int(self.model_cfg.action_dim),
-            policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
-            env_cfg=self.eval_assignment.cfg,
+        ctx = self._build_action_context(self.eval_assignment)
+        chunk_actions = self._prepare_actions(
+            self.eval_env_list[0], rtc_response.actions, ctx
         )
-        env = self.eval_env_list[0]
-        if isinstance(env, SyncEnvClient):
-            chunk_actions = env.prepare_actions(rtc_response.actions, ctx)
-        else:
-            prepare_fn = get_env_attr(env, "prepare_actions")
-            chunk_actions = (
-                prepare_fn(rtc_response.actions, ctx)
-                if callable(prepare_fn)
-                else ActionContext.to_numpy(rtc_response.actions)
-            )
         return self._maybe_rewrite_eval_chunk_gripper(chunk_actions)
 
     def evaluate(self, input_channel: Channel, rollout_channel: Channel):
@@ -403,10 +388,10 @@ class RTCEnvWorker(EnvWorker):
         )
 
         for stage_id in range(self.stage_num):
-            if self.eval_enable_offload and hasattr(
-                self.eval_env_list[stage_id], "offload"
-            ):
-                self.eval_env_list[stage_id].offload()
+            if self.eval_enable_offload:
+                offload_fn = get_env_attr(self.eval_env_list[stage_id], "offload")
+                if callable(offload_fn):
+                    offload_fn()
 
         for key, value in eval_metrics.items():
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()

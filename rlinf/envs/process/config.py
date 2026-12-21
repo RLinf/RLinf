@@ -286,9 +286,14 @@ class ProcessConfig:
         *,
         path: str = "process",
     ) -> ProcessConfig | None:
-        """Normalize ``bool | ProcessConfig | Mapping | None`` into ``ProcessConfig | None``."""
-        if value is None or value is False:
+        """Normalize ``ProcessConfig | Mapping | True | None`` into ``ProcessConfig | None``."""
+        if value is None:
             return None
+        if value is False:
+            raise ValueError(
+                f"Expected a ProcessConfig, mapping, True, or None for {path}; "
+                "process=False is invalid."
+            )
         if value is True:
             return cls()
         if isinstance(value, cls):

@@ -25,13 +25,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 from rlinf.scheduler.connection import LocalConnection
 
 from .config import OffloadMode, ProcessConfig, StartMethod
-from .worker import (
-    _build_remote_error,
-    _CloudpickleBox,
-    _dump_hung_child_tracebacks,
-    _ProcessWorker,
-    _reap_exitcode,
-)
+from .worker import _CloudpickleBox, _ProcessWorker
 
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
@@ -335,7 +329,7 @@ class ProcessEnv(Generic[EnvT]):
         try:
             tag, payload = conn.recv(timeout=self._rpc_timeout_s)
         except TimeoutError as exc:
-            _dump_hung_child_tracebacks(
+            _ProcessWorker.dump_hung_child_tracebacks(
                 proc,
                 label="ProcessEnv",
                 action=action,
@@ -347,7 +341,7 @@ class ProcessEnv(Generic[EnvT]):
                 self._terminate(graceful=False, from_rpc_thread=True)
             raise TimeoutError(f"ProcessEnv timed out {action}.") from exc
         except (EOFError, BrokenPipeError, ConnectionResetError, OSError) as exc:
-            exitcode = _reap_exitcode(proc)
+            exitcode = _ProcessWorker.reap_exitcode(proc)
             if fault_on_error:
                 self._fault(f"child disconnected during {method_name}()")
             else:
@@ -367,14 +361,18 @@ class ProcessEnv(Generic[EnvT]):
             return tag, payload
         if tag == "error" and ok_tag == "ok":
             exc_name, msg, tb = payload
-            raise _build_remote_error("ProcessEnv", method_name, exc_name, msg, tb)
+            raise _ProcessWorker.build_remote_error(
+                "ProcessEnv", method_name, exc_name, msg, tb
+            )
         if tag == "fatal":
             exc_name, msg, tb = payload
             if fault_on_error:
                 self._fault(f"child failed fatally during {method_name}()")
             else:
                 self._terminate(graceful=False, from_rpc_thread=True)
-            raise _build_remote_error("ProcessEnv", method_name, exc_name, msg, tb)
+            raise _ProcessWorker.build_remote_error(
+                "ProcessEnv", method_name, exc_name, msg, tb
+            )
         if fault_on_error:
             self._fault(f"protocol error during {method_name}()")
         else:
@@ -401,7 +399,7 @@ class ProcessEnv(Generic[EnvT]):
         try:
             conn.send((op, payload), timeout=self._rpc_timeout_s)
         except TimeoutError as exc:
-            _dump_hung_child_tracebacks(
+            _ProcessWorker.dump_hung_child_tracebacks(
                 proc,
                 label="ProcessEnv",
                 action=f"sending {action}",
@@ -410,7 +408,7 @@ class ProcessEnv(Generic[EnvT]):
             self._fault(f"timed out sending {action}")
             raise TimeoutError(f"ProcessEnv timed out sending {action}.") from exc
         except (BrokenPipeError, ConnectionResetError, EOFError, OSError) as exc:
-            exitcode = _reap_exitcode(proc)
+            exitcode = _ProcessWorker.reap_exitcode(proc)
             self._fault(f"child closed connection while sending {action}")
             raise RuntimeError(
                 f"ProcessEnv child closed connection while sending {action} "
@@ -590,7 +588,10 @@ class ProcessEnv(Generic[EnvT]):
                     kwargs["force"] = force
                 return self.call("onload", *args, **kwargs)
             return False
-        del force, args, kwargs
+        if args or kwargs or force is not None:
+            raise TypeError(
+                "ProcessEnv.onload() under offload='process_respawn' does not accept arguments."
+            )
         with self._rpc_lock:
             return self._onload_locked()
 
@@ -681,7 +682,9 @@ class ProcessEnv(Generic[EnvT]):
                     self._rpc_lock.release()
         if close_error is not None:
             exc_name, msg, tb = close_error
-            raise _build_remote_error("ProcessEnv", "close", exc_name, msg, tb)
+            raise _ProcessWorker.build_remote_error(
+                "ProcessEnv", "close", exc_name, msg, tb
+            )
 
     def close(self) -> None:
         """Close the child environment and terminate the subprocess idempotently.

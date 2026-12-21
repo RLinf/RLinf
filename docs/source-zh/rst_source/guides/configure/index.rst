@@ -36,7 +36,7 @@
 
       在单次运行中同时使用多个不同的仿真或真机 Env 配置。
 
-   .. grid-item-card:: 隔离安装与常驻环境服务
+   .. grid-item-card:: 环境服务与隔离部署
       :link: ../env_server
       :link-type: doc
 
@@ -50,4 +50,4 @@
    Checkpoint 转换 <../convertor>
    LoRA 微调 <../lora>
    多 Env 混合训练 <../hetero_envs>
-   隔离安装与常驻环境服务 <../env_server>
+   环境服务与隔离部署 <../env_server>

@@ -2330,7 +2330,7 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_
     tmp_path: Path,
 ):
     from rlinf.envs.serving.inspector import _EnvInspector
-    from rlinf.envs.serving.process import _atomic_write_json
+    from rlinf.envs.serving.process import IsolatedVenvProcess
     from rlinf.robotics.discovery.registry import RobotInfo
     from rlinf.scheduler.hardware import AcceleratorType, HardwareInfo
     from rlinf.scheduler.manager.worker_manager import WorkerInfo
@@ -2440,9 +2440,11 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_
     except ImportError:
         pass
 
-    # 4. _atomic_write_json publishes cleanly with no leftover temp files (F8).
+    # 4. IsolatedVenvProcess.write_json_atomic publishes cleanly with no leftover temp files (F8).
     ready_file = tmp_path / "ready.json"
-    _atomic_write_json(ready_file, {"url": "http://127.0.0.1:9000", "slots": []})
+    IsolatedVenvProcess.write_json_atomic(
+        ready_file, {"url": "http://127.0.0.1:9000", "slots": []}
+    )
     assert (
         json.loads(ready_file.read_text(encoding="utf-8"))["url"]
         == "http://127.0.0.1:9000"
@@ -6116,7 +6118,7 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         Sandbox,
         SandboxCapabilities,
     )
-    from rlinf.envs.serving.process import build_isolated_subprocess_env
+    from rlinf.envs.serving.process import IsolatedVenvProcess
 
     # F5: IsolationLevel formats as its lowercase value under Python 3.11+.
     assert f"{IsolationLevel.OS}" == "os"
@@ -6407,7 +6409,7 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         fake_py = tmp_path / "iso_venv" / "bin" / "python"
         fake_py.parent.mkdir(parents=True)
         fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
-        iso_env = build_isolated_subprocess_env(
+        iso_env = IsolatedVenvProcess.build_env(
             fake_py,
             manifest_env_vars={"PYTHONPATH": "/custom/pkg", "MF_VAR": "ok"},
         )
@@ -6460,5 +6462,142 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
             await ContainerSandbox(image="python:3.11-slim").start()
         assert bwrap_probe_tids and bwrap_probe_tids[0] != loop_tid
         assert container_detect_tids and container_detect_tids[0] != loop_tid
+
+    asyncio.run(_run_async())
+
+
+def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
+    tmp_path: Path,
+):
+    """Verify env.process inheritance/rejection, single-slot batch-lease enforcement,
+    per-slot phase reporting, concurrent close, unsandboxed reinstall verify,
+    ProcessEnv.onload arg validation, and non-aliasing ActionContext.to_numpy."""
+    from rlinf.envs.env import ActionContext
+    from rlinf.envs.install.installer import EnvInstaller
+
+    # 1. ProcessConfig.parse(False) rejects booleans instead of silently spawning subprocesses.
+    with pytest.raises(ValueError, match="process=False"):
+        ProcessConfig.parse(False, path="env.train.process")
+    with pytest.raises(ValueError, match="process=False"):
+        ProcessConfig.from_cfg({"process": False}, path="env.train.process")
+
+    # 2. ActionContext.to_numpy(..., copy=True) never aliases caller CPU tensors and
+    #    always returns a writable copy for read-only transport NumPy arrays.
+    src_tensor = torch.tensor(
+        [[[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.25]]], dtype=torch.float32
+    )
+    orig_snapshot = src_tensor.clone()
+    copied = ActionContext.to_numpy(src_tensor, copy=True)
+    copied[..., -1] = 1.0
+    assert torch.equal(src_tensor, orig_snapshot)
+
+    ro_arr = np.array([[[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, -0.5]]], dtype=np.float32)
+    ro_arr.setflags(write=False)
+    writable = ActionContext.to_numpy(ro_arr)
+    assert writable.flags.writeable
+    writable[..., -1] = -1.0
+    assert float(ro_arr[0, 0, -1]) == -0.5
+
+    # 3. ProcessEnv.onload under PROCESS_RESPAWN rejects unexpected arguments.
+    with ProcessEnv(_StatefulProcessEnv, offload="process_respawn") as penv:
+        penv.reset()
+        penv.offload()
+        with pytest.raises(TypeError, match="does not accept arguments"):
+            penv.onload(force=True)
+        assert penv.onload() is True
+
+    # 4. Top-level env.process is inherited in EnvServer.from_yaml and applied to ProcessSandbox.
+    proc_yaml = tmp_path / "top_process_inherit.yaml"
+    proc_yaml.write_text(
+        textwrap.dedent(
+            """
+            env:
+              process:
+                num_threads: 2
+                env_vars:
+                  RLINF_PROC_TUNING_TAG: from_top_process
+              train:
+                env_type: top_proc_probe
+                total_num_envs: 1
+            """
+        ),
+        encoding="utf-8",
+    )
+    EnvRegistry.register(
+        EnvManifest(
+            name="top_proc_probe",
+            mode="session",
+            loader=_TuningProbeEnv,
+            sandbox="process",
+        )
+    )
+
+    async def _run_async() -> None:
+        try:
+            async with EnvServer.from_yaml(proc_yaml, split="train") as proc_srv:
+                async with proc_srv.client() as pc:
+                    obs, _ = await pc.reset()
+                    assert obs["tag"] == "from_top_process"
+                    assert obs["omp"] == "2"
+        finally:
+            EnvRegistry.unregister("top_proc_probe")
+
+        # 5. Re-installing an env as unsandboxed over a previously sandboxed slot does not
+        #    read the stale registry.json sandbox during pre-commit verify().
+        inst_root = tmp_path / "reinstall_root"
+        installer = EnvInstaller(env_dir=inst_root)
+        sb_manifest_file = tmp_path / "reinst_sb.yaml"
+        sb_manifest_file.write_text(
+            "name: reinst_demo\nmode: session\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+            encoding="utf-8",
+        )
+        _, rep_sb = await installer.ainstall(
+            installer.resolve_plan(sb_manifest_file), verify=True
+        )
+        assert rep_sb is not None and rep_sb.passed
+
+        unsb_manifest_file = tmp_path / "reinst_unsb.yaml"
+        unsb_manifest_file.write_text(
+            "name: reinst_demo\nmode: session\nloader: test_env_server:CounterEnv\n",
+            encoding="utf-8",
+        )
+        plan_unsb = installer.resolve_plan(unsb_manifest_file)
+        assert plan_unsb.sandbox is None
+        _, rep_unsb = await installer.ainstall(plan_unsb, verify=True)
+        assert rep_unsb is not None and rep_unsb.passed and rep_unsb.sandbox == "none"
+
+        # 6. Active-lease pause/resume updates /health phase, batch lease rejects single-slot
+        #    routes without env_index, and concurrent close() calls await the same teardown.
+        async with EnvServer(CounterEnv, num_envs=2) as srv:
+            async with srv.client() as root:
+                await root[0].reset(seed=1)
+                await root[1].reset(seed=2)
+                await root[0].pause()
+                assert (await root.health())["phase"] == "mixed"
+                await root[1].pause()
+                assert (await root.health())["phase"] == "actor_update"
+                await root[0].resume()
+                await root[1].resume()
+                assert (await root.health())["phase"] == "rollout"
+
+            # Batch lease owning 2 slots fails fast on single-slot /rpc and /fork without env_index.
+            async with srv.client() as batch_c:
+                await batch_c.reset(seed=10, batch_size=2)
+                with pytest.raises(RPCError) as rpc_err:
+                    await batch_c.set_tag("x")
+                assert rpc_err.value.status == 400
+                with pytest.raises(RPCError) as fork_err:
+                    await batch_c.fork(1)
+                assert fork_err.value.status == 400
+
+            # Concurrent close() calls both wait for shutdown completion.
+            close_done: list[bool] = []
+
+            async def _wait_close() -> None:
+                await srv.close()
+                close_done.append(srv._http_server is None and len(srv._envs) == 0)
+
+            await asyncio.gather(_wait_close(), _wait_close())
+            assert close_done == [True, True]
 
     asyncio.run(_run_async())

@@ -52,6 +52,7 @@ from ..sandbox import (
 from .manifest import EnvManifest
 
 logger = logging.getLogger(__name__)
+_UNSET: Any = object()
 
 
 @dataclass(frozen=True)
@@ -458,7 +459,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | None = _UNSET,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live quick check on an installed environment."""
@@ -471,12 +472,13 @@ class EnvInstaller:
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
         manifest_for_resolve = resolved_manifest
-        if sandbox is None and entry and entry.get("sandbox"):
+        if sandbox is _UNSET and manifest is None and entry and entry.get("sandbox"):
             manifest_for_resolve = replace(
                 resolved_manifest, sandbox=str(entry["sandbox"])
             )
+        override_sb: Sandbox | None = None if sandbox is _UNSET else sandbox
         inst, inst_caps = SandboxRegistry.resolve_with_caps(
-            manifest_for_resolve, override=sandbox
+            manifest_for_resolve, override=override_sb
         )
         self._validate_manifest_sandbox(manifest_for_resolve, inst, inst_caps)
         if inst is None or inst_caps is None or not inst_caps.supports_exec:
@@ -579,7 +581,7 @@ class EnvInstaller:
         self,
         name: str,
         *,
-        sandbox: Sandbox | None = None,
+        sandbox: Sandbox | None = _UNSET,
         manifest: EnvManifest | None = None,
     ) -> VerifyReport:
         """Synchronous convenience wrapper around :meth:`verify`."""

@@ -21,7 +21,7 @@ import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
 
 from .env import ActionContext
 
@@ -36,6 +36,7 @@ class VectorEnv(ABC):
     """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
 
     num_envs: int
+    supports_state_offload: ClassVar[bool] = True
 
     @abstractmethod
     def reset(
@@ -237,39 +238,37 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
     @property
     def is_closed(self) -> bool:
         """Whether this batch environment has been closed."""
-        return self._pool._closed
+        return self._pool.is_closed
 
     @property
     def supports_offload(self) -> bool:
         """Whether this batch environment supports ``offload()`` / ``onload()``."""
-        from .process.config import OffloadMode
-
-        return self._pool._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
+        return self._pool.supports_offload
 
     @property
     def is_offloaded(self) -> bool:
         """Whether worker processes are currently offloaded."""
-        return self._pool._offloaded
+        return self._pool.is_offloaded
 
     @property
     def has_saved_state(self) -> bool:
         """Whether serialized states are buffered for the next :meth:`onload`."""
-        return self._pool._saved_states is not None
+        return self._pool.has_saved_state
 
     @property
     def in_process(self) -> bool:
         """Whether environments run directly in the caller process."""
-        return self._pool._in_process
+        return self._pool.in_process
 
     @property
     def offload_mode(self) -> OffloadMode:
         """Configured offload policy (``"none"`` or ``"process_respawn"``)."""
-        return self._pool._process_cfg.offload
+        return self._pool.offload_mode
 
     @property
     def process_config(self) -> ProcessConfig:
         """Resolved :class:`ProcessConfig` applied to worker subprocesses."""
-        return self._pool._process_cfg
+        return self._pool.process_config
 
     def normalize_indices(
         self, ids: int | numbers.Integral | Iterable[int] | None

@@ -726,7 +726,7 @@ class FrankaSimEnv(gym.Env):
     @staticmethod
     def prepare_actions(raw_chunk_actions: Any, context: ActionContext) -> np.ndarray:
         """Adapt policy action chunks for MuJoCo FrankaSim environments."""
-        raw = context.to_numpy(raw_chunk_actions)
+        raw = context.to_numpy(raw_chunk_actions, copy=True)
         if raw.shape[-1] >= 7:
             chunk_actions = np.concatenate([raw[..., :3], raw[..., 6:7]], axis=-1)
         else:

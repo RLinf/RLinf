@@ -393,19 +393,18 @@ class EnvWorker(Worker):
         assignment: EnvAssignment,
         insert_delay: bool,
     ) -> dict[str, Any] | None:
-        env_cfg = assignment.cfg
-        wrapper_cfg: dict[str, Any] = {}
-        if insert_delay and self.cfg.env.get("delay_sampler", None):
-            wrapper_cfg["delay_sampler"] = self.cfg.env.delay_sampler
-        video_cfg = env_cfg.get("video_cfg", None)
-        if video_cfg is not None and video_cfg.get("save_video", False):
-            wrapper_cfg["video_cfg"] = video_cfg
-            wrapper_cfg["video_sub_dir"] = assignment.name
-        data_collection = env_cfg.get("data_collection", None)
-        if data_collection is not None and data_collection.get("enabled", False):
-            wrapper_cfg["data_collection"] = data_collection
-            wrapper_cfg["rank"] = self._rank
-        return wrapper_cfg or None
+        from rlinf.envs.serving.inspector import _EnvInspector
+
+        return _EnvInspector.build_wrapper_cfg(
+            assignment.cfg,
+            delay_sampler=(
+                self.cfg.env.delay_sampler
+                if insert_delay and self.cfg.env.get("delay_sampler", None)
+                else None
+            ),
+            video_sub_dir=assignment.name,
+            rank=self._rank,
+        )
 
     def _setup_env_and_wrappers(
         self,
@@ -418,6 +417,10 @@ class EnvWorker(Worker):
         from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
 
         env_cfg = assignment.cfg
+        top_process = self.cfg.env.get("process", None)
+        if top_process is not None and env_cfg.get("process", None) is None:
+            env_cfg = copy.deepcopy(env_cfg)
+            env_cfg["process"] = copy.deepcopy(top_process)
         env_path = (
             f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
             if assignment.name is not None
@@ -610,7 +613,18 @@ class EnvWorker(Worker):
         )
 
     @staticmethod
+    def _prepare_actions(env: Any, raw_actions: Any, ctx: ActionContext) -> Any:
+        """Adapt raw policy actions via ``env.prepare_actions``."""
+        if isinstance(env, SyncEnvClient):
+            return env.prepare_actions(raw_actions, ctx)
+        prepare_fn = get_env_attr(env, "prepare_actions")
+        if callable(prepare_fn):
+            return prepare_fn(raw_actions, ctx)
+        return ActionContext.to_numpy(raw_actions)
+
+    @classmethod
     def _prepare_and_chunk_step(
+        cls,
         env: Any,
         chunk_actions: Any,
         ctx: ActionContext,
@@ -618,20 +632,7 @@ class EnvWorker(Worker):
         need_prepared_actions: bool = False,
     ) -> tuple[Any, Any]:
         """Adapt raw chunk actions on ``env`` and run ``chunk_step``."""
-        if isinstance(env, SyncEnvClient):
-            if need_prepared_actions:
-                raw = (
-                    chunk_actions["raw_actions"]
-                    if isinstance(chunk_actions, dict)
-                    else chunk_actions
-                )
-                exec_actions = env.prepare_actions(raw, ctx)
-                step_input = (
-                    {**chunk_actions, "actions": exec_actions}
-                    if isinstance(chunk_actions, dict)
-                    else exec_actions
-                )
-                return exec_actions, env.chunk_step(step_input)
+        if isinstance(env, SyncEnvClient) and not need_prepared_actions:
             return chunk_actions, env.chunk_step(chunk_actions, action_context=ctx)
 
         raw = (
@@ -639,17 +640,12 @@ class EnvWorker(Worker):
             if isinstance(chunk_actions, dict)
             else chunk_actions
         )
-        prepare_fn = get_env_attr(env, "prepare_actions")
-        exec_actions = (
-            prepare_fn(raw, ctx)
-            if callable(prepare_fn)
-            else ActionContext.to_numpy(raw)
+        exec_actions = cls._prepare_actions(env, raw, ctx)
+        step_input = (
+            {**chunk_actions, "actions": exec_actions}
+            if isinstance(chunk_actions, dict)
+            else exec_actions
         )
-        if isinstance(chunk_actions, dict):
-            chunk_actions["actions"] = exec_actions
-            step_input = chunk_actions
-        else:
-            step_input = exec_actions
         return exec_actions, env.chunk_step(step_input)
 
     @Worker.timer("env_interact_step")

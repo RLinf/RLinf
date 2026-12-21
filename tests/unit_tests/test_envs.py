@@ -408,6 +408,7 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         ),
     )
     worker = object.__new__(EnvWorker)
+    worker._rank = 3
     worker.cfg = OmegaConf.create({"env": {}})
     worker.stage_num = 2
     worker._worker_info = None

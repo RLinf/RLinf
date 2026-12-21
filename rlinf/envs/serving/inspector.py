@@ -531,6 +531,33 @@ class _EnvInspector:
         return factory(**kwargs)
 
     @classmethod
+    def build_wrapper_cfg(
+        cls,
+        env_cfg: Any,
+        *,
+        delay_sampler: Any = None,
+        video_sub_dir: str | None = None,
+        rank: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Build the shared server-side wrapper config dict for ``EnvWorker`` and ``EnvServer``."""
+        wrapper_cfg: dict[str, Any] = {}
+        if delay_sampler:
+            wrapper_cfg["delay_sampler"] = delay_sampler
+        video_cfg = cls.cfg_get(env_cfg, "video_cfg", None)
+        if video_cfg is not None and cls.cfg_get(video_cfg, "save_video", False):
+            wrapper_cfg["video_cfg"] = video_cfg
+            if video_sub_dir is not None:
+                wrapper_cfg["video_sub_dir"] = video_sub_dir
+        data_collection = cls.cfg_get(env_cfg, "data_collection", None)
+        if data_collection is not None and cls.cfg_get(
+            data_collection, "enabled", False
+        ):
+            wrapper_cfg["data_collection"] = data_collection
+            if rank is not None:
+                wrapper_cfg["rank"] = rank
+        return wrapper_cfg or None
+
+    @classmethod
     def apply_wrappers(
         cls,
         env: Any,
@@ -802,6 +829,12 @@ class _YamlConfigLoader:
         )
         env_dir = OmegaConf.select(cfg, "env.dir", default=None)
         env_python = OmegaConf.select(cfg, "env.python", default=None)
+        env_process_node = OmegaConf.select(cfg, "env.process", default=None)
+        env_process = (
+            OmegaConf.to_container(env_process_node, resolve=True)
+            if OmegaConf.is_config(env_process_node)
+            else env_process_node
+        )
         env_sandbox = OmegaConf.select(cfg, "env.sandbox", default=None)
         env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
@@ -820,6 +853,7 @@ class _YamlConfigLoader:
             "sandboxes": sandboxes,
             "env_dir": env_dir,
             "env_python": env_python,
+            "env_process": env_process,
             "env_sandbox": env_sandbox,
             "env_warm_size": env_warm_size,
             "delay_sampler": delay_sampler,
@@ -908,6 +942,7 @@ class _YamlConfigLoader:
             "sandboxes": raw_dict.get("sandboxes"),
             "env_dir": env_root.get("dir"),
             "env_python": env_root.get("python"),
+            "env_process": env_root.get("process"),
             "env_sandbox": env_root.get("sandbox"),
             "env_warm_size": env_root.get("warm_size"),
             "delay_sampler": env_root.get("delay_sampler"),

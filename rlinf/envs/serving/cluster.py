@@ -23,10 +23,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+import uuid
 from collections.abc import Mapping
 from typing import Any
 
-from rlinf.scheduler import Worker
+from rlinf.scheduler import NodePlacementStrategy, Worker
+from rlinf.scheduler.connection.http import HTTPServer
 from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
 from ..install.manifest import EnvManifest
@@ -179,3 +181,145 @@ class EnvServerShardWorker(Worker):
         if loop is not None and not loop.is_closed():
             with contextlib.suppress(Exception):
                 loop.close()
+
+
+class ClusterShardManager:
+    """Lifecycle owner for multi-node Ray :class:`EnvServerShardWorker` groups and head health."""
+
+    def __init__(self) -> None:
+        self._workers: Any = None
+        self.envs: list[dict[str, Any]] = []
+        self.shard_urls: list[str] = []
+        self.methods: set[str] = set()
+        self.meta: dict[str, Any] = {}
+        self.head_http: HTTPServer | None = None
+
+    async def start(
+        self,
+        *,
+        env_name: str,
+        mode: str,
+        shard_spec: dict[str, Any],
+        cluster: Any,
+        placement: Any,
+        host: str,
+        port: int,
+        compression: Any,
+        default_phase: str,
+    ) -> HTTPServer:
+        """Launch Ray shard workers and bind the single-URL head discovery endpoint."""
+        resolved_placement = placement or NodePlacementStrategy(
+            list(range(cluster.num_nodes))
+        )
+        group_name = f"env_server_{env_name}_{uuid.uuid4().hex[:8]}"
+        workers_cls: Any = EnvServerShardWorker
+        workers: Any = workers_cls.create_group(shard_spec).launch(
+            cluster=cluster,
+            name=group_name,
+            placement_strategy=resolved_placement,
+        )
+        self._workers = workers
+        try:
+            shard_infos = await asyncio.to_thread(lambda: workers.start_shard().wait())
+            shard_infos.sort(key=lambda item: int(item["rank"]))
+            all_envs: list[dict[str, Any]] = []
+            shard_urls: list[str] = []
+            methods_union: set[str] = set()
+            merged_meta: dict[str, Any] = {}
+            for info in shard_infos:
+                all_envs.extend(info["envs"])
+                url_str = str(info["url"]).rstrip("/")
+                if url_str not in shard_urls:
+                    shard_urls.append(url_str)
+                methods_union.update(info["methods"])
+                if info.get("meta"):
+                    merged_meta = dict(info["meta"])
+            env_sizes = tuple(int(e.get("num_envs", 1)) for e in all_envs)
+            total_num_envs = sum(env_sizes)
+            merged_meta["num_envs"] = total_num_envs
+
+            self.envs = all_envs
+            self.shard_urls = shard_urls
+            self.methods = methods_union
+            self.meta = merged_meta
+
+            head_http = HTTPServer(
+                host=host,
+                port=port,
+                compression=compression,
+                device=None,
+            )
+
+            async def _head_health() -> dict[str, Any]:
+                import aiohttp
+
+                active_total = 0
+                warm_total = 0
+                shard_phases: set[str] = set()
+                timeout = aiohttp.ClientTimeout(total=2.0)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+
+                    async def _query(url: str) -> tuple[int, int, str | None]:
+                        try:
+                            async with session.get(f"{url}/health") as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    raw_phase = data.get("phase")
+                                    return (
+                                        int(data.get("active_envs", 0)),
+                                        int(data.get("warm_count", 0)),
+                                        str(raw_phase) if raw_phase else None,
+                                    )
+                        except Exception:
+                            pass
+                        return 0, 0, None
+
+                    results = await asyncio.gather(*(_query(u) for u in shard_urls))
+                    for active_n, warm_n, phase_val in results:
+                        active_total += active_n
+                        warm_total += warm_n
+                        if phase_val is not None:
+                            shard_phases.add(phase_val)
+                if not shard_phases:
+                    reported_phase = default_phase
+                elif len(shard_phases) == 1:
+                    reported_phase = next(iter(shard_phases))
+                else:
+                    reported_phase = "mixed"
+                return {
+                    "status": "ok",
+                    "env_name": env_name,
+                    "mode": mode,
+                    "num_envs": total_num_envs,
+                    "env_sizes": list(env_sizes),
+                    "capacity": len(all_envs),
+                    "active_envs": active_total,
+                    "warm_count": warm_total,
+                    "envs": list(all_envs),
+                    "methods": sorted(methods_union),
+                    "meta": dict(merged_meta),
+                    "phase": reported_phase,
+                }
+
+            head_http.get("/health", _head_health)
+            await head_http.start()
+            self.head_http = head_http
+            return head_http
+        except BaseException:
+            await self.close()
+            raise
+
+    async def close(self) -> None:
+        """Idempotently shut down the head HTTP endpoint and Ray shard workers."""
+        if self.head_http is not None:
+            http = self.head_http
+            self.head_http = None
+            with contextlib.suppress(Exception):
+                await http.close()
+        if self._workers is not None:
+            workers = self._workers
+            self._workers = None
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(lambda: workers.stop_shard().wait())
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(workers.shutdown)

@@ -41,77 +41,79 @@ from ..sandbox import SandboxRegistry
 from .inspector import _EnvInspector
 
 
-def resolve_python_executable(python_spec: str | Path) -> str:
-    """Resolve and validate an explicit Python executable path or command name."""
-    raw = str(python_spec).strip()
-    if not raw:
-        raise ValueError(f"Expected non-empty Python executable, got {python_spec!r}.")
-    expanded = os.path.expanduser(raw)
-    if os.sep not in expanded and (os.altsep is None or os.altsep not in expanded):
-        found = shutil.which(expanded)
-        if found is None:
-            raise FileNotFoundError(
-                f"Configured Python executable {raw!r} not found in PATH."
-            )
-        return os.path.abspath(found)
-    resolved = os.path.abspath(expanded)
-    if not os.path.isfile(resolved):
-        raise FileNotFoundError(
-            f"Configured Python executable {raw!r} does not exist at {resolved!r}."
-        )
-    return resolved
-
-
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Publish ``payload`` to ``path`` atomically via a sibling temp file + ``os.replace``."""
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{path.name}-", suffix=".tmp", dir=path.parent
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(json.dumps(payload))
-        os.replace(tmp_name, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name)
-        raise
-
-
-def build_isolated_subprocess_env(
-    target_python: str | Path | None,
-    *,
-    manifest_env_vars: Mapping[str, str] | None = None,
-) -> dict[str, str]:
-    """Build the environment dict for launching an :class:`EnvServer` in an isolated interpreter."""
-    if target_python is not None:
-        venv_root = VenvResolver.python_env_identity(target_python)
-        if (venv_root / "pyvenv.cfg").is_file():
-            child_env = VenvResolver.load_activate_env(venv_root, os.environ)
-        else:
-            child_env = dict(os.environ)
-    else:
-        child_env = dict(os.environ)
-    if manifest_env_vars:
-        child_env.update(manifest_env_vars)
-    # Prepend repo_root after manifest env_vars so isolated venvs (which do not
-    # install rlinf) can always import rlinf.envs.serving.process while keeping
-    # any manifest PYTHONPATH entries intact.
-    repo_root = str(Path(__file__).resolve().parents[3])
-    existing_pp = child_env.get("PYTHONPATH", "")
-    existing_entries = [p for p in existing_pp.split(os.pathsep) if p]
-    if not existing_entries or existing_entries[0] != repo_root:
-        child_env["PYTHONPATH"] = (
-            f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
-        )
-    return child_env
-
-
 class IsolatedVenvProcess:
-    """Lifecycle owner for an isolated-venv child running ``rlinf.envs.serving.process``."""
+    """Lifecycle owner and subprocess entry point for isolated-venv :class:`EnvServer`s."""
 
     def __init__(self) -> None:
         self.proc: subprocess.Popen[bytes] | None = None
         self._log_tail: deque[str] = deque(maxlen=64)
+
+    @staticmethod
+    def resolve_python(python_spec: str | Path) -> str:
+        """Resolve and validate an explicit Python executable path or command name."""
+        raw = str(python_spec).strip()
+        if not raw:
+            raise ValueError(
+                f"Expected non-empty Python executable, got {python_spec!r}."
+            )
+        expanded = os.path.expanduser(raw)
+        if os.sep not in expanded and (os.altsep is None or os.altsep not in expanded):
+            found = shutil.which(expanded)
+            if found is None:
+                raise FileNotFoundError(
+                    f"Configured Python executable {raw!r} not found in PATH."
+                )
+            return os.path.abspath(found)
+        resolved = os.path.abspath(expanded)
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(
+                f"Configured Python executable {raw!r} does not exist at {resolved!r}."
+            )
+        return resolved
+
+    @staticmethod
+    def write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+        """Publish ``payload`` to ``path`` atomically via a sibling temp file + ``os.replace``."""
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}-", suffix=".tmp", dir=path.parent
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fp.write(json.dumps(payload))
+            os.replace(tmp_name, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
+
+    @staticmethod
+    def build_env(
+        target_python: str | Path | None,
+        *,
+        manifest_env_vars: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Build the environment dict for launching an :class:`EnvServer` in an isolated interpreter."""
+        if target_python is not None:
+            venv_root = VenvResolver.python_env_identity(target_python)
+            if (venv_root / "pyvenv.cfg").is_file():
+                child_env = VenvResolver.load_activate_env(venv_root, os.environ)
+            else:
+                child_env = dict(os.environ)
+        else:
+            child_env = dict(os.environ)
+        if manifest_env_vars:
+            child_env.update(manifest_env_vars)
+        # Prepend repo_root after manifest env_vars so isolated venvs (which do not
+        # install rlinf) can always import rlinf.envs.serving.process while keeping
+        # any manifest PYTHONPATH entries intact.
+        repo_root = str(Path(__file__).resolve().parents[3])
+        existing_pp = child_env.get("PYTHONPATH", "")
+        existing_entries = [p for p in existing_pp.split(os.pathsep) if p]
+        if not existing_entries or existing_entries[0] != repo_root:
+            child_env["PYTHONPATH"] = (
+                f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+            )
+        return child_env
 
     def _drain_output(self, stream: Any) -> None:
         """Continuously drain child stdout/stderr so pipe buffers never deadlock."""
@@ -216,109 +218,114 @@ class IsolatedVenvProcess:
                 with contextlib.suppress(Exception):
                     pipe.close()
 
+    @classmethod
+    def run_from_spec(cls, spec_path: Path) -> int:
+        """Entry point invoked inside an isolated ``.venv`` by :meth:`EnvServer.start` or CLI."""
+        from .server import EnvServer
 
-def _run_subprocess_server(spec_path: Path) -> int:
-    """Entry point invoked inside an isolated ``.venv`` by :meth:`EnvServer.start` or CLI."""
-    from .server import EnvServer
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        if spec.get("unlink_spec"):
+            with contextlib.suppress(OSError):
+                spec_path.unlink(missing_ok=True)
+                spec_path.parent.rmdir()
+        ready_file = spec.get("ready_file")
+        ready_path = Path(ready_file) if ready_file else None
 
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    if spec.get("unlink_spec"):
-        with contextlib.suppress(OSError):
-            spec_path.unlink(missing_ok=True)
-            spec_path.parent.rmdir()
-    ready_file = spec.get("ready_file")
-    ready_path = Path(ready_file) if ready_file else None
-
-    async def _main() -> int:
-        manifest = EnvManifest.from_dict(spec["manifest"])
-        sandbox_cfg = spec.get("sandbox")
-        sandbox = (
-            SandboxRegistry.from_config(sandbox_cfg)
-            if isinstance(sandbox_cfg, Mapping)
-            else None
-        )
-        raw_env_cfg = spec.get("env_cfg")
-        env_cfg = (
-            _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
-        )
-        raw_wi = spec.get("worker_info")
-        worker_info = (
-            argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
-        )
-        raw_num_envs = spec["num_envs"]
-        num_envs: int | list[int] = (
-            [int(n) for n in raw_num_envs]
-            if isinstance(raw_num_envs, list)
-            else int(raw_num_envs)
-        )
-        server = EnvServer.from_manifest(
-            manifest,
-            num_envs=num_envs,
-            host=str(spec["host"]),
-            port=int(spec["port"]),
-            python=sys.executable,
-            sandbox=sandbox,
-            dir=spec["dir"],
-            warm_size=int(spec["warm_size"]),
-            env_cfg=env_cfg,
-            compression=spec["compression"],
-            device=spec.get("device"),
-            lease_ttl_s=float(spec["lease_ttl_s"]),
-            shard=ShardConfig(
-                seed_offset=int(spec["seed_offset"]),
-                total_num_processes=int(spec["total_num_processes"]),
-                worker_info=worker_info,
-                wrapper_cfg=spec.get("wrapper_cfg"),
-            ),
-        )
-        stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with contextlib.suppress(NotImplementedError):
-                loop.add_signal_handler(sig, stop_event.set)
-        try:
-            await server.start()
-        except BaseException as exc:
+        async def _main() -> int:
+            manifest = EnvManifest.from_dict(spec["manifest"])
+            sandbox_cfg = spec.get("sandbox")
+            sandbox = (
+                SandboxRegistry.from_config(sandbox_cfg)
+                if isinstance(sandbox_cfg, Mapping)
+                else None
+            )
+            raw_env_cfg = spec.get("env_cfg")
+            env_cfg = (
+                _EnvInspector.to_cfg_obj(raw_env_cfg)
+                if raw_env_cfg is not None
+                else None
+            )
+            raw_wi = spec.get("worker_info")
+            worker_info = (
+                argparse.Namespace(**raw_wi) if isinstance(raw_wi, Mapping) else None
+            )
+            raw_num_envs = spec["num_envs"]
+            num_envs: int | list[int] = (
+                [int(n) for n in raw_num_envs]
+                if isinstance(raw_num_envs, list)
+                else int(raw_num_envs)
+            )
+            server = EnvServer.from_manifest(
+                manifest,
+                num_envs=num_envs,
+                host=str(spec["host"]),
+                port=int(spec["port"]),
+                python=sys.executable,
+                sandbox=sandbox,
+                dir=spec["dir"],
+                warm_size=int(spec["warm_size"]),
+                env_cfg=env_cfg,
+                compression=spec["compression"],
+                device=spec.get("device"),
+                lease_ttl_s=float(spec["lease_ttl_s"]),
+                shard=ShardConfig(
+                    seed_offset=int(spec["seed_offset"]),
+                    total_num_processes=int(spec["total_num_processes"]),
+                    worker_info=worker_info,
+                    wrapper_cfg=spec.get("wrapper_cfg"),
+                ),
+            )
+            stop_event = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                with contextlib.suppress(NotImplementedError):
+                    loop.add_signal_handler(sig, stop_event.set)
+            try:
+                await server.start()
+            except BaseException as exc:
+                if ready_path is not None:
+                    cls.write_json_atomic(ready_path, {"error": repr(exc)})
+                raise
             if ready_path is not None:
-                _atomic_write_json(ready_path, {"error": repr(exc)})
-            raise
-        if ready_path is not None:
-            _atomic_write_json(
-                ready_path,
-                {
-                    "url": server.url,
-                    "pid": os.getpid(),
-                    "envs": server.env_descriptors(),
-                    "methods": sorted(server.allowed_methods),
-                    "meta": dict(server.meta),
-                },
-            )
-        if spec.get("announce_banner"):
-            sys.stdout.write(
-                f"Serving env={server.name} (num_envs={server.num_envs}, "
-                f"instances={len(server)}, warm={server.warm_count}) "
-                f"at {server.url}\n"
-            )
-            sys.stdout.flush()
-        try:
-            await stop_event.wait()
-        finally:
-            await server.close()
-        return 0
+                cls.write_json_atomic(
+                    ready_path,
+                    {
+                        "url": server.url,
+                        "pid": os.getpid(),
+                        "envs": server.env_descriptors(),
+                        "methods": sorted(server.allowed_methods),
+                        "meta": dict(server.meta),
+                    },
+                )
+            if spec.get("announce_banner"):
+                sys.stdout.write(
+                    f"Serving env={server.name} (num_envs={server.num_envs}, "
+                    f"instances={len(server)}, warm={server.warm_count}) "
+                    f"at {server.url}\n"
+                )
+                sys.stdout.flush()
+            try:
+                await stop_event.wait()
+            finally:
+                await server.close()
+            return 0
 
-    return asyncio.run(_main())
+        return asyncio.run(_main())
 
-
-def _cli_main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="RLinf EnvServer process entry point.")
-    parser.add_argument(
-        "--spec-file",
-        required=True,
-        help="Path to the JSON launch specification.",
-    )
-    args = parser.parse_args(argv)
-    return _run_subprocess_server(Path(args.spec_file))
+    @classmethod
+    def cli_main(cls, argv: Sequence[str] | None = None) -> int:
+        """Parse CLI arguments and launch the isolated :class:`EnvServer` process."""
+        parser = argparse.ArgumentParser(
+            description="RLinf EnvServer process entry point."
+        )
+        parser.add_argument(
+            "--spec-file",
+            required=True,
+            help="Path to the JSON launch specification.",
+        )
+        args = parser.parse_args(argv)
+        return cls.run_from_spec(Path(args.spec_file))
 
 
 if __name__ == "__main__":
-    raise SystemExit(_cli_main())
+    raise SystemExit(IsolatedVenvProcess.cli_main())
