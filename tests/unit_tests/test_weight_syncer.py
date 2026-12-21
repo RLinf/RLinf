@@ -7184,9 +7184,7 @@ class TestSGLang0522Compatibility:
                 }
                 sched.is_weight_offloaded = False
                 sched.weight_reload = "sync"
-                sched.cfg = OmegaConf.create(
-                    {"rollout": {"sglang": {"speculative_algorithm": "NEXTN"}}}
-                )
+                sched.server_args = SimpleNamespace(speculative_algorithm="NEXTN")
                 sched._draft_model = draft_model
                 sched._sync_draft_model = None
                 sched._draft_static_state = None
@@ -7217,9 +7215,7 @@ class TestSGLang0522Compatibility:
                 # STANDALONE must never copy target embed/head even when shapes match.
                 standalone_emb = torch.full((2,), -9.0)
                 standalone_head = torch.full((2,), -8.0)
-                sched.cfg = OmegaConf.create(
-                    {"rollout": {"sglang": {"speculative_algorithm": "STANDALONE"}}}
-                )
+                sched.server_args = SimpleNamespace(speculative_algorithm="STANDALONE")
                 sched._draft_model = SimpleNamespace(
                     get_embed_and_head=lambda: (standalone_emb, standalone_head)
                 )
@@ -7230,9 +7226,7 @@ class TestSGLang0522Compatibility:
                 # EAGLE3 with reduced draft vocab copies matching embed and skips mismatched head.
                 eagle3_emb = torch.zeros(2)
                 eagle3_head = torch.full((1,), -5.0)
-                sched.cfg = OmegaConf.create(
-                    {"rollout": {"sglang": {"speculative_algorithm": "EAGLE3"}}}
-                )
+                sched.server_args = SimpleNamespace(speculative_algorithm="EAGLE3")
                 sched._draft_model = SimpleNamespace(
                     get_embed_and_head=lambda: (eagle3_emb, eagle3_head)
                 )
@@ -7255,6 +7249,7 @@ class TestSGLang0522Compatibility:
                 cpu_sched._draft_model = None
                 cpu_sched._sync_draft_model = None
                 cpu_sched._tp_world = lambda: (1, 0)
+                cpu_sched.server_args = SimpleNamespace(speculative_algorithm="NEXTN")
                 cpu_sched.draft_worker = SimpleNamespace(
                     draft_runner=SimpleNamespace(model=draft_model)
                 )
@@ -7287,19 +7282,29 @@ class TestSGLang0522Compatibility:
                 assert cpu_sched._draft_model is draft_model
                 assert cpu_sched._sync_draft_model is None
 
-                # Under weight_reload='cpu' without pre-populated self.cfg,
-                # draftless NGRAM / disabled spec resolve cleanly to None while
-                # unmapped or missing NEXTN draft workers fail fast.
-                for alg, draft_w, should_raise in (
-                    (None, None, False),
-                    ("NGRAM", SimpleNamespace(), False),
-                    ("NEXTN", SimpleNamespace(), True),
-                    ("NEXTN", None, True),
+                # Under weight_reload='cpu', draft requirements come from THIS
+                # scheduler's server_args, not root cfg.rollout (e.g. a non-speculative
+                # rollout_judge alongside an MTP policy rollout must not crash, while
+                # a speculative solid rollout missing its draft model must fail fast).
+                for (
+                    server_alg,
+                    root_alg,
+                    root_sync_mtp,
+                    draft_w,
+                    should_raise,
+                ) in (
+                    (None, "NEXTN", True, None, False),
+                    ("NGRAM", "NEXTN", True, SimpleNamespace(), False),
+                    ("NEXTN", None, False, SimpleNamespace(), True),
+                    ("NEXTN", None, False, None, True),
                 ):
                     fresh_sched = object.__new__(Scheduler)
                     fresh_sched._draft_model = None
                     fresh_sched._sync_draft_model = None
                     fresh_sched._tp_world = lambda: (1, 0)
+                    fresh_sched.server_args = SimpleNamespace(
+                        speculative_algorithm=server_alg
+                    )
                     fresh_sched.draft_worker = draft_w
                     fresh_sched.tp_worker = SimpleNamespace(
                         worker=SimpleNamespace(
@@ -7309,8 +7314,8 @@ class TestSGLang0522Compatibility:
                     cfg_alg = OmegaConf.create(
                         {
                             "rollout": {
-                                "sync_mtp": False,
-                                "sglang": {"speculative_algorithm": alg},
+                                "sync_mtp": root_sync_mtp,
+                                "sglang": {"speculative_algorithm": root_alg},
                             }
                         }
                     )
@@ -7334,6 +7339,15 @@ class TestSGLang0522Compatibility:
                             model_instance_id=0,
                         )
                         assert fresh_sched._draft_model is None
+
+                # sync_mtp=True requires a draft model even if server_args lacks spec alg.
+                sync_sched = object.__new__(Scheduler)
+                sync_sched.server_args = SimpleNamespace(speculative_algorithm=None)
+                sync_sched.draft_worker = None
+                with pytest.raises(
+                    AttributeError, match="Unable to locate draft model"
+                ):
+                    sync_sched._resolve_required_draft_model(require=True)
         finally:
             if use_stubs:
                 if prev_sched_mod is None:

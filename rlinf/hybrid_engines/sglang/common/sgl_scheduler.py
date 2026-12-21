@@ -302,26 +302,20 @@ class Scheduler(_Scheduler):
                 return cur
         return None
 
-    def _resolve_required_draft_model(self):
+    def _speculative_algorithm(self) -> Optional[str]:
+        """Return this scheduler's normalized speculative algorithm, if enabled."""
+        raw_alg = self.server_args.speculative_algorithm
+        return raw_alg.strip().upper() if isinstance(raw_alg, str) else None
+
+    def _resolve_required_draft_model(self, *, require: bool = False):
         """Resolve draft model; raise when a weight-bearing spec algorithm lacks one."""
         draft_model = self._resolve_draft_model(self.draft_worker)
-        if draft_model is None and self.cfg is not None:
-            sglang_cfg = self.cfg.rollout.get("sglang")
-            raw_alg = (
-                sglang_cfg.get("speculative_algorithm")
-                if sglang_cfg is not None
-                else None
+        if draft_model is None and (
+            require or self._speculative_algorithm() not in (None, "", "NONE", "NGRAM")
+        ):
+            raise AttributeError(
+                f"Unable to locate draft model on {type(self.draft_worker).__name__}"
             )
-            alg = raw_alg.strip().upper() if isinstance(raw_alg, str) else None
-            if self.cfg.rollout.get("sync_mtp", False) or alg not in (
-                None,
-                "",
-                "NONE",
-                "NGRAM",
-            ):
-                raise AttributeError(
-                    f"Unable to locate draft model on {type(self.draft_worker).__name__}"
-                )
         return draft_model
 
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
@@ -463,11 +457,12 @@ class Scheduler(_Scheduler):
             and hasattr(draft, "get_embed_and_head")
         ):
             return
-        if self._sync_draft_model is None:
-            raw_alg = self.cfg.rollout.sglang.get("speculative_algorithm")
-            alg = raw_alg.strip().upper() if isinstance(raw_alg, str) else None
-            if alg not in _SHARED_EMBED_SPECULATIVE_ALGORITHMS:
-                return
+        if (
+            self._sync_draft_model is None
+            and self._speculative_algorithm()
+            not in _SHARED_EMBED_SPECULATIVE_ALGORITHMS
+        ):
+            return
         for source, dest in zip(
             target.get_embed_and_head(), draft.get_embed_and_head(), strict=True
         ):
@@ -672,10 +667,10 @@ class Scheduler(_Scheduler):
             ):
                 patch_sglang_presharded_weights(model)
             if self.cfg.rollout.sync_mtp:
-                self._draft_model = self._resolve_required_draft_model()
+                self._draft_model = self._resolve_required_draft_model(require=True)
                 self._sync_draft_model = self._draft_model
                 patch_sglang_presharded_weights(self._sync_draft_model)
-            elif self.cfg.rollout.sglang.get("speculative_algorithm") is not None:
+            else:
                 self._draft_model = self._resolve_required_draft_model()
             # it's important to use load_weight to load resharded weight from megatron
             sync_models = (
