@@ -1,7 +1,7 @@
 # OpenWAM (Wan2.2 dual-system) LIBERO-Spatial eval smoke, shortened for CI.
 # Needs the OpenWAM venv (requirements/install.sh embodied --model openwam --env libero)
 # and the OpenWAM/OpenWAM-Alpha-Sim-LIBERO checkpoint under /workspace/dataset.
-# Run: bash tests/e2e_tests/evaluations/run.sh libero_spatial_openwam_eval
+# Run: rlinf eval tests/e2e_tests/evaluations/libero_spatial_openwam_eval.yaml
 defaults:
   - env/libero_spatial@env.eval
   - override hydra/job_logging: stdout
@@ -22,6 +22,7 @@ cluster:
     rollout: 1
 
 runner:
+  type: embodied
   task_type: embodied_eval
   logger:
     log_path: "../results/libero_spatial_openwam_eval"

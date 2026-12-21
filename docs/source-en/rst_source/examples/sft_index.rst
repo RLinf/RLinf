@@ -38,6 +38,14 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
 
       Evaluate FastWAM on LIBERO and run full-parameter FSDP SFT.
 
+   .. grid-item-card:: LingbotVLA 2.0 SFT
+      :img-top: https://raw.githubusercontent.com/robbyant/lingbot-vla-v2/ecca77bb259b9592d5fc0eb2b4972d4a236ed2c8/assets/lingbot_vla2_framework.png
+      :img-alt: LingbotVLA 2.0 SFT
+      :link: embodied/sft_lingbotvlav2
+      :link-type: doc
+
+      Run full-parameter RoboTwin SFT from the Foundation Base.
+
    .. grid-item-card:: OpenWAM SFT
       :img-top: https://raw.githubusercontent.com/OpenWAM-Official/OpenWAM/main/assets/repo_images/teaser.jpg
       :img-alt: OpenWAM overview
@@ -62,5 +70,6 @@ Pick this section to cold-start a VLA, WAM, or VLM checkpoint with supervised fi
    DAgger <embodied/dagger>
    DreamZero <embodied/sft_dreamzero>
    FastWAM <embodied/sft_fastwam>
+   LingbotVLA 2.0 <embodied/sft_lingbotvlav2>
    OpenWAM <embodied/sft_openwam>
    Qwen-VL <embodied/sft_vlm>

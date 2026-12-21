@@ -14,9 +14,8 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rlinf.config import torch_dtype_from_precision
 from rlinf.models.embodiment.openpi.checkpoint import (
     FULL_WEIGHTS_CANDIDATES,
     load_base_safetensors,
@@ -30,8 +29,36 @@ from rlinf.models.embodiment.openpi.modules.utils import (
 )
 from rlinf.models.embodiment.openpi.rlt_config import build_rlt_config
 from rlinf.utils.logging import get_logger
+from rlinf.utils.precision import torch_dtype_from_precision
+
+if TYPE_CHECKING:
+    import torch
 
 logger = get_logger()
+
+
+def resolve_openpi_embed_dtype(
+    embed_dtype: torch.dtype | int | str | None,
+    model_precision: torch.dtype | int | str | None,
+) -> torch.dtype:
+    """Resolve OpenPI's effective backbone embed dtype.
+
+    Uses ``embed_dtype`` when explicitly set (falling back to
+    ``torch.bfloat16`` if it resolves to ``None``, e.g., ``"null"``).
+    Otherwise falls back to ``model_precision``, or ``torch.bfloat16`` if that
+    also resolves to ``None``.
+    """
+    import torch
+
+    if isinstance(embed_dtype, torch.dtype):
+        resolved: torch.dtype | None = embed_dtype
+    elif embed_dtype is not None:
+        resolved = torch_dtype_from_precision(embed_dtype)
+    elif isinstance(model_precision, torch.dtype):
+        resolved = model_precision
+    else:
+        resolved = torch_dtype_from_precision(model_precision)
+    return torch.bfloat16 if resolved is None else resolved
 
 
 def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
@@ -67,11 +94,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         if torch_dtype is not None
         else torch_dtype_from_precision(cfg.precision)
     )
-    embed_precision = OmegaConf.select(model_cfg, "embed_dtype", default=None)
-    embed_dtype = (
-        target_dtype
-        if embed_precision is None
-        else torch_dtype_from_precision(embed_precision)
+    embed_dtype = resolve_openpi_embed_dtype(
+        OmegaConf.select(model_cfg, "embed_dtype", default=None),
+        target_dtype,
     )
 
     model_path = pathlib.Path(cfg.model_path).expanduser()
@@ -234,6 +259,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         model = Pi0DAgger(
             pi0_config,
             **runtime,
+            train_expert_only=bool(model_cfg.get("train_expert_only", False)),
             config_name=config_name,
             state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
         )
@@ -320,6 +346,14 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
 def _freeze_after_load(model, task: str) -> None:
     """Freeze after weights load so ``requires_grad`` is the post-load truth."""
+    if task == "dagger" and model.train_expert_only:
+        frozen = model.freeze_vlm()
+        logger.info(
+            "openpi[dagger]: train_expert_only=True; froze %d parameter "
+            "tensors (SigLIP + gemma expert-0) after weight load",
+            frozen,
+        )
+        return
     if task == "rl" and getattr(model, "rl_cfg", None) is not None:
         if model.rl_cfg.train_expert_only:
             frozen = model.freeze_vlm()

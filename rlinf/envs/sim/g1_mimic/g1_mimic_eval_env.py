@@ -649,9 +649,10 @@ class G1MimicEvalEnv:
 
     def finalize_eval_results(
         self,
-        cfg: DictConfig,
+        cfg: DictConfig | dict,
         env_results: list[dict | None],
         step: int | None = None,
     ) -> tuple[dict[str, float], str | None]:
         """Merge per-rank evaluation rows, summarize metrics, and export tables."""
-        return summarize_eval_results(cfg, env_results, self.metadata(), step=step)
+        cfg_obj = cfg if isinstance(cfg, DictConfig) else OmegaConf.create(cfg)
+        return summarize_eval_results(cfg_obj, env_results, self.metadata(), step=step)
