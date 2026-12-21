@@ -700,20 +700,25 @@ class LocalConnection:
                         accel_by_pos[pos] = tensor
                 elif kind == "cpu_slab":
                     target_dev = torch.device(dev_str)
-                    for pos, off, nbytes, dtype_name, shape in meta:
-                        dtype = self._codec.wire_name_to_dtype(dtype_name)
-                        if nbytes == 0:
-                            accel_by_pos[pos] = torch.empty(
-                                shape, dtype=dtype, device=target_dev
-                            )
-                        else:
-                            accel_by_pos[pos] = (
-                                item[off : off + nbytes]
-                                .view(dtype)
-                                .reshape(shape)
-                                .to(target_dev, non_blocking=True)
-                            )
-                    AccelPlane.sync_current_stream(target_dev)
+                    enqueued = False
+                    try:
+                        for pos, off, nbytes, dtype_name, shape in meta:
+                            dtype = self._codec.wire_name_to_dtype(dtype_name)
+                            if nbytes == 0:
+                                accel_by_pos[pos] = torch.empty(
+                                    shape, dtype=dtype, device=target_dev
+                                )
+                            else:
+                                accel_by_pos[pos] = (
+                                    item[off : off + nbytes]
+                                    .view(dtype)
+                                    .reshape(shape)
+                                    .to(target_dev, non_blocking=True)
+                                )
+                                enqueued = True
+                    finally:
+                        if enqueued:
+                            AccelPlane.sync_current_stream(target_dev)
                 elif kind == "empty":
                     for pos, _, _, dtype_name, shape in meta:
                         dtype = self._codec.wire_name_to_dtype(dtype_name)

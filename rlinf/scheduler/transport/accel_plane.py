@@ -503,19 +503,28 @@ class AccelPlane:
         dev = cls._resolve_ipc_device(target_device)
         with cls._open_ipc_tensor(handle, dev) as remote_slab:
             outputs: list[torch.Tensor] = []
-            for off, nbytes, dtype_name, shape in slices:
-                dtype = BinaryFrameCodec.wire_name_to_dtype(dtype_name)
-                shape_tuple = tuple(int(d) for d in shape)
-                if nbytes == 0:
-                    outputs.append(torch.empty(shape_tuple, dtype=dtype, device=dev))
-                    continue
-                dst = torch.empty(shape_tuple, dtype=dtype, device=dev)
-                dst.copy_(
-                    remote_slab[off : off + nbytes].view(dtype).reshape(shape_tuple),
-                    non_blocking=True,
-                )
-                outputs.append(dst)
-            cls.sync_current_stream(dev)
+            enqueued = False
+            try:
+                for off, nbytes, dtype_name, shape in slices:
+                    dtype = BinaryFrameCodec.wire_name_to_dtype(dtype_name)
+                    shape_tuple = tuple(int(d) for d in shape)
+                    if nbytes == 0:
+                        outputs.append(
+                            torch.empty(shape_tuple, dtype=dtype, device=dev)
+                        )
+                        continue
+                    dst = torch.empty(shape_tuple, dtype=dtype, device=dev)
+                    dst.copy_(
+                        remote_slab[off : off + nbytes]
+                        .view(dtype)
+                        .reshape(shape_tuple),
+                        non_blocking=True,
+                    )
+                    enqueued = True
+                    outputs.append(dst)
+            finally:
+                if enqueued:
+                    cls.sync_current_stream(dev)
             return outputs
 
     def __init__(

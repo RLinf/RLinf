@@ -219,16 +219,40 @@ class _ProcessWorker:
         ).serve()
 
     @staticmethod
-    def close_env(env: Any, *, suppress_errors: bool = False) -> None:
-        """Close a hosted environment instance if it defines a callable ``close()``."""
+    def close_env(
+        env: Any,
+        *,
+        suppress_errors: bool = False,
+        run_awaitable: Callable[[Any], Any] | None = None,
+    ) -> None:
+        """Close a hosted environment instance, awaiting ``async def close()`` when needed."""
         close_fn = getattr(env, "close", None)
         if not callable(close_fn):
             return
+
+        def _do_close() -> None:
+            res = close_fn()
+            if inspect.isawaitable(res):
+                if run_awaitable is not None:
+                    run_awaitable(res)
+                else:
+                    import asyncio
+
+                    async def _await_res() -> None:
+                        await res
+
+                    try:
+                        running = asyncio.get_running_loop()
+                    except RuntimeError:
+                        asyncio.run(_await_res())
+                    else:
+                        running.create_task(_await_res())
+
         if suppress_errors:
             with contextlib.suppress(Exception):
-                close_fn()
+                _do_close()
         else:
-            close_fn()
+            _do_close()
 
     def _collect_ready_metadata(self) -> dict[str, Any]:
         from ..serving.inspector import _EnvInspector
@@ -371,7 +395,11 @@ class _ProcessWorker:
                 )
         finally:
             if self._env is not None and not self._closed:
-                self.close_env(self._env, suppress_errors=True)
+                self.close_env(
+                    self._env,
+                    suppress_errors=True,
+                    run_awaitable=self._run_awaitable,
+                )
             # Drop env references before closing so exported accelerator IPC
             # storages can be reclaimed cleanly before process exit.
             self._env = None
@@ -392,11 +420,7 @@ class _ProcessWorker:
 
     def _handle_close(self) -> None:
         try:
-            close_fn = getattr(self._env, "close", None)
-            if callable(close_fn):
-                res = close_fn()
-                if inspect.isawaitable(res):
-                    self._run_awaitable(res)
+            self.close_env(self._env, run_awaitable=self._run_awaitable)
             self._closed = True
             self._conn.send(("ok", None))
         except Exception as exc:

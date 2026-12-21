@@ -5703,7 +5703,9 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
         ) as opt_out_srv:
             assert _EnvInspector.find_process_env(opt_out_srv._envs[0].env) is None
 
-        # 9. Explicit process=False strips env_cfg.process for manages_subprocesses=True envs.
+        # 9. Explicit process=False strips env_cfg.process for manages_subprocesses=True envs,
+        #    while unset process=None preserves tri-state None in write_launch_spec, and
+        #    process=False + enable_offload=True fails fast for state-offload envs.
         managed_manifest = EnvManifest.embodied(
             "strip_proc_managed",
             loader=_CfgForwardManagedEnv,
@@ -5715,7 +5717,52 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
             process=False,
             env_cfg={"process": {"num_threads": 4}},
         ) as strip_srv:
+            spec_disabled = tmp_path / "spec_disabled.json"
+            strip_srv.write_launch_spec(spec_disabled)
+            assert (
+                json.loads(spec_disabled.read_text(encoding="utf-8"))["process"]
+                is False
+            )
             async with strip_srv.client() as c:
                 assert await c[0].get_received_process() is None
 
+        inherit_srv = EnvServer.from_manifest(
+            managed_manifest,
+            num_envs=2,
+            env_cfg={"process": {"num_threads": 4}},
+        )
+        spec_unset = tmp_path / "spec_unset.json"
+        inherit_srv.write_launch_spec(spec_unset)
+        assert json.loads(spec_unset.read_text(encoding="utf-8"))["process"] is None
+
+        with pytest.raises(
+            ValueError, match="Cannot combine process=False with enable_offload=True"
+        ):
+            async with EnvServer(
+                _StateOffloadVectorEnv,
+                num_envs=2,
+                process=False,
+                env_cfg={"enable_offload": True},
+            ):
+                pass
+
     asyncio.run(_run())
+
+    # 10. _ProcessWorker.close_env awaits async def close() without leaking coroutines,
+    #     and maniskill_rlt rejects enable_offload in config policy.
+    from rlinf.envs.process.worker import _ProcessWorker
+
+    class _AsyncCloseEnv:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async_env = _AsyncCloseEnv()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        _ProcessWorker.close_env(async_env, suppress_errors=True)
+    assert async_env.closed is True
+    assert not [w for w in caught if "was never awaited" in str(w.message)]
+    assert EnvRegistry.get_config_policy("maniskill_rlt").supports_offload is False

@@ -1077,6 +1077,12 @@ class EnvServer(Generic[EnvT]):
             and self._sandbox_blueprint is None
             and _EnvInspector.supports_state_offload(factory)
         ):
+            if self._process_explicitly_disabled:
+                raise ValueError(
+                    f"Cannot combine process=False with enable_offload=True for "
+                    f"{self._manifest.name!r}: state-snapshot offload requires a "
+                    "respawnable ProcessEnv child process."
+                )
             if effective is None:
                 effective = ProcessConfig(
                     offload=OffloadMode.PROCESS_RESPAWN,
@@ -2733,6 +2739,11 @@ class EnvServer(Generic[EnvT]):
     def _serialized_num_envs(self) -> int | list[int]:
         return list(self._env_sizes) if self._is_vector_mode else self._num_envs
 
+    def _serialized_process(self) -> dict[str, Any] | bool | None:
+        if self._process is not None:
+            return self._process.to_dict()
+        return False if self._process_explicitly_disabled else None
+
     def write_launch_spec(
         self,
         spec_path: Path,
@@ -2750,7 +2761,7 @@ class EnvServer(Generic[EnvT]):
             "host": self._host,
             "port": self._port,
             "python": self._python,
-            "process": self._process.to_dict() if self._process is not None else False,
+            "process": self._serialized_process(),
             "sandbox": (
                 self._sandbox_blueprint.to_config()
                 if self._sandbox_blueprint is not None
@@ -2821,7 +2832,7 @@ class EnvServer(Generic[EnvT]):
             ),
             "num_envs": self._serialized_num_envs(),
             "python": self._python,
-            "process": self._process.to_dict() if self._process is not None else False,
+            "process": self._serialized_process(),
             "sandbox": (
                 self._sandbox_blueprint.to_config()
                 if self._sandbox_blueprint is not None

@@ -614,7 +614,7 @@ _LocalWorkspaceSelfT = TypeVar("_LocalWorkspaceSelfT", bound="LocalWorkspaceSand
 
 
 class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
-    """Shared base for local host-workspace sandboxes (``venv``, ``nono``, ``bwrap``)."""
+    """Shared base for local host-workspace sandboxes (``local``, ``nono``, ``bwrap``)."""
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)

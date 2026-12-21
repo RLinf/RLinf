@@ -588,7 +588,9 @@ class ProcessEnv(Generic[EnvT]):
         """Respawn an offloaded child process and restore buffered state if present.
 
         Returns ``True`` if state was restored via ``load_state(bytes)``, ``False``
-        if the child started fresh or was already running.
+        if the child started fresh or was already running. When offloaded without
+        saved state (``keep_state=False`` or before the first ``reset()``), call
+        ``reset()`` explicitly before stepping.
         """
         if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
             if self._remote_capabilities.get("native_onload", False):

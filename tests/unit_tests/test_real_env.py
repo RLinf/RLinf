@@ -6032,11 +6032,15 @@ def test_maniskill_state_returns_none_before_reset_and_excludes_video_counter(
 ):
     module = _load_maniskill_env_module(monkeypatch)
     env = _make_maniskill_state_env(module)
+    orig_reset_tensor = torch.tensor([1.0, 2.0])
+    env.env.task_reset_states = {"obj_pose": orig_reset_tensor}
 
     state_buffer = env.get_state()
     assert state_buffer is not None
     state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
     assert "video_cnt" not in state
+    # get_state() must not mutate self.env.task_reset_states in place.
+    assert env.env.task_reset_states["obj_pose"] is orig_reset_tensor
 
     env.env._init_raw_obs = None
     assert env.get_state() is None

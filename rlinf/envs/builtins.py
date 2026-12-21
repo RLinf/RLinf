@@ -380,6 +380,7 @@ class BuiltinEnvCatalog:
         """Construct embodied training-config policies for built-in environments."""
         return {
             "maniskill": EnvConfigPolicy(validate=cls.configure_maniskill_env),
+            "maniskill_rlt": EnvConfigPolicy(supports_offload=False),
             "libero": EnvConfigPolicy(skip_intermediate_renders_default=False),
             "robotwin": EnvConfigPolicy(skip_intermediate_renders_default=True),
             "robodojo": EnvConfigPolicy(supports_offload=False),

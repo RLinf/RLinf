@@ -482,10 +482,10 @@ class ManiskillEnv(gym.Env):
             "cuda_rigid_dynamic_data": self.env.unwrapped.scene.px.cuda_rigid_dynamic_data.torch().cpu(),
         }
 
-        user_defined_task_reset_states = getattr(self.env, "task_reset_states", {})
-        for key, value in user_defined_task_reset_states.items():
-            if torch.is_tensor(value):
-                user_defined_task_reset_states[key] = value.cpu()
+        user_defined_task_reset_states = {
+            key: (value.cpu() if torch.is_tensor(value) else value)
+            for key, value in getattr(self.env, "task_reset_states", {}).items()
+        }
 
         user_defined_task_metric_states = getattr(self.env, "task_metric_states", {})
 
