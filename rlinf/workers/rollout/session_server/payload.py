@@ -82,7 +82,9 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Compact token ids sent to the engine for this turn.
+        input_ids: Compact token ids sent to the engine for this turn. When
+            ``prefix_len`` is set, holds only the delta tokens appended after
+            ``(prev_input_ids + prev_output_ids)[:prefix_len]``.
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.
@@ -111,9 +113,14 @@ class PayloadPart:
             turn, when available. Used on the read side to verify multimodal
             placeholder expansion parity.
         image_hashes: Ordered SHA-256 hex digests of images referenced by this
-            turn's prompt, else None.
+            turn's prompt (or only newly appended digests when ``prefix_len``
+            is set), else None.
         new_images: Raw image bytes first seen on this turn within the group,
             hoisted into :attr:`GroupPayload.image_blobs` by the collector.
+        prefix_len: When not None, number of leading tokens shared with the
+            previous trained turn's ``input_ids + output_ids``; read-side
+            assembly reconstructs this turn's full prompt from that prefix
+            plus ``input_ids`` in O(L) total storage.
     """
 
     group_id: int
@@ -135,6 +142,7 @@ class PayloadPart:
     prompt_tokens: Optional[int] = None
     image_hashes: Optional[list[str]] = None
     new_images: Optional[dict[str, bytes]] = None
+    prefix_len: Optional[int] = None
 
 
 @dataclass

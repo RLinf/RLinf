@@ -431,11 +431,23 @@ def process_single_image(
     finally:
         rgb.close()
 
+    if "pixel_values" not in features:
+        raise ValueError(
+            f"Image processor {type(image_processor).__name__!r} did not return "
+            f"'pixel_values'; got keys {sorted(features)}."
+        )
     pixel_values = features["pixel_values"]
     if not torch.is_tensor(pixel_values):
         pixel_values = torch.as_tensor(pixel_values)
     if dtype is not None and pixel_values.dtype != dtype:
         pixel_values = pixel_values.to(dtype)
+    if "image_grid_thw" not in features:
+        raise NotImplementedError(
+            f"process_single_image currently requires Qwen-VL style "
+            f"'image_grid_thw' output, which {type(image_processor).__name__!r} "
+            f"did not return (got keys {sorted(features)}). Non-grid vision "
+            "processors require a model-specific multimodal assembly adapter."
+        )
     image_grid_thw = features["image_grid_thw"]
     if not torch.is_tensor(image_grid_thw):
         image_grid_thw = torch.as_tensor(image_grid_thw, dtype=torch.long)

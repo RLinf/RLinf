@@ -34,7 +34,9 @@ def expand_segment_multimodal_inputs(
     pixel_dtype: Any = None,
     image_processor_device: Optional[str] = None,
     image_cache: Optional[MutableMapping] = None,
-    cache_max_items: int = 64,
+    cache_max_items: int = 1024,
+    segment_image_hashes: Optional[list[str]] = None,
+    last_prompt_len: Optional[int] = None,
 ) -> tuple[
     list[int],
     int,
@@ -61,21 +63,33 @@ def expand_segment_multimodal_inputs(
         image_processor_device: Device forwarded to the image processor.
         image_cache: Optional CPU LRU cache passed to :func:`process_single_image`.
         cache_max_items: Maximum entries retained in ``image_cache``.
+        segment_image_hashes: Optional full ordered image SHA-256 digests for
+            the segment when ``last_part`` stores delta ``image_hashes``.
+            Defaults to ``last_part.image_hashes``.
+        last_prompt_len: Optional compact prompt length of ``last_part`` when
+            ``last_part`` stores delta ``input_ids``. Defaults to
+            ``len(last_part.input_ids)``.
 
     Returns:
         Tuple ``(expanded_ids, expanded_prompt_len, expanded_mask,
-        expanded_logprobs, multi_modal_inputs)``. When ``last_part`` carries
+        expanded_logprobs, multi_modal_inputs)``. When the segment carries
         no images, returns the inputs unchanged with ``multi_modal_inputs=None``.
     """
-    if not last_part.image_hashes:
+    active_image_hashes = (
+        last_part.image_hashes if segment_image_hashes is None else segment_image_hashes
+    )
+    resolved_last_prompt_len = (
+        len(last_part.input_ids) if last_prompt_len is None else last_prompt_len
+    )
+    if not active_image_hashes:
         if (
             last_part.prompt_tokens is not None
             and last_part.prompt_tokens > 0
-            and len(last_part.input_ids) != last_part.prompt_tokens
+            and resolved_last_prompt_len != last_part.prompt_tokens
         ):
             raise ValueError(
                 f"Group {last_part.group_id} traj {last_part.traj_index} turn "
-                f"{last_part.turn_index}: prompt length {len(last_part.input_ids)} "
+                f"{last_part.turn_index}: prompt length {resolved_last_prompt_len} "
                 f"disagrees with engine prompt_tokens={last_part.prompt_tokens}."
             )
         return seq_ids, prompt_len, response_mask, rollout_logprobs, None
@@ -97,14 +111,14 @@ def expand_segment_multimodal_inputs(
     placeholder_positions = [
         idx for idx, tok in enumerate(seq_ids) if tok == image_token_id
     ]
-    if len(placeholder_positions) != len(last_part.image_hashes):
+    if len(placeholder_positions) != len(active_image_hashes):
         raise ValueError(
             f"Group {last_part.group_id} traj {last_part.traj_index} turn "
-            f"{last_part.turn_index}: expected {len(last_part.image_hashes)} "
+            f"{last_part.turn_index}: expected {len(active_image_hashes)} "
             f"image placeholder tokens (id={image_token_id}), found "
             f"{len(placeholder_positions)}."
         )
-    prompt_scope = len(last_part.input_ids)
+    prompt_scope = resolved_last_prompt_len
     for idx, pos in enumerate(placeholder_positions):
         if pos >= prompt_scope or (response_mask is not None and response_mask[pos]):
             raise ValueError(
@@ -122,7 +136,7 @@ def expand_segment_multimodal_inputs(
     pixel_list: list[torch.Tensor] = []
     grid_list: list[torch.Tensor] = []
     token_counts: list[int] = []
-    for index, img_hash in enumerate(last_part.image_hashes):
+    for index, img_hash in enumerate(active_image_hashes):
         blob = image_blobs.get(img_hash)
         if blob is None:
             raise ValueError(
@@ -186,7 +200,7 @@ def expand_segment_multimodal_inputs(
         if len(seq_ids) > resp_lo:
             expanded_logprobs.extend(rollout_logprobs[resp_lo - prompt_len :])
 
-    last_kept = len(seq_ids) - len(last_part.input_ids)
+    last_kept = len(seq_ids) - resolved_last_prompt_len
     expanded_last_prompt_len = len(expanded_ids) - last_kept
     if (
         last_part.prompt_tokens is not None

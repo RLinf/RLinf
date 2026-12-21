@@ -32,9 +32,21 @@ from dataclasses import dataclass
 from typing import Any, NamedTuple, Optional
 
 from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
+from rlinf.utils.logging import get_logger
 from rlinf.workers.rollout.session_server.media_store import (
     decode_base64_image,
     sniff_media_type,
+)
+
+logger = get_logger()
+
+_TEMPLATE_IMAGE_BLOCK_CANDIDATES: tuple[dict[str, Any], ...] = (
+    {"type": "image"},
+    {"type": "image_url", "image_url": {"url": ""}},
+)
+_TEMPLATE_VIDEO_BLOCK_CANDIDATES: tuple[dict[str, Any], ...] = (
+    {"type": "video"},
+    {"type": "video_url", "video_url": {"url": ""}},
 )
 
 
@@ -124,49 +136,198 @@ class ChatCompletions:
         self._tokenizer = agentic_tokenizer
         self._model_name = model_name
         (
-            self._vision_start_id,
+            self._template_image_block,
+            self._image_placeholder_span,
             self._image_pad_id,
-            self._vision_end_id,
+            self._image_placeholder_pad_offset,
             self._forbidden_literal_visual_ids,
-        ) = self._resolve_visual_markers()
+        ) = self._probe_visual_template()
 
-    def _resolve_visual_markers(
+    @staticmethod
+    def _is_valid_token_id(value: Any, unk_id: Optional[int]) -> bool:
+        return (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+            and (unk_id is None or value != unk_id)
+        )
+
+    @staticmethod
+    def _is_special_token_id(tokenizer: Any, token_id: int) -> bool:
+        """Return True when ``token_id`` is a special / added tokenizer token."""
+        added = getattr(tokenizer, "added_tokens_decoder", None)
+        all_special = getattr(tokenizer, "all_special_ids", None)
+        if isinstance(added, dict) or isinstance(
+            all_special, (list, tuple, set, frozenset)
+        ):
+            if isinstance(added, dict) and token_id in added:
+                return True
+            if (
+                isinstance(all_special, (list, tuple, set, frozenset))
+                and token_id in all_special
+            ):
+                return True
+            return False
+        decode_fn = getattr(tokenizer, "decode", None)
+        if callable(decode_fn):
+            try:
+                return decode_fn([token_id], skip_special_tokens=True) == ""
+            except Exception:
+                return False
+        return False
+
+    @staticmethod
+    def _diff_inserted_tokens(
+        before: list[int], after: list[int]
+    ) -> Optional[list[int]]:
+        """Return the contiguous token slice inserted into ``before`` to form ``after``."""
+        prefix = 0
+        limit = min(len(before), len(after))
+        while prefix < limit and before[prefix] == after[prefix]:
+            prefix += 1
+        suffix = 0
+        max_suffix = limit - prefix
+        while suffix < max_suffix and before[-1 - suffix] == after[-1 - suffix]:
+            suffix += 1
+        if prefix + suffix != len(before):
+            return None
+        return after[prefix : len(after) - suffix]
+
+    def _probe_media_span(
         self,
-    ) -> tuple[Optional[int], Optional[int], Optional[int], frozenset[int]]:
-        """Resolve vision placeholder token IDs when present in the vocab."""
+        candidates: tuple[dict[str, Any], ...],
+    ) -> tuple[Optional[dict[str, Any]], tuple[int, ...]]:
+        """Probe which media content block the chat template recognizes and its token span.
+
+        Compares 1-item, 2-item, and 3-item prompts (rather than 0 vs 1) so BPE
+        merges between the role prefix and text content in a 0-item prompt
+        cannot obscure the inserted media placeholder tokens.
+        """
+        tokenizer = self._tokenizer.tokenizer
+        for block in candidates:
+            try:
+                counts: list[list[int]] = []
+                for repeat in (1, 2, 3):
+                    counts.append(
+                        list(
+                            self._tokenizer.apply_chat_template(
+                                [
+                                    {
+                                        "role": "user",
+                                        "content": [
+                                            *([block] * repeat),
+                                            {"type": "text", "text": "x"},
+                                        ],
+                                    }
+                                ],
+                                add_generation_prompt=False,
+                                tokenize=True,
+                                return_dict=False,
+                            )
+                        )
+                    )
+            except Exception:
+                continue
+            one_ids, two_ids, three_ids = counts
+            span1 = self._diff_inserted_tokens(one_ids, two_ids)
+            span2 = self._diff_inserted_tokens(two_ids, three_ids)
+            if not span1 or not span2:
+                continue
+            # Longest common suffix isolates the invariant placeholder tokens
+            # even when templates prepend numbered labels (e.g. "Picture 2: ").
+            common_rev: list[int] = []
+            for tok_a, tok_b in zip(reversed(span1), reversed(span2)):
+                if tok_a != tok_b:
+                    break
+                common_rev.append(tok_a)
+            common = list(reversed(common_rev))
+            special_indices = [
+                idx
+                for idx, tid in enumerate(common)
+                if self._is_special_token_id(tokenizer, tid)
+            ]
+            if not special_indices:
+                continue
+            if special_indices != list(
+                range(special_indices[0], special_indices[-1] + 1)
+            ):
+                continue
+            span = tuple(common[special_indices[0] : special_indices[-1] + 1])
+            return block, span
+        return None, ()
+
+    def _select_image_pad_id(self, span: tuple[int, ...]) -> tuple[Optional[int], int]:
+        """Select the single image placeholder token ID and its offset within ``span``."""
+        if not span:
+            return None, 0
         tokenizer = self._tokenizer.tokenizer
         unk_id = getattr(tokenizer, "unk_token_id", None)
-        markers = ("<|vision_start|>", "<|image_pad|>", "<|vision_end|>")
-        resolved: list[Optional[int]] = []
-        for token_str in markers:
-            token_id = tokenizer.convert_tokens_to_ids(token_str)
-            if (
-                isinstance(token_id, int)
-                and not isinstance(token_id, bool)
-                and token_id >= 0
-                and (unk_id is None or token_id != unk_id)
-            ):
-                resolved.append(token_id)
-            else:
-                resolved.append(None)
-        if any(token_id is None for token_id in resolved) or len(set(resolved)) != 3:
-            return None, None, None, frozenset()
-        vision_start_id, image_pad_id, vision_end_id = resolved
-        forbidden = {vision_start_id, image_pad_id}
-        video_pad_id = tokenizer.convert_tokens_to_ids("<|video_pad|>")
+        explicit_id = getattr(tokenizer, "image_token_id", None)
+        if self._is_valid_token_id(explicit_id, unk_id) and explicit_id in span:
+            return explicit_id, span.index(explicit_id)
+        image_token_str = getattr(tokenizer, "image_token", None)
+        convert_fn = getattr(tokenizer, "convert_tokens_to_ids", None)
         if (
-            isinstance(video_pad_id, int)
-            and not isinstance(video_pad_id, bool)
-            and video_pad_id >= 0
-            and (unk_id is None or video_pad_id != unk_id)
+            isinstance(image_token_str, str)
+            and image_token_str
+            and callable(convert_fn)
         ):
-            forbidden.add(video_pad_id)
-        return vision_start_id, image_pad_id, vision_end_id, frozenset(forbidden)
+            converted = convert_fn(image_token_str)
+            if self._is_valid_token_id(converted, unk_id) and converted in span:
+                return converted, span.index(converted)
+        if len(span) == 1:
+            return span[0], 0
+        if len(span) == 3:
+            return span[1], 1
+        mid = len(span) // 2
+        return span[mid], mid
+
+    def _probe_visual_template(
+        self,
+    ) -> tuple[dict[str, Any], tuple[int, ...], Optional[int], int, frozenset[int]]:
+        """Dynamically discover the chat template's image block and visual special tokens."""
+        tokenizer = self._tokenizer.tokenizer
+        unk_id = getattr(tokenizer, "unk_token_id", None)
+        forbidden: set[int] = set()
+        for attr in (
+            "vision_start_token_id",
+            "vision_end_token_id",
+            "image_token_id",
+            "video_token_id",
+        ):
+            tid = getattr(tokenizer, attr, None)
+            if self._is_valid_token_id(tid, unk_id):
+                forbidden.add(tid)
+
+        image_block, image_span = self._probe_media_span(
+            _TEMPLATE_IMAGE_BLOCK_CANDIDATES
+        )
+        _, video_span = self._probe_media_span(_TEMPLATE_VIDEO_BLOCK_CANDIDATES)
+        forbidden.update(image_span)
+        forbidden.update(video_span)
+        image_pad_id, pad_offset = self._select_image_pad_id(image_span)
+        chosen_block = (
+            dict(image_block)
+            if image_block is not None
+            else dict(_TEMPLATE_IMAGE_BLOCK_CANDIDATES[0])
+        )
+        return (
+            chosen_block,
+            image_span,
+            image_pad_id,
+            pad_offset,
+            frozenset(forbidden),
+        )
 
     @property
     def image_placeholder_id(self) -> Optional[int]:
-        """Single image placeholder token ID when present in the vocab."""
+        """Single image placeholder token ID discovered from the chat template."""
         return self._image_pad_id
+
+    @property
+    def visual_special_token_ids(self) -> frozenset[int]:
+        """Visual special token IDs discovered from the chat template and tokenizer."""
+        return self._forbidden_literal_visual_ids
 
     def default_stop_token_ids(self) -> list[int]:
         """Return end-of-turn stop token IDs for tokenizer-less serving."""
@@ -292,18 +453,13 @@ class ChatCompletions:
         token_ids: list[int],
         expected_images: int,
     ) -> None:
-        """Verify rendered tokens carry one compact ``<|image_pad|>`` per image."""
+        """Verify rendered tokens carry one compact image placeholder span per image."""
         if expected_images == 0:
             return
-        if (
-            self._vision_start_id is None
-            or self._image_pad_id is None
-            or self._vision_end_id is None
-        ):
+        if not self._image_placeholder_span or self._image_pad_id is None:
             raise ValueError(
                 "Multimodal /v1/chat/completions requests require a vision-language "
-                "tokenizer with distinct vision marker tokens "
-                "(<|vision_start|>, <|image_pad|>, <|vision_end|>)."
+                "tokenizer whose chat template emits image placeholder token(s)."
             )
         placeholder_positions = [
             index
@@ -315,17 +471,18 @@ class ChatCompletions:
                 f"Chat template emitted {len(placeholder_positions)} image "
                 f"placeholder(s), but messages carry {expected_images} image(s)."
             )
-        for pos in placeholder_positions:
-            if (
-                pos == 0
-                or pos + 1 >= len(token_ids)
-                or token_ids[pos - 1] != self._vision_start_id
-                or token_ids[pos + 1] != self._vision_end_id
-            ):
-                raise ValueError(
-                    f"Image placeholder at token index {pos} is not bracketed by "
-                    "<|vision_start|> and <|vision_end|>."
-                )
+        span = list(self._image_placeholder_span)
+        span_len = len(span)
+        if span_len > 1:
+            pad_offset = self._image_placeholder_pad_offset
+            for pos in placeholder_positions:
+                start = pos - pad_offset
+                end = start + span_len
+                if start < 0 or end > len(token_ids) or token_ids[start:end] != span:
+                    raise ValueError(
+                        f"Image placeholder at token index {pos} does not match "
+                        f"expected template placeholder span {span}."
+                    )
 
     def render(
         self,
@@ -363,11 +520,10 @@ class ChatCompletions:
             blobs_by_hash,
             media_types_by_hash,
             per_message_image_hashes,
-        ) = _extract_and_normalize_messages(messages)
-        has_images = bool(all_image_hashes) or (
-            conversation is not None and bool(conversation.image_hashes)
+        ) = _extract_and_normalize_messages(
+            messages, template_image_block=self._template_image_block
         )
-        if has_images and self._forbidden_literal_visual_ids:
+        if self._forbidden_literal_visual_ids:
             self._reject_literal_visual_tokens_in_messages(canonical_messages)
 
         stored = conversation.messages if conversation is not None else []
@@ -430,12 +586,17 @@ class ChatCompletions:
                     )
                     combined_hashes = stored_image_hashes + suffix_image_hashes
                     self._validate_image_placeholders(input_ids, len(combined_hashes))
-                except ValueError:
-                    # A chat template that rewrites earlier messages on this
-                    # suffix (for example Qwen3.5 stripping thinking on a new
-                    # non-tool user query) falls back cleanly to a full render.
+                except ValueError as exc:
+                    # A chat template that cannot render this suffix
+                    # incrementally falls back to a full render; log loudly so
+                    # unexpected TITO breaks are never silent.
                     if suffix_image_hashes and self._image_pad_id is None:
                         raise
+                    logger.warning(
+                        "Incremental chat template render fell back to full "
+                        "render (%s); prefix continuity is broken for this turn.",
+                        exc,
+                    )
                 else:
                     combined_bytes = (
                         [blobs_by_hash[image_hash] for image_hash in combined_hashes]
@@ -767,6 +928,8 @@ def _extract_image_raw_value(part: dict) -> tuple[bool, Any]:
 
 def _extract_and_normalize_messages(
     messages: list[dict],
+    *,
+    template_image_block: Optional[dict[str, Any]] = None,
 ) -> tuple[
     list[dict],
     list[dict],
@@ -786,6 +949,11 @@ def _extract_and_normalize_messages(
         tool-call arguments and lightweight image markers suitable for
         HuggingFace chat templates.
     """
+    image_block_template = (
+        template_image_block
+        if template_image_block is not None
+        else _TEMPLATE_IMAGE_BLOCK_CANDIDATES[0]
+    )
     canonical_messages: list[dict] = []
     template_messages: list[dict] = []
     all_image_hashes: list[str] = []
@@ -813,12 +981,7 @@ def _extract_and_normalize_messages(
                     msg_hashes.append(digest)
                     all_image_hashes.append(digest)
                     canonical_parts.append({"type": "image_hash", "sha256": digest})
-                    template_parts.append(
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": ""},
-                        }
-                    )
+                    template_parts.append(dict(image_block_template))
                 elif part.get("type") == "text" or "text" in part:
                     text_part = {"type": "text", "text": str(part.get("text") or "")}
                     canonical_parts.append(text_part)

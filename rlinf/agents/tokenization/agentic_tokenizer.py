@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import uuid
 from enum import Enum
 from typing import Any
 
@@ -132,10 +133,15 @@ class AgenticTokenizer:
         """Chat-template render of tool_messages plus the next assistant
         generation prompt, as the token-id diff against a dummy context.
 
-        Generic across models whose template renders appended messages as a
-        pure suffix; a model whose template re-renders earlier messages must
-        override this in its subclass. Goes through self.apply_chat_template
-        so the class's registered chat_template_kwargs apply.
+        Tries a direct token-id prefix diff first (exact BPE boundaries when
+        the template renders appended messages as a pure suffix). When a
+        template re-renders earlier messages on appended turns (for example
+        Qwen3 / Qwen3.5 stripping an earlier ``<think>`` block once a new
+        ``role: "user"`` message arrives), falls back to a model-agnostic
+        sentinel probe that discovers the template's exact assistant turn
+        closer and slices the appended turn suffix dynamically. Goes through
+        ``self.apply_chat_template`` so the configured
+        ``chat_template_kwargs`` apply.
         """
         # Include a dummy user query before the dummy assistant message so
         # templates that locate the last non-tool user query (e.g. Qwen3.5)
@@ -154,14 +160,68 @@ class AgenticTokenizer:
             tokenize=True,
             return_dict=False,
         )
-        if list(with_tool_ids[: len(without_tool_ids)]) != list(without_tool_ids):
-            raise ValueError(
-                f"{type(self).__name__}: the chat template re-renders earlier "
-                "messages when tool messages are appended, so the incremental "
-                "diff is not a clean suffix. Override render_incremental in the "
-                "model's subclass."
+        if list(with_tool_ids[: len(without_tool_ids)]) == list(without_tool_ids):
+            return list(with_tool_ids[len(without_tool_ids) :])
+
+        sentinel_ids = self._render_incremental_by_sentinel(tool_messages)
+        if sentinel_ids is not None:
+            return sentinel_ids
+
+        raise ValueError(
+            f"{type(self).__name__}: the chat template re-renders earlier "
+            "messages when tool messages are appended, so the incremental "
+            "diff is not a clean suffix. Override render_incremental in the "
+            "model's subclass."
+        )
+
+    def _render_incremental_by_sentinel(
+        self, tool_messages: list[dict]
+    ) -> list[int] | None:
+        """Dynamically slice appended messages after the template's turn closer.
+
+        Places a collision-free sentinel inside the dummy assistant message,
+        renders ``base`` (``tokenize=False``) to discover the exact turn closer
+        emitted after assistant content, then renders ``[*base, *tool_messages]``
+        and slices everything following ``marker + turn_closer``. Returns
+        ``None`` if the tokenizer does not support ``tokenize=False`` text
+        rendering or if the template alters the closer boundary itself.
+        """
+        marker = f"__rlinf_inc_anchor_{uuid.uuid4().hex}__"
+        sentinel_base = [
+            {"role": "system", "content": "dummy"},
+            {"role": "user", "content": "dummy"},
+            {"role": "assistant", "content": marker},
+        ]
+        try:
+            base_text = self.apply_chat_template(
+                sentinel_base,
+                add_generation_prompt=False,
+                tokenize=False,
             )
-        return list(with_tool_ids[len(without_tool_ids) :])
+            extended_text = self.apply_chat_template(
+                [*sentinel_base, *tool_messages],
+                add_generation_prompt=True,
+                tokenize=False,
+            )
+        except Exception:
+            return None
+        if not isinstance(base_text, str) or not isinstance(extended_text, str):
+            return None
+        if base_text.count(marker) != 1 or extended_text.count(marker) != 1:
+            return None
+        base_pos = base_text.find(marker)
+        turn_closer = base_text[base_pos + len(marker) :]
+        ext_pos = extended_text.find(marker)
+        after_marker = extended_text[ext_pos + len(marker) :]
+        if not after_marker.startswith(turn_closer):
+            return None
+        suffix_text = after_marker[len(turn_closer) :]
+        if not suffix_text:
+            return None
+        encode_fn = getattr(self.tokenizer, "encode", None)
+        if not callable(encode_fn):
+            return None
+        return list(encode_fn(suffix_text, add_special_tokens=False))
 
     def stop_token_ids(self) -> list[int]:
         """Explicit end-of-turn stop token IDs for tokenizer-less serving.

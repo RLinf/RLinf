@@ -2197,6 +2197,7 @@ def _multi_turn_actor(dynamic):
 
     actor = object.__new__(MAFSDPActor)
     actor._payload_channels = None
+    actor._mm_image_cache = {}
     actor.torch_platform = torch.cpu
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -8664,11 +8665,21 @@ def test_ma_fsdp_forward_batch_multimodal_none_rows_and_mm_token_type_ids(dynami
     orig_model = actor.model
 
     class _CapturingModel(nn.Module):
-        def forward(self, input_ids, position_ids, attention_mask=None, **kwargs):
+        def forward(
+            self,
+            input_ids,
+            position_ids,
+            attention_mask=None,
+            mm_token_type_ids=None,
+            **kwargs,
+        ):
+            captured = dict(kwargs)
+            if mm_token_type_ids is not None:
+                captured["mm_token_type_ids"] = mm_token_type_ids
             captured_kwargs.append(
                 {
                     "input_ids_shape": tuple(input_ids.shape),
-                    "kwargs": dict(kwargs),
+                    "kwargs": captured,
                 }
             )
             return orig_model(
@@ -9258,6 +9269,29 @@ def test_ma_fsdp_multimodal_transformers_4x_without_mm_token_type_ids(dynamic):
         assert torch.equal(pos[1:, 0, : len(img_ids)][1], torch.arange(5) + 10)
     else:
         assert forward_calls[-1]["position_ids"] is None
+
+    # 1b. Read-side assembled rows carrying mm_token_type_ids (for example from
+    # expand_segment_multimodal_inputs) drop mm_token_type_ids before calling a
+    # Transformers 4.x model that does not accept it.
+    batch_with_mm_types = {
+        "input_ids": [img_ids, txt_ids],
+        "position_ids": [
+            torch.arange(img_ids.numel(), dtype=torch.long),
+            torch.arange(txt_ids.numel(), dtype=torch.long),
+        ],
+        "multi_modal_inputs": [
+            {
+                "pixel_values": torch.zeros((4, 96)),
+                "image_grid_thw": torch.tensor([[1, 2, 2]], dtype=torch.long),
+                "mm_token_type_ids": torch.tensor([0, 0, 1, 0, 0], dtype=torch.long),
+            },
+            None,
+        ],
+    }
+    with torch.no_grad():
+        out_with_types = actor.forward_batch(batch_with_mm_types)
+    assert [len(row) for row in out_with_types] == [len(img_ids), len(txt_ids)]
+    assert forward_calls[-1]["pixel_values"].shape == (4, 96)
 
     # 2. Dummy visual row omits mm_token_type_ids and includes vision_start_token_id.
     actor._dummy_visual_modalities = lambda *args, **kwargs: ("image",)

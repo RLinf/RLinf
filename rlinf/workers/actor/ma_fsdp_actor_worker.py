@@ -243,7 +243,7 @@ class MAFSDPActor(FSDPActor):
             return {}
 
         collated = collate_vision_tensors(mm_list, device)
-        if any(
+        if self._accepts_mm_token_type_ids() and any(
             inputs is not None and "mm_token_type_ids" in inputs for inputs in mm_list
         ):
             type_rows: list[torch.Tensor] = []

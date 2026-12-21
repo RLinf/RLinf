@@ -40,8 +40,8 @@ Enable the Session Server, select the model family in ``agentloop.agentic_tokeni
 
 - Responses use OpenAI's ``chat.completion`` format, parsing reasoning into ``reasoning_content`` (for models with reasoning markers such as Qwen3 and GLM-4.7) and tool calls into ``tool_calls``.
 - Set ``agentic_tokenizer: default`` for other models to render messages without tool-call parsing. Leaving ``agentloop.agentic_tokenizer`` unset causes chat requests to return HTTP 500.
-- Multimodal chat agents can send base64 ``data:`` URLs in ``image_url`` user message parts (using ``<|vision_start|><|image_pad|><|vision_end|>`` markers in the chat template). Under the default ``session_server.merge_continuous_turns: "auto"``, consecutive turns merge into one training sequence; rewriting or dropping earlier messages starts a separate sequence.
-- For vision-language families beyond Qwen-VL, register a ``(preprocessor_cfg: dict) -> Callable[[bytes], int]`` builder with ``rlinf.utils.multimodal.register_image_token_estimator`` (or through ``RLINF_EXT_MODULE``) to enable pre-flight visual length checks.
+- Multimodal chat agents can send base64 ``data:`` URLs in ``image_url`` user message parts. The session server discovers the chat template's image placeholder tokens dynamically (for example ``<|vision_start|><|image_pad|><|vision_end|>`` on Qwen-VL); read-side multimodal assembly supports Qwen-VL ``image_grid_thw`` processors. Under the default ``session_server.merge_continuous_turns: "auto"``, consecutive turns merge into one training sequence; rewriting or dropping earlier messages starts a separate sequence.
+- To enable pre-flight visual length checks for additional ``image_grid_thw`` processor variants or custom multimodal adapters, register a ``(preprocessor_cfg: dict) -> Callable[[bytes], int]`` builder with ``rlinf.utils.multimodal.register_image_token_estimator`` (or through ``RLINF_EXT_MODULE``).
 
 2. Drive a Session with AsyncOpenAI
 -----------------------------------
@@ -161,4 +161,4 @@ Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <
       * - ``image_url``
         - ``http`` / ``https`` URLs (use base64 ``data:`` URLs)
       * - ``messages``
-        - Literal visual special tokens in a multimodal conversation
+        - Literal visual special tokens on a vision-language checkpoint

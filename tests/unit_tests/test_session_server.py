@@ -7441,11 +7441,24 @@ class TestMultimodalSessionServer:
             assert calls[1][1]["sampling_params"]["no_stop_trim"] is True
             assert calls[1][1]["sampling_params"]["skip_special_tokens"] is False
 
-            # Payload parts store unified image_hashes + group-deduped new_images.
+            # Payload parts store delta input_ids/image_hashes on continuous
+            # turns + group-deduped new_images, keeping storage O(L).
+            assert emitted_parts[0].prefix_len is None
+            assert emitted_parts[0].input_ids == ids0
             assert emitted_parts[0].image_hashes == [dig_a, dig_b]
             assert emitted_parts[0].new_images == {dig_a: _MM_PNG_A, dig_b: _MM_PNG_B}
-            assert emitted_parts[1].image_hashes == [dig_a, dig_b, dig_c]
+            assert emitted_parts[1].prefix_len == len(ids0) + 1
+            assert emitted_parts[1].input_ids == ids1
+            assert emitted_parts[1].image_hashes == [dig_c]
             assert emitted_parts[1].new_images == {dig_c: _MM_PNG_C}
+            # Session history keeps only lightweight /media/<sha256> URLs, not
+            # raw image bytes (which live deduplicated in SessionMediaStore).
+            hist_bytes, media_bytes = entry.multimodal_storage_bytes()
+            expected_url_bytes = sum(
+                len(f"http://127.0.0.1:8030/media/{d}") for d in (dig_a, dig_b, dig_c)
+            )
+            assert hist_bytes == expected_url_bytes
+            assert media_bytes == len(_MM_PNG_A) + len(_MM_PNG_B) + len(_MM_PNG_C)
 
             closed = await entry.close_session(
                 sid, {"kept_lens": {0: 1, 1: 1}, "is_end": {0: False, 1: True}}
@@ -7537,16 +7550,18 @@ class TestMultimodalSessionServer:
                 await entry.generate(sid, {"input_ids": [7, 8], "image_data": [b64_a]})
             ).status_code == 400
 
-            # Unified PayloadPart stores full compact prompt input_ids + deduped images.
+            # Unified PayloadPart stores O(L) delta input_ids/image_hashes on
+            # continuous turns + group-deduped new_images.
+            assert [p.prefix_len for p in emitted_parts] == [None, 5, 9]
             assert [p.input_ids for p in emitted_parts] == [
                 [1, 2, 3],
-                [1, 2, 3, 901, 911, 4, 5],
-                [1, 2, 3, 901, 911, 4, 5, 902, 912],
+                [4, 5],
+                [],
             ]
             assert [p.image_hashes for p in emitted_parts] == [
                 [dig_a],
-                [dig_a, dig_b],
-                [dig_a, dig_b],
+                [dig_b],
+                None,
             ]
             assert [p.new_images for p in emitted_parts] == [
                 {dig_a: _MM_PNG_A},
@@ -7839,10 +7854,13 @@ class TestMultimodalSessionServer:
                 await entry.generate(await open_session(2), image)
             ).status_code == 200
             assert parts[-1].output_ids == [11]
-            # A plain token-ID request has no image features to overwrite.
+            # On a VLM checkpoint, even a text-only token-ID request voids its
+            # group when generating a visual placeholder token (77), so stray
+            # visual tokens can never reach downstream VLM forward().
             router.token = 77
             text = await entry.generate(await open_session(3), {"input_ids": [1]})
-            assert text.status_code == 200
+            assert text.status_code == 410
+            assert "77" in text.content["error"]
 
         asyncio.run(run())
 
@@ -9104,8 +9122,8 @@ class TestMultimodalChatAndSegmentFolding:
                 tools=None,
             )
 
-        # Text-only follow-up in a multimodal conversation rejects literal visual tokens,
-        # while pure text-only conversations allow them.
+        # On a VLM tokenizer, even text-only conversations reject literal visual
+        # special tokens so stray markers can never reach downstream VLM forward().
         prior_mm_conv = ChatConversation(
             messages=[{"role": "user", "content": "prev"}],
             tools=None,
@@ -9119,15 +9137,13 @@ class TestMultimodalChatAndSegmentFolding:
                 [{"role": "user", "content": "text-only <|image_pad|> spoof"}],
                 tools=None,
             )
-        assert (
+        with pytest.raises(ValueError, match="Literal visual special token"):
             chat.render(
                 None,
                 [],
                 [{"role": "user", "content": "literal <|image_pad|> in text-only run"}],
                 tools=None,
-            ).image_hashes
-            is None
-        )
+            )
 
         with pytest.raises(ValueError, match="http/https URLs are not supported"):
             chat.render(
@@ -9158,6 +9174,15 @@ class TestMultimodalChatAndSegmentFolding:
 
         text_only_chat = ChatCompletions(
             AgenticTokenizer(_TextOnlyTokenizer()), "text-only"
+        )
+        assert (
+            text_only_chat.render(
+                None,
+                [],
+                [{"role": "user", "content": "literal <|image_pad|> in text-only run"}],
+                tools=None,
+            ).image_hashes
+            is None
         )
         with pytest.raises(ValueError, match="vision-language tokenizer"):
             text_only_chat.render(
@@ -10638,14 +10663,13 @@ class TestMultimodalChatAndSegmentFolding:
 
         asyncio.run(_run_inc_abort())
 
-    def test_late_image_turn_voids_earlier_visual_output_and_strips_empty_image_data(
+    def test_text_only_turn_on_vlm_voids_generated_visual_token_and_strips_empty_image_data(
         self, tmp_path
     ):
         from rlinf.data.schema.reasoning_results import DiscardedGroup
 
         _, proc = self._make_vision_chat()
         tok = proc.tokenizer
-        img = self._make_png(32, 32, (2, 3, 4))
         model_dir = tmp_path / "late_img_vlm"
         model_dir.mkdir()
         (model_dir / "config.json").write_text(
@@ -10690,8 +10714,9 @@ class TestMultimodalChatAndSegmentFolding:
                     {"group_id": 77, "traj_index": 0, "group_size": 1, "task_name": "t"}
                 )
             ).content["session_id"]
-            # Turn 0 is text-only with empty image_data=[] (must strip image_data key)
-            # and emits stray visual token 11 without voiding a text-only group.
+            # On a VLM checkpoint, even a text-only turn with empty image_data=[]
+            # strips image_data before forwarding AND voids immediately with HTTP 410
+            # when the engine generates a stray visual special token.
             r0 = await entry.generate(
                 sid,
                 {
@@ -10700,23 +10725,617 @@ class TestMultimodalChatAndSegmentFolding:
                     "sampling_params": {"max_new_tokens": 4},
                 },
             )
-            assert r0.status_code == 200
+            assert r0.status_code == 410
             assert "image_data" not in forwarded_bodies[0]
-
-            # Turn 1 introduces an image -> group turns multimodal and voids immediately
-            # with HTTP 410 without forwarding Turn 1.
-            r1 = await entry.generate(
-                sid,
-                {
-                    "input_ids": [1, 20, 21, 11, tok.eos_token_id, 10, 11, 12],
-                    "image_data": [img],
-                    "sampling_params": {"max_new_tokens": 4},
-                },
-            )
-            assert r1.status_code == 410
-            assert len(forwarded_bodies) == 1
             assert any(
                 isinstance(r, DiscardedGroup) and r.group_id == 77 for r in reports
             )
 
+            # On a text-only checkpoint (no visual placeholder IDs), token 11 is
+            # an ordinary vocabulary token and is not voided.
+            txt_reports: list[Any] = []
+            txt_entry, _ = TestMultimodalSessionServer._make_entry(
+                router_client=_Backend(),
+                detokenize=False,
+                model=None,
+                reports=txt_reports,
+            )
+            sid_txt = (
+                await txt_entry.create_session(
+                    {"group_id": 78, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            r_txt = await txt_entry.generate(
+                sid_txt,
+                {
+                    "input_ids": [1, 20, 21],
+                    "sampling_params": {"max_new_tokens": 4},
+                },
+            )
+            assert r_txt.status_code == 200
+            assert not txt_reports
+
         asyncio.run(_run())
+
+    def test_dynamic_chat_template_probe_and_rewriting_tito_and_non_qwen_guards(
+        self, caplog
+    ):
+        import inspect
+        import logging
+        import re
+
+        from rlinf.agents.tokenization.agentic_tokenizer import (
+            AgenticTokenizer,
+            Qwen35AgenticTokenizer,
+        )
+        from rlinf.utils.multimodal import process_single_image
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCompletions,
+        )
+        from rlinf.workers.rollout.session_server.multimodal_assembly import (
+            expand_segment_multimodal_inputs,
+        )
+
+        # 1. Default LRU cache size matches process_single_image (1024).
+        sig = inspect.signature(expand_segment_multimodal_inputs)
+        assert sig.parameters["cache_max_items"].default == 1024
+
+        # 2. Non-Qwen image processor without image_grid_thw raises NotImplementedError.
+        img_png = self._make_png(64, 64, (11, 22, 33))
+
+        class _FlatImageProcessor:
+            def __call__(self, images, return_tensors="pt"):
+                del images, return_tensors
+                return {"pixel_values": torch.zeros((1, 3, 64, 64))}
+
+        with pytest.raises(NotImplementedError, match="_FlatImageProcessor"):
+            process_single_image(img_png, _FlatImageProcessor())
+
+        # 3. Dynamic template probe discovers non-Qwen single-token <image> VLM
+        #    whose template only accepts {"type": "image"} (not "image_url").
+        class _SingleTokenVLMTokenizer:
+            def __init__(self) -> None:
+                self._s2i = {"<image>": 50, "<bos>": 1, "<eos>": 2}
+                self._i2s = {v: k for k, v in self._s2i.items()}
+                self._next = 100
+                self.unk_token_id = 0
+                self.eos_token_id = 2
+                self.all_special_ids = [1, 2, 50]
+
+            def convert_tokens_to_ids(self, tok):
+                return self._s2i.get(tok, self.unk_token_id)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                ids: list[int] = []
+                for seg in re.split(r"(<image>|<bos>|<eos>)", text):
+                    if not seg:
+                        continue
+                    if seg in self._s2i:
+                        ids.append(self._s2i[seg])
+                    else:
+                        for piece in re.findall(r"\S+| +", seg):
+                            if piece not in self._s2i:
+                                self._s2i[piece] = self._next
+                                self._i2s[self._next] = piece
+                                self._next += 1
+                            ids.append(self._s2i[piece])
+                return ids
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                return "".join(
+                    self._i2s.get(i, "")
+                    for i in ids
+                    if not (skip_special_tokens and i in self.all_special_ids)
+                )
+
+            def apply_chat_template(
+                self,
+                messages: list[dict],
+                *,
+                add_generation_prompt: bool = False,
+                tokenize: bool = True,
+                return_dict: bool = False,
+                **_kwargs,
+            ):
+                del return_dict
+                chunks = ["<bos>"]
+                for m in messages:
+                    c = m.get("content", "")
+                    if isinstance(c, list):
+                        body = "".join(
+                            "<image>"
+                            if item.get("type") == "image"
+                            else str(item.get("text", ""))
+                            for item in c
+                        )
+                    else:
+                        body = str(c)
+                    chunks.append(f"{m['role']}:{body}<eos>")
+                if add_generation_prompt:
+                    chunks.append("assistant:")
+                text = "".join(chunks)
+                return self.encode(text) if tokenize else text
+
+        single_tok = _SingleTokenVLMTokenizer()
+        single_chat = ChatCompletions(AgenticTokenizer(single_tok), "single-vlm")
+        assert single_chat.image_placeholder_id == 50
+        assert single_chat.visual_special_token_ids == frozenset({50})
+        rendered = single_chat.render(
+            None,
+            [],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": self._png_data_url(img_png)},
+                        },
+                        {"type": "text", "text": "describe"},
+                    ],
+                }
+            ],
+            tools=None,
+        )
+        assert rendered.input_ids.count(50) == 1
+        with pytest.raises(ValueError, match="Literal visual special token"):
+            single_chat.render(
+                None,
+                [],
+                [{"role": "user", "content": "spoof <image> text"}],
+                tools=None,
+            )
+
+        # 4. Qwen3.5-style template (strips <think> before last_query_index +
+        #    supports add_vision_id=True) keeps multimodal user-turn TITO intact
+        #    with clear_thinking=False and re-renders when clear_thinking=True.
+        class _Qwen35RewritingTokenizer:
+            def __init__(self) -> None:
+                self._s2i = {
+                    "<|im_start|>": 1,
+                    "<|im_end|>": 2,
+                    "<|vision_start|>": 10,
+                    "<|image_pad|>": 11,
+                    "<|vision_end|>": 12,
+                    "<think>": 13,
+                    "</think>": 14,
+                    "\n": 15,
+                }
+                self._i2s = {v: k for k, v in self._s2i.items()}
+                self._next = 100
+                self.unk_token_id = 0
+                self.eos_token_id = 2
+                self.all_special_ids = [1, 2, 10, 11, 12, 13, 14]
+                self._re = re.compile(
+                    "(" + "|".join(re.escape(k) for k in self._s2i) + ")"
+                )
+
+            def convert_tokens_to_ids(self, tok):
+                return self._s2i.get(tok, self.unk_token_id)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                ids: list[int] = []
+                for seg in self._re.split(text):
+                    if not seg:
+                        continue
+                    if seg in self._s2i:
+                        ids.append(self._s2i[seg])
+                    else:
+                        for piece in re.findall(r"\S+| +", seg):
+                            if piece not in self._s2i:
+                                self._s2i[piece] = self._next
+                                self._i2s[self._next] = piece
+                                self._next += 1
+                            ids.append(self._s2i[piece])
+                return ids
+
+            def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+                return "".join(
+                    self._i2s.get(i, "")
+                    for i in ids
+                    if not (skip_special_tokens and i in self.all_special_ids)
+                )
+
+            def apply_chat_template(
+                self,
+                messages: list[dict],
+                *,
+                add_generation_prompt: bool = False,
+                tokenize: bool = True,
+                return_dict: bool = False,
+                add_vision_id: bool = False,
+                **_kwargs,
+            ):
+                del return_dict
+                last_q = len(messages) - 1
+                for i in range(len(messages) - 1, -1, -1):
+                    if messages[i]["role"] == "user":
+                        last_q = i
+                        break
+                img_idx = 0
+                out: list[str] = []
+                for idx, msg in enumerate(messages):
+                    c = msg.get("content", "")
+                    if isinstance(c, list):
+                        pieces = []
+                        for item in c:
+                            if "image" in item or item.get("type") == "image":
+                                img_idx += 1
+                                prefix = f"Picture {img_idx}: " if add_vision_id else ""
+                                pieces.append(
+                                    f"{prefix}<|vision_start|><|image_pad|><|vision_end|>"
+                                )
+                            elif "text" in item:
+                                pieces.append(str(item["text"]))
+                        body = "".join(pieces)
+                    else:
+                        body = str(c)
+                    if msg["role"] == "assistant":
+                        if idx > last_q:
+                            out.append(
+                                f"<|im_start|>assistant\n<think>\n\n</think>\n\n{body}<|im_end|>\n"
+                            )
+                        else:
+                            out.append(f"<|im_start|>assistant\n{body}<|im_end|>\n")
+                    else:
+                        out.append(f"<|im_start|>{msg['role']}\n{body}<|im_end|>\n")
+                if add_generation_prompt:
+                    out.append("<|im_start|>assistant\n<think>\n")
+                text = "".join(out)
+                return self.encode(text) if tokenize else text
+
+        q35_tok = _Qwen35RewritingTokenizer()
+        q35_agentic = Qwen35AgenticTokenizer.__new__(Qwen35AgenticTokenizer)
+        q35_agentic.tokenizer = q35_tok
+        q35_agentic.chat_template_kwargs = {"add_vision_id": True}
+        q35_agentic.reasoning_start_token_id = 13
+        q35_agentic.reasoning_end_token_id = 14
+        q35_chat = ChatCompletions(q35_agentic, "qwen3.5")
+        assert q35_chat.image_placeholder_id == 11
+        assert q35_chat._image_placeholder_span == (10, 11, 12)
+
+        img2 = self._make_png(96, 64, (44, 55, 66))
+        m1 = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self._png_data_url(img_png)},
+                    },
+                    {"type": "text", "text": "step 1"},
+                ],
+            }
+        ]
+        r1 = q35_chat.render(None, [], m1, tools=None)
+        out1 = q35_tok.encode("thought1\n</think>\nclick1<|im_end|>")
+        conv1 = ChatConversation(
+            messages=[
+                *r1.messages,
+                {
+                    "role": "assistant",
+                    "content": "click1",
+                    "reasoning_content": "thought1",
+                },
+            ],
+            tools=None,
+            checkpoint=None,
+            image_hashes=r1.image_hashes,
+        )
+        m2 = [
+            *m1,
+            {"role": "assistant", "content": "click1"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": self._png_data_url(img2)},
+                    },
+                    {"type": "text", "text": "step 2"},
+                ],
+            },
+        ]
+        with caplog.at_level(logging.WARNING):
+            r2 = q35_chat.render(conv1, r1.input_ids + out1, m2, tools=None)
+        assert r2.input_ids[: len(r1.input_ids) + len(out1)] == r1.input_ids + out1
+        assert "fell back to full render" not in caplog.text
+
+        # With clear_thinking=True, a new user turn intentionally re-renders.
+        q35_agentic.chat_template_kwargs = {"clear_thinking": True}
+        r2_clear = q35_chat.render(conv1, r1.input_ids + out1, m2, tools=None)
+        assert (
+            r2_clear.input_ids[: len(r1.input_ids) + len(out1)] != r1.input_ids + out1
+        )
+
+    def test_delta_payload_parts_linear_storage_and_mediastore_dedup(self):
+        import base64
+        import copy
+
+        _, proc = self._make_vision_chat()
+        tok = proc.tokenizer
+        img0 = self._make_png(64, 64, (1, 2, 3))
+        img1 = self._make_png(96, 64, (4, 5, 6))
+        img2 = self._make_png(64, 96, (7, 8, 9))
+        img3 = self._make_png(128, 64, (10, 11, 12))
+        b64_0 = base64.b64encode(img0).decode("ascii")
+        b64_1 = base64.b64encode(img1).decode("ascii")
+        b64_2 = base64.b64encode(img2).decode("ascii")
+        b64_3 = base64.b64encode(img3).decode("ascii")
+        h0, h1, h2 = (
+            _mm_sha256(img0),
+            _mm_sha256(img1),
+            _mm_sha256(img2),
+        )
+
+        # 1. Two incremental trajectories sharing reset frame img0 deduplicate
+        #    raw bytes in SessionMediaStore (retained_history_bytes holds URLs only)
+        #    and enforce max_media_store_bytes strictly.
+        class _FakeRouter:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, headers, timeout_s
+                self.calls.append(dict(body))
+                idx = len(self.calls)
+                out_ids = [500 + idx, 510 + idx]
+                return {
+                    "text": f"reply_{idx}",
+                    "output_ids": out_ids,
+                    "meta_info": {
+                        "finish_reason": {"type": "stop"},
+                        "weight_version": 1,
+                        "prompt_tokens": len(body["input_ids"]),
+                        "output_token_logprobs": [[-0.1 * idx, t] for t in out_ids],
+                        "cached_tokens": 0,
+                    },
+                }
+
+        router = _FakeRouter()
+        cap_bytes = len(img0) + len(img1) + len(img2)
+        entry, emitted = TestMultimodalSessionServer._make_entry(
+            router_client=router,
+            group_size=2,
+            max_media_store_bytes=cap_bytes,
+        )
+        entry._text_tokenizer = tok
+        entry._image_placeholder_id = 11
+
+        async def _run_inc():
+            s0 = (
+                await entry.create_session(
+                    {"group_id": 91, "traj_index": 0, "group_size": 2, "task_name": "t"}
+                )
+            ).content["session_id"]
+            s1 = (
+                await entry.create_session(
+                    {"group_id": 91, "traj_index": 1, "group_size": 2, "task_name": "t"}
+                )
+            ).content["session_id"]
+            assert (
+                await entry.generate(
+                    s0,
+                    {"text": "a", "input_ids": [1, 10, 11, 12], "image_data": [b64_0]},
+                )
+            ).status_code == 200
+            # Trajectory 1 shares img0 -> 0 extra bytes in MediaStore!
+            assert (
+                await entry.generate(
+                    s1,
+                    {"text": "a", "input_ids": [1, 10, 11, 12], "image_data": [b64_0]},
+                )
+            ).status_code == 200
+            hist_b, store_b = entry.multimodal_storage_bytes()
+            assert store_b == len(img0)
+            assert hist_b == 2 * len(f"http://127.0.0.1:8030/media/{h0}")
+
+            # Turn 1 on traj 0 adds img1; turn 2 adds img2 (reaches exact cap).
+            assert (
+                await entry.generate(
+                    s0,
+                    {"text": "b", "input_ids": [10, 11, 12, 20], "image_data": [b64_1]},
+                )
+            ).status_code == 200
+            assert (
+                await entry.generate(
+                    s0,
+                    {"text": "c", "input_ids": [10, 11, 12, 21], "image_data": [b64_2]},
+                )
+            ).status_code == 200
+            hist_b2, store_b2 = entry.multimodal_storage_bytes()
+            assert store_b2 == cap_bytes
+            assert hist_b2 == (
+                2 * len(f"http://127.0.0.1:8030/media/{h0}")
+                + len(f"http://127.0.0.1:8030/media/{h1}")
+                + len(f"http://127.0.0.1:8030/media/{h2}")
+            )
+
+            # Adding img3 exceeds max_media_store_bytes -> HTTP 503.
+            over = await entry.generate(
+                s0, {"text": "d", "input_ids": [10, 11, 12, 22], "image_data": [b64_3]}
+            )
+            assert over.status_code == 503
+
+            # Verify O(L) delta storage across emitted PayloadParts for traj 0.
+            t0_parts = [p for p in emitted if p.traj_index == 0]
+            assert len(t0_parts) == 3
+            assert t0_parts[0].prefix_len is None
+            assert t0_parts[0].input_ids == [1, 10, 11, 12]
+            assert t0_parts[0].image_hashes == [h0]
+            assert t0_parts[1].prefix_len == 6
+            assert t0_parts[1].input_ids == [10, 11, 12, 20]
+            assert t0_parts[1].image_hashes == [h1]
+            assert t0_parts[2].prefix_len == 12
+            assert t0_parts[2].input_ids == [10, 11, 12, 21]
+            assert t0_parts[2].image_hashes == [h2]
+            assert sum(len(p.input_ids) for p in t0_parts) == 4 + 4 + 4
+
+        asyncio.run(_run_inc())
+
+        # 2. Assemble delta PayloadParts in both do_merge=True and do_merge=False,
+        #    covering continuous delta, truncated-output overlap (lcp > prev_in + kept),
+        #    not_training rollback drop, and mid-trajectory rewrite + delta split.
+        #    Turn 0: in=[1,10,11,12,20], out=[30,31,32], kept=2 (32 truncated!)
+        #    Turn 1 (not_training drop): skipped!
+        #    Turn 2 (continues Turn 0, suffix starts with 32 so lcp = 5+3 = 8 > 5+2!):
+        #            full_in = [1,10,11,12,20,30,31,32,10,11,12,21], out=[33,34], kept=2
+        #    Turn 3 (chat split: rewrites over Turn 2 output with lcp=12+1=13 < 12+2):
+        #            full_in = [1,10,11,12,20,30,31,32,10,11,12,21,33,99], out=[35], kept=1
+        #    Turn 4 (full rewrite): full_in=[1,10,11,12,22], out=[36], kept=1
+        delta_parts = [
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=0,
+                input_ids=[1, 10, 11, 12, 20],
+                output_ids=[30, 31, 32],
+                logprobs=[-0.1, -0.2, -0.3],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                image_hashes=[h0],
+                new_images={h0: img0},
+                prefix_len=None,
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=1,
+                input_ids=[999],
+                output_ids=[998],
+                logprobs=[-0.9],
+                version_start=1,
+                weight_version=1,
+                finish_reason={"type": "stop"},
+                prefix_len=8,
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=2,
+                input_ids=[10, 11, 12, 21],
+                output_ids=[33, 34],
+                logprobs=[-0.4, -0.5],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h1],
+                new_images={h1: img1},
+                prefix_len=8,
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=3,
+                input_ids=[99],
+                output_ids=[35],
+                logprobs=[-0.6],
+                version_start=2,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=None,
+                prefix_len=13,
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=4,
+                input_ids=[1, 10, 11, 12, 22],
+                output_ids=[36],
+                logprobs=[-0.7],
+                version_start=2,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h2],
+                new_images={h2: img2},
+                prefix_len=None,
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=-1,
+                turn_index=-1,
+                input_ids=[],
+                output_ids=[],
+                logprobs=None,
+                version_start=1,
+                weight_version=2,
+                finish_reason={},
+                last=True,
+                rewards=[1.0],
+                verdicts={
+                    0: {
+                        "kept_lens": {0: 2, 1: 1, 2: 2, 3: 1, 4: 1},
+                        "continues_prev": [False, False, True, False, False],
+                        "is_end": {0: False, 1: False, 2: False, 3: False, 4: True},
+                        "not_training": {1: True},
+                        "extra_fields_train": {},
+                        "fold_trajectory": False,
+                    }
+                },
+            ),
+        ]
+        # Build matching full-input legacy payload for exact parity check.
+        full_in2 = [1, 10, 11, 12, 20, 30, 31, 32, 10, 11, 12, 21]
+        full_in3 = [1, 10, 11, 12, 20, 30, 31, 32, 10, 11, 12, 21, 33, 99]
+        legacy_parts = [
+            copy.deepcopy(delta_parts[0]),
+            copy.deepcopy(delta_parts[1]),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=2,
+                input_ids=full_in2,
+                output_ids=[33, 34],
+                logprobs=[-0.4, -0.5],
+                version_start=1,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h0, h1],
+            ),
+            PayloadPart(
+                group_id=92,
+                traj_index=0,
+                turn_index=3,
+                input_ids=full_in3,
+                output_ids=[35],
+                logprobs=[-0.6],
+                version_start=2,
+                weight_version=2,
+                finish_reason={"type": "stop"},
+                image_hashes=[h0, h1],
+            ),
+            copy.deepcopy(delta_parts[4]),
+            copy.deepcopy(delta_parts[5]),
+        ]
+        blobs = {h0: img0, h1: img1, h2: img2}
+        for merge in (True, False):
+            res_delta = assemble_group_payload(
+                GroupPayload(group_id=92, parts=delta_parts, image_blobs=blobs),
+                return_logprobs=True,
+                merge_continuous_turns=merge,
+                processor=proc,
+            )
+            res_legacy = assemble_group_payload(
+                GroupPayload(group_id=92, parts=legacy_parts, image_blobs=blobs),
+                return_logprobs=True,
+                merge_continuous_turns=merge,
+                processor=proc,
+            )
+            assert res_delta.input_ids == res_legacy.input_ids
+            assert res_delta.prompt_lengths == res_legacy.prompt_lengths
+            assert res_delta.response_lengths == res_legacy.response_lengths
+            assert res_delta.response_mask == res_legacy.response_mask
+            assert res_delta.rollout_logprobs == res_legacy.rollout_logprobs
+            assert len(res_delta.multi_modal_inputs) == len(
+                res_legacy.multi_modal_inputs
+            )
+            for mm_d, mm_l in zip(
+                res_delta.multi_modal_inputs, res_legacy.multi_modal_inputs
+            ):
+                assert torch.equal(mm_d["image_grid_thw"], mm_l["image_grid_thw"])
+                assert torch.equal(mm_d["mm_token_type_ids"], mm_l["mm_token_type_ids"])
+                assert torch.equal(mm_d["pixel_values"], mm_l["pixel_values"])
+            assert res_delta.num_sequence == (3 if merge else 4)
