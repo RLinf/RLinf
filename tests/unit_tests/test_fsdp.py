@@ -9759,8 +9759,49 @@ def test_sac_reference_fsdp_config(
 
 
 @pytest.mark.parametrize(
+    "overrides, valid",
+    [
+        (["actor.model.openpi.dsrl_architecture=Reference"], False),
+        (["actor.model.precision=fp16"], False),
+        (["algorithm.dsrl_utd=0"], False),
+        (["algorithm.dsrl_utd=-5"], False),
+        (["algorithm.dsrl_utd=1.5"], False),
+        (["algorithm.dsrl_utd=true"], False),
+        (["algorithm.dsrl_utd=null"], False),
+        (["algorithm.dsrl_warmup_transitions=-1"], False),
+        (["algorithm.dsrl_warmup_transitions=0.5"], False),
+        (["algorithm.dsrl_warmup_transitions=false"], False),
+        (["algorithm.dsrl_warmup_transitions=null"], False),
+        (["algorithm.dsrl_utd=1", "algorithm.dsrl_warmup_transitions=0"], True),
+    ],
+)
+def test_reference_sac_config(overrides, valid):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.config import validate_sac_cfg
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/embodiment/config"
+    with initialize_config_dir(version_base="1.1", config_dir=str(config_dir)):
+        cfg = compose(
+            config_name="libero_spatial_dsrl_reference_openpi_pi05", overrides=overrides
+        )
+
+    if valid:
+        validate_sac_cfg(cfg)
+    else:
+        with pytest.raises(ValueError) as error:
+            validate_sac_cfg(cfg)
+        field = overrides[0].split("=")[0]
+        assert field in str(error.value)
+        assert repr(OmegaConf.select(cfg, field)) in str(error.value)
+
+
+@pytest.mark.parametrize(
     "overrides, message",
     [
+        (["env.train.auto_reset=True"], "auto_reset"),
         (["env.train.ignore_terminations=True"], "ignore_terminations"),
         (["env.train.max_episode_steps=395"], "max_episode_steps"),
     ],

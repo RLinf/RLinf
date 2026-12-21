@@ -248,7 +248,7 @@ def _rgb(h: torch.Tensor, s: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
     m = v - c
     dh = (h % 1) * 6
     x = c * (1 - ((dh % 2) - 1).abs())
-    k = dh.floor().long()
+    k = dh.floor().long() % 6
     r = torch.where((k == 0) | (k == 5), c, torch.where((k == 1) | (k == 4), x, 0)) + m
     g = torch.where((k == 1) | (k == 2), c, torch.where((k == 0) | (k == 3), x, 0)) + m
     b = torch.where((k == 3) | (k == 4), c, torch.where((k == 2) | (k == 5), x, 0)) + m

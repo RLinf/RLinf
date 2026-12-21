@@ -765,35 +765,6 @@ class LaunchPlanner:
             text=True,
             check=False,
         )
-        if (
-            proc.returncode == 0
-            and plan.recipe.mode == RecipeMode.TRAIN
-            and plan.recipe.runner == "embodied"
-            and "dsrl_architecture:" in proc.stdout
-        ):
-            # --cfg job skips validate_cfg. Use the same interpreter as Hydra,
-            # since the launcher itself does not require the training packages.
-            proc = subprocess.run(
-                [
-                    plan.command[0],
-                    "-c",
-                    "import sys\n"
-                    "from omegaconf import OmegaConf\n"
-                    "from rlinf.config import validate_sac_cfg\n"
-                    "cfg = OmegaConf.load(sys.stdin)\n"
-                    "try:\n"
-                    "    if cfg.algorithm.loss_type == 'embodied_sac':\n"
-                    "        validate_sac_cfg(cfg)\n"
-                    "except ValueError as exc:\n"
-                    "    sys.stderr.write(f'error: {exc}\\n')\n"
-                    "    sys.exit(2)",
-                ],
-                input=proc.stdout,
-                env=plan.env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
         if proc.returncode != 0:
             if proc.stderr:
                 err.write(proc.stderr)

@@ -11333,6 +11333,15 @@ def test_sac_hook_defaults_resolve_for_existing_policy_classes():
         assert torch.equal(value, state[name])
 
 
+def test_reference_rgb_wraps_rounded_hue():
+    from rlinf.models.embodiment.openpi.tasks.dsrl_reference import _rgb
+
+    h = torch.tensor([[[-1e-9]], [[0.5]]], dtype=torch.float32)
+    rgb = _rgb(h, torch.ones_like(h), torch.ones_like(h))
+    expected = torch.tensor([[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]])
+    torch.testing.assert_close(rgb.flatten(1), expected, rtol=0, atol=0)
+
+
 def test_reference_batched_jitter_matches_scalar_operations(monkeypatch):
     import itertools
 

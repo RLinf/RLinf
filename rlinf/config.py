@@ -2033,18 +2033,16 @@ def validate_sac_cfg(cfg: DictConfig) -> None:
         )
     if architecture == "compact":
         return
-    if "dsrl_utd" in cfg.algorithm and cfg.algorithm.dsrl_utd <= 0:
-        raise ValueError(
-            f"algorithm.dsrl_utd must be positive, got {cfg.algorithm.dsrl_utd}"
-        )
-    if (
-        "dsrl_warmup_transitions" in cfg.algorithm
-        and cfg.algorithm.dsrl_warmup_transitions < 0
-    ):
-        raise ValueError(
-            "algorithm.dsrl_warmup_transitions must be non-negative, "
-            f"got {cfg.algorithm.dsrl_warmup_transitions}"
-        )
+    if "dsrl_utd" in cfg.algorithm:
+        utd = cfg.algorithm.dsrl_utd
+        if isinstance(utd, bool) or not isinstance(utd, int) or utd <= 0:
+            raise ValueError(f"algorithm.dsrl_utd must be a positive int, got {utd!r}")
+    if "dsrl_warmup_transitions" in cfg.algorithm:
+        warmup = cfg.algorithm.dsrl_warmup_transitions
+        if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
+            raise ValueError(
+                f"algorithm.dsrl_warmup_transitions must be a non-negative int, got {warmup!r}"
+            )
     if torch_dtype_from_precision(cfg.actor.model.precision) == torch.float16:
         raise ValueError(
             "Reference DSRL requires FP32 trainable heads, "

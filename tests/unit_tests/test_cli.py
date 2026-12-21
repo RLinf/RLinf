@@ -1071,28 +1071,6 @@ def test_check_flag_validates_hydra_overrides_and_rejects_typos():
     assert "runer" in err_bad.getvalue()
 
 
-@pytest.mark.parametrize(
-    "override",
-    [
-        "actor.model.openpi.dsrl_architecture=Reference",
-        "algorithm.dsrl_utd=0",
-        "algorithm.dsrl_utd=-5",
-        "algorithm.dsrl_warmup_transitions=-1",
-        "actor.model.precision=fp16",
-    ],
-)
-def test_train_check_rejects_invalid_dsrl_settings(override):
-    err = io.StringIO()
-    rc = main(
-        ["train", "libero_spatial_dsrl_reference_openpi_pi05", "--check", override],
-        repo_root=REPO_ROOT,
-        stream=io.StringIO(),
-        err_stream=err,
-    )
-    assert rc != 0
-    assert override.split("=")[0] in err.getvalue()
-
-
 def test_preflight_blocks_missing_searchpath_env_and_warns_on_body_env(tmp_path):
     bad_sp = tmp_path / "missing_sp.yaml"
     bad_sp.write_text(
