@@ -4730,6 +4730,46 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("bad_reply", [[4, 4], [4, 5], [5], [5, None], []])
+def test_embodied_runner_publishes_once_per_sync(bad_reply):
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+
+    sent = []
+    loaded = []
+    replies = iter([[1, 1], [2, 2], [3, 3], [4, 4], bad_reply, [6, 6]])
+
+    class _Actor:
+        def sync_model_to_rollout(self, publication_version):
+            sent.append(publication_version)
+            return SimpleNamespace(wait=lambda: None)
+
+    runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner._publication_version = 0
+    runner.actor = _Actor()
+    runner.rollout = SimpleNamespace(
+        worker_info_list=[0, 1],
+        sync_model_from_actor=lambda: SimpleNamespace(wait=lambda: next(replies)),
+    )
+    runner.session_server = SimpleNamespace(
+        set_loaded_versions=lambda versions: SimpleNamespace(
+            wait=lambda: loaded.append(versions)
+        )
+    )
+    for step in (0, 1, 1, 8):
+        runner.global_step = step
+        runner.update_rollout_weights()
+    assert sent == [1, 2, 3, 4]
+    assert loaded == [{0: v, 1: v} for v in sent]
+
+    # A peer may have committed even if another reply is stale or missing.
+    with pytest.raises(RuntimeError, match="Expected weight version 5"):
+        runner.update_rollout_weights()
+    assert len(loaded) == 4
+    runner.update_rollout_weights()
+    assert sent[-2:] == [5, 6]
+    assert loaded[-1] == {0: 6, 1: 6}
+
+
 def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     from rlinf.runners.embodied_runner import EmbodiedRunner
 
@@ -4746,9 +4786,11 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             return self._value
 
     class _Rollout:
+        worker_info_list = [0, 1]
+
         def sync_model_from_actor(self):
             events.append(("rollout.sync_model_from_actor",))
-            return _Done([5, 5])
+            return _Done([1, 1])
 
         def reload_model(self):
             events.append(("rollout.reload_model",))
@@ -4763,8 +4805,8 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
             return _Done()
 
     class _Actor:
-        def sync_model_to_rollout(self):
-            events.append(("actor.sync_model_to_rollout",))
+        def sync_model_to_rollout(self, publication_version):
+            events.append(("actor.sync_model_to_rollout", publication_version))
             return _Done()
 
     class _SessionServer:
@@ -4824,6 +4866,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner.actor = _Actor()
     runner.actor.worker_group_name = "ActorGroup"
     runner.rollout = _Rollout()
+    runner._publication_version = 0
     runner.session_server = _SessionServer()
     runner.session_server.worker_group_name = "SessionServer"
     runner.session_router = _SessionRouter()
@@ -4926,8 +4969,8 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
 
     assert events == [
         ("rollout.sync_model_from_actor",),
-        ("actor.sync_model_to_rollout",),
-        ("session_server.set_loaded_versions", {0: 5, 1: 5}),
+        ("actor.sync_model_to_rollout", 1),
+        ("session_server.set_loaded_versions", {0: 1, 1: 1}),
         ("rollout.reload_model",),
         ("env.evaluate",),
         ("rollout.offload_model",),

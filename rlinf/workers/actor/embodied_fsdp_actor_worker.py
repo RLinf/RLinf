@@ -257,7 +257,20 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return self.get_model_state_dict(cpu_offload=False, full_state_dict=False)
 
     @Worker.timer("actor/sync_model_to_rollout")
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(
+        self, publication_version: int | None = None
+    ) -> None:
+        """Send actor weights to the rollout workers.
+
+        Args:
+            publication_version: Version reserved by the session runner. Other
+                callers use the actor's rollout sync version.
+        """
+        version = (
+            self.get_rollout_sync_version()
+            if publication_version is None
+            else publication_version
+        )
         if self.enable_offload:
             if not self.is_optimizer_offloaded:
                 self.offload_optimizer()
@@ -277,7 +290,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 if adapter_cls.map_weight_name(name) is not None
             }
             if self.weight_syncer is not None:
-                await self._sync_sglang_patch_weights(serving_state, adapter_cls)
+                await self._sync_sglang_patch_weights(
+                    serving_state, adapter_cls, version
+                )
             else:
                 precision = self.cfg.actor.get("sync_precision") or OmegaConf.select(
                     self.cfg,
@@ -295,7 +310,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self._sglang_weight_targets,
                     dtype=rollout_dtype,
                     cpu_offload=True,
-                    version=self.get_rollout_sync_version(),
+                    version=version,
                 )
         elif self.rollout_backend in ("huggingface", "phyai"):
 
@@ -330,9 +345,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     is_sender=self._is_weight_sender,
                 )
 
-            await self.weight_syncer.sync(
-                state_dict, send_func, version=self.get_rollout_sync_version()
-            )
+            await self.weight_syncer.sync(state_dict, send_func, version=version)
         else:
             raise ValueError(
                 "Embodied weight synchronization supports 'sglang', 'huggingface', "
@@ -360,7 +373,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return prepared
 
     async def _sync_sglang_patch_weights(
-        self, state_dict: dict[str, torch.Tensor], adapter_cls: type
+        self, state_dict: dict[str, torch.Tensor], adapter_cls: type, version: int
     ) -> None:
         """Send one patch to all server ranks in serving checkpoint names."""
         serving_state = {
@@ -412,9 +425,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         else:
             serving_state = self._prepare_sglang_patch_state(serving_state)
-        await self.weight_syncer.sync(
-            serving_state, send, version=self.get_rollout_sync_version()
-        )
+        await self.weight_syncer.sync(serving_state, send, version=version)
 
     @Worker.timer("actor/recv_traj")
     async def recv_rollout_trajectories(self, input_channel: Channel) -> None:

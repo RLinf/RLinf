@@ -80,6 +80,7 @@ class EmbodiedRunner:
         self.actor = actor
         self.rollout = rollout
         self.session_server = session_server
+        self._publication_version = 0
         self.session_router = session_router
         self._rollout_data_worker = (
             self.session_server if self.session_server is not None else self.rollout
@@ -265,9 +266,19 @@ class EmbodiedRunner:
             self._finish_run(close_env_proxy=env_proxy_bound)
             raise
 
-    def update_rollout_weights(self):
+    def update_rollout_weights(self) -> None:
+        """Publish actor weights and record the version confirmed by all servers."""
+        sync_kwargs = {}
+        if self.session_server is not None:
+            # Training and evaluation can publish different weights at the same step.
+            # Reserve the version before sending in case only some servers commit.
+            self._publication_version += 1
+            sync_kwargs["publication_version"] = self._publication_version
+            num_workers = len(self.rollout.worker_info_list)
+
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
-        actor_handle: Handle = self.actor.sync_model_to_rollout()
+        actor_handle: Handle = self.actor.sync_model_to_rollout(**sync_kwargs)
+        # Surface errors from either side without waiting on a blocked peer.
         if isinstance(actor_handle, Handle) and isinstance(rollout_handle, Handle):
             while not actor_handle.done() and not rollout_handle.done():
                 time.sleep(0.05)
@@ -278,9 +289,20 @@ class EmbodiedRunner:
             actor_handle.wait()
             versions = rollout_handle.wait()
         if self.session_server is not None:
-            self.session_server.set_loaded_versions(
-                {idx: int(version) for idx, version in enumerate(versions)}
-            ).wait()
+            expected = self._publication_version
+            if (
+                not versions
+                or len(versions) != num_workers
+                or any(
+                    type(version) is not int or version != expected
+                    for version in versions
+                )
+            ):
+                raise RuntimeError(
+                    f"Expected weight version {expected} from all {num_workers} rollout "
+                    f"workers, got {versions}"
+                )
+            self.session_server.set_loaded_versions(dict(enumerate(versions))).wait()
 
     def _wait_with_session_server(self, handle: Handle):
         from rlinf.workers.rollout.sglang.launcher import wait_with_session_server

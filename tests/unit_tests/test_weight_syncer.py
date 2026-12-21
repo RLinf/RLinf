@@ -3137,6 +3137,43 @@ def test_sglang_weight_target_bind_patch_model_edge_cases(tmp_path, monkeypatch)
         alias_target.bind_patch_model(_AliasedShard())
 
 
+@pytest.mark.parametrize("backend", ["sglang", "huggingface"])
+@pytest.mark.parametrize("publication_version", [None, 3])
+def test_embodied_actor_sync_version(backend, publication_version):
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor.cfg = OmegaConf.create(
+        {"actor": {}, "rollout": {"model": {"model_type": "cosmos3"}}}
+    )
+    actor.enable_offload = False
+    actor.rollout_backend = backend
+    actor.version = 18
+    actor.get_rollout_state_dict = lambda: {"omni.net.weight": torch.ones(2, 2)}
+    sync = inspect.unwrap(EmbodiedFSDPActor.sync_model_to_rollout)
+    expected = 18 if publication_version is None else publication_version
+
+    if backend == "sglang":
+        transport = _WeightBucketTransport()
+        actor._rollout_group_name = "RolloutGroup"
+        actor._sglang_weight_targets = [(0, 0)]
+        actor.send_hf_weights = transport.send_hf_weights
+        actor.weight_syncer = None
+        asyncio.run(sync(actor, publication_version=publication_version))
+        loaded = {}
+        assert receive_hf_weights(transport, "ActorGroup", 0, loaded.update) == expected
+        torch.testing.assert_close(loaded["omni.net.weight"], torch.ones(2, 2))
+        actor._sglang_patch_keys = ["weight"]
+        actor._sglang_patch_shapes = {"weight": (2, 2)}
+
+    actor.weight_syncer = SimpleNamespace(
+        sender_initialized=lambda: True, sync=AsyncMock()
+    )
+    asyncio.run(sync(actor, publication_version=publication_version))
+    assert actor.weight_syncer.sync.await_args.kwargs["version"] == expected
+    assert actor.version == 18
+
+
 def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
