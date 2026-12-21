@@ -7286,6 +7286,31 @@ class TestSGLang0522Compatibility:
                 )
                 assert cpu_sched._draft_model is draft_model
                 assert cpu_sched._sync_draft_model is None
+
+                # Fail fast when a weight-bearing spec algorithm's draft_worker lacks a draft model,
+                # while allowing draftless NGRAM to resolve to None.
+                cpu_sched.draft_worker = SimpleNamespace()
+                cpu_sched.cfg = OmegaConf.create(
+                    {
+                        "rollout": {
+                            "sync_mtp": False,
+                            "sglang": {"speculative_algorithm": "NEXTN"},
+                        }
+                    }
+                )
+                with pytest.raises(
+                    AttributeError, match="Unable to locate draft model"
+                ):
+                    cpu_sched._resolve_required_draft_model()
+                cpu_sched.cfg = OmegaConf.create(
+                    {
+                        "rollout": {
+                            "sync_mtp": False,
+                            "sglang": {"speculative_algorithm": "NGRAM"},
+                        }
+                    }
+                )
+                assert cpu_sched._resolve_required_draft_model() is None
         finally:
             if use_stubs:
                 if prev_sched_mod is None:

@@ -144,9 +144,15 @@ def set_megatron_args(cfg):
         args.bf16 = precision_dtype == torch.bfloat16
 
     _dtype_specs = {
-        torch.float16: "${torch.dtype:float16}",
-        torch.bfloat16: "${torch.dtype:bfloat16}",
-        torch.float32: "${torch.dtype:float32}",
+        "fp16": "${torch.dtype:float16}",
+        "float16": "${torch.dtype:float16}",
+        "bf16": "${torch.dtype:bfloat16}",
+        "bfloat16": "${torch.dtype:bfloat16}",
+        "fp32": "${torch.dtype:float32}",
+        "float32": "${torch.dtype:float32}",
+        "fp8": "${torch.dtype:uint8}",
+        "auto": None,
+        "null": None,
     }
     with open_dict(args):
         for _dtype_key in (
@@ -157,9 +163,14 @@ def set_megatron_args(cfg):
         ):
             _raw_dtype = args.get(_dtype_key, None)
             if isinstance(_raw_dtype, str):
-                _parsed = torch_dtype_from_precision(_raw_dtype)
-                if _parsed is not None:
-                    args[_dtype_key] = _dtype_specs[_parsed]
+                _norm = _raw_dtype.strip().lower()
+                if _norm not in _dtype_specs:
+                    raise ValueError(
+                        f"Unsupported precision-aware optimizer dtype "
+                        f"{_dtype_key}={_raw_dtype!r}; expected one of "
+                        f"{sorted(_dtype_specs)}."
+                    )
+                args[_dtype_key] = _dtype_specs[_norm]
 
     args.vocab_file = None
 

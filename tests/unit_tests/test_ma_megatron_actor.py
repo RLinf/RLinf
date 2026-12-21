@@ -5779,10 +5779,10 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
             {
                 "model": {"precision": "bf16"},
                 "optim": {
-                    "main_params_dtype": "fp32",
-                    "main_grads_dtype": "bf16",
-                    "exp_avg_dtype": "bf16",
-                    "exp_avg_sq_dtype": "fp16",
+                    "main_params_dtype": "float32",
+                    "main_grads_dtype": "bfloat16",
+                    "exp_avg_dtype": "fp8",
+                    "exp_avg_sq_dtype": "auto",
                 },
                 "lr_sched": {},
                 "megatron": {},
@@ -5791,8 +5791,19 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         args = set_megatron_args(cfg)
         assert args.main_params_dtype == torch.float32
         assert args.main_grads_dtype == torch.bfloat16
-        assert args.exp_avg_dtype == torch.bfloat16
-        assert args.exp_avg_sq_dtype == torch.float16
+        assert args.exp_avg_dtype == torch.uint8
+        assert args.exp_avg_sq_dtype is None
+
+        bad_cfg = OmegaConf.create(
+            {
+                "model": {"precision": "bf16"},
+                "optim": {"exp_avg_dtype": "int4"},
+                "lr_sched": {},
+                "megatron": {},
+            }
+        )
+        with pytest.raises(ValueError, match="exp_avg_dtype"):
+            set_megatron_args(bad_cfg)
 
     def test_async_agent_runner_allows_megatron_dynamic_recompute(self, monkeypatch):
         from rlinf.runners.async_agent_runner import AsyncAgentRunner
@@ -5908,9 +5919,11 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         actor._train_step_counter = 0
         actor.model = [object()]
         actor.ref_policy_state_dict = {"w": torch.ones(1)}
+        actor.offload_model_buffer = {}
         actor.torch_platform = SimpleNamespace(current_device=lambda: "cpu")
 
         events: list[str] = []
+        timer_names: list[str] = []
         raw_batch = {
             "input_ids": [torch.tensor([1, 2, 3, 4]) for _ in range(4)],
             "attention_mask": [torch.ones(4, dtype=torch.bool) for _ in range(4)],
@@ -5926,7 +5939,7 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         actor.onload_model_weights_and_grad = lambda load_grad=True: events.append(
             f"onload:{load_grad}"
         )
-        actor.worker_timer = lambda name: nullcontext()
+        actor.worker_timer = lambda name: (timer_names.append(name) or nullcontext())
         infer_calls = []
 
         def _fake_infer(infer_batch):
@@ -5950,11 +5963,12 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
             trained_batches.append(gb) or {"actor/loss": 0.0}
         )
 
-        monkeypatch.setattr(
-            ma_mod,
-            "cpu_weight_swap",
-            lambda _m, _sd: (events.append("ref_swap") or nullcontext()),
-        )
+        def _fake_swap(_m, _sd, buf):
+            assert buf is actor.offload_model_buffer
+            events.append("ref_swap")
+            return nullcontext()
+
+        monkeypatch.setattr(ma_mod, "cpu_weight_swap", _fake_swap)
         monkeypatch.setattr(ma_mod, "clear_memory", lambda: None)
         monkeypatch.setattr(
             ma_mod, "compute_dp_staleness_metrics", lambda *a, **kw: None
@@ -5973,6 +5987,7 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         _, train_metrics = actor.run_training(input_channel=None)
         assert len(train_metrics) == 2
         assert len(infer_calls) == 2
+        assert timer_names == ["run_training", "run_training"]
         assert events[:4] == ["onload:False", "ref_swap", "load_opt", "train_setup"]
         assert all(
             "recomputed_logprobs" in gb and "ref_logprobs" in gb

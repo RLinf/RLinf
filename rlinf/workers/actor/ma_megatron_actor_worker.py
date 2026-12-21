@@ -435,13 +435,17 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 "multi_modal_inputs",
             )
             infer_batch = {key: batch[key] for key in infer_keys if key in batch}
-            with self.worker_timer("recompute_logprobs"):
+            with self.worker_timer("run_training"):
                 batch["recomputed_logprobs"] = self.inference_step(infer_batch)
                 if need_ref_logprobs:
                     assert self.ref_policy_state_dict is not None, (
                         "ref_policy_state_dict must be set to compute ref_logprobs"
                     )
-                    with cpu_weight_swap(self.model[0], self.ref_policy_state_dict):
+                    with cpu_weight_swap(
+                        self.model[0],
+                        self.ref_policy_state_dict,
+                        self.offload_model_buffer,
+                    ):
                         batch["ref_logprobs"] = self.inference_step(infer_batch)
             clear_memory()
         fixed_ppo_targets = self._uses_critic_model()
