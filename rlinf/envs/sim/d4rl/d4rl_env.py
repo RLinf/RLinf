@@ -23,13 +23,14 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
+from rlinf.envs.vector_env import BatchVectorEnv
 
 __all__ = ["D4RLEnv"]
 
 
 class _D4RLWorkerEnv:
-    """Single D4RL gym instance hosted inside a :class:`ProcessEnvGroup` worker."""
+    """Single D4RL gym instance hosted inside a :class:`BatchVectorEnv` worker."""
 
     def __init__(self, task_name: str, render_mode: str | None) -> None:
         if render_mode is not None:
@@ -205,7 +206,11 @@ class D4RLEnv(gym.Env):
             functools.partial(_D4RLWorkerEnv, _task_name, _render_mode)
             for _ in range(self.num_envs)
         ]
-        self.env = ProcessEnvGroup(env_fns, in_process=not self.use_subproc_vector_env)
+        self.env = BatchVectorEnv(
+            env_fns,
+            in_process=not self.use_subproc_vector_env,
+            process=ProcessConfig.from_cfg(self.cfg),
+        )
         self._seed_list = [self.seed + i for i in range(self.num_envs)]
         self.env.seed(per_env(self._seed_list))
         self._generator = np.random.default_rng(seed=self.seed)
@@ -372,7 +377,7 @@ class D4RLEnv(gym.Env):
     def _vector_step(
         self, actions: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[dict[str, Any]]]:
-        step_results = self.env.step(per_env(actions))
+        step_results = self.env.call("step", per_env(actions))
         obs = np.asarray([r[0] for r in step_results], dtype=np.float32)
         rewards = np.asarray([r[1] for r in step_results], dtype=np.float32)
         terminations = np.asarray([r[2] for r in step_results], dtype=bool)

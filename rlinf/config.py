@@ -2966,6 +2966,7 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
     from typing import get_args
 
+    from rlinf.envs.process.config import ProcessConfig
     from rlinf.scheduler.transport.codec import CompressionCodec
 
     sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
@@ -2976,7 +2977,7 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     serving_keys = (
         "dir",
         "python",
-        "subprocess",
+        "process",
         "sandbox",
         "endpoint",
         "warm_size",
@@ -3009,11 +3010,12 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
             raise ValueError(
                 f"Expected non-empty string for {path}.python, got {python_exec!r}."
             )
-        subproc_flag = block.get("subprocess", None)
-        if subproc_flag is not None and not isinstance(subproc_flag, bool):
-            raise ValueError(
-                f"Expected bool for {path}.subprocess, got {subproc_flag!r}."
-            )
+        raw_process = block.get("process", None)
+        if raw_process is not None:
+            try:
+                ProcessConfig.parse(raw_process, path=f"{path}.process")
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
         resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:

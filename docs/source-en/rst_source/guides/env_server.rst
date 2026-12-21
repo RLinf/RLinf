@@ -34,7 +34,9 @@ Install and Verify Environments
 Configure Runtime and Sandboxes in YAML
 ---------------------------------------
 
-Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment, and set ``subprocess: true`` to isolate each Python instance in a child process. To give each lease a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment. Set ``process`` to ``true`` for default subprocess isolation, or pass a mapping to tune CPU threads, affinity, RPC timeouts, and offload mode.
+
+To give each lease a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
 
 .. code-block:: yaml
 
@@ -51,6 +53,9 @@ Under the train or eval environment block, set ``python`` or ``dir`` to run the 
        env_type: maniskill
        total_num_envs: 64
        python: /opt/venv/maniskill/bin/python
+       process:
+         num_threads: 4
+         cpu_affinity: [0, 1, 2, 3]
      eval:
        env_type: swe_bench
        total_num_envs: 8
@@ -122,7 +127,7 @@ Standalone Python scripts can launch a managed local server or attach to an exis
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-Exiting the ``with`` block releases the lease and stops the managed server. Pass ``python=...`` or ``subprocess=True`` to ``EnvClient.launch`` for virtual-environment or subprocess isolation, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server.
+Exiting the ``with`` block releases the lease and stops the managed server. Pass ``python=...`` for a separate virtual environment, or pass ``process=True`` or a process-option dict for subprocess isolation; call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server.
 
 Caveats
 -------

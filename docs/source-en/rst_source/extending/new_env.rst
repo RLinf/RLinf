@@ -90,15 +90,22 @@ Subclass ``Env`` and implement ``reset`` and ``step``. Public helper methods suc
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-To isolate each hosted instance in its own child process (for thread-unsafe C++ or OpenGL simulators), pass ``subprocess=True`` to ``EnvServer`` or ``EnvClient.launch``. To run multiple copies of a single-instance ``Env`` as one vectorized handle across worker processes, wrap it with ``BatchVectorEnv``:
+To run each hosted instance in its own child process (for thread-unsafe C++ or OpenGL simulators, CPU thread limits, or core pinning), pass ``process=True`` or a ``ProcessConfig`` to ``EnvServer`` or ``EnvClient.launch``.
+
+To run multiple copies of a single-instance ``Env`` as one vectorized handle across worker processes, wrap it with ``BatchVectorEnv``. It supports per-worker indexing, subset targeting via ``on(ids)``, and per-worker arguments via ``per_env(...)``:
 
 .. code-block:: python
 
-   from rlinf.envs import BatchVectorEnv
+   from rlinf.envs import BatchVectorEnv, ProcessConfig
 
-   with BatchVectorEnv(GridGoalEnv, num_envs=4) as vec_env:
+   with BatchVectorEnv(
+       GridGoalEnv,
+       num_envs=4,
+       process=ProcessConfig(num_threads=2),
+   ) as vec_env:
        obs, info = vec_env.reset(seed=0)
        obs, rewards, terminated, truncated, info = vec_env.step([1, 2, 1, 3])
+       vec_env[0].set_goal(8)
 
 Call Flow
 ~~~~~~~~~
@@ -215,7 +222,9 @@ The example below implements a complete 2D point-reaching simulator on CPU using
 
 .. dropdown:: Optional GPU state offload (``get_state`` and ``load_state``)
 
-   When a GPU simulator shares devices with actor or rollout workers, serialize simulation and RNG state to CPU bytes on offload and restore them before the next rollout:
+   When a GPU simulator shares GPUs with training workers and ``enable_offload: true`` is set, ``EnvServer`` hosts the environment in a respawnable child process. Offload frees all GPU memory while video recording and delay wrappers stay in the server process and keep their state across respawns.
+
+   Implement ``get_state`` and ``load_state`` on your environment class (returning ``None`` if offload runs before the first ``reset``):
 
    .. code-block:: python
 
@@ -346,6 +355,8 @@ For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy loader met
        "point_reach",
        loader=LazyEnvLoader(cls.load_point_reach),
    ),
+
+If the simulator already manages its own worker processes, pass ``manages_subprocesses=True`` to ``EnvManifest.embodied(...)`` so ``EnvServer`` forwards ``process`` settings directly instead of nesting another subprocess.
 
 Config and Launch
 ~~~~~~~~~~~~~~~~~

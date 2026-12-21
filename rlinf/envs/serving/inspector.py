@@ -32,7 +32,7 @@ import yaml
 
 from ..env import Env
 from ..sandbox import Sandbox
-from ..vector_env import VectorEnv
+from ..vector_env import BatchVectorEnv, VectorEnv
 
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
 # server event loop stays alive and EnvClient can re-raise KeyboardInterrupt.
@@ -121,14 +121,26 @@ class _EnvInspector:
                 return True, attr
         return False, None
 
+    @staticmethod
+    def _is_wrapper(obj: Any) -> bool:
+        """Return True iff ``obj`` is a gymnasium/gym Wrapper delegating to ``.env``."""
+        for mod_name in ("gymnasium", "gym"):
+            mod = sys.modules.get(mod_name)
+            wrapper_cls = getattr(mod, "Wrapper", None) if mod is not None else None
+            if isinstance(wrapper_cls, type) and isinstance(obj, wrapper_cls):
+                return True
+        return False
+
     @classmethod
     def walk_chain(cls, obj: Any):
-        """Yield ``obj`` followed by each wrapped ``.env`` object without cycles."""
+        """Yield ``obj`` followed by each wrapped ``.env`` layer across wrapper objects."""
         seen: set[int] = set()
         cur = obj
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
             yield cur
+            if not cls._is_wrapper(cur):
+                break
             found, inner = cls._own_attr(cur, "env")
             cur = inner if found else None
 
@@ -193,13 +205,73 @@ class _EnvInspector:
         return isinstance(obj, ProcessEnv)
 
     @classmethod
+    def find_process_env(cls, env_obj: Any) -> Any | None:
+        """Return the :class:`ProcessEnv` inside ``env_obj``'s wrapper chain, if any."""
+        for target in cls.walk_chain(env_obj):
+            if cls._is_process_env(target):
+                return target
+        return None
+
+    @staticmethod
+    def supports_state_offload(factory: Any) -> bool:
+        """Return whether ``factory`` is a class with ``get_state``/``load_state`` and no custom ``offload``."""
+        if not isinstance(factory, type):
+            return False
+        if getattr(factory, "supports_state_offload", True) is False:
+            return False
+        return (
+            callable(getattr(factory, "get_state", None))
+            and callable(getattr(factory, "load_state", None))
+            and not callable(getattr(factory, "offload", None))
+        )
+
+    @staticmethod
+    def with_process_cfg(
+        env_cfg: Any,
+        process_cfg: Any,
+        *,
+        strip: bool = False,
+    ) -> Any:
+        """Return a copy of ``env_cfg`` with ``process`` updated or stripped."""
+        if env_cfg is None or (process_cfg is None and not strip):
+            return env_cfg
+        proc_dict = process_cfg.to_dict() if process_cfg is not None else None
+        try:
+            from omegaconf import OmegaConf, open_dict
+
+            if OmegaConf.is_config(env_cfg):
+                cloned = copy.deepcopy(env_cfg)
+                with open_dict(cloned):
+                    if strip:
+                        cloned.pop("process", None)
+                    else:
+                        cloned["process"] = proc_dict
+                return cloned
+        except ImportError:
+            pass
+        if isinstance(env_cfg, Mapping):
+            cloned_dict = dict(env_cfg)
+            if strip:
+                cloned_dict.pop("process", None)
+            else:
+                cloned_dict["process"] = proc_dict
+            return cloned_dict
+        return env_cfg
+
+    @classmethod
     def collect_methods(cls, env_obj: Any) -> set[str]:
         """Collect public callable method names along ``env_obj`` and its wrapper chain."""
-        if cls._is_process_env(env_obj):
-            return set(env_obj.remote_methods)
         methods: set[str] = set()
         for target in cls.walk_chain(env_obj):
-            methods.update(cls.collect_class_methods(type(target)))
+            if cls._is_process_env(target):
+                methods.update(target.remote_methods)
+                break
+            target_methods = cls.collect_class_methods(type(target))
+            if isinstance(target, BatchVectorEnv):
+                target_methods.difference_update({"on", "normalize_indices"})
+                if not target.supports_offload:
+                    target_methods.difference_update({"offload", "onload"})
+            methods.update(target_methods)
             try:
                 target_dict = object.__getattribute__(target, "__dict__")
             except AttributeError:
@@ -216,30 +288,33 @@ class _EnvInspector:
         cls, env_obj: Any, method_name: str
     ) -> Callable[..., Any] | None:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
-        if cls._is_process_env(env_obj):
-            if method_name in ("reset", "step", "on_release", "hold", "close"):
-                return getattr(env_obj, method_name)
-            if method_name in (
-                "chunk_step",
-                "evaluate",
-                "prepare_actions",
-                "request_stop",
-            ):
-                return (
-                    getattr(env_obj, method_name)
-                    if env_obj.supports_hook(method_name)
-                    else None
-                )
-            if method_name in ("get_state", "load_state"):
-                return (
-                    getattr(env_obj, method_name)
-                    if env_obj.supports_hook("state_api")
-                    else None
-                )
-            if method_name in env_obj.remote_methods:
-                return getattr(env_obj, method_name)
-            return None
         for target in cls.walk_chain(env_obj):
+            if cls._is_process_env(target):
+                if method_name in ("reset", "step", "on_release", "hold", "close"):
+                    return getattr(target, method_name)
+                if method_name in (
+                    "chunk_step",
+                    "evaluate",
+                    "prepare_actions",
+                    "request_stop",
+                    "offload",
+                    "onload",
+                    "get_state",
+                    "load_state",
+                ):
+                    return (
+                        getattr(target, method_name)
+                        if target.supports_hook(method_name)
+                        else None
+                    )
+                if method_name in target.remote_methods:
+                    return getattr(target, method_name)
+                return None
+            if isinstance(target, BatchVectorEnv):
+                if method_name in ("on", "normalize_indices"):
+                    return None
+                if method_name in ("offload", "onload") and not target.supports_offload:
+                    return None
             for base in type(target).__mro__:
                 if base is object:
                     continue
@@ -263,11 +338,12 @@ class _EnvInspector:
     @classmethod
     def has_custom_on_release(cls, env_obj: Any) -> bool:
         """Return True iff ``env_obj`` overrides the default no-op ``on_release`` hook."""
-        if cls._is_process_env(env_obj):
-            return bool(env_obj.has_custom_on_release)
         release_fn = cls.resolve_method(env_obj, "on_release")
         if not callable(release_fn):
             return False
+        owner = getattr(release_fn, "__self__", None)
+        if owner is not None and cls._is_process_env(owner):
+            return bool(owner.has_custom_on_release)
         raw_fn = getattr(release_fn, "__func__", release_fn)
         return raw_fn not in (Env.on_release, VectorEnv.on_release)
 
@@ -293,11 +369,17 @@ class _EnvInspector:
         *,
         default_num_envs: int,
         env_cfg: Any = None,
+        factory: Any = None,
     ) -> dict[str, Any]:
         """Extract read-only metadata cached once on ``GET /health``."""
-        if cls._is_process_env(env_obj):
-            meta = dict(env_obj.remote_meta)
+        proc_env = cls.find_process_env(env_obj)
+        if proc_env is not None:
+            meta = dict(proc_env.remote_meta)
             meta.setdefault("num_envs", default_num_envs)
+            if factory is not None and not proc_env.supports_hook("instance_spec"):
+                factory_spec = cls.extract_factory_spec(factory, env_cfg)
+                if factory_spec:
+                    meta["spec"] = factory_spec
             return meta
         meta: dict[str, Any] = {
             "num_envs": default_num_envs,
@@ -317,7 +399,7 @@ class _EnvInspector:
                 break
         for target in chain:
             found, dev_val = cls._own_attr(target, "device")
-            if found and dev_val is not None:
+            if found and dev_val is not None and not callable(dev_val):
                 meta["device"] = str(dev_val)
                 break
         for target in chain:
@@ -359,6 +441,10 @@ class _EnvInspector:
             except (TypeError, ValueError):
                 has_var_kw = True
                 accepted = frozenset()
+            if has_var_kw and owner is not None and accepted <= {"args", "kwargs"}:
+                proc_env = cls.find_process_env(owner)
+                if proc_env is not None:
+                    has_var_kw, accepted = proc_env.reset_signature_info
         call_kw: dict[str, Any] = {}
         if seed is not None and (has_var_kw or "seed" in accepted):
             call_kw["seed"] = seed
@@ -382,6 +468,7 @@ class _EnvInspector:
         total_num_processes: int,
         worker_info: Any,
         sandbox: Sandbox | None,
+        process: Any = None,
     ) -> Any:
         """Construct one environment instance, forwarding declared context parameters."""
         try:
@@ -400,6 +487,7 @@ class _EnvInspector:
             "total_num_processes": total_num_processes,
             "worker_info": worker_info,
             "sandbox": sandbox,
+            "process": process,
         }
         var_kw_keys = (
             ("cfg", "num_envs", "seed_offset", "total_num_processes", "worker_info")
@@ -411,7 +499,9 @@ class _EnvInspector:
             if key in params:
                 param = params[key]
                 if val is not None or (
-                    is_vector_mode and param.default is inspect.Parameter.empty
+                    is_vector_mode
+                    and key != "process"
+                    and param.default is inspect.Parameter.empty
                 ):
                     kwargs[key] = val
             elif has_var_kw and key in var_kw_keys and val is not None:
@@ -468,12 +558,12 @@ class _EnvInspector:
 
     @classmethod
     def is_physical(cls, env_obj: Any) -> bool:
-        if cls._is_process_env(env_obj):
-            return bool(env_obj.physical)
-        return any(
-            isinstance(target, Env) and target.physical
-            for target in cls.walk_chain(env_obj)
-        )
+        for target in cls.walk_chain(env_obj):
+            if cls._is_process_env(target):
+                return bool(target.physical)
+            if isinstance(target, Env) and target.physical:
+                return True
+        return False
 
     @staticmethod
     def cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
@@ -689,6 +779,13 @@ class _YamlConfigLoader:
             else None
         )
         env_dir = OmegaConf.select(cfg, "env.dir", default=None)
+        env_python = OmegaConf.select(cfg, "env.python", default=None)
+        raw_env_process = OmegaConf.select(cfg, "env.process", default=None)
+        env_process = (
+            OmegaConf.to_container(raw_env_process, resolve=True)
+            if OmegaConf.is_config(raw_env_process)
+            else raw_env_process
+        )
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
@@ -704,6 +801,8 @@ class _YamlConfigLoader:
             "split_dict": split_dict,
             "sandboxes": sandboxes,
             "env_dir": env_dir,
+            "env_python": env_python,
+            "env_process": env_process,
             "delay_sampler": delay_sampler,
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
@@ -789,6 +888,8 @@ class _YamlConfigLoader:
             "split_dict": dict(split_dict),
             "sandboxes": raw_dict.get("sandboxes"),
             "env_dir": env_root.get("dir"),
+            "env_python": env_root.get("python"),
+            "env_process": env_root.get("process"),
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,

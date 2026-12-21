@@ -23,13 +23,14 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.dexjoco.utils import TASK_STEP_LIMITS
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
     to_tensor,
     valid_action_mask_from_counts,
 )
+from rlinf.envs.vector_env import BatchVectorEnv
 from rlinf.utils.logging import get_logger
 
 
@@ -197,7 +198,7 @@ class DexJoCoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = ProcessEnvGroup(env_fns)
+        self.env = BatchVectorEnv(env_fns, process=ProcessConfig.from_cfg(self.cfg))
 
     def get_env_fns(self):
         init_params = OmegaConf.to_container(self.cfg.init_params, resolve=True)

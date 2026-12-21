@@ -53,23 +53,23 @@ Environment Serving
 Process Hosting
 ---------------
 
+.. autoclass:: rlinf.envs.process.config.ProcessConfig
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.process.host.ProcessEnv
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.process.group.ProcessEnvGroup
+.. autoclass:: rlinf.envs.process.config.OffloadMode
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.process.group.OffloadMode
+.. autoclass:: rlinf.envs.process.config.StartMethod
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.process.group.StartMethod
-   :members:
-   :member-order: bysource
-
-.. autofunction:: rlinf.envs.process.group.per_env
+.. autofunction:: rlinf.envs.process.worker.per_env
 
 Environment Registry
 --------------------

@@ -43,6 +43,7 @@ from rlinf.config import (
     validate_env_sandbox_cfg,
 )
 from rlinf.envs import (
+    BatchVectorEnv,
     BwrapSandbox,
     ContainerSandbox,
     Env,
@@ -56,6 +57,7 @@ from rlinf.envs import (
     LocalWorkspaceSandbox,
     NonoSandbox,
     OpenEnvAdapter,
+    ProcessConfig,
     ProcessEnv,
     ResourceSpec,
     SandboxCapabilities,
@@ -942,7 +944,7 @@ def test_sandboxes_yaml_parsing_and_validation():
                 "train": {
                     "env_type": "maniskill",
                     "python": "/opt/venv/maniskill/bin/python",
-                    "subprocess": True,
+                    "process": {"num_threads": 2, "rpc_timeout_s": 60.0},
                     "sandbox": "ws",
                     "transport_compression": "none",
                 },
@@ -2345,15 +2347,13 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_
         and importlib.util.find_spec("sapien") is not None
         and importlib.util.find_spec("mani_skill") is not None
     ):
-        from rlinf.envs.sim.maniskill.maniskill_offload_env import (
-            ManiskillOffloadEnv,
-        )
+        from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 
-        for name in ("reset", "step", "chunk_step", "update_reset_state_ids"):
-            assert name in ManiskillOffloadEnv.__dict__
-        exported = _EnvInspector.collect_class_methods(ManiskillOffloadEnv)
+        assert _EnvInspector.supports_state_offload(ManiskillEnv)
+        exported = _EnvInspector.collect_class_methods(ManiskillEnv)
         assert "update_reset_state_ids" in exported
         assert "capture_image" in exported
+        assert "get_state" in exported and "load_state" in exported
 
     # 2. serialize_worker_info preserves GPU HardwareInfo and rejects RobotInfo subclasses (F2).
     gpu_wi = WorkerInfo(
@@ -3367,7 +3367,7 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
 
 
 class _StatefulProcessEnv(Env):
-    """Real single-instance env supporting state snapshot/restore for ProcessEnvGroup tests."""
+    """Real single-instance env supporting state snapshot/restore for BatchVectorEnv tests."""
 
     def __init__(self, slot: int = 0) -> None:
         self.slot = slot
@@ -3443,13 +3443,13 @@ class _StatefulProcessEnv(Env):
 
 
 @pytest.mark.parametrize("in_process", [False, True])
-def test_process_env_group_broadcast_scatter_subset_indexing_and_errors(
+def test_batch_vector_env_broadcast_scatter_subset_indexing_and_errors(
     in_process: bool,
 ):
-    from rlinf.envs import ProcessEnvGroup, per_env
+    from rlinf.envs import BatchVectorEnv, per_env
 
     fns = [functools.partial(_StatefulProcessEnv, i) for i in range(3)]
-    with ProcessEnvGroup(fns, in_process=in_process) as group:
+    with BatchVectorEnv(fns, in_process=in_process) as group:
         assert len(group) == 3
         assert group.in_process is in_process
 
@@ -3498,11 +3498,11 @@ def test_process_env_group_broadcast_scatter_subset_indexing_and_errors(
         group.set_flag(True)
 
 
-def test_process_env_group_respawn_offload_and_tensor_ownership():
-    from rlinf.envs import ProcessEnvGroup, per_env
+def test_batch_vector_env_respawn_offload_and_tensor_ownership():
+    from rlinf.envs import BatchVectorEnv, per_env
 
     fns = [functools.partial(_StatefulProcessEnv, i) for i in range(2)]
-    with ProcessEnvGroup(fns, offload="process_respawn") as group:
+    with BatchVectorEnv(fns, offload="process_respawn") as group:
         pids_before = group.sleep_and_pid(0.0)
         assert group.add_pair(0, per_env([7, 13])) == [7, 23]
 
@@ -3544,7 +3544,7 @@ def test_process_env_group_respawn_offload_and_tensor_ownership():
 def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
     from rlinf.envs import (
         BatchVectorEnv,
-        ProcessEnvGroup,
+        ProcessEnv,
         SandboxRegistry,
         per_env,
     )
@@ -3589,7 +3589,7 @@ def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
             obs3["vec"], np.array([[14, 0], [57, 1], [26, 2]], dtype=np.float32)
         )
 
-    # 3. Migrated RobocasaWorkerEnv + _IsaacLabWorkerEnv work over real ProcessEnvGroup.
+    # 3. Migrated RobocasaWorkerEnv + _IsaacLabWorkerEnv work over BatchVectorEnv / ProcessEnv.
     class _FakeRobocasaSim:
         def __init__(self, tag: str) -> None:
             self.tag = tag
@@ -3610,18 +3610,18 @@ def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
         def close(self):
             self.closed = True
 
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [
             functools.partial(RobocasaWorkerEnv, lambda t=t: _FakeRobocasaSim(t))
             for t in ("a", "b")
         ]
     ) as rc_group:
-        reset_out = rc_group.reset()
+        reset_out = rc_group.call("reset")
         assert [r[1]["ep_meta"]["lang"] for r in reset_out] == ["a", "b"]
         rc_group.on([1]).reconfigure(
             per_env([lambda: _FakeRobocasaSim("reconfigured")])
         )
-        step_out = rc_group.step(per_env([1, 2]))
+        step_out = rc_group.call("step", per_env([1, 2]))
         assert [r[3]["success"] for r in step_out] == [False, True]
         assert [r[3]["ep_meta"]["lang"] for r in step_out] == ["a", "reconfigured"]
 
@@ -3655,15 +3655,12 @@ def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         marker = str(Path(tmpdir) / "closed.txt")
-        with ProcessEnvGroup(
-            [
-                functools.partial(
-                    _IsaacLabWorkerEnv, lambda: (_FakeIsaacEnv(), _FakeSimApp(marker))
-                )
-            ]
-        ) as isaac_group:
-            worker = isaac_group[0]
-            assert worker.device() == torch.device("cpu")
+        with ProcessEnv(
+            functools.partial(
+                _IsaacLabWorkerEnv, lambda: (_FakeIsaacEnv(), _FakeSimApp(marker))
+            )
+        ) as worker:
+            assert worker.call("device") == torch.device("cpu")
             obs, _ = worker.reset(seed=7, env_ids=torch.tensor([0, 1]))
             assert obs == {"seed": 7, "ids": [0, 1]}
             step_obs, rew, *_ = worker.step(torch.tensor([1.0, 2.0]))
@@ -3697,7 +3694,7 @@ assert "msgpack" not in sys.modules, "SandboxRegistry must stay pure Python"
 assert "torch" not in sys.modules, "RLINF_EXT_MODULE load must not pull torch"
 assert "ray" not in sys.modules, "RLINF_EXT_MODULE load must not pull ray"
 
-from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessEnvGroup, per_env
+from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessConfig, per_env
 
 assert "torch" not in sys.modules, "torch should not be imported"
 assert "ray" not in sys.modules, "ray should not be imported"
@@ -3728,7 +3725,7 @@ with BatchVectorEnv(TinyEnv, num_envs=2, offload="process_respawn") as vec:
     obs, rew, *_ = vec.step([2, 3])
     assert obs == [7, 9] and rew == [2.0, 3.0]
     # Exercise LocalConnection SHM path (> 64 KiB) without importing torch or ray.
-    frames = vec.group.render_big()
+    frames = vec.render_big()
     assert len(frames) == 2 and frames[0].shape == (128, 128, 6) and int(frames[0][0, 0, 0]) == 7
     assert int(frames[1][0, 0, 0]) == 9
     vec.offload(keep_state=True)
@@ -3756,37 +3753,58 @@ assert "ray" not in sys.modules, "ray must stay unloaded after BatchVectorEnv ru
     )
 
 
-class _FakeManiskillCore:
-    """Minimal stateful worker core for ManiskillOffloadEnv lifecycle tests."""
+class _StateOffloadVectorEnv(VectorEnv):
+    """Minimal stateful VectorEnv with get_state/load_state for EnvServer offload tests."""
+
+    metadata: dict[str, Any] = {"render_fps": 10}
 
     def __init__(
         self,
-        cfg: Any,
-        num_envs: int,
-        seed_offset: int,
-        total_num_processes: int,
-        worker_info: Any,
+        cfg: Any = None,
+        num_envs: int = 2,
+        seed_offset: int = 0,
+        total_num_processes: int = 1,
+        worker_info: Any = None,
     ) -> None:
-        del cfg, num_envs, seed_offset, total_num_processes, worker_info
+        del total_num_processes, worker_info
+        self.cfg = cfg
+        self.num_envs = int(num_envs)
+        self.seed = 100 + int(seed_offset)
         self.reset_count = 0
         self.step_count = 0
+        self._initialized = False
 
     def reset(
-        self, options: dict[str, Any] | None = None
-    ) -> tuple[int, dict[str, Any]]:
-        del options
+        self, seed: Any = None, options: dict[str, Any] | None = None
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        del seed, options
+        self._initialized = True
         self.reset_count += 1
         self.step_count = 0
-        return self.reset_count, {}
+        obs = {"main_images": np.zeros((self.num_envs, 4, 4, 3), dtype=np.uint8)}
+        return obs, {"pid": os.getpid()}
 
-    def step(self, action: Any = 1) -> tuple[int, float, bool, bool, dict[str, Any]]:
+    def step(self, action: Any = 1):
         self.step_count += int(action)
-        return self.step_count, 0.0, False, False, {}
+        obs = {
+            "main_images": np.full(
+                (self.num_envs, 4, 4, 3), self.step_count % 256, dtype=np.uint8
+            )
+        }
+        return (
+            obs,
+            np.ones(self.num_envs, dtype=np.float32),
+            np.zeros(self.num_envs, dtype=bool),
+            np.zeros(self.num_envs, dtype=bool),
+            {"pid": os.getpid()},
+        )
 
-    def counts(self) -> tuple[int, int]:
-        return self.reset_count, self.step_count
+    def counts(self) -> tuple[int, int, int]:
+        return self.reset_count, self.step_count, os.getpid()
 
-    def get_state(self) -> bytes:
+    def get_state(self) -> bytes | None:
+        if not self._initialized:
+            return None
         return json.dumps(
             {"reset_count": self.reset_count, "step_count": self.step_count}
         ).encode()
@@ -3795,6 +3813,7 @@ class _FakeManiskillCore:
         data = json.loads(state.decode())
         self.reset_count = int(data["reset_count"])
         self.step_count = int(data["step_count"])
+        self._initialized = True
 
     def close(self) -> None:
         return None
@@ -3803,10 +3822,10 @@ class _FakeManiskillCore:
 def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     import inspect
 
-    from rlinf.envs import BatchVectorEnv, ProcessEnvGroup, per_env
+    from rlinf.envs import BatchVectorEnv, per_env
 
     # F3: Scatter serialization failure on worker > 0 still drains earlier workers.
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_StatefulProcessEnv, i) for i in range(2)]
     ) as group:
         with pytest.raises(TypeError):
@@ -3814,8 +3833,7 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
         # Worker 0 received 10 and was drained; worker 1 was never sent the lock.
         assert group.add_pair(0, per_env([1, 2])) == [11, 12]
 
-    # F5: onload() exposes no dead `force` knob on ProcessEnvGroup or BatchVectorEnv.
-    assert "force" not in inspect.signature(ProcessEnvGroup.onload).parameters
+    # F5: onload() exposes no dead `force` knob on BatchVectorEnv.
     assert "force" not in inspect.signature(BatchVectorEnv.onload).parameters
 
     # F7: EnvServer.from_manifest honors a custom manifest reusing a built-in name.
@@ -3830,15 +3848,15 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
 
     asyncio.run(_check_custom_manifest())
 
-    # F8: ProcessEnvGroup over LocalConnection returns owned tensors/arrays that
+    # F8: BatchVectorEnv over LocalConnection returns owned tensors/arrays that
     # survive child offload/termination and leaves no orphaned /dev/shm segments.
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_StatefulProcessEnv, 3)],
         offload="process_respawn",
     ) as group:
         large_cpu = group[0].make_large_payload()
         assert not large_cpu["tensor"].is_shared()
-        peer_pool = group._conns[0]._peer_pool_name
+        peer_pool = group._pool._conns[0]._peer_pool_name
         assert peer_pool is not None
         group.offload(keep_state=False)
         torch.testing.assert_close(
@@ -4050,17 +4068,17 @@ def test_phase2_review_regressions_sim_closures_and_d4rl_seed(tmp_path: Path):
                 """
                 import functools
                 import numpy as np
-                from rlinf.envs.process import ProcessEnvGroup
+                from rlinf.envs import BatchVectorEnv
                 from rlinf.envs.sim.d4rl.d4rl_env import _D4RLWorkerEnv
 
-                with ProcessEnvGroup(
+                with BatchVectorEnv(
                     [
                         functools.partial(_D4RLWorkerEnv, "wrapped", None),
                         functools.partial(_D4RLWorkerEnv, "legacy", None),
                     ],
                     in_process=True,
                 ) as g:
-                    out = g.reset(seed=77)
+                    out = g.call("reset", seed=77)
                     assert np.allclose(out[0], [77.0]), f"wrapped seed lost: {out[0]}"
                     assert np.allclose(out[1], [77.0]), f"legacy seed lost: {out[1]}"
                 """
@@ -4077,47 +4095,222 @@ def test_phase2_review_regressions_sim_closures_and_d4rl_seed(tmp_path: Path):
     assert d4rl_proc.returncode == 0, f"D4RL seed check failed:\n{d4rl_proc.stderr}"
 
 
-def test_maniskill_offload_env_preserves_state_across_forced_onload(monkeypatch):
-    pytest.importorskip("mani_skill")
-    from rlinf.envs.sim.maniskill import maniskill_offload_env as mod
+class _TuningProbeEnv(Env):
+    """Top-level Env reporting child OS thread/affinity/env-var and parent PID."""
 
-    monkeypatch.setattr(mod, "_ManiskillEnvCore", _FakeManiskillCore)
-    cfg = OmegaConf.create({"auto_reset": True})
-    env = mod.ManiskillOffloadEnv(
-        cfg=cfg,
-        num_envs=2,
-        seed_offset=0,
-        total_num_processes=1,
-        worker_info=None,
+    def reset(self, *, seed: Any = None, options: Any = None):
+        del seed, options
+        return self.probe(), {}
+
+    def step(self, action: Any):
+        del action
+        return self.probe(), 0.0, False, False, {}
+
+    def probe(self) -> dict[str, Any]:
+        affinity = (
+            sorted(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else None
+        )
+        return {
+            "pid": os.getpid(),
+            "ppid": os.getppid(),
+            "omp": os.environ.get("OMP_NUM_THREADS"),
+            "mkl": os.environ.get("MKL_NUM_THREADS"),
+            "tag": os.environ.get("RLINF_PROC_TUNING_TAG"),
+            "affinity": affinity,
+        }
+
+
+class _ManagedBatchTuningEnv(BatchVectorEnv[_TuningProbeEnv]):
+    """BatchVectorEnv subclass hosted directly by EnvServer (must not double-nest)."""
+
+    def __init__(
+        self,
+        num_envs: int = 2,
+        process: Any = None,
+        cfg: Any = None,
+    ) -> None:
+        del cfg
+        super().__init__(_TuningProbeEnv, num_envs=num_envs, process=process)
+
+
+class _CfgForwardManagedEnv(VectorEnv):
+    """Simulated multi-process env with manages_subprocesses=True reading cfg.process."""
+
+    def __init__(self, cfg: Any = None, num_envs: int = 2, **_kwargs: Any) -> None:
+        self.cfg = cfg
+        self.num_envs = int(num_envs)
+        self.received_process = ProcessConfig.from_cfg(cfg)
+
+    def reset(self, *, seed: Any = None, options: Any = None, env_ids: Any = None):
+        del seed, options, env_ids
+        return {"pid": os.getpid()}, {}
+
+    def step(self, actions: Any):
+        del actions
+        return (
+            {"pid": os.getpid()},
+            [0.0] * self.num_envs,
+            [False] * self.num_envs,
+            [False] * self.num_envs,
+            {},
+        )
+
+    def get_received_process(self) -> dict[str, Any] | None:
+        return (
+            self.received_process.to_dict()
+            if self.received_process is not None
+            else None
+        )
+
+
+def test_env_server_auto_state_offload_preserves_state_and_record_video_wrapper(
+    tmp_path: Path,
+):
+    """enable_offload=True auto-enables ProcessEnv respawn offload with RecordVideo outside."""
+    from rlinf.envs.process import OffloadMode
+    from rlinf.envs.serving.inspector import _EnvInspector
+
+    video_dir = tmp_path / "videos"
+    wrapper_cfg = {
+        "video_cfg": {
+            "save_video": True,
+            "video_base_dir": str(video_dir),
+            "info_on_video": False,
+        }
+    }
+
+    async def _run():
+        async with EnvServer(
+            _StateOffloadVectorEnv,
+            num_envs=2,
+            env_cfg={"enable_offload": True},
+            shard=ShardConfig(wrapper_cfg=wrapper_cfg),
+        ) as srv:
+            hosted_env = srv._envs[0].env
+            proc_env = _EnvInspector.find_process_env(hosted_env)
+            assert proc_env is not None
+            assert proc_env.offload_mode is OffloadMode.PROCESS_RESPAWN
+            assert type(hosted_env).__name__ == "RecordVideo"
+
+            async with srv.client() as root:
+                assert "offload" in root.methods and "onload" in root.methods
+                env0 = root[0]
+                # Pre-reset offload succeeds cleanly via get_state() -> None.
+                await env0.offload()
+                assert proc_env.is_offloaded is True
+                assert proc_env.has_saved_state is False
+                assert await env0.onload() is False
+
+                await env0.reset()
+                await env0.step(5)
+                rc1, sc1, pid1 = await env0.counts()
+                assert (rc1, sc1) == (1, 5) and pid1 != os.getpid()
+                buffered_before = len(hosted_env.render_images)
+                assert buffered_before >= 2
+
+                # Offload snapshots state and terminates child; RecordVideo frames survive.
+                await env0.offload()
+                assert proc_env.is_offloaded is True
+                assert proc_env.has_saved_state is True
+                assert len(hosted_env.render_images) == buffered_before
+
+                # Onload respawns a fresh child process and restores exact state.
+                assert await env0.onload() is True
+                rc2, sc2, pid2 = await env0.counts()
+                assert (rc2, sc2) == (1, 5)
+                assert pid2 != pid1 and pid2 != os.getpid()
+
+                # Calling onload() again while already running preserves state.
+                assert await env0.onload() is False
+                rc3, sc3, pid3 = await env0.counts()
+                assert (rc3, sc3, pid3) == (1, 5, pid2)
+
+                # Subsequent step continues from restored state and keeps appending video frames.
+                await env0.step(2)
+                rc4, sc4, _ = await env0.counts()
+                assert (rc4, sc4) == (1, 7)
+                assert len(hosted_env.render_images) > buffered_before
+
+    asyncio.run(_run())
+
+
+def test_process_config_os_tuning_and_single_layer_subprocess_guarantee():
+    """ProcessConfig applies OS tuning in children and EnvServer never double-nests subprocesses."""
+    from rlinf.envs import BatchVectorEnv, ProcessConfig, ProcessEnv
+    from rlinf.envs.serving.inspector import _EnvInspector
+
+    chosen_cores: tuple[int, ...] | None = None
+    if hasattr(os, "sched_getaffinity"):
+        avail = sorted(os.sched_getaffinity(0))
+        if avail:
+            chosen_cores = (avail[0],)
+
+    cfg = ProcessConfig(
+        num_threads=2,
+        cpu_affinity=chosen_cores,
+        env_vars={"RLINF_PROC_TUNING_TAG": "tuned"},
     )
-    try:
-        # __init__ bootstraps once for auto_reset=True.
-        assert env.counts() == (1, 0)
-        env.step(5)
-        assert env.counts() == (1, 5)
 
-        # Forced onload while already running with valid state must NOT reset.
-        env.onload(force=True)
-        assert env.counts() == (1, 5)
+    # 1. ProcessEnv applies num_threads, env_vars, and cpu_affinity inside child.
+    with ProcessEnv(_TuningProbeEnv, process=cfg) as penv:
+        info = penv.probe()
+        assert info["pid"] != os.getpid()
+        assert info["ppid"] == os.getpid()
+        assert info["omp"] == "2" and info["mkl"] == "2"
+        assert info["tag"] == "tuned"
+        if chosen_cores is not None:
+            assert info["affinity"] == list(chosen_cores)
 
-        # Offload with state + onload restores exact state without resetting.
-        env.offload(keep_state=True)
-        env.onload()
-        assert env.counts() == (1, 5)
+    # 2. BatchVectorEnv applies the same ProcessConfig to all worker children.
+    with BatchVectorEnv(_TuningProbeEnv, num_envs=2, process=cfg) as vec:
+        infos = vec.probe()
+        assert len(infos) == 2
+        for info in infos:
+            assert info["pid"] != os.getpid()
+            assert info["ppid"] == os.getpid()
+            assert info["omp"] == "2" and info["mkl"] == "2"
+            assert info["tag"] == "tuned"
+            if chosen_cores is not None:
+                assert info["affinity"] == list(chosen_cores)
 
-        # Forced onload after a state-restoring onload must NOT clobber state.
-        env.onload(force=True)
-        assert env.counts() == (1, 5)
+    # 3. EnvServer never wraps BatchVectorEnv or manages_subprocesses=True envs in ProcessEnv;
+    #    it forwards ProcessConfig so there is strictly at most 1 subprocess layer.
+    async def _run():
+        async with EnvServer(
+            _ManagedBatchTuningEnv,
+            num_envs=2,
+            process=cfg,
+        ) as batch_srv:
+            assert _EnvInspector.find_process_env(batch_srv._envs[0].env) is None
+            async with batch_srv.client() as client:
+                obs_batch, _ = await client.reset()
+                assert len(obs_batch["pid"]) == 2
+                assert all(pid != os.getpid() for pid in obs_batch["pid"])
+                assert obs_batch["ppid"] == [os.getpid(), os.getpid()]
+                assert obs_batch["omp"] == ["2", "2"]
+                assert obs_batch["tag"] == ["tuned", "tuned"]
 
-        # Offload without state drops state; onload bootstraps once, then stays intact.
-        env.offload(keep_state=False)
-        env.onload()
-        assert env.counts() == (1, 0)
-        env.step(3)
-        env.onload(force=True)
-        assert env.counts() == (1, 3)
-    finally:
-        env.close()
+        manifest = EnvManifest.embodied(
+            "cfg_fwd_managed",
+            loader=_CfgForwardManagedEnv,
+            manages_subprocesses=True,
+        )
+        async with EnvServer.from_manifest(
+            manifest,
+            num_envs=2,
+            process={"num_threads": 3, "env_vars": {"RLINF_PROC_TUNING_TAG": "fwd"}},
+            env_cfg={"foo": "bar"},
+        ) as managed_srv:
+            assert _EnvInspector.find_process_env(managed_srv._envs[0].env) is None
+            async with managed_srv.client() as client:
+                received = await client[0].get_received_process()
+                assert received is not None
+                assert received["num_threads"] == 3
+                assert received["env_vars"] == {"RLINF_PROC_TUNING_TAG": "fwd"}
+
+    asyncio.run(_run())
 
 
 class _SlowFastProcessEnv:
@@ -4278,13 +4471,13 @@ class _ActionAdaptVectorEnv(VectorEnv):
 def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
     tmp_path: Path,
 ):
-    from rlinf.envs import ProcessEnvGroup
+    from rlinf.envs import BatchVectorEnv
 
-    # F1: Timeout tears down workers and faults group instead of returning stale replies.
-    with ProcessEnvGroup(
+    # F1: Timeout tears down workers and faults pool instead of returning stale replies.
+    with BatchVectorEnv(
         [_SlowFastProcessEnv], rpc_timeout_s=30.0, offload="process_respawn"
     ) as group:
-        group._rpc_timeout_s = 0.4
+        group._pool._rpc_timeout_s = 0.4
         with pytest.raises(TimeoutError):
             group.slow(2.0)
         time.sleep(0.2)
@@ -4293,14 +4486,14 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         with pytest.raises(RuntimeError, match="offload\\(keep_state=False\\)"):
             group.offload(keep_state=True)
         # Explicit stateless offload + onload recovers cleanly.
-        group._rpc_timeout_s = 30.0
+        group._pool._rpc_timeout_s = 30.0
         group.offload(keep_state=False)
         assert group.onload() is False
         assert group.fast() == ["FROM_FAST"]
 
     # F3: onload() preserves _saved_states and kills un-restored workers if load_state fails.
     marker = str(tmp_path / "fail_once.txt")
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_FailOnceLoadEnv, marker)], offload="process_respawn"
     ) as group:
         assert group.add(42) == [42]
@@ -4310,7 +4503,7 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
             group.onload()
         assert group.is_offloaded is True
         assert group.has_saved_state is True
-        assert group._procs == []
+        assert group._pool._procs == []
         # Retrying onload() restores the preserved state cleanly.
         assert group.onload() is True
         assert group.get_v() == [42]
@@ -4324,7 +4517,7 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         slow_marker = tmp_path / f"slow_init_done_{order_idx}.txt"
         t0 = time.monotonic()
         with pytest.raises(ValueError, match="fast init failure"):
-            ProcessEnvGroup(
+            BatchVectorEnv(
                 [
                     functools.partial(
                         _InitDelayOrFailEnv, d, f, str(slow_marker) if d > 0 else None
@@ -4335,17 +4528,17 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         assert not slow_marker.exists()
         assert time.monotonic() - t0 < 25.0
 
-    # Round-3 F1: KeyboardInterrupt during Phase-1 scatter faults the group instead
+    # Round-3 F1: KeyboardInterrupt during Phase-1 scatter faults the pool instead
     # of leaving stale replies in earlier workers' pipes.
     from rlinf.envs import per_env
 
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         offload="process_respawn",
     ) as group:
         with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
             group.bump(per_env(["STALE", _InterruptOnPickle()]))
-        assert group._procs == []
+        assert group._pool._procs == []
         with pytest.raises(RuntimeError, match="interrupted"):
             group.bump("FRESH")
         group.offload(keep_state=False)
@@ -4354,13 +4547,13 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
 
     # Round-3 F2 + Round-4 F2: Worker crash reaps exitcode, terminates surviving
     # workers, and faults both RPC calls and onload().
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         offload="process_respawn",
     ) as group:
         with pytest.raises(RuntimeError, match="exitcode=9"):
             group.on([1]).crash()
-        assert group._procs == []
+        assert group._pool._procs == []
         with pytest.raises(RuntimeError, match="disconnected"):
             group.bump("AFTER_CRASH")
         with pytest.raises(RuntimeError, match="disconnected"):
@@ -4370,14 +4563,14 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         assert group.bump("RECOVERED") == [(0, 1, "RECOVERED"), (1, 1, "RECOVERED")]
 
     # Round-4 F1: Worker recv() unpickling failure emits explicit "fatal" tag,
-    # raises the error, tears down surviving siblings, and faults the group.
-    with ProcessEnvGroup(
+    # raises the error, tears down surviving siblings, and faults the pool.
+    with BatchVectorEnv(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         offload="process_respawn",
     ) as group:
         with pytest.raises(RuntimeError, match="corrupt worker payload"):
             group.bump(per_env([_BadUnpickle(), "ok"]))
-        assert group._procs == []
+        assert group._pool._procs == []
         with pytest.raises(RuntimeError, match="failed fatally"):
             group.bump("AFTER_FATAL")
         group.offload(keep_state=False)
@@ -4386,7 +4579,7 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
 
     # Round-4 F3 + F4: Phase-2 wait detects worker 1 crash fast even while worker 0
     # is slow, and offload='none' fault message omits offload(keep_state=False).
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         offload="none",
     ) as group:
@@ -4394,7 +4587,7 @@ def test_phase2_round2_regressions_timeout_onload_rollback_and_fast_init_fail(
         with pytest.raises(RuntimeError, match="exitcode=9"):
             group.slow_or_crash(per_env([10.0, 0.0]), per_env([False, True]))
         assert time.monotonic() - t0 < 5.0
-        assert group._procs == []
+        assert group._pool._procs == []
         with pytest.raises(RuntimeError) as exc_info:
             group.fast()
         assert "close() it." in str(exc_info.value)
@@ -4633,25 +4826,25 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
     import multiprocessing as mp
 
     from rlinf.envs import (
+        BatchVectorEnv,
         EnvInstaller,
         EnvManifest,
         EnvMode,
         EnvRegistry,
-        ProcessEnvGroup,
     )
     from rlinf.envs.install.manifest import LazyEnvLoader
 
-    # 1. ProcessEnvGroup(start_method="fork") closes inherited parent sockets in
+    # 1. BatchVectorEnv(start_method="fork") closes inherited parent sockets in
     #    children so closing the parent connection delivers EOF immediately.
     if "fork" in mp.get_all_start_methods():
-        group = ProcessEnvGroup(
+        group = BatchVectorEnv(
             [functools.partial(_SlowFastProcessEnv, i) for i in range(3)],
             start_method="fork",
         )
         try:
             assert group.fast() == ["FROM_FAST", "FROM_FAST", "FROM_FAST"]
-            procs = list(group._procs)
-            for conn in group._conns:
+            procs = list(group._pool._procs)
+            for conn in group._pool._conns:
                 conn.close()
             for proc in procs:
                 proc.join(timeout=5.0)
@@ -4662,11 +4855,11 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
             group.close()
 
     # 2. Tight RPC deadline raises TimeoutError (not worker disconnect / BlockingIOError).
-    with ProcessEnvGroup(
+    with BatchVectorEnv(
         [functools.partial(_SlowFastProcessEnv, i) for i in range(2)],
         rpc_timeout_s=30.0,
     ) as group:
-        group._rpc_timeout_s = 0.0
+        group._pool._rpc_timeout_s = 0.0
         with pytest.raises(TimeoutError):
             group.fast()
 
@@ -4880,14 +5073,14 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
 
     asyncio.run(_check_fork_device_and_seed_validation())
 
-    # 9. ProcessEnvGroup & BatchVectorEnv reject float/str/dict/bool boundary misuse.
+    # 9. BatchVectorEnv rejects float/str/dict/bool boundary misuse.
     with BatchVectorEnv(_MinimalEnv, num_envs=2, in_process=True) as bv_strict:
         with pytest.raises(TypeError):
-            _ = bv_strict.group[0.9]  # type: ignore[index]
+            _ = bv_strict[0.9]  # type: ignore[index]
         with pytest.raises(TypeError):
-            _ = bv_strict.group["0"]  # type: ignore[index]
+            _ = bv_strict["0"]  # type: ignore[index]
         with pytest.raises(TypeError):
-            bv_strict.group.on("01")  # type: ignore[arg-type]
+            bv_strict.on("01")  # type: ignore[arg-type]
         with pytest.raises(TypeError):
             bv_strict.reset(seed="42")  # type: ignore[arg-type]
         with pytest.raises(TypeError):
@@ -4943,7 +5136,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
 
 
 class _SubprocessLifecycleEnv(Env):
-    """Top-level Env for testing ProcessEnv / EnvServer(subprocess=True) across spawn."""
+    """Top-level Env for testing ProcessEnv / EnvServer(process=True) across spawn."""
 
     physical = True
 
@@ -5055,8 +5248,8 @@ def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
 ):
     """Layer 1 (python), Layer 2 (subprocess), and Layer 3 (LocalSandbox) compose cleanly."""
     # Invalid combinations fail fast at construction time.
-    with pytest.raises(ValueError, match="Cannot combine subprocess=True"):
-        EnvServer(CounterEnv, subprocess=True, sandbox=LocalSandbox())
+    with pytest.raises(ValueError, match="Cannot combine process="):
+        EnvServer(CounterEnv, process=True, sandbox=LocalSandbox())
     with pytest.raises(
         ValueError, match="neither a Python loader/factory nor a Sandbox"
     ):
@@ -5082,13 +5275,13 @@ def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
                 res = await c.exec(["cat", "hello.txt"])
                 assert res.exit_code == 0 and res.stdout == "layer1+layer3"
 
-        # Layer 2: subprocess=True gives each hosted instance its own child process,
+        # Layer 2: process=True gives each hosted instance its own child process,
         # preserves static_spec, filters reset kwargs, runs hold() -> on_release(),
         # and shuts down promptly even if a child call is hung.
         async with EnvServer(
             _SubprocessLifecycleEnv,
             num_envs=2,
-            subprocess=True,
+            process=True,
             env_cfg=OmegaConf.create({"tag": "v2"}),
         ) as sub_srv:
             async with sub_srv.client() as root:
@@ -5274,5 +5467,255 @@ def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context
                 # Once chunk_step completes, c2 claims the slot cleanly.
                 o2, _ = await c2.reset(seed=2)
                 assert o2 == {"seed": 2}
+
+    asyncio.run(_run())
+
+
+class _DeviceMethodWorker:
+    """Child worker defining ``def device(self)`` (like ``_IsaacLabWorkerEnv``)."""
+
+    def device(self) -> torch.device:
+        return torch.device("cpu")
+
+    def reset(self) -> tuple[int, dict[str, Any]]:
+        return 0, {}
+
+    def step(self, action: Any):
+        return action, 0.0, False, False, {}
+
+    def close(self) -> None:
+        return None
+
+
+class _InternalProcessSimAdapter(VectorEnv):
+    """Sim adapter storing internal ProcessEnv on ``self.env`` (like IsaaclabBaseEnv)."""
+
+    def __init__(self, cfg: Any = None, num_envs: int = 2, **_kwargs: Any) -> None:
+        self.cfg = cfg
+        self.num_envs = int(num_envs)
+        self.env = ProcessEnv(_DeviceMethodWorker)
+        self.device = self.env.call("device")
+
+    def reset(self, *, seed: Any = None, options: Any = None, env_ids: Any = None):
+        del seed, options, env_ids
+        return self.env.reset()
+
+    def step(self, actions: Any):
+        return self.env.step(actions)
+
+    def close(self) -> None:
+        self.env.close()
+
+
+class _InternalBatchSimAdapter(VectorEnv):
+    """Sim adapter storing internal BatchVectorEnv on ``self.env`` (like LiberoEnv)."""
+
+    def __init__(self, cfg: Any = None, num_envs: int = 2, **_kwargs: Any) -> None:
+        self.cfg = cfg
+        self.num_envs = int(num_envs)
+        self.device = torch.device("cpu")
+        self.env = BatchVectorEnv(
+            _StatefulProcessEnv, num_envs=self.num_envs, in_process=True
+        )
+
+    def reset(self, *, seed: Any = None, options: Any = None, env_ids: Any = None):
+        return self.env.reset(seed=seed, options=options, env_ids=env_ids)
+
+    def step(self, actions: Any):
+        return self.env.step(actions)
+
+    def close(self) -> None:
+        self.env.close()
+
+
+class _OffloadOnlyEnv(Env):
+    """Env defining ``offload(clear_cache=...)`` without ``onload()`` (like RoboTwinEnv)."""
+
+    def __init__(self) -> None:
+        self.offload_calls: list[bool] = []
+
+    def reset(self, *, seed: Any = None, options: Any = None):
+        del seed, options
+        return {"ok": True}, {}
+
+    def step(self, action: Any):
+        return {"a": action}, 0.0, False, False, {}
+
+    def offload(self, clear_cache: bool = True) -> list[bool]:
+        self.offload_calls.append(bool(clear_cache))
+        return list(self.offload_calls)
+
+    def get_offload_calls(self) -> list[bool]:
+        return list(self.offload_calls)
+
+
+class _VectorStaticSpecEnv(VectorEnv):
+    """VectorEnv whose ``static_spec(cfg)`` depends on ``cfg`` (without storing ``self.cfg``)."""
+
+    def __init__(self, num_envs: int = 2, **_kwargs: Any) -> None:
+        self.num_envs = int(num_envs)
+
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        tag = (
+            cfg["tag"]
+            if isinstance(cfg, dict) and "tag" in cfg
+            else getattr(cfg, "tag", "MISSING_CFG")
+        )
+        return {"tag": tag}
+
+    def reset(self, *, seed: Any = None, options: Any = None, env_ids: Any = None):
+        del seed, options, env_ids
+        return {"ok": True}, {}
+
+    def step(self, actions: Any):
+        del actions
+        return (
+            {"ok": True},
+            [0.0] * self.num_envs,
+            [False] * self.num_envs,
+            [False] * self.num_envs,
+            {},
+        )
+
+
+class _OptOutStateOffloadEnv(_StateOffloadVectorEnv):
+    """Subclass inheriting get_state/load_state that explicitly opts out (like ManiskillRLTEnv)."""
+
+    supports_state_offload = False
+
+
+class _FailOnceSpawnEnv(Env):
+    """Fails __init__ once when marker file exists, for ProcessEnv.onload() retry test."""
+
+    def __init__(self, fail_marker: str) -> None:
+        p = Path(fail_marker)
+        if p.exists():
+            p.unlink()
+            raise RuntimeError("transient spawn init failure")
+        self.val = 1
+
+    def reset(self, *, seed: Any = None, options: Any = None):
+        del options
+        self.val = int(seed or 1)
+        return self.val, {}
+
+    def step(self, action: Any):
+        self.val += int(action)
+        return self.val, 0.0, False, False, {}
+
+    def get_state(self) -> bytes:
+        return str(self.val).encode()
+
+    def load_state(self, state: bytes) -> None:
+        self.val = int(state.decode())
+
+
+def test_process_consolidation_audit_regressions(tmp_path: Path):
+    """Regression coverage for wrapper walking, offload-only hooks, spawn retry, static_spec, and opt-out."""
+    from rlinf.envs.serving.inspector import _EnvInspector
+
+    # 1. ProcessEnv/BatchVectorEnv reject process=False cleanly with ValueError.
+    with pytest.raises(ValueError, match="process=False"):
+        ProcessEnv(_OffloadOnlyEnv, process=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="process=False"):
+        BatchVectorEnv(_StatefulProcessEnv, num_envs=1, process=False)  # type: ignore[arg-type]
+
+    # 2. Failed ProcessEnv.onload() during _spawn() does NOT wedge ProcessEnv.
+    fail_marker = tmp_path / "fail_next_spawn.flag"
+    with ProcessEnv(
+        functools.partial(_FailOnceSpawnEnv, str(fail_marker)),
+        offload="process_respawn",
+    ) as penv:
+        penv.reset(seed=7)
+        penv.offload(keep_state=True)
+        fail_marker.write_text("1", encoding="utf-8")
+        with pytest.raises(RuntimeError, match="transient spawn init failure"):
+            penv.onload()
+        # Retry succeeds and restores the preserved state cleanly.
+        assert penv.onload() is True
+        obs, *_ = penv.step(3)
+        assert obs == 10
+
+    # 3. KeyboardInterrupt during ProcessEnv recv faults the child instead of returning stale replies.
+    with ProcessEnv(_SlowFastProcessEnv, offload="process_respawn") as penv:
+        orig_recv = penv._conn.recv  # type: ignore[union-attr]
+
+        def _interrupt_once(*args: Any, **kwargs: Any):
+            penv._conn.recv = orig_recv  # type: ignore[union-attr]
+            raise KeyboardInterrupt("simulated recv interrupt")
+
+        penv._conn.recv = _interrupt_once  # type: ignore[union-attr]
+        with pytest.raises(KeyboardInterrupt, match="simulated recv interrupt"):
+            penv.slow(0.05)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            penv.fast()
+        penv.offload(keep_state=False)
+        assert penv.onload() is False
+        assert penv.fast() == "FROM_FAST"
+
+    async def _run():
+        # 4. Internal ProcessEnv with def device(self) on self.env does not corrupt client.device.
+        async with EnvServer(_InternalProcessSimAdapter, num_envs=2) as isaac_srv:
+            async with isaac_srv.client() as c:
+                assert c.device == torch.device("cpu")
+
+        # 5. Internal BatchVectorEnv on self.env + direct BatchVectorEnv(offload="none")
+        #    never leak offload/onload/on/normalize_indices or crash client.pause().
+        async with EnvServer(_InternalBatchSimAdapter, num_envs=2) as lib_srv:
+            async with lib_srv.client() as c:
+                assert not (
+                    {"offload", "onload", "on", "normalize_indices"} & c.methods
+                )
+                await c.pause()
+
+        async with EnvServer(_ManagedBatchTuningEnv, num_envs=2) as batch_srv:
+            async with batch_srv.client() as c:
+                assert not (
+                    {"offload", "onload", "on", "normalize_indices"} & c.methods
+                )
+                await c.pause()
+
+        # 6. Env defining offload(clear_cache=...) without onload() works under process=True.
+        async with EnvServer(_OffloadOnlyEnv, num_envs=1, process=True) as off_srv:
+            async with off_srv.client() as c:
+                assert "offload" in c.methods and "onload" not in c.methods
+                await c.reset()
+                assert await c.offload(clear_cache=False) == [False]
+                await c.pause()
+                assert await c.get_offload_calls() == [False, True]
+
+        # 7. VectorEnv with cfg-dependent static_spec(cfg) preserves spec under process=True.
+        async with EnvServer(
+            _VectorStaticSpecEnv,
+            num_envs=2,
+            process=True,
+            env_cfg={"tag": "v2"},
+        ) as spec_srv:
+            async with spec_srv.client() as c:
+                assert c.spec == {"tag": "v2"}
+
+        # 8. Subclass with supports_state_offload = False is NOT auto-wrapped by enable_offload=True.
+        async with EnvServer(
+            _OptOutStateOffloadEnv,
+            num_envs=2,
+            env_cfg={"enable_offload": True},
+        ) as opt_out_srv:
+            assert _EnvInspector.find_process_env(opt_out_srv._envs[0].env) is None
+
+        # 9. Explicit process=False strips env_cfg.process for manages_subprocesses=True envs.
+        managed_manifest = EnvManifest.embodied(
+            "strip_proc_managed",
+            loader=_CfgForwardManagedEnv,
+            manages_subprocesses=True,
+        )
+        async with EnvServer.from_manifest(
+            managed_manifest,
+            num_envs=2,
+            process=False,
+            env_cfg={"process": {"num_threads": 4}},
+        ) as strip_srv:
+            async with strip_srv.client() as c:
+                assert await c[0].get_received_process() is None
 
     asyncio.run(_run())

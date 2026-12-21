@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Transparent subprocess environment group with scatter/gather and respawn offload."""
+"""Shared child-process worker loop and multi-worker pool built on :class:`LocalConnection`."""
 
 from __future__ import annotations
 
@@ -31,10 +31,11 @@ import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
+
+from .config import OffloadMode, ProcessConfig, StartMethod
 
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
@@ -45,6 +46,17 @@ EnvT = TypeVar("EnvT")
 _ItemT = TypeVar("_ItemT")
 
 _SIGUSR1_FLUSH_WAIT_S: float = 0.2
+
+_BUILTIN_ERRORS: dict[str, type[Exception]] = {
+    "AttributeError": AttributeError,
+    "FileNotFoundError": FileNotFoundError,
+    "IndexError": IndexError,
+    "KeyError": KeyError,
+    "NotImplementedError": NotImplementedError,
+    "RuntimeError": RuntimeError,
+    "TypeError": TypeError,
+    "ValueError": ValueError,
+}
 
 
 def _register_hang_dump_signal_handler() -> None:
@@ -87,45 +99,26 @@ def _dump_hung_child_tracebacks(
     time.sleep(_SIGUSR1_FLUSH_WAIT_S)
 
 
-class OffloadMode(str, Enum):
-    """Offload strategy for :class:`ProcessEnvGroup` worker processes."""
-
-    NONE = "none"
-    PROCESS_RESPAWN = "process_respawn"
-
-    @classmethod
-    def parse(cls, value: OffloadMode | str) -> OffloadMode:
-        """Coerce a string or enum value into :class:`OffloadMode`."""
-        if isinstance(value, cls):
-            return value
-        try:
-            return cls(value)
-        except ValueError as exc:
-            valid = ", ".join(repr(m.value) for m in cls)
-            raise ValueError(f"Expected offload in ({valid}), got {value!r}.") from exc
+def _build_remote_error(
+    label: str,
+    method_name: str,
+    exc_type_name: str,
+    message: str,
+    remote_tb: str,
+) -> Exception:
+    """Reconstruct a remote worker exception with its original traceback."""
+    exc_cls = _BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
+    return exc_cls(
+        f"{label} raised {exc_type_name} in {method_name}(): {message}\n{remote_tb}"
+    )
 
 
-class StartMethod(str, Enum):
-    """Multiprocessing start method for subprocess environment workers."""
-
-    SPAWN = "spawn"
-    FORK = "fork"
-    FORKSERVER = "forkserver"
-
-    @classmethod
-    def parse(cls, value: StartMethod | str | None) -> StartMethod:
-        """Coerce a string, enum, or ``None`` (default ``spawn``) into :class:`StartMethod`."""
-        if value is None:
-            return cls.SPAWN
-        if isinstance(value, cls):
-            return value
-        try:
-            return cls(value)
-        except ValueError as exc:
-            valid = ", ".join(repr(m.value) for m in cls)
-            raise ValueError(
-                f"Expected start_method in ({valid}), got {value!r}."
-            ) from exc
+def _reap_exitcode(proc: BaseProcess) -> int | None:
+    """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
+    if proc.exitcode is None:
+        with contextlib.suppress(Exception):
+            proc.join(timeout=0.05)
+    return proc.exitcode
 
 
 class _CloudpickleBox:
@@ -151,7 +144,7 @@ class _CloudpickleBox:
 
 @dataclass(frozen=True)
 class _PerEnvArg(Generic[_ItemT]):
-    """Marker wrapping per-worker argument values scattered 1-to-1 by :class:`ProcessEnvGroup`."""
+    """Marker wrapping per-worker argument values scattered 1-to-1 by :class:`BatchVectorEnv`."""
 
     values: list[_ItemT]
 
@@ -176,8 +169,8 @@ def per_env(values: Iterable[_ItemT] | _PerEnvArg[_ItemT]) -> _PerEnvArg[_ItemT]
             length matching the number of targeted workers.
 
     Returns:
-        A marker recognized by :class:`ProcessEnvGroup`, its ``.on(ids)`` subset
-        view, and ``group[i]`` single-worker proxies.
+        A marker recognized by :class:`BatchVectorEnv`, its ``.on(ids)`` subset
+        view, and ``.call()`` invocations.
     """
     return _PerEnvArg.wrap(values)
 
@@ -190,11 +183,13 @@ class _ProcessWorker:
         child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
         *,
+        process_cfg: ProcessConfig | None = None,
         send_metadata: bool = False,
         default_num_envs: int = 1,
     ) -> None:
         self._conn = child_conn
         self._env_fn_box = env_fn_box
+        self._process_cfg = process_cfg
         self._send_metadata = send_metadata
         self._default_num_envs = default_num_envs
         self._env: Any = None
@@ -206,6 +201,7 @@ class _ProcessWorker:
         child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
         inherited_parent_conns: tuple[LocalConnection, ...] = (),
+        process_cfg: ProcessConfig | None = None,
         send_metadata: bool = False,
         default_num_envs: int = 1,
     ) -> None:
@@ -217,6 +213,7 @@ class _ProcessWorker:
         _ProcessWorker(
             child_conn,
             env_fn_box,
+            process_cfg=process_cfg,
             send_metadata=send_metadata,
             default_num_envs=default_num_envs,
         ).serve()
@@ -251,10 +248,29 @@ class _ProcessWorker:
                 )
                 reset_params = list(sig.parameters.keys())
 
+        found_seed, seed_val = _EnvInspector._own_attr(self._env, "seed")
+        seed_attr: int | None = (
+            int(seed_val)
+            if found_seed
+            and isinstance(seed_val, int)
+            and not isinstance(seed_val, bool)
+            else None
+        )
+        found_md, md_val = _EnvInspector._own_attr(self._env, "metadata")
+        metadata_attr: dict[str, Any] | None = (
+            dict(md_val) if found_md and isinstance(md_val, dict) else None
+        )
+
+        _, cfg_val = _EnvInspector._own_attr(self._env, "cfg")
+        has_get_state = callable(_EnvInspector.resolve_method(self._env, "get_state"))
+        has_load_state = callable(_EnvInspector.resolve_method(self._env, "load_state"))
+
         return {
             "methods": sorted(_EnvInspector.collect_methods(self._env)),
             "meta": _EnvInspector.extract_static_meta(
-                self._env, default_num_envs=self._default_num_envs
+                self._env,
+                default_num_envs=self._default_num_envs,
+                env_cfg=cfg_val,
             ),
             "physical": _EnvInspector.is_physical(self._env),
             "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
@@ -270,12 +286,23 @@ class _ProcessWorker:
             "has_request_stop": callable(
                 _EnvInspector.resolve_method(self._env, "request_stop")
             ),
-            "has_state_api": (
-                callable(_EnvInspector.resolve_method(self._env, "get_state"))
-                and callable(_EnvInspector.resolve_method(self._env, "load_state"))
+            "has_get_state": has_get_state,
+            "has_load_state": has_load_state,
+            "has_state_api": has_get_state and has_load_state,
+            "has_native_offload": callable(
+                _EnvInspector.resolve_method(self._env, "offload")
+            ),
+            "has_native_onload": callable(
+                _EnvInspector.resolve_method(self._env, "onload")
+            ),
+            "has_instance_spec": callable(
+                _EnvInspector.resolve_method(self._env, "spec")
             ),
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,
+            "has_seed": seed_attr is not None,
+            "seed": seed_attr,
+            "metadata": metadata_attr,
         }
 
     def serve(self) -> None:
@@ -289,9 +316,13 @@ class _ProcessWorker:
             omegaconf_register()
 
         try:
-            # Phase 1: construct the environment instance on the child's main
-            # thread and signal readiness.
+            # Phase 1: apply process tuning (thread caps, CPU affinity, env vars),
+            # construct the env on the child's main thread, and signal readiness.
+            if self._process_cfg is not None:
+                self._process_cfg.apply_in_child(before_init=True)
             self._env = self._env_fn_box.unwrap()()
+            if self._process_cfg is not None:
+                self._process_cfg.apply_in_child(before_init=False)
             # Re-register after simulator init in case native runtimes reset SIGUSR1.
             _register_hang_dump_signal_handler()
             ready_payload = (
@@ -396,119 +427,17 @@ class _ProcessWorker:
             )
 
 
-class _WorkerProxy(Generic[EnvT]):
-    """Typed single-worker proxy returning bare method results."""
+class _ProcessPool(Generic[EnvT]):
+    """Internal parallel multi-worker subprocess engine backing :class:`BatchVectorEnv`."""
 
-    def __init__(self, group: ProcessEnvGroup[EnvT], index: int) -> None:
-        self._group = group
-        self._index = index
-
-    def __getattr__(self, name: str) -> Callable[..., Any]:
-        if name.startswith("_"):
-            raise AttributeError(
-                f"'{type(self).__name__}' object has no attribute '{name}'"
-            )
-
-        def _forward(*args: Any, **kwargs: Any) -> Any:
-            return self._group._invoke([self._index], name, args, kwargs)[0]
-
-        _forward.__name__ = name
-        return _forward
-
-
-class _GroupSubset(Generic[EnvT]):
-    """Typed subset view returned by :meth:`ProcessEnvGroup.on`."""
-
-    def __init__(self, group: ProcessEnvGroup[EnvT], indices: list[int]) -> None:
-        self._group = group
-        self._indices = indices
-
-    def __len__(self) -> int:
-        return len(self._indices)
-
-    def __getattr__(self, name: str) -> Callable[..., list[Any]]:
-        if name.startswith("_"):
-            raise AttributeError(
-                f"'{type(self).__name__}' object has no attribute '{name}'"
-            )
-
-        def _forward(*args: Any, **kwargs: Any) -> list[Any]:
-            return self._group._invoke(self._indices, name, args, kwargs)
-
-        _forward.__name__ = name
-        return _forward
-
-
-class ProcessEnvGroup(Generic[EnvT]):
-    """Typed parallel worker group replacing per-simulator ``venv.py`` loops.
-
-    Plain arguments broadcast identically to every targeted worker; arguments
-    wrapped with :func:`per_env` scatter 1-to-1 across targeted workers:
-
-    - ``group.method(x, per_env(ys))`` calls all workers in parallel and returns ``list[R]``.
-    - ``group.on(ids).method(...)`` targets only ``ids`` in order and returns ``list[R]``.
-    - ``group[i].method(...)`` targets worker ``i`` and returns bare ``R``.
-    - ``offload="process_respawn"`` snapshots via ``get_state() -> bytes``, exits
-      worker processes to release 100% GPU/native memory, and respawns + restores
-      via ``load_state(bytes)`` on :meth:`onload` or the next method call.
-    """
-
-    _BUILTIN_ERRORS: ClassVar[dict[str, type[Exception]]] = {
-        "AttributeError": AttributeError,
-        "FileNotFoundError": FileNotFoundError,
-        "IndexError": IndexError,
-        "KeyError": KeyError,
-        "NotImplementedError": NotImplementedError,
-        "RuntimeError": RuntimeError,
-        "TypeError": TypeError,
-        "ValueError": ValueError,
-    }
-
-    @classmethod
-    def _build_remote_error(
-        cls,
-        worker_idx: int,
-        method_name: str,
-        exc_type_name: str,
-        message: str,
-        remote_tb: str,
-    ) -> Exception:
-        exc_cls = cls._BUILTIN_ERRORS.get(exc_type_name, RuntimeError)
-        return exc_cls(
-            f"ProcessEnvGroup worker {worker_idx} raised {exc_type_name} in "
-            f"{method_name}(): {message}\n{remote_tb}"
-        )
-
-    @staticmethod
-    def _reap_exitcode(proc: BaseProcess) -> int | None:
-        """Briefly reap a freshly exited worker so ``exitcode`` is populated."""
-        if proc.exitcode is None:
-            with contextlib.suppress(Exception):
-                proc.join(timeout=0.05)
-        return proc.exitcode
-
-    @staticmethod
-    def _remaining_timeout(
-        deadline: float | None, *, worker_idx: int, action: str
-    ) -> float | None:
-        if deadline is None:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0.0:
-            raise TimeoutError(
-                f"ProcessEnvGroup worker {worker_idx} timed out {action}."
-            )
-        return remaining
+    _LABEL_PREFIX: ClassVar[str] = "BatchVectorEnv worker"
 
     def __init__(
         self,
         env_fns: Sequence[Callable[[], EnvT]],
         *,
         in_process: bool = False,
-        offload: OffloadMode | str = OffloadMode.NONE,
-        start_method: StartMethod | str | None = None,
-        rpc_timeout_s: float | None = None,
-        daemon: bool = True,
+        process_cfg: ProcessConfig,
     ) -> None:
         factories = list(env_fns)
         if not factories:
@@ -518,21 +447,11 @@ class ProcessEnvGroup(Generic[EnvT]):
                 raise TypeError(
                     f"Expected callable factory at env_fns[{idx}], got {type(fn).__name__}."
                 )
-        resolved_offload = OffloadMode.parse(offload)
-        resolved_start = StartMethod.parse(start_method)
-        if rpc_timeout_s is not None and float(rpc_timeout_s) <= 0:
-            raise ValueError(
-                f"Expected rpc_timeout_s > 0 or None, got {rpc_timeout_s!r}."
-            )
 
         self._env_fns: tuple[Callable[[], EnvT], ...] = tuple(factories)
         self._in_process: bool = bool(in_process)
-        self._offload: OffloadMode = resolved_offload
-        self._start_method: StartMethod = resolved_start
-        self._rpc_timeout_s: float | None = (
-            float(rpc_timeout_s) if rpc_timeout_s is not None else None
-        )
-        self._daemon: bool = bool(daemon)
+        self._process_cfg: ProcessConfig = process_cfg
+        self._rpc_timeout_s: float | None = process_cfg.rpc_timeout_s
 
         self._local_envs: list[EnvT] = []
         self._conns: list[LocalConnection] = []
@@ -547,32 +466,7 @@ class ProcessEnvGroup(Generic[EnvT]):
     def __len__(self) -> int:
         return len(self._env_fns)
 
-    @property
-    def is_closed(self) -> bool:
-        """Whether this group has been closed."""
-        return self._closed
-
-    @property
-    def is_offloaded(self) -> bool:
-        """Whether worker processes are currently offloaded."""
-        return self._offloaded
-
-    @property
-    def has_saved_state(self) -> bool:
-        """Whether serialized states are buffered for the next :meth:`onload`."""
-        return self._saved_states is not None
-
-    @property
-    def in_process(self) -> bool:
-        """Whether environments run directly in the caller process."""
-        return self._in_process
-
-    @property
-    def offload_mode(self) -> OffloadMode:
-        """Configured offload policy (``"none"`` or ``"process_respawn"``)."""
-        return self._offload
-
-    def _normalize_index(self, index: int) -> int:
+    def normalize_index(self, index: int) -> int:
         if isinstance(index, bool):
             raise TypeError(f"Expected int worker index, got bool ({index!r}).")
         try:
@@ -585,21 +479,12 @@ class ProcessEnvGroup(Generic[EnvT]):
         if idx < 0:
             idx += n
         if idx < 0 or idx >= n:
-            raise IndexError(f"Worker index {index} out of range for group size {n}.")
+            raise IndexError(f"Worker index {index} out of range for size {n}.")
         return idx
-
-    if TYPE_CHECKING:
-
-        def __getitem__(self, index: int) -> EnvT: ...
-    else:
-
-        def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
-            return _WorkerProxy(self, self._normalize_index(index))
 
     def normalize_indices(
         self, ids: int | numbers.Integral | Iterable[int] | None
     ) -> list[int]:
-        """Validate and normalize worker indices (``None`` selects all workers)."""
         if ids is None:
             return list(range(len(self._env_fns)))
         if isinstance(ids, (bool, str, bytes, bytearray)):
@@ -607,25 +492,19 @@ class ProcessEnvGroup(Generic[EnvT]):
                 f"Expected int or iterable of worker indices, got {type(ids).__name__} ({ids!r})."
             )
         if isinstance(ids, (int, numbers.Integral)):
-            return [self._normalize_index(operator.index(ids))]
-        return [self._normalize_index(i) for i in ids]
+            return [self.normalize_index(operator.index(ids))]
+        return [self.normalize_index(i) for i in ids]
 
-    def on(self, ids: int | numbers.Integral | Iterable[int]) -> _GroupSubset[EnvT]:
-        """Return a view targeting only the worker indices in ``ids``."""
-        return _GroupSubset(self, self.normalize_indices(ids))
-
-    def __getattr__(self, name: str) -> Callable[..., list[Any]]:
-        if name.startswith("_"):
-            raise AttributeError(
-                f"'{type(self).__name__}' object has no attribute '{name}'"
-            )
-        all_ids = list(range(len(self._env_fns)))
-
-        def _forward(*args: Any, **kwargs: Any) -> list[Any]:
-            return self._invoke(all_ids, name, args, kwargs)
-
-        _forward.__name__ = name
-        return _forward
+    @classmethod
+    def _remaining_timeout(
+        cls, deadline: float | None, *, worker_idx: int, action: str
+    ) -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"{cls._LABEL_PREFIX} {worker_idx} timed out {action}.")
+        return remaining
 
     def _gather_replies(
         self,
@@ -635,7 +514,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         deadline: float | None,
         ok_tag: str,
     ) -> tuple[list[Any], Exception | None, str | None]:
-        """Collect replies from ``items`` in parallel with fail-fast on fatal/IO/timeout errors."""
         results: list[Any] = [None] * len(items)
         first_error: Exception | None = None
         fault_reason: str | None = None
@@ -654,7 +532,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                 for _, idx, proc in pending.values():
                     _dump_hung_child_tracebacks(
                         proc,
-                        label=f"ProcessEnvGroup worker {idx}",
+                        label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
                         timeout_s=self._rpc_timeout_s,
                     )
@@ -666,12 +544,12 @@ class ProcessEnvGroup(Generic[EnvT]):
                 for _, idx, proc in pending.values():
                     _dump_hung_child_tracebacks(
                         proc,
-                        label=f"ProcessEnvGroup worker {idx}",
+                        label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
                         timeout_s=self._rpc_timeout_s,
                     )
                 first_error = first_error or TimeoutError(
-                    f"ProcessEnvGroup worker {first_idx} timed out {wait_action}."
+                    f"{self._LABEL_PREFIX} {first_idx} timed out {wait_action}."
                 )
                 fault_reason = f"timed out {wait_action}"
                 break
@@ -686,12 +564,12 @@ class ProcessEnvGroup(Generic[EnvT]):
                 except TimeoutError as exc:
                     _dump_hung_child_tracebacks(
                         proc,
-                        label=f"ProcessEnvGroup worker {idx}",
+                        label=f"{self._LABEL_PREFIX} {idx}",
                         action=wait_action,
                         timeout_s=self._rpc_timeout_s,
                     )
                     err = TimeoutError(
-                        f"ProcessEnvGroup worker {idx} timed out {wait_action}."
+                        f"{self._LABEL_PREFIX} {idx} timed out {wait_action}."
                     )
                     err.__cause__ = exc
                     first_error = first_error or err
@@ -703,9 +581,9 @@ class ProcessEnvGroup(Generic[EnvT]):
                     ConnectionResetError,
                     OSError,
                 ) as exc:
-                    exitcode = self._reap_exitcode(proc)
+                    exitcode = _reap_exitcode(proc)
                     err = RuntimeError(
-                        f"ProcessEnvGroup worker {idx} terminated unexpectedly "
+                        f"{self._LABEL_PREFIX} {idx} terminated unexpectedly "
                         f"during {method_name}() (exitcode={exitcode})."
                     )
                     err.__cause__ = exc
@@ -720,19 +598,19 @@ class ProcessEnvGroup(Generic[EnvT]):
                     results[pos] = payload
                 elif tag == "error" and ok_tag == "ok":
                     exc_name, msg, tb = payload
-                    first_error = first_error or self._build_remote_error(
-                        idx, method_name, exc_name, msg, tb
+                    first_error = first_error or _build_remote_error(
+                        f"{self._LABEL_PREFIX} {idx}", method_name, exc_name, msg, tb
                     )
                 elif tag == "fatal":
                     exc_name, msg, tb = payload
-                    first_error = first_error or self._build_remote_error(
-                        idx, method_name, exc_name, msg, tb
+                    first_error = first_error or _build_remote_error(
+                        f"{self._LABEL_PREFIX} {idx}", method_name, exc_name, msg, tb
                     )
                     fault_reason = f"worker {idx} failed fatally during {method_name}()"
                     break
                 else:
                     first_error = first_error or RuntimeError(
-                        f"ProcessEnvGroup worker {idx} sent unexpected reply "
+                        f"{self._LABEL_PREFIX} {idx} sent unexpected reply "
                         f"tag {tag!r} during {method_name}()."
                     )
                     fault_reason = f"worker {idx} protocol error during {method_name}()"
@@ -741,7 +619,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         return results, first_error, fault_reason
 
     def _spawn_all(self) -> None:
-        """Instantiate local envs or spawn all worker subprocesses with startup rollback."""
         if self._in_process:
             envs: list[EnvT] = []
             try:
@@ -754,7 +631,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             self._local_envs = envs
             return
 
-        ctx: Any = multiprocessing.get_context(self._start_method.value)
+        ctx: Any = multiprocessing.get_context(self._process_cfg.start_method.value)
         conns: list[LocalConnection] = []
         procs: list[BaseProcess] = []
         try:
@@ -765,14 +642,19 @@ class ProcessEnvGroup(Generic[EnvT]):
                 # whereas fork() keeps them open in the child unless closed explicitly.
                 inherited_parent_conns = (
                     (*conns, parent_conn)
-                    if self._start_method == StartMethod.FORK
+                    if self._process_cfg.start_method == StartMethod.FORK
                     else ()
                 )
                 proc = ctx.Process(
                     target=_ProcessWorker.run,
-                    name=f"ProcessEnvGroup-{idx}",
-                    args=(child_conn, _CloudpickleBox(fn), inherited_parent_conns),
-                    daemon=self._daemon,
+                    name=f"BatchVectorEnv-{idx}",
+                    args=(
+                        child_conn,
+                        _CloudpickleBox(fn),
+                        inherited_parent_conns,
+                        self._process_cfg,
+                    ),
+                    daemon=self._process_cfg.daemon,
                 )
                 try:
                     proc.start()
@@ -813,17 +695,15 @@ class ProcessEnvGroup(Generic[EnvT]):
     def _fault_message(self, method_name: str) -> str:
         recovery = (
             "close() it or reset via offload(keep_state=False) and onload()."
-            if self._offload == OffloadMode.PROCESS_RESPAWN
+            if self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
             else "close() it."
         )
         return (
-            f"Cannot call {method_name}() on ProcessEnvGroup after "
+            f"Cannot call {method_name}() on BatchVectorEnv after "
             f"{self._faulted_reason}; {recovery}"
         )
 
     def _fault(self, reason: str) -> None:
-        # Record fault state before teardown so a second interrupt during join
-        # still leaves the group explicitly faulted rather than empty.
         self._faulted_reason = reason
         self._shutdown_workers(graceful=False)
 
@@ -833,7 +713,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> list[tuple[tuple[Any, ...], dict[str, Any]]]:
-        """Validate ``per_env`` lengths and build per-worker ``(args, kwargs)`` tuples."""
         count = len(target_ids)
         for pos, arg in enumerate(args):
             if isinstance(arg, _PerEnvArg) and len(arg.values) != count:
@@ -862,7 +741,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             for pos in range(count)
         ]
 
-    def _invoke(
+    def invoke(
         self,
         target_ids: list[int],
         method_name: str,
@@ -871,7 +750,7 @@ class ProcessEnvGroup(Generic[EnvT]):
     ) -> list[Any]:
         if self._closed:
             raise RuntimeError(
-                f"Cannot call {method_name}() on a closed ProcessEnvGroup."
+                f"Cannot call {method_name}() on a closed BatchVectorEnv."
             )
         if self._faulted_reason is not None:
             raise RuntimeError(self._fault_message(method_name))
@@ -893,7 +772,6 @@ class ProcessEnvGroup(Generic[EnvT]):
                 results.append(target(*w_args, **w_kwargs))
             return results
 
-        # Duplicate indices share one connection; run sequentially so replies cannot interleave.
         if len(set(target_ids)) != len(target_ids):
             return [
                 self._invoke_parallel([idx], method_name, [call])[0]
@@ -907,9 +785,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         method_name: str,
         calls: list[tuple[tuple[Any, ...], dict[str, Any]]],
     ) -> list[Any]:
-        # Single-owner fault invariant: remote Python errors and pre-send
-        # serialization errors keep workers alive and connections aligned; any
-        # crash, timeout, or BaseException mid-RPC faults and tears down the group.
         sent: list[int] = []
         send_started = False
         first_error: Exception | None = None
@@ -923,7 +798,6 @@ class ProcessEnvGroup(Generic[EnvT]):
         send_action = f"sending {method_name}()"
 
         try:
-            # Phase 1 (scatter): dispatch requests to all targeted workers.
             for idx, (w_args, w_kwargs) in zip(target_ids, calls):
                 try:
                     send_timeout = self._remaining_timeout(
@@ -937,7 +811,7 @@ class ProcessEnvGroup(Generic[EnvT]):
                     sent.append(idx)
                 except TimeoutError as exc:
                     err = TimeoutError(
-                        f"ProcessEnvGroup worker {idx} timed out {send_action}."
+                        f"{self._LABEL_PREFIX} {idx} timed out {send_action}."
                     )
                     err.__cause__ = exc
                     first_error = err
@@ -949,9 +823,9 @@ class ProcessEnvGroup(Generic[EnvT]):
                     EOFError,
                     OSError,
                 ) as exc:
-                    exitcode = self._reap_exitcode(self._procs[idx])
+                    exitcode = _reap_exitcode(self._procs[idx])
                     err = RuntimeError(
-                        f"ProcessEnvGroup worker {idx} closed connection while "
+                        f"{self._LABEL_PREFIX} {idx} closed connection while "
                         f"{send_action} (exitcode={exitcode})."
                     )
                     err.__cause__ = exc
@@ -959,12 +833,9 @@ class ProcessEnvGroup(Generic[EnvT]):
                     fault_reason = f"worker {idx} disconnected during {method_name}()"
                     break
                 except Exception as exc:
-                    # Pre-send serialization error: stop scattering but drain
-                    # replies from workers that already received requests.
                     first_error = exc
                     break
 
-            # Phase 2 (gather): collect replies from every worker that received a request.
             if fault_reason is None and sent:
                 items = [(idx, self._conns[idx], self._procs[idx]) for idx in sent]
                 results, gather_err, fault_reason = self._gather_replies(
@@ -986,10 +857,9 @@ class ProcessEnvGroup(Generic[EnvT]):
         return results
 
     def offload(self, *, keep_state: bool = True) -> None:
-        """Snapshot worker states (optional) and terminate child processes to free memory."""
-        if self._offload != OffloadMode.PROCESS_RESPAWN:
+        if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
             raise ValueError(
-                f"offload() requires offload='process_respawn', got {self._offload!r}."
+                f"offload() requires offload='process_respawn', got {self._process_cfg.offload!r}."
             )
         if self._closed or self._offloaded:
             return
@@ -1007,31 +877,26 @@ class ProcessEnvGroup(Generic[EnvT]):
         saved_states: list[bytes] | None = None
         if keep_state:
             all_ids = list(range(len(self._env_fns)))
-            raw_states = self._invoke(all_ids, "get_state", (), {})
-            saved_states = []
-            for idx, state in enumerate(raw_states):
-                if not isinstance(state, (bytes, bytearray)):
-                    raise TypeError(
-                        f"Expected worker {idx} get_state() to return bytes, "
-                        f"got {type(state).__name__}."
-                    )
-                saved_states.append(bytes(state))
+            raw_states = self.invoke(all_ids, "get_state", (), {})
+            if all(state is None for state in raw_states):
+                saved_states = None
+            else:
+                saved_states = []
+                for idx, state in enumerate(raw_states):
+                    if not isinstance(state, (bytes, bytearray)):
+                        raise TypeError(
+                            f"Expected worker {idx} get_state() to return bytes, "
+                            f"got {type(state).__name__}."
+                        )
+                    saved_states.append(bytes(state))
 
-        # Commit offloaded state before teardown so an interrupt during
-        # worker join never leaves empty _conns with _offloaded=False.
         self._saved_states = saved_states
         self._offloaded = True
         self._shutdown_workers(graceful=True)
 
     def onload(self) -> bool:
-        """Respawn offloaded workers and restore buffered states if present.
-
-        Returns:
-            ``True`` if states were restored via ``load_state(bytes)``, ``False``
-            if workers started fresh or were already live.
-        """
         if self._closed:
-            raise RuntimeError("Cannot call onload() on a closed ProcessEnvGroup.")
+            raise RuntimeError("Cannot call onload() on a closed BatchVectorEnv.")
         if self._faulted_reason is not None:
             raise RuntimeError(self._fault_message("onload"))
         if not self._offloaded:
@@ -1043,7 +908,7 @@ class ProcessEnvGroup(Generic[EnvT]):
             states = self._saved_states
             all_ids = list(range(len(self._env_fns)))
             try:
-                self._invoke(all_ids, "load_state", (per_env(states),), {})
+                self.invoke(all_ids, "load_state", (per_env(states),), {})
             except BaseException:
                 self._faulted_reason = None
                 self._saved_states = states
@@ -1092,8 +957,6 @@ class ProcessEnvGroup(Generic[EnvT]):
             interrupted = True
             raise
         finally:
-            # Always terminate/kill surviving workers (with shared deadlines)
-            # and close every connection even if interrupted by KeyboardInterrupt.
             for proc in procs:
                 if proc.is_alive():
                     with contextlib.suppress(Exception):
@@ -1118,7 +981,6 @@ class ProcessEnvGroup(Generic[EnvT]):
                     conn.close(peer_dead=peer_dead)
 
     def close(self) -> None:
-        """Close all environments and terminate worker processes idempotently."""
         if self._closed:
             return
         self._closed = True
@@ -1126,9 +988,3 @@ class ProcessEnvGroup(Generic[EnvT]):
         self._offloaded = False
         self._faulted_reason = None
         self._shutdown_workers(graceful=True)
-
-    def __enter__(self) -> ProcessEnvGroup[EnvT]:
-        return self
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()

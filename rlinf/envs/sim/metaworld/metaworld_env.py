@@ -25,9 +25,10 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.metaworld import MetaWorldBenchmark
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.vector_env import BatchVectorEnv
 
 if not getattr(metaworld, "_has_registered_mw_envs", False):
     with warnings.catch_warnings():
@@ -39,7 +40,7 @@ if not getattr(metaworld, "_has_registered_mw_envs", False):
 
 
 class _MetaWorldWorkerEnv:
-    """Single MetaWorld instance hosted inside a :class:`ProcessEnvGroup` worker."""
+    """Single MetaWorld instance hosted inside a :class:`BatchVectorEnv` worker."""
 
     @staticmethod
     def create_env(env_name: str) -> gym.Env:
@@ -123,11 +124,12 @@ class MetaWorldEnv(gym.Env):
             self.env = gym.vector.AsyncVectorEnv(self.get_env_fns())
         else:
             env_fn_params = self.get_env_fn_params()
-            self.env = ProcessEnvGroup(
+            self.env = BatchVectorEnv(
                 [
                     functools.partial(_MetaWorldWorkerEnv, param["env_name"])
                     for param in env_fn_params
-                ]
+                ],
+                process=ProcessConfig.from_cfg(self.cfg),
             )
 
     def get_env_fns(self):
@@ -342,7 +344,7 @@ class MetaWorldEnv(gym.Env):
                 zero_action = np.zeros((len(env_idx), 4))
                 self.env.on(env_idx).step(per_env(zero_action))
             all_actions = np.zeros((self.num_envs, 4))
-            step_results = self.env.step(per_env(all_actions))
+            step_results = self.env.call("step", per_env(all_actions))
             raw_obs = np.stack([r[0] for r in step_results])
 
         obs = self._wrap_obs(raw_obs)
@@ -362,7 +364,7 @@ class MetaWorldEnv(gym.Env):
         if self.use_async_vector_env:
             raw_obs, _reward, _, _, infos = self.env.step(actions)
         else:
-            step_results = self.env.step(per_env(actions))
+            step_results = self.env.call("step", per_env(actions))
             raw_obs = np.stack([r[0] for r in step_results])
             info_lists = [r[4] for r in step_results]
             infos = list_of_dict_to_dict_of_list(info_lists)

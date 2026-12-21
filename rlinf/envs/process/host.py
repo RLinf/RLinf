@@ -19,17 +19,19 @@ from __future__ import annotations
 import contextlib
 import multiprocessing
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
-from .group import (
-    ProcessEnvGroup,
-    StartMethod,
+from .config import OffloadMode, ProcessConfig, StartMethod
+from .worker import (
+    _build_remote_error,
     _CloudpickleBox,
     _dump_hung_child_tracebacks,
     _ProcessWorker,
+    _reap_exitcode,
 )
 
 if TYPE_CHECKING:
@@ -41,48 +43,76 @@ EnvT = TypeVar("EnvT")
 class ProcessEnv(Generic[EnvT]):
     """Run one environment instance on a dedicated child process's main thread.
 
-    Reuses the zero-pickle :class:`LocalConnection` worker loop shared with
-    :class:`ProcessEnvGroup` so thread-unsafe simulators (MuJoCo OpenGL/EGL,
-    Isaac Sim main-thread singletons) stay isolated in a persistent child
-    process without custom IPC plumbing. Calling :meth:`close` unblocks any
-    hung RPC immediately by terminating the child outside the RPC lock.
+    Uses :class:`LocalConnection` (zero-pickle binary frames, SHM, and merged
+    CUDA IPC slabs) and :class:`ProcessConfig` for thread caps, CPU affinity,
+    RPC timeouts with ``SIGUSR1`` hang tracebacks, non-blocking forced
+    :meth:`close`, and ``offload="process_respawn"`` GPU memory release.
     """
 
     def __init__(
         self,
         env_fn: Callable[[], EnvT],
         *,
+        process: ProcessConfig | Mapping[str, Any] | None = None,
         start_method: StartMethod | str | None = None,
+        offload: OffloadMode | str | None = None,
         rpc_timeout_s: float | None = None,
-        daemon: bool = True,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool | None = None,
         default_num_envs: int = 1,
+        cfg: Any = None,
     ) -> None:
         if not callable(env_fn):
             raise TypeError(
                 f"Expected callable env_fn in ProcessEnv(), got {type(env_fn).__name__}."
             )
-        resolved_start = StartMethod.parse(start_method)
-        if rpc_timeout_s is not None and float(rpc_timeout_s) <= 0:
+        if process is False:
             raise ValueError(
-                f"Expected rpc_timeout_s > 0 or None, got {rpc_timeout_s!r}."
+                "ProcessEnv requires a ProcessConfig or mapping; process=False is invalid."
             )
+        base_cfg = (
+            ProcessConfig.parse(process, path="process")
+            if process is not None
+            else ProcessConfig()
+        )
+        assert base_cfg is not None
+        overrides: dict[str, Any] = {}
+        if start_method is not None:
+            overrides["start_method"] = StartMethod.parse(start_method)
+        if offload is not None:
+            overrides["offload"] = OffloadMode.parse(offload)
+        if rpc_timeout_s is not None:
+            overrides["rpc_timeout_s"] = rpc_timeout_s
+        if num_threads is not None:
+            overrides["num_threads"] = num_threads
+        if cpu_affinity is not None:
+            overrides["cpu_affinity"] = tuple(cpu_affinity)
+        if env_vars is not None:
+            merged_env = dict(base_cfg.env_vars)
+            merged_env.update({str(k): str(v) for k, v in env_vars.items()})
+            overrides["env_vars"] = merged_env
+        if daemon is not None:
+            overrides["daemon"] = daemon
+        resolved_cfg = replace(base_cfg, **overrides) if overrides else base_cfg
 
         self._env_fn = env_fn
-        self._start_method = resolved_start
-        self._rpc_timeout_s: float | None = (
-            float(rpc_timeout_s) if rpc_timeout_s is not None else None
-        )
-        self._daemon = bool(daemon)
+        self._process_cfg: ProcessConfig = resolved_cfg
+        self._rpc_timeout_s: float | None = resolved_cfg.rpc_timeout_s
         self._default_num_envs = int(default_num_envs)
+        self.cfg = cfg
 
         # Lock hierarchy: _rpc_lock serializes active RPCs; _state_lock is a short
-        # leaf lock guarding (_conn, _proc, _closed) so close() can terminate a
-        # hung child immediately without blocking behind a wedged recv().
+        # leaf lock guarding (_conn, _proc, _closed, _offloaded, _faulted_reason)
+        # so close() can terminate a hung child immediately without blocking behind recv().
         self._rpc_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._conn: LocalConnection | None = None
         self._proc: BaseProcess | None = None
-        self._closed = False
+        self._saved_state: bytes | None = None
+        self._offloaded: bool = False
+        self._closed: bool = False
         self._faulted_reason: str | None = None
 
         self._remote_methods: frozenset[str] = frozenset()
@@ -97,8 +127,39 @@ class ProcessEnv(Generic[EnvT]):
         self._remote_capabilities: dict[str, bool] = {}
         self._reset_has_var_kw: bool = True
         self._reset_params: frozenset[str] = frozenset()
+        self._has_seed: bool = False
+        self._seed_value: int | None = None
+        self._metadata: dict[str, Any] = {}
+        self._is_start_value: bool = False
 
         self._spawn()
+
+    @property
+    def process_config(self) -> ProcessConfig:
+        """Resolved :class:`ProcessConfig` applied to the child process."""
+        return self._process_cfg
+
+    @property
+    def offload_mode(self) -> OffloadMode:
+        """Configured offload policy (``"none"`` or ``"process_respawn"``)."""
+        return self._process_cfg.offload
+
+    @property
+    def supports_offload(self) -> bool:
+        """Whether this host supports ``offload()``."""
+        return self.supports_hook("offload")
+
+    @property
+    def is_offloaded(self) -> bool:
+        """Whether the child process is currently terminated for offload."""
+        with self._state_lock:
+            return self._offloaded
+
+    @property
+    def has_saved_state(self) -> bool:
+        """Whether serialized state bytes are buffered for the next :meth:`onload`."""
+        with self._state_lock:
+            return self._saved_state is not None
 
     @property
     def is_closed(self) -> bool:
@@ -115,7 +176,10 @@ class ProcessEnv(Generic[EnvT]):
     @property
     def remote_methods(self) -> frozenset[str]:
         """Public RPC method names exported by the child environment."""
-        return self._remote_methods
+        methods = set(self._remote_methods)
+        if self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN:
+            methods.update(("offload", "onload"))
+        return frozenset(methods)
 
     @property
     def remote_meta(self) -> dict[str, Any]:
@@ -134,6 +198,14 @@ class ProcessEnv(Generic[EnvT]):
 
     def supports_hook(self, name: str) -> bool:
         """Return whether the child environment defines an optional server hook."""
+        if name == "offload":
+            return self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN or bool(
+                self._remote_capabilities.get("native_offload", False)
+            )
+        if name == "onload":
+            return self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN or bool(
+                self._remote_capabilities.get("native_onload", False)
+            )
         return bool(self._remote_capabilities.get(name, False))
 
     @property
@@ -147,19 +219,37 @@ class ProcessEnv(Generic[EnvT]):
         return int(self._remote_meta.get("num_envs", self._default_num_envs))
 
     @property
+    def device(self) -> Any:
+        """Device reported by the child environment."""
+        return self._remote_meta.get("device")
+
+    @property
+    def supports_cooperative_stop(self) -> bool:
+        """Whether the child environment supports cooperative stop."""
+        return bool(self._remote_meta.get("supports_cooperative_stop", False))
+
+    @property
+    def metadata(self) -> dict[str, Any]:
+        """Static ``metadata`` dict reported by the child environment (e.g. ``render_fps``)."""
+        return dict(self._metadata)
+
+    @property
     def is_start(self) -> bool:
-        """Forwarding descriptor property for optional ``is_start`` reset flag."""
-        return False
+        """Last ``is_start`` flag value written to the child environment."""
+        return self._is_start_value
 
     @is_start.setter
     def is_start(self, value: bool) -> None:
-        self._send_op("setattr", ("is_start", bool(value)), action="setattr(is_start)")
+        self._is_start_value = bool(value)
+        self._send_op(
+            "setattr", ("is_start", self._is_start_value), action="setattr(is_start)"
+        )
 
     def _spawn(self) -> None:
-        ctx: Any = multiprocessing.get_context(self._start_method.value)
+        ctx: Any = multiprocessing.get_context(self._process_cfg.start_method.value)
         parent_conn, child_conn = LocalConnection.pair()
         inherited_parent_conns = (
-            (parent_conn,) if self._start_method == StartMethod.FORK else ()
+            (parent_conn,) if self._process_cfg.start_method == StartMethod.FORK else ()
         )
         proc: BaseProcess = ctx.Process(
             target=_ProcessWorker.run,
@@ -168,10 +258,11 @@ class ProcessEnv(Generic[EnvT]):
                 child_conn,
                 _CloudpickleBox(self._env_fn),
                 inherited_parent_conns,
+                self._process_cfg,
                 True,
                 self._default_num_envs,
             ),
-            daemon=self._daemon,
+            daemon=self._process_cfg.daemon,
         )
         try:
             proc.start()
@@ -184,17 +275,32 @@ class ProcessEnv(Generic[EnvT]):
         child_conn.close()
 
         with self._state_lock:
-            self._conn = parent_conn
-            self._proc = proc
+            if self._closed:
+                closed_during_spawn = True
+            else:
+                closed_during_spawn = False
+                self._conn = parent_conn
+                self._proc = proc
+        if closed_during_spawn:
+            with contextlib.suppress(Exception):
+                proc.terminate()
+                proc.join(timeout=2.0)
+            if proc.is_alive():
+                with contextlib.suppress(Exception):
+                    proc.kill()
+                    proc.join(timeout=1.0)
+            with contextlib.suppress(Exception):
+                parent_conn.close(peer_dead=True)
+            raise RuntimeError("Cannot spawn ProcessEnv after close().")
 
         try:
-            tag, payload = self._recv_reply(
+            _, payload = self._recv_reply(
                 parent_conn,
                 proc,
                 method_name="__init__",
                 ok_tag="ready",
+                fault_on_error=False,
             )
-            del tag
             if isinstance(payload, dict):
                 self._remote_methods = frozenset(payload.get("methods") or ())
                 if isinstance(payload.get("meta"), dict):
@@ -208,10 +314,19 @@ class ProcessEnv(Generic[EnvT]):
                     "evaluate": bool(payload.get("has_evaluate", False)),
                     "prepare_actions": bool(payload.get("has_prepare_actions", False)),
                     "request_stop": bool(payload.get("has_request_stop", False)),
+                    "get_state": bool(payload.get("has_get_state", False)),
+                    "load_state": bool(payload.get("has_load_state", False)),
                     "state_api": bool(payload.get("has_state_api", False)),
+                    "native_offload": bool(payload.get("has_native_offload", False)),
+                    "native_onload": bool(payload.get("has_native_onload", False)),
+                    "instance_spec": bool(payload.get("has_instance_spec", False)),
                 }
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())
+                self._has_seed = bool(payload.get("has_seed", False))
+                self._seed_value = payload.get("seed")
+                if isinstance(payload.get("metadata"), dict):
+                    self._metadata = dict(payload["metadata"])
         except BaseException:
             self._terminate(graceful=False, from_rpc_thread=True)
             raise
@@ -223,6 +338,7 @@ class ProcessEnv(Generic[EnvT]):
         *,
         method_name: str,
         ok_tag: str,
+        fault_on_error: bool = True,
     ) -> tuple[str, Any]:
         action = f"waiting for {method_name}()"
         try:
@@ -234,29 +350,129 @@ class ProcessEnv(Generic[EnvT]):
                 action=action,
                 timeout_s=self._rpc_timeout_s,
             )
-            self._fault(f"timed out {action}")
+            if fault_on_error:
+                self._fault(f"timed out {action}")
+            else:
+                self._terminate(graceful=False, from_rpc_thread=True)
             raise TimeoutError(f"ProcessEnv timed out {action}.") from exc
         except (EOFError, BrokenPipeError, ConnectionResetError, OSError) as exc:
-            exitcode = ProcessEnvGroup._reap_exitcode(proc)
-            self._fault(f"child disconnected during {method_name}()")
+            exitcode = _reap_exitcode(proc)
+            if fault_on_error:
+                self._fault(f"child disconnected during {method_name}()")
+            else:
+                self._terminate(graceful=False, from_rpc_thread=True)
             raise RuntimeError(
                 f"ProcessEnv child terminated unexpectedly during {method_name}() "
                 f"(exitcode={exitcode})."
             ) from exc
+        except BaseException:
+            if fault_on_error:
+                self._fault(f"interrupted {action}")
+            else:
+                self._terminate(graceful=False, from_rpc_thread=True)
+            raise
 
         if tag == ok_tag:
             return tag, payload
         if tag == "error" and ok_tag == "ok":
             exc_name, msg, tb = payload
-            raise ProcessEnvGroup._build_remote_error(0, method_name, exc_name, msg, tb)
+            raise _build_remote_error("ProcessEnv", method_name, exc_name, msg, tb)
         if tag == "fatal":
             exc_name, msg, tb = payload
-            self._fault(f"child failed fatally during {method_name}()")
-            raise ProcessEnvGroup._build_remote_error(0, method_name, exc_name, msg, tb)
-        self._fault(f"protocol error during {method_name}()")
+            if fault_on_error:
+                self._fault(f"child failed fatally during {method_name}()")
+            else:
+                self._terminate(graceful=False, from_rpc_thread=True)
+            raise _build_remote_error("ProcessEnv", method_name, exc_name, msg, tb)
+        if fault_on_error:
+            self._fault(f"protocol error during {method_name}()")
+        else:
+            self._terminate(graceful=False, from_rpc_thread=True)
         raise RuntimeError(
             f"ProcessEnv child sent unexpected reply tag {tag!r} during {method_name}()."
         )
+
+    def _send_op_locked(self, op: str, payload: Any, *, action: str) -> Any:
+        """Send one op and receive its reply while caller holds ``_rpc_lock``."""
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError(f"Cannot run {action} on a closed ProcessEnv.")
+            if self._faulted_reason is not None:
+                raise RuntimeError(
+                    f"Cannot run {action} on ProcessEnv after {self._faulted_reason}; close() it."
+                )
+            conn = self._conn
+            proc = self._proc
+        if conn is None or proc is None:
+            raise RuntimeError(f"Cannot run {action} on a closed ProcessEnv.")
+
+        try:
+            conn.send((op, payload), timeout=self._rpc_timeout_s)
+        except TimeoutError as exc:
+            _dump_hung_child_tracebacks(
+                proc,
+                label="ProcessEnv",
+                action=f"sending {action}",
+                timeout_s=self._rpc_timeout_s,
+            )
+            self._fault(f"timed out sending {action}")
+            raise TimeoutError(f"ProcessEnv timed out sending {action}.") from exc
+        except (BrokenPipeError, ConnectionResetError, EOFError, OSError) as exc:
+            exitcode = _reap_exitcode(proc)
+            self._fault(f"child closed connection while sending {action}")
+            raise RuntimeError(
+                f"ProcessEnv child closed connection while sending {action} "
+                f"(exitcode={exitcode})."
+            ) from exc
+        except KeyboardInterrupt:
+            self._fault(f"interrupted while sending {action}")
+            raise
+
+        _, reply = self._recv_reply(conn, proc, method_name=action, ok_tag="ok")
+        return reply
+
+    def _onload_locked(self) -> bool:
+        """Respawn an offloaded child and restore saved state while holding ``_rpc_lock``."""
+        with self._state_lock:
+            if self._closed:
+                raise RuntimeError("Cannot call onload() on a closed ProcessEnv.")
+            if self._faulted_reason is not None:
+                raise RuntimeError(
+                    f"Cannot call onload() on ProcessEnv after {self._faulted_reason}; "
+                    "close() it or reset via offload(keep_state=False) and onload()."
+                )
+            if not self._offloaded:
+                return False
+            saved = self._saved_state
+
+        self._spawn()
+        with self._state_lock:
+            if self._closed:
+                closed_after_spawn = True
+            else:
+                closed_after_spawn = False
+                self._offloaded = False
+        if closed_after_spawn:
+            self._terminate(graceful=False, from_rpc_thread=True)
+            raise RuntimeError("Cannot call onload() on a closed ProcessEnv.")
+
+        if saved is not None:
+            try:
+                self._send_op_locked(
+                    "call", ("load_state", (saved,), {}), action="load_state()"
+                )
+            except BaseException:
+                with self._state_lock:
+                    if not self._closed:
+                        self._faulted_reason = None
+                        self._saved_state = saved
+                        self._offloaded = True
+                self._terminate(graceful=False, from_rpc_thread=True)
+                raise
+            with self._state_lock:
+                self._saved_state = None
+            return True
+        return False
 
     def _send_op(
         self,
@@ -274,38 +490,10 @@ class ProcessEnv(Generic[EnvT]):
             )
         try:
             with self._state_lock:
-                if self._closed:
-                    raise RuntimeError(f"Cannot run {action} on a closed ProcessEnv.")
-                if self._faulted_reason is not None:
-                    raise RuntimeError(
-                        f"Cannot run {action} on ProcessEnv after {self._faulted_reason}; close() it."
-                    )
-                conn = self._conn
-                proc = self._proc
-            if conn is None or proc is None:
-                raise RuntimeError(f"Cannot run {action} on a closed ProcessEnv.")
-
-            try:
-                conn.send((op, payload), timeout=self._rpc_timeout_s)
-            except TimeoutError as exc:
-                _dump_hung_child_tracebacks(
-                    proc,
-                    label="ProcessEnv",
-                    action=f"sending {action}",
-                    timeout_s=self._rpc_timeout_s,
-                )
-                self._fault(f"timed out sending {action}")
-                raise TimeoutError(f"ProcessEnv timed out sending {action}.") from exc
-            except (BrokenPipeError, ConnectionResetError, EOFError, OSError) as exc:
-                exitcode = ProcessEnvGroup._reap_exitcode(proc)
-                self._fault(f"child closed connection while sending {action}")
-                raise RuntimeError(
-                    f"ProcessEnv child closed connection while sending {action} "
-                    f"(exitcode={exitcode})."
-                ) from exc
-
-            _, reply = self._recv_reply(conn, proc, method_name=action, ok_tag="ok")
-            return reply
+                is_offloaded = self._offloaded
+            if is_offloaded:
+                self._onload_locked()
+            return self._send_op_locked(op, payload, action=action)
         finally:
             self._rpc_lock.release()
 
@@ -333,17 +521,120 @@ class ProcessEnv(Generic[EnvT]):
             "call", ("hold", (), {}), action="hold()", lock_timeout_s=0.2
         )
 
-    def __getattr__(self, name: str) -> Callable[..., Any]:
+    def offload(self, *args: Any, keep_state: bool | None = None, **kwargs: Any) -> Any:
+        """Snapshot state (optional) and terminate the child process to release memory.
+
+        When ``offload='none'`` and the child environment implements its own
+        ``offload()`` method, forwards all arguments to the child instead.
+        """
+        if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
+            if self._remote_capabilities.get("native_offload", False):
+                if keep_state is not None:
+                    kwargs["keep_state"] = keep_state
+                return self.call("offload", *args, **kwargs)
+            raise ValueError(
+                f"offload() requires offload='process_respawn', got {self._process_cfg.offload!r}."
+            )
+        if args or kwargs:
+            raise TypeError(
+                "ProcessEnv.offload() under offload='process_respawn' only accepts "
+                "keyword argument keep_state."
+            )
+
+        effective_keep_state = True if keep_state is None else bool(keep_state)
+        with self._rpc_lock:
+            with self._state_lock:
+                if self._closed:
+                    return None
+                if self._faulted_reason is not None:
+                    if effective_keep_state:
+                        raise RuntimeError(
+                            f"Cannot offload(keep_state=True) after {self._faulted_reason}; "
+                            "call offload(keep_state=False) or close()."
+                        )
+                    self._faulted_reason = None
+                    self._saved_state = None
+                    self._offloaded = True
+                    return None
+                if self._offloaded:
+                    if not effective_keep_state:
+                        self._saved_state = None
+                    return None
+
+            saved_state: bytes | None = None
+            if effective_keep_state:
+                raw_state = self._send_op_locked(
+                    "call", ("get_state", (), {}), action="get_state()"
+                )
+                if raw_state is None:
+                    saved_state = None
+                elif isinstance(raw_state, (bytes, bytearray)):
+                    saved_state = bytes(raw_state)
+                else:
+                    raise TypeError(
+                        f"Expected get_state() to return bytes or None, "
+                        f"got {type(raw_state).__name__}."
+                    )
+
+            with self._state_lock:
+                if self._closed:
+                    return None
+                self._saved_state = saved_state
+                self._offloaded = True
+            self._terminate(graceful=True, from_rpc_thread=True)
+            return None
+
+    def onload(self, *args: Any, force: bool | None = None, **kwargs: Any) -> Any:
+        """Respawn an offloaded child process and restore buffered state if present.
+
+        Returns ``True`` if state was restored via ``load_state(bytes)``, ``False``
+        if the child started fresh or was already running.
+        """
+        if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
+            if self._remote_capabilities.get("native_onload", False):
+                if force is not None:
+                    kwargs["force"] = force
+                return self.call("onload", *args, **kwargs)
+            return False
+        del force, args, kwargs
+        with self._rpc_lock:
+            return self._onload_locked()
+
+    def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
             raise AttributeError(
                 f"'{type(self).__name__}' object has no attribute '{name}'"
             )
+        if name == "seed" and self._has_seed:
+            return self._seed_value
+        if name in self._remote_methods or name in (
+            "chunk_step",
+            "evaluate",
+            "prepare_actions",
+            "request_stop",
+            "get_state",
+            "load_state",
+        ):
+            if name in (
+                "chunk_step",
+                "evaluate",
+                "prepare_actions",
+                "request_stop",
+                "get_state",
+                "load_state",
+            ) and not self._remote_capabilities.get(name, False):
+                raise AttributeError(
+                    f"'{type(self).__name__}' object has no attribute '{name}'"
+                )
 
-        def _forward(*args: Any, **kwargs: Any) -> Any:
-            return self.call(name, *args, **kwargs)
+            def _forward(*args: Any, **kwargs: Any) -> Any:
+                return self.call(name, *args, **kwargs)
 
-        _forward.__name__ = name
-        return _forward
+            _forward.__name__ = name
+            return _forward
+        raise AttributeError(
+            f"'{type(self).__name__}' object has no attribute '{name}'"
+        )
 
     def _fault(self, reason: str) -> None:
         with self._state_lock:
@@ -361,14 +652,17 @@ class ProcessEnv(Generic[EnvT]):
 
         close_error: tuple[str, str, str] | None = None
         graceful_locked = False
-        if (
-            graceful
-            and not from_rpc_thread
-            and conn is not None
-            and proc is not None
-            and proc.is_alive()
-        ):
-            if self._rpc_lock.acquire(blocking=False):
+        if graceful and conn is not None and proc is not None and proc.is_alive():
+            if from_rpc_thread:
+                with contextlib.suppress(Exception):
+                    conn.send(("close", None), timeout=1.0)
+                    if conn.poll(5.0):
+                        tag, payload = conn.recv(timeout=5.0)
+                        if tag in ("error", "fatal"):
+                            close_error = payload
+                with contextlib.suppress(Exception):
+                    proc.join(timeout=5.0)
+            elif self._rpc_lock.acquire(blocking=False):
                 graceful_locked = True
                 try:
                     with contextlib.suppress(Exception):
@@ -394,9 +688,6 @@ class ProcessEnv(Generic[EnvT]):
                 proc.join(timeout=1.0)
         if conn is not None:
             peer_dead = (not graceful) or (proc is not None and proc.exitcode != 0)
-            # When terminating out-of-band while an RPC thread was blocked on recv(),
-            # wait briefly for that thread to observe EOF and exit _rpc_lock before
-            # closing the socket descriptor.
             drained = False
             if not from_rpc_thread and not graceful_locked:
                 drained = self._rpc_lock.acquire(timeout=1.0)
@@ -408,19 +699,22 @@ class ProcessEnv(Generic[EnvT]):
                     self._rpc_lock.release()
         if close_error is not None:
             exc_name, msg, tb = close_error
-            raise ProcessEnvGroup._build_remote_error(0, "close", exc_name, msg, tb)
+            raise _build_remote_error("ProcessEnv", "close", exc_name, msg, tb)
 
     def close(self) -> None:
         """Close the child environment and terminate the subprocess idempotently.
 
-        If no RPC is active, asks the child to run ``env.close()`` gracefully
-        before exiting. If an RPC is currently blocked, terminates the child
-        immediately outside ``_rpc_lock`` so shutdown never stalls behind a hung call.
+        If no RPC is active, runs ``env.close()`` gracefully before exiting.
+        If an RPC is currently blocked, terminates the child immediately outside
+        ``_rpc_lock`` so shutdown never stalls behind a hung call.
         """
         with self._state_lock:
             if self._closed and self._conn is None and self._proc is None:
                 return
             self._closed = True
+            self._saved_state = None
+            self._offloaded = False
+            self._faulted_reason = None
         self._terminate(graceful=True)
 
     def __enter__(self) -> ProcessEnv[EnvT]:

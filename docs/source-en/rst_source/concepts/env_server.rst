@@ -54,7 +54,7 @@ Different workloads need different boundaries: a simulator may need its own Pyth
 
 **Python environment selection** launches the server directly inside the target interpreter when simulator dependencies conflict with the training environment. Clients connect straight to that child server address, so traffic never passes through the caller process.
 
-**Subprocess hosting** runs each hosted instance on the main thread of a persistent child process over local IPC—useful for thread-unsafe simulators such as MuJoCo OpenGL/EGL or single-threaded C++ engines. If an operation hangs, RLinf can terminate that child process cleanly without blocking server shutdown.
+**Subprocess hosting** runs each hosted instance on the main thread of a persistent child process over local IPC for thread-unsafe simulators such as MuJoCo OpenGL/EGL or single-threaded C++ engines. You can also set CPU thread limits, CPU affinity, RPC timeouts, and process-respawn GPU offload; when an environment already manages its own worker processes, RLinf passes those settings down instead of nesting another process layer. If a call hangs, RLinf terminates the child process without blocking server shutdown.
 
 **Per-lease sandboxes** contain untrusted shell commands, file writes, or custom container images; leave sandboxing off for trusted Python tasks and GPU simulators. Before launch, RLinf checks host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing.
 

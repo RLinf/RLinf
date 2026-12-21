@@ -32,7 +32,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,
@@ -50,6 +50,7 @@ from rlinf.envs.utils import (
     to_tensor,
     valid_action_mask_from_counts,
 )
+from rlinf.envs.vector_env import BatchVectorEnv
 from rlinf.utils.logging import get_logger
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ logger = get_logger()
 
 
 class _LiberoWorkerEnv:
-    """Single LIBERO simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+    """Single LIBERO simulator instance hosted inside a :class:`BatchVectorEnv` worker."""
 
     CAMERA_OBS_NAMES: tuple[str, ...] = (
         "agentview_image",
@@ -387,13 +388,14 @@ class LiberoEnv(gym.Env):
 
     def _init_env(self) -> None:
         env_fns = self.get_env_fns()
-        self.env = ProcessEnvGroup(
+        self.env = BatchVectorEnv(
             [
                 functools.partial(
                     _LiberoWorkerEnv, fn, is_libero_mem=self.is_libero_mem
                 )
                 for fn in env_fns
-            ]
+            ],
+            process=ProcessConfig.from_cfg(self.cfg),
         )
 
     def get_env_fns(self) -> list[Callable[[], gym.Env]]:
@@ -1220,7 +1222,7 @@ class LiberoEnv(gym.Env):
             actions = actions.detach().cpu().numpy()
 
         self._elapsed_steps += 1
-        step_results = self.env.step(per_env(actions))
+        step_results = self.env.call("step", per_env(actions))
         raw_obs = [r[0] for r in step_results]
         terminations = np.asarray([r[2] for r in step_results], dtype=bool)
         info_lists = [r[3] for r in step_results]

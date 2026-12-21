@@ -114,7 +114,7 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
         "robot0_gripper_qpos": np.zeros(2),
     }
     env.current_raw_obs = [raw_obs.copy(), raw_obs.copy()]
-    from rlinf.envs.process import ProcessEnvGroup
+    from rlinf.envs import BatchVectorEnv
 
     class _StubLiberoWorker:
         def seed(self, _seed):
@@ -134,7 +134,7 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
 
     env.task_suite = Mock()
     env.task_suite.get_task_init_states.return_value = [np.zeros(1), np.zeros(1)]
-    env.env = ProcessEnvGroup([_StubLiberoWorker, _StubLiberoWorker], in_process=True)
+    env.env = BatchVectorEnv([_StubLiberoWorker, _StubLiberoWorker], in_process=True)
 
     before = env._get_history_obs()
     obs, _ = env.reset(env_idx=[0], reset_state_ids=[0])
@@ -441,7 +441,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     monkeypatch, num_trials
 ):
     gym = pytest.importorskip("gym")
-    from rlinf.envs.process import ProcessEnvGroup
+    from rlinf.envs import BatchVectorEnv
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     raw_obs = {
@@ -499,7 +499,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     env.prev_step_reward = np.zeros(2)
     env._elapsed_steps = np.zeros(2, dtype=np.int32)
     env._init_metrics()
-    env.env = ProcessEnvGroup([Simulator, Simulator], in_process=True)
+    env.env = BatchVectorEnv([Simulator, Simulator], in_process=True)
 
     counts = []
     try:

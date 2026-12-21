@@ -28,14 +28,8 @@ class BuiltinEnvCatalog:
     # --- Lazy class loaders (no opaque string import paths) ---
 
     @staticmethod
-    def load_maniskill(env_cfg: Any = None) -> type[Any]:
-        """Resolve standard or offload ManiSkill environment class."""
-        if env_cfg is not None and env_cfg.get("enable_offload", False):
-            from rlinf.envs.sim.maniskill.maniskill_offload_env import (
-                ManiskillOffloadEnv,
-            )
-
-            return ManiskillOffloadEnv
+    def load_maniskill(_env_cfg: Any = None) -> type[Any]:
+        """Resolve the ManiSkill environment class."""
         from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 
         return ManiskillEnv
@@ -286,18 +280,38 @@ class BuiltinEnvCatalog:
             "maniskill_rlt": embodied(
                 "maniskill_rlt", loader=LazyEnvLoader(cls.load_maniskill_rlt)
             ),
-            "libero": embodied("libero", loader=LazyEnvLoader(cls.load_libero)),
+            "libero": embodied(
+                "libero",
+                loader=LazyEnvLoader(cls.load_libero),
+                manages_subprocesses=True,
+            ),
             "robotwin": embodied("robotwin", loader=LazyEnvLoader(cls.load_robotwin)),
             "robodojo": embodied("robodojo", loader=LazyEnvLoader(cls.load_robodojo)),
-            "isaaclab": embodied("isaaclab", loader=LazyEnvLoader(cls.load_isaaclab)),
+            "isaaclab": embodied(
+                "isaaclab",
+                loader=LazyEnvLoader(cls.load_isaaclab),
+                manages_subprocesses=True,
+            ),
             "metaworld": embodied(
-                "metaworld", loader=LazyEnvLoader(cls.load_metaworld)
+                "metaworld",
+                loader=LazyEnvLoader(cls.load_metaworld),
+                manages_subprocesses=True,
             ),
             "behavior": embodied("behavior", loader=LazyEnvLoader(cls.load_behavior)),
-            "calvin": embodied("calvin", loader=LazyEnvLoader(cls.load_calvin)),
-            "robocasa": embodied("robocasa", loader=LazyEnvLoader(cls.load_robocasa)),
+            "calvin": embodied(
+                "calvin",
+                loader=LazyEnvLoader(cls.load_calvin),
+                manages_subprocesses=True,
+            ),
+            "robocasa": embodied(
+                "robocasa",
+                loader=LazyEnvLoader(cls.load_robocasa),
+                manages_subprocesses=True,
+            ),
             "robocasa365": embodied(
-                "robocasa365", loader=LazyEnvLoader(cls.load_robocasa365)
+                "robocasa365",
+                loader=LazyEnvLoader(cls.load_robocasa365),
+                manages_subprocesses=True,
             ),
             "real": embodied(
                 "real", loader=LazyEnvLoader(cls.load_real), physical=True
@@ -305,7 +319,11 @@ class BuiltinEnvCatalog:
             "frankasim": embodied(
                 "frankasim", loader=LazyEnvLoader(cls.load_frankasim)
             ),
-            "habitat": embodied("habitat", loader=LazyEnvLoader(cls.load_habitat)),
+            "habitat": embodied(
+                "habitat",
+                loader=LazyEnvLoader(cls.load_habitat),
+                manages_subprocesses=True,
+            ),
             "world_model": embodied(
                 "world_model", loader=LazyEnvLoader(cls.load_world_model)
             ),
@@ -317,15 +335,27 @@ class BuiltinEnvCatalog:
                 "roboverse", loader=LazyEnvLoader(cls.load_roboverse)
             ),
             "geniesim": embodied("geniesim", loader=LazyEnvLoader(cls.load_geniesim)),
-            "d4rl": embodied("d4rl", loader=LazyEnvLoader(cls.load_d4rl)),
+            "d4rl": embodied(
+                "d4rl",
+                loader=LazyEnvLoader(cls.load_d4rl),
+                manages_subprocesses=True,
+            ),
             "mujoco_warp": embodied(
                 "mujoco_warp", loader=LazyEnvLoader(cls.load_mujoco_warp)
             ),
             "diffusion": embodied(
                 "diffusion", loader=LazyEnvLoader(cls.load_diffusion)
             ),
-            "polaris": embodied("polaris", loader=LazyEnvLoader(cls.load_polaris)),
-            "dexjoco": embodied("dexjoco", loader=LazyEnvLoader(cls.load_dexjoco)),
+            "polaris": embodied(
+                "polaris",
+                loader=LazyEnvLoader(cls.load_polaris),
+                manages_subprocesses=True,
+            ),
+            "dexjoco": embodied(
+                "dexjoco",
+                loader=LazyEnvLoader(cls.load_dexjoco),
+                manages_subprocesses=True,
+            ),
             "robolab": embodied("robolab", loader=LazyEnvLoader(cls.load_robolab)),
             "simple": embodied("simple", loader=LazyEnvLoader(cls.load_simple)),
             "g1_mimic": embodied("g1_mimic", loader=LazyEnvLoader(cls.load_g1_mimic)),

@@ -249,13 +249,14 @@ def _run_subprocess_server(spec_path: Path) -> int:
             if isinstance(raw_num_envs, list)
             else int(raw_num_envs)
         )
+        raw_process = spec.get("process")
         server = EnvServer.from_manifest(
             manifest,
             num_envs=num_envs,
             host=str(spec["host"]),
             port=int(spec["port"]),
             python=sys.executable,
-            subprocess=bool(spec.get("subprocess", manifest.subprocess)),
+            process=raw_process,
             sandbox=sandbox,
             dir=spec["dir"],
             warm_size=int(spec["warm_size"]),

@@ -24,13 +24,14 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.calvin import CalvinBenchmark, make_env
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.vector_env import BatchVectorEnv
 
 
 class _CalvinWorkerEnv:
-    """Single CALVIN simulator instance hosted inside a :class:`ProcessEnvGroup` worker."""
+    """Single CALVIN simulator instance hosted inside a :class:`BatchVectorEnv` worker."""
 
     def __init__(self, env_fn: Callable[[], Any]) -> None:
         self.env = env_fn()
@@ -103,8 +104,9 @@ class CalvinEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self.get_env_fns()
-        self.env = ProcessEnvGroup(
-            [functools.partial(_CalvinWorkerEnv, fn) for fn in env_fns]
+        self.env = BatchVectorEnv(
+            [functools.partial(_CalvinWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
         )
 
     def get_env_fns(self):
@@ -387,7 +389,7 @@ class CalvinEnv(gym.Env):
             actions = actions.detach().cpu().numpy()
 
         self._elapsed_steps += 1
-        step_results = self.env.step(per_env(actions))
+        step_results = self.env.call("step", per_env(actions))
         raw_obs = [r[0] for r in step_results]
         info_lists = [r[3] for r in step_results]
         subtask_success = self._check_subtask_success(info_lists)

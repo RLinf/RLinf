@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessConfig, per_env
 from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
     _build_benchmark_selection,
@@ -36,6 +36,7 @@ from rlinf.envs.sim.robocasa365.utils import (
     validate_robocasa365_eval_horizons,
 )
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
+from rlinf.envs.vector_env import BatchVectorEnv
 
 
 class Robocasa365Env(gym.Env):
@@ -278,8 +279,9 @@ class Robocasa365Env(gym.Env):
         self._refresh_task_context()
 
         env_fns = self.get_env_fns()
-        self.env = ProcessEnvGroup(
-            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns]
+        self.env = BatchVectorEnv(
+            [functools.partial(RobocasaWorkerEnv, fn) for fn in env_fns],
+            process=ProcessConfig.from_cfg(self.cfg),
         )
 
     def _refresh_task_context(self):
@@ -624,7 +626,7 @@ class Robocasa365Env(gym.Env):
 
         self._elapsed_steps += 1
 
-        step_results = self.env.step(per_env(actions))
+        step_results = self.env.call("step", per_env(actions))
         raw_obs = [r[0] for r in step_results]
         info_lists = [r[3] for r in step_results]
         self.current_raw_obs = raw_obs

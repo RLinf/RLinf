@@ -5986,31 +5986,27 @@ def test_maniskill_training_reset_keeps_reconfigure_default(
     assert ("episode_id" in env.env.options) is fixed_ids
 
 
-class _FakeManiskillEnv:
-    pass
-
-
-def _load_maniskill_offload_module(monkeypatch):
-    repo_root = Path(__file__).resolve().parents[2]
-    module_path = (
-        repo_root / "rlinf" / "envs" / "sim" / "maniskill" / "maniskill_offload_env.py"
-    )
-
-    fake_package = types.ModuleType("rlinf.envs.sim.maniskill")
-    fake_package.__path__ = [str(module_path.parent)]
-    fake_env_module = types.ModuleType("rlinf.envs.sim.maniskill.maniskill_env")
-    fake_env_module.ManiskillEnv = _FakeManiskillEnv
-
-    monkeypatch.setitem(sys.modules, "rlinf.envs.sim.maniskill", fake_package)
-    monkeypatch.setitem(
-        sys.modules, "rlinf.envs.sim.maniskill.maniskill_env", fake_env_module
-    )
-    monkeypatch.delitem(
-        sys.modules, "rlinf.envs.sim.maniskill.maniskill_offload_env", raising=False
-    )
+def _load_maniskill_env_module(monkeypatch):
+    package = "rlinf.envs.sim.maniskill"
+    package_dir = Path(__file__).resolve().parents[2] / "rlinf/envs/sim/maniskill"
+    fake_package = types.ModuleType(package)
+    fake_package.__path__ = [str(package_dir)]
+    monkeypatch.setitem(sys.modules, package, fake_package)
+    sdk_modules = {
+        "mani_skill.envs.sapien_env": SimpleNamespace(BaseEnv=object),
+        "mani_skill.utils": SimpleNamespace(common=None, gym_utils=None),
+        "mani_skill.utils.common": SimpleNamespace(torch_clone_dict=dict),
+        "mani_skill.utils.structs.types": SimpleNamespace(Array=torch.Tensor),
+        "mani_skill.utils.visualization.misc": SimpleNamespace(
+            put_info_on_image=None, tile_images=None
+        ),
+    }
+    for name, module in sdk_modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delitem(sys.modules, f"{package}.maniskill_env", raising=False)
 
     spec = importlib.util.spec_from_file_location(
-        "rlinf.envs.sim.maniskill.maniskill_offload_env", module_path
+        f"{package}.maniskill_env", package_dir / "maniskill_env.py"
     )
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
@@ -6018,72 +6014,76 @@ def _load_maniskill_offload_module(monkeypatch):
     return module
 
 
-def _make_core(module):
-    core = object.__new__(module._ManiskillEnvCore)
-    core.env = _FakeEnv()
-    core.seed = 10
-    core.device = "cpu"
-    core.prev_step_reward = torch.tensor([0.5])
-    core.reset_state_ids = torch.tensor([1])
-    core._generator = torch.Generator()
-    core._generator.manual_seed(0)
-    core.is_start = True
-    core.record_metrics = False
-    return core
+def _make_maniskill_state_env(module):
+    env = object.__new__(module.ManiskillEnv)
+    env.env = _FakeEnv()
+    env.seed = 10
+    env.prev_step_reward = torch.tensor([0.5])
+    env.reset_state_ids = torch.tensor([1])
+    env._generator = torch.Generator()
+    env._generator.manual_seed(0)
+    env._is_start = True
+    env.record_metrics = False
+    return env
 
 
-def test_maniskill_offload_state_does_not_require_record_video_counter(monkeypatch):
-    module = _load_maniskill_offload_module(monkeypatch)
-    core = _make_core(module)
-
-    state_buffer = core.get_state()
-    state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
-
-    assert "video_cnt" not in state
-
-
-def test_maniskill_offload_load_state_accepts_state_without_video_counter(
+def test_maniskill_state_returns_none_before_reset_and_excludes_video_counter(
     monkeypatch,
 ):
-    module = _load_maniskill_offload_module(monkeypatch)
+    module = _load_maniskill_env_module(monkeypatch)
+    env = _make_maniskill_state_env(module)
+
+    state_buffer = env.get_state()
+    assert state_buffer is not None
+    state = torch.load(io.BytesIO(state_buffer), map_location="cpu", weights_only=False)
+    assert "video_cnt" not in state
+
+    env.env._init_raw_obs = None
+    assert env.get_state() is None
+
+
+def test_maniskill_load_state_accepts_state_without_video_counter(
+    monkeypatch,
+):
+    module = _load_maniskill_env_module(monkeypatch)
     monkeypatch.setattr(
         module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
     )
-    core = _make_core(module)
+    env = _make_maniskill_state_env(module)
 
     source_state = torch.load(
-        io.BytesIO(core.get_state()),
+        io.BytesIO(env.get_state()),
         map_location="cpu",
         weights_only=False,
     )
     assert "video_cnt" not in source_state
 
-    core.load_state(_serialize_state(source_state))
+    env.load_state(_serialize_state(source_state))
 
-    assert core.env.reset_seed == core.seed
-    assert core.env.reset_options == {"reconfigure": False}
-    torch.testing.assert_close(core.env.loaded_state["sim"], torch.tensor([2.0]))
-    assert core.env.scene.timestep == 0.02
-    assert not hasattr(core, "video_cnt")
+    assert env.env.reset_seed == env.seed
+    assert env.env.reset_options == {"reconfigure": False}
+    torch.testing.assert_close(env.env.loaded_state["sim"], torch.tensor([2.0]))
+    assert env.env.scene.timestep == 0.02
+    assert not hasattr(env, "video_cnt")
 
 
-def test_maniskill_offload_load_state_ignores_legacy_video_counter(monkeypatch):
-    module = _load_maniskill_offload_module(monkeypatch)
+def test_maniskill_load_state_ignores_legacy_video_counter(monkeypatch):
+    module = _load_maniskill_env_module(monkeypatch)
     monkeypatch.setattr(
         module, "set_batch_rng_state", lambda rng_state: _FakeBatchedRng()
     )
-    core = _make_core(module)
+    env = _make_maniskill_state_env(module)
 
     source_state = torch.load(
-        io.BytesIO(core.get_state()),
+        io.BytesIO(env.get_state()),
         map_location="cpu",
         weights_only=False,
     )
     source_state["video_cnt"] = 7
 
-    core.load_state(_serialize_state(source_state))
+    env.load_state(_serialize_state(source_state))
 
-    assert not hasattr(core, "video_cnt")
+    assert not hasattr(env, "video_cnt")
 
 
 def _serialize_state(state):
@@ -8118,8 +8118,10 @@ def test_ur_gripper_reset_failure_only_holds_outstanding_target(monkeypatch, mov
                 env.reset()
             if moving:
                 assert _wait_until(
-                    lambda: control.commands
-                    and np.allclose(control.commands[-1][1][0], receive.pose)
+                    lambda: (
+                        control.commands
+                        and np.allclose(control.commands[-1][1][0], receive.pose)
+                    )
                 )
             else:
                 assert control.commands == []
@@ -8220,8 +8222,10 @@ def test_ur_reset_waits_for_the_configured_tcp_pose(
                 expected = receive_cls.instances[-1].pose
                 commands = control_cls.instances[-1].commands
                 assert _wait_until(
-                    lambda: commands
-                    and np.allclose(commands[-1][1][0], expected, atol=1e-7),
+                    lambda: (
+                        commands
+                        and np.allclose(commands[-1][1][0], expected, atol=1e-7)
+                    ),
                     timeout=1.0,
                 )
             control = control_cls.instances[-1]

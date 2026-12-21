@@ -356,7 +356,7 @@ def save_rollout_video(
 
 
 class RobocasaWorkerEnv:
-    """Single Robocasa/Robosuite instance hosted inside a :class:`ProcessEnvGroup` worker."""
+    """Single Robocasa/Robosuite instance hosted inside a :class:`BatchVectorEnv` worker."""
 
     def __init__(self, env_fn: Callable[[], Any]) -> None:
         self.env = env_fn()

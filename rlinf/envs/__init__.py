@@ -48,8 +48,8 @@ if TYPE_CHECKING:
     )
     from .process import (
         OffloadMode,
+        ProcessConfig,
         ProcessEnv,
-        ProcessEnvGroup,
         StartMethod,
         per_env,
     )
@@ -117,8 +117,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "VerifyReport": ".install",
     # process hosting
     "OffloadMode": ".process",
+    "ProcessConfig": ".process",
     "ProcessEnv": ".process",
-    "ProcessEnvGroup": ".process",
     "StartMethod": ".process",
     "per_env": ".process",
     # sandboxes
@@ -167,8 +167,8 @@ __all__ = [
     "OffloadMode",
     "OpenEnvAdapter",
     "OpenEnvState",
+    "ProcessConfig",
     "ProcessEnv",
-    "ProcessEnvGroup",
     "ResourceSpec",
     "Sandbox",
     "SandboxCapabilities",

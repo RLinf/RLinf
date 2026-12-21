@@ -12,17 +12,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Subprocess environment hosting (:class:`ProcessEnv`, :class:`ProcessEnvGroup`)."""
+"""Subprocess environment isolation and runtime tuning (:class:`ProcessEnv`, :class:`ProcessConfig`)."""
 
 from __future__ import annotations
 
-from .group import OffloadMode, ProcessEnvGroup, StartMethod, per_env
-from .host import ProcessEnv
+import importlib
+from typing import TYPE_CHECKING, Any
+
+from .config import OffloadMode, ProcessConfig, StartMethod
+
+if TYPE_CHECKING:
+    from .host import ProcessEnv
+    from .worker import per_env
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "ProcessEnv": ".host",
+    "per_env": ".worker",
+}
 
 __all__ = [
     "OffloadMode",
+    "ProcessConfig",
     "ProcessEnv",
-    "ProcessEnvGroup",
     "StartMethod",
     "per_env",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve subprocess host and worker exports lazily so config imports stay stdlib-only."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

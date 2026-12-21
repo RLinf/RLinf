@@ -90,15 +90,22 @@
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-需要把每个托管实例隔离到独立子进程运行（例如非线程安全的 C++ 或 OpenGL 模拟器）时，在 ``EnvServer`` 或 ``EnvClient.launch`` 中传入 ``subprocess=True``。想把多个单实例 ``Env`` 包装为单个向量化句柄并行执行时，使用 ``BatchVectorEnv``：
+需要把每个托管实例放进独立子进程（如运行非线程安全的 C++ / OpenGL 模拟器，或配置线程上限与 CPU 绑核）时，向 ``EnvServer`` 或 ``EnvClient.launch`` 传入 ``process=True`` 或 ``ProcessConfig``。
+
+想把多个单实例 ``Env`` 包装成一个向量化句柄在多个子进程中并行执行时，直接用 ``BatchVectorEnv``。它支持按索引访问单个实例、用 ``on(ids)`` 调用部分实例，以及用 ``per_env(...)`` 为每个实例分别传参：
 
 .. code-block:: python
 
-   from rlinf.envs import BatchVectorEnv
+   from rlinf.envs import BatchVectorEnv, ProcessConfig
 
-   with BatchVectorEnv(GridGoalEnv, num_envs=4) as vec_env:
+   with BatchVectorEnv(
+       GridGoalEnv,
+       num_envs=4,
+       process=ProcessConfig(num_threads=2),
+   ) as vec_env:
        obs, info = vec_env.reset(seed=0)
        obs, rewards, terminated, truncated, info = vec_env.step([1, 2, 1, 3])
+       vec_env[0].set_goal(8)
 
 调用流程
 ~~~~~~~~
@@ -215,7 +222,9 @@
 
 .. dropdown:: 可选：GPU 状态卸载（``get_state`` 与 ``load_state``）
 
-   GPU 模拟器需要与训练 worker 共享显存时，可以在这两个方法中把模拟器与随机数状态序列化到 CPU 内存并在下一轮 rollout 前恢复：
+   GPU 模拟器需要与训练 worker 共享显存并开启 ``enable_offload: true`` 时，``EnvServer`` 会自动在可重启子进程中运行环境。卸载时子进程退出以彻底释放显存，录像和延迟封装留在服务进程内，重启后状态不丢失。
+
+   在环境类上实现 ``get_state`` 和 ``load_state``\ （如果首次 ``reset`` 前就触发卸载，返回 ``None``）：
 
    .. code-block:: python
 
@@ -346,6 +355,8 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
        "point_reach",
        loader=LazyEnvLoader(cls.load_point_reach),
    ),
+
+如果模拟器内部已经自行管理子进程，在 ``EnvManifest`` 中传入 ``manages_subprocesses=True``，让 ``EnvServer`` 直接透传 ``process`` 配置，不再额外嵌套子进程。
 
 配置与启动
 ~~~~~~~~~~

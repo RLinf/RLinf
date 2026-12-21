@@ -34,7 +34,9 @@
 在 YAML 中配置运行环境与沙箱
 ----------------------------
 
-在训练或评测环境配置下，设置 ``python`` 或 ``dir`` 可在独立虚拟环境中启动服务，设置 ``subprocess: true`` 可将每个托管实例隔离到子进程。需要按租约提供工作区或容器沙箱时，在顶层 ``sandboxes`` 下声明，再用 ``sandbox`` 按名称引用（多模拟器混合训练见 :doc:`hetero_envs`\ ）：
+在训练或评测环境配置下，设置 ``python`` 或 ``dir`` 可在独立虚拟环境中启动服务。将 ``process`` 设为 ``true`` 可开启默认子进程隔离，也可直接配置线程上限、绑核、RPC 超时和卸载模式。
+
+需要按租约提供工作区或容器沙箱时，在顶层 ``sandboxes`` 下声明，再用 ``sandbox`` 按名称引用（多模拟器混合训练见 :doc:`hetero_envs`\ ）：
 
 .. code-block:: yaml
 
@@ -51,6 +53,9 @@
        env_type: maniskill
        total_num_envs: 64
        python: /opt/venv/maniskill/bin/python
+       process:
+         num_threads: 4
+         cpu_affinity: [0, 1, 2, 3]
      eval:
        env_type: swe_bench
        total_num_envs: 8
@@ -122,7 +127,7 @@
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-离开 ``with`` 代码块时，客户端自动归还租约并关闭托管服务。需要独立虚拟环境或子进程隔离时，向 ``EnvClient.launch`` 传入 ``python=...`` 或 ``subprocess=True``；连接已有常驻服务则直接调用 ``EnvClient("http://127.0.0.1:8000")``。
+离开 ``with`` 代码块时，客户端自动归还租约并关闭托管服务。需要独立虚拟环境时传入 ``python=...``，需要子进程隔离时传入 ``process=True`` 或进程配置字典；连接已有常驻服务则直接调用 ``EnvClient("http://127.0.0.1:8000")``。
 
 注意事项
 --------

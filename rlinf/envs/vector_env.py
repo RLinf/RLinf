@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Vectorized environment contract and transparent ``Env × N`` batch wrapper."""
+"""Vectorized environment contract and parallel ``Env × N`` batch engine."""
 
 from __future__ import annotations
 
@@ -20,13 +20,15 @@ import numbers
 import operator
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from .env import ActionContext
 
 if TYPE_CHECKING:
-    from .process.group import OffloadMode, ProcessEnvGroup, StartMethod
+    from .process.config import OffloadMode, ProcessConfig, StartMethod
+    from .process.worker import _ProcessPool
 
 EnvT = TypeVar("EnvT")
 
@@ -73,8 +75,65 @@ class VectorEnv(ABC):
         return None
 
 
+class _WorkerProxy(Generic[EnvT]):
+    """Typed single-worker proxy returning bare method results."""
+
+    def __init__(self, pool: _ProcessPool[EnvT], index: int) -> None:
+        self._pool = pool
+        self._index = index
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        if name.startswith("_"):
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+
+        def _forward(*args: Any, **kwargs: Any) -> Any:
+            return self._pool.invoke([self._index], name, args, kwargs)[0]
+
+        _forward.__name__ = name
+        return _forward
+
+
+class _BatchSubset(Generic[EnvT]):
+    """Typed subset view returned by :meth:`BatchVectorEnv.on`."""
+
+    def __init__(self, pool: _ProcessPool[EnvT], indices: list[int]) -> None:
+        self._pool = pool
+        self._indices = indices
+
+    def __len__(self) -> int:
+        return len(self._indices)
+
+    def __getattr__(self, name: str) -> Callable[..., list[Any]]:
+        if name.startswith("_"):
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+
+        def _forward(*args: Any, **kwargs: Any) -> list[Any]:
+            return self._pool.invoke(self._indices, name, args, kwargs)
+
+        _forward.__name__ = name
+        return _forward
+
+
 class BatchVectorEnv(VectorEnv, Generic[EnvT]):
-    """Transparent ``Env × N`` wrapper batching single-instance envs over :class:`ProcessEnvGroup`."""
+    """Parallel ``Env × N`` :class:`VectorEnv` backed by :class:`LocalConnection` subprocesses.
+
+    Combines standard vectorized stepping (``reset``, ``step``, ``chunk_step``)
+    with direct per-worker scatter/gather primitives for simulator adapters:
+
+    - ``vec.reset(...)`` / ``vec.step(actions)`` / ``vec.chunk_step(...)`` follow
+      the batched :class:`VectorEnv` contract and stack homogeneous observations.
+    - ``vec.call(method, *args, **kwargs)`` invokes ``method`` across all workers
+      and returns raw per-worker ``list[R]`` (use :func:`per_env` to scatter args).
+    - ``vec.on(ids).method(...)`` targets only worker indices ``ids`` in order.
+    - ``vec[i].method(...)`` targets worker ``i`` and returns bare ``R``.
+    - ``vec.<custom_method>(...)`` broadcasts custom methods to all workers.
+    - ``offload="process_respawn"`` snapshots via ``get_state() -> bytes``,
+      exits workers to free memory, and respawns + restores on :meth:`onload`.
+    """
 
     @overload
     def __init__(
@@ -83,10 +142,14 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         *,
         num_envs: int | None = None,
         in_process: bool = False,
-        offload: OffloadMode | str = ...,
+        process: ProcessConfig | Mapping[str, Any] | None = None,
+        offload: OffloadMode | str | None = None,
         start_method: StartMethod | str | None = None,
         rpc_timeout_s: float | None = None,
-        daemon: bool = True,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool | None = None,
     ) -> None: ...
 
     @overload
@@ -96,10 +159,14 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         *,
         num_envs: int,
         in_process: bool = False,
-        offload: OffloadMode | str = ...,
+        process: ProcessConfig | Mapping[str, Any] | None = None,
+        offload: OffloadMode | str | None = None,
         start_method: StartMethod | str | None = None,
         rpc_timeout_s: float | None = None,
-        daemon: bool = True,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool | None = None,
     ) -> None: ...
 
     def __init__(
@@ -108,27 +175,16 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         *,
         num_envs: int | None = None,
         in_process: bool = False,
-        offload: OffloadMode | str = "none",
+        process: ProcessConfig | Mapping[str, Any] | None = None,
+        offload: OffloadMode | str | None = None,
         start_method: StartMethod | str | None = None,
         rpc_timeout_s: float | None = None,
-        daemon: bool = True,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool | None = None,
     ) -> None:
-        """Create a batched :class:`VectorEnv` from one factory or ``N`` factories.
-
-        Args:
-            env_fns: Either a sequence of ``N`` zero-arg env factories, or a single
-                factory repeated ``num_envs`` times.
-            num_envs: Required when ``env_fns`` is a single callable; optional check
-                when ``env_fns`` is a sequence.
-            in_process: Run all instances directly in the caller process instead of
-                spawning worker subprocesses.
-            offload: :attr:`OffloadMode.PROCESS_RESPAWN` enables state snapshot and
-                worker exit on :meth:`offload`, restoring on :meth:`onload` or the
-                next call.
-            start_method: Multiprocessing start method (defaults to :attr:`StartMethod.SPAWN`).
-            rpc_timeout_s: Optional per-call RPC timeout in seconds.
-            daemon: Whether worker subprocesses are created as daemon processes.
-        """
+        """Create a parallel :class:`BatchVectorEnv` from one factory or ``N`` factories."""
         if num_envs is not None:
             if isinstance(num_envs, bool):
                 raise TypeError(f"Expected int num_envs, got bool ({num_envs!r}).")
@@ -150,17 +206,120 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
 
-        from .process.group import ProcessEnvGroup
+        from .process.config import OffloadMode, ProcessConfig, StartMethod
+        from .process.worker import _ProcessPool
 
-        self.group: ProcessEnvGroup[EnvT] = ProcessEnvGroup(
+        if process is False:
+            raise ValueError(
+                "BatchVectorEnv does not accept process=False; pass in_process=True "
+                "to run workers in the current process."
+            )
+        base_cfg = (
+            ProcessConfig.parse(process, path="process")
+            if process is not None
+            else ProcessConfig()
+        )
+        assert base_cfg is not None
+        overrides: dict[str, Any] = {}
+        if offload is not None:
+            overrides["offload"] = OffloadMode.parse(offload)
+        if start_method is not None:
+            overrides["start_method"] = StartMethod.parse(start_method)
+        if rpc_timeout_s is not None:
+            overrides["rpc_timeout_s"] = rpc_timeout_s
+        if num_threads is not None:
+            overrides["num_threads"] = num_threads
+        if cpu_affinity is not None:
+            overrides["cpu_affinity"] = tuple(cpu_affinity)
+        if env_vars is not None:
+            merged_env = dict(base_cfg.env_vars)
+            merged_env.update({str(k): str(v) for k, v in env_vars.items()})
+            overrides["env_vars"] = merged_env
+        if daemon is not None:
+            overrides["daemon"] = daemon
+        resolved_cfg = replace(base_cfg, **overrides) if overrides else base_cfg
+
+        self._pool: _ProcessPool[EnvT] = _ProcessPool(
             factories,
             in_process=in_process,
-            offload=offload,
-            start_method=start_method,
-            rpc_timeout_s=rpc_timeout_s,
-            daemon=daemon,
+            process_cfg=resolved_cfg,
         )
-        self.num_envs = len(self.group)
+        self.num_envs = len(self._pool)
+
+    def __len__(self) -> int:
+        return len(self._pool)
+
+    @property
+    def is_closed(self) -> bool:
+        """Whether this batch environment has been closed."""
+        return self._pool._closed
+
+    @property
+    def supports_offload(self) -> bool:
+        """Whether this batch environment supports ``offload()`` / ``onload()``."""
+        from .process.config import OffloadMode
+
+        return self._pool._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
+
+    @property
+    def is_offloaded(self) -> bool:
+        """Whether worker processes are currently offloaded."""
+        return self._pool._offloaded
+
+    @property
+    def has_saved_state(self) -> bool:
+        """Whether serialized states are buffered for the next :meth:`onload`."""
+        return self._pool._saved_states is not None
+
+    @property
+    def in_process(self) -> bool:
+        """Whether environments run directly in the caller process."""
+        return self._pool._in_process
+
+    @property
+    def offload_mode(self) -> OffloadMode:
+        """Configured offload policy (``"none"`` or ``"process_respawn"``)."""
+        return self._pool._process_cfg.offload
+
+    @property
+    def process_config(self) -> ProcessConfig:
+        """Resolved :class:`ProcessConfig` applied to worker subprocesses."""
+        return self._pool._process_cfg
+
+    def normalize_indices(
+        self, ids: int | numbers.Integral | Iterable[int] | None
+    ) -> list[int]:
+        """Validate and normalize worker indices (``None`` selects all workers)."""
+        return self._pool.normalize_indices(ids)
+
+    if TYPE_CHECKING:
+
+        def __getitem__(self, index: int) -> EnvT: ...
+    else:
+
+        def __getitem__(self, index: int) -> _WorkerProxy[EnvT]:
+            return _WorkerProxy(self._pool, self._pool.normalize_index(index))
+
+    def on(self, ids: int | numbers.Integral | Iterable[int]) -> _BatchSubset[EnvT]:
+        """Return a view targeting only the worker indices in ``ids``."""
+        return _BatchSubset(self._pool, self._pool.normalize_indices(ids))
+
+    def call(self, method_name: str, *args: Any, **kwargs: Any) -> list[Any]:
+        """Invoke ``method_name`` across all workers in parallel and return raw per-worker outputs."""
+        all_ids = list(range(len(self._pool)))
+        return self._pool.invoke(all_ids, method_name, args, kwargs)
+
+    def __getattr__(self, name: str) -> Callable[..., list[Any]]:
+        if name.startswith("_"):
+            raise AttributeError(
+                f"'{type(self).__name__}' object has no attribute '{name}'"
+            )
+
+        def _forward(*args: Any, **kwargs: Any) -> list[Any]:
+            return self.call(name, *args, **kwargs)
+
+        _forward.__name__ = name
+        return _forward
 
     @staticmethod
     def _batch_values(values: list[Any]) -> Any:
@@ -209,9 +368,9 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         env_ids: Any = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Reset all (or ``env_ids``) instances in parallel and return batched ``(obs, info)``."""
-        from .process.group import per_env
+        from .process.worker import per_env
 
-        target_ids = self.group.normalize_indices(env_ids)
+        target_ids = self.normalize_indices(env_ids)
         kwargs: dict[str, Any] = {}
         if seed is not None:
             if isinstance(seed, (bool, str, bytes, bytearray)):
@@ -245,7 +404,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     )
                 kwargs["options"] = per_env(opt_list)
 
-        results = self.group.on(target_ids).reset(**kwargs)
+        results = self.on(target_ids).reset(**kwargs)
         obs_items: list[Any] = []
         info_items: list[dict[str, Any]] = []
         for item in results:
@@ -262,7 +421,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         self, actions: Any
     ) -> tuple[Any, list[Any], list[bool], list[bool], dict[str, Any]]:
         """Scatter ``actions`` across all instances in parallel and batch step outputs."""
-        from .process.group import per_env
+        from .process.worker import per_env
 
         if isinstance(actions, (Mapping, str, bytes, bytearray)):
             raise TypeError(
@@ -274,7 +433,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
             raise ValueError(
                 f"Expected {self.num_envs} actions, got {len(action_list)}."
             )
-        results = self.group.step(per_env(action_list))
+        results = self.call("step", per_env(action_list))
         obs_items = [r[0] for r in results]
         rewards = [r[1] for r in results]
         terminateds = [bool(r[2]) for r in results]
@@ -330,15 +489,15 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
 
     def offload(self, *, keep_state: bool = True) -> None:
         """Offload worker processes when configured with :attr:`OffloadMode.PROCESS_RESPAWN`."""
-        self.group.offload(keep_state=keep_state)
+        self._pool.offload(keep_state=keep_state)
 
     def onload(self) -> bool:
         """Respawn worker processes and restore saved states if available."""
-        return self.group.onload()
+        return self._pool.onload()
 
     def close(self) -> None:
         """Close all underlying environment instances and worker processes."""
-        self.group.close()
+        self._pool.close()
 
     def __enter__(self) -> BatchVectorEnv[EnvT]:
         return self

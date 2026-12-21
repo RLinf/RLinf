@@ -85,6 +85,9 @@ def _extract_termination_from_info(info, num_envs, device, fallback=None):
 class ManiskillRLTEnv(ManiskillEnv):
     """ManiSkill env with peg-insertion RLT policy switching."""
 
+    # RLT-specific routing and episode state is not serialized by ManiskillEnv.get_state().
+    supports_state_offload = False
+
     _RLT_REQUIRED_INFO_KEYS = (
         "consecutive_grasp_current",
         "success_current",
