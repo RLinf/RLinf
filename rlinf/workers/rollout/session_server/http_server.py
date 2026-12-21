@@ -16,7 +16,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import json
+from typing import TYPE_CHECKING, Any, Optional
 
 from aiohttp import web
 
@@ -25,6 +26,89 @@ from rlinf.workers.rollout.session_server.agentic_entry import AgenticHttpRespon
 
 if TYPE_CHECKING:
     from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
+    from rlinf.workers.rollout.session_server.payload_disk_store import (
+        PayloadDiskStore,
+    )
+
+
+def register_blob_routes(
+    server: HTTPServer,
+    disk_store: PayloadDiskStore,
+) -> None:
+    """Mount local-disk offloaded payload blob routes onto an :class:`HTTPServer`.
+
+    The GET route returns a plain Python dict containing ``torch.Tensor`` leaves
+    (not a ``web.Response``) so :class:`HTTPServer` streams blobs over the
+    binary tensor fast path (shared memory or direct TCP with optional
+    compression) when called from an RLinf :class:`HTTPClient`.
+    """
+
+    @server.get("/payload-blobs/{token}")
+    async def handle_get_payload_blobs(params: dict[str, str]):
+        token = params["token"]
+        raw_consume = params.get("consume", "1").strip().lower()
+        if raw_consume in ("1", "true", "yes"):
+            consume = True
+        elif raw_consume in ("0", "false", "no"):
+            consume = False
+        else:
+            return web.json_response(
+                {"error": f"Invalid consume flag: {raw_consume!r}"}, status=400
+            )
+
+        keys: Optional[list[str]] = None
+        if "keys" in params and params["keys"]:
+            try:
+                parsed_keys = json.loads(params["keys"])
+                if not isinstance(parsed_keys, list) or not all(
+                    isinstance(k, str) for k in parsed_keys
+                ):
+                    raise ValueError("keys must be a JSON list of strings")
+                keys = parsed_keys
+            except (json.JSONDecodeError, ValueError) as exc:
+                return web.json_response(
+                    {"error": f"Invalid keys parameter: {exc}"}, status=400
+                )
+
+        slices: Optional[dict[str, tuple[int, int]]] = None
+        if "slices" in params and params["slices"]:
+            try:
+                parsed_slices = json.loads(params["slices"])
+                if not isinstance(parsed_slices, dict):
+                    raise ValueError("slices must be a JSON object")
+                slices = {}
+                for blob_key, bounds in parsed_slices.items():
+                    if (
+                        not isinstance(blob_key, str)
+                        or not isinstance(bounds, list)
+                        or len(bounds) != 2
+                        or not all(
+                            type(bound) is int and bound >= 0 for bound in bounds
+                        )
+                        or bounds[0] > bounds[1]
+                    ):
+                        raise ValueError(
+                            f"Invalid slice bounds for {blob_key!r}: {bounds!r}"
+                        )
+                    slices[blob_key] = (bounds[0], bounds[1])
+            except (json.JSONDecodeError, ValueError) as exc:
+                return web.json_response(
+                    {"error": f"Invalid slices parameter: {exc}"}, status=400
+                )
+
+        try:
+            return await disk_store.handle_http_get(
+                token, keys=keys, slices=slices, consume=consume
+            )
+        except (KeyError, FileNotFoundError) as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+    @server.delete("/payload-blobs/{token}")
+    async def handle_delete_payload_blobs(params: dict[str, str]):
+        deleted = await disk_store.handle_http_delete(params["token"])
+        return {"deleted": deleted}
 
 
 def build_http_server(
@@ -34,6 +118,7 @@ def build_http_server(
     host: str,
     port: int,
     keep_alive_s: int,
+    disk_store: Optional[PayloadDiskStore] = None,
 ) -> HTTPServer:
     """Build an :class:`HTTPServer` exposing :class:`AgenticEntry` routes."""
     del keep_alive_s
@@ -90,6 +175,9 @@ def build_http_server(
     @server.get("/media/{digest}")
     async def handle_get_media(params: dict[str, str]):
         return _to_http_response(entry.get_media(params["digest"]))
+
+    if disk_store is not None:
+        register_blob_routes(server, disk_store)
 
     @server.get("/health")
     async def handle_health():

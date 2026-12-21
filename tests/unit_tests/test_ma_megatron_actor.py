@@ -320,6 +320,7 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -353,6 +354,7 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -4554,6 +4556,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
         actor.model = model_list
         actor._mm_processor = None
         actor._mm_image_cache = {}
+        actor._blob_client_pool = None
         actor._payload_channels = [_StubPayloadChannel("Payload", {9: mm_payload})]
         with pytest.raises(NotImplementedError, match="Megatron-Bridge Qwen3VLModel"):
             actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
@@ -4739,6 +4742,7 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     actor._payload_channels = [payload_channel]
     actor._mm_processor = None
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
 
     assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
     assert isinstance(assembled, DynamicRolloutResult)

@@ -43,6 +43,8 @@ Each task group runs through four phases from session open to actor fetch or loc
 
 Pinning every trajectory in a group to one session server and one rollout server lets sibling trajectories and successive turns reuse the same KV prefix cache. Replying before writing each turn overlaps payload serialization with tool or environment latency, and deleting dropped keys locally keeps discarded groups off the actor network.
 
+When high-resolution images or large per-token tensors outgrow rollout-node memory, the session server offloads large blobs to per-group temporary files once queued memory crosses a watermark. Only lightweight references remain in the payload channel. On a shared filesystem, actors read and delete those files directly; on local disks, actors fetch offloaded blobs over HTTP from the rollout node's session server and delete them on read. See :ref:`Offload Large Payloads to Disk <session-server-disk-offload>` to configure storage modes and thresholds.
+
 Adapting a New Training Task
 ----------------------------
 

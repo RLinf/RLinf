@@ -44,6 +44,10 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadWriter,
     estimate_payload_bytes,
 )
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadDiskOffloadConfig,
+    PayloadDiskStore,
+)
 from rlinf.workers.rollout.session_server.proxy import (
     EmbodiedInferRequest,
     EmbodiedInferResponse,
@@ -129,6 +133,10 @@ class SessionServerWorker(Worker):
         self._backend_clients: list[InferenceHTTPClient] = []
         self._next_backend_index = 0
         self._payload_writer: Optional[PayloadWriter] = None
+        self._disk_offload_config: Optional[PayloadDiskOffloadConfig] = (
+            self._parse_disk_offload_config(cfg)
+        )
+        self._disk_store: Optional[PayloadDiskStore] = None
         self._http_server: Optional[Any] = None
         self._http_server_task: Optional[asyncio.Task] = None
         self._channel_server_task: Optional[asyncio.Task] = None
@@ -157,6 +165,81 @@ class SessionServerWorker(Worker):
             )
         else:
             self._only_eval = False
+
+    @staticmethod
+    def _parse_disk_offload_config(
+        cfg: DictConfig,
+    ) -> Optional[PayloadDiskOffloadConfig]:
+        """Parse optional ``session_server.disk_offload`` settings from ``cfg``."""
+        raw_offload_dir = OmegaConf.select(
+            cfg, "session_server.disk_offload.dir", default=None
+        )
+        if not isinstance(raw_offload_dir, str):
+            return None
+        offload_dir = raw_offload_dir.strip()
+        if not offload_dir:
+            return None
+        defaults = PayloadDiskOffloadConfig(offload_dir=offload_dir)
+        shared_storage = OmegaConf.select(
+            cfg,
+            "session_server.disk_offload.shared_storage",
+            default=defaults.shared_storage,
+        )
+        if shared_storage is None:
+            resolved_shared = defaults.shared_storage
+        elif type(shared_storage) is bool:
+            resolved_shared = shared_storage
+        else:
+            raise ValueError(
+                "session_server.disk_offload.shared_storage must be a bool, "
+                f"found {shared_storage!r}."
+            )
+        max_memory_bytes = OmegaConf.select(
+            cfg,
+            "session_server.disk_offload.max_memory_bytes",
+            default=defaults.max_memory_bytes,
+        )
+        min_offload_bytes = OmegaConf.select(
+            cfg,
+            "session_server.disk_offload.min_offload_bytes",
+            default=defaults.min_offload_bytes,
+        )
+        max_disk_bytes = OmegaConf.select(
+            cfg,
+            "session_server.disk_offload.max_disk_bytes",
+            default=defaults.max_disk_bytes,
+        )
+        io_threads = OmegaConf.select(
+            cfg, "session_server.disk_offload.io_threads", default=defaults.io_threads
+        )
+        compression = OmegaConf.select(
+            cfg, "session_server.disk_offload.compression", default=defaults.compression
+        )
+        return PayloadDiskOffloadConfig(
+            offload_dir=offload_dir,
+            shared_storage=resolved_shared,
+            max_memory_bytes=(
+                defaults.max_memory_bytes
+                if max_memory_bytes is None
+                else int(max_memory_bytes)
+            ),
+            min_offload_bytes=(
+                defaults.min_offload_bytes
+                if min_offload_bytes is None
+                else int(min_offload_bytes)
+            ),
+            max_disk_bytes=(
+                defaults.max_disk_bytes
+                if max_disk_bytes is None
+                else int(max_disk_bytes)
+            ),
+            io_threads=(defaults.io_threads if io_threads is None else int(io_threads)),
+            compression=(
+                defaults.compression
+                if compression is None
+                else str(compression).lower()
+            ),
+        )
 
     async def set_backend_endpoints(
         self,
@@ -259,6 +342,9 @@ class SessionServerWorker(Worker):
             history_bytes, media_bytes = self._agentic_entry.multimodal_storage_bytes()
             metrics["session_server/retained_history_bytes"] = history_bytes
             metrics["session_server/media_store_bytes"] = media_bytes
+        if self._disk_store is not None:
+            for key, value in (await self._disk_store.collect_metrics()).items():
+                metrics[f"session_server/{key}"] = value
         return metrics
 
     async def init_worker(self) -> None:
@@ -410,6 +496,7 @@ class SessionServerWorker(Worker):
             host=self._host,
             port=self._port,
             keep_alive_s=self._keep_alive_s,
+            disk_store=self._disk_store,
         )
 
     async def _start_http_server(self) -> None:
@@ -535,12 +622,21 @@ class SessionServerWorker(Worker):
             await self.set_backend_endpoints(
                 router_url=router_url, keepalive_timeout=4.0
             )
+        disk_store: Optional[PayloadDiskStore] = None
+        if self._disk_offload_config is not None:
+            disk_store = PayloadDiskStore(
+                self._disk_offload_config,
+                server_index=self._server_index,
+                get_base_url=self._get_media_base_url,
+            )
+            self._disk_store = disk_store
         writer = PayloadWriter(
             my_payload_channels,
             max_pending_bytes=self._max_pending_payload_bytes,
             put_timeout_s=self._payload_put_timeout_s,
             on_write_failure=self._agentic_entry.note_write_failure,
             on_peer_failure=lambda exc: self._fail_serving("payload put", exc),
+            disk_store=disk_store,
         )
         self._payload_writer = writer
         self._agentic_entry.bind_runtime(
@@ -555,6 +651,13 @@ class SessionServerWorker(Worker):
                 await writer.aclose()
             except BaseException:
                 pass
+            if self._disk_store is not None:
+                store = self._disk_store
+                self._disk_store = None
+                try:
+                    await store.aclose()
+                except BaseException:
+                    pass
             raise
 
     async def _start_embodied_serving(
@@ -809,6 +912,16 @@ class SessionServerWorker(Worker):
                 await writer.aclose()
             except BaseException as exc:
                 self.log_error(f"Failed closing PayloadWriter: {exc!r}")
+                if first_error is None:
+                    first_error = exc
+
+        if self._disk_store is not None:
+            store = self._disk_store
+            self._disk_store = None
+            try:
+                await store.aclose()
+            except BaseException as exc:
+                self.log_error(f"Failed closing PayloadDiskStore: {exc!r}")
                 if first_error is None:
                     first_error = exc
 

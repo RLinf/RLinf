@@ -40,6 +40,10 @@ from rlinf.workers.rollout.session_server.payload import (
     PayloadPart,
     payload_channel_for,
 )
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadBlobClientPool,
+    load_offloaded_blobs,
+)
 
 __all__ = [
     "assemble_group_payload",
@@ -764,13 +768,15 @@ def receive_rollout_result(
     processor_factory: Optional[Callable[[], Any]] = None,
     pixel_dtype: Any = None,
     image_cache: Any = None,
+    blob_client_pool: Optional[PayloadBlobClientPool] = None,
 ) -> RolloutResult | DynamicRolloutResult:
     """Fetch one rollout result from ``channel``, assembling a GroupDelivery if needed.
 
     Inline results pass through unchanged. For a :class:`GroupDelivery`, the
     payload is fetched from its payload channel, removed from that key,
-    assembled into a :class:`DynamicRolloutResult`, and verified when the
-    finalize part carries a verify record.
+    restored from disk if any blobs were offloaded, assembled into a
+    :class:`DynamicRolloutResult`, and verified when the finalize part carries
+    a verify record.
     """
     result = channel.get()
     if not isinstance(result, GroupDelivery):
@@ -785,6 +791,7 @@ def receive_rollout_result(
     # Remove the now-empty keyed queue; the synchronous get above has already
     # consumed the single delivery for this group.
     payload_channel.remove_key(key=result.payload_ref.key, async_op=True)
+    payload = load_offloaded_blobs(payload, client_pool=blob_client_pool)
     rollout_cfg = cfg.get("rollout", None)
     return_logprobs = (
         bool(rollout_cfg.return_logprobs)

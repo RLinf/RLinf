@@ -2230,6 +2230,7 @@ def _multi_turn_actor(dynamic):
     actor = object.__new__(MAFSDPActor)
     actor._payload_channels = None
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     actor.torch_platform = torch.cpu
     actor.enable_dynamic_batch_size = dynamic
     actor.max_tokens_per_mbs = 20
@@ -8815,6 +8816,7 @@ def test_ma_fsdp_receive_rollout_result_lazy_loads_processor(monkeypatch, image_
     actor = _multi_turn_actor(False)
     actor._mm_processor = None
     actor._mm_image_cache = {}
+    actor._blob_client_pool = None
     actor.cfg = OmegaConf.create(
         {
             "algorithm": {"recompute_logprobs": False},

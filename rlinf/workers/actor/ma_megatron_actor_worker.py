@@ -78,6 +78,9 @@ from rlinf.workers.actor.megatron_actor_worker import (
 )
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadBlobClientPool,
+)
 
 
 class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
@@ -93,6 +96,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor: Any = None
         self._mm_image_cache: dict[Any, Any] = {}
+        self._blob_client_pool = PayloadBlobClientPool()
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
         if self.cfg.algorithm.get("importance_sampling_fix", False):
@@ -117,6 +121,12 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     ) -> bool:
         """MAMegatronActor gathers the full step batch instead of streaming chunks."""
         return False
+
+    def _shutdown(self, unregister: bool = True):
+        try:
+            self._blob_client_pool.close()
+        finally:
+            super()._shutdown(unregister=unregister)
 
     def _uses_critic_model(self) -> bool:
         """Whether a critic model supplies PPO targets for this actor."""
@@ -178,6 +188,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self.cfg,
             processor_factory=self._get_mm_processor,
             image_cache=self._mm_image_cache,
+            blob_client_pool=self._blob_client_pool,
         )
         if (
             isinstance(result, DynamicRolloutResult)

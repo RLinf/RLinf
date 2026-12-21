@@ -4360,6 +4360,71 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"template arguments, found {chat_template_kwargs!r}."
             )
         session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
+        raw_disk_offload = session_cfg.get("disk_offload", None)
+        if raw_disk_offload is None:
+            session_cfg.disk_offload = {
+                "dir": None,
+                "shared_storage": True,
+                "max_memory_bytes": 4 * 1024**3,
+                "min_offload_bytes": 64 * 1024,
+                "max_disk_bytes": 0,
+                "io_threads": 4,
+                "compression": "none",
+            }
+        elif not isinstance(raw_disk_offload, (dict, DictConfig)):
+            raise ValueError(
+                "session_server.disk_offload must be a mapping of disk offload "
+                f"settings, found {raw_disk_offload!r}."
+            )
+        else:
+            offload_cfg = session_cfg.disk_offload
+            raw_offload_dir = offload_cfg.get("dir", None)
+            if raw_offload_dir is not None and not isinstance(raw_offload_dir, str):
+                raise ValueError(
+                    "session_server.disk_offload.dir must be a string path or None, "
+                    f"found {raw_offload_dir!r}."
+                )
+            offload_cfg.dir = (
+                raw_offload_dir.strip() or None if raw_offload_dir else None
+            )
+            raw_shared = offload_cfg.get("shared_storage", True)
+            if raw_shared is None:
+                offload_cfg.shared_storage = True
+            elif type(raw_shared) is not bool:
+                raise ValueError(
+                    "session_server.disk_offload.shared_storage must be a bool, "
+                    f"found {raw_shared!r}."
+                )
+            else:
+                offload_cfg.shared_storage = raw_shared
+            offload_cfg.max_memory_bytes = _coerce_cfg_int(
+                offload_cfg,
+                "max_memory_bytes",
+                4 * 1024**3,
+                path="session_server.disk_offload",
+            )
+            offload_cfg.min_offload_bytes = _coerce_cfg_int(
+                offload_cfg,
+                "min_offload_bytes",
+                64 * 1024,
+                path="session_server.disk_offload",
+            )
+            offload_cfg.max_disk_bytes = _coerce_cfg_int(
+                offload_cfg,
+                "max_disk_bytes",
+                0,
+                path="session_server.disk_offload",
+            )
+            offload_cfg.io_threads = _coerce_cfg_int(
+                offload_cfg,
+                "io_threads",
+                4,
+                path="session_server.disk_offload",
+            )
+            raw_compression = offload_cfg.get("compression", "none")
+            offload_cfg.compression = (
+                "none" if raw_compression is None else str(raw_compression).lower()
+            )
     if not cfg.session_server.enable:
         return cfg
 
@@ -4441,6 +4506,37 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    offload_cfg = cfg.session_server.disk_offload
+    if offload_cfg.max_memory_bytes < 0:
+        raise ValueError(
+            "session_server.disk_offload.max_memory_bytes must be >= 0, "
+            f"found {offload_cfg.max_memory_bytes!r}."
+        )
+    if offload_cfg.min_offload_bytes < 0:
+        raise ValueError(
+            "session_server.disk_offload.min_offload_bytes must be >= 0, "
+            f"found {offload_cfg.min_offload_bytes!r}."
+        )
+    if offload_cfg.max_disk_bytes < 0:
+        raise ValueError(
+            "session_server.disk_offload.max_disk_bytes must be >= 0, "
+            f"found {offload_cfg.max_disk_bytes!r}."
+        )
+    if offload_cfg.io_threads < 1:
+        raise ValueError(
+            "session_server.disk_offload.io_threads must be >= 1, "
+            f"found {offload_cfg.io_threads!r}."
+        )
+    if offload_cfg.compression not in ("none", "lz4", "zstd"):
+        raise ValueError(
+            "session_server.disk_offload.compression must be 'none', 'lz4', or 'zstd', "
+            f"found {offload_cfg.compression!r}."
+        )
+    if offload_cfg.dir is not None and default_task_type != "agentic":
+        raise ValueError(
+            "session_server.disk_offload.dir is currently supported only for agentic "
+            f"session servers, found task_type={default_task_type!r}."
         )
     if (
         cfg.session_server.max_image_cache_bytes is not None

@@ -78,6 +78,9 @@ from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
 )
 from rlinf.workers.rollout.session_server.assembly import receive_rollout_result
+from rlinf.workers.rollout.session_server.payload_disk_store import (
+    PayloadBlobClientPool,
+)
 
 
 class MAFSDPActor(FSDPActor):
@@ -108,6 +111,7 @@ class MAFSDPActor(FSDPActor):
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor = None
         self._mm_image_cache: dict[Any, Any] = {}
+        self._blob_client_pool = PayloadBlobClientPool()
         self._dummy_visual_rows = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
@@ -133,6 +137,12 @@ class MAFSDPActor(FSDPActor):
     def _use_streaming_pipeline(self) -> bool:
         """MAFSDPActor gathers the full step batch instead of streaming chunks."""
         return False
+
+    def _shutdown(self, unregister: bool = True):
+        try:
+            self._blob_client_pool.close()
+        finally:
+            super()._shutdown(unregister=unregister)
 
     def _preserve_row_mean(self) -> bool:
         """Keep per-row normalization when row-level or pack-traj scaling is active.
@@ -160,6 +170,7 @@ class MAFSDPActor(FSDPActor):
             self.cfg,
             processor_factory=self._get_mm_processor,
             image_cache=self._mm_image_cache,
+            blob_client_pool=self._blob_client_pool,
         )
 
     def _get_num_rollout_results_per_dp(self) -> int:

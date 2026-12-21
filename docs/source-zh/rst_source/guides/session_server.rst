@@ -157,6 +157,29 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
    - 使用 SGLang 0.5.12.post1 时，推理端即使收到了 ``input_ids``，也可能对历史回复重新分词。请逐个核对 token ID，只比较总长度可能漏掉差异。
    - 如果回复中出现模型配置里保留的图片或视频占位符 ID，Session Server 会丢弃该组，避免 Actor 将回复中的 token 当作视觉特征处理。
 
+.. _session-server-disk-offload:
+
+将大 payload 落盘
+-----------------
+
+多轮图文轨迹或大体积逐 token 张量在缓冲区堆积时，容易撑满 rollout 节点内存。设置 ``session_server.disk_offload.dir`` 后，排队内存超过水位线的大块数据会自动落盘：
+
+.. code-block:: yaml
+
+   session_server:
+     enable: true
+     disk_offload:
+       dir: /mnt/shared/rlinf_offload
+
+排队与在途数据低于 ``session_server.disk_offload.max_memory_bytes`` 时，轨迹留在 payload channel 内存中；超过该上限后，session server 会在后台将不小于 ``session_server.disk_offload.min_offload_bytes`` 的数据块写入按组隔离的临时文件，运行中的组跨过上限时也能在中途切换。Actor 消费释放足够内存后，后续轮次自动回到内存路径。
+
+按集群存储条件选择对应模式：
+
+- **共享文件系统**\ （``shared_storage: true``\ ，默认）：rollout 与 Actor 节点挂载同一目录（如 Lustre 或 GPFS）。Actor 直接读盘并在消费后删除，Buffer Worker 直接删除丢弃的组。
+- **本地盘**\ （``shared_storage: false``）：写入 rollout 节点本地盘（如 NVMe）。Actor 从 rollout 侧 session server 拉取数据并在读取后删除，Buffer Worker 通过 HTTP 删除丢弃的组。
+
+数据可压缩时，将 ``disk_offload.compression`` 设为 ``"lz4"`` 或 ``"zstd"`` 可减少落盘占用；将 ``disk_offload.max_disk_bytes`` 设为正整数字节数可限制单实例实时磁盘占用。其余落盘参数见下文配置参考，磁盘占用监控见 :ref:`session-server-metrics`。
+
 选择路由策略
 ------------
 
@@ -215,6 +238,10 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
+   * - ``offloaded_bytes``、``offloaded_blobs_count``
+     - 设置 ``session_server.disk_offload.dir`` 后，单步写入磁盘的字节数与落盘数据块数。
+   * - ``offloaded_disk_bytes``、``offloaded_groups_active``
+     - 磁盘上实时占用的字节数与活跃落盘组文件数；缓冲排空后两者均应归零。
 
 配置与限制
 ~~~~~~~~~~
@@ -300,6 +327,27 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``suppress_visual_special_tokens``
         - ``False``
         - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
+      * - ``disk_offload.dir``
+        - ``null``
+        - 按组临时落盘文件的根目录（仅限 Agentic HTTP session server；设为 ``null`` 关闭落盘）。
+      * - ``disk_offload.shared_storage``
+        - ``True``
+        - 设为 ``True`` 时在共享文件系统上直接读取并删除；设为 ``False`` 时写入本地盘，通过 session server HTTP 端口拉取并删除。
+      * - ``disk_offload.max_memory_bytes``
+        - 4 GiB
+        - 触发落盘的内存水位线，单位字节（计入排队与在途数据；设为 ``0`` 时所有达到大小阈值的数据块立即落盘）。
+      * - ``disk_offload.min_offload_bytes``
+        - 64 KiB
+        - 允许落盘的单个数据块最小字节数；小于该值的数据块留在内存中。
+      * - ``disk_offload.max_disk_bytes``
+        - ``0``
+        - 单个 server 的实时落盘磁盘占用上限，单位字节（``0`` 表示不限制）。
+      * - ``disk_offload.io_threads``
+        - ``4``
+        - 单个 server 用于后台落盘读写的线程数（``>= 1``）。
+      * - ``disk_offload.compression``
+        - ``"none"``
+        - 压缩算法：``"none"``、``"lz4"`` 或 ``"zstd"``\ （压缩后未变小时自动按原始字节存储）。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 
@@ -360,6 +408,8 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
         - 仅允许 ``extra_fields_train``；``agentloop.print_outputs`` 仅在开启 ``verify_assembly`` 时生效。
       * - 容错
         - 任一 session server 异常退出时训练直接结束，不自动重启。
+      * - payload 落盘
+        - ``session_server.disk_offload.dir`` 仅支持 Agentic HTTP session server；落盘文件为临时数据，停止服务后自动清理。
 
 相关扩展
 --------
