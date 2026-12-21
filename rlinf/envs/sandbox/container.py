@@ -234,7 +234,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         lease: LeaseSpec | None = None,
     ) -> ContainerSandbox:
         self._require_unstarted()
-        cli, reason = self._detect_cli()
+        cli, reason = await asyncio.to_thread(self._detect_cli)
         if cli is None:
             raise RuntimeError(f"Container sandbox unavailable: {reason}")
 

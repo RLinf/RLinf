@@ -44,6 +44,9 @@ class IsolationLevel(str, Enum):
     VM = "vm"
     REMOTE = "remote"
 
+    def __str__(self) -> str:
+        return self.value
+
 
 _SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 

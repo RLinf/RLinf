@@ -164,13 +164,13 @@ class SandboxRegistry:
         return {name: sb_cls.probe() for name, sb_cls in sandboxes}
 
     @classmethod
-    def resolve(
+    def resolve_with_caps(
         cls,
         manifest: EnvManifest,
         *,
         override: Sandbox | None = None,
-    ) -> Sandbox | None:
-        """Validate and return an unstarted :class:`Sandbox` blueprint, or ``None`` if unsandboxed.
+    ) -> tuple[Sandbox | None, SandboxCapabilities | None]:
+        """Validate and return ``(blueprint, capabilities)`` with a single ``probe()`` call.
 
         Raises:
             TypeError: If ``override`` is not a :class:`Sandbox` instance.
@@ -200,7 +200,7 @@ class SandboxRegistry:
                 ) from exc
             blueprint = sandbox_cls()
         else:
-            return None
+            return None, None
 
         caps = sandbox_cls.probe()
         if not caps.available:
@@ -209,4 +209,15 @@ class SandboxRegistry:
                 f"Sandbox {blueprint.sandbox_name!r} for environment {manifest.name!r} "
                 f"is unavailable: {reason}"
             )
+        return blueprint, caps
+
+    @classmethod
+    def resolve(
+        cls,
+        manifest: EnvManifest,
+        *,
+        override: Sandbox | None = None,
+    ) -> Sandbox | None:
+        """Validate and return an unstarted :class:`Sandbox` blueprint, or ``None`` if unsandboxed."""
+        blueprint, _ = cls.resolve_with_caps(manifest, override=override)
         return blueprint

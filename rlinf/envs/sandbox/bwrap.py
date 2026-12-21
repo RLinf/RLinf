@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 import tempfile
@@ -138,7 +139,7 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         lease: LeaseSpec | None = None,
     ) -> BwrapSandbox:
         self._require_unstarted()
-        caps = self.probe()
+        caps = await asyncio.to_thread(self.probe)
         if not caps.available:
             raise RuntimeError(f"bwrap sandbox unavailable: {caps.reason}")
         bwrap_bin = shutil.which("bwrap")

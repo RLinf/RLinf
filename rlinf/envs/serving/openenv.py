@@ -26,6 +26,7 @@ from rlinf.scheduler.connection.http import HTTPClient
 
 from ..env import EnvMode
 from ..install.manifest import EnvManifest
+from ..shell_env import ShellEnv
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ class OpenEnvAdapter:
             name=name,
             mode=EnvMode.SESSION,
             sandbox="container",
+            loader=raw.get("loader") or ShellEnv,
             image=str(image) if image else None,
             env_vars=env_vars,
         )

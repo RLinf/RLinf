@@ -63,6 +63,7 @@ class ProcessSandbox(Sandbox):
             daemon=daemon,
         )
         self._hosted_env: Any = None
+        self._runtime_env: dict[str, str] = {}
 
     @property
     def process_config(self) -> ProcessConfig:
@@ -120,7 +121,9 @@ class ProcessSandbox(Sandbox):
         manifest: EnvManifest | None,
         lease: LeaseSpec | None,
     ) -> dict[str, str]:
-        merged = dict(manifest.env_vars) if manifest is not None else {}
+        merged = dict(self._runtime_env)
+        if manifest is not None and manifest.env_vars:
+            merged.update(manifest.env_vars)
         merged.update(self._process_cfg.env_vars)
         merged.update(self.env_vars)
         if lease is not None and lease.env_vars:
@@ -157,13 +160,16 @@ class ProcessSandbox(Sandbox):
             raise RuntimeError(
                 f"ProcessSandbox {self.instance_id!r} is already hosting an environment."
             )
+        if self._started and not self._alive:
+            raise RuntimeError(
+                f"Sandbox {self.instance_id!r} ({self.sandbox_name}) has already been closed."
+            )
         resolved = self._resolve_lease(manifest, lease)
         if self.instance_id is None:
             self.instance_id = resolved.lease_id
         merged_env = self._merge_env_vars(manifest, resolved)
-        self.env_vars = merged_env
+        self._runtime_env = merged_env
         effective_cfg = replace(self._process_cfg, env_vars=merged_env)
-        self._process_cfg = effective_cfg
         hosted = ProcessEnv(
             env_fn,
             process=effective_cfg,
@@ -183,9 +189,7 @@ class ProcessSandbox(Sandbox):
         self._require_unstarted()
         resolved = self._resolve_lease(manifest, lease)
         self.instance_id = resolved.lease_id
-        merged_env = self._merge_env_vars(manifest, resolved)
-        self.env_vars = merged_env
-        self._process_cfg = replace(self._process_cfg, env_vars=merged_env)
+        self._runtime_env = self._merge_env_vars(manifest, resolved)
         self._started = True
         self._alive = True
         return self
@@ -198,11 +202,13 @@ class ProcessSandbox(Sandbox):
         return True
 
     async def pause(self) -> None:
-        if self._hosted_env is not None and self._hosted_env.supports_offload:
+        self._require_alive()
+        if self._hosted_env is not None and self._hosted_env.supports_hook("offload"):
             await asyncio.to_thread(self._hosted_env.offload)
 
     async def resume(self) -> None:
-        if self._hosted_env is not None and self._hosted_env.supports_offload:
+        self._require_alive()
+        if self._hosted_env is not None and self._hosted_env.supports_hook("onload"):
             await asyncio.to_thread(self._hosted_env.onload)
 
     async def close(self) -> None:

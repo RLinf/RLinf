@@ -195,6 +195,27 @@ class EnvInstaller:
                 return OpenEnvAdapter.parse_yaml(candidate / "openenv.yaml")
         return EnvRegistry.get(str(target), env_dir=self.env_dir)
 
+    @staticmethod
+    def _validate_manifest_sandbox(
+        manifest: EnvManifest,
+        sandbox: Sandbox | None,
+        caps: SandboxCapabilities | None,
+    ) -> None:
+        """Require a declared loader and validate sandbox mode when the loader is importable."""
+        if manifest.loader is None:
+            raise ValueError(
+                f"Environment {manifest.name!r} must declare an Env or VectorEnv loader."
+            )
+        try:
+            factory = manifest.resolve_env_cls(None)
+        except (ImportError, ValueError, KeyError, AttributeError):
+            # Out-of-tree venv packages or cfg-dependent loaders (e.g. IsaacLab)
+            # may not be resolvable in the installer host process; defer until launch.
+            return
+        from ..serving.inspector import _EnvInspector
+
+        _EnvInspector.resolve_sandbox_mode(manifest.name, factory, sandbox, caps)
+
     def resolve_plan(
         self,
         target: str | Path,
@@ -204,7 +225,10 @@ class EnvInstaller:
     ) -> EnvInstallPlan:
         """Stage 2 (Resolve): resolve manifest, target sandbox, and install steps."""
         manifest = self._load_target_manifest(target)
-        resolved_sandbox = SandboxRegistry.resolve(manifest, override=sandbox)
+        resolved_sandbox, caps = SandboxRegistry.resolve_with_caps(
+            manifest, override=sandbox
+        )
+        self._validate_manifest_sandbox(manifest, resolved_sandbox, caps)
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
@@ -451,8 +475,11 @@ class EnvInstaller:
             manifest_for_resolve = replace(
                 resolved_manifest, sandbox=str(entry["sandbox"])
             )
-        inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
-        if inst is None or not type(inst).probe().supports_exec:
+        inst, inst_caps = SandboxRegistry.resolve_with_caps(
+            manifest_for_resolve, override=sandbox
+        )
+        self._validate_manifest_sandbox(manifest_for_resolve, inst, inst_caps)
+        if inst is None or inst_caps is None or not inst_caps.supports_exec:
             py_candidate = (
                 self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
             )
@@ -600,7 +627,8 @@ class EnvInstaller:
             if installed_sb and installed_sb != manifest.sandbox:
                 manifest = replace(manifest, sandbox=installed_sb)
             try:
-                chosen = SandboxRegistry.resolve(manifest)
+                chosen, chosen_caps = SandboxRegistry.resolve_with_caps(manifest)
+                self._validate_manifest_sandbox(manifest, chosen, chosen_caps)
                 installed_flag = "yes" if name in installed else "no"
                 if chosen is not None:
                     lines.append(
@@ -612,7 +640,7 @@ class EnvInstaller:
                         f"Target {name!r}: ready (python env, "
                         f"installed={installed_flag})"
                     )
-            except RuntimeError as exc:
+            except (RuntimeError, ValueError) as exc:
                 lines.append(f"Target {name!r}: NOT READY ({exc})")
 
         return "\n".join(lines)

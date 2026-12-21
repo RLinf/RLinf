@@ -495,7 +495,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         env_dir = Path({str(tmp_path / "inst")!r})
         installer = EnvInstaller(env_dir=env_dir)
         mfile = Path({str(tmp_path / "manifest.yaml")!r})
-        mfile.write_text("name: pure_py_env\\nmode: session\\nsandbox: local\\n", encoding="utf-8")
+        mfile.write_text("name: pure_py_env\\nmode: session\\nloader: rlinf.envs.shell_env:ShellEnv\\nsandbox: local\\n", encoding="utf-8")
         plan = installer.resolve_plan(mfile)
         rec, rep = installer.install(plan)
         assert rep is not None and rep.passed
@@ -1840,7 +1840,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
         manifest_dir = tmp_path / "async_manifest"
         manifest_dir.mkdir()
         (manifest_dir / "manifest.yaml").write_text(
-            "name: async_loop_env\nmode: session\nsandbox: local\n",
+            "name: async_loop_env\nmode: session\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=env_dir)
@@ -3267,6 +3267,7 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
         tpl_manifest = EnvManifest(
             name="templated_verify_demo",
             mode="session",
+            loader=ShellEnv,
             sandbox="container",
             image="python:{ver}-slim",
         )
@@ -5156,7 +5157,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
 
     dep_manifest = tmp_path / "dep_explicit_py.yaml"
     dep_manifest.write_text(
-        "name: dep_explicit_py\nmode: session\ndeps:\n  - packaging\n",
+        "name: dep_explicit_py\nmode: session\nloader: uninstalled_pkg.env:CustomEnv\ndeps:\n  - packaging\n",
         encoding="utf-8",
     )
     plan_unsandboxed = installer.resolve_plan(dep_manifest)
@@ -6070,5 +6071,394 @@ def test_process_boundary_rpc_isolation_offload_parity_and_async_in_process():
                 abv_in_loop.step([1])
             abv_in_loop.close()
         assert not [w for w in caught if "was never awaited" in str(w.message)]
+
+    asyncio.run(_run_async())
+
+
+class _NativePhaseCounterEnv(Env):
+    """Stateful env with native offload/onload counters for ProcessSandbox phase tests."""
+
+    def __init__(self) -> None:
+        self.offload_count = 0
+        self.onload_count = 0
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        return {"ok": True}, {}
+
+    def step(self, action: Any):
+        return {"a": action}, 0.0, False, False, {}
+
+    def offload(self) -> None:
+        self.offload_count += 1
+
+    def onload(self) -> None:
+        self.onload_count += 1
+
+    def phase_counts(self) -> tuple[int, int]:
+        return self.offload_count, self.onload_count
+
+
+def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
+    tmp_path: Path, monkeypatch
+):
+    """Verify hosted Sandbox lifecycle/endpoints, single-source install validation,
+    isolated subprocess env hygiene, single-probe resolution, and IsolationLevel str."""
+    import threading
+
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.sandbox import (
+        BwrapSandbox,
+        ContainerSandbox,
+        IsolationLevel,
+        LocalSandbox,
+        ProcessSandbox,
+        Sandbox,
+        SandboxCapabilities,
+    )
+    from rlinf.envs.serving.process import build_isolated_subprocess_env
+
+    # F5: IsolationLevel formats as its lowercase value under Python 3.11+.
+    assert f"{IsolationLevel.OS}" == "os"
+    assert f"{IsolationLevel.CONTAINER}" == "container"
+    assert f"{IsolationLevel.NONE}" == "none"
+
+    # F1a: Custom hosted Sandbox (supports_env_host=True, supports_pause=True)
+    #      retains ownership in EnvServer across endpoints, pause/resume, fork,
+    #      wrapper-failure rollback, and close.
+    host_events: list[tuple[str, str]] = []
+    probe_counter = {"count": 0}
+
+    class _HostedStatefulEnv(Env):
+        def __init__(self) -> None:
+            self.value = 0
+            self.env_offloads = 0
+            self.closed = False
+
+        def reset(self, *, seed: int | None = None, options: Any = None):
+            del options
+            self.value = int(seed or 0)
+            return {"value": self.value}, {}
+
+        def step(self, action: Any):
+            self.value += int(action)
+            return {"value": self.value}, 1.0, False, False, {}
+
+        def get_state(self) -> dict[str, int]:
+            return {"value": self.value}
+
+        def load_state(self, state: dict[str, int]) -> None:
+            self.value = int(state["value"])
+
+        def offload(self) -> None:
+            self.env_offloads += 1
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _EndpointHostSandbox(Sandbox):
+        name = "endpoint_host_test"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            probe_counter["count"] += 1
+            return SandboxCapabilities(
+                isolation=IsolationLevel.VM,
+                supports_pause=True,
+                supports_env_host=True,
+                supports_exec=False,
+                available=True,
+            )
+
+        def host_env(
+            self,
+            env_fn: Any,
+            *,
+            manifest: EnvManifest | None = None,
+            lease: LeaseSpec | None = None,
+            default_num_envs: int = 1,
+            cfg: Any = None,
+        ) -> Any:
+            del default_num_envs, cfg
+            resolved = self._resolve_lease(manifest, lease)
+            self.instance_id = resolved.lease_id
+            self.endpoints = {"ssh": f"ssh://{self.instance_id}"}
+            self._started = True
+            self._alive = True
+            host_events.append(("host_env", self.instance_id))
+            return env_fn()
+
+        async def start(
+            self,
+            manifest: EnvManifest | None = None,
+            lease: LeaseSpec | None = None,
+        ) -> _EndpointHostSandbox:
+            self._require_unstarted()
+            resolved = self._resolve_lease(manifest, lease)
+            self.instance_id = resolved.lease_id
+            self._started = True
+            self._alive = True
+            return self
+
+        async def health(self) -> bool:
+            return self._alive
+
+        async def pause(self) -> None:
+            self._require_alive()
+            assert self.instance_id is not None
+            host_events.append(("pause", self.instance_id))
+
+        async def resume(self) -> None:
+            self._require_alive()
+            assert self.instance_id is not None
+            host_events.append(("resume", self.instance_id))
+
+        async def close(self) -> None:
+            if not self._alive and not self._started:
+                return
+            self._alive = False
+            if self.instance_id is not None:
+                host_events.append(("close", self.instance_id))
+
+    async def _run_async() -> None:
+        # F4a: EnvServer.from_manifest probes Sandbox exactly once.
+        probe_counter["count"] = 0
+        hosted_manifest = EnvManifest(
+            name="endpoint_hosted_demo",
+            mode="session",
+            loader=_HostedStatefulEnv,
+        )
+        async with EnvServer.from_manifest(
+            hosted_manifest,
+            num_envs=2,
+            sandbox=_EndpointHostSandbox(),
+        ) as srv:
+            assert probe_counter["count"] == 1
+            async with srv.client() as c:
+                obs, _ = await c.reset(seed=5)
+                assert obs == {"value": 5}
+                assert "ssh" in c.endpoints and c.endpoints["ssh"].startswith("ssh://")
+                first_id = c.endpoints["ssh"].removeprefix("ssh://")
+
+                # Hosted sandbox does not expose exec/put_file/get_file.
+                with pytest.raises(RPCError) as exec_err:
+                    await c.exec("echo hi")
+                assert exec_err.value.status == 400
+
+                # Second reset keeps the hosted sandbox warm instead of replacing it.
+                await c.reset(seed=10)
+                assert len([e for e in host_events if e[0] == "host_env"]) == 1
+                assert len([e for e in host_events if e[0] == "close"]) == 0
+
+                # Pause/resume routes through host_sandbox (single owner, no env.offload).
+                await c.pause()
+                await c.resume()
+                assert ("pause", first_id) in host_events
+                assert ("resume", first_id) in host_events
+                assert srv._envs[0].env.env_offloads == 0
+
+                # Fork creates a fresh hosted branch with its own endpoints and closes on release.
+                await c.step(4)
+                (branch,) = await c.fork(1)
+                assert "ssh" in branch.endpoints
+                branch_id = branch.endpoints["ssh"].removeprefix("ssh://")
+                assert branch_id != first_id
+                b_obs, *_ = await branch.step(3)
+                assert b_obs == {"value": 17}
+                await branch.close()
+                assert ("close", branch_id) in host_events
+                assert ("close", first_id) not in host_events
+
+                # Release keeps the non-forked hosted slot warm for reuse.
+                await c.release()
+                assert ("close", first_id) not in host_events
+                obs_reused, _ = await c.reset(seed=1)
+                assert obs_reused == {"value": 1}
+                assert len([e for e in host_events if e[0] == "host_env"]) == 2
+
+        # Closing EnvServer closes the primary hosted sandbox too.
+        assert ("close", first_id) in host_events
+
+        # F1b: Wrapper-init failure rolls back and closes the newly created host_sandbox.
+        rollback_events: list[str] = []
+
+        class _RollbackHostSandbox(_EndpointHostSandbox):
+            name = "rollback_host_test"
+
+            async def close(self) -> None:
+                rollback_events.append("closed")
+                await super().close()
+
+        from rlinf.envs.serving.inspector import _EnvInspector
+
+        orig_apply = _EnvInspector.apply_wrappers
+
+        def _failing_apply(*args: Any, **kwargs: Any) -> Any:
+            del args, kwargs
+            raise RuntimeError("wrapper boom")
+
+        monkeypatch.setattr(
+            _EnvInspector, "apply_wrappers", staticmethod(_failing_apply)
+        )
+        try:
+            async with EnvServer(
+                _HostedStatefulEnv,
+                num_envs=1,
+                sandbox=_RollbackHostSandbox(),
+            ) as fail_srv:
+                async with fail_srv.client() as fc:
+                    with pytest.raises(RPCError, match="wrapper boom"):
+                        await fc.reset()
+        finally:
+            monkeypatch.setattr(_EnvInspector, "apply_wrappers", orig_apply)
+        assert rollback_events == ["closed"]
+
+        # F1c: ProcessSandbox preserves blueprint env_vars, rejects post-close host/pause/resume,
+        #      and invokes native offload/onload exactly once per /phase transition in EnvServer.
+        proc_sb = ProcessSandbox(env_vars={"PROC_BLUEPRINT": "1"})
+        await proc_sb.start(
+            manifest=EnvManifest(
+                name="proc_bp_check",
+                mode="session",
+                loader=_NativePhaseCounterEnv,
+                env_vars={"FROM_MANIFEST": "2"},
+            )
+        )
+        assert proc_sb.env_vars == {"PROC_BLUEPRINT": "1"}
+        assert proc_sb.process_config.env_vars == {"PROC_BLUEPRINT": "1"}
+        await proc_sb.close()
+        with pytest.raises(RuntimeError, match="already been closed"):
+            proc_sb.host_env(_NativePhaseCounterEnv)
+        with pytest.raises(RuntimeError, match="not running"):
+            await proc_sb.pause()
+        with pytest.raises(RuntimeError, match="not running"):
+            await proc_sb.resume()
+
+        async with EnvServer(
+            _NativePhaseCounterEnv,
+            num_envs=1,
+            sandbox=ProcessSandbox(),
+        ) as native_phase_srv:
+            async with native_phase_srv.client() as nc:
+                await nc.reset()
+                await nc.pause()
+                await nc.resume()
+                assert await nc.phase_counts() == (1, 1)
+
+        # F2: OpenEnvAdapter installs a servable ShellEnv manifest, while EnvInstaller
+        #     rejects loaderless and sandbox-incompatible manifests across plan/verify/doctor.
+        inst_root = tmp_path / "inst_validate"
+        installer = EnvInstaller(env_dir=inst_root)
+
+        oe_dir = tmp_path / "oe_pkg"
+        oe_dir.mkdir()
+        (oe_dir / "openenv.yaml").write_text(
+            "name: oe_servable_demo\nimage: python:3.11-slim\n",
+            encoding="utf-8",
+        )
+        oe_plan = installer.resolve_plan(oe_dir, sandbox=LocalSandbox())
+        assert oe_plan.manifest.loader is ShellEnv
+        _, oe_rep = await installer.ainstall(oe_plan, verify=True)
+        assert oe_rep is not None and oe_rep.passed
+        async with EnvServer.from_name(
+            "oe_servable_demo",
+            num_envs=1,
+            dir=inst_root,
+            sandbox=LocalSandbox(),
+        ) as oe_srv:
+            async with oe_srv.client() as oec:
+                await oec.reset()
+                res = await oec.exec("echo oe_ok")
+                assert res.exit_code == 0 and res.stdout.strip() == "oe_ok"
+
+        loaderless_yaml = tmp_path / "loaderless.yaml"
+        loaderless_yaml.write_text(
+            "name: loaderless_env\nmode: session\nsandbox: local\n",
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="must declare an Env or VectorEnv loader"):
+            installer.resolve_plan(loaderless_yaml)
+
+        with pytest.raises(ValueError, match="supports_exec=False"):
+            installer.resolve_plan("shell", sandbox=ProcessSandbox())
+        with pytest.raises(ValueError, match="supports_exec=False"):
+            await installer.verify("shell", sandbox=ProcessSandbox())
+
+        bad_host_manifest = EnvManifest(
+            name="bad_host_combo",
+            mode="session",
+            loader=_NativePhaseCounterEnv,
+            sandbox="local",
+        )
+        EnvRegistry.register(bad_host_manifest)
+        try:
+            with pytest.raises(ValueError, match="supports_env_host=False"):
+                installer.resolve_plan("bad_host_combo")
+            doctor_txt = installer.render_doctor("bad_host_combo")
+            assert "Target 'bad_host_combo': NOT READY" in doctor_txt
+            assert "supports_env_host=False" in doctor_txt
+            assert "IsolationLevel." not in doctor_txt
+            assert "[os]" in doctor_txt or "[none]" in doctor_txt
+        finally:
+            EnvRegistry.unregister("bad_host_combo")
+
+        # F3: Isolated subprocess env preserves repo_root first in PYTHONPATH and
+        #     never leaks sandbox.env_vars into the EnvServer host process.
+        fake_py = tmp_path / "iso_venv" / "bin" / "python"
+        fake_py.parent.mkdir(parents=True)
+        fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        iso_env = build_isolated_subprocess_env(
+            fake_py,
+            manifest_env_vars={"PYTHONPATH": "/custom/pkg", "MF_VAR": "ok"},
+        )
+        pp_entries = iso_env["PYTHONPATH"].split(os.pathsep)
+        assert pp_entries[0] == str(REPO_ROOT)
+        assert "/custom/pkg" in pp_entries[1:]
+        assert iso_env["MF_VAR"] == "ok"
+
+        sb_env_manifest = EnvManifest(
+            name="sb_leak_check",
+            mode="session",
+            loader=ShellEnv,
+            env_vars={"MF_ONLY": "yes"},
+        )
+        sb_srv = EnvServer.from_manifest(
+            sb_env_manifest,
+            num_envs=1,
+            sandbox=LocalSandbox(env_vars={"SB_ONLY": "secret"}),
+        )
+        srv_sub_env = sb_srv.build_subprocess_env()
+        assert srv_sub_env["MF_ONLY"] == "yes"
+        assert "SB_ONLY" not in srv_sub_env
+
+        # F4b: BwrapSandbox.start() and ContainerSandbox.start() offload probe/_detect_cli
+        #      off the asyncio event loop thread.
+        loop_tid = threading.get_ident()
+        bwrap_probe_tids: list[int] = []
+        container_detect_tids: list[int] = []
+
+        def _fake_bwrap_probe(cls_or_self: Any = None) -> SandboxCapabilities:
+            del cls_or_self
+            bwrap_probe_tids.append(threading.get_ident())
+            return SandboxCapabilities(
+                isolation=IsolationLevel.OS,
+                available=False,
+                reason="probe_thread_check",
+            )
+
+        def _fake_container_detect() -> tuple[str | None, str]:
+            container_detect_tids.append(threading.get_ident())
+            return None, "detect_thread_check"
+
+        monkeypatch.setattr(BwrapSandbox, "probe", classmethod(_fake_bwrap_probe))
+        monkeypatch.setattr(
+            ContainerSandbox, "_detect_cli", staticmethod(_fake_container_detect)
+        )
+        with pytest.raises(RuntimeError, match="probe_thread_check"):
+            await BwrapSandbox().start()
+        with pytest.raises(RuntimeError, match="detect_thread_check"):
+            await ContainerSandbox(image="python:3.11-slim").start()
+        assert bwrap_probe_tids and bwrap_probe_tids[0] != loop_tid
+        assert container_detect_tids and container_detect_tids[0] != loop_tid
 
     asyncio.run(_run_async())

@@ -26,12 +26,12 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import yaml
 
 from ..env import Env
-from ..sandbox import Sandbox
+from ..sandbox import Sandbox, SandboxCapabilities
 from ..vector_env import BatchVectorEnv, VectorEnv
 
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
@@ -234,6 +234,43 @@ class _EnvInspector:
             return False
         param = sig.parameters.get("sandbox")
         return param is not None and param.default is inspect.Parameter.empty
+
+    @classmethod
+    def resolve_sandbox_mode(
+        cls,
+        env_name: str,
+        factory: Callable[..., Any],
+        sandbox: Sandbox | None,
+        caps: SandboxCapabilities | None = None,
+    ) -> Literal["none", "host", "inject"]:
+        """Validate ``factory`` against ``sandbox`` and return ``'none' | 'host' | 'inject'``."""
+        if sandbox is None:
+            if cls.requires_sandbox_arg(factory):
+                raise ValueError(
+                    f"Environment {env_name!r} requires an injected sandbox "
+                    "(declares a required 'sandbox' parameter); pass sandbox=... "
+                    "(e.g. LocalSandbox() or NonoSandbox())."
+                )
+            return "none"
+
+        resolved_caps = caps or type(sandbox).probe()
+        if cls.accepts_sandbox_arg(factory):
+            if not resolved_caps.supports_exec:
+                raise ValueError(
+                    f"Environment {env_name!r} declares a 'sandbox' parameter "
+                    f"(injected mode), but sandbox {sandbox.sandbox_name!r} does not support "
+                    "command/file execution (supports_exec=False)."
+                )
+            return "inject"
+
+        if not resolved_caps.supports_env_host:
+            raise ValueError(
+                f"Environment {env_name!r} does not declare a 'sandbox' "
+                f"parameter (hosted mode), and sandbox {sandbox.sandbox_name!r} does not "
+                "support host_env() (supports_env_host=False). Accept 'sandbox' in "
+                "__init__ for injected mode, or use ProcessSandbox (type: process)."
+            )
+        return "host"
 
     @staticmethod
     def supports_state_offload(factory: Any) -> bool:

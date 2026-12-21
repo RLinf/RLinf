@@ -124,6 +124,8 @@ class _HostedEnv:
     device: Any = None
     env: Any = None
     sandbox: Sandbox | None = None
+    sandbox_mode: Literal["none", "host", "inject"] = "none"
+    sandbox_caps: SandboxCapabilities | None = None
     executor: ThreadPoolExecutor | None = None
     owner_lease_id: str | None = None
     releasing: bool = False
@@ -134,6 +136,16 @@ class _HostedEnv:
     is_forked: bool = False
     init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _idle_event: asyncio.Event | None = None
+
+    @property
+    def exec_sandbox(self) -> Sandbox | None:
+        """Injected command/file sandbox attached to this instance, if any."""
+        return self.sandbox if self.sandbox_mode == "inject" else None
+
+    @property
+    def host_sandbox(self) -> Sandbox | None:
+        """Hosting sandbox owning this instance's runtime, if any."""
+        return self.sandbox if self.sandbox_mode == "host" else None
 
     @property
     def is_free(self) -> bool:
@@ -216,6 +228,7 @@ class _EnvTeardown:
     env_to_release: Any | None = None
     env_to_close: Any | None = None
     sandbox: Sandbox | None = None
+    sandbox_mode: Literal["none", "host", "inject"] = "none"
     can_recycle: bool = False
 
 
@@ -384,15 +397,6 @@ class EnvServer(Generic[EnvT]):
                     f"Expected non-empty path string for python, got {python!r}."
                 )
             resolved_python = str(python).strip()
-        if sandbox is not None:
-            if not isinstance(sandbox, Sandbox):
-                raise TypeError(
-                    f"Expected Sandbox instance, got {type(sandbox).__name__}."
-                )
-            if sandbox.is_started:
-                raise ValueError(
-                    f"Expected unstarted Sandbox blueprint, got started {sandbox.sandbox_name!r}."
-                )
 
         shard_cfg = shard if shard is not None else ShardConfig()
         self._manifest = manifest
@@ -403,11 +407,6 @@ class EnvServer(Generic[EnvT]):
         self._python: str | None = resolved_python
         self._env_sizes: tuple[int, ...] = env_sizes
         self._num_envs: int = sum(env_sizes)
-        self._warm_size = int(
-            sandbox.warm_size
-            if (warm_size == 0 and sandbox is not None and sandbox.warm_size)
-            else warm_size
-        )
         self._env_cfg = env_cfg
         self._cluster = cluster
         self._placement = placement
@@ -421,20 +420,18 @@ class EnvServer(Generic[EnvT]):
             dict(shard_cfg.wrapper_cfg) if shard_cfg.wrapper_cfg is not None else None
         )
 
-        self._sandbox_blueprint: Sandbox | None = (
-            sandbox.clone()
-            if sandbox is not None
-            else SandboxRegistry.resolve(manifest)
+        self._sandbox_blueprint, self._sandbox_caps = SandboxRegistry.resolve_with_caps(
+            manifest, override=sandbox
         )
-        self._sandbox_caps: SandboxCapabilities | None = None
-        if self._sandbox_blueprint is not None:
-            caps = type(self._sandbox_blueprint).probe()
-            if not caps.available:
-                raise RuntimeError(
-                    f"Sandbox {self._sandbox_blueprint.sandbox_name!r} for "
-                    f"{manifest.name!r} is unavailable: {caps.reason}"
-                )
-            self._sandbox_caps = caps
+        self._warm_size = int(
+            self._sandbox_blueprint.warm_size
+            if (
+                warm_size == 0
+                and self._sandbox_blueprint is not None
+                and self._sandbox_blueprint.warm_size
+            )
+            else warm_size
+        )
 
         if env_factory is None and manifest.loader is None:
             raise ValueError(
@@ -542,7 +539,6 @@ class EnvServer(Generic[EnvT]):
         shard: ShardConfig | None = None,
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` directly from an :class:`EnvManifest`."""
-        resolved_sb = SandboxRegistry.resolve(manifest, override=sandbox)
         inst: EnvServer[Any] = cls.__new__(cls)
         inst._init_from_manifest(
             manifest,
@@ -551,7 +547,7 @@ class EnvServer(Generic[EnvT]):
             host=host,
             port=port,
             python=python,
-            sandbox=resolved_sb,
+            sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
             env_cfg=env_cfg,
@@ -1016,8 +1012,12 @@ class EnvServer(Generic[EnvT]):
 
     def _resolve_sandbox_mode(
         self, factory: Callable[..., Any]
-    ) -> tuple[Sandbox | None, Literal["none", "host", "inject"]]:
-        """Resolve ``(effective_sandbox, mode)`` from ``factory`` signature and sandbox capabilities.
+    ) -> tuple[
+        Sandbox | None,
+        Literal["none", "host", "inject"],
+        SandboxCapabilities | None,
+    ]:
+        """Resolve ``(effective_sandbox, mode, caps)`` from ``factory`` and sandbox caps.
 
         - Mode ``"inject"``: ``factory`` declares a ``sandbox`` parameter, so a
           command/workspace sandbox (``supports_exec=True``) is started and injected.
@@ -1029,13 +1029,11 @@ class EnvServer(Generic[EnvT]):
             _EnvInspector.cfg_get(self._env_cfg, "enable_offload", False)
         )
         sb = self._sandbox_blueprint
+        caps = self._sandbox_caps
+        mode = _EnvInspector.resolve_sandbox_mode(
+            self._manifest.name, factory, sb, caps
+        )
         if sb is None:
-            if _EnvInspector.requires_sandbox_arg(factory):
-                raise ValueError(
-                    f"Environment {self._manifest.name!r} requires an injected sandbox "
-                    "(declares a required 'sandbox' parameter); pass sandbox=... "
-                    "(e.g. LocalSandbox() or NonoSandbox())."
-                )
             if enable_offload and _EnvInspector.supports_state_offload(factory):
                 return (
                     ProcessSandbox(
@@ -1044,34 +1042,19 @@ class EnvServer(Generic[EnvT]):
                         daemon=False,
                     ),
                     "host",
+                    ProcessSandbox.probe(),
                 )
-            return None, "none"
+            return None, "none", None
 
-        caps = self._sandbox_caps or type(sb).probe()
-        if _EnvInspector.accepts_sandbox_arg(factory):
-            if not caps.supports_exec:
-                raise ValueError(
-                    f"Environment {self._manifest.name!r} declares a 'sandbox' parameter "
-                    f"(injected mode), but sandbox {sb.sandbox_name!r} does not support "
-                    "command/file execution (supports_exec=False)."
-                )
-            return sb, "inject"
-
-        if not caps.supports_env_host:
-            raise ValueError(
-                f"Environment {self._manifest.name!r} does not declare a 'sandbox' "
-                f"parameter (hosted mode), and sandbox {sb.sandbox_name!r} does not "
-                "support host_env() (supports_env_host=False). Accept 'sandbox' in "
-                "__init__ for injected mode, or use ProcessSandbox (type: process)."
-            )
         if (
-            enable_offload
+            mode == "host"
+            and enable_offload
             and isinstance(sb, ProcessSandbox)
             and sb.offload is OffloadMode.NONE
             and _EnvInspector.supports_state_offload(factory)
         ):
             sb = sb.with_offload(OffloadMode.PROCESS_RESPAWN)
-        return sb, "host"
+        return sb, mode, caps or type(sb).probe()
 
     async def _prepare_env_runtime(
         self,
@@ -1080,16 +1063,32 @@ class EnvServer(Generic[EnvT]):
         task: dict[str, Any] | None = None,
         existing_env: Any | None = None,
         existing_sandbox: Sandbox | None = None,
-    ) -> tuple[Any | None, Sandbox | None, bool, bool]:
+        existing_sandbox_mode: Literal["none", "host", "inject"] = "none",
+        existing_sandbox_caps: SandboxCapabilities | None = None,
+    ) -> tuple[
+        Any | None,
+        Sandbox | None,
+        Literal["none", "host", "inject"],
+        SandboxCapabilities | None,
+        bool,
+        bool,
+    ]:
         """Construct missing env/sandbox into local values without mutating ``entry``.
 
-        Returns ``(env_obj, sandbox_obj, created_env, created_sandbox)``.
+        Returns ``(env_obj, sandbox_obj, sandbox_mode, sandbox_caps, created_env, created_sandbox)``.
         """
         if existing_env is not None:
-            return existing_env, existing_sandbox, False, False
+            return (
+                existing_env,
+                existing_sandbox,
+                existing_sandbox_mode,
+                existing_sandbox_caps,
+                False,
+                False,
+            )
 
         factory = self._resolve_factory()
-        effective_sb, mode = self._resolve_sandbox_mode(factory)
+        effective_sb, mode, effective_caps = self._resolve_sandbox_mode(factory)
 
         sb: Sandbox | None = existing_sandbox
         created_sb = False
@@ -1115,6 +1114,8 @@ class EnvServer(Generic[EnvT]):
             if mode == "host":
                 assert effective_sb is not None
                 host_sb = effective_sb.clone()
+                sb = host_sb
+                created_sb = True
                 host_lease = LeaseSpec(
                     lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
                     task=dict(task or {}),
@@ -1151,7 +1152,7 @@ class EnvServer(Generic[EnvT]):
                 with contextlib.suppress(Exception):
                     await sb.close()
             raise
-        return env_obj, (sb if mode == "inject" else None), True, created_sb
+        return env_obj, sb, mode, effective_caps, True, created_sb
 
     def _commit_env_runtime_locked(
         self,
@@ -1160,6 +1161,8 @@ class EnvServer(Generic[EnvT]):
         env_obj: Any | None = None,
         set_env: bool = False,
         sandbox: Sandbox | None = None,
+        sandbox_mode: Literal["none", "host", "inject"] = "none",
+        sandbox_caps: SandboxCapabilities | None = None,
         set_sandbox: bool = False,
         sandbox_task: dict[str, Any] | None = None,
         update_meta: bool = True,
@@ -1193,6 +1196,8 @@ class EnvServer(Generic[EnvT]):
             if entry.sandbox is not None and entry.sandbox is not sandbox:
                 displaced_sb = entry.sandbox
             entry.sandbox = sandbox
+            entry.sandbox_mode = sandbox_mode if sandbox is not None else "none"
+            entry.sandbox_caps = sandbox_caps if sandbox is not None else None
             entry.sandbox_task = (
                 dict(sandbox_task) if (sandbox is not None and sandbox_task) else None
             )
@@ -1206,11 +1211,20 @@ class EnvServer(Generic[EnvT]):
     ) -> None:
         """Create and attach the Python env or sandbox backing ``entry`` (startup path)."""
         try:
-            env_obj, sb, created_env, created_sb = await self._prepare_env_runtime(
+            (
+                env_obj,
+                sb,
+                sb_mode,
+                sb_caps,
+                created_env,
+                created_sb,
+            ) = await self._prepare_env_runtime(
                 entry,
                 task=task,
                 existing_env=entry.env,
                 existing_sandbox=entry.sandbox,
+                existing_sandbox_mode=entry.sandbox_mode,
+                existing_sandbox_caps=entry.sandbox_caps,
             )
         except BaseException:
             entry.shutdown_executor()
@@ -1220,6 +1234,8 @@ class EnvServer(Generic[EnvT]):
             env_obj=env_obj,
             set_env=created_env and env_obj is not None,
             sandbox=sb,
+            sandbox_mode=sb_mode,
+            sandbox_caps=sb_caps,
             set_sandbox=created_sb and sb is not None,
             sandbox_task=task,
         )
@@ -1267,10 +1283,24 @@ class EnvServer(Generic[EnvT]):
         env_to_close = entry.env if close_env else None
         if close_env:
             entry.env = None
-        sb = entry.sandbox
-        entry.sandbox = None
+        # Hosting sandboxes share entry.env's lifetime; keep them attached while
+        # the hosted instance stays warm across leases and detach only on close.
+        detach_sb = entry.sandbox is not None and (
+            close_env or entry.sandbox_mode == "inject"
+        )
+        sb = entry.sandbox if detach_sb else None
+        sb_mode: Literal["none", "host", "inject"] = (
+            entry.sandbox_mode if detach_sb else "none"
+        )
+        if detach_sb:
+            entry.sandbox = None
+            entry.sandbox_mode = "none"
+            entry.sandbox_caps = None
         can_recycle = (
-            allow_recycle and not was_forked and not self._sandbox_requires_task_start
+            allow_recycle
+            and sb_mode == "inject"
+            and not was_forked
+            and not self._sandbox_requires_task_start
         )
         if (
             env_to_hold is None
@@ -1286,6 +1316,7 @@ class EnvServer(Generic[EnvT]):
             env_to_release=env_to_release,
             env_to_close=env_to_close,
             sandbox=sb,
+            sandbox_mode=sb_mode,
             can_recycle=can_recycle,
         )
 
@@ -1302,7 +1333,7 @@ class EnvServer(Generic[EnvT]):
                 continue
             released += 1
             should_close_env = not self._is_vector_mode and (
-                entry.sandbox is not None or entry.is_forked
+                entry.exec_sandbox is not None or entry.is_forked
             )
             td = self._detach_env_locked(
                 entry,
@@ -1792,6 +1823,8 @@ class EnvServer(Generic[EnvT]):
                             )
                         existing_env = entry.env
                         existing_sb = entry.sandbox
+                        existing_sb_mode = entry.sandbox_mode
+                        existing_sb_caps = entry.sandbox_caps
                         existing_sb_task = entry.sandbox_task
 
                     replace_sb = existing_sb is not None and (
@@ -1799,11 +1832,16 @@ class EnvServer(Generic[EnvT]):
                             self._sandbox_requires_task_start
                             and (existing_sb_task or {}) != req_task
                         )
-                        or not existing_sb.is_recyclable()
+                        or (
+                            existing_sb_mode == "inject"
+                            and not existing_sb.is_recyclable()
+                        )
                     )
                     (
                         env_obj,
                         sb_obj,
+                        sb_mode,
+                        sb_caps,
                         created_env,
                         created_sb,
                     ) = await self._prepare_env_runtime(
@@ -1811,6 +1849,12 @@ class EnvServer(Generic[EnvT]):
                         task=task_dict,
                         existing_env=None if replace_sb else existing_env,
                         existing_sandbox=None if replace_sb else existing_sb,
+                        existing_sandbox_mode=(
+                            "none" if replace_sb else existing_sb_mode
+                        ),
+                        existing_sandbox_caps=(
+                            None if replace_sb else existing_sb_caps
+                        ),
                     )
                     if created_env or created_sb:
                         displaced_env: Any | None = None
@@ -1829,6 +1873,8 @@ class EnvServer(Generic[EnvT]):
                                         env_obj=env_obj,
                                         set_env=created_env and env_obj is not None,
                                         sandbox=sb_obj,
+                                        sandbox_mode=sb_mode,
+                                        sandbox_caps=sb_caps,
                                         set_sandbox=created_sb and sb_obj is not None,
                                         sandbox_task=task_dict,
                                     )
@@ -2096,12 +2142,13 @@ class EnvServer(Generic[EnvT]):
             _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
         try:
             entry = entries[0]
-            if entry.sandbox is None:
+            exec_sb = entry.exec_sandbox
+            if exec_sb is None:
                 raise RPCError(
                     400,
                     f"Environment index {entry.env_index} has no attached sandbox for exec().",
                 )
-            res = await entry.sandbox.exec(
+            res = await exec_sb.exec(
                 command,
                 timeout_s=timeout_s,
                 cwd=cwd,
@@ -2130,13 +2177,14 @@ class EnvServer(Generic[EnvT]):
             _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
         try:
             entry = entries[0]
-            if entry.sandbox is None:
+            exec_sb = entry.exec_sandbox
+            if exec_sb is None:
                 raise RPCError(
                     400,
                     f"Environment index {entry.env_index} has no attached sandbox for put_file().",
                 )
             try:
-                await entry.sandbox.put_file(rel_path, content)
+                await exec_sb.put_file(rel_path, content)
             except ValueError as exc:
                 raise RPCError(400, str(exc)) from exc
             return {"ok": True}
@@ -2157,13 +2205,14 @@ class EnvServer(Generic[EnvT]):
             _, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
         try:
             entry = entries[0]
-            if entry.sandbox is None:
+            exec_sb = entry.exec_sandbox
+            if exec_sb is None:
                 raise RPCError(
                     400,
                     f"Environment index {entry.env_index} has no attached sandbox for get_file().",
                 )
             try:
-                content = await entry.sandbox.get_file(rel_path)
+                content = await exec_sb.get_file(rel_path)
             except ValueError as exc:
                 raise RPCError(400, str(exc)) from exc
             except FileNotFoundError as exc:
@@ -2240,6 +2289,8 @@ class EnvServer(Generic[EnvT]):
             parent_gen = parent_rec.generation
             parent_env = parent_entry.env
             parent_sb = parent_entry.sandbox
+            parent_exec_sb = parent_entry.exec_sandbox
+            parent_sb_caps = parent_entry.sandbox_caps
             parent_step_count = parent_entry.step_count
             parent_options = (
                 dict(parent_entry.last_options)
@@ -2261,10 +2312,10 @@ class EnvServer(Generic[EnvT]):
                         f"Cannot fork {self.name!r}: sandboxed Env must implement "
                         "get_state() and load_state().",
                     )
-            if parent_sb is not None and parent_sb.workdir is None:
+            if parent_exec_sb is not None and parent_exec_sb.workdir is None:
                 raise RPCError(
                     400,
-                    f"Sandbox {parent_sb.sandbox_name!r} has no forkable workspace.",
+                    f"Sandbox {parent_exec_sb.sandbox_name!r} has no forkable workspace.",
                 )
             free_ids = [e.env_index for e in self._envs if e.is_free]
             if len(free_ids) < n:
@@ -2299,24 +2350,39 @@ class EnvServer(Generic[EnvT]):
 
             for b_lease_id, b_gen, b_entry in branch_specs:
                 b_sb: Sandbox | None = None
+                b_sb_mode: Literal["none", "host", "inject"] = "none"
+                b_sb_caps: SandboxCapabilities | None = None
                 b_env: Any | None = None
                 b_endpoints: dict[str, str] = {}
                 try:
-                    if parent_sb is not None:
+                    if parent_exec_sb is not None:
                         b_sb = await self._create_sandbox_instance(
                             lease_id=b_lease_id,
                             task=parent_options,
-                            base_workdir=parent_sb.workdir,
+                            base_workdir=parent_exec_sb.workdir,
                         )
+                        b_sb_mode = "inject"
+                        b_sb_caps = parent_sb_caps
                         b_endpoints = dict(b_sb.endpoints)
 
                     if parent_env is not None:
                         if has_state_api:
-                            b_env, b_sb, _, _ = await self._prepare_env_runtime(
+                            (
+                                b_env,
+                                b_sb,
+                                b_sb_mode,
+                                b_sb_caps,
+                                _,
+                                _,
+                            ) = await self._prepare_env_runtime(
                                 b_entry,
                                 task=parent_options,
                                 existing_sandbox=b_sb,
+                                existing_sandbox_mode=b_sb_mode,
+                                existing_sandbox_caps=b_sb_caps,
                             )
+                            if b_sb is not None and not b_endpoints:
+                                b_endpoints = dict(b_sb.endpoints)
                             await self._invoke_env_hook(
                                 b_entry,
                                 b_env,
@@ -2352,6 +2418,8 @@ class EnvServer(Generic[EnvT]):
                             env_obj=b_env,
                             set_env=True,
                             sandbox=b_sb,
+                            sandbox_mode=b_sb_mode,
+                            sandbox_caps=b_sb_caps,
                             set_sandbox=True,
                             sandbox_task=parent_options,
                             update_meta=False,
@@ -2582,23 +2650,37 @@ class EnvServer(Generic[EnvT]):
                 self._phase = phase
             for entry in target_envs:
                 entry.begin_inflight()
-            snapshots = [(e, e.env, e.sandbox) for e in target_envs]
+            snapshots = [
+                (e, e.env, e.sandbox, e.sandbox_mode, e.sandbox_caps)
+                for e in target_envs
+            ]
         offloading = phase in (EnvPhase.ACTOR_UPDATE, EnvPhase.IDLE)
         try:
-            for entry, env_obj, sb in snapshots:
-                if env_obj is not None:
-                    await self._invoke_env_hook(
-                        entry, env_obj, "offload" if offloading else "onload"
-                    )
-                if (
-                    sb is not None
-                    and self._sandbox_caps is not None
-                    and self._sandbox_caps.supports_pause
-                ):
-                    if offloading:
-                        await sb.pause()
-                    else:
-                        await sb.resume()
+            for entry, env_obj, sb, sb_mode, sb_caps in snapshots:
+                if sb is not None and sb_mode == "host":
+                    if sb_caps is not None and sb_caps.supports_pause:
+                        if offloading:
+                            await sb.pause()
+                        else:
+                            await sb.resume()
+                    elif env_obj is not None:
+                        await self._invoke_env_hook(
+                            entry, env_obj, "offload" if offloading else "onload"
+                        )
+                else:
+                    if env_obj is not None:
+                        await self._invoke_env_hook(
+                            entry, env_obj, "offload" if offloading else "onload"
+                        )
+                    if (
+                        sb is not None
+                        and sb_caps is not None
+                        and sb_caps.supports_pause
+                    ):
+                        if offloading:
+                            await sb.pause()
+                        else:
+                            await sb.resume()
         finally:
             for entry in target_envs:
                 entry.end_inflight()
@@ -2718,11 +2800,6 @@ class EnvServer(Generic[EnvT]):
         return build_isolated_subprocess_env(
             py_path,
             manifest_env_vars=self._manifest.env_vars,
-            sandbox_env_vars=(
-                self._sandbox_blueprint.env_vars
-                if self._sandbox_blueprint is not None
-                else None
-            ),
         )
 
     async def _start_isolated_venv_subprocess(self, target_python: str) -> str:
@@ -2901,7 +2978,7 @@ class EnvServer(Generic[EnvT]):
                     await self._ensure_env_instance(entry)
             else:
                 factory = self._resolve_factory()
-                effective_sb, sb_mode = self._resolve_sandbox_mode(factory)
+                effective_sb, sb_mode, _ = self._resolve_sandbox_mode(factory)
                 if isinstance(factory, type):
                     self._allowed_methods.update(
                         _EnvInspector.collect_class_methods(factory)

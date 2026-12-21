@@ -81,7 +81,6 @@ def build_isolated_subprocess_env(
     target_python: str | Path | None,
     *,
     manifest_env_vars: Mapping[str, str] | None = None,
-    sandbox_env_vars: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build the environment dict for launching an :class:`EnvServer` in an isolated interpreter."""
     if target_python is not None:
@@ -92,15 +91,18 @@ def build_isolated_subprocess_env(
             child_env = dict(os.environ)
     else:
         child_env = dict(os.environ)
-    repo_root = str(Path(__file__).resolve().parents[3])
-    existing_pp = child_env.get("PYTHONPATH", "")
-    child_env["PYTHONPATH"] = (
-        f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
-    )
     if manifest_env_vars:
         child_env.update(manifest_env_vars)
-    if sandbox_env_vars:
-        child_env.update(sandbox_env_vars)
+    # Prepend repo_root after manifest env_vars so isolated venvs (which do not
+    # install rlinf) can always import rlinf.envs.serving.process while keeping
+    # any manifest PYTHONPATH entries intact.
+    repo_root = str(Path(__file__).resolve().parents[3])
+    existing_pp = child_env.get("PYTHONPATH", "")
+    existing_entries = [p for p in existing_pp.split(os.pathsep) if p]
+    if not existing_entries or existing_entries[0] != repo_root:
+        child_env["PYTHONPATH"] = (
+            f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        )
     return child_env
 
 
