@@ -405,9 +405,35 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
 )
 TOKEN_METRIC_WEIGHT_KEY = "_metric_token_weight"
+EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY = "_metric_effective_token_weight"
+TOKEN_METRIC_WEIGHT_KEYS = (
+    TOKEN_METRIC_WEIGHT_KEY,
+    EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
+)
 TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS: dict[str, float] = {
     "actor/logprob_finite_fraction": 1.0,
 }
+
+# Metrics averaged over post-IcePop effective_mask inside compute_ppo_actor_loss.
+# When EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY is present, cross-microbatch and cross-DP
+# aggregation weights these keys by effective_mask.sum() rather than raw_mask.sum().
+EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS = frozenset(
+    {
+        "actor/importance_sampling_weight",
+        "actor/ratio",
+        "actor/ratio_abs",
+        "actor/clipped_ratio",
+        "actor/dual_cliped_ratio",
+        "actor/approx_kl",
+        "actor/clip_fraction",
+        "actor/dual_clip_fraction",
+        "actor/logprob_delta_mean",
+        "actor/logprob_delta_abs",
+        "actor/logprob_new_mean",
+        "actor/logprob_old_mean",
+        "actor/logprob_finite_fraction",
+    }
+)
 
 # Linear per-token mean metrics aggregated by valid-token weights across microbatches
 # and DP ranks. The four logprob_* mean diagnostics match exact finite-token means
@@ -708,8 +734,20 @@ def attach_token_weighted_metrics(
         key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
     ]
     if not matched_keys:
+        metrics_data.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
         return
     token_weight = mask.bool().sum().to(device=mask.device, dtype=torch.float32)
+    raw_eff_weight = metrics_data.get(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY)
+    if raw_eff_weight is None:
+        effective_weight = None
+    elif isinstance(raw_eff_weight, torch.Tensor):
+        effective_weight = raw_eff_weight.detach().to(
+            device=token_weight.device, dtype=torch.float32
+        )
+    else:
+        effective_weight = torch.as_tensor(
+            raw_eff_weight, device=token_weight.device, dtype=torch.float32
+        )
     for key in matched_keys:
         val = metrics_data[key]
         tensor_val = (
@@ -717,12 +755,20 @@ def attach_token_weighted_metrics(
             if isinstance(val, torch.Tensor)
             else torch.as_tensor(val, device=token_weight.device, dtype=torch.float32)
         )
+        key_weight = (
+            effective_weight
+            if effective_weight is not None
+            and key in EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS
+            else token_weight
+        )
         metrics_data[key] = torch.where(
-            token_weight > 0.0,
-            tensor_val * token_weight,
-            token_weight.new_zeros(()),
+            key_weight > 0.0,
+            tensor_val * key_weight,
+            key_weight.new_zeros(()),
         )
     metrics_data[TOKEN_METRIC_WEIGHT_KEY] = token_weight
+    if effective_weight is not None:
+        metrics_data[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = effective_weight
 
 
 def pop_token_weighted_metrics(
@@ -730,12 +776,17 @@ def pop_token_weighted_metrics(
 ) -> dict[str, torch.Tensor]:
     """Pop token-weighted metric sums and weight totals from microbatch lists."""
     if TOKEN_METRIC_WEIGHT_KEY not in metrics:
+        metrics.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
         return {}
     stats = {
         TOKEN_METRIC_WEIGHT_KEY: _sum_metric_values(
             metrics.pop(TOKEN_METRIC_WEIGHT_KEY)
         )
     }
+    if EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in metrics:
+        stats[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = _sum_metric_values(
+            metrics.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY)
+        )
     for key in list(metrics.keys()):
         if key in TOKEN_WEIGHTED_METRIC_KEYS:
             stats[key] = _sum_metric_values(metrics.pop(key))
@@ -752,13 +803,25 @@ def finalize_token_weighted_metrics(
         if isinstance(weight_val, torch.Tensor)
         else float(weight_val)
     )
+    has_eff_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in stats
+    eff_weight_val = stats.get(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, 0.0)
+    total_eff_weight = (
+        float(eff_weight_val.item())
+        if isinstance(eff_weight_val, torch.Tensor)
+        else float(eff_weight_val)
+    )
     result: dict[str, float] = {}
     for key, val in stats.items():
-        if key == TOKEN_METRIC_WEIGHT_KEY:
+        if key in TOKEN_METRIC_WEIGHT_KEYS:
             continue
         num = float(val.item()) if isinstance(val, torch.Tensor) else float(val)
         empty_default = TOKEN_WEIGHTED_METRIC_EMPTY_DEFAULTS.get(key, 0.0)
-        result[key] = num / total_weight if total_weight > 0.0 else empty_default
+        denom = (
+            total_eff_weight
+            if has_eff_weight and key in EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS
+            else total_weight
+        )
+        result[key] = num / denom if denom > 0.0 else empty_default
     return result
 
 

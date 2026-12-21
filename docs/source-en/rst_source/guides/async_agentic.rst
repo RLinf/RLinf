@@ -261,6 +261,10 @@ Limitations
 
 Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
 agent loop, the SGLang server backend, and a disaggregated placement of
-actor and rollout. There is no off-policy
-correction: the rollout logprob is used directly as the PPO old logprob, so
-the staleness bounds above keep the training data close to the current policy.
+actor and rollout. By default, the rollout logprob is used directly as the
+PPO old logprob without off-policy correction, so the staleness bounds above
+keep the training data close to the current policy. With a Megatron
+dynamic-batch actor, you can additionally enable
+``algorithm.importance_sampling_fix: True`` with
+``algorithm.recompute_logprobs: True`` for in-place off-policy correction
+(see :doc:`agentic_config`).

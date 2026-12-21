@@ -58,6 +58,9 @@ from .weight_target import receive_hf_weights
 logger.setLevel(logging.WARNING)
 
 
+_SHARED_EMBED_SPECULATIVE_ALGORITHMS = frozenset({"NEXTN", "EAGLE", "EAGLE3"})
+
+
 def _resolve_static_state_helpers():
     """Resolve SGLang's static-state export/import helpers across versions.
 
@@ -438,11 +441,22 @@ class Scheduler(_Scheduler):
             and hasattr(draft, "get_embed_and_head")
         ):
             return
+        if self._sync_draft_model is None:
+            raw_alg = self.cfg.rollout.sglang.get("speculative_algorithm")
+            alg = raw_alg.strip().upper() if isinstance(raw_alg, str) else None
+            if alg not in _SHARED_EMBED_SPECULATIVE_ALGORITHMS:
+                return
         for source, dest in zip(
             target.get_embed_and_head(), draft.get_embed_and_head(), strict=True
         ):
-            if source.data_ptr() != dest.data_ptr():
-                dest.copy_(source)
+            if (
+                source is None
+                or dest is None
+                or source.shape != dest.shape
+                or source.data_ptr() == dest.data_ptr()
+            ):
+                continue
+            dest.copy_(source)
 
     def sync_hf_weight(self, recv_req: SyncHFWeightInput):
         assert self.weight_reload == "sync", (
@@ -686,6 +700,8 @@ class Scheduler(_Scheduler):
                 cpu_state_dict[key] = value.to("cpu", non_blocking=True)
             self.cpu_state_dict = cpu_state_dict
             Worker.torch_platform.synchronize()
+            if self.draft_worker is not None:
+                self._draft_model = self._resolve_draft_model(self.draft_worker)
 
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "

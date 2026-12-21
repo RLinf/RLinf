@@ -24,6 +24,7 @@ from rlinf.algorithms.utils import (
     resolve_clip_ratio_c,
 )
 from rlinf.utils.metric_utils import (
+    EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
     compute_critic_explained_variance_stats,
 )
 from rlinf.utils.utils import masked_mean, masked_mean_ratio, masked_reduce
@@ -517,6 +518,10 @@ def compute_ppo_actor_loss(
                 }
             )
     metrics_data.update(importance_sampling_metrics)
+    if effective_mask is not raw_mask:
+        metrics_data[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = (
+            loss_mask_for_metrics.sum().to(dtype=torch.float32)
+        )
     return policy_loss, metrics_data
 
 

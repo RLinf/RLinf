@@ -90,7 +90,7 @@ algorithm
    * - ``algorithm.importance_sampling_clip``
      - Upper clip bound on ``p_actor / p_rollout`` when ``algorithm.importance_sampling_fix`` is ``True``.
    * - ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high``
-     - Optional lower and upper bounds on importance weights; out-of-range tokens are zeroed out in the policy loss numerator while keeping the original denominator.
+     - Optional bounds on unclipped ``p_actor / p_rollout`` (requires ``importance_sampling_fix: True``; either side may be ``null``); out-of-range tokens are zeroed out in the policy loss numerator while keeping the original denominator.
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - Asymmetric PPO clip bounds; ``null`` falls back to ``ratio_clip_eps``
        (see :doc:`basic_config`).
@@ -106,7 +106,7 @@ documented in :doc:`basic_config`.
 
 .. dropdown:: Off-Policy Correction and Minibatch Grouping
 
-   When rollout weights lag behind the actor or differ numerically from the training engine, sampled trajectories can drift from the current actor policy. Enabling ``importance_sampling_fix`` with ``recompute_logprobs: True`` recomputes old-policy log-probs in place and stabilizes updates with clipped importance weights and optional two-sided token filtering.
+   In asynchronous training, or when rollout weights lag behind or differ numerically from the training engine, sampled trajectories can drift from the current actor policy. Enabling ``importance_sampling_fix`` with ``recompute_logprobs: True`` recomputes old-policy log-probs in place and stabilizes updates with clipped importance weights and optional two-sided token filtering.
 
    - **Backend support**: Under dynamic multi-turn rollout batches (``agentloop.is_dynamic_rollout_batch: True``), ``algorithm.importance_sampling_fix: True`` supports Megatron actors (``actor.training_backend: megatron``) only.
    - **Group-preserving minibatches**: When ``algorithm.n_minibatches > 1`` and each DP rank holds at least ``n_minibatches`` groups, Megatron keeps each GRPO group (and multi-turn segments of the same trajectory) inside the same minibatch with equal trajectory weighting across DP ranks.
@@ -210,7 +210,7 @@ rollout
 
 .. dropdown:: Speculative Decoding (MTP)
 
-   Enable SGLang speculative decoding on models with native Multi-Token Prediction (MTP) heads (including ``model_type: qwen3_5`` checkpoints such as Qwen3.5 and Qwen3.8) to speed up rollout with the checkpoint's MTP weights. Keep ``actor.model.load_mtp: False`` to run rollout-only frozen MTP weights without loading or training MTP layers in Megatron (frozen draft weights are backed up to CPU automatically across collocated offload/reload), or set ``True`` to train and sync MTP layers from Megatron.
+   Enable SGLang speculative decoding on models with native Multi-Token Prediction (MTP) heads (including ``model_type: qwen3_5`` checkpoints such as Qwen3.5 and Qwen3.8) to speed up rollout with the checkpoint's MTP weights. On ``model_type: qwen3_5`` with Megatron, keep ``actor.model.load_mtp: False`` to run rollout-only frozen MTP weights without loading or training MTP layers in Megatron (frozen draft weights are backed up to CPU automatically across collocated offload/reload), or set ``True`` to train and sync MTP layers from Megatron.
 
    .. code:: yaml
 
@@ -232,13 +232,13 @@ rollout
       * - Parameter
         - Description
       * - ``rollout.sglang.speculative_algorithm``
-        - Speculative decoding algorithm (``qwen3_5`` supports ``NEXTN`` or its ``EAGLE`` alias; ``null`` disables it).
+        - Speculative decoding algorithm (``qwen3_5`` with Megatron supports ``NEXTN`` or its ``EAGLE`` alias; other models forward SGLang algorithms directly; ``null`` disables it).
       * - ``rollout.sglang.speculative_draft_model_path``
-        - Draft model path; defaults to ``rollout.model.model_path`` on ``qwen3_5`` when enabled (external draft checkpoints are unsupported; requires ``speculative_algorithm``).
+        - Draft model path; on ``qwen3_5`` with Megatron it defaults to ``rollout.model.model_path``, disallows external draft checkpoints, and requires ``speculative_algorithm`` (other models and FSDP allow external draft paths).
       * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
-        - SGLang draft schedule (defaults: ``1`` / ``1`` / ``2``): draft steps, top-k candidates per step, and total draft tokens proposed per verification pass.
+        - SGLang draft schedule (RLinf defaults ``1`` / ``1`` / ``2`` on ``qwen3_5`` with Megatron; otherwise SGLang defaults): draft steps, top-k candidates per step, and total draft tokens proposed per verification pass.
       * - ``actor.model.load_mtp``
-        - Load, train, and sync MTP layers from the Megatron actor (default ``False`` keeps frozen rollout-only MTP weights).
+        - Load, train, and sync MTP layers from the Megatron actor on ``qwen3_5`` (default ``False`` keeps frozen rollout-only MTP weights).
 
 **vLLM backend (``rollout.vllm``):**
 

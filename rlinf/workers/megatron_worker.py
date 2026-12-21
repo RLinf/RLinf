@@ -63,7 +63,9 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
+    EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
     TOKEN_METRIC_WEIGHT_KEY,
+    TOKEN_METRIC_WEIGHT_KEYS,
     TOKEN_WEIGHTED_METRIC_KEYS,
     attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
@@ -512,6 +514,8 @@ class MegatronWorker(MegatronModelManager, Worker):
         """Reduce microbatch metrics across DP ranks, summing sufficient statistics."""
         if loss_ctx is not None and loss_ctx.weight_token_metrics:
             attach_token_weighted_metrics(metrics_data, mask)
+        else:
+            metrics_data.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
         has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics_data
         dp_group = parallel_state.get_data_parallel_group()
         for k in sorted(metrics_data.keys()):
@@ -520,7 +524,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 continue
             is_sum_stat = (
                 k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
-                or k == TOKEN_METRIC_WEIGHT_KEY
+                or k in TOKEN_METRIC_WEIGHT_KEYS
                 or (has_token_weight and k in TOKEN_WEIGHTED_METRIC_KEYS)
             )
             if is_sum_stat:
@@ -690,7 +694,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                     ):
                         continue
                     if has_token_metric_weight and (
-                        key == TOKEN_METRIC_WEIGHT_KEY
+                        key in TOKEN_METRIC_WEIGHT_KEYS
                         or key in TOKEN_WEIGHTED_METRIC_KEYS
                     ):
                         token_weighted_metrics[key] = torch.stack(

@@ -3382,6 +3382,7 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_grpo_normalize_std_cfg(cfg.algorithm)
         _validate_importance_sampling_cfg(
             cfg.algorithm,
             is_dynamic_rollout_batch=bool(
@@ -4695,6 +4696,7 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_grpo_normalize_std_cfg(cfg.algorithm)
         _validate_importance_sampling_cfg(
             cfg.algorithm,
             is_dynamic_rollout_batch=bool(
@@ -4837,7 +4839,6 @@ def _validate_importance_sampling_cfg(
     training_backend: Optional[str] = None,
 ) -> None:
     """Validate ``algorithm.importance_sampling_fix`` and IcePop mask bounds."""
-    _validate_grpo_normalize_std_cfg(algorithm_cfg)
     mask_low = algorithm_cfg.get("importance_sampling_mask_low", None)
     mask_high = algorithm_cfg.get("importance_sampling_mask_high", None)
     if not algorithm_cfg.get("importance_sampling_fix", False):

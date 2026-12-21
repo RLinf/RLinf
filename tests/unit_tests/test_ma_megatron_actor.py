@@ -827,6 +827,7 @@ def _training_rows_process(rank, counts, micro_batch_size, target, init_file):
         actor.num_train_steps = 4
         actor.cfg = OmegaConf.create({"actor": {"micro_batch_size": micro_batch_size}})
         actor.role_cfg = actor.cfg.actor
+        actor.transformer_config = SimpleNamespace(sequence_parallel=False)
         count = counts[rank]
         rows = [torch.arange(i + 1) + rank * 1000 for i in range(count)]
         batch = {
@@ -5898,7 +5899,7 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         )
         actor.role_cfg = actor.cfg.actor
         actor.is_running = True
-        actor.device_lock = nullcontext()
+        actor._device_lock = nullcontext()
         actor.kl_beta = 0.01
         actor.pack_traj = False
         actor.num_train_steps = 2
@@ -6077,3 +6078,229 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
                     importance_sampling_clip=2.0,
                     importance_sampling_mask_high=bad,
                 )
+
+    def test_icepop_effective_token_weighted_metrics_and_kwargs_forwarding(self):
+        from rlinf.algorithms.losses import compute_ppo_actor_loss
+        from rlinf.algorithms.utils import build_policy_loss_kwargs
+        from rlinf.utils.metric_utils import (
+            EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
+            attach_token_weighted_metrics,
+            finalize_token_weighted_metrics,
+            pop_token_weighted_metrics,
+        )
+
+        # 1. build_policy_loss_kwargs forwards IcePop bounds from algorithm_cfg.
+        algo_cfg = OmegaConf.create(
+            {
+                "loss_type": "actor",
+                "importance_sampling_fix": True,
+                "importance_sampling_clip": 2.0,
+                "importance_sampling_mask_low": 0.5,
+                "importance_sampling_mask_high": 2.0,
+            }
+        )
+        kwargs = build_policy_loss_kwargs(
+            task_type="reasoning",
+            algorithm_cfg=algo_cfg,
+            loss_agg_func=lambda vals, m: (vals * m).sum() / m.sum().clamp(min=1),
+            logprobs=torch.zeros((1, 4)),
+            old_logprobs=torch.zeros((1, 4)),
+            advantages=torch.ones((1, 4)),
+            loss_mask=torch.ones((1, 4), dtype=torch.bool),
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            rollout_logprobs=torch.zeros((1, 4)),
+        )
+        assert kwargs["importance_sampling_mask_low"] == 0.5
+        assert kwargs["importance_sampling_mask_high"] == 2.0
+
+        # 2. Cross-microbatch aggregation weights post-IcePop means by effective_mask
+        # while keeping pre-filter metrics (masked_fraction) weighted by raw_mask.
+        mask = torch.ones((1, 4), dtype=torch.bool)
+        adv = torch.ones((1, 4))
+
+        def agg(vals, m):
+            return (vals * m).sum() / m.sum().clamp(min=1)
+
+        # MB0: 100% masked out by IcePop (exp(-2) ~= 0.135 < 0.5).
+        _, m0 = compute_ppo_actor_loss(
+            logprobs=torch.full((1, 4), -3.0),
+            old_logprobs=torch.full((1, 4), -3.0),
+            advantages=adv.clone(),
+            loss_mask=mask,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            loss_agg_func=agg,
+            rollout_logprobs=torch.full((1, 4), -1.0),
+            importance_sampling_fix=True,
+            importance_sampling_clip=2.0,
+            importance_sampling_mask_low=0.5,
+            importance_sampling_mask_high=2.0,
+        )
+        # MB1: 100% in-band (w = 1.0, ratio = 1.0).
+        _, m1 = compute_ppo_actor_loss(
+            logprobs=torch.full((1, 4), -1.0),
+            old_logprobs=torch.full((1, 4), -1.0),
+            advantages=adv.clone(),
+            loss_mask=mask,
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            loss_agg_func=agg,
+            rollout_logprobs=torch.full((1, 4), -1.0),
+            importance_sampling_fix=True,
+            importance_sampling_clip=2.0,
+            importance_sampling_mask_low=0.5,
+            importance_sampling_mask_high=2.0,
+        )
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in m0
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in m1
+
+        # Static path without attach_token_weighted_metrics still pops hidden weight key.
+        static_only = {k: [v] for k, v in m0.items()}
+        assert pop_token_weighted_metrics(static_only) == {}
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY not in static_only
+
+        attach_token_weighted_metrics(m0, mask)
+        attach_token_weighted_metrics(m1, mask)
+        combined = {k: [m0[k], m1[k]] for k in m0}
+        popped = pop_token_weighted_metrics(combined)
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY not in combined
+        final = finalize_token_weighted_metrics(popped)
+        assert final["actor/importance_sampling_weight"] == pytest.approx(1.0)
+        assert final["actor/ratio"] == pytest.approx(1.0)
+        assert final["actor/clipped_ratio"] == pytest.approx(1.0)
+        assert final["actor/importance_sampling_masked_fraction"] == pytest.approx(0.5)
+
+        # All-masked batch produces clean zero defaults without NaN.
+        all_masked = {k: [m0[k]] for k in m0}
+        final_empty = finalize_token_weighted_metrics(
+            pop_token_weighted_metrics(all_masked)
+        )
+        assert final_empty["actor/importance_sampling_weight"] == 0.0
+        assert final_empty["actor/ratio"] == 0.0
+        assert final_empty[
+            "actor/importance_sampling_masked_fraction"
+        ] == pytest.approx(1.0)
+
+    def test_multi_dp_group_minibatches_and_scale_alignment(self, tmp_path):
+        mp.spawn(
+            _multi_dp_group_minibatch_process,
+            args=(str(tmp_path / "gloo_rendezvous"),),
+            nprocs=2,
+            join=True,
+        )
+
+    def test_dummy_row_len_respects_tp_cp_and_sequence_parallel(self, monkeypatch):
+        pytest.importorskip("megatron.core")
+        from rlinf.workers import megatron_worker as mw_mod
+
+        mixin = object.__new__(mw_mod.DynamicMegatronBatchMixin)
+        monkeypatch.setattr(mw_mod.torch.distributed, "is_initialized", lambda: True)
+        for tp, cp, sp, expected in (
+            (4, 2, True, 16),
+            (4, 2, False, 16),
+            (4, 1, True, 4),
+            (4, 1, False, 1),
+        ):
+            mixin.transformer_config = SimpleNamespace(sequence_parallel=sp)
+            monkeypatch.setattr(
+                mw_mod.parallel_state,
+                "get_tensor_model_parallel_world_size",
+                lambda _tp=tp: _tp,
+            )
+            monkeypatch.setattr(
+                mw_mod.parallel_state,
+                "get_context_parallel_world_size",
+                lambda _cp=cp: _cp,
+            )
+            assert mixin._dummy_row_len() == expected
+
+
+def _multi_dp_group_minibatch_process(rank: int, init_file: str) -> None:
+    from rlinf.algorithms.loss_scales import (
+        align_finalized_minibatch_scale,
+        group_scale,
+    )
+    from rlinf.data.schema.actor_batch import partition_group_minibatches
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=90),
+    )
+    try:
+        dp_group = dist.group.WORLD
+        # Rank 0 has 2 groups (4 trajs, 5 rows with 1 compacted multi-row traj);
+        # Rank 1 has 1 group (2 trajs, 2 rows), so one minibatch on rank 1 is empty.
+        if rank == 0:
+            idx_to_traj = [0, 0, 1, 2, 3]
+        else:
+            idx_to_traj = [0, 1]
+        n = len(idx_to_traj)
+        batch = {
+            "input_ids": [torch.arange(1, 5) for _ in range(n)],
+            "attention_mask": [torch.ones(4, dtype=torch.bool) for _ in range(n)],
+            "response_mask": [
+                torch.tensor([False, False, True, True]) for _ in range(n)
+            ],
+            "advantages": [torch.ones(4, dtype=torch.float32) for _ in range(n)],
+            "loss_scales": [
+                torch.tensor([0.0, 0.0, 1.0, 1.0], dtype=torch.float32)
+                for _ in range(n)
+            ],
+            "idx_to_traj": list(idx_to_traj),
+        }
+        scale_context = {
+            "folding_scale": [],
+            "actor_global_batch_size": 3,
+            "data_parallel_world_size": 2,
+        }
+        batch = group_scale(scale_context, batch)
+        mbs, traj_counts = partition_group_minibatches(
+            batch,
+            idx_to_traj=idx_to_traj,
+            group_size=2,
+            num_splits=2,
+            shuffle=False,
+            micro_batch_size=1,
+            dp_group=dp_group,
+            device="cpu",
+            min_row_len=8,
+            return_traj_counts=True,
+        )
+        assert len(mbs) == 2
+        if rank == 1:
+            assert sorted(traj_counts) == [0, 2]
+            empty_idx = traj_counts.index(0)
+            # Empty bucket is padded from template_batch with CP-safe min_row_len=8 dummy rows.
+            assert len(mbs[empty_idx]["input_ids"]) >= 1
+            for row in mbs[empty_idx]["attention_mask"]:
+                assert row.shape == (8,)
+                assert row.all()
+            for row in mbs[empty_idx]["response_mask"]:
+                assert row.shape == (8,)
+                assert not row.any()
+
+        # Both ranks participate in all_reduce(SUM) even when rank 1 has real_local_trajs == 0.
+        for mb, local_trajs in zip(mbs, traj_counts, strict=True):
+            aligned = align_finalized_minibatch_scale(
+                mb,
+                real_local_trajs=local_trajs,
+                scale_context=scale_context,
+                dp_group=dp_group,
+                device="cpu",
+            )
+            m_k = len(aligned["input_ids"])
+            t = torch.tensor(float(local_trajs), dtype=torch.float64)
+            dist.all_reduce(t, op=dist.ReduceOp.SUM, group=dp_group)
+            g_k = float(t.item())
+            if local_trajs > 0:
+                expected_gamma = (2.0 * m_k) / g_k
+                torch.testing.assert_close(
+                    aligned["advantages"][0],
+                    torch.full((4,), expected_gamma, dtype=torch.float32),
+                )
+    finally:
+        dist.destroy_process_group()

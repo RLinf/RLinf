@@ -345,8 +345,10 @@ class SGLangWorker(Worker):
             bool(version_dependent_args.get("enable_weights_cpu_backup", False))
             and "enable_weights_cpu_backup" in server_args_fields
         )
+        will_offload = self._placement.is_collocated or self._placement.is_auto
         if (
-            self.weight_reload in ("sync", "cpu")
+            will_offload
+            and self.weight_reload in ("sync", "cpu")
             and independent_draft
             and use_cudagraph
             and not weights_cpu_backup

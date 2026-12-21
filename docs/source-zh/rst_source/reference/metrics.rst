@@ -47,13 +47,13 @@ RLinf 通过 :doc:`MetricLogger <../guides/logger>` 在五个核心命名空间�
      - 裁剪前 actor 梯度范数。
      - 频繁尖峰或 ``NaN`` 提示数值不稳定或奖励尺度异常。
    * - ``train/actor/importance_sampling_clip_fraction``
-     - 重要性权重（``p_actor / p_rollout``）触及 ``algorithm.importance_sampling_clip`` 上限的有效 token 比例。
+     - 重要性权重（``p_actor / p_rollout``）触及 ``algorithm.importance_sampling_clip`` 上限的有效 token 或动作比例。
      - 比例持续升高提示 rollout 滞后加剧或推理与训练数值偏差扩大。
    * - ``train/actor/importance_sampling_masked_fraction``
-     - 被 ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high`` 区间过滤掉的有效 token 比例。
+     - 被 ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high`` 区间过滤掉的有效 token 或动作比例。
      - 过高会缩小有效更新样本量，应检查 rollout 滞后或放宽过滤区间。
    * - ``train/actor/importance_sampling_weight``
-     - 未过滤有效 token 上的重要性权重（``p_actor / p_rollout``）均值（开启 ``algorithm.importance_sampling_fix`` 时记录）。
+     - 未过滤有效 token 或动作上的重要性权重（``p_actor / p_rollout``）均值（开启 ``algorithm.importance_sampling_fix`` 时记录）。
      - 正常应接近 ``1.0``；持续偏离说明 rollout 与 actor 分布存在系统性偏移。
    * - ``train/actor/kl_stop/first_kl``
      - 开启 ``algorithm.kl_stop.enabled`` 后，本轮第一次 optimizer step 后在 probe batch 上的平均条件 KL。
@@ -269,7 +269,7 @@ Async PPO 样本陈旧度
 推理与智能体
 ------------
 
-由推理与智能体 runner（``reasoning_runner.py``、``agent_runner.py``、``async_agent_runner.py``）记录：
+由推理与智能体 runner 记录：
 
 .. list-table::
    :header-rows: 1
@@ -279,7 +279,7 @@ Async PPO 样本陈旧度
      - 含义
      - 排障关注点
    * - ``actor/training/*`` / ``critic/training/*``
-     - 每个 minibatch 的 actor 与 critic 训练指标（损失、KL、裁剪比例、梯度范数）。
+     - ``reasoning_runner.py`` 记录的每个 minibatch actor 与 critic 训练指标（损失、KL、裁剪比例、梯度范数）；``agent_runner.py`` 与 ``async_agent_runner.py`` 将同类指标记在上方 ``train/actor/*`` 下。
      - 判读方式与上方 ``train/actor/*``、``train/critic/*`` 一致。
    * - ``rollout/equal_reward_group_ratio`` / ``rollout/zero_reward_group_ratio``
      - 组内奖励完全相同或全为 0 的 prompt 分组比例。

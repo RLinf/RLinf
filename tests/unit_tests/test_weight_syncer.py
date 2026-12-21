@@ -3433,6 +3433,7 @@ def test_sglang_srt_sync_waits_before_load_and_handles_cache(monkeypatch, pause_
     scheduler.cfg = OmegaConf.create({"rollout": {"enforce_eager": False}})
     scheduler.is_weight_offloaded = False
     scheduler.weight_norm_dict = None
+    scheduler._draft_model = None
     scheduler._sync_draft_model = None
     scheduler.rollout_sync_mode = RolloutSyncMode.DISAGGREGATED
     scheduler._rlinf_worker = SimpleNamespace(recv=recv)
@@ -4396,6 +4397,8 @@ def sglang_args_worker(monkeypatch):
         load_mtp=True,
         sglang_options=None,
         weight_reload="sync",
+        is_collocated=True,
+        is_auto=False,
     ):
         worker = object.__new__(SGLangWorker)
         worker._logger = logging.getLogger("sglang-args-test")
@@ -4403,6 +4406,10 @@ def sglang_args_worker(monkeypatch):
         worker._rank = 1
         # The port-lock service normally lives in the scheduler process.
         worker._port_lock = SimpleNamespace(acquire=lambda port: True)
+        worker._placement = SimpleNamespace(
+            is_collocated=is_collocated,
+            is_auto=is_auto,
+        )
         worker.weight_reload = weight_reload
         worker._cfg = OmegaConf.create(
             {
@@ -4513,6 +4520,7 @@ def weight_sync_receiver(monkeypatch):
         scheduler.waiting_queue = []
         scheduler.chunked_req = None
         scheduler.enable_overlap = False
+        scheduler._draft_model = None
         scheduler._sync_draft_model = None
         monkeypatch.setattr(native.Scheduler, "flush_cache", flush_cache)
         monkeypatch.setattr(
@@ -5179,6 +5187,7 @@ class TestMegatronSGLangWeightSync:
                     )
 
             draft.load_weights = load_weights
+            scheduler._draft_model = draft
             scheduler._sync_draft_model = draft
             scheduler.weight_norm_dict["draft"] = validate_weight_init(draft)
             with torch.no_grad():
@@ -5235,6 +5244,7 @@ class TestMegatronSGLangWeightSync:
         target.get_embed_and_head = lambda: (target.embedding, target.head)
         draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
         draft.load_weights = load_draft_weights
+        scheduler._draft_model = draft
         scheduler._sync_draft_model = draft
         scheduler.sync_hf_weight(SyncHFWeightInput())
 
@@ -5245,6 +5255,56 @@ class TestMegatronSGLangWeightSync:
         assert [event for event in events if event[0] == "draft_load"] == [
             ("draft_load", "mtp.fc")
         ]
+        assert replies == []
+
+    @pytest.mark.parametrize("algorithm", ["NEXTN", "STANDALONE"])
+    def test_sglang_weight_sync_frozen_draft_embed_head_guard(
+        self, weight_sync_receiver, algorithm
+    ):
+        from omegaconf import OmegaConf
+        from sglang.srt.model_loader.weight_utils import default_weight_loader
+
+        from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+
+        expected = {
+            "embedding": torch.arange(12, dtype=torch.bfloat16).reshape(3, 4),
+            "head": torch.arange(12, 24, dtype=torch.bfloat16).reshape(3, 4),
+        }
+        scheduler, target, _events, replies = weight_sync_receiver(
+            [{name: value.clone() for name, value in expected.items()}],
+            weight_keys=tuple(expected),
+        )
+        scheduler.cfg = OmegaConf.create(
+            {
+                "rollout": {
+                    "enforce_eager": False,
+                    "sglang": {"speculative_algorithm": algorithm},
+                }
+            }
+        )
+        draft = torch.nn.Module()
+        for name, value in expected.items():
+            draft.register_parameter(
+                name, torch.nn.Parameter(torch.full_like(value, -7.0))
+            )
+        target.get_embed_and_head = lambda: (target.embedding, target.head)
+        draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
+        draft.load_weights = lambda weights: [
+            default_weight_loader(draft.get_parameter(name), value)
+            for name, value in weights
+        ]
+        scheduler._draft_model = draft
+        scheduler._sync_draft_model = None
+        scheduler.sync_hf_weight(SyncHFWeightInput())
+
+        for name, value in expected.items():
+            _assert_tensor_bits_equal(target.get_parameter(name), value)
+            if algorithm == "NEXTN":
+                _assert_tensor_bits_equal(draft.get_parameter(name), value)
+            else:
+                _assert_tensor_bits_equal(
+                    draft.get_parameter(name), torch.full_like(value, -7.0)
+                )
         assert replies == []
 
     @pytest.mark.parametrize(
@@ -6269,6 +6329,7 @@ class TestSGLang0522Compatibility:
         def _build(*, session_server: dict, sglang_extra: dict):
             worker = object.__new__(SGLangWorker)
             worker.weight_reload = None
+            worker._placement = SimpleNamespace(is_collocated=True, is_auto=False)
             worker.acquire_free_port = lambda: 18888
             worker.log_on_first_rank = lambda _msg: None
             worker.log_warning = lambda _msg: None
@@ -6905,6 +6966,8 @@ class TestSGLang0522Compatibility:
             sync_mtp: bool = False,
             enforce_eager: bool = False,
             weight_reload: str = "sync",
+            is_collocated: bool = True,
+            is_auto: bool = False,
             sglang_extra: Optional[dict] = None,
         ):
             fake_sa_mod = types.ModuleType("sglang.srt.server_args")
@@ -6913,6 +6976,9 @@ class TestSGLang0522Compatibility:
 
             worker = object.__new__(SGLangWorker)
             worker.weight_reload = weight_reload
+            worker._placement = SimpleNamespace(
+                is_collocated=is_collocated, is_auto=is_auto
+            )
             worker.acquire_free_port = lambda: 18888
             worker.log_on_first_rank = lambda _msg: None
             worker.log_warning = lambda _msg: None
@@ -7004,127 +7070,230 @@ class TestSGLang0522Compatibility:
         built_cpu = _build(_ServerArgsWithDraftBackup, weight_reload="cpu")
         assert built_cpu["enable_draft_weights_cpu_backup"] is True
 
+        # Disaggregated placements never offload SGLang, so they do not require or
+        # auto-enable enable_draft_weights_cpu_backup even on older SGLang versions.
+        built_disagg_legacy = _build(
+            _ServerArgsLegacy, is_collocated=False, is_auto=False
+        )
+        assert built_disagg_legacy["load_format"] == "auto"
+        assert "enable_draft_weights_cpu_backup" not in built_disagg_legacy
+        built_disagg = _build(
+            _ServerArgsWithDraftBackup,
+            is_collocated=False,
+            is_auto=False,
+            sglang_extra={"enable_draft_weights_cpu_backup": False},
+        )
+        assert built_disagg["enable_draft_weights_cpu_backup"] is False
+
         # Scheduler tracks frozen draft model separately from _sync_draft_model.
-        with monkeypatch.context() as scoped:
-            if "sglang.srt.managers.scheduler" not in sys.modules:
-                for name in (
-                    "sglang",
-                    "sglang.srt",
-                    "sglang.srt.managers",
-                    "sglang.srt.managers.io_struct",
-                    "sglang.srt.managers.scheduler",
-                ):
-                    scoped.setitem(sys.modules, name, types.ModuleType(name))
+        import importlib.util
 
-                class _Req:
-                    def __init__(self, tags=None):
-                        self.tags = tags
+        sched_mod_name = "rlinf.hybrid_engines.sglang.common.sgl_scheduler"
+        prev_sched_mod = sys.modules.get(sched_mod_name)
+        use_stubs = importlib.util.find_spec("sglang") is None
+        try:
+            with monkeypatch.context() as scoped:
+                if use_stubs:
+                    for name in (
+                        "sglang",
+                        "sglang.srt",
+                        "sglang.srt.managers",
+                        "sglang.srt.managers.io_struct",
+                        "sglang.srt.managers.scheduler",
+                    ):
+                        scoped.setitem(sys.modules, name, types.ModuleType(name))
 
-                sys.modules[
-                    "sglang.srt.managers.io_struct"
-                ].ReleaseMemoryOccupationReqInput = _Req
-                sys.modules[
-                    "sglang.srt.managers.io_struct"
-                ].ResumeMemoryOccupationReqInput = _Req
-                sys.modules["sglang.srt.managers.scheduler"].Scheduler = object
-                sys.modules["sglang.srt.managers.scheduler"].logger = logging.getLogger(
-                    "test-sgl-sched"
-                )
-                sys.modules["sglang.srt.managers.scheduler"].run_scheduler_process = (
-                    lambda *a, **kw: None
-                )
-                scoped.delitem(
-                    sys.modules,
-                    "rlinf.hybrid_engines.sglang.common.sgl_scheduler",
-                    raising=False,
-                )
+                    class _Req:
+                        def __init__(self, tags=None):
+                            self.tags = tags
 
-            from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+                    sys.modules[
+                        "sglang.srt.managers.io_struct"
+                    ].ReleaseMemoryOccupationReqInput = _Req
+                    sys.modules[
+                        "sglang.srt.managers.io_struct"
+                    ].ResumeMemoryOccupationReqInput = _Req
+                    sys.modules["sglang.srt.managers.scheduler"].Scheduler = object
+                    sys.modules[
+                        "sglang.srt.managers.scheduler"
+                    ].logger = logging.getLogger("test-sgl-sched")
+                    sys.modules[
+                        "sglang.srt.managers.scheduler"
+                    ].run_scheduler_process = lambda *a, **kw: None
+                    sys.modules.pop(sched_mod_name, None)
 
-            m = object()
-            assert (
-                Scheduler._resolve_draft_model(
-                    SimpleNamespace(draft_runner=SimpleNamespace(model=m))
+                from rlinf.hybrid_engines.sglang.common.sgl_scheduler import Scheduler
+
+                m = object()
+                assert (
+                    Scheduler._resolve_draft_model(
+                        SimpleNamespace(draft_runner=SimpleNamespace(model=m))
+                    )
+                    is m
                 )
-                is m
-            )
-            assert (
-                Scheduler._resolve_draft_model(
-                    SimpleNamespace(draft_model_runner=SimpleNamespace(model=m))
+                assert (
+                    Scheduler._resolve_draft_model(
+                        SimpleNamespace(draft_model_runner=SimpleNamespace(model=m))
+                    )
+                    is m
                 )
-                is m
-            )
-            assert (
-                Scheduler._resolve_draft_model(
-                    SimpleNamespace(
-                        draft_worker=SimpleNamespace(
-                            draft_runner=SimpleNamespace(model=m)
+                assert (
+                    Scheduler._resolve_draft_model(
+                        SimpleNamespace(
+                            draft_worker=SimpleNamespace(
+                                draft_runner=SimpleNamespace(model=m)
+                            )
                         )
                     )
+                    is m
                 )
-                is m
-            )
-            assert Scheduler._resolve_draft_model(SimpleNamespace()) is None
+                assert Scheduler._resolve_draft_model(SimpleNamespace()) is None
 
-            events: list[tuple] = []
-            fake_wu = types.ModuleType(
-                "sglang.srt.managers.scheduler_components.weight_updater"
-            )
-            fake_wu._export_static_state = lambda mod: (
-                events.append(("export", mod)) or "saved-static"
-            )
-            fake_wu._import_static_state = lambda mod, state: events.append(
-                ("import", mod, state)
-            )
-            scoped.setitem(
-                sys.modules,
-                "sglang.srt.managers.scheduler_components.weight_updater",
-                fake_wu,
-            )
+                events: list[tuple] = []
+                fake_wu = types.ModuleType(
+                    "sglang.srt.managers.scheduler_components.weight_updater"
+                )
+                fake_wu._export_static_state = lambda mod: (
+                    events.append(("export", mod)) or "saved-static"
+                )
+                fake_wu._import_static_state = lambda mod, state: events.append(
+                    ("import", mod, state)
+                )
+                scoped.setitem(
+                    sys.modules,
+                    "sglang.srt.managers.scheduler_components.weight_updater",
+                    fake_wu,
+                )
 
-            target_emb = torch.tensor([1.0, 2.0])
-            target_head = torch.tensor([3.0, 4.0])
-            draft_emb = torch.zeros(2)
-            draft_head = torch.zeros(2)
+                target_emb = torch.tensor([1.0, 2.0])
+                target_head = torch.tensor([3.0, 4.0])
+                draft_emb = torch.zeros(2)
+                draft_head = torch.zeros(2)
 
-            target_model = SimpleNamespace(
-                get_embed_and_head=lambda: (target_emb, target_head)
-            )
-            draft_model = SimpleNamespace(
-                get_embed_and_head=lambda: (draft_emb, draft_head)
-            )
+                target_model = SimpleNamespace(
+                    get_embed_and_head=lambda: (target_emb, target_head),
+                    state_dict=lambda: {"w": torch.ones(2)},
+                )
+                draft_model = SimpleNamespace(
+                    get_embed_and_head=lambda: (draft_emb, draft_head)
+                )
 
-            sched = object.__new__(Scheduler)
-            sched.offloaded_tags = {
-                "weights": False,
-                "kv_cache": False,
-                "cuda_graph": False,
-            }
-            sched.is_weight_offloaded = False
-            sched.weight_reload = "sync"
-            sched._draft_model = draft_model
-            sched._sync_draft_model = None
-            sched._draft_static_state = None
-            sched.tp_worker = SimpleNamespace(
-                worker=SimpleNamespace(model_runner=SimpleNamespace(model=target_model))
-            )
-            sched.weight_updater = SimpleNamespace(
-                release_memory_occupation=lambda req: "rel",
-                resume_memory_occupation=lambda req: "res",
-            )
+                sched = object.__new__(Scheduler)
+                sched.offloaded_tags = {
+                    "weights": False,
+                    "kv_cache": False,
+                    "cuda_graph": False,
+                }
+                sched.is_weight_offloaded = False
+                sched.weight_reload = "sync"
+                sched.cfg = OmegaConf.create(
+                    {"rollout": {"sglang": {"speculative_algorithm": "NEXTN"}}}
+                )
+                sched._draft_model = draft_model
+                sched._sync_draft_model = None
+                sched._draft_static_state = None
+                sched.tp_worker = SimpleNamespace(
+                    worker=SimpleNamespace(
+                        model_runner=SimpleNamespace(model=target_model)
+                    )
+                )
+                sched.weight_updater = SimpleNamespace(
+                    release_memory_occupation=lambda req: "rel",
+                    resume_memory_occupation=lambda req: "res",
+                )
 
-            sched.release_memory_occupation(SimpleNamespace(tags=["weights"]))
-            assert sched._draft_static_state == "saved-static"
-            sched.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
-            assert sched._draft_static_state is None
-            assert events == [
-                ("export", draft_model),
-                ("import", draft_model, "saved-static"),
-            ]
+                sched.release_memory_occupation(SimpleNamespace(tags=["weights"]))
+                assert sched._draft_static_state == "saved-static"
+                sched.resume_memory_occupation(SimpleNamespace(tags=["weights"]))
+                assert sched._draft_static_state is None
+                assert events == [
+                    ("export", draft_model),
+                    ("import", draft_model, "saved-static"),
+                ]
 
-            sched._sync_draft_embed_and_head()
-            torch.testing.assert_close(draft_emb, target_emb)
-            torch.testing.assert_close(draft_head, target_head)
+                # NEXTN refreshes non-aliased target embed/head into frozen draft.
+                sched._sync_draft_embed_and_head()
+                torch.testing.assert_close(draft_emb, target_emb)
+                torch.testing.assert_close(draft_head, target_head)
+
+                # STANDALONE must never copy target embed/head even when shapes match.
+                standalone_emb = torch.full((2,), -9.0)
+                standalone_head = torch.full((2,), -8.0)
+                sched.cfg = OmegaConf.create(
+                    {"rollout": {"sglang": {"speculative_algorithm": "STANDALONE"}}}
+                )
+                sched._draft_model = SimpleNamespace(
+                    get_embed_and_head=lambda: (standalone_emb, standalone_head)
+                )
+                sched._sync_draft_embed_and_head()
+                torch.testing.assert_close(standalone_emb, torch.full((2,), -9.0))
+                torch.testing.assert_close(standalone_head, torch.full((2,), -8.0))
+
+                # EAGLE3 with reduced draft vocab copies matching embed and skips mismatched head.
+                eagle3_emb = torch.zeros(2)
+                eagle3_head = torch.full((1,), -5.0)
+                sched.cfg = OmegaConf.create(
+                    {"rollout": {"sglang": {"speculative_algorithm": "EAGLE3"}}}
+                )
+                sched._draft_model = SimpleNamespace(
+                    get_embed_and_head=lambda: (eagle3_emb, eagle3_head)
+                )
+                sched._sync_draft_embed_and_head()
+                torch.testing.assert_close(eagle3_emb, target_emb)
+                torch.testing.assert_close(eagle3_head, torch.full((1,), -5.0))
+
+                # Pipeline-parallel None entries are skipped cleanly.
+                pp_head = torch.zeros(2)
+                sched._draft_model = SimpleNamespace(
+                    get_embed_and_head=lambda: (None, pp_head)
+                )
+                sched._sync_draft_embed_and_head()
+                torch.testing.assert_close(pp_head, target_head)
+
+                # init_rlinf_worker resolves _draft_model under weight_reload='cpu'.
+                import rlinf.hybrid_engines.sglang.common.sgl_scheduler as sched_mod
+
+                cpu_sched = object.__new__(Scheduler)
+                cpu_sched._draft_model = None
+                cpu_sched._sync_draft_model = None
+                cpu_sched._tp_world = lambda: (1, 0)
+                cpu_sched.draft_worker = SimpleNamespace(
+                    draft_runner=SimpleNamespace(model=draft_model)
+                )
+                cpu_sched.tp_worker = SimpleNamespace(
+                    worker=SimpleNamespace(
+                        model_runner=SimpleNamespace(model=target_model)
+                    )
+                )
+
+                class _FakeWorker:
+                    torch_platform = SimpleNamespace(synchronize=lambda: None)
+
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    def get_parent_rank(self):
+                        return 0
+
+                    def log_info(self, _msg):
+                        pass
+
+                scoped.setattr(sched_mod, "Worker", _FakeWorker)
+                cpu_sched.init_rlinf_worker(
+                    parent_address=None,
+                    weight_reload="cpu",
+                    placement=None,
+                    config=OmegaConf.create({"rollout": {"sglang": {}}}),
+                    model_instance_id=0,
+                )
+                assert cpu_sched._draft_model is draft_model
+                assert cpu_sched._sync_draft_model is None
+        finally:
+            if use_stubs:
+                if prev_sched_mod is None:
+                    sys.modules.pop(sched_mod_name, None)
+                else:
+                    sys.modules[sched_mod_name] = prev_sched_mod
 
 
 if __name__ == "__main__":

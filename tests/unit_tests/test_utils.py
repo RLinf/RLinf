@@ -5074,8 +5074,8 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         return loss, {"actor/policy_loss": loss.detach()}
 
     try:
-        # 1. MAMegatronActor forwards ref_logprobs & rollout_logprobs, and rejects
-        # importance_sampling_fix=True in __init__.
+        # 1. MAMegatronActor forwards ref_logprobs & rollout_logprobs and supports
+        # importance_sampling_fix=True with both rollout and recomputed logprobs.
         ma_worker = make_worker("actor")
         ma_worker.cfg.algorithm.update(
             {
@@ -5111,17 +5111,20 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         assert seen[-1]["rollout_logprobs"] is not None
         assert seen[-1]["importance_sampling_fix"] is False
 
-        # Dynamic MAMegatronActor accepts importance_sampling_fix=True and
-        # enforces both rollout_logprobs and recomputed_logprobs at loss time.
+        # Dynamic MAMegatronActor accepts importance_sampling_fix=True (including
+        # IcePop mask bounds) and enforces both rollout_logprobs and recomputed_logprobs.
         ma_worker.cfg.algorithm.loss_type = "actor"
         ma_worker.cfg.algorithm.importance_sampling_fix = True
         ma_worker.cfg.algorithm.importance_sampling_clip = 2.0
+        ma_worker.cfg.algorithm.importance_sampling_mask_low = 0.2
+        ma_worker.cfg.algorithm.importance_sampling_mask_high = 5.0
         ma_out_is, ma_loss_fn_is = ma_worker.get_forward_step_func()(
             iter([copy.deepcopy(ma_batch)]), _TokenModel("actor")
         )
         ma_loss_is, ma_metrics_is = ma_loss_fn_is(ma_out_is)
         ma_loss_is.backward()
         assert "actor/importance_sampling_weight" in ma_metrics_is
+        assert "actor/importance_sampling_masked_fraction" in ma_metrics_is
         assert "actor/behav_approx_kl" in ma_metrics_is
         bad_ma_batch = copy.deepcopy(ma_batch)
         del bad_ma_batch["recomputed_logprobs"]
