@@ -53,7 +53,7 @@ jobs:
           export UV_CACHE_DIR=/workspace/dataset/.uv_cache
           # Keep the WTE receiver independent of RLinf's in-process vLLM pins.
           uv venv --python 3.12 .venv-wte
-          uv pip install --python .venv-wte/bin/python --torch-backend=cu130 vllm==0.34.0
+          uv pip install --no-config --python .venv-wte/bin/python --torch-backend=cu130 vllm==0.34.0
           export PYTHONPATH="$(pwd):$(pwd)/tests/e2e_tests/reasoning/wte"
           export WTE_SERVER_BIN="$(pwd)/.venv-wte/bin/vllm"
           export WTE_TEST_CONFIG=tests/e2e_tests/reasoning/wte/tiny_llama.yaml
