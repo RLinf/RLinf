@@ -14,8 +14,10 @@
 
 import logging
 import os
+import random
 import re
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -159,25 +161,94 @@ class Cluster:
         "PKG_CONFIG_PATH",
         "CPATH",
     }
+    PORT_MIN: int = 20000
+    PORT_MAX: int = 65000
+    EPHEMERAL_PORT_RANGE_PATH: str = "/proc/sys/net/ipv4/ip_local_port_range"
+    DEFAULT_EPHEMERAL_PORT_RANGE: tuple[int, int] = (32768, 60999)
+    RESERVED_PORTS: frozenset[int] = frozenset({30000})
+    _PORT_RNG: random.SystemRandom = random.SystemRandom()
 
     class NamespaceConflictError(Exception):
         """Raised when there is a namespace conflict in Ray initialization."""
 
     @classmethod
-    def find_free_port(cls, max_port_num: Optional[int] = None):
-        """Find a free port on the node.
+    def _get_ephemeral_port_range(cls) -> tuple[int, int]:
+        """Return the OS ephemeral TCP port range ``(low, high)``."""
+        if sys.platform == "linux":
+            try:
+                raw = Path(cls.EPHEMERAL_PORT_RANGE_PATH).read_text().split()
+                if len(raw) == 2:
+                    lo, hi = int(raw[0]), int(raw[1])
+                    if 0 < lo <= hi <= 65535:
+                        return lo, hi
+            except (OSError, ValueError):
+                pass
+        return cls.DEFAULT_EPHEMERAL_PORT_RANGE
+
+    @classmethod
+    def _candidate_port_ranges(
+        cls, max_port_num: Optional[int] = None
+    ) -> list[tuple[int, int]]:
+        """Return non-ephemeral inclusive port ranges bounded by ``max_port_num``."""
+        upper = (
+            cls.PORT_MAX
+            if max_port_num is None
+            else min(cls.PORT_MAX, int(max_port_num))
+        )
+        if upper < 1024:
+            raise ValueError(f"Expected max_port_num >= 1024, got {max_port_num!r}.")
+        lower = cls.PORT_MIN if upper >= cls.PORT_MIN else 1024
+        eph_lo, eph_hi = cls._get_ephemeral_port_range()
+
+        ranges: list[tuple[int, int]] = []
+        low_end = min(upper, eph_lo - 1)
+        if lower <= low_end:
+            ranges.append((lower, low_end))
+        high_start = max(lower, eph_hi + 1)
+        if high_start <= upper:
+            ranges.append((high_start, upper))
+        return ranges
+
+    @classmethod
+    def find_free_port(cls, max_port_num: Optional[int] = None) -> int:
+        """Find a free TCP port on the node outside the OS ephemeral port range.
+
+        Sampling outside ``ip_local_port_range`` prevents the kernel from
+        reassigning a reserved port to unrelated outbound ``connect()`` or
+        ``bind(0)`` sockets before the caller binds it.
 
         Args:
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
                 derive a second port from this one and would overflow past 65535.
         """
-        import socket
+        ranges = cls._candidate_port_ranges(max_port_num)
+        total = sum(hi - lo + 1 for lo, hi in ranges)
+        if total > 0:
+            for _ in range(1000):
+                offset = cls._PORT_RNG.randrange(total)
+                port = ranges[0][0]
+                for lo, hi in ranges:
+                    span = hi - lo + 1
+                    if offset < span:
+                        port = lo + offset
+                        break
+                    offset -= span
+                if port in cls.RESERVED_PORTS:
+                    continue
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    try:
+                        s.bind(("", port))
+                        return port
+                    except OSError:
+                        continue
 
         for _ in range(1000):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.bind(("", 0))
                 port = s.getsockname()[1]
-            if max_port_num is None or port <= max_port_num:
+            if port not in cls.RESERVED_PORTS and (
+                max_port_num is None or port <= max_port_num
+            ):
                 return port
         raise RuntimeError(f"Failed to find a free port at most {max_port_num}.")
 
