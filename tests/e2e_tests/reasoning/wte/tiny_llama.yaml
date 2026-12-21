@@ -1,4 +1,5 @@
 runner:
+  type: reasoning
   task_type: reasoning
 actor:
   bucket_size: 65536

@@ -98,6 +98,19 @@ The runner coordinates the session server across four phases:
 
 For working end-to-end references, inspect how Search-R1 (``examples/agent/searchr1/train.py``) and embodied SGLang training (``examples/embodiment/train_embodied_agent.py``) launch the unified session server group and optional router. On the agentic token-ID path, enable ``session_server.verify_assembly: true`` for a few steps before full training on a custom runner to confirm field-by-field parity against the direct path and verify that queued local payloads drain without leaking.
 
+Updating a colocated vLLM server
+---------------------------------
+
+The single-GPU example in ``tests/e2e_tests/reasoning/wte`` uses a synchronous runner. The session worker forwards each completion to the managed vLLM process. Between requests, the runner pauses inference and clears the prefix cache. The FSDP actor gathers one bucket of weights at a time and sends it directly to vLLM through the weight transfer engine (WTE) over CUDA IPC. The rollout worker owns the process and checks the loaded version. Only then does the runner publish that version to the session worker and resume inference.
+
+The example changes a tiny Llama checkpoint twice and checks the server parameters and generated token at each version. Use a trusted, isolated host. The receiver runs vLLM 0.34.0 in a separate Python environment and enables development endpoints and pickle deserialization on loopback. Set ``WTE_SERVER_BIN`` to that environment's absolute ``vllm`` executable path. From the repository root, run the test in your RLinf agentic environment.
+
+.. code-block:: bash
+
+   PYTHONPATH="$PWD:$PWD/tests/e2e_tests/reasoning/wte" python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
+
+An interrupted transfer may already have changed some parameters. Keep inference paused and restart from a known checkpoint before serving again.
+
 Where to Go Next
 ----------------
 

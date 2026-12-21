@@ -569,6 +569,9 @@ jobs:
               - 'rlinf/workers/actor/fsdp_actor_worker.py'
               - 'rlinf/workers/actor/ma_fsdp_actor_worker.py'
             agent_vllm: &agent_vllm
+              - 'rlinf/runners/vllm_wte_runner.py'
+              - 'rlinf/workers/actor/fsdp_wte.py'
+              - 'tests/e2e_tests/reasoning/wte/**'
               - 'requirements/agentic/vllm_*.txt'
               - 'rlinf/hybrid_engines/vllm/**'
               - 'rlinf/workers/rollout/vllm/**'

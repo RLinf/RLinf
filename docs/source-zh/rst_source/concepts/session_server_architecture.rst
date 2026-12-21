@@ -98,6 +98,19 @@ Runner 按四个阶段编排 session server 的生命周期：
 
 可参考 Search-R1（``examples/agent/searchr1/train.py``）与具身训练入口脚本（``examples/embodiment/train_embodied_agent.py``）了解统一 session server 组与可选 Router 的启动接线。在 Agentic token-ID 路径上，进入正式训练前可先开启 ``session_server.verify_assembly: true`` 运行数步，确认轨迹逐字段装配与直连路径一致且本地 payload 正常清空、无泄漏。
 
+更新同卡部署的 vLLM 服务
+--------------------------
+
+``tests/e2e_tests/reasoning/wte`` 中的单卡示例使用同步 Runner。会话服务把补全请求转发给 RLinf 管理的 vLLM 进程。两次请求之间，Runner 暂停推理并清空前缀缓存。FSDP Actor 逐桶聚合权重，通过权重传输引擎（WTE）用 CUDA IPC 直接发送给 vLLM。Rollout Worker 管理服务进程并核对已加载的版本。核对通过后，Runner 才向会话服务发布版本并恢复推理。
+
+示例对一个小型 Llama 模型做两次更新，每次都检查服务端参数和生成的 token。请在可信的隔离主机上运行。接收端用独立的 Python 环境运行 vLLM 0.34.0，在回环地址上启用开发接口和 pickle 反序列化。将 ``WTE_SERVER_BIN`` 设为该环境中 ``vllm`` 可执行文件的绝对路径，然后在 RLinf 的 Agentic 环境中，从仓库根目录运行测试。
+
+.. code-block:: bash
+
+   PYTHONPATH="$PWD:$PWD/tests/e2e_tests/reasoning/wte" python -m pytest -s tests/e2e_tests/reasoning/wte/test_rollout.py
+
+传输中断时，接收端可能已经写入了部分参数。此时应保持暂停，从已知的检查点重启服务，确认权重一致后再恢复推理。
+
 下一步
 ------
 

@@ -14,11 +14,12 @@
 
 """Exercise RLinf Worker placement and version handoff with a real vLLM server."""
 
-import argparse
 import json
+import os
 from contextlib import ExitStack
 from pathlib import Path
 
+import pytest
 import requests
 import torch
 import torch.distributed as dist
@@ -74,10 +75,17 @@ class TinyActor(Worker):
             dist.destroy_process_group()
 
 
-def run(server_bin: Path, work_dir: Path):
+def test_rollout(tmp_path: Path):
+    """Exercise a trusted local WTE service with a deterministic policy."""
+    if not os.environ.get("WTE_SERVER_BIN"):
+        pytest.skip("Set WTE_SERVER_BIN to the isolated vLLM executable")
+    server_bin = Path(os.environ["WTE_SERVER_BIN"]).absolute()
+    work_dir = tmp_path
     model_path = work_dir / "model"
     make_model(model_path)
-    cfg = OmegaConf.load(Path(__file__).with_name("tiny_llama.yaml"))
+    cfg = OmegaConf.load(
+        os.environ.get("WTE_TEST_CONFIG", Path(__file__).with_name("tiny_llama.yaml"))
+    )
     cfg.rollout.vllm.update(
         {
             "server_bin": str(server_bin),
@@ -111,6 +119,9 @@ def run(server_bin: Path, work_dir: Path):
                 timeout=30,
             )
             proof.raise_for_status()
+            (verification,) = proof.json()["results"]
+            assert verification["parameters_matched"] == 9
+            assert int(verification["version"]) == version
             loaded, output = runner.complete(OmegaConf.to_container(cfg.request))
             token = output["choices"][0]["text"].strip()
             assert (loaded, token) == (version, f"t{target}")
@@ -124,11 +135,3 @@ def run(server_bin: Path, work_dir: Path):
                     }
                 )
             )
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--server-bin", type=Path, required=True)
-    parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args()
-    run(args.server_bin.absolute(), args.work_dir.absolute())
