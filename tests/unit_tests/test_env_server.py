@@ -6823,3 +6823,181 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         assert term_tids and term_tids[0] != loop_tid
 
     asyncio.run(_run_async())
+
+
+def test_cancel_during_env_build_restart_closed_poisoned_send_fault_and_spec_dir_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Round 3 lifecycle, cancellation, poison-faulting, and temp-dir cleanup invariants."""
+    from rlinf.envs.process import ProcessEnv
+    from rlinf.envs.serving.process import IsolatedVenvProcess
+
+    async def _run_async() -> None:
+        # 1. Restarting a started-then-closed EnvServer must raise RuntimeError.
+        srv = EnvServer(CounterEnv, num_envs=1)
+        await srv.start()
+        await srv.close()
+        with pytest.raises(RuntimeError, match="Cannot restart a closed EnvServer"):
+            await srv.start()
+
+        # 2. close() racing with slow VectorEnv construction keeps the event loop
+        #    responsive and closes the constructed env once its thread settles.
+        build_entered = threading.Event()
+        lifecycle: list[str] = []
+
+        class _SlowCloseTrackVecEnv(VectorEnv):
+            def __init__(self, num_envs: int = 1) -> None:
+                self.num_envs = num_envs
+                build_entered.set()
+                time.sleep(0.25)
+                lifecycle.append("created")
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"v": np.zeros(self.num_envs, dtype=np.float32)}, {}
+
+            def step(self, actions):
+                del actions
+                z = np.zeros(self.num_envs, dtype=np.float32)
+                b = np.zeros(self.num_envs, dtype=bool)
+                return {"v": z}, z, b, b, {}
+
+            def close(self) -> None:
+                lifecycle.append("closed")
+
+        slow_srv = EnvServer(_SlowCloseTrackVecEnv, num_envs=1)
+        ticks = 0
+        stop_ticker = asyncio.Event()
+
+        async def _ticker() -> None:
+            nonlocal ticks
+            while not stop_ticker.is_set():
+                ticks += 1
+                await asyncio.sleep(0.02)
+
+        ticker_task = asyncio.create_task(_ticker())
+        start_task = asyncio.create_task(slow_srv.start())
+        while not build_entered.is_set():
+            await asyncio.sleep(0.01)
+        await slow_srv.close()
+        stop_ticker.set()
+        await ticker_task
+        with pytest.raises(RuntimeError, match="closed during startup"):
+            await start_task
+        assert lifecycle == ["created", "closed"]
+        assert ticks >= 5, f"Event loop stalled during close(): only {ticks} ticks"
+
+        # 3. Cancelling _handle_reset during ProcessSandbox.host_env() closes the child cleanly.
+        cloned_sandboxes: list[ProcessSandbox] = []
+        orig_clone = ProcessSandbox.clone
+
+        def _tracking_clone(self: ProcessSandbox) -> ProcessSandbox:
+            cloned = orig_clone(self)
+            cloned_sandboxes.append(cloned)
+            return cloned
+
+        monkeypatch.setattr(ProcessSandbox, "clone", _tracking_clone)
+
+        host_entered = threading.Event()
+        orig_host_env = ProcessSandbox.host_env
+
+        def _slow_host_env(self: ProcessSandbox, factory, **kwargs):
+            host_entered.set()
+            time.sleep(0.2)
+            return orig_host_env(self, factory, **kwargs)
+
+        monkeypatch.setattr(ProcessSandbox, "host_env", _slow_host_env)
+
+        async with EnvServer(
+            CounterEnv,
+            num_envs=1,
+            sandbox=ProcessSandbox(start_method="fork"),
+        ) as host_srv:
+            reset_task = asyncio.create_task(
+                host_srv._handle_reset({"lease_id": "cancel-host", "seed": 1})
+            )
+            while not host_entered.is_set():
+                await asyncio.sleep(0.01)
+            reset_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reset_task
+            assert cloned_sandboxes
+            for sb in cloned_sandboxes:
+                assert not sb.is_alive
+                assert sb._hosted_env is None
+
+        # 4. IsolatedVenvProcess.start() removes spec_dir even if write_spec raises.
+        created_dirs: list[Path] = []
+        proc_owner = IsolatedVenvProcess()
+
+        def _failing_write_spec(sp: Path, rp: Path) -> None:
+            del rp
+            created_dirs.append(sp.parent)
+            (sp.parent / ".ready.json-leftover.tmp").write_text(
+                "partial", encoding="utf-8"
+            )
+            raise ValueError("unserializable spec")
+
+        with pytest.raises(ValueError, match="unserializable spec"):
+            await proc_owner.start(
+                sys.executable,
+                write_spec=_failing_write_spec,
+                env=os.environ.copy(),
+            )
+        assert len(created_dirs) == 1
+        assert not created_dirs[0].exists()
+
+    asyncio.run(_run_async())
+
+    # 5. ProcessEnv and BatchVectorEnv fault on poisoned RuntimeError from conn.send()
+    #    while remaining healthy on clean Phase-1 encode errors (conn.closed == False).
+    pe = ProcessEnv(CounterEnv, process=ProcessConfig(start_method="fork"))
+    try:
+        pe.reset(seed=0)
+        with pytest.raises(TypeError):
+            pe.step(threading.Lock())
+        assert pe._faulted_reason is None
+        obs, _, _, _, _ = pe.step(1)
+        assert obs["pos"] == 1
+
+        orig_conn = pe._conn
+        assert orig_conn is not None
+
+        def _poison_send(*args, **kwargs):
+            del args, kwargs
+            orig_conn.close()
+            raise RuntimeError("Unexpected LocalConnection ACK kind 99")
+
+        monkeypatch.setattr(orig_conn, "send", _poison_send)
+        with pytest.raises(RuntimeError, match="Unexpected LocalConnection ACK"):
+            pe.step(2)
+        assert pe._faulted_reason is not None
+        assert pe._proc is None or not pe._proc.is_alive()
+    finally:
+        pe.close()
+
+    bve = BatchVectorEnv(
+        CounterEnv, num_envs=2, process=ProcessConfig(start_method="fork")
+    )
+    try:
+        bve.reset(seed=0)
+        with pytest.raises(TypeError):
+            bve.step([1, threading.Lock()])
+        assert bve._pool._faulted_reason is None
+        obs_b, _, _, _, _ = bve.step([1, 1])
+        assert list(obs_b["pos"]) == [2, 2]
+
+        conn1 = bve._pool._conns[1]
+
+        def _poison_pool_send(*args, **kwargs):
+            del args, kwargs
+            conn1.close()
+            raise RuntimeError("Unexpected LocalConnection ACK kind 99")
+
+        monkeypatch.setattr(conn1, "send", _poison_pool_send)
+        with pytest.raises(RuntimeError, match="Unexpected LocalConnection ACK"):
+            bve.step([1, 1])
+        assert bve._pool._faulted_reason is not None
+        assert all(not p.is_alive() for p in bve._pool._procs)
+    finally:
+        bve.close()

@@ -138,35 +138,35 @@ class IsolatedVenvProcess:
     ) -> dict[str, Any]:
         """Spawn ``<target_python> -m rlinf.envs.serving.process`` and return its ready payload."""
         spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-envsrv-"))
-        os.chmod(spec_dir, 0o700)
-        spec_path = spec_dir / "spec.json"
-        ready_path = spec_dir / "ready.json"
-        write_spec(spec_path, ready_path)
-
-        self._log_tail.clear()
-        proc = subprocess.Popen(
-            [
-                target_python,
-                "-m",
-                "rlinf.envs.serving.process",
-                "--spec-file",
-                str(spec_path),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        self.proc = proc
-        drain_thread = threading.Thread(
-            target=self._drain_output,
-            args=(proc.stdout,),
-            name=f"rlinf-envsrv-log-{proc.pid}",
-            daemon=True,
-        )
-        drain_thread.start()
-
-        deadline = time.monotonic() + timeout_s
         try:
+            os.chmod(spec_dir, 0o700)
+            spec_path = spec_dir / "spec.json"
+            ready_path = spec_dir / "ready.json"
+            write_spec(spec_path, ready_path)
+
+            self._log_tail.clear()
+            proc = subprocess.Popen(
+                [
+                    target_python,
+                    "-m",
+                    "rlinf.envs.serving.process",
+                    "--spec-file",
+                    str(spec_path),
+                ],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+            self.proc = proc
+            drain_thread = threading.Thread(
+                target=self._drain_output,
+                args=(proc.stdout,),
+                name=f"rlinf-envsrv-log-{proc.pid}",
+                daemon=True,
+            )
+            drain_thread.start()
+
+            deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if ready_path.is_file():
                     raw = ready_path.read_text(encoding="utf-8").strip()
@@ -192,10 +192,7 @@ class IsolatedVenvProcess:
             await asyncio.shield(asyncio.to_thread(self.terminate_sync))
             raise
         finally:
-            with contextlib.suppress(OSError):
-                spec_path.unlink(missing_ok=True)
-                ready_path.unlink(missing_ok=True)
-                spec_dir.rmdir()
+            shutil.rmtree(spec_dir, ignore_errors=True)
 
     def terminate_sync(self) -> None:
         """Idempotently terminate the child process and close its output pipes."""

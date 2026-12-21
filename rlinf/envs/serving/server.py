@@ -199,11 +199,17 @@ class _HostedEnv:
             )
         return self.executor
 
-    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    def submit_sync(
+        self, fn: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> asyncio.Future[Any]:
+        """Submit ``fn(*args, **kwargs)`` to this slot's dedicated worker thread."""
         loop = asyncio.get_running_loop()
         executor = self.ensure_executor()
+        return loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+
+    async def run_sync(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         try:
-            return await loop.run_in_executor(executor, lambda: fn(*args, **kwargs))
+            return await self.submit_sync(fn, *args, **kwargs)
         except KeyboardInterrupt as exc:
             raise RPCError(
                 STOPPED_HTTP_STATUS,
@@ -1092,6 +1098,9 @@ class EnvServer(Generic[EnvT]):
             )
             created_sb = True
 
+        raw_env: Any = None
+        build_fut: asyncio.Future[Any] | None = None
+        wrap_fut: asyncio.Future[Any] | None = None
         try:
             raw_build_fn = functools.partial(
                 _build_hosted_env_instance,
@@ -1115,7 +1124,7 @@ class EnvServer(Generic[EnvT]):
                     resources=self._manifest.resources,
                     env_dir=self._env_dir,
                 )
-                raw_env: Any = await entry.run_sync(
+                build_fut = entry.submit_sync(
                     host_sb.host_env,
                     raw_build_fn,
                     manifest=self._manifest,
@@ -1124,23 +1133,38 @@ class EnvServer(Generic[EnvT]):
                     cfg=self._env_cfg,
                 )
             else:
-                raw_env = await entry.run_sync(raw_build_fn)
+                build_fut = entry.submit_sync(raw_build_fn)
+
+            raw_env = await asyncio.shield(build_fut)
 
             # Server-side wrappers (InsertDelay, RecordVideo, CollectEpisode)
             # stay outside hosted child processes so buffered frames, delays,
             # and episode records survive offload/respawn cycles.
-            try:
-                env_obj = await entry.run_sync(
-                    _EnvInspector.apply_wrappers,
-                    raw_env,
-                    wrapper_cfg=self._wrapper_cfg,
-                    num_envs=entry.num_envs,
-                )
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    await self._invoke_env_hook(entry, raw_env, "close")
-                raise
+            wrap_fut = entry.submit_sync(
+                _EnvInspector.apply_wrappers,
+                raw_env,
+                wrapper_cfg=self._wrapper_cfg,
+                num_envs=entry.num_envs,
+            )
+            env_obj = await asyncio.shield(wrap_fut)
         except BaseException:
+            # Wait for any in-flight constructor thread to settle before closing
+            # so constructed envs and hosted ProcessSandboxes are never leaked.
+            if build_fut is not None and raw_env is None:
+                with contextlib.suppress(BaseException):
+                    raw_env = await asyncio.shield(build_fut)
+            wrapped_env: Any = None
+            if wrap_fut is not None:
+                with contextlib.suppress(BaseException):
+                    wrapped_env = await asyncio.shield(wrap_fut)
+            to_close = (
+                wrapped_env
+                if wrapped_env is not None
+                else (raw_env if mode != "host" else None)
+            )
+            if to_close is not None:
+                with contextlib.suppress(Exception):
+                    await self._invoke_env_hook(entry, to_close, "close")
             if created_sb and sb is not None:
                 with contextlib.suppress(Exception):
                     await sb.close()
@@ -1203,25 +1227,21 @@ class EnvServer(Generic[EnvT]):
         task: dict[str, Any] | None = None,
     ) -> None:
         """Create and attach the Python env or sandbox backing ``entry`` (startup path)."""
-        try:
-            (
-                env_obj,
-                sb,
-                sb_mode,
-                sb_caps,
-                created_env,
-                created_sb,
-            ) = await self._prepare_env_runtime(
-                entry,
-                task=task,
-                existing_env=entry.env,
-                existing_sandbox=entry.sandbox,
-                existing_sandbox_mode=entry.sandbox_mode,
-                existing_sandbox_caps=entry.sandbox_caps,
-            )
-        except BaseException:
-            entry.shutdown_executor()
-            raise
+        (
+            env_obj,
+            sb,
+            sb_mode,
+            sb_caps,
+            created_env,
+            created_sb,
+        ) = await self._prepare_env_runtime(
+            entry,
+            task=task,
+            existing_env=entry.env,
+            existing_sandbox=entry.sandbox,
+            existing_sandbox_mode=entry.sandbox_mode,
+            existing_sandbox_caps=entry.sandbox_caps,
+        )
         self._commit_env_runtime_locked(
             entry,
             env_obj=env_obj,
@@ -2960,10 +2980,10 @@ class EnvServer(Generic[EnvT]):
 
     async def start(self) -> EnvServer[EnvT]:
         """Start serving environments and bind the HTTP/Connection endpoint."""
-        if self._started:
-            return self
         if self._closed:
             raise RuntimeError("Cannot restart a closed EnvServer.")
+        if self._started:
+            return self
 
         if self._start_task is None:
             self._start_task = asyncio.create_task(self._start_impl())

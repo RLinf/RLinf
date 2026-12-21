@@ -924,6 +924,10 @@ class _ProcessPool(Generic[EnvT]):
                     break
                 except Exception as exc:
                     first_error = exc
+                    if self._conns[idx].closed:
+                        fault_reason = (
+                            f"worker {idx} protocol error during {method_name}(): {exc}"
+                        )
                     break
 
             if fault_reason is None and sent:

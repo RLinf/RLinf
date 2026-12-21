@@ -414,6 +414,10 @@ class ProcessEnv(Generic[EnvT]):
                 f"ProcessEnv child closed connection while sending {action} "
                 f"(exitcode={exitcode})."
             ) from exc
+        except Exception as exc:
+            if conn.closed:
+                self._fault(f"connection protocol error while sending {action}: {exc}")
+            raise
         except KeyboardInterrupt:
             self._fault(f"interrupted while sending {action}")
             raise

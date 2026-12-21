@@ -124,14 +124,21 @@ class EnvServerShardWorker(Worker):
         )
         thread.start()
         ready.wait()
+        start_fut = asyncio.run_coroutine_threadsafe(server.start(), loop)
         try:
-            asyncio.run_coroutine_threadsafe(server.start(), loop).result(timeout=120.0)
+            start_fut.result(timeout=120.0)
         except BaseException:
+            start_fut.cancel()
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(server.close(), loop).result(
+                    timeout=15.0
+                )
             with contextlib.suppress(Exception):
                 loop.call_soon_threadsafe(loop.stop)
-            thread.join(timeout=2.0)
-            if not loop.is_closed():
-                loop.close()
+            thread.join(timeout=3.0)
+            if not thread.is_alive() and not loop.is_closed():
+                with contextlib.suppress(Exception):
+                    loop.close()
             raise
 
         self._server = server
