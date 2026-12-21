@@ -5116,11 +5116,23 @@ def test_smooth_intervention_requires_online_lerobot_dagger():
         )
 
 
-def test_smooth_intervention_requires_toggle_spacemouse():
+@pytest.mark.parametrize(
+    "override,match",
+    [
+        ({"teleop": "spacemouse"}, "spacemouse_toggle"),
+        ({"teleop": ["spacemouse_toggle", "spacemouse"]}, "one spacemouse_toggle"),
+        ({"auto_reset": False}, "auto_reset=true"),
+        ({"ignore_terminations": True}, "ignore_terminations=false"),
+        ({"max_episode_steps": 10}, "max_episode_steps=null"),
+        ({"keyboard_reward_wrapper": "eval_control"}, "keyboard_reward_wrapper=null"),
+    ],
+)
+def test_smooth_intervention_rejects_invalid_spacemouse_controls(override, match):
     from rlinf.envs.real.wrappers.teleop.config import validate_smooth_intervention
 
-    with pytest.raises(ValueError, match="toggle_intervention=true"):
-        validate_smooth_intervention({"teleop": "spacemouse"})
+    cfg = {"teleop": "spacemouse_toggle", "auto_reset": True}
+    with pytest.raises(ValueError, match=match):
+        validate_smooth_intervention(cfg | override)
 
 
 @pytest.mark.parametrize("wrapper", ["hg_dagger", "start_end"])

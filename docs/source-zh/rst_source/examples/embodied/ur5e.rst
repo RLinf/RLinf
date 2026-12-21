@@ -183,11 +183,11 @@ UR5e 配置与控制
            actor.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
-      在键盘上按 **a** 启动 policy。按 SpaceMouse 左键接管机械臂，接管时按右键切换夹爪开合。再按一次左键交还控制权，机械臂会保持原位，直到 policy 输出下一组动作。
+      按 **a** 启动 policy。按 SpaceMouse 左键接管机械臂，接管期间可按右键开合夹爪。再按一次左键交还控制权。机械臂会停在原位，等待 policy 给出下一组动作。
 
       按 **b** 丢弃失败的 episode，按 **c** 标记成功。机械臂复位后，按 **a** 开始下一轮。
 
-      每隔 100 个控制步，采集端将已完成的成功 episode 发往节点 0，保存在 ``online_lerobot`` 目录。每个训练窗口包含 10 步，除填充步外的每一步都必须由你接管。可在 TensorBoard 的 ``train/lerobot_dataset/logical_samples`` 查看这类窗口的数量。
+      每轮采集结束后，节点 0 将成功的 episode 存入本次运行日志目录下的 ``online_lerobot/``。每个训练窗口包含 10 步，除填充步外都必须由你接管。有一个有效窗口即可开始训练。可在 TensorBoard 的 ``train/lerobot_dataset/logical_samples`` 查看有效窗口数。
 
 结果与排错
 ----------

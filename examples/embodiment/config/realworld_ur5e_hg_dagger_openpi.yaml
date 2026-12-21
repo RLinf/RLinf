@@ -88,9 +88,7 @@ env:
     total_num_envs: 1
     auto_reset: True
     smooth_intervene: True
-    teleop:
-      - spacemouse:
-          toggle_intervention: true
+    teleop: spacemouse_toggle
     keyboard_reward_wrapper: null
     override_cfg:
       task_description: TASK_DESCRIPTION

@@ -112,7 +112,7 @@
      - ✓
      - ✓
      - ✓
-     - —
+     - HG-DAgger
      - :doc:`UR5e 指南 <embodied/ur5e>`
    * - XSquare Turtle2
      - ✓
@@ -181,7 +181,7 @@
       :link: embodied/ur5e
       :link-type: doc
 
-      用 SpaceMouse 采集演示数据，微调 OpenPI π₀.₅，再在 UR5e 真机上评估模型。
+      用 SpaceMouse 采集演示数据，微调并评估 OpenPI π₀.₅，再用 HG-DAgger 在线训练。
 
    .. grid-item-card:: YAM
       :link: embodied/yam_index

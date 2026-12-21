@@ -149,7 +149,7 @@ class URCollectionEnv(gym.Env):
     connection runs its activation procedure, which may move it.
     """
 
-    TELEOP = ("spacemouse",)
+    TELEOP = ("spacemouse", "spacemouse_toggle")
     TELEOP_DEFAULT = "spacemouse"
     ACTION_WRAPPERS = ("GripperCloseEnv",)
     TRANSFORMS = ("RelativeFrame", "Quat2EulerWrapper")
@@ -278,25 +278,14 @@ class URCollectionEnv(gym.Env):
         """Gate online takeover without changing demonstration or evaluation controls."""
         if self.config.is_dummy:
             return ()
-        from rlinf.envs.real.wrappers.teleop.config import (
-            is_toggle_spacemouse,
-            resolve_teleop_devices,
-        )
+        from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
 
         devices = resolve_teleop_devices(
             cfg, supported=self.TELEOP, default=self.TELEOP_DEFAULT
         )
-        if not any(map(is_toggle_spacemouse, devices)):
+        names = [d if isinstance(d, str) else next(iter(d)) for d in devices]
+        if names != ["spacemouse_toggle"]:
             return ()
-        if (
-            cfg.get("keyboard_reward_wrapper")
-            or not cfg.get("auto_reset")
-            or cfg.get("ignore_terminations")
-        ):
-            raise ValueError(
-                "UR5e takeover requires keyboard_reward_wrapper=null, "
-                "auto_reset=true and ignore_terminations=false."
-            )
         from .wrappers import UR5eDaggerControl
 
         return (partial(UR5eDaggerControl, device=cfg.get("keyboard_device")),)

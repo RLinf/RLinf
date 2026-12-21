@@ -8379,27 +8379,25 @@ def test_ur_collection_binary_gripper_buttons_and_reset(
             env.close()
 
 
-def test_ur_hg_dagger_requires_episode_termination(ur_collection_env):
-    env, _ = ur_collection_env
-    with pytest.raises(ValueError, match="ignore_terminations=false"):
-        env.episode_wrappers(
-            {
-                "teleop": [{"spacemouse": {"toggle_intervention": True}}],
-                "auto_reset": True,
-                "ignore_terminations": True,
-            }
-        )
+def test_ur_hg_dagger_takeover_requires_task_support():
+    from rlinf.envs.real.franka.base import FrankaEnv
+    from rlinf.envs.real.wrappers.teleop.config import resolve_teleop_devices
+    from rlinf.envs.real.xsquare.base import Turtle2Env
+
+    for cls in (FrankaEnv, Turtle2Env):
+        with pytest.raises(ValueError, match="spacemouse_toggle"):
+            resolve_teleop_devices(
+                {"teleop": "spacemouse_toggle"}, supported=cls.TELEOP
+            )
 
 
 @pytest.fixture
-def ur_hg_dagger(monkeypatch):
+def ur_hg_dagger_setup(monkeypatch):
     from hydra import compose, initialize_config_dir
     from robot_mocks import mocked_sdks
 
-    from rlinf.envs.real import RealWorldEnv
     from rlinf.robotics import UR5eConfig
 
-    _mock_keyboard(monkeypatch, [[], ["a"]])
     monkeypatch.setenv("EMBODIED_PATH", str(_ROOT / "examples/embodiment"))
     with initialize_config_dir(
         config_dir=str(_ROOT / "examples/embodiment/config"), version_base="1.1"
@@ -8421,20 +8419,96 @@ def ur_hg_dagger(monkeypatch):
         cluster_node_rank=None,
         hardware_infos=[_robot_info(UR5eConfig(**OmegaConf.to_container(hardware)))],
     )
-    with (
-        mocked_sdks() as made,
-        closing(RealWorldEnv(cfg.env.train, 1, 0, 1, worker)) as env,
-    ):
-        yield env, made["pyspacemouse"], cfg
+    with mocked_sdks() as made:
+        yield cfg, worker, made
+
+
+@pytest.mark.parametrize(
+    "failure", ["keyboard", "mouse", "collection_keyboard", "conflict"]
+)
+def test_ur_closes_partial_stack_on_input_failure(ur_hg_dagger_setup, failure):
+    from rlinf.envs.real import RealWorldEnv
+
+    cfg, worker, made = ur_hg_dagger_setup
+    cfg.env.train.keyboard_device = "/dev/input/missing"
+
+    def missing(path):
+        raise FileNotFoundError(path)
+
+    if failure == "collection_keyboard":
+        cfg.env.train.update(
+            teleop="spacemouse",
+            keyboard_reward_wrapper="start_end",
+            smooth_intervene=False,
+        )
+    if failure == "conflict":
+        cfg.env.train.update(
+            smooth_intervene=False, keyboard_reward_wrapper="eval_control"
+        )
+        error, match = ValueError, "keyboard_reward_wrapper=null"
+    elif failure == "mouse":
+        made["pyspacemouse"].open = lambda **kwargs: None
+        error, match = OSError, "Could not open SpaceMouse"
+    else:
+        made["evdev"].InputDevice = missing
+        error, match = RuntimeError, "keyboard_device"
+    with pytest.raises(error, match=match):
+        RealWorldEnv(cfg.env.train, 1, 0, 1, worker)
+    if failure in ("keyboard", "collection_keyboard"):
+        assert made["pyspacemouse"].devices[-1].closed
+    else:
+        assert not made["pyspacemouse"].devices
+    assert not made["pyorbbecsdk"].pipelines[-1].started
+    assert not made["rtde_control"].RTDEControlInterface.instances[-1].isConnected()
+
+
+@pytest.fixture
+def ur_hg_dagger(monkeypatch, ur_hg_dagger_setup):
+    from rlinf.envs.real import RealWorldEnv
+
+    cfg, worker, made = ur_hg_dagger_setup
+    _mock_keyboard(monkeypatch)
+    with closing(RealWorldEnv(cfg.env.train, 1, 0, 1, worker)) as env:
+        yield env, made, cfg
+
+
+@pytest.mark.parametrize("key", ["b", "c"])
+def test_ur_hg_dagger_queued_outcome_preempts_motion(ur_hg_dagger, key):
+    env, made, cfg = ur_hg_dagger
+    keys = env.env.envs[0].get_wrapper_attr("listener").batches
+    actions = np.zeros((1, cfg.actor.model.num_action_chunks, 7), dtype=np.float32)
+    actions[..., 0] = 0.1
+    actions[..., -1] = -1
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
+    env.reset()
+    control.commands.clear()
+    keys.append(["a", key])
+    env.chunk_step(actions)
+    assert env.smooth_intervention_active()
+    keys.append(["a"])
+    env.chunk_step(actions)
+    assert not env.smooth_intervention_active()
+    keys.append([key])
+    _, rewards, done, _, infos = env.chunk_step(actions)
+    assert done.any() and rewards.sum() == int(key == "c")
+    assert infos[0]["pre_record"][0]
+    assert not any(kind == "servoL" for kind, _ in control.commands)
+
+    # Separate taps on either side of A must both reach the controller.
+    keys.extend([[key], ["a"], [key]])
+    _, rewards, done, _, _ = env.chunk_step(actions)
+    assert done.any() and rewards.sum() == int(key == "c")
+    assert not any(kind == "servoL" for kind, _ in control.commands)
 
 
 def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
     from rlinf.data.schema.embodied_trajectory import LeRobotEpisodeAccumulator
     from rlinf.utils.env_helpers.smooth_intervene import SmoothInterveneController
 
-    env, sdk, cfg = ur_hg_dagger
+    env, made, cfg = ur_hg_dagger
+    sdk = made["pyspacemouse"]
+    control = made["rtde_control"].RTDEControlInterface.instances[-1]
     robot = env.env.envs[0]
-    (mouse,) = robot.get_wrapper_attr("device").group.devices
     keys = robot.get_wrapper_attr("listener").batches
     controller = SmoothInterveneController.from_cfg(
         cfg, stage_num=1, enable_train=True, train_num_envs_per_stage=1
@@ -8445,16 +8519,36 @@ def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
     )
     policy = np.zeros((1, count, 7), dtype=np.float32)
 
+    # Acknowledge each fake HID report on the next read, after the reader stored it.
+    handle = sdk.devices[-1]
+    read = handle.read
+    sampled = threading.Event()
+
+    def report():
+        sampled.set()
+        return read()
+
+    handle.read = report
+
     def tap(left, right):
         for buttons in ((left, right), (0, 0)):
             sdk.buttons = buttons
-            deadline = time.monotonic() + 1
-            while tuple(mouse.get_observation()["buttons"]) != buttons:
-                assert time.monotonic() < deadline
-                time.sleep(0.001)
+            for _ in range(2):
+                sampled.clear()
+                assert sampled.wait(timeout=1.0)
 
-    def chunk(actions, *, key=None, at_boundary=None, expert_steps=0, skip=False):
+    def chunk(
+        actions,
+        *,
+        key=None,
+        after_action=False,
+        at_boundary=None,
+        expert_steps=0,
+        skip=False,
+    ):
         nonlocal observation
+        if after_action:
+            keys.append([])
         if key:
             keys.append([key])
         obs, _, term, trunc, infos = env.chunk_step(np.asarray(actions))
@@ -8478,7 +8572,7 @@ def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
     tap(1, 1)
     observation, _ = env.reset()
     # The initial reset must return before A, just like later automatic resets.
-    chunk(policy)
+    chunk(policy, key="a")
     assert not accumulator.pending_frames
     tap(0, 1)
     chunk(policy, at_boundary=(1, 1), skip=True)
@@ -8494,15 +8588,15 @@ def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
     policy[..., 0] = 0.3
     policy[..., -1] = 1
     sdk.twist = (0.8, 0, 0, 0, 0, 0)
-    pose = robot.unwrapped.get_tcp_pose()
+    control.commands.clear()
     tap(1, 0)
     tap(0, 1)
     chunk(policy)
-    np.testing.assert_allclose(robot.unwrapped.get_tcp_pose(), pose)
+    assert not any(kind == "servoL" for kind, _ in control.commands)
     assert not robot.unwrapped.get_gripper_open()
     sdk.twist = (0,) * 6
     tap(1, 1)
-    chunk(policy, key="c", expert_steps=1)
+    chunk(policy, key="c", after_action=True, expert_steps=1)
     (episode,) = accumulator.drain_episodes()
     assert len(episode) == 3 * count + 1
     assert all(not frame["actions"].any() for frame in episode[2 * count : -1])
@@ -8514,16 +8608,35 @@ def test_ur_hg_dagger_handback_and_episode_boundaries(ur_hg_dagger):
     chunk(hold, skip=True)
     chunk(hold, key="a")
     assert not accumulator.pending_frames
-    chunk(policy)
+    assert robot.unwrapped.num_steps == 0
+    # Even a takeover and release between two control steps invalidates this chunk.
+    control.commands.clear()
     tap(1, 0)
-    chunk(policy, key="b", expert_steps=1)
+    tap(1, 0)
+    chunk(policy)
+    assert not any(kind == "servoL" for kind, _ in control.commands)
+    tap(1, 0)
+    chunk(policy, key="b")
     assert not accumulator.pending_frames and not accumulator.drain_episodes()
 
-    # A release already queued at the boundary must allow fresh policy actions.
+    # A later takeover cannot relabel motion sampled before the button press.
     chunk(hold, key="a")
+    (mouse,) = robot.get_wrapper_attr("device").group.devices
+    before_press = mouse.get_observation()
+    sdk.twist = (0.8, 0, 0, 0, 0, 0)
     tap(1, 0)
+    assert not mouse.action(before_press, {}).driving
+
+    # Hold measured feedback while a fresh policy chunk is being computed.
+    receive = made["rtde_receive"].RTDEReceiveInterface.instances[-1]
     chunk(policy, expert_steps=count, at_boundary=(1, 0))
+    assert _wait_until(
+        lambda: control.commands
+        and np.allclose(control.commands[-1][1][0], receive.pose)
+    )
+    chunk(policy)
     chunk(policy, key="c")
     (second,) = accumulator.drain_episodes()
-    assert len(second) == count + 1
+    assert len(second) == 2 * count
+    assert second[-1]["done"].item()
     np.testing.assert_allclose(second[-1]["actions"], policy[0, 0])

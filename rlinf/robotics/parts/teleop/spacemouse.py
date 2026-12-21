@@ -37,8 +37,6 @@ class SpaceMouse(TeleopDevice):
         device_index: Which HID device to open when several are attached.
         dexterous_hand: Whether the robot wears a hand rather than a gripper,
             which swaps which button the info reports as each side.
-        toggle_intervention: Use the left button to take or release control,
-            and the right button to toggle the gripper while driving.
     """
 
     LEGACY_FLAGS = {"use_spacemouse": "spacemouse"}
@@ -51,21 +49,9 @@ class SpaceMouse(TeleopDevice):
     #: gripper_open is read when offered, but a default covers its absence.
     NEEDS = ()
 
-    def __init__(
-        self,
-        device_index: int = 0,
-        dexterous_hand: bool = False,
-        toggle_intervention: bool = False,
-    ) -> None:
+    def __init__(self, device_index: int = 0, dexterous_hand: bool = False) -> None:
         self._device_index = device_index
         self.dexterous_hand = dexterous_hand
-        self.toggle_intervention = toggle_intervention
-        if toggle_intervention:
-            self.HOLD_WINDOW = 0.0
-            self.APPLIES_WHILE_IDLE = True
-        self._intervening = False
-        self._toggle_grip = False
-        self._chunk_taken_over = False
         self._grip: Optional[np.ndarray] = None
         self.left = False
         self.right = False
@@ -81,7 +67,6 @@ class SpaceMouse(TeleopDevice):
             cls(
                 device_index=int(options.get("device_index", 0)),
                 dexterous_hand="hand" in facts.kinds,
-                toggle_intervention=options.get("toggle_intervention") is True,
             ),
             drives=options.get("drives"),
         )
@@ -89,10 +74,7 @@ class SpaceMouse(TeleopDevice):
     # Hardware.
 
     def _open(self) -> Any:
-        return SpaceMouseExpert(
-            device_index=self._device_index,
-            record_button_presses=self.toggle_intervention,
-        )
+        return SpaceMouseExpert(device_index=self._device_index)
 
     @property
     def observation_features(self) -> Features:
@@ -117,65 +99,6 @@ class SpaceMouse(TeleopDevice):
         self.left = False
         self.right = False
         self._grip = None
-        if self.toggle_intervention:
-            self.clear_intervention()
-
-    def clear_intervention(self) -> None:
-        """Discard button presses queued before the start of a rollout."""
-        self._device.get_sample()
-        self._intervening = False
-        self._toggle_grip = False
-        self._chunk_taken_over = False
-
-    def _read_intervention(self) -> np.ndarray:
-        twist, presses = self._device.get_sample()
-        for button in presses:
-            if button == 0:
-                self._intervening = not self._intervening
-                self._toggle_grip = False
-                if self._intervening:
-                    self._chunk_taken_over = True
-            elif button == 1 and self._intervening:
-                self._toggle_grip = not self._toggle_grip
-        return twist
-
-    def smooth_intervention_active(self) -> bool:
-        """Include presses since the last control step in the inference decision."""
-        self._read_intervention()
-        return self._intervening
-
-    def on_action_chunk_begin(self) -> None:
-        """Keep holding if the operator released after inference was skipped."""
-        self._chunk_taken_over = self._intervening
-
-    def hold(self, context: Mapping[str, Any]) -> dict[str, np.ndarray]:
-        """Return neutral arm and gripper signals for skipped inference."""
-        if not self.toggle_intervention:
-            return {}
-        return {"arm": np.zeros(6), "end_effector": np.zeros(1)}
-
-    def drive(
-        self, context: Mapping[str, Any], reading: Optional[Mapping[str, Any]] = None
-    ) -> TeleopAction:
-        """Drive the robot, consuming buffered HID presses in takeover mode."""
-        if not self.toggle_intervention:
-            return super().drive(context, reading)
-        twist = self._read_intervention()
-        if not self._chunk_taken_over:
-            return TeleopAction()
-        if not self._intervening:
-            return TeleopAction(
-                parts=self.hold(context), info={"action_suppressed": True}
-            )
-        gripper_open = bool(context.get("gripper_open", True)) ^ self._toggle_grip
-        self._toggle_grip = False
-        return TeleopAction(
-            parts={
-                "arm": twist,
-                "end_effector": jittered_grip(is_open=gripper_open),
-            },
-            driving=True,
-        )
 
     def action(
         self, reading: Mapping[str, Any], context: Mapping[str, Any]
@@ -209,6 +132,98 @@ class SpaceMouse(TeleopDevice):
     def publish(self, reading: Mapping[str, Any]) -> dict[str, Any]:
         """Publish whether the glove-control button is held."""
         return {"hand_driving": bool(reading["buttons"][1])}
+
+
+@TeleopDevice.register("spacemouse_toggle")
+class SpaceMouseToggle(SpaceMouse):
+    """Toggle control with the left button and the gripper with the right."""
+
+    LEGACY_FLAGS = {}
+    _intervening = False
+    _toggle_grip = False
+    _chunk_taken_over = False
+    HOLD_WINDOW = 0.0
+    APPLIES_WHILE_IDLE = True
+
+    @staticmethod
+    def validate_config(cfg: Mapping[str, Any]) -> None:
+        """Require exclusive keyboard control and reset after each outcome."""
+        if (
+            cfg.get("keyboard_reward_wrapper")
+            or not cfg.get("auto_reset")
+            or cfg.get("ignore_terminations")
+            or cfg.get("max_episode_steps") is not None
+        ):
+            raise ValueError(
+                "spacemouse_toggle requires keyboard_reward_wrapper=null, "
+                "auto_reset=true, ignore_terminations=false and max_episode_steps=null."
+            )
+
+    @classmethod
+    def from_config(
+        cls, cfg: Mapping[str, Any], options: Mapping[str, Any], facts: Any
+    ) -> Any:
+        """Check episode controls before opening the input devices."""
+        cls.validate_config(cfg)
+        return super().from_config(cfg, options, facts)
+
+    def _open(self) -> SpaceMouseExpert:
+        return SpaceMouseExpert(
+            device_index=self._device_index, record_button_presses=True
+        )
+
+    def on_reset(self, context: Mapping[str, Any] = MappingProxyType({})) -> None:
+        """Discard button presses from before the rollout."""
+        self._device.get_sample()
+        self._intervening = False
+        self._toggle_grip = False
+        self._chunk_taken_over = False
+
+    def get_observation(self) -> Observation:
+        """Latch button presses together with the corresponding puck motion."""
+        twist, buttons, presses = self._device.get_sample()
+        for button in presses:
+            if button == 0:
+                self._intervening = not self._intervening
+                self._toggle_grip = False
+                self._chunk_taken_over = True
+            elif button == 1 and self._intervening:
+                self._toggle_grip = not self._toggle_grip
+        return {
+            "twist": np.asarray(twist, dtype=np.float32),
+            "buttons": np.asarray(buttons, dtype=bool),
+        }
+
+    def poll_intervention(self) -> tuple[bool, bool]:
+        """Return operator control before and after processing queued presses."""
+        previous = self._intervening
+        self.get_observation()
+        return previous, self._intervening
+
+    def on_action_chunk_begin(self) -> None:
+        """Keep holding if the operator released after inference was skipped."""
+        self._chunk_taken_over = self._intervening
+
+    def action(
+        self, reading: Mapping[str, Any], context: Mapping[str, Any]
+    ) -> TeleopAction:
+        """Apply the puck only while driving and suppress stale policy actions."""
+        if not self._chunk_taken_over:
+            return TeleopAction()
+        if not self._intervening:
+            return TeleopAction(
+                parts={"arm": np.zeros(6), "end_effector": np.zeros(1)},
+                info={"action_suppressed": True},
+            )
+        gripper_open = bool(context.get("gripper_open", True)) ^ self._toggle_grip
+        self._toggle_grip = False
+        return TeleopAction(
+            parts={
+                "arm": reading["twist"],
+                "end_effector": jittered_grip(is_open=gripper_open),
+            },
+            driving=True,
+        )
 
 
 # The vendor SDK this device speaks to.
@@ -286,15 +301,15 @@ class SpaceMouseExpert:
         with self.state_lock:
             return self.latest_data["action"], self.latest_data["buttons"]
 
-    def get_sample(self) -> tuple[np.ndarray, list[int]]:
-        """Read motion and consume button presses from the same HID snapshot."""
+    def get_sample(self) -> tuple[np.ndarray, list[int], list[int]]:
+        """Consume press edges and read motion from the same HID snapshot."""
         with self.state_lock:
             if self._read_error is not None:
                 raise RuntimeError("SpaceMouse input stopped.") from self._read_error
             if self._button_presses is None:
                 raise RuntimeError("SpaceMouse button recording is disabled.")
             presses, self._button_presses = self._button_presses, []
-            return self.latest_data["action"], presses
+            return self.latest_data["action"], self.latest_data["buttons"], presses
 
 
 if __name__ == "__main__":

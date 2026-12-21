@@ -251,18 +251,19 @@ Setup and Run
            actor.model.model_path=./checkpoints/ur5e_openpi_sft/global_step_30000 \
            actor.model.openpi_data.norm_stats_path=./assets/pi05_ur5e/data/ur5e_dataset/norm_stats.json
 
-      On the keyboard, press **a** to start the policy. Press the left SpaceMouse button to take over.
-      The right button toggles the gripper during takeover. Press the left
-      button again to return control. The arm holds its position until the
-      policy supplies the next action chunk.
+      Press **a** to start the policy. Press the left SpaceMouse button to take
+      over and the right button to open or close the gripper. Press the left
+      button again to return control. The arm holds still until the next
+      action chunk arrives.
 
       Press **b** to discard a failure or **c** to mark success. The arm resets
       and waits for **a**.
 
-      Every 100 control steps, the collector sends completed successful episodes
-      to rank 0 for storage in ``online_lerobot``. TensorBoard's
-      ``train/lerobot_dataset/logical_samples`` counts 10-step training windows
-      where you controlled every non-padding step.
+      After each rollout round, rank 0 saves successful episodes to
+      ``online_lerobot/`` in the run's log directory. Training can start with
+      one 10-step window in which you controlled every step except padding.
+      In TensorBoard, ``train/lerobot_dataset/logical_samples`` shows how many
+      windows qualify.
 
 Results and Troubleshooting
 ---------------------------
