@@ -118,6 +118,11 @@ class Transport:
             or accel_type not in AcceleratorUtil.CCL_SUPPORT_LIST
         )
         self._accel_type = accel_type
+        self._local_accel_type = (
+            spec.peers[rank].accelerator_type
+            if 0 <= rank < len(spec.peers)
+            else accel_type
+        )
         self._accel_ccl_backend = (
             AcceleratorUtil.get_ccl_backend(accel_type)
             if not self._no_accel_ccl
@@ -135,7 +140,7 @@ class Transport:
         self._device_ipc_sessions: dict[
             tuple[str, int, int], DeviceIpcSlabSession | None
         ] = {}
-        self._pinned_bounce_buffers: dict[tuple[str, int, str], list[torch.Tensor]] = {}
+        self._bounce_buffers: dict[tuple[str, int, str, bool], list[torch.Tensor]] = {}
         self._transport_id = (
             f"{self._group_name}#p{os.getpid()}-r{rank}"
             f"-t{next(Transport._instance_counter)}"
@@ -192,6 +197,13 @@ class Transport:
     def supports_native_tensor_ipc(self) -> bool:
         """Return whether peers support native per-tensor device IPC handles."""
         return AcceleratorUtil.supports_tensor_ipc(self._accel_type)
+
+    def _supports_cached_pinned_host_memory(self) -> bool:
+        """Return whether CPU reads from page-locked host buffers are cacheable."""
+        accel_type = self._local_accel_type
+        if accel_type == AcceleratorType.NO_ACCEL:
+            accel_type, _ = AccelPlane.detect_host_ccl()
+        return AcceleratorUtil.supports_cached_pinned_host_memory(accel_type)
 
     @property
     def device_ipc_slab_disabled(self) -> bool:
@@ -613,7 +625,9 @@ class Transport:
             return work
 
         wire_tensor = (
-            AccelPlane.stage_to_pinned_cpu(tensor)
+            AccelPlane.stage_to_cpu(
+                tensor, pinned=self._supports_cached_pinned_host_memory()
+            )
             if (is_accel and self._no_accel_ccl)
             else tensor
         )
@@ -724,7 +738,9 @@ class Transport:
         broadcast_tensor = tensor
         if is_accel and self._no_accel_ccl:
             if self._rank == src:
-                broadcast_tensor = AccelPlane.stage_to_pinned_cpu(tensor)
+                broadcast_tensor = AccelPlane.stage_to_cpu(
+                    tensor, pinned=self._supports_cached_pinned_host_memory()
+                )
             else:
                 broadcast_tensor = AccelPlane.empty_pinned(
                     tensor.shape, tensor.dtype, tensor.device.type
@@ -779,40 +795,48 @@ class Transport:
         return chan, self._peer_rank, lane
 
     @staticmethod
-    def _alloc_bounce_buffer(size_bytes: int, device_type: str) -> torch.Tensor:
-        if device_type == "cpu":
+    def _alloc_bounce_buffer(
+        size_bytes: int, device_type: str, *, pinned: bool = True
+    ) -> torch.Tensor:
+        if device_type == "cpu" or not pinned:
             return torch.empty((size_bytes,), dtype=torch.uint8)
         try:
             return AccelPlane.empty_pinned((size_bytes,), torch.uint8, device_type)
         except RuntimeError:
             return torch.empty((size_bytes,), dtype=torch.uint8)
 
-    def _get_pinned_bounce_buffers(
+    def _get_bounce_buffers(
         self,
         lane: str,
         channel_id: int,
         num_slots: int,
         needed_bytes: int,
         device_type: str,
+        *,
+        pinned: bool = True,
     ) -> list[torch.Tensor]:
-        """Return ``num_slots`` reusable host uint8 buffers (pinned for accel DMA)."""
+        """Return ``num_slots`` reusable host uint8 buffers (pinned or pageable)."""
         assert self._cpu_plane is not None
         max_slot = self._cpu_plane.shm_stream_chunk_bytes
         alloc_size = min(max(needed_bytes, 1), max_slot)
-        key = (lane, channel_id, device_type)
+        key = (lane, channel_id, device_type, pinned)
         with self._ipc_state_lock:
-            bufs = list(self._pinned_bounce_buffers.get(key, ()))
+            bufs = list(self._bounce_buffers.get(key, ()))
         changed = False
         while len(bufs) < num_slots:
-            bufs.append(self._alloc_bounce_buffer(alloc_size, device_type))
+            bufs.append(
+                self._alloc_bounce_buffer(alloc_size, device_type, pinned=pinned)
+            )
             changed = True
         for i in range(num_slots):
             if bufs[i].numel() < alloc_size:
-                bufs[i] = self._alloc_bounce_buffer(alloc_size, device_type)
+                bufs[i] = self._alloc_bounce_buffer(
+                    alloc_size, device_type, pinned=pinned
+                )
                 changed = True
         if changed:
             with self._ipc_state_lock:
-                self._pinned_bounce_buffers[key] = list(bufs)
+                self._bounce_buffers[key] = list(bufs)
         return bufs[:num_slots]
 
     def _send_accel_via_cpu_bounce(
@@ -825,7 +849,7 @@ class Transport:
         *,
         sync_ack: bool = False,
     ) -> None:
-        """Stream one accelerator (or CPU) tensor over double-buffered pinned host bounce."""
+        """Stream one accelerator (or CPU) tensor over host bounce buffers."""
         assert self._cpu_plane is not None
         src_u8 = SlabCodec.as_contiguous_u8(tensor)
         nbytes = src_u8.numel()
@@ -851,19 +875,32 @@ class Transport:
 
         AccelPlane.set_current_device(src_dev)
         num_chunks = (nbytes + chunk_bytes - 1) // chunk_bytes
-        num_slots = min(SlabCodec.PIPELINE_DEPTH, num_chunks)
-        tx_bufs = self._get_pinned_bounce_buffers(
-            lane, channel_id, num_slots, min(nbytes, chunk_bytes), src_dev.type
+        # Skip pinned TX bounce when CPU reads from pinned host memory are
+        # uncached/write-combining; a single pageable slot lets chunk 0 enter
+        # SHM immediately so receiver H2D overlaps sender chunk 1 D2H.
+        tx_pinned = self._supports_cached_pinned_host_memory()
+        num_slots = min(SlabCodec.PIPELINE_DEPTH, num_chunks) if tx_pinned else 1
+        tx_bufs = self._get_bounce_buffers(
+            lane,
+            channel_id,
+            num_slots,
+            min(nbytes, chunk_bytes),
+            src_dev.type,
+            pinned=tx_pinned,
         )
         tx_mvs = [buf.numpy().data.cast("B") for buf in tx_bufs]
-        tx_events = [AccelPlane.create_event(src_dev) for _ in range(num_slots)]
+        tx_events = (
+            [AccelPlane.create_event(src_dev) for _ in range(num_slots)]
+            if tx_pinned
+            else [None]
+        )
         recorded_slots: set[int] = set()
 
         def _enqueue_d2h(chunk_idx: int, slot: int) -> None:
             off = chunk_idx * chunk_bytes
             take = min(chunk_bytes, nbytes - off)
             host_dst = tx_bufs[slot][:take]
-            use_nb = host_dst.is_pinned()
+            use_nb = tx_pinned and host_dst.is_pinned()
             host_dst.copy_(src_u8[off : off + take], non_blocking=use_nb)
             if use_nb:
                 ev = tx_events[slot]
@@ -874,10 +911,23 @@ class Transport:
                     AccelPlane.sync_current_stream(src_dev)
 
         def _iter_chunks() -> Iterator[memoryview]:
+            if num_slots == 1:
+                for chunk_idx in range(num_chunks):
+                    _enqueue_d2h(chunk_idx, 0)
+                    if 0 in recorded_slots:
+                        ev = tx_events[0]
+                        if ev is not None:
+                            ev.synchronize()
+                        recorded_slots.discard(0)
+                    off = chunk_idx * chunk_bytes
+                    take = min(chunk_bytes, nbytes - off)
+                    yield tx_mvs[0][:take]
+                return
+
             _enqueue_d2h(0, 0)
             for chunk_idx in range(num_chunks):
                 cur_slot = chunk_idx % num_slots
-                if chunk_idx + 1 < num_chunks and num_slots > 1:
+                if chunk_idx + 1 < num_chunks:
                     _enqueue_d2h(chunk_idx + 1, (chunk_idx + 1) % num_slots)
                 if cur_slot in recorded_slots:
                     ev = tx_events[cur_slot]
@@ -967,8 +1017,13 @@ class Transport:
         AccelPlane.set_current_device(dst_dev)
         num_chunks = (nbytes + chunk_bytes - 1) // chunk_bytes
         num_slots = min(SlabCodec.PIPELINE_DEPTH, num_chunks)
-        rx_bufs = self._get_pinned_bounce_buffers(
-            lane, channel_id, num_slots, min(nbytes, chunk_bytes), dst_dev.type
+        rx_bufs = self._get_bounce_buffers(
+            lane,
+            channel_id,
+            num_slots,
+            min(nbytes, chunk_bytes),
+            dst_dev.type,
+            pinned=True,
         )
         rx_mvs = [buf.numpy().data.cast("B") for buf in rx_bufs]
         rx_events = [AccelPlane.create_event(dst_dev) for _ in range(num_slots)]
@@ -1434,7 +1489,7 @@ class Transport:
                     if session is not None
                 ]
                 self._device_ipc_sessions.clear()
-                self._pinned_bounce_buffers.clear()
+                self._bounce_buffers.clear()
             if not already_closed:
                 emit_scheduler_trace(
                     "tr_shutdown",

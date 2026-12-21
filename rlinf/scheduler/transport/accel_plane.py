@@ -447,13 +447,32 @@ class AccelPlane:
         return torch.empty(shape, dtype=dtype).pin_memory(device_type)
 
     @classmethod
-    def stage_to_pinned_cpu(cls, tensor: torch.Tensor) -> torch.Tensor:
-        """Copy an accelerator tensor into freshly page-locked contiguous host memory."""
+    def stage_to_cpu(cls, tensor: torch.Tensor, *, pinned: bool = True) -> torch.Tensor:
+        """Copy an accelerator tensor into contiguous host memory.
+
+        Args:
+            tensor: Source tensor on CPU or an accelerator.
+            pinned: Allocate page-locked host memory when ``True``; allocate
+                cacheable pageable host memory when ``False``.
+
+        Returns:
+            Contiguous CPU tensor containing a copy of ``tensor`` (or a
+            detached contiguous view when ``tensor`` is already on CPU).
+        """
         if tensor.device.type == "cpu":
             return tensor.detach().resolve_conj().resolve_neg().contiguous()
-        pinned = cls.empty_pinned(tensor.shape, tensor.dtype, tensor.device.type)
-        pinned.copy_(tensor)
-        return pinned
+        host = (
+            cls.empty_pinned(tensor.shape, tensor.dtype, tensor.device.type)
+            if pinned
+            else torch.empty(tensor.shape, dtype=tensor.dtype)
+        )
+        host.copy_(tensor)
+        return host
+
+    @classmethod
+    def stage_to_pinned_cpu(cls, tensor: torch.Tensor) -> torch.Tensor:
+        """Copy an accelerator tensor into freshly page-locked contiguous host memory."""
+        return cls.stage_to_cpu(tensor, pinned=True)
 
     @staticmethod
     def pack_ipc_tensor(tensor: torch.Tensor) -> IpcTensorHandle:

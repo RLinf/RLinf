@@ -295,6 +295,18 @@ class AcceleratorManager:
         return False
 
     @staticmethod
+    def supports_cached_pinned_host_memory() -> bool:
+        """Return whether CPU reads from page-locked host memory are cacheable.
+
+        Returns:
+            bool: ``True`` if page-locked host buffers support fast cached CPU
+            reads; ``False`` when pinned host memory is uncached or
+            write-combining so D2H staging buffers read by the CPU should stay
+            pageable.
+        """
+        return True
+
+    @staticmethod
     def get_device_ipc_runtime() -> Optional["DeviceIpcRuntime"]:
         """Return a raw device-memory IPC slab runtime when supported, else ``None``."""
         return None
@@ -586,6 +598,23 @@ class AcceleratorUtil:
             manager = AcceleratorManager.manager_register[accelerator_type]
             return manager.supports_tensor_ipc()
         return False
+
+    @staticmethod
+    def supports_cached_pinned_host_memory(
+        accelerator_type: AcceleratorType,
+    ) -> bool:
+        """Return whether CPU reads from pinned host memory are cacheable on ``accelerator_type``.
+
+        Args:
+            accelerator_type (AcceleratorType): The type of the accelerator.
+
+        Returns:
+            bool: ``True`` if page-locked host memory supports cached CPU reads.
+        """
+        if accelerator_type in AcceleratorManager.manager_register:
+            manager = AcceleratorManager.manager_register[accelerator_type]
+            return manager.supports_cached_pinned_host_memory()
+        return True
 
     @staticmethod
     def get_device_ipc_runtime(

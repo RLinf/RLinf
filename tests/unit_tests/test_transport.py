@@ -3894,6 +3894,26 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.INTEL_GPU) is False
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NO_ACCEL) is False
 
+    assert (
+        AcceleratorUtil.supports_cached_pinned_host_memory(AcceleratorType.NV_GPU)
+        is True
+    )
+    assert (
+        AcceleratorUtil.supports_cached_pinned_host_memory(AcceleratorType.AMD_GPU)
+        is True
+    )
+    assert (
+        AcceleratorUtil.supports_cached_pinned_host_memory(AcceleratorType.NPU) is True
+    )
+    assert (
+        AcceleratorUtil.supports_cached_pinned_host_memory(AcceleratorType.NO_ACCEL)
+        is True
+    )
+    assert (
+        AcceleratorUtil.supports_cached_pinned_host_memory(AcceleratorType.MUSA_GPU)
+        is False
+    )
+
     if not torch.cuda.is_available():
         return
 
@@ -3986,6 +4006,240 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
     finally:
         _cleanup_procs([p0, p1])
         del _master_store
+
+
+def test_uncached_pinned_host_memory_uses_pageable_d2h_staging(monkeypatch):
+    """Accelerators with uncached/WC pinned host memory keep D2H staging pageable and RX pinned."""
+    import threading
+    from datetime import timedelta
+
+    from rlinf.scheduler.connection import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import AccelPlane, Transport
+    from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
+
+    # 1. StagingRingBuffer(pinned=True) stays pageable when host pinned memory is uncached.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            StagingRingBuffer, "_accelerator_available", staticmethod(lambda: True)
+        )
+        mp.setattr(
+            AccelPlane,
+            "detect_host_ccl",
+            classmethod(lambda cls: (AcceleratorType.MUSA_GPU, "mccl")),
+        )
+        ring = StagingRingBuffer(4096, pinned=True)
+        assert ring.is_pinned is False
+        assert ring._tensor_storage is not None
+        assert not ring._tensor_storage.is_pinned()
+
+    # 2. Transport._supports_cached_pinned_host_memory() respects per-rank peer types
+    #    and falls back to host detection only when local peer is NO_ACCEL.
+    host_id = SocketStreamIO.get_host_id()
+    het_spec = ConnectionSpec(
+        name="uncached_pinned_het",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="musa_peer",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.MUSA_GPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="nv_peer",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.NV_GPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+        master_port=29501,
+    )
+    assert (
+        Transport(
+            rank=0, num_channels=1, spec=het_spec
+        )._supports_cached_pinned_host_memory()
+        is False
+    )
+    assert (
+        Transport(
+            rank=1, num_channels=1, spec=het_spec
+        )._supports_cached_pinned_host_memory()
+        is True
+    )
+
+    cpu_spec = ConnectionSpec(
+        name="uncached_pinned_cpu_fallback",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="cpu0",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+            PeerSpec(
+                rank=1,
+                name="cpu1",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+        ),
+        master_addr="127.0.0.1",
+        master_port=29502,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AccelPlane,
+            "detect_host_ccl",
+            classmethod(lambda cls: (AcceleratorType.MUSA_GPU, "mccl")),
+        )
+        assert (
+            Transport(
+                rank=0, num_channels=1, spec=cpu_spec
+            )._supports_cached_pinned_host_memory()
+            is False
+        )
+
+    # 3. _alloc_bounce_buffer(..., pinned=False) skips empty_pinned and returns pageable uint8.
+    with monkeypatch.context() as mp:
+
+        def _forbid_empty_pinned(*_args, **_kwargs):
+            raise AssertionError("empty_pinned should not be called when pinned=False")
+
+        mp.setattr(AccelPlane, "empty_pinned", staticmethod(_forbid_empty_pinned))
+        pageable_buf = Transport._alloc_bounce_buffer(1024, "musa", pinned=False)
+        assert pageable_buf.dtype == torch.uint8 and pageable_buf.numel() == 1024
+        assert not pageable_buf.is_pinned()
+
+    cpu_src = torch.arange(16, dtype=torch.float32).view(4, 4).t()
+    staged_cpu = AccelPlane.stage_to_cpu(cpu_src, pinned=False)
+    assert staged_cpu.is_contiguous() and torch.equal(staged_cpu, cpu_src)
+    assert torch.equal(AccelPlane.stage_to_pinned_cpu(cpu_src), cpu_src)
+
+    # 4. Real accelerator verification (CUDA / ROCm / MUSA / NPU):
+    #    - stage_to_cpu(pinned=False) stays pageable while stage_to_pinned_cpu stays pinned
+    #    - multi-chunk CPU-bounce transfer with num_slots=1 TX pageable + RX pinned round-trips bit-exact
+    #    - BinaryFrameCodec D2H ring stays pageable when pinned host memory is uncached
+    dev_type = AccelPlane.current_device_type()
+    if dev_type is None:
+        return
+
+    dev = torch.device(f"{dev_type}:0")
+    AccelPlane.set_current_device(dev)
+
+    small_cpu = torch.arange(64, dtype=torch.float32)
+    small_dev = small_cpu.to(dev)
+    staged_pageable = AccelPlane.stage_to_cpu(small_dev, pinned=False)
+    assert staged_pageable.device.type == "cpu"
+    assert not staged_pageable.is_pinned()
+    assert torch.equal(staged_pageable, small_cpu)
+
+    staged_pinned = AccelPlane.stage_to_pinned_cpu(small_dev)
+    assert staged_pinned.device.type == "cpu"
+    assert staged_pinned.is_pinned()
+    assert torch.equal(staged_pinned, small_cpu)
+
+    # Multi-chunk payload (5+ chunks of 64 KiB with odd tail) over SHM streaming bounce.
+    nbytes = 320 * 1024 + 13
+    payload_cpu = torch.arange(nbytes, dtype=torch.int64).remainder(251).to(torch.uint8)
+    payload_dev = payload_cpu.to(dev)
+
+    port, stores = _make_tcp_stores(2, timeout_s=20)
+    spec = ConnectionSpec(
+        name=f"uncached_pinned_bounce_{port}",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="tx",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.MUSA_GPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="rx",
+                ip="127.0.0.1",
+                host_id=host_id,
+                pid=os.getpid(),
+                accelerator_type=AcceleratorType.MUSA_GPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+        master_port=port,
+    )
+    rx_results: dict[str, torch.Tensor] = {}
+    tx_bounce_snapshot: dict[tuple[str, int, str, bool], list[torch.Tensor]] = {}
+    rx_bounce_snapshot: dict[tuple[str, int, str, bool], list[torch.Tensor]] = {}
+    worker_errs: list[BaseException] = []
+
+    def _bounce_worker(rank: int) -> None:
+        AccelPlane.set_current_device(dev)
+        tr = Transport(rank=rank, num_channels=1, spec=spec)
+        tr.init(store=stores[rank], timeout=timedelta(seconds=20))
+        try:
+            assert tr._cpu_plane is not None
+            tr._cpu_plane._shm_stream_chunk_bytes = 64 * 1024
+            if rank == 0:
+                tr.send_accel_tensor(payload_dev, channel_id=0, same_device_ipc=False)
+                tr.send(small_dev, dev_type, channel_id=0, async_op=False)
+                tr.broadcast(small_dev, dev_type, channel_id=0, src=0, async_op=False)
+                tx_bounce_snapshot.update(tr._bounce_buffers)
+            else:
+                dst_u8 = torch.empty(nbytes, dtype=torch.uint8, device=dev)
+                tr.recv_accel_tensor_into(dst_u8, channel_id=0, same_device_ipc=False)
+                rx_results["bounce"] = dst_u8.cpu()
+
+                dst_send = torch.empty_like(small_dev)
+                tr.recv(dst_send, dev_type, channel_id=0, async_op=False)
+                rx_results["send"] = dst_send.cpu()
+
+                dst_bcast = torch.empty_like(small_dev)
+                tr.broadcast(dst_bcast, dev_type, channel_id=0, src=0, async_op=False)
+                rx_results["bcast"] = dst_bcast.cpu()
+                rx_bounce_snapshot.update(tr._bounce_buffers)
+        except BaseException as exc:
+            worker_errs.append(exc)
+        finally:
+            tr.shutdown()
+
+    t0 = threading.Thread(target=_bounce_worker, args=(0,))
+    t1 = threading.Thread(target=_bounce_worker, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join(timeout=30)
+    t1.join(timeout=30)
+    assert not worker_errs, f"Uncached pinned bounce test failed: {worker_errs!r}"
+    assert torch.equal(rx_results["bounce"], payload_cpu)
+    assert torch.equal(rx_results["send"], small_cpu)
+    assert torch.equal(rx_results["bcast"], small_cpu)
+
+    tx_key = ("p2p_tx", 0, dev_type, False)
+    rx_key = ("p2p_rx", 0, dev_type, True)
+    assert tx_key in tx_bounce_snapshot and len(tx_bounce_snapshot[tx_key]) == 1
+    assert not tx_bounce_snapshot[tx_key][0].is_pinned()
+    assert rx_key in rx_bounce_snapshot and len(rx_bounce_snapshot[rx_key]) == 2
+    assert all(buf.is_pinned() for buf in rx_bounce_snapshot[rx_key])
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            StagingRingBuffer,
+            "_supports_cached_pinned_host_memory",
+            staticmethod(lambda: False),
+        )
+        codec = BinaryFrameCodec()
+        encoded = codec.encode({"t": small_dev})
+        assert codec._d2h_ring is not None and codec._d2h_ring.is_pinned is False
+        decoded = codec.decode(encoded)
+        assert torch.equal(decoded["t"], small_cpu)
 
 
 def test_codec_decode_unaligned_uint8_tensor_ctypes_fallback_no_uaf(monkeypatch):

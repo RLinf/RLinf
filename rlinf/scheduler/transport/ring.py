@@ -132,7 +132,11 @@ class StagingRingBuffer:
         self._storage: torch.Tensor | bytearray
         self._tensor_storage: torch.Tensor | None = None
         if _torch is not None:
-            use_pinned = pinned and self._accelerator_available()
+            use_pinned = (
+                pinned
+                and self._accelerator_available()
+                and self._supports_cached_pinned_host_memory()
+            )
             if use_pinned:
                 try:
                     tensor_storage = _torch.empty(
@@ -175,6 +179,18 @@ class StagingRingBuffer:
             except Exception:
                 return False
         return False
+
+    @staticmethod
+    def _supports_cached_pinned_host_memory() -> bool:
+        try:
+            from ..hardware import AcceleratorType, AcceleratorUtil
+            from .accel_plane import AccelPlane
+        except ImportError:
+            return True
+        accel_type, _ = AccelPlane.detect_host_ccl()
+        if accel_type == AcceleratorType.NO_ACCEL:
+            return True
+        return AcceleratorUtil.supports_cached_pinned_host_memory(accel_type)
 
     @property
     def active_leases(self) -> int:

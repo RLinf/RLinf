@@ -1680,8 +1680,9 @@ class BinaryFrameCodec:
             )
             extra_owners = [staging_tensor]
 
-        # 3. Enqueue non-blocking D2H copies into the staging slice, then sync
-        #    each touched device stream once before exposing memoryviews.
+        # 3. Copy device tensors into the staging slice; use non-blocking D2H
+        #    copies with a single per-device sync only when the ring is pinned.
+        use_nb = bool(lease is not None and self._d2h_ring.is_pinned)
         staged: dict[int, tuple[Any, memoryview]] = {}
         devices_to_sync: dict[str, torch.device] = {}
         pos = 0
@@ -1699,9 +1700,10 @@ class BinaryFrameCodec:
                 end = pos + nbytes
                 assert staging_tensor is not None
                 staging_slice = staging_tensor[pos:end]
-                staging_slice.copy_(flat_u8, non_blocking=True)
+                staging_slice.copy_(flat_u8, non_blocking=use_nb)
                 staged[tid] = (staging_slice, staging_mv[pos:end])
-                devices_to_sync[str(tensor.device)] = tensor.device
+                if use_nb:
+                    devices_to_sync[str(tensor.device)] = tensor.device
                 pos = end
             for dev in devices_to_sync.values():
                 self._sync_device_stream(dev)
