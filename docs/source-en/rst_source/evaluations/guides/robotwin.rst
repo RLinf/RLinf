@@ -188,10 +188,15 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
                robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
                stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      To evaluate a trained checkpoint, fill in ``runner.ckpt_path`` and, on the
-      four-GPU host used for the 64-seed results, set the placement in the same
-      YAML. For a GRPO checkpoint, also change ``rollout.model.add_value_head``
-      to ``false``:
+      By default, GPUs ``0-7`` each run one rollout worker and one env worker.
+      Set ``cluster.component_placement.rollout`` and ``cluster.component_placement.env``
+      to the GPUs you have available. With ``env.eval.total_num_envs: 64``, choose
+      an env worker count that divides 64 evenly. With four GPUs (``0-3``),
+      each GPU runs 16 environments.
+
+      To evaluate a trained Click Bell checkpoint, set ``runner.ckpt_path`` in
+      the same YAML. For GRPO, also set ``rollout.model.add_value_head: false``.
+      The example below uses a PPO checkpoint on four GPUs.
 
       .. code-block:: yaml
 
@@ -214,7 +219,7 @@ In mainland China, append ``--use-mirror`` to ``rlinf install`` and run ``export
          export ROBOTWIN_PATH=$PWD/RoboTwin
          rlinf eval robotwin_click_bell_lingbotvlav2_eval
 
-      The default placement runs eight rollout and eight environment workers on GPUs 0–7, one worker per GPU, so each GPU hosts 8 of the 64 environments; this fits 40 GB cards. The 64-seed results in :doc:`../../examples/embodied/lingbotvlav2` used four GPUs with 16 environments per worker and the ``0-3`` placement above. Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package.
+      Keep LingbotVLA 1.0 and 2.0 in separate virtual environments because both install a ``lingbotvla`` package.
 
       For an SFT checkpoint, follow :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`.
 
@@ -262,7 +267,7 @@ RLinf uses a 0.01 m camera near plane so SAPIEN 3.0.1 keeps gripper fingers visi
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0 (released / PPO)
+        - LingbotVLA 2.0 (released / PPO / GRPO)
       * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
         - ``click_bell``
         - LingbotVLA 2.0 (SFT)

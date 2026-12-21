@@ -66,12 +66,25 @@ algorithm:
 
 env:
   group_name: "EnvGroup"
+  # Override the default values in env/robotwin_hanging_mug
   train:
     # Four rollout epochs collect 256 trajectories in groups of eight.
     rollout_epoch: 4
     total_num_envs: 64
     group_size: ${algorithm.group_size}
     reward_coef: ${algorithm.reward_coef}
+    enable_offload: True
+    video_cfg:
+      save_video: False
+    task_config:
+      domain_randomization:
+        random_background: false
+        cluttered_table: false
+        clean_background_rate: 1
+        random_head_camera_dis: 0
+        random_table_height: 0
+        random_light: false
+        crazy_random_light_rate: 0
   eval:
     rollout_epoch: 1
     total_num_envs: 4
@@ -80,8 +93,19 @@ env:
     use_fixed_reset_state_ids: True
     is_eval: True
     reward_coef: ${algorithm.reward_coef}
+    enable_offload: True
     video_cfg:
+      save_video: False
       video_base_dir: ${runner.logger.log_path}/video/eval
+    task_config:
+      domain_randomization:
+        random_background: false
+        cluttered_table: false
+        clean_background_rate: 1
+        random_head_camera_dis: 0
+        random_table_height: 0
+        random_light: false
+        crazy_random_light_rate: 0
 
 rollout:
   group_name: "RolloutGroup"
@@ -96,8 +120,8 @@ rollout:
 actor:
   group_name: "ActorGroup"
   training_backend: "fsdp"
-  # Must equal actor.model.forward_micro_batch_size so every replay chunk has
-  # the rollout's GEMM shape.
+  # A multiple of actor.model.forward_micro_batch_size, so every replay chunk
+  # has the rollout's GEMM shape.
   micro_batch_size: 16
   global_batch_size: 256
   seed: 1234

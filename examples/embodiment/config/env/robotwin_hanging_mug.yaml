@@ -18,14 +18,16 @@ max_episode_steps: 900
 is_eval: False
 
 assets_path: "/path/to/robotwin_assets"
+# hanging_mug is not one of the bundled RoboTwin seed tasks; null falls back
+# to random seeds.
 seeds_path: null
 
 video_cfg:
-  save_video: False
+  save_video: True
   info_on_video: True
   video_base_dir: ${runner.logger.log_path}/video/train
 
-enable_offload: True
+enable_offload: False
 camera_near: 0.01
 
 task_config:
@@ -41,13 +43,13 @@ task_config:
   embodiment: [aloha-agilex]
   language_num: 100
   domain_randomization:
-    random_background: false
-    cluttered_table: false
-    clean_background_rate: 1
+    random_background: true
+    cluttered_table: true
+    clean_background_rate: 0.02
     random_head_camera_dis: 0
-    random_table_height: 0
-    random_light: false
-    crazy_random_light_rate: 0
+    random_table_height: 0.03
+    random_light: true
+    crazy_random_light_rate: 0.02
   camera:
     head_camera_type: D435
     wrist_camera_type: D435

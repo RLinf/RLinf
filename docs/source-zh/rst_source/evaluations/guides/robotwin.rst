@@ -187,7 +187,9 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
                robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
                stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
 
-      评测训练出的 checkpoint 时，在同一 YAML 中填写 ``runner.ckpt_path``；使用 4 卡主机复现 64 seed 结果时，将 placement 改为以下配置。评测 GRPO checkpoint 时，还须把 ``rollout.model.add_value_head`` 设为 ``false``：
+      默认使用 GPU ``0-7``，每张卡运行一个 rollout worker 和一个 env worker。按可用 GPU 调整 ``cluster.component_placement.rollout`` 和 ``cluster.component_placement.env``。保留 ``env.eval.total_num_envs: 64`` 时，确保 64 能被 env worker 数整除。例如，使用 4 张卡（``0-3``）时，每张卡运行 16 个环境。
+
+      评测自己训练的 Click Bell checkpoint 时，在同一份 YAML 中填写 ``runner.ckpt_path``。评测 GRPO checkpoint 还需设置 ``rollout.model.add_value_head: false``。下面以 4 张卡评测 PPO checkpoint 为例。
 
       .. code-block:: yaml
 
@@ -210,7 +212,7 @@ RoboTwin 是双臂操作仿真平台，内置 22 个带评测种子的桌面任�
          export ROBOTWIN_PATH=$PWD/RoboTwin
          rlinf eval robotwin_click_bell_lingbotvlav2_eval
 
-      默认部署在 GPU 0–7 上运行 8 个 rollout worker 与 8 个 env worker，每个 worker 占一张 GPU，因此每张 GPU 承载 64 个环境中的 8 个，40 GB 卡即可运行。:doc:`../../examples/embodied/lingbotvlav2` 中的 64 seed 结果使用 4 张卡、每卡 16 个环境，对应上面的 ``0-3`` placement。LingbotVLA 1.0 与 2.0 均安装 ``lingbotvla`` 包，须分别使用独立的虚拟环境。
+      LingbotVLA 1.0 与 2.0 都会安装 ``lingbotvla`` 包，请分别使用独立的虚拟环境。
 
       评测 SFT checkpoint，请参阅 :doc:`LingbotVLA 2.0 SFT <../../examples/embodied/sft_lingbotvlav2>`。
 
@@ -258,7 +260,7 @@ RLinf 默认使用 0.01 m 相机近裁剪面，避免 SAPIEN 3.0.1 在腕部视�
         - LingbotVLA 1.0
       * - ``robotwin_click_bell_lingbotvlav2_eval.yaml``
         - ``click_bell``
-        - LingbotVLA 2.0（官方权重 / PPO）
+        - LingbotVLA 2.0（官方权重 / PPO / GRPO）
       * - ``robotwin_click_bell_lingbotvlav2_sft_eval.yaml``
         - ``click_bell``
         - LingbotVLA 2.0（SFT）
