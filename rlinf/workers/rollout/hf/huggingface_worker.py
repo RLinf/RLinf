@@ -650,7 +650,6 @@ class MultiStepRolloutWorker(Worker):
             SupportedModel.OPENPI,
             SupportedModel.PI0_FAST,
             SupportedModel.EVO1,
-            SupportedModel.MLP_POLICY,
             SupportedModel.GR00T,
             SupportedModel.GR00T_N1D6,
             SupportedModel.GR00T_N1D7,
@@ -677,9 +676,18 @@ class MultiStepRolloutWorker(Worker):
         if model_type in [
             SupportedModel.CNN_POLICY,
             SupportedModel.FLOW_POLICY,
-            SupportedModel.MLP_POLICY,
         ]:
             kwargs["return_obs"] = not hasattr(self.hf_model, "q_head")
+        if isinstance(self.hf_model, BasePolicy):
+            kwargs = self.hf_model.rollout_action_kwargs(
+                "eval" if self.enable_dagger else mode, kwargs
+            )
+
+        if (
+            mode == "train"
+            and self.algorithm_cfg.get("adaptive_kl_threshold") is not None
+        ):
+            kwargs = {**kwargs, "return_action_distribution": True}
 
         only_save_expert = self.algorithm_cfg.get("dagger", {}).get(
             "only_save_expert", True
@@ -1242,10 +1250,13 @@ class MultiStepRolloutWorker(Worker):
         self,
         actions: torch.Tensor,
         diagnostics: dict[str, Any] | None,
+        episode_masks: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor | ActionPayload:
         """Build optional runtime feedback without changing plain action transport."""
         if self.prefix_runtime is not None:
             return self.prefix_runtime.action_payload(actions, diagnostics)
+        if episode_masks:
+            return ActionPayload(actions=actions, episode_masks=episode_masks)
         return actions.detach().cpu().contiguous()
 
     def _serve_policy_inputs(
@@ -1307,6 +1318,7 @@ class MultiStepRolloutWorker(Worker):
             )
             if not policy_input.requires_inference:
                 actions = policy_input.external_actions
+                result = {}
                 forward_inputs = None
                 policy_output = None
             else:
@@ -1319,10 +1331,7 @@ class MultiStepRolloutWorker(Worker):
                 forward_inputs = result.get("forward_inputs")
                 policy_output = self._build_policy_output(actions, result)
             payload = self._build_action_payload(
-                actions,
-                result.get("rollout_infos")
-                if policy_input.requires_inference
-                else None,
+                actions, result.get("rollout_infos"), result.get("episode_masks")
             )
             if single_reply_group:
                 direct_actions = payload

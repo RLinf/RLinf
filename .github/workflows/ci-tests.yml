@@ -463,9 +463,12 @@ jobs:
               - 'rlinf/models/embodiment/molmoact2/**'
               - 'examples/embodiment/config/model/*molmoact*'
             embodied_mlp_cnn: &embodied_mlp_cnn
+              - 'rlinf/algorithms/sapg.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - 'rlinf/models/embodiment/cnn_policy/**'
               - 'rlinf/models/embodiment/flow_policy/**'
+              - 'rlinf/workers/actor/fsdp_sapg_policy_worker.py'
+              - 'examples/embodiment/config/*sapg*.yaml'
               - 'examples/embodiment/config/model/*mlp*'
               - 'examples/embodiment/config/model/*cnn*'
               - 'examples/embodiment/config/model/*flow*'

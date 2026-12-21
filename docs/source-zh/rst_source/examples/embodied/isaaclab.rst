@@ -202,6 +202,64 @@ IsaacLab 强化学习
    * - OpenPI π₀.₅ RL 微调模型（SFT + RL）
      - 0.953
 
+用 SAPG 训练 MLP
+----------------
+
+用 `SAPG <https://arxiv.org/abs/2407.20230>`__ 从头训练 MLP，让 Allegro Hand 调整方块朝向。MLP 根据 124 个状态值输出 16 个关节控制量。训练时使用 6 个探索块，评估时只用最后一个块。
+
+.. tab-set::
+
+   .. tab-item:: NVIDIA CUDA
+
+      **1. 安装**
+
+      在仓库根目录安装 IsaacLab 依赖。
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install embodied --env isaaclab
+
+      **2. 准备 Isaac Sim**
+
+      按上文步骤将 Isaac Sim 5.1.0 解压到 ``./isaac_sim`` 目录。每次打开新终端后，先运行这条命令初始化仿真环境。
+
+      .. code-block:: bash
+
+         source ./isaac_sim/setup_conda_env.sh
+
+      **3. 启动训练**
+
+      用双卡快速检查训练、回合重置和评估流程。唯一的 actor 在 GPU 0 上运行。GPU 0 和 GPU 1 各运行一个环境 worker 和一个 rollout worker。
+
+      .. code-block:: bash
+
+         rlinf train tests/e2e_tests/embodied/isaaclab_sapg_mlp.yaml
+
+      测试运行 3 轮，使用 48 个训练环境和 12 个评估环境，每个回合最多 16 步。
+
+      完整训练使用单卡配置。
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp
+
+      每轮从 24,576 个环境中各采样 8 步，每个探索块分配 4,096 个环境。完整训练约需 200 亿环境步。调整 GPU 配置后，训练环境须均分给各个 rollout 分片，每个分片内的环境还要均分给 6 个探索块。
+
+      .. dropdown:: PPO 训练选项
+
+         各项可以单独配置。示例用 ``actor.model.shared_actor_critic`` 让 actor 和 critic 共享主干网络。观测归一化和价值归一化分别由 ``actor.model.normalize_observations`` 和 ``actor.model.normalize_values`` 控制。
+
+         示例按 KL 阈值 ``algorithm.adaptive_kl_threshold=0.016`` 调节学习率，用 ``actor.shuffle_group_size=4`` 将样本按每组 4 条打乱。完整训练还设置了 ``actor.allow_larger_last_batch=true``，将剩余样本并入最后一个批次。
+
+      如果检查远程 USD 资产超时，可改用本地镜像。镜像的 ``Isaac/`` 子目录须包含 Allegro Hand、DexCube、Grid 及其依赖。将环境变量 ``ASSET_ROOT`` 设为镜像根目录后，运行以下命令。
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp \
+            env.train.init_params.asset_root="$ASSET_ROOT" \
+            env.eval.init_params.asset_root="$ASSET_ROOT"
+
 .. note::
 
    **致谢：** 感谢 `许明辉 <https://github.com/smallcracker>`__ 和 `杨楠 <https://github.com/AquaSage18>`__ 对 GR00T N1.5 示例的贡献与支持，也感谢 `Yifan Wu <https://github.com/YifWRobotics>`__ 对 OpenPI π₀.₅ 示例的贡献与支持。

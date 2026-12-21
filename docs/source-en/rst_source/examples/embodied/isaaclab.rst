@@ -204,6 +204,84 @@ Monitor ``env/success_once`` with ``tensorboard --logdir ./logs --port 6006``, e
    * - OpenPI π₀.₅ RL-tuned model (SFT + RL)
      - 0.953
 
+Train an MLP with SAPG
+----------------------
+
+Train an MLP from scratch to reorient a cube with Allegro Hand using
+`SAPG <https://arxiv.org/abs/2407.20230>`__. The policy takes 124 state values
+and outputs 16 joint commands. It trains with six exploration blocks and uses
+the last block for evaluation.
+
+.. tab-set::
+
+   .. tab-item:: NVIDIA CUDA
+
+      **1. Install**
+
+      From the repository root, install the IsaacLab dependencies.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install embodied --env isaaclab
+
+      **2. Prepare Isaac Sim**
+
+      Unpack Isaac Sim 5.1.0 into ``./isaac_sim`` as shown above. Run this
+      command in each new terminal before launching IsaacLab.
+
+      .. code-block:: bash
+
+         source ./isaac_sim/setup_conda_env.sh
+
+      **3. Launch**
+
+      For a quick check of training, episode resets and evaluation, use two
+      GPUs. GPU 0 hosts the only actor. GPUs 0 and 1 each run one environment
+      worker and one rollout worker.
+
+      .. code-block:: bash
+
+         rlinf train tests/e2e_tests/embodied/isaaclab_sapg_mlp.yaml
+
+      The test runs three iterations with 48 training environments, 12
+      evaluation environments and a 16-step episode limit.
+
+      For the full training run, use the single-GPU recipe.
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp
+
+      Each rollout collects eight steps from 24,576 environments (4,096 per
+      block). The full run takes about 20 billion environment steps. If you
+      change GPU placement, split the training environments evenly across
+      rollout partitions and the six blocks within each partition.
+
+      .. dropdown:: PPO training options
+
+         You can tune each option independently. The MLP shares a backbone
+         between the actor and critic (``actor.model.shared_actor_critic``).
+         Use ``actor.model.normalize_observations`` and
+         ``actor.model.normalize_values`` to control observation and value
+         normalization separately.
+
+         The recipe adjusts the learning rate using
+         ``algorithm.adaptive_kl_threshold=0.016`` and shuffles samples in
+         groups of four (``actor.shuffle_group_size=4``). The full recipe sets
+         ``actor.allow_larger_last_batch=true`` to include leftover samples
+         in the last batch.
+
+      If the USD asset check times out, use a local mirror. Its ``Isaac/``
+      subtree must contain Allegro Hand, DexCube and Grid assets and their
+      dependencies. Set ``ASSET_ROOT`` to the mirror's root directory.
+
+      .. code-block:: bash
+
+         rlinf train isaaclab_allegro_sapg_mlp \
+            env.train.init_params.asset_root="$ASSET_ROOT" \
+            env.eval.init_params.asset_root="$ASSET_ROOT"
+
 .. note::
 
    **Acknowledgements:** Credit to `Minghui Xu <https://github.com/smallcracker>`__ and `Nan Yang <https://github.com/AquaSage18>`__ for the GR00T N1.5 example, and `Yifan Wu <https://github.com/YifWRobotics>`__ for the OpenPI π₀.₅ example.

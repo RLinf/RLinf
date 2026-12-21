@@ -673,9 +673,10 @@ class EnvWorker(Worker):
                         env_info[key] = infos["episode"][key].cpu()
         elif chunk_dones.any():
             if "final_info" in infos:
-                final_info = infos["final_info"]
-                for key in final_info["episode"]:
-                    env_info[key] = final_info["episode"][key][chunk_dones[:, -1]].cpu()
+                episode = infos["final_info"]["episode"]
+                finished = chunk_dones[:, -1]
+                for key, value in episode.items():
+                    env_info[key] = value[finished].cpu()
 
         intervene_actions = (
             infos["intervene_action"] if "intervene_action" in infos else None
@@ -1384,9 +1385,20 @@ class EnvWorker(Worker):
         self,
         env_metrics: dict[str, list],
         env_info: dict[str, Any],
-    ):
+        *,
+        episode_masks: dict[str, torch.Tensor] | None = None,
+        dones: torch.Tensor | None = None,
+    ) -> None:
+        """Record episode fields for all reported rows and each policy group."""
         for key, value in env_info.items():
             env_metrics.setdefault(key, []).append(value)
+        for prefix, mask in (episode_masks or {}).items():
+            # Auto-reset reports only rows that finished this chunk.
+            if dones is not None:
+                mask = mask[dones[:, -1]]
+            if mask.any():
+                for key, value in env_info.items():
+                    env_metrics.setdefault(f"{prefix}_{key}", []).append(value[mask])
 
     def store_last_obs_and_intervened_info(self, env_output_list: list[EnvOutput]):
         self.last_obs_list = [env_output.obs for env_output in env_output_list]
@@ -1605,7 +1617,16 @@ class EnvWorker(Worker):
                             or chunk_step_idx == self.n_train_chunk_steps - 1
                         )
                         if should_record:
-                            self.record_env_metrics(env_metrics, env_info)
+                            self.record_env_metrics(
+                                env_metrics,
+                                env_info,
+                                episode_masks=action_payload.episode_masks
+                                if isinstance(action_payload, ActionPayload)
+                                else None,
+                                dones=env_output.dones
+                                if self.train_assignment.cfg.auto_reset
+                                else None,
+                            )
 
                 if self._session_proxy is not None and self._pending_proxy_commits:
                     commits = list(self._pending_proxy_commits)

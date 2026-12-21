@@ -1923,6 +1923,67 @@ def test_one_env_trains_on_the_same_batch_and_loss_weights_as_before():
     assert actor._global_batch_plan == [[4], [4]]
 
 
+@pytest.mark.parametrize("group_size", [1, 4, 16])
+@pytest.mark.parametrize("batch_size, expected", [(7, [7, 7]), (6, [6, 8])])
+def test_ppo_sampler_keeps_short_groups_and_final_batch(
+    group_size, batch_size, expected
+):
+    # Two steps, six environments and one relabeled follower give 14 rows.
+    actor = _embodied_actor(OmegaConf.create(_embodied_env(2, total_num_envs=6)))
+    actor.cfg.actor.update(
+        global_batch_size=batch_size,
+        micro_batch_size=1,
+        shuffle_group_size=group_size,
+        allow_larger_last_batch=batch_size == 6,
+    )
+    actor.rollout_batches = [{"prev_logprobs": torch.arange(14).view(-1, 1)}]
+    actor._pool_env_names = [None]
+    actor._order_training_batch()
+    batches = list(actor._global_batch_entries())
+    assert [len(batch) for batch in batches] == expected
+    order = [entry["prev_logprobs"].item() for batch in batches for _, entry in batch]
+    assert sorted(order) == list(range(14))
+    if group_size > 1:
+        env_major = torch.arange(14).view(2, 7).T.flatten()
+        for group in env_major.split(group_size):
+            start = order.index(group[0].item())
+            assert order[start : start + len(group)] == group.tolist()
+
+
+def test_ppo_adaptive_kl_excludes_invalid_actions_and_empty_batches(monkeypatch):
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import _gaussian_kl_stats
+
+    actor = _embodied_actor(OmegaConf.create(_embodied_env(2)))
+    kl = torch.tensor([[1.0, 2.0, 100.0, 100.0], [100.0, 100.0, 100.0, 100.0]])
+    mask = torch.tensor([[True, False], [False, False]])
+    valid = _gaussian_kl_stats(kl, mask)
+    empty = _gaussian_kl_stats(kl, torch.zeros_like(mask))
+    assert actor._mean_gaussian_kl([empty]) is None
+    assert actor._mean_gaussian_kl([valid, empty]) == pytest.approx(3.0)
+    # A second rank contributes three valid rows to the first global batch.
+    actor._world_size = 2
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_reduce",
+        lambda stats: stats.add_(torch.tensor([[5.0, 3.0], [0.0, 0.0]])),
+    )
+    assert actor._mean_gaussian_kl([valid, empty]) == pytest.approx(2.0)
+
+
+def test_ppo_adaptive_lr_is_independent_of_sampling_and_normalization():
+    actor = _embodied_actor(OmegaConf.create(_embodied_env(2)))
+    actor.optimizer = torch.optim.SGD([nn.Parameter(torch.zeros(()))], lr=0.001)
+    group = actor.optimizer.param_groups[0]
+    actor._step_adaptive_lr(0.01, 0.01)
+    assert group["lr"] == pytest.approx(0.001)
+    actor._step_adaptive_lr(0.001, 0.01)
+    assert group["lr"] == pytest.approx(0.0015)
+    actor._step_adaptive_lr(0.03, 0.01)
+    assert group["lr"] == pytest.approx(0.001)
+    with pytest.raises(FloatingPointError):
+        actor._step_adaptive_lr(float("nan"), 0.01)
+
+
 def test_every_trajectory_weighs_the_same_whatever_its_env_horizon():
     actor = _embodied_actor(
         OmegaConf.create(

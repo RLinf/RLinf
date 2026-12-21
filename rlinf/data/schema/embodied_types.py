@@ -264,6 +264,19 @@ class EnvTransition:
             ),
         )
 
+    def bootstrap_mask(
+        self,
+        *,
+        bootstrap_values: torch.Tensor | None,
+        auto_reset: bool,
+        bootstrap_type: str,
+    ) -> torch.Tensor | None:
+        """Return the [B, 1] mask for bootstrapping the last action in a chunk."""
+        if bootstrap_values is None or not auto_reset or self.dones is None:
+            return None
+        terminal = self.truncations if bootstrap_type == "standard" else self.dones
+        return terminal[:, -1:] if terminal is not None else None
+
     def compute_rewards(
         self,
         *,
@@ -296,14 +309,15 @@ class EnvTransition:
             rewards = rewards.clone()
         if reward_scale != 1.0:
             rewards = rewards * reward_scale
-        if bootstrap_values is None or not auto_reset or self.dones is None:
+        mask = self.bootstrap_mask(
+            bootstrap_values=bootstrap_values,
+            auto_reset=auto_reset,
+            bootstrap_type=bootstrap_type,
+        )
+        if mask is None or not mask.any():
             return rewards
 
-        terminal = self.truncations if bootstrap_type == "standard" else self.dones
-        if terminal is None or not terminal[:, -1].any():
-            return rewards
-
-        mask = terminal[:, -1]
+        mask = mask[:, 0]
         rewards[mask, -1] += gamma * bootstrap_values[mask].reshape(-1).to(
             rewards.dtype
         )
@@ -334,17 +348,23 @@ class ActionPayload:
 
     actions: torch.Tensor
     rollout_infos: dict[str, torch.Tensor] = field(default_factory=dict)
+    # Policy-defined episode metric groups, one boolean mask [B] per prefix.
+    episode_masks: dict[str, torch.Tensor] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.actions = self.actions.detach().cpu().contiguous()
         self.rollout_infos = put_tensor_device(self.rollout_infos, "cpu", detach=True)
+        self.episode_masks = put_tensor_device(self.episode_masks, "cpu", detach=True)
 
     def split(self, sizes: list[int]) -> list["ActionPayload"]:
         """Split actions and feedback using the same routed batch sizes."""
         infos = split_batch_value(self.rollout_infos, sizes)
+        masks = split_batch_value(self.episode_masks, sizes)
         return [
-            type(self)(actions=actions, rollout_infos=info)
-            for actions, info in zip(split_batch_value(self.actions, sizes), infos)
+            type(self)(actions=actions, rollout_infos=info, episode_masks=mask)
+            for actions, info, mask in zip(
+                split_batch_value(self.actions, sizes), infos, masks
+            )
         ]
 
     @classmethod
@@ -353,6 +373,7 @@ class ActionPayload:
         return cls(
             actions=merge_batch_values([item.actions for item in payloads]),
             rollout_infos=merge_batch_values([item.rollout_infos for item in payloads]),
+            episode_masks=merge_batch_values([item.episode_masks for item in payloads]),
         )
 
 
@@ -683,6 +704,9 @@ class TrajectoryStep:
     terminations: torch.Tensor | None = None
     # Combined environment/model rewards, float [B, C].
     rewards: torch.Tensor | None = None
+    # Terminal value and mask used in rewards for transition relabeling, [B, 1].
+    bootstrap_values: torch.Tensor | None = None
+    bootstrap_mask: torch.Tensor | None = None
     # Actor training inputs for the current chunk; leaves start with [B, ...].
     forward_inputs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
@@ -709,6 +733,8 @@ class TrajectoryStep:
             "intervene_flags",
             "prev_logprobs",
             "prev_values",
+            "bootstrap_values",
+            "bootstrap_mask",
             "dones",
             "terminations",
             "truncations",
@@ -746,6 +772,8 @@ class TrajectoryStep:
         collect_transitions: bool,
         enable_prefix: bool,
         include_final_value: bool,
+        auto_reset: bool = False,
+        bootstrap_type: str = "standard",
     ) -> "TrajectoryStep":
         """Resolve one joined policy/env pair into self-contained step data.
 
@@ -783,6 +811,21 @@ class TrajectoryStep:
                 else None
             ),
         )
+        if collect_transitions and auto_reset and step.prev_values is not None:
+            mask = env.transition.bootstrap_mask(
+                bootstrap_values=env.bootstrap_values,
+                auto_reset=auto_reset,
+                bootstrap_type=bootstrap_type,
+            )
+            # Keep chunks without terminal inference aligned with terminal chunks.
+            if mask is None:
+                step.bootstrap_values = torch.zeros_like(step.prev_values[:, :1])
+                step.bootstrap_mask = torch.zeros_like(
+                    step.bootstrap_values, dtype=torch.bool
+                )
+            else:
+                step.bootstrap_values = env.bootstrap_values
+                step.bootstrap_mask = mask
         if env.transition.executed_mask is not None:
             mask = env.transition.executed_mask
             if step.prev_logprobs is not None:
@@ -927,6 +970,9 @@ class Trajectory:
     next_obs: dict[str, Any] = field(default_factory=dict)
     # Diagnostics retained for tracing, never passed to model forward.
     trajectory_infos: dict[str, Any] = field(default_factory=dict)
+    # Per-chunk terminal values and masks for transition relabeling, [T, B, 1].
+    bootstrap_values: torch.Tensor | None = None
+    bootstrap_mask: torch.Tensor | None = None
 
     @classmethod
     def from_steps(
@@ -951,6 +997,8 @@ class Trajectory:
             "actions",
             "intervene_flags",
             "rewards",
+            "bootstrap_values",
+            "bootstrap_mask",
             "prev_logprobs",
             "versions",
         ):

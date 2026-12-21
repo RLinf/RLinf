@@ -7030,6 +7030,47 @@ def test_action_payload_routes_feedback_and_preserves_plain_action_responses():
     torch.testing.assert_close(selected["custom_sensor"], actions[:, -1:])
 
 
+def test_action_payload_routes_policy_episode_masks():
+    from rlinf.models.embodiment.mlp_policy.sapg_mlp_policy import SAPGMLPPolicy
+
+    policy = SAPGMLPPolicy(
+        2, 2, 1, True, OmegaConf.create({"num_blocks": 3, "embd_size": 4})
+    )
+    obs = {"states": torch.zeros(6, 2)}
+    actions, result = policy.predict_action_batch(obs)
+    _, evaluation = policy.predict_action_batch(obs, mode="eval")
+    assert "episode_masks" not in evaluation
+
+    rollout = object.__new__(MultiStepRolloutWorker)
+    rollout.prefix_runtime = None
+    payload = rollout._build_action_payload(actions, None, result["episode_masks"])
+    first, second = split_batch_value(payload, [1, 5])
+    # A different route order moves the two leader rows from 2, 5 to 1, 4.
+    env = object.__new__(EnvWorker)
+    routed = env._merge_action_batches([second, first])
+    assert env._consume_action_payload(routed, object()) is routed.actions
+    torch.testing.assert_close(routed.actions, actions.roll(-1, dims=0))
+
+    metrics = {}
+    episode = {"distance": torch.arange(6), "return": torch.arange(6) * 2}
+    env.record_env_metrics(metrics, episode, episode_masks=routed.episode_masks)
+    assert metrics["leader_distance"][0].tolist() == [1, 4]
+    assert metrics["leader_return"][0].tolist() == [2, 8]
+
+    for finished in ([0, 2, 4], [0, 2]):
+        dones = torch.zeros(6, 1, dtype=torch.bool)
+        dones[finished] = True
+        env.record_env_metrics(
+            metrics,
+            {key: value[finished] for key, value in episode.items()},
+            episode_masks=routed.episode_masks,
+            dones=dones,
+        )
+    assert [v.tolist() for v in metrics["leader_distance"]] == [[1, 4], [4]]
+    assert [v.tolist() for v in metrics["leader_return"]] == [[2, 8], [8]]
+    assert metrics["distance"][-1].tolist() == [0, 2]
+
+
 @pytest.mark.parametrize("mode", ["train", "eval"])
 @pytest.mark.parametrize("typed", [False, True])
 @pytest.mark.parametrize("decoupled,rollout_ranks", [(False, 1), (False, 2), (True, 2)])

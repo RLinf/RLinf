@@ -477,12 +477,13 @@ class AccumulatorOutput(TrajectoryOutput):
     ) -> None:
         """Resolve and retain one joined chunk without inspecting its fields."""
         spec = self._geometry.spec(chunk.key.env_rank)
+        bootstrap_type = self._cfg.algorithm.get("bootstrap_type", "standard")
         rewards = chunk.env.compute_rewards(
             env_reward_weight=self._env_reward_weight,
             reward_weight=self._reward_weight,
             reward_scale=self._env_algorithm_cfgs[spec.name].get("reward_scale", 1.0),
             auto_reset=spec.cfg.auto_reset,
-            bootstrap_type=self._cfg.algorithm.get("bootstrap_type", "standard"),
+            bootstrap_type=bootstrap_type,
             gamma=self._env_algorithm_cfgs[spec.name].get("gamma", 1.0),
         )
         step = TrajectoryStep.from_parts(
@@ -492,6 +493,8 @@ class AccumulatorOutput(TrajectoryOutput):
             collect_prev_infos=self._collect_prev_infos,
             collect_transitions=self._collect_transitions,
             enable_prefix=self._enable_prefix,
+            auto_reset=spec.cfg.auto_reset,
+            bootstrap_type=bootstrap_type,
             include_final_value=(
                 chunk.key.chunk_id == self._geometry.chunk_count(chunk.key.env_rank) - 1
             ),
