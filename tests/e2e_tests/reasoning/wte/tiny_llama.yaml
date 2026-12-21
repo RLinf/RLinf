@@ -1,0 +1,27 @@
+runner:
+  task_type: reasoning
+actor:
+  bucket_size: 65536
+rollout:
+  vllm:
+    args:
+      - --served-model-name
+      - wte-probe
+      - --dtype
+      - bfloat16
+      - --enforce-eager
+      - --max-model-len
+      - "64"
+      - --max-num-seqs
+      - "4"
+      - --gpu-memory-utilization
+      - "0.15"
+      - --kv-cache-memory-bytes
+      - "268435456"
+      - --worker-extension-cls
+      - tiny_llama.WeightProbe
+request:
+  model: wte-probe
+  prompt: [4, 5, 6]
+  max_tokens: 1
+  temperature: 0
