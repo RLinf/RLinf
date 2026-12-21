@@ -6155,10 +6155,64 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in m0
         assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in m1
 
-        # Static path without attach_token_weighted_metrics still pops hidden weight key.
-        static_only = {k: [v] for k, v in m0.items()}
-        assert pop_token_weighted_metrics(static_only) == {}
-        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY not in static_only
+        # Static-batch tensor path (mask=None) weights only post-IcePop keys and strips
+        # the hidden weight key without leaking it into unweighted averages.
+        static_m0 = {k: v.clone() for k, v in m0.items()}
+        static_m1 = {k: v.clone() for k, v in m1.items()}
+        attach_token_weighted_metrics(static_m0)
+        attach_token_weighted_metrics(static_m1)
+        static_combined = {k: [static_m0[k], static_m1[k]] for k in static_m0}
+        static_popped = pop_token_weighted_metrics(static_combined)
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY not in static_combined
+        assert "actor/importance_sampling_masked_fraction" in static_combined
+        static_final = finalize_token_weighted_metrics(static_popped)
+        assert static_final["actor/importance_sampling_weight"] == pytest.approx(1.0)
+        assert static_final["actor/ratio"] == pytest.approx(1.0)
+        assert static_final["actor/clipped_ratio"] == pytest.approx(1.0)
+
+        # Embodied FSDP float path (postprocess_loss_metric -> attach_token_weighted_metrics
+        # -> append_to_dict -> pop_token_weighted_metrics -> finalize_token_weighted_metrics)
+        # aggregates post-IcePop metrics by effective count without leaking the weight key.
+        from rlinf.algorithms.registry import policy_loss as registry_policy_loss
+        from rlinf.utils.metric_utils import append_to_dict
+
+        emb_cfg = OmegaConf.create(
+            {
+                "loss_type": "actor",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "importance_sampling_fix": True,
+                "importance_sampling_clip": 2.0,
+                "importance_sampling_mask_low": 0.5,
+                "importance_sampling_mask_high": 2.0,
+            }
+        )
+        emb_metrics: dict[str, list[float]] = {}
+        emb_adv = torch.ones((2,), dtype=torch.float32)
+        emb_mask = torch.ones((2,), dtype=torch.bool)
+        for old_lp in (torch.full((2, 2, 1), -3.0), torch.full((2, 2, 1), -1.0)):
+            _, emb_m = registry_policy_loss(
+                **build_policy_loss_kwargs(
+                    task_type="embodied",
+                    algorithm_cfg=emb_cfg,
+                    logprobs=old_lp.clone(),
+                    old_logprobs=old_lp.clone(),
+                    advantages=emb_adv.clone(),
+                    loss_mask=emb_mask,
+                    rollout_logprobs=torch.full((2, 2, 1), -1.0),
+                    logprob_type="token_level",
+                    reward_type="chunk_level",
+                    single_action_dim=1,
+                )
+            )
+            attach_token_weighted_metrics(emb_m)
+            append_to_dict(emb_metrics, emb_m)
+        emb_popped = pop_token_weighted_metrics(emb_metrics)
+        assert EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY not in emb_metrics
+        emb_final = finalize_token_weighted_metrics(emb_popped)
+        assert emb_final["actor/importance_sampling_weight"] == pytest.approx(1.0)
+        assert emb_final["actor/ratio"] == pytest.approx(1.0)
+        assert emb_final["actor/clipped_ratio"] == pytest.approx(1.0)
 
         attach_token_weighted_metrics(m0, mask)
         attach_token_weighted_metrics(m1, mask)
@@ -6186,6 +6240,15 @@ class TestRL3DynamicRecomputeTisIcePopAndMinibatches:
         mp.spawn(
             _multi_dp_group_minibatch_process,
             args=(str(tmp_path / "gloo_rendezvous"),),
+            nprocs=2,
+            join=True,
+        )
+
+    def test_early_stop_imp_ratio_uses_icepop_effective_weight(self, tmp_path):
+        pytest.importorskip("megatron.core")
+        mp.spawn(
+            _early_stop_imp_ratio_icepop_dp_process,
+            args=(str(tmp_path / "gloo_early_stop_icepop"),),
             nprocs=2,
             join=True,
         )
@@ -6303,4 +6366,76 @@ def _multi_dp_group_minibatch_process(rank: int, init_file: str) -> None:
                     torch.full((4,), expected_gamma, dtype=torch.float32),
                 )
     finally:
+        dist.destroy_process_group()
+
+
+def _early_stop_imp_ratio_icepop_dp_process(rank: int, init_file: str) -> None:
+    from rlinf.algorithms.losses import compute_ppo_actor_loss
+    from rlinf.workers.actor import megatron_actor_worker as maw_mod
+
+    dist.init_process_group(
+        "gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=90),
+    )
+    orig_get_dp = maw_mod.parallel_state.get_data_parallel_group
+    try:
+        dp_group = dist.group.WORLD
+        maw_mod.parallel_state.get_data_parallel_group = lambda: dp_group
+        actor = object.__new__(maw_mod.MegatronActor)
+        actor.cfg = OmegaConf.create(
+            {"algorithm": {"loss_type": "actor", "early_stop_imp_ratio": 2.0}}
+        )
+        warnings: list[str] = []
+        actor.log_warning = warnings.append
+
+        mask = torch.ones((1, 4), dtype=torch.bool)
+        adv = torch.ones((1, 4), dtype=torch.float32)
+
+        def agg(vals, m):
+            return (vals * m).sum() / m.sum().clamp(min=1)
+
+        if rank == 0:
+            # All 4 tokens masked out by IcePop (exp(-2) ~= 0.135 < 0.5).
+            _, metrics_data = compute_ppo_actor_loss(
+                logprobs=torch.full((1, 4), -3.0),
+                old_logprobs=torch.full((1, 4), -3.0),
+                advantages=adv,
+                loss_mask=mask,
+                clip_ratio_low=0.2,
+                clip_ratio_high=0.2,
+                loss_agg_func=agg,
+                rollout_logprobs=torch.full((1, 4), -1.0),
+                importance_sampling_fix=True,
+                importance_sampling_clip=2.0,
+                importance_sampling_mask_low=0.5,
+                importance_sampling_mask_high=2.0,
+            )
+        else:
+            # All 4 tokens in-band with actor/ratio = exp(1.1) ~= 3.004 > 2.0.
+            _, metrics_data = compute_ppo_actor_loss(
+                logprobs=torch.full((1, 4), 0.1),
+                old_logprobs=torch.full((1, 4), -1.0),
+                advantages=adv,
+                loss_mask=mask,
+                clip_ratio_low=0.2,
+                clip_ratio_high=0.2,
+                loss_agg_func=agg,
+                rollout_logprobs=torch.full((1, 4), -1.0),
+                importance_sampling_fix=True,
+                importance_sampling_clip=2.0,
+                importance_sampling_mask_low=0.5,
+                importance_sampling_mask_high=2.0,
+            )
+
+        out_loss = actor._apply_early_stop_imp_ratio(
+            torch.tensor(1.0), metrics_data, mask
+        )
+        # Effective-token DP ratio is 3.004 > 2.0 (raw-mask dilution would be 1.502 <= 2.0).
+        assert out_loss.item() == 0.0
+        assert len(warnings) == 1
+    finally:
+        maw_mod.parallel_state.get_data_parallel_group = orig_get_dp
         dist.destroy_process_group()

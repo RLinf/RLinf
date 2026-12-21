@@ -5262,7 +5262,6 @@ class TestMegatronSGLangWeightSync:
         self, weight_sync_receiver, algorithm
     ):
         from omegaconf import OmegaConf
-        from sglang.srt.model_loader.weight_utils import default_weight_loader
 
         from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
 
@@ -5271,8 +5270,8 @@ class TestMegatronSGLangWeightSync:
             "head": torch.arange(12, 24, dtype=torch.bfloat16).reshape(3, 4),
         }
         scheduler, target, _events, replies = weight_sync_receiver(
+            expected,
             [{name: value.clone() for name, value in expected.items()}],
-            weight_keys=tuple(expected),
         )
         scheduler.cfg = OmegaConf.create(
             {
@@ -5289,10 +5288,9 @@ class TestMegatronSGLangWeightSync:
             )
         target.get_embed_and_head = lambda: (target.embedding, target.head)
         draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
-        draft.load_weights = lambda weights: [
-            default_weight_loader(draft.get_parameter(name), value)
-            for name, value in weights
-        ]
+        draft.load_weights = lambda _weights: (_ for _ in ()).throw(
+            AssertionError("frozen draft should not receive load_weights")
+        )
         scheduler._draft_model = draft
         scheduler._sync_draft_model = None
         scheduler.sync_hf_weight(SyncHFWeightInput())

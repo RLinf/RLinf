@@ -64,6 +64,7 @@ from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
+    EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS,
     TOKEN_METRIC_WEIGHT_KEY,
     TOKEN_METRIC_WEIGHT_KEYS,
     TOKEN_WEIGHTED_METRIC_KEYS,
@@ -512,11 +513,12 @@ class MegatronWorker(MegatronModelManager, Worker):
         loss_ctx: Optional[MicrobatchLossContext],
     ) -> None:
         """Reduce microbatch metrics across DP ranks, summing sufficient statistics."""
-        if loss_ctx is not None and loss_ctx.weight_token_metrics:
-            attach_token_weighted_metrics(metrics_data, mask)
-        else:
-            metrics_data.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
+        attach_token_weighted_metrics(
+            metrics_data,
+            mask if loss_ctx is not None and loss_ctx.weight_token_metrics else None,
+        )
         has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics_data
+        has_eff_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in metrics_data
         dp_group = parallel_state.get_data_parallel_group()
         for k in sorted(metrics_data.keys()):
             v = metrics_data[k]
@@ -526,6 +528,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 k in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
                 or k in TOKEN_METRIC_WEIGHT_KEYS
                 or (has_token_weight and k in TOKEN_WEIGHTED_METRIC_KEYS)
+                or (has_eff_weight and k in EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS)
             )
             if is_sum_stat:
                 v = v.detach().clone()
@@ -682,6 +685,7 @@ class MegatronWorker(MegatronModelManager, Worker):
                 )
                 token_weighted_metrics = {}
                 has_token_metric_weight = TOKEN_METRIC_WEIGHT_KEY in keys
+                has_eff_token_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in keys
                 for key in keys:
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
@@ -693,9 +697,18 @@ class MegatronWorker(MegatronModelManager, Worker):
                         and has_explained_variance_stats
                     ):
                         continue
-                    if has_token_metric_weight and (
-                        key in TOKEN_METRIC_WEIGHT_KEYS
-                        or key in TOKEN_WEIGHTED_METRIC_KEYS
+                    if (
+                        has_token_metric_weight
+                        and (
+                            key in TOKEN_METRIC_WEIGHT_KEYS
+                            or key in TOKEN_WEIGHTED_METRIC_KEYS
+                        )
+                    ) or (
+                        has_eff_token_weight
+                        and (
+                            key == EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY
+                            or key in EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS
+                        )
                     ):
                         token_weighted_metrics[key] = torch.stack(
                             [loss_reduced[key] for loss_reduced in forward_outputs]

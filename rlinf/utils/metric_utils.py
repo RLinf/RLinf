@@ -727,9 +727,60 @@ def pop_critic_explained_variance_stats(
 
 
 def attach_token_weighted_metrics(
-    metrics_data: dict[str, Any], mask: torch.Tensor
+    metrics_data: dict[str, Any], mask: Optional[torch.Tensor] = None
 ) -> None:
-    """Convert microbatch token-mean metrics to token-weighted sums in-place."""
+    """Convert microbatch token-mean metrics to token-weighted sums in-place.
+
+    When ``mask`` is provided, weights all :data:`TOKEN_WEIGHTED_METRIC_KEYS`
+    by ``mask.bool().sum()`` (using :data:`EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY`
+    for post-IcePop keys when present). When ``mask`` is ``None``, only weights
+    :data:`EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS` if
+    :data:`EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY` is present; otherwise a no-op.
+    """
+    if mask is None:
+        raw_eff_weight = metrics_data.get(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY)
+        if raw_eff_weight is None:
+            return
+        matched_keys = [
+            key
+            for key in EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS
+            if metrics_data.get(key) is not None
+        ]
+        if not matched_keys:
+            metrics_data.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
+            return
+        if isinstance(raw_eff_weight, torch.Tensor):
+            effective_weight = raw_eff_weight.detach().to(dtype=torch.float32)
+            for key in matched_keys:
+                val = metrics_data[key]
+                tensor_val = (
+                    val.detach().to(device=effective_weight.device, dtype=torch.float32)
+                    if isinstance(val, torch.Tensor)
+                    else torch.as_tensor(
+                        val, device=effective_weight.device, dtype=torch.float32
+                    )
+                )
+                metrics_data[key] = torch.where(
+                    effective_weight > 0.0,
+                    tensor_val * effective_weight,
+                    effective_weight.new_zeros(()),
+                )
+            metrics_data[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = effective_weight
+        else:
+            effective_weight_f = float(raw_eff_weight)
+            for key in matched_keys:
+                val = metrics_data[key]
+                val_f = (
+                    float(val.detach().item())
+                    if isinstance(val, torch.Tensor)
+                    else float(val)
+                )
+                metrics_data[key] = (
+                    val_f * effective_weight_f if effective_weight_f > 0.0 else 0.0
+                )
+            metrics_data[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = effective_weight_f
+        return
+
     matched_keys = [
         key for key in TOKEN_WEIGHTED_METRIC_KEYS if metrics_data.get(key) is not None
     ]
@@ -775,20 +826,26 @@ def pop_token_weighted_metrics(
     metrics: dict[str, object],
 ) -> dict[str, torch.Tensor]:
     """Pop token-weighted metric sums and weight totals from microbatch lists."""
-    if TOKEN_METRIC_WEIGHT_KEY not in metrics:
-        metrics.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY, None)
+    has_token_weight = TOKEN_METRIC_WEIGHT_KEY in metrics
+    has_eff_weight = EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in metrics
+    if not has_token_weight and not has_eff_weight:
         return {}
-    stats = {
-        TOKEN_METRIC_WEIGHT_KEY: _sum_metric_values(
+    stats: dict[str, torch.Tensor] = {}
+    if has_token_weight:
+        stats[TOKEN_METRIC_WEIGHT_KEY] = _sum_metric_values(
             metrics.pop(TOKEN_METRIC_WEIGHT_KEY)
         )
-    }
-    if EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY in metrics:
+    if has_eff_weight:
         stats[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = _sum_metric_values(
             metrics.pop(EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY)
         )
+    weighted_keys = (
+        TOKEN_WEIGHTED_METRIC_KEYS
+        if has_token_weight
+        else EFFECTIVE_TOKEN_WEIGHTED_METRIC_KEYS
+    )
     for key in list(metrics.keys()):
-        if key in TOKEN_WEIGHTED_METRIC_KEYS:
+        if key in weighted_keys:
             stats[key] = _sum_metric_values(metrics.pop(key))
     return stats
 

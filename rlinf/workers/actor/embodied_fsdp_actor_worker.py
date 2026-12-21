@@ -49,12 +49,15 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     CRITIC_EXPLAINED_VARIANCE_KEY,
     append_to_dict,
+    attach_token_weighted_metrics,
     compute_critic_explained_variance_from_stats,
     compute_group_success_metrics,
     compute_rollout_metric_stats,
+    finalize_token_weighted_metrics,
     format_rollout_metrics,
     merge_rollout_metric_stats,
     pop_critic_explained_variance_stats,
+    pop_token_weighted_metrics,
 )
 from rlinf.utils.nested_dict_process import (
     cat_list_of_dict_tensor,
@@ -1125,6 +1128,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         self.lr_scheduler.step()
         clear_memory()
         explained_variance_stats = pop_critic_explained_variance_stats(metrics)
+        token_weighted_metrics = pop_token_weighted_metrics(metrics)
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
@@ -1133,6 +1137,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             mean_metric_dict.update(
                 self._kl_controller.reduce_round_metrics(all_reduce_dict)
             )
+        if token_weighted_metrics:
+            reduced_weighted = all_reduce_dict(
+                token_weighted_metrics, op=torch.distributed.ReduceOp.SUM
+            )
+            mean_metric_dict.update(finalize_token_weighted_metrics(reduced_weighted))
         if explained_variance_stats:
             reduced_stats = all_reduce_dict(
                 explained_variance_stats, op=torch.distributed.ReduceOp.SUM
@@ -1360,6 +1369,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.grad_scaler.scale(loss).backward()
 
         metrics_data["actor/total_loss"] = loss.detach().item()
+        attach_token_weighted_metrics(metrics_data)
         append_to_dict(metrics, metrics_data)
 
     def set_global_step(self, global_step: int) -> None:
