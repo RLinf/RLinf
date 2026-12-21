@@ -9916,12 +9916,11 @@ class TestMultimodalChatAndSegmentFolding:
         cfg = OmegaConf.create(
             {
                 "algorithm": {"recompute_logprobs": False},
-                "data": {"image_processor_device": "cuda:1"},
-                "actor": {"model": {"precision": 16}},
+                "data": {"image_processor_device": "cuda:1", "pixel_dtype": 16},
                 "session_server": {"merge_continuous_turns": "auto"},
             }
         )
-        # Integer precision (16) resolves to torch.float16 rather than CUDA device ordinal.
+        # Integer data.pixel_dtype (16) resolves to torch.float16 rather than CUDA device ordinal.
         actor_cache: dict[Any, Any] = {}
         for gid in (20, 21):
             in_ch = _StubCh(
@@ -9970,6 +9969,39 @@ class TestMultimodalChatAndSegmentFolding:
         res_fallback = receive_rollout_result(in_ch, [pl_ch], cfg)
         assert res_fallback.multi_modal_inputs is not None
         assert any(call is cfg for call in load_calls)
+
+        # Leaving data.pixel_dtype unset preserves the processor default dtype
+        # rather than reading actor.model.precision or rollout.model.precision.
+        cfg_no_pixel_dtype = OmegaConf.create(
+            {
+                "algorithm": {"recompute_logprobs": False},
+                "actor": {"model": {"precision": "bf16"}},
+                "rollout": {"model": {"precision": "fp16"}},
+                "session_server": {"merge_continuous_turns": "auto"},
+            }
+        )
+        in_ch = _StubCh(
+            [
+                GroupDelivery(
+                    group_id=23,
+                    task_name="vlm",
+                    payload_ref=PayloadRef(locator="channel://Payload", key=23),
+                )
+            ]
+        )
+        pl_ch = _StubCh({23: _make_group_payload(23)})
+        pl_ch.name = "Payload"
+        res_default_dtype = receive_rollout_result(
+            in_ch,
+            [pl_ch],
+            cfg_no_pixel_dtype,
+            processor_factory=lambda: proc,
+        )
+        assert res_default_dtype.multi_modal_inputs is not None
+        assert (
+            res_default_dtype.multi_modal_inputs[0]["pixel_values"].dtype
+            == torch.float32
+        )
 
     def test_hub_cache_pixel_policy_and_generated_visual_token_voids_multimodal_group(
         self, tmp_path, monkeypatch
@@ -10776,9 +10808,18 @@ class TestMultimodalChatAndSegmentFolding:
             expand_segment_multimodal_inputs,
         )
 
-        # 1. Default LRU cache size matches process_single_image (1024).
+        # 1. Single source of truth for LRU cache defaults: process_single_image
+        #    owns cache_max_items=1024, expand_segment_multimodal_inputs delegates
+        #    without re-declaring hardcoded limits.
+        assert (
+            inspect.signature(process_single_image)
+            .parameters["cache_max_items"]
+            .default
+            == 1024
+        )
         sig = inspect.signature(expand_segment_multimodal_inputs)
-        assert sig.parameters["cache_max_items"].default == 1024
+        assert sig.parameters["cache_max_items"].default is None
+        assert sig.parameters["cache_max_bytes"].default is None
 
         # 2. Non-Qwen image processor without image_grid_thw raises NotImplementedError.
         img_png = self._make_png(64, 64, (11, 22, 33))
@@ -11339,3 +11380,218 @@ class TestMultimodalChatAndSegmentFolding:
                 assert torch.equal(mm_d["mm_token_type_ids"], mm_l["mm_token_type_ids"])
                 assert torch.equal(mm_d["pixel_values"], mm_l["pixel_values"])
             assert res_delta.num_sequence == (3 if merge else 4)
+
+    def test_text_only_qwen_vocab_none_image_url_lazy_bias_and_cache_bytes(
+        self, tmp_path, monkeypatch
+    ):
+        from rlinf.agents.tokenization.agentic_tokenizer import AgenticTokenizer
+        from rlinf.config import validate_session_server_cfg
+        from rlinf.utils.multimodal import process_single_image
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCompletions,
+        )
+
+        # 1. Text-only Qwen checkpoint whose vocab contains <|image_pad|> etc.
+        #    (just like Qwen2.5-Coder-1.5B) must NOT false-positive as a VLM
+        #    in either ChatCompletions or lazy _get_text_tokenizer().
+        class _TextOnlyQwenVocabTokenizer:
+            unk_token_id = 0
+            eos_token_id = 2
+
+            def __init__(self) -> None:
+                self._vocab = {
+                    "<|vision_start|>": 151652,
+                    "<|vision_end|>": 151653,
+                    "<|image_pad|>": 151655,
+                    "<|video_pad|>": 151656,
+                }
+
+            def get_vocab(self):
+                return dict(self._vocab)
+
+            def convert_tokens_to_ids(self, tok):
+                return self._vocab.get(tok, self.unk_token_id)
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                del add_special_tokens
+                return [ord(ch) for ch in text]
+
+            def apply_chat_template(self, messages, **_kwargs):
+                for m in messages:
+                    if isinstance(m.get("content"), list):
+                        raise TypeError("text-only template rejects list content")
+                return [1, 2, 3]
+
+        qwen_text_dir = tmp_path / "qwen_text_only"
+        qwen_text_dir.mkdir()
+        (qwen_text_dir / "config.json").write_text(
+            json.dumps({"model_type": "qwen2"}), encoding="utf-8"
+        )
+        qwen_text_tok = _TextOnlyQwenVocabTokenizer()
+        monkeypatch.setattr(
+            "rlinf.models.tokenization.hf.hf_tokenizer",
+            lambda *_a, **_kw: qwen_text_tok,
+        )
+
+        class _EmitVisualIdBackend:
+            async def async_post(self, path, body, headers=None, timeout_s=None):
+                del path, body, headers, timeout_s
+                out = [151655, 2]
+                return {
+                    "output_ids": out,
+                    "text": "ok",
+                    "meta_info": {
+                        "finish_reason": {"type": "stop", "matched": 2},
+                        "weight_version": 1,
+                        "output_token_logprobs": [[-0.1, t] for t in out],
+                        "cached_tokens": 0,
+                    },
+                }
+
+        # With ChatCompletions initialized (agentic_tokenizer set):
+        reports_chat: list[Any] = []
+        entry_chat, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_EmitVisualIdBackend(),
+            model={"model_path": str(qwen_text_dir)},
+            agentic_tokenizer="default",
+            reports=reports_chat,
+        )
+        assert entry_chat._visual_placeholder_ids == frozenset()
+        assert entry_chat._image_placeholder_id is None
+
+        # Without ChatCompletions (lazy _get_text_tokenizer):
+        entry_lazy, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_EmitVisualIdBackend(),
+            model={"model_path": str(qwen_text_dir)},
+        )
+        assert entry_lazy._get_text_tokenizer() is qwen_text_tok
+        assert entry_lazy._visual_placeholder_ids == frozenset()
+        assert entry_lazy._image_placeholder_id is None
+
+        async def _run_text_only() -> None:
+            sid = (
+                await entry_chat.create_session(
+                    {"group_id": 95, "traj_index": 0, "group_size": 1, "task_name": "t"}
+                )
+            ).content["session_id"]
+            resp = await entry_chat.generate(sid, {"input_ids": [1, 2, 3]})
+            assert resp.status_code == 200
+            assert not reports_chat
+
+        asyncio.run(_run_text_only())
+
+        # 2. Text content parts carrying explicit null image_url / image keys
+        #    (OpenAI unified schema without exclude_none=True) are accepted.
+        chat, proc = self._make_vision_chat()
+        rendered_null_keys = chat.render(
+            None,
+            [],
+            [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "hello", "image_url": None},
+                        {"type": "text", "text": " world", "image": None},
+                    ],
+                }
+            ],
+            tools=None,
+        )
+        assert rendered_null_keys.image_hashes is None
+        assert rendered_null_keys.image_bytes is None
+
+        # 3. Lazy _get_text_tokenizer() on a VLM refreshes _visual_logit_bias
+        #    when suppress_visual_special_tokens=True.
+        vlm_tok = proc.tokenizer
+        vlm_tok.image_token_id = 11
+        monkeypatch.setattr(
+            "rlinf.models.tokenization.hf.hf_tokenizer",
+            lambda *_a, **_kw: vlm_tok,
+        )
+        entry_vlm_lazy, _ = TestMultimodalSessionServer._make_entry(
+            router_client=_EmitVisualIdBackend(),
+            model={"model_path": str(qwen_text_dir)},
+            suppress_visual_special_tokens=True,
+        )
+        assert entry_vlm_lazy._visual_logit_bias == {}
+        assert entry_vlm_lazy._get_text_tokenizer() is vlm_tok
+        assert 11 in entry_vlm_lazy._visual_placeholder_ids
+        assert entry_vlm_lazy._visual_logit_bias.get("11") == -100.0
+
+        # 4. Config validation: verify_assembly + suppress_visual_special_tokens
+        #    rejected; max_image_cache_bytes validated (0, positive, None ok).
+        with pytest.raises(ValueError, match="verify_assembly"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "session_server": {
+                            "enable": True,
+                            "verify_assembly": True,
+                            "suppress_visual_special_tokens": True,
+                        }
+                    }
+                )
+            )
+        cfg_default = validate_session_server_cfg(
+            OmegaConf.create({"session_server": {"enable": False}})
+        )
+        assert cfg_default.session_server.max_image_cache_bytes == 2 * 1024**3
+        assert (
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {"session_server": {"enable": False, "max_image_cache_bytes": 0}}
+                )
+            ).session_server.max_image_cache_bytes
+            == 0
+        )
+        assert (
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {
+                        "session_server": {
+                            "enable": False,
+                            "max_image_cache_bytes": None,
+                        }
+                    }
+                )
+            ).session_server.max_image_cache_bytes
+            is None
+        )
+        with pytest.raises(ValueError, match="max_image_cache_bytes"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {"session_server": {"enable": True, "max_image_cache_bytes": -1}}
+                )
+            )
+
+        # 5. process_single_image enforces cache_max_bytes LRU eviction.
+        img_a = self._make_png(64, 64, (1, 0, 0))
+        img_b = self._make_png(64, 64, (0, 1, 0))
+        img_big = self._make_png(128, 128, (0, 0, 1))
+        cache: dict[Any, Any] = {}
+        p_a, g_a, _ = process_single_image(img_a, proc, cache=cache)
+        one_entry_bytes = p_a.nbytes + g_a.nbytes
+        cache.clear()
+
+        # Cap at 1 entry's bytes: inserting B evicts A; oversized big image does
+        # not flush B; cap=0 disables caching altogether.
+        process_single_image(img_a, proc, cache=cache, cache_max_bytes=one_entry_bytes)
+        assert len(cache) == 1
+        process_single_image(img_b, proc, cache=cache, cache_max_bytes=one_entry_bytes)
+        assert len(cache) == 1
+        key_b = next(iter(cache))
+        process_single_image(
+            img_big, proc, cache=cache, cache_max_bytes=one_entry_bytes
+        )
+        assert list(cache) == [key_b]
+
+        empty_cache: dict[Any, Any] = {}
+        process_single_image(img_a, proc, cache=empty_cache, cache_max_bytes=0)
+        assert empty_cache == {}
+        assert AgenticTokenizer(qwen_text_tok).tokenizer is qwen_text_tok
+        assert (
+            ChatCompletions(
+                AgenticTokenizer(qwen_text_tok), "qwen"
+            ).image_placeholder_id
+            is None
+        )

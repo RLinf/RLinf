@@ -4339,6 +4339,16 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 8 * 1024**3,
                 path="session_server",
             )
+        default_image_cache_bytes = 2 * 1024**3
+        if "max_image_cache_bytes" not in session_cfg:
+            session_cfg.max_image_cache_bytes = default_image_cache_bytes
+        elif session_cfg.max_image_cache_bytes is not None:
+            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_image_cache_bytes",
+                default_image_cache_bytes,
+                path="session_server",
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -4431,6 +4441,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
+        cfg.session_server.max_image_cache_bytes is not None
+        and cfg.session_server.max_image_cache_bytes < 0
+    ):
+        raise ValueError(
+            "session_server.max_image_cache_bytes must be a non-negative int "
+            f"or None, found {cfg.session_server.max_image_cache_bytes!r}."
+        )
+    if (
+        cfg.session_server.verify_assembly
+        and cfg.session_server.suppress_visual_special_tokens
+    ):
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True: visual token "
+            "suppression injects logit_bias into forwarded sampling_params."
         )
     if (
         cfg.session_server.max_concurrent_requests is not None

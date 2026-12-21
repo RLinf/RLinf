@@ -148,6 +148,7 @@ def assemble_group_payload(
     pixel_dtype: Any = None,
     image_processor_device: Optional[str] = None,
     image_cache: Any = None,
+    image_cache_max_bytes: Optional[int] = None,
 ) -> DynamicRolloutResult:
     """Assemble one group's parts into a `DynamicRolloutResult`.
 
@@ -179,6 +180,8 @@ def assemble_group_payload(
         image_processor_device: Device for image preprocessing during replay.
             Leave unset to keep the processor default.
         image_cache: Optional CPU LRU cache for image preprocessing.
+        image_cache_max_bytes: Byte cap for ``image_cache`` (``0`` disables
+            caching, ``None`` removes the byte cap).
 
     Returns:
         The assembled result, without group identity — the caller sets it
@@ -389,6 +392,7 @@ def assemble_group_payload(
                         pixel_dtype=pixel_dtype,
                         image_processor_device=image_processor_device,
                         image_cache=image_cache,
+                        cache_max_bytes=image_cache_max_bytes,
                         segment_image_hashes=full_hashes,
                         last_prompt_len=turn_prompt_len,
                     )
@@ -593,6 +597,7 @@ def assemble_group_payload(
                     pixel_dtype=pixel_dtype,
                     image_processor_device=image_processor_device,
                     image_cache=image_cache,
+                    cache_max_bytes=image_cache_max_bytes,
                     segment_image_hashes=seg_hashes,
                     last_prompt_len=cur_last_prompt_len,
                 )
@@ -793,19 +798,15 @@ def receive_rollout_result(
     )
     if pixel_dtype is None:
         pixel_dtype = OmegaConf.select(cfg, "data.pixel_dtype", default=None)
-    if _payload_has_images(payload):
-        if processor is None and processor_factory is None:
-            from rlinf.utils.multimodal import load_multimodal_processor
+    if _payload_has_images(payload) and processor is None and processor_factory is None:
+        from rlinf.utils.multimodal import load_multimodal_processor
 
-            processor = load_multimodal_processor(cfg)
-        if pixel_dtype is None:
-            pixel_dtype = OmegaConf.select(cfg, "actor.model.precision", default=None)
-            if pixel_dtype is None:
-                pixel_dtype = OmegaConf.select(
-                    cfg, "rollout.model.precision", default=None
-                )
+        processor = load_multimodal_processor(cfg)
     merge_setting = OmegaConf.select(
         cfg, "session_server.merge_continuous_turns", default="auto"
+    )
+    image_cache_max_bytes = OmegaConf.select(
+        cfg, "session_server.max_image_cache_bytes", default=None
     )
     assembled = assemble_group_payload(
         payload,
@@ -817,6 +818,7 @@ def receive_rollout_result(
         pixel_dtype=pixel_dtype,
         image_processor_device=OmegaConf.select(cfg, "data.image_processor_device"),
         image_cache=image_cache,
+        image_cache_max_bytes=image_cache_max_bytes,
     )
     assembled.group_id = result.group_id
     assembled.task_name = result.task_name

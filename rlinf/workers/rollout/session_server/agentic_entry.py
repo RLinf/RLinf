@@ -51,6 +51,7 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
+    probe_visual_template,
 )
 from rlinf.workers.rollout.session_server.media_store import (
     DEFAULT_MAX_MEDIA_STORE_BYTES,
@@ -348,6 +349,7 @@ class AgenticEntry:
             build_image_token_estimator(str(model_path)) if model_path else None
         )
         self._image_token_count_cache: dict[str, int] = {}
+        self._image_token_count_cache_limit = 4096
         self._image_token_count_lock = threading.Lock()
         self._text_tokenizer: Any = None
         self._text_tokenizer_lock = threading.Lock()
@@ -377,13 +379,8 @@ class AgenticEntry:
 
         self._chat_entry: Optional[ChatCompletions] = self._build_chat_entry()
         if self._chat_entry is not None:
-            from rlinf.utils.multimodal import get_visual_special_token_ids
-
             self._text_tokenizer = self._chat_entry._tokenizer.tokenizer
-            self._visual_placeholder_ids |= (
-                frozenset(get_visual_special_token_ids(self._text_tokenizer))
-                | self._chat_entry.visual_special_token_ids
-            )
+            self._visual_placeholder_ids |= self._chat_entry.visual_special_token_ids
             if (
                 self._image_placeholder_id is None
                 and self._chat_entry.image_placeholder_id is not None
@@ -419,19 +416,36 @@ class AgenticEntry:
                 else False
             )
             tokenizer = hf_tokenizer(model_path, trust_remote_code=trust_remote_code)
-            from rlinf.utils.multimodal import (
-                get_visual_special_token_ids,
-                resolve_image_token_id,
+            prev_visual_ids = self._visual_placeholder_ids
+            _, _, probed_image_id, _, probed_visual_ids = probe_visual_template(
+                tokenizer, chat_template_kwargs=self._chat_template_kwargs
             )
+            discovered_visual: set[int] = set(_visual_placeholder_ids(str(model_path)))
+            discovered_visual.update(probed_visual_ids)
+            if self._image_placeholder_id is None and probed_image_id is not None:
+                self._image_placeholder_id = probed_image_id
+            if (
+                self._visual_placeholder_ids
+                or discovered_visual
+                or self._image_token_estimator is not None
+            ):
+                from rlinf.utils.multimodal import (
+                    get_visual_special_token_ids,
+                    resolve_image_token_id,
+                )
 
-            self._visual_placeholder_ids |= frozenset(
-                get_visual_special_token_ids(tokenizer)
-            )
-            if self._image_placeholder_id is None:
-                try:
-                    self._image_placeholder_id = resolve_image_token_id(tokenizer)
-                except ValueError:
-                    pass
+                discovered_visual.update(get_visual_special_token_ids(tokenizer))
+                if self._image_placeholder_id is None:
+                    try:
+                        self._image_placeholder_id = resolve_image_token_id(tokenizer)
+                    except ValueError:
+                        pass
+            if discovered_visual:
+                self._visual_placeholder_ids = self._visual_placeholder_ids | frozenset(
+                    discovered_visual
+                )
+            if self._visual_placeholder_ids != prev_visual_ids:
+                self._setup_visual_logit_bias()
             self._text_tokenizer = tokenizer
             return tokenizer
 
@@ -1579,7 +1593,10 @@ class AgenticEntry:
                     raise ValueError(f"invalid image payload: {exc}") from exc
                 with self._image_token_count_lock:
                     self._image_token_count_cache.pop(img_hash, None)
-                    while len(self._image_token_count_cache) >= 4096:
+                    while (
+                        len(self._image_token_count_cache)
+                        >= self._image_token_count_cache_limit
+                    ):
                         self._image_token_count_cache.pop(
                             next(iter(self._image_token_count_cache))
                         )

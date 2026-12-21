@@ -291,12 +291,15 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``max_media_store_bytes``
         - 8 GiB
         - 内容寻址 ``/media/<sha256>`` 图像缓存的内存上限（正整数，单位字节；设为 ``null`` 不限制）。新增图像超出上限时返回 HTTP 503。
+      * - ``max_image_cache_bytes``
+        - 2 GiB
+        - 每个 Actor 进程读侧多模态图像预处理 CPU LRU 缓存的字节上限（设为 ``0`` 禁用缓存，设为 ``null`` 不限制字节数）。可配置 ``data.pixel_dtype``\ （如 ``bf16`` 或 ``fp16``）将缓存与传输中的像素张量体积减半。
       * - ``merge_continuous_turns``
         - ``"auto"``
         - 将连续扩展前缀的多轮对话合并为一条训练序列：``"auto"`` 仅合并多模态轨迹，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。
       * - ``suppress_visual_special_tokens``
         - ``False``
-        - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 不兼容）。
+        - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。
 
    ``rollout.router``\ （与 :doc:`SGLang 服务与路由 <sglang_server>` 中的 ``router_server_args`` 相互独立）：
 

@@ -34,7 +34,8 @@ def expand_segment_multimodal_inputs(
     pixel_dtype: Any = None,
     image_processor_device: Optional[str] = None,
     image_cache: Optional[MutableMapping] = None,
-    cache_max_items: int = 1024,
+    cache_max_items: Optional[int] = None,
+    cache_max_bytes: Optional[int] = None,
     segment_image_hashes: Optional[list[str]] = None,
     last_prompt_len: Optional[int] = None,
 ) -> tuple[
@@ -62,7 +63,10 @@ def expand_segment_multimodal_inputs(
             ``pixel_values``.
         image_processor_device: Device forwarded to the image processor.
         image_cache: Optional CPU LRU cache passed to :func:`process_single_image`.
-        cache_max_items: Maximum entries retained in ``image_cache``.
+        cache_max_items: Optional override for :func:`process_single_image`'s
+            item limit (``None`` keeps its default).
+        cache_max_bytes: Maximum total tensor bytes retained in ``image_cache``
+            (``0`` disables caching; ``None`` imposes no byte cap).
         segment_image_hashes: Optional full ordered image SHA-256 digests for
             the segment when ``last_part`` stores delta ``image_hashes``.
             Defaults to ``last_part.image_hashes``.
@@ -144,13 +148,18 @@ def expand_segment_multimodal_inputs(
                 f"{img_hash!r} (traj {last_part.traj_index}, turn "
                 f"{last_part.turn_index}, image {index})."
             )
+        cache_kwargs: dict[str, Any] = {}
+        if cache_max_items is not None:
+            cache_kwargs["cache_max_items"] = cache_max_items
+        if cache_max_bytes is not None:
+            cache_kwargs["cache_max_bytes"] = cache_max_bytes
         pixels, grid_thw, num_tokens = process_single_image(
             blob,
             processor,
             dtype=resolved_dtype,
             device=image_processor_device,
             cache=image_cache,
-            cache_max_items=cache_max_items,
+            **cache_kwargs,
         )
         if num_tokens <= 0:
             raise ValueError(

@@ -393,10 +393,15 @@ def process_single_image(
         tuple[torch.Tensor, torch.Tensor, int],
     ]
     | None = None,
-    cache_max_items: int = 1024,
+    cache_max_items: int | None = 1024,
+    cache_max_bytes: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Preprocess one raw image into ``(pixel_values, image_grid_thw, num_tokens)``."""
-    use_cache = cache is not None and cache_max_items > 0
+    use_cache = (
+        cache is not None
+        and (cache_max_items is None or cache_max_items > 0)
+        and (cache_max_bytes is None or cache_max_bytes > 0)
+    )
     cache_key = (
         (hashlib.sha256(image_bytes).hexdigest(), dtype, device)
         if use_cache
@@ -461,12 +466,24 @@ def process_single_image(
         num_tokens,
     )
     if use_cache:
-        if cache_key in cache:
+        entry_bytes = result[0].nbytes + result[1].nbytes
+        if cache_max_bytes is None or entry_bytes <= cache_max_bytes:
             cache.pop(cache_key, None)
-            cache[cache_key] = result
-        else:
-            while len(cache) >= cache_max_items and cache:
-                cache.pop(next(iter(cache)), None)
+            cached_bytes = (
+                sum(p.nbytes + g.nbytes for p, g, _ in cache.values())
+                if cache_max_bytes is not None
+                else 0
+            )
+            while cache and (
+                (cache_max_items is not None and len(cache) >= cache_max_items)
+                or (
+                    cache_max_bytes is not None
+                    and cached_bytes + entry_bytes > cache_max_bytes
+                )
+            ):
+                evicted = cache.pop(next(iter(cache)), None)
+                if evicted is not None and cache_max_bytes is not None:
+                    cached_bytes -= evicted[0].nbytes + evicted[1].nbytes
             cache[cache_key] = result
     return result
 
