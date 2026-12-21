@@ -1,42 +1,42 @@
 新增 Env
 ========
 
-在 RLinf 中接入自定义 Python 任务、多进程 CPU 模拟器、原生批量 GPU 模拟器或外部 OpenEnv 服务，即可通过 ``EnvServer`` 和 ``EnvClient`` 在训练脚本与 Hydra 配置里直接驱动。仓库外的自定义 Env 无需 fork RLinf，可以直接注册或启动。
+本页介绍如何向 RLinf 接入自定义 Python 任务、多进程 CPU 模拟器、原生批量 GPU 模拟器或外部 OpenEnv 服务，使训练脚本与 Hydra 配置能够通过 ``EnvServer`` 和 ``EnvClient`` 统一驱动。RLinf 中所有环境都只需继承两个核心基类之一——单实例场景使用 ``Env``，批量场景使用 ``VectorEnv``——并且无需 Fork 仓库即可从独立项目中注册并启动。
 
 .. list-table::
    :header-rows: 1
-   :widths: 24 32 44
+   :widths: 26 32 42
 
-   * - Env 类型
-     - 基类或适配器
+   * - 环境类型
+     - 对应接口或工具
      - 适用场景
    * - 单实例任务
      - ``Env``
-     - Agent 任务、游戏或评测基准，1 个对象负责 1 条 episode
-   * - 多进程 CPU 模拟器
-     - ``BatchVectorEnv``
-     - 单场景 CPU 模拟器（如 MuJoCo、LIBERO、CALVIN），用 ``N`` 个子进程并行加速
+     - Agent 任务、Shell/代码评测或游戏，一个对象负责一条轨迹
+   * - 单场景 CPU 模拟器
+     - ``VectorEnv`` + ``BatchVectorEnv``
+     - MuJoCo、LIBERO、CALVIN 等单场景 CPU 引擎，需要扩展到 ``N`` 个并行子进程
    * - 原生批量模拟器
-     - ``VectorEnv``\ （或 ``gym.Env``\ ）
-     - GPU 物理引擎或原生支持一次步进 ``num_envs`` 路的模拟器
+     - ``VectorEnv``\ （或 ``gym.Env``）
+     - GPU 物理引擎等单次可批量步进 ``num_envs`` 个场景的模拟器
    * - 外部 OpenEnv 服务
-     - ``OpenEnvAdapter`` 与 ``openenv.yaml``
-     - 已经提供 OpenEnv HTTP 或 MCP 接口的独立服务
-   * - 真机硬件与任务
-     - 见 :doc:`new_robot` 与 :doc:`new_task`
-     - 接入新真机硬件，或在已支持真机上定义新任务
+     - ``OpenEnvAdapter`` + ``openenv.yaml``
+     - 遵循 OpenEnv 协议的已有 HTTP 或 MCP 服务
+   * - 真机机器人与任务
+     - 参见 :doc:`new_robot` 与 :doc:`new_task`
+     - 接入真实机器人硬件或在支持的机器人上新增任务
 
 .. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_dev_paths_zh.svg
    :align: center
    :width: 100%
-   :alt: 向 RLinf 接入 Env 的四条开发路径：单实例 Env、多进程 BatchVectorEnv、原生批量 VectorEnv 与外部 OpenEnvAdapter，统一接入 EnvRegistry 与 EnvServer
+   :alt: 新增 Env 的四条开发路径全部汇入统一的 EnvRegistry、EnvServer 与 EnvClient 运行时
 
-   向 RLinf 接入 Env 的四条路径，最终统一汇入同一套注册表与运行时。
+   新增 Env 的四条路径，最终统一接入同一套注册表与服务运行时。
 
 单实例 Env
 ----------
 
-如果一个 Python 对象对应一条独立 episode（如代码任务、交互式评测或轻量模拟器），从单实例 ``Env`` 起步。
+如果一个环境对象只推进一条轨迹（如 Agent、代码评测或轻量 Python 任务），从 ``Env`` 基类开始即可。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -49,28 +49,34 @@
      - 是否必需
      - 作用
    * - ``reset(*, seed, options)``
-     - 必需
-     - 重置 episode 状态并返回 ``(obs, info)``。
+     - 是
+     - 重置轨迹状态，返回 ``(obs, info)``。
    * - ``step(action)``
-     - 必需
-     - 推进单步并返回 ``(obs, reward, terminated, truncated, info)``。
+     - 是
+     - 执行一步交互，返回 ``(obs, reward, terminated, truncated, info)``。
+   * - ``__init__(sandbox: Sandbox)``
+     - 可选
+     - 需要沙箱执行不可信命令或读写工作区文件时声明 ``sandbox`` 参数。
    * - ``evaluate(sample)``
      - 可选
-     - 对当前 episode 打分，返回浮点数或 ``EvalResult``。
+     - 评测当前轨迹结果，返回浮点数或 ``EvalResult``。
+   * - ``get_state()`` / ``load_state()``
+     - 可选
+     - 保存与恢复环境状态，用于分支采样（``fork``）或子进程重启显存卸载。
    * - ``on_release()``
      - 可选
-     - 客户端释放复用实例时，清理本轮 episode 状态。
+     - 客户端释放复用实例时清理本轮状态。
    * - ``static_spec(cfg)``
      - 可选
-     - 返回静态元数据（如 schema），供客户端在首次 ``reset`` 前连接时读取。
+     - 返回静态元信息（如接口 schema），供客户端在首次 ``reset`` 前读取。
    * - 自定义公开方法
      - 可选
      - 所有公开的 ``def`` 或 ``async def`` 方法都会自动暴露在 ``EnvClient`` 上。
 
-实现示例
-~~~~~~~~
+常规 Python 环境
+~~~~~~~~~~~~~~~~
 
-继承 ``Env``，实现 ``reset`` 与 ``step``，并按需添加供客户端调用的公开方法（如 ``set_goal``）：
+继承 ``Env``，实现 ``reset`` 与 ``step``，并按需添加辅助方法（如 ``set_goal``）供客户端直接调用：
 
 .. code-block:: python
 
@@ -100,20 +106,71 @@
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-需要把每个托管实例放进独立子进程（如运行非线程安全的 C++ / OpenGL 引擎，或配置线程上限与 CPU 绑核）时，向 ``EnvServer`` 或 ``EnvClient.launch`` 传入 ``process=True`` 或 ``ProcessConfig``。
+由于该环境未声明 ``sandbox`` 参数，``EnvServer`` 默认在进程内直接运行它。若需要将每个实例放进独立子进程（应对线程不安全的 C++/OpenGL 引擎、限制 CPU 线程数或绑定核心），无需修改环境类，启动时挂载 ``ProcessSandbox`` 即可：
+
+.. code-block:: python
+
+   from rlinf.envs import EnvServer, ProcessSandbox
+
+   server = EnvServer(
+       GridGoalEnv,
+       num_envs=4,
+       sandbox=ProcessSandbox(num_threads=2),
+   )
+
+结合沙箱运行不可信代码（注入模式）
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-bench），在 ``__init__`` 中声明 ``sandbox: Sandbox``。``EnvServer`` 会为每个活跃实例启动隔离的工作区或容器沙箱（例如 ``LocalSandbox`` 或 ``ContainerSandbox``）并注入构造函数。评测逻辑与隐藏测试集保留在可信的服务端侧，沙箱内的命令无法访问或篡改它们：
+
+.. code-block:: python
+
+   from rlinf.envs import Env, EvalResult, Sandbox
+
+
+   class CodeCheckEnv(Env):
+       def __init__(self, sandbox: Sandbox) -> None:
+           self.sandbox = sandbox
+           self.expected = "42"
+
+       async def reset(self, *, seed=None, options=None):
+           await self.sandbox.reset()
+           self.expected = str((options or {}).get("expected", "42"))
+           return {"prompt": f"Write solve.py printing {self.expected}"}, {}
+
+       async def step(self, action: dict):
+           if "write_file" in action:
+               path, content = action["write_file"]
+               await self.sandbox.put_file(path, content.encode())
+               return {"written": path}, 0.0, False, False, {}
+           res = await self.sandbox.exec(action["command"], timeout_s=10.0)
+           return {"stdout": res.stdout, "exit_code": res.exit_code}, 0.0, False, res.timed_out, {}
+
+       async def evaluate(self, sample=None) -> EvalResult:
+           res = await self.sandbox.exec(["python3", "solve.py"], timeout_s=10.0)
+           passed = res.exit_code == 0 and res.stdout.strip() == self.expected
+           return EvalResult(reward=1.0 if passed else 0.0, success=passed)
+
+       def get_state(self) -> dict:
+           return {"expected": self.expected}
+
+       def load_state(self, state: dict) -> None:
+           self.expected = str(state["expected"])
+
+同时实现 ``get_state`` 与 ``load_state`` 后，客户端调用 ``client.fork(n)`` 时即可将写时复制的工作区克隆与 Python 侧状态一并分叉。内置的 ``ShellEnv``\ （注册名 ``"shell"``）正是按照这一模式实现的开箱即用命令环境。
 
 调用流程
 ~~~~~~~~
 
-1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 对外提供该类的公开方法。
-2. ``EnvClient`` 建立连接并独占 1 个环境实例（也可用 ``client[i]`` 直接按索引绑定）。
-3. 客户端上的 ``reset``、``step``、``evaluate`` 以及自定义公开方法会在绑定实例上执行并返回结果。
-4. 关闭客户端后，对应实例立即归还，供后续任务复用。
+1. ``EnvServer`` 托管 ``num_envs`` 个单实例环境，并通过 HTTP 暴露类上的公开方法。
+2. 服务端根据 ``__init__`` 是否声明 ``sandbox`` 参数，自动选择将整个实例托管进 ``ProcessSandbox``，或向实例注入隔离的工作区/容器沙箱。
+3. ``EnvClient`` 连接后独占一个实例（或用 ``client[i]`` 指定索引），直接调用 ``reset``、``step``、``evaluate`` 及自定义方法。
+4. 关闭客户端后会立即释放该实例以供后续轨迹复用（健康且可复用的沙箱会同步回收到预热池）。
 
-多进程并行 Env（BatchVectorEnv）
+多进程 CPU Env（BatchVectorEnv）
 --------------------------------
 
-底层模拟器一次只跑单个 CPU 场景时，用 ``BatchVectorEnv`` 在并行子进程中运行 ``N`` 份实例，并用本地共享内存 IPC 暴露为单个 ``VectorEnv``。每个子进程独占 OpenGL/EGL 主线程、绕开 Python GIL，并直接应用 ``ProcessConfig`` 的线程上限、绑核与进程重启卸载配置。
+``BatchVectorEnv`` 是继承自 ``VectorEnv`` 的公共工具类，通过本地共享内存 IPC 将单场景 CPU 模拟器扩展到 ``N`` 个并行子进程。每个子进程都拥有独立的主线程用于 OpenGL/EGL 渲染，不受 Python GIL 限制，并直接应用 ``ProcessConfig`` 调优参数。
 
 核心接口
 ~~~~~~~~
@@ -125,22 +182,22 @@
    * - 接口
      - 作用
    * - ``BatchVectorEnv(env_fns, ...)``
-     - 传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂函数列表；可通过 ``process=ProcessConfig(...)`` 调优子进程，传入 ``in_process=True`` 可单进程调试。
+     - 支持传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂列表；可配置 ``process=ProcessConfig(...)``\ （传入 ``in_process=True`` 便于单进程调试）。
    * - ``reset`` / ``step`` / ``chunk_step``
-     - 并行驱动全部或 ``env_ids`` 指定的子进程，自动堆叠同构 NumPy 数组、PyTorch 张量或嵌套字典。
+     - 并行调度全部或 ``env_ids`` 指定的子进程，自动堆叠同构的 NumPy 数组、PyTorch 张量或嵌套字典。
    * - ``vec[i].method(...)``
-     - 调用第 ``i`` 个子进程的任意公开方法，直接返回该子进程的原始结果。
+     - 单独调用第 ``i`` 个子进程的方法并直接返回其结果。
    * - ``vec.on(ids).method(...)``
-     - 仅在 ``ids`` 指定的子进程子集上按顺序执行调用。
+     - 按顺序仅在指定的子进程索引 ``ids`` 上调用方法。
    * - ``per_env(values)``
-     - 在 ``call(...)``、``on(ids)`` 或广播自定义方法时，把参数列表一对一分发给各子进程。
+     - 在 ``call(...)``、``on(ids)`` 或广播调用中，将参数列表按环境一一分发。
    * - ``offload()`` / ``onload()``
-     - 配置 ``offload="process_respawn"`` 后，用 ``get_state() -> bytes`` 保存状态并退出子进程释放内存，恢复时自动重启并调用 ``load_state(...)``。
+     - 开启 ``offload="process_respawn"`` 时，通过 ``get_state() -> bytes`` 保存各子进程状态后结束进程释放内存，恢复时再重新拉起并调用 ``load_state(...)``。
 
 实现示例
 ~~~~~~~~
 
-本地直接并行运行单实例 ``Env`` 时，把类或工厂列表传给 ``BatchVectorEnv`` 即可：
+在本地脚本中并行化单实例 ``Env`` 时，直接传给 ``BatchVectorEnv`` 即可：
 
 .. code-block:: python
 
@@ -156,7 +213,7 @@
        vec.on([1, 2]).set_goal(per_env([6, 7]))
        obs, rewards, terminated, truncated, info = vec.step([1, 2, 1, 3])
 
-如果要把单场景 CPU 模拟器接入 Hydra 训练配置，在 ``VectorEnv`` 子类内部组合 ``BatchVectorEnv`` 并传入 ``ProcessConfig.from_cfg(cfg)``，这样 YAML 里的 ``process:`` 参数会直接作用于子进程池：
+如果需要把单场景 CPU 模拟器接入 Hydra 训练配置，在标准 ``VectorEnv`` 子类中组合 ``BatchVectorEnv``，并透传 ``ProcessConfig.from_cfg(cfg)``，这样 YAML 里的 ``process`` 选项会自动生效：
 
 .. code-block:: python
 
@@ -185,15 +242,14 @@
 调用流程
 ~~~~~~~~
 
-1. ``BatchVectorEnv`` 拉起 ``N`` 个常驻子进程，在子进程内应用 ``ProcessConfig``\ （线程数、绑核、环境变量）并建立本地共享内存 IPC 连接。
-2. 向量化调用将动作并行分发给各子进程，收回结果后自动堆叠同构观测。
-3. 单实例与子集调用（``vec[i]`` 与 ``vec.on(ids)``\ ）只唤醒目标子进程，其余子进程保持空闲。
-4. 声明 ``manages_subprocesses=True``\ （见 `仓库内置模拟器注册`_）后，``EnvServer`` 直接在服务进程内持有该封装类，由 ``BatchVectorEnv`` 负责唯一一层子进程。
+1. ``EnvServer`` 将外层封装类视为普通 ``VectorEnv``，默认直接运行在服务端进程内。
+2. 在封装类内部，``BatchVectorEnv`` 启动 ``N`` 个常驻工作子进程，应用 ``ProcessConfig``\ （线程数、绑核与环境变量），并建立本地共享内存 IPC。
+3. 批量调用并行分发输入并汇总观测，子集调用（``vec[i]`` 与 ``vec.on(ids)``）只触达目标子进程。
 
 原生批量模拟器 Env
 ------------------
 
-底层模拟器原生支持一次推进 ``num_envs`` 个并行场景时（例如 ManiSkill、IsaacLab 等 GPU 物理引擎），直接实现批量接口。
+当模拟器本身就能在单次调用中推进 ``num_envs`` 个并行场景（例如 ManiSkill、IsaacLab 等 GPU 物理引擎）时，直接继承 ``VectorEnv``。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -206,33 +262,33 @@
      - 是否必需
      - 作用
    * - ``__init__(cfg, num_envs, ...)``
-     - 必需
-     - 接收 Hydra 配置、``num_envs``、``seed_offset``、``total_num_processes`` 与 ``worker_info``，按 ``cfg.seed + seed_offset`` 设置随机种子。
+     - 是
+     - 接收 Hydra 配置、``num_envs``、``seed_offset``、``total_num_processes`` 与 ``worker_info``，使用 ``cfg.seed + seed_offset`` 设置随机种子。
    * - ``reset(*, seed, options, env_ids)``
-     - 必需
-     - 重置全部或指定索引的场景，返回首维为 ``num_envs`` 的 ``(obs, info)``。
+     - 是
+     - 重置全部（或 ``env_ids`` 指定的）场景，返回首维为 ``num_envs`` 的 ``(obs, info)``。
    * - ``step(actions)``
-     - 必需
-     - 接收形状为 ``[num_envs, action_dim]`` 的动作，返回 ``(obs, reward, terminated, truncated, info)``。
+     - 是
+     - 执行形状为 ``[num_envs, action_dim]`` 的批量动作，返回 ``(obs, reward, terminated, truncated, info)``。
    * - ``num_envs`` 与 ``device``
-     - 必需
-     - 向 worker 声明并行数与张量所在设备。
+     - 是
+     - 声明并行场景数与张量所在设备，供 worker 批处理与 placement 调度使用。
    * - ``chunk_step(chunk_actions)``
      - 可选
-     - 供输出多步动作块的具身 policy 直接调用。
+     - 连续执行具身 policy 输出的多步动作块。
    * - ``prepare_actions(raw_chunk_actions, context)``
      - 可选
-     - 在 ``chunk_step`` 之前对 policy 动作块做缩放、夹爪二值化或坐标变换。
+     - 在 ``chunk_step`` 前对 policy 原始动作块做缩放、夹爪二值化或坐标变换。
    * - ``get_state()`` / ``load_state()``
      - 可选
-     - 模拟器与训练 worker 共享 GPU 时，用于显存状态卸载与恢复。
+     - 与训练 worker 共享 GPU 时序列化并恢复模拟器状态。
 
-已有的 ``gym.Env`` 模拟器封装只要满足上述接口并在注册时声明 ``mode=EnvMode.VECTOR``，同样可以直接接入。
+已有的 ``gym.Env`` 封装只要满足上述契约并以 ``mode=EnvMode.VECTOR`` 注册，同样可以直接接入。若模拟器需要独立的操作系统进程（如 IsaacLab 的 ``AppLauncher`` 或主线程渲染），环境类本身保持为普通 ``VectorEnv`` 即可，在注册或配置中指定 ``sandbox="process"`` 便由服务端托管，无需在模拟器里自建子进程。
 
 实现示例
 ~~~~~~~~
 
-下面用 ``VectorEnv`` 和 PyTorch 实现了一个可在 CPU 上直接运行的二维点位到达环境：
+下面是一个基于 ``VectorEnv`` 与 PyTorch 的 CPU 二维目标到达环境示例：
 
 .. code-block:: python
 
@@ -243,7 +299,7 @@
 
 
    class PointReachEnv(VectorEnv):
-       """运行在 CPU 上的批量二维点位到达环境。"""
+       """运行在 CPU 上的批量二维目标到达环境。"""
 
        def __init__(
            self,
@@ -297,9 +353,9 @@
 
 .. dropdown:: 可选：GPU 状态卸载（``get_state`` 与 ``load_state``）
 
-   GPU 模拟器需要与训练 worker 共享显存并开启 ``enable_offload: true`` 时，``EnvServer`` 会自动在可重启子进程中运行环境。卸载时子进程退出以彻底释放显存，服务进程保持运行。
+   GPU 模拟器与训练 worker 共享显存且开启 ``enable_offload: true`` 时，``EnvServer`` 会自动将环境托管到启用 ``offload="process_respawn"`` 的 ``ProcessSandbox`` 中。卸载时仅退出模拟器子进程释放显存，服务端本身保持在线。
 
-   在环境类上实现 ``get_state`` 和 ``load_state``\ （如果首次 ``reset`` 前就触发卸载，返回 ``None``）：
+   在环境类中实现 ``get_state`` 与 ``load_state`` 即可（首次 ``reset`` 前被调用时返回 ``None``）：
 
    .. code-block:: python
 
@@ -328,7 +384,7 @@
               self.elapsed_steps = state["elapsed_steps"].to(self.device)
               self._generator.set_state(state["rng_state"])
 
-如果模拟器需要在步进前转换 policy 动作块，在环境类上重写 ``prepare_actions(raw_chunk_actions, context)``；省略时直接接收原始 NumPy 数组：
+若需在步进前对 policy 动作块做适配，可覆写 ``prepare_actions(raw_chunk_actions, context)``；未覆写时直接接收原始 NumPy 数组：
 
 .. code-block:: python
 
@@ -348,39 +404,42 @@
 调用流程
 ~~~~~~~~
 
-1. RLinf 根据 ``env_type`` 解析注册的环境类，为每个流水线阶段创建一份批量实例（例如用 ``num_envs=[32, 32]`` 在同一 GPU 服务进程内托管两段各 32 路并行环境）并分配独立的 ``seed_offset``。
-2. Rollout 阶段，``EnvWorker`` 驱动环境重置与步进（动作块 policy 调用 ``chunk_step``\ ），服务端会在步进前直接调用环境的 ``prepare_actions``。
-3. 开启显存卸载后，RLinf 会在 rollout 与参数更新交替时调用 ``get_state`` 与 ``load_state``。
+1. RLinf 根据 ``env_type`` 解析注册的环境类，并为每个流水线阶段创建一个批量实例（例如 ``num_envs=[32, 32]`` 在同一 GPU 服务进程内托管两个 32 场景实例），分配互不重叠的 ``seed_offset``。
+2. 若配置了托管沙箱（如 ``ProcessSandbox``）或开启了 ``enable_offload: true``，``EnvServer`` 会透明地在独立子进程内托管每个批量实例。
+3. 采样期间，``EnvWorker`` 驱动 ``reset`` 与 ``step``\ （或动作块 policy 的 ``chunk_step``），并在步进前于服务端侧调用 ``prepare_actions``。
+4. 在采样与参数更新切换阶段，若启用显存卸载，RLinf 会自动调用 ``get_state`` 与 ``load_state``。
 
-注册与运行
-----------
+注册与运行环境
+--------------
 
-按使用方式选择最合适的接入层级：
+根据你的使用方式选择合适的接入层级：
 
 .. list-table::
    :header-rows: 1
-   :widths: 26 36 38
+   :widths: 28 36 36
 
-   * - 接入方式
-     - 配置方法
+   * - 使用方式
+     - 接入方法
      - 适用场景
-   * - 独立 Python 库调用
-     - 直接将类传入 ``EnvServer(MyEnv)``
-     - 快速验证或自定义评测脚本
-   * - 仓库外插件注册（无需 fork）
-     - ``@register_env`` 配合 ``RLINF_EXT_MODULE`` 或 ``rlinf.envs`` 入口点
-     - 在独立代码库中维护自己的 Env
-   * - 隔离目录安装
-     - 提供 ``manifest.yaml`` 并运行 ``rlinf env install``
-     - 依赖冲突，需要独立 ``--dir`` 虚拟环境
-   * - 仓库内置模拟器
-     - 在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中登记 ``EnvManifest``
+   * - 独立 Python 库
+     - 直接传入 ``EnvServer(MyEnv)``
+     - 原型验证与自定义评测脚本
+   * - 仓库外插件（无需 Fork）
+     - ``@register_env`` + ``RLINF_EXT_MODULE`` 或 ``rlinf.envs`` 入口点
+     - 环境代码维护在独立仓库中
+   * - 独立目录隔离安装
+     - 编写 ``manifest.yaml`` 并执行 ``rlinf env install``
+     - Python 依赖冲突，需安装到 ``--dir`` 隔离目录
+   * - 内置模拟器贡献
+     - 在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中添加 ``EnvManifest``
      - 向 RLinf 主仓库贡献新模拟器
 
 仓库外注册
 ~~~~~~~~~~
 
-用 ``@register_env`` 声明环境名称与模式：单实例任务用 ``EnvMode.SESSION``，批量模拟器（含 ``BatchVectorEnv`` 封装）用 ``EnvMode.VECTOR``。需要为每次任务会话隔离工作区时，再传入 ``sandbox`` 参数（见 :doc:`../guides/env_server`\ ）：
+用 ``@register_env`` 装饰环境类：单实例任务传 ``EnvMode.SESSION``，批量模拟器传 ``EnvMode.VECTOR``。
+
+需要指定默认托管或注入沙箱时，传入 ``sandbox="process"`` 或注入沙箱名（如 ``"nono"``，参见 :doc:`../guides/env_server`）：
 
 .. code-block:: python
 
@@ -391,15 +450,19 @@
    class GridGoalEnv(Env):
        ...
 
+   @register_env("code_check", mode=EnvMode.SESSION, sandbox="nono")
+   class CodeCheckEnv(Env):
+       ...
+
    @register_env("point_reach", mode=EnvMode.VECTOR)
    class PointReachEnv(VectorEnv):
        ...
 
-Ray worker 运行在独立进程中，用以下任意一种方式让各进程发现你的环境：
+由于 Ray worker 运行在独立进程中，请任选以下方式之一让 worker 发现你的环境：
 
-- 设置环境变量 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，并在模块中定义 ``register()`` 函数。
-- 在包的 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]`` 入口点。
-- 在项目目录中编写 ``manifest.yaml``，再运行 ``rlinf env install ./my_env --dir ./.rlinf`` 安装：
+- 导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，指向包含 ``register()`` 函数的模块。
+- 在项目的 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]``。
+- 在项目目录中添加 ``manifest.yaml``，并用 ``rlinf env install ./my_env --dir ./.rlinf`` 安装到隔离环境：
 
   .. code-block:: yaml
 
@@ -410,10 +473,10 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
        - "numpy>=1.26"
      verify_import: "my_pkg.grid_env"
 
-仓库内置模拟器注册
-~~~~~~~~~~~~~~~~~~
+内置模拟器注册
+~~~~~~~~~~~~~~
 
-向 RLinf 仓库内新增模拟器时，将代码放在 ``rlinf/envs/sim/<name>/`` 下，并在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中添加导入方法与 ``EnvManifest`` 条目。用 ``LazyEnvLoader`` 包装延迟导入，只在选中该环境时加载可选依赖：
+对于位于 ``rlinf/envs/sim/<name>/`` 下的内置模拟器，在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中添加延迟加载方法与清单条目，并用 ``LazyEnvLoader`` 包裹导入逻辑。模拟器默认需要独立子进程（如 IsaacLab）时再传入 ``sandbox="process"``：
 
 .. code-block:: python
 
@@ -425,18 +488,16 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
 
            return PointReachEnv
 
-   # 在 BuiltinEnvCatalog.build_manifests() 中登记
+   # 位于 BuiltinEnvCatalog.build_manifests() 内
    "point_reach": EnvManifest.embodied(
        "point_reach",
        loader=LazyEnvLoader(cls.load_point_reach),
    ),
 
-内部封装了 ``BatchVectorEnv`` 或自行管理子进程的内置模拟器，在 ``EnvManifest.embodied(...)`` 中传入 ``manages_subprocesses=True``，让 ``EnvServer`` 直接透传 ``process`` 配置而不二次嵌套子进程。
-
 配置与启动
 ~~~~~~~~~~
 
-编写静态 Hydra 环境配置文件（例如 ``examples/embodiment/config/env/point_reach.yaml``），再在训练配置或命令行中引用：
+编写静态 Hydra 环境配置文件（如 ``examples/embodiment/config/env/point_reach.yaml``），并在训练配置或命令行中选用：
 
 .. code-block:: yaml
 
@@ -452,12 +513,12 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-随后运行 ``rlinf train <your_config.yaml>`` 启动训练，或用 ``rlinf env serve`` 拉起常驻环境服务（隔离目录安装与集群常驻部署见 :doc:`../guides/env_server`\ ）。
+随后使用 ``rlinf train <your_config.yaml>`` 启动训练，或用 ``rlinf env serve`` 拉起常驻环境服务（隔离目录安装、沙箱配置与集群部署参见 :doc:`../guides/env_server`）。
 
-连接外部 OpenEnv 服务
----------------------
+接入 OpenEnv 服务
+-----------------
 
-如果目标环境已经作为外部 OpenEnv HTTP 服务运行（含 MCP 工具接口），可以直接用 ``OpenEnvAdapter`` 连接，或把包含 ``openenv.yaml`` 的目录交给 ``rlinf env install`` 安装（见 :doc:`../guides/env_server`\ ）：
+若外部服务已实现 OpenEnv HTTP 协议或 MCP 工具接口，可在 Python 中直接通过 ``OpenEnvAdapter`` 连接，或把包含 ``openenv.yaml`` 的目录交给 ``rlinf env install`` 管理（参见 :doc:`../guides/env_server`）：
 
 .. code-block:: python
 
@@ -478,13 +539,13 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
 本地 CPU 验证
 -------------
 
-启动完整 Ray 任务前，先在本地 CPU 上跑通接口检查：
+提交 Ray 任务前，建议先在本地 CPU 上验证环境接口：
 
 .. tab-set::
 
    .. tab-item:: 单实例 Env
 
-      无需 GPU、PyTorch 或 Ray，直接验证服务启动、公开方法转发与状态分叉：
+      无需 GPU、PyTorch 或 Ray，直接验证服务拉起、自定义方法转发与轨迹分叉：
 
       .. code-block:: bash
 
@@ -518,9 +579,51 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
          asyncio.run(main())
          '
 
+   .. tab-item:: 注入沙箱 Env
+
+      无需 GPU、PyTorch 或 Ray，验证 ``Env(sandbox=...)`` 的隔离文件写入、命令执行、评测与工作区分叉：
+
+      .. code-block:: bash
+
+         python3 -c '
+         import asyncio
+         from rlinf.envs import Env, EnvServer, EvalResult, LocalSandbox, Sandbox
+
+         class CodeCheckEnv(Env):
+             def __init__(self, sandbox: Sandbox):
+                 self.sandbox = sandbox
+                 self.expected = "42"
+             async def reset(self, *, seed=None, options=None):
+                 await self.sandbox.reset()
+                 self.expected = str((options or {}).get("expected", "42"))
+                 return {"expected": self.expected}, {}
+             async def step(self, action):
+                 await self.sandbox.put_file("solve.py", action.encode())
+                 return {"written": True}, 0.0, False, False, {}
+             async def evaluate(self, sample=None):
+                 res = await self.sandbox.exec(["python3", "solve.py"])
+                 ok = res.exit_code == 0 and res.stdout.strip() == self.expected
+                 return EvalResult(reward=float(ok), success=ok)
+             def get_state(self): return {"expected": self.expected}
+             def load_state(self, state): self.expected = state["expected"]
+
+         async def main():
+             async with EnvServer(CodeCheckEnv, num_envs=2, sandbox=LocalSandbox()) as srv:
+                 async with srv.client() as c:
+                     await c.reset(options={"expected": "42"})
+                     await c.step("print(6 * 7)\n")
+                     assert (await c.evaluate()).success is True
+                     (branch,) = await c.fork(1)
+                     assert (await branch.evaluate()).success is True
+                     await branch.close()
+             print("Injected sandbox env check passed")
+
+         asyncio.run(main())
+         '
+
    .. tab-item:: 多进程 BatchVectorEnv
 
-      在 CPU 上验证多进程并行步进、单实例索引、子集调用与 ``per_env`` 参数分发：
+      在 CPU 上验证多进程并行步进、按索引访问、子集调用与 ``per_env`` 参数分发：
 
       .. code-block:: bash
 
@@ -550,7 +653,7 @@ Ray worker 运行在独立进程中，用以下任意一种方式让各进程发
 
    .. tab-item:: 批量模拟器 Env
 
-      直接在 CPU 上校验 ``reset``、``step`` 以及返回张量的形状与数据类型：
+      在 CPU 上直接验证 ``reset``、``step`` 以及返回张量的形状与数据类型：
 
       .. code-block:: bash
 

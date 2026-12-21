@@ -91,7 +91,7 @@ class SandboxRegistry:
             if not cls._BUILTINS_LOADED:
                 cls._BUILTINS_LOADED = True
                 # Built-ins self-register via @SandboxRegistry.register on import.
-                from . import bwrap, container, local, nono  # noqa: F401
+                from . import bwrap, container, local, nono, process  # noqa: F401
 
             if not cls._ENTRY_POINTS_LOADED:
                 for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):

@@ -58,6 +58,8 @@ class SandboxCapabilities:
     supports_pause: bool = False
     supports_gpu: bool = False
     supports_vectorized: bool = False
+    supports_env_host: bool = False
+    supports_exec: bool = True
     available: bool = True
     reason: str | None = None
 
@@ -570,7 +572,21 @@ class Sandbox(ABC):
         del exc_type, exc, tb
         await self.close()
 
-    @abstractmethod
+    def host_env(
+        self,
+        env_fn: Any,
+        *,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+        default_num_envs: int = 1,
+        cfg: Any = None,
+    ) -> Any:
+        """Host a Python :class:`Env` or :class:`VectorEnv` inside this sandbox (optional)."""
+        del env_fn, manifest, lease, default_num_envs, cfg
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support host_env()."
+        )
+
     async def exec(
         self,
         command: str | Sequence[str],
@@ -580,22 +596,34 @@ class Sandbox(ABC):
         env: dict[str, str] | None = None,
     ) -> ExecResult:
         """Execute a shell string or argv sequence inside the sandbox."""
+        del command, timeout_s, cwd, env
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support exec()."
+        )
 
-    @abstractmethod
     async def put_file(self, rel_path: str, content: bytes) -> None:
         """Write raw bytes to ``rel_path`` relative to the workspace root."""
+        del rel_path, content
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support put_file()."
+        )
 
-    @abstractmethod
     async def get_file(self, rel_path: str) -> bytes:
         """Read raw bytes from ``rel_path`` relative to the workspace root."""
+        del rel_path
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support get_file()."
+        )
 
     @abstractmethod
     async def health(self) -> bool:
-        """Return whether the sandbox is alive and accepting commands."""
+        """Return whether the sandbox is alive and accepting operations."""
 
-    @abstractmethod
     async def reset(self) -> None:
         """Clear transient episode state so warm recycling never leaks data."""
+        raise NotImplementedError(
+            f"Sandbox {self.sandbox_name!r} does not support reset()."
+        )
 
     async def pause(self) -> None:
         """Suspend CPU/GPU usage while preserving sandbox state (optional)."""

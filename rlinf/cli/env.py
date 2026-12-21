@@ -71,7 +71,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox type override (local, nono, bwrap, container).",
+            help="Explicit sandbox type override (process, local, nono, bwrap, container).",
         )
         p_install.add_argument(
             "--use-mirror",

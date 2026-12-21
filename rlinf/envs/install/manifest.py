@@ -26,7 +26,6 @@ from typing import Any, ClassVar
 import yaml
 
 from ..env import EnvMode
-from ..process.config import ProcessConfig
 
 
 @dataclass(frozen=True)
@@ -109,22 +108,14 @@ class EnvManifest:
     """Install and runtime manifest for an embodied simulator or agentic sandbox.
 
     Attributes:
-        name: Unique environment name (e.g. ``"maniskill"``, ``"swe_bench"``).
+        name: Unique environment name (e.g. ``"maniskill"``, ``"shell"``).
         mode: Native interaction style (:attr:`EnvMode.VECTOR` or :attr:`EnvMode.SESSION`).
-        sandbox: Optional per-lease sandbox type name (e.g. ``"local"``,
-            ``"nono"``, ``"bwrap"``, ``"container"``), or ``None`` for Python
-            environments that do not require command/container sandboxing.
+        sandbox: Optional default sandbox type name (e.g. ``"process"``, ``"local"``,
+            ``"nono"``, ``"bwrap"``, ``"container"``), or ``None`` for unsandboxed
+            in-process execution.
         loader: Python class, :class:`LazyEnvLoader`, callable factory, or
             ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
-        process: Optional :class:`ProcessConfig` running each hosted instance in
-            a dedicated child process (with thread caps, CPU affinity, timeouts,
-            and respawn offload).
-        manages_subprocesses: Whether the environment implementation already
-            owns its own internal subprocesses (such as :class:`BatchVectorEnv`
-            or an internal :class:`ProcessEnv`); :class:`EnvServer` forwards
-            ``process`` tuning to it rather than wrapping it in another
-            :class:`ProcessEnv`.
         image: OCI container image or VM artifact reference.
         command: Optional default command executed inside a sandbox.
         deps: Python dependency specifiers installed into an isolated venv.
@@ -144,8 +135,6 @@ class EnvManifest:
     sandbox: str | None = None
     loader: EnvLoaderRef | None = None
     physical: bool = False
-    process: ProcessConfig | None = None
-    manages_subprocesses: bool = False
     image: str | None = None
     command: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
@@ -183,13 +172,6 @@ class EnvManifest:
             raise ValueError(
                 f"EnvManifest.sandbox must be None or a non-empty string, got {self.sandbox!r}."
             )
-        parsed_process = ProcessConfig.parse(self.process, path="EnvManifest.process")
-        object.__setattr__(self, "process", parsed_process)
-        if not isinstance(self.manages_subprocesses, bool):
-            raise TypeError(
-                f"Expected EnvManifest.manages_subprocesses to be bool, got "
-                f"{type(self.manages_subprocesses).__name__} ({self.manages_subprocesses!r})."
-            )
         if not isinstance(self.network, bool):
             raise TypeError(
                 f"Expected EnvManifest.network to be bool, got "
@@ -202,19 +184,16 @@ class EnvManifest:
         name: str,
         *,
         loader: EnvLoaderRef | None = None,
+        sandbox: str | None = None,
         physical: bool = False,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
-        manages_subprocesses: bool = False,
     ) -> EnvManifest:
         """Build a manifest for a vectorized embodied simulator or real-world env."""
         return cls(
             name=name,
             mode=EnvMode.VECTOR,
-            sandbox=None,
+            sandbox=sandbox,
             loader=loader,
             physical=physical,
-            process=ProcessConfig.parse(process, path=f"EnvManifest({name!r}).process"),
-            manages_subprocesses=manages_subprocesses,
         )
 
     @staticmethod
@@ -335,10 +314,6 @@ class EnvManifest:
             data["loader"] = serialized_loader
         if self.physical:
             data["physical"] = True
-        if self.process is not None:
-            data["process"] = self.process.to_dict()
-        if self.manages_subprocesses:
-            data["manages_subprocesses"] = True
         return data
 
     @classmethod
@@ -367,10 +342,6 @@ class EnvManifest:
             sandbox=sandbox,
             loader=loader,
             physical=bool(data.get("physical", False)),
-            process=ProcessConfig.parse(
-                data.get("process"), path="EnvManifest.process"
-            ),
-            manages_subprocesses=bool(data.get("manages_subprocesses", False)),
             image=data.get("image"),
             command=tuple(data.get("command", ())),
             deps=tuple(data.get("deps", ())),

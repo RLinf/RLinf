@@ -49,7 +49,6 @@ if TYPE_CHECKING:
     from .process import (
         OffloadMode,
         ProcessConfig,
-        ProcessEnv,
         StartMethod,
         per_env,
     )
@@ -64,6 +63,7 @@ if TYPE_CHECKING:
         LocalSandbox,
         LocalWorkspaceSandbox,
         NonoSandbox,
+        ProcessSandbox,
         Sandbox,
         SandboxCapabilities,
         SandboxRegistry,
@@ -78,11 +78,12 @@ if TYPE_CHECKING:
         ToolResult,
         ToolSchema,
     )
+    from .shell_env import ShellEnv
     from .vector_env import BatchVectorEnv, VectorEnv
 
 
 _LAZY_EXPORTS: dict[str, str] = {
-    # env contracts
+    # env contracts & built-in pure-Python env
     "ActionContext": ".env",
     "BatchVectorEnv": ".vector_env",
     "Env": ".env",
@@ -91,6 +92,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "EnvPhase": ".env",
     "EvalResult": ".env",
     "ShardConfig": ".env",
+    "ShellEnv": ".shell_env",
     "VectorEnv": ".vector_env",
     # server & client
     "EnvClient": ".serving.client",
@@ -115,10 +117,9 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LazyEnvLoader": ".install",
     "ResourceSpec": ".install",
     "VerifyReport": ".install",
-    # process hosting
+    # process config & scatter helpers (shared by BatchVectorEnv & ProcessSandbox)
     "OffloadMode": ".process",
     "ProcessConfig": ".process",
-    "ProcessEnv": ".process",
     "StartMethod": ".process",
     "per_env": ".process",
     # sandboxes
@@ -131,6 +132,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LocalSandbox": ".sandbox",
     "LocalWorkspaceSandbox": ".sandbox",
     "NonoSandbox": ".sandbox",
+    "ProcessSandbox": ".sandbox",
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
     "SandboxRegistry": ".sandbox",
@@ -168,12 +170,13 @@ __all__ = [
     "OpenEnvAdapter",
     "OpenEnvState",
     "ProcessConfig",
-    "ProcessEnv",
+    "ProcessSandbox",
     "ResourceSpec",
     "Sandbox",
     "SandboxCapabilities",
     "SandboxRegistry",
     "ShardConfig",
+    "ShellEnv",
     "StartMethod",
     "SyncEnvClient",
     "ToolResult",

@@ -1,7 +1,7 @@
 Sandbox Backend
 ===============
 
-Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond RLinf's built-in local workspace, OS sandbox, and container backends—for example a microVM, Kubernetes pod, or remote execution service. If you only want to configure built-in sandboxes in YAML, see :doc:`../guides/env_server`.
+Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond RLinf's built-in process, local workspace, OS sandbox, and container backends—for example a microVM, Kubernetes pod, or remote execution service. If you only want to configure built-in sandboxes in YAML, see :doc:`../guides/env_server`.
 
 .. list-table::
    :header-rows: 1
@@ -21,7 +21,7 @@ Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond
 Interfaces to Implement
 -----------------------
 
-A custom sandbox implements host probing, lifecycle management, command execution, and workspace file I/O:
+Return a ``SandboxCapabilities`` report from ``probe()`` to declare whether your backend supports injected command and file execution (``supports_exec``), full environment hosting (``supports_env_host``), or both:
 
 .. list-table::
    :header-rows: 1
@@ -32,19 +32,19 @@ A custom sandbox implements host probing, lifecycle management, command executio
      - Role
    * - ``probe()``
      - Yes
-     - Check host prerequisites and return ``SandboxCapabilities`` so missing runtimes fail fast.
+     - Check host prerequisites and return ``SandboxCapabilities`` (including ``supports_exec`` and ``supports_env_host``) so missing runtimes fail fast.
    * - ``start(manifest, lease)``
      - Yes
      - Start a sandbox instance from its configuration (``manifest``) and session context (``lease``).
-   * - ``exec(command, ...)``
+   * - ``health`` / ``close``
      - Yes
-     - Run a command inside the isolated runtime and return ``ExecResult``.
-   * - ``put_file`` / ``get_file``
-     - Yes
-     - Read and write workspace bytes relative to the workspace root, rejecting path escapes.
-   * - ``health`` / ``reset`` / ``close``
-     - Yes
-     - Check liveness, wipe episode files between runs, and release resources idempotently.
+     - Check liveness and release resources idempotently.
+   * - ``exec`` / ``put_file`` / ``get_file`` / ``reset``
+     - If ``supports_exec``
+     - Run commands, transfer files relative to the workspace root (rejecting path escapes), and wipe episode files between runs.
+   * - ``host_env(env_fn, ...)``
+     - If ``supports_env_host``
+     - Launch an entire ``Env`` or ``VectorEnv`` inside the sandbox and return its proxy handle (see ``ProcessSandbox``).
    * - ``pause`` / ``resume``
      - Optional
      - Suspend and resume the runtime between rollout and training updates.
@@ -52,7 +52,7 @@ A custom sandbox implements host probing, lifecycle management, command executio
 Implementation Example
 ----------------------
 
-If your backend runs on the local host, subclass ``LocalWorkspaceSandbox`` to reuse workspace setup, ``start``, file I/O, and copy-on-write cloning; you only implement ``probe`` and ``exec``. For remote or VM-based runtimes, subclass ``Sandbox`` directly and implement every required method.
+If your backend runs command and file tasks on the local host, subclass ``LocalWorkspaceSandbox`` to reuse workspace setup, ``start``, file I/O, and copy-on-write cloning; you only implement ``probe`` and ``exec``. For remote, VM-based, or hosting-only runtimes, subclass ``Sandbox`` directly and implement the matching methods.
 
 .. code-block:: python
 
@@ -84,10 +84,10 @@ If your backend runs on the local host, subclass ``LocalWorkspaceSandbox`` to re
 Call Flow
 ---------
 
-1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support.
-2. ``EnvServer`` launches standby or per-session sandboxes via ``start(manifest, lease)``.
-3. Client calls to ``exec``, ``put_file``, ``get_file``, and ``fork`` run against the instance's bound sandbox.
-4. When a session ends or the server exits, ``EnvServer`` resets healthy sandboxes for reuse or closes them.
+1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support and check mode compatibility.
+2. For injected-sandbox environments (such as ``ShellEnv`` or custom ``Env(sandbox=...)`` tasks), ``EnvServer`` starts standby or per-session sandboxes via ``start(manifest, lease)`` and passes the instance to ``__init__(sandbox=...)``.
+3. For environment-hosting sandboxes (such as ``ProcessSandbox``), ``EnvServer`` calls ``host_env(env_fn, ...)`` to run the whole ``Env`` or ``VectorEnv`` inside the sandbox.
+4. When a session ends or the server exits, ``EnvServer`` resets healthy recyclable sandboxes back to the warm pool or closes them.
 
 Register and Configure
 ----------------------
@@ -104,10 +104,10 @@ Once registered, select your sandbox in Hydra YAML:
 
    env:
      train:
-       env_type: python_sandbox
+       env_type: shell
        sandbox: demo
 
-Then run training with ``rlinf train <your_config.yaml>`` (or pass your sandbox instance directly to ``EnvClient.launch(..., sandbox=EchoSandbox())`` in Python).
+Then run training with ``rlinf train <your_config.yaml>`` (or pass your sandbox instance directly to ``EnvClient.launch("shell", sandbox=EchoSandbox())`` in Python).
 
 Local CPU Verification
 ----------------------

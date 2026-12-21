@@ -217,6 +217,25 @@ class _EnvInspector:
         return None
 
     @staticmethod
+    def accepts_sandbox_arg(factory: Callable[..., Any]) -> bool:
+        """Return whether ``factory`` explicitly declares a ``sandbox`` parameter."""
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return False
+        return "sandbox" in sig.parameters
+
+    @staticmethod
+    def requires_sandbox_arg(factory: Callable[..., Any]) -> bool:
+        """Return whether ``factory`` declares a required ``sandbox`` parameter."""
+        try:
+            sig = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return False
+        param = sig.parameters.get("sandbox")
+        return param is not None and param.default is inspect.Parameter.empty
+
+    @staticmethod
     def supports_state_offload(factory: Any) -> bool:
         """Return whether ``factory`` is a class with ``get_state``/``load_state`` and no custom ``offload``."""
         if not isinstance(factory, type):
@@ -228,39 +247,6 @@ class _EnvInspector:
             and callable(getattr(factory, "load_state", None))
             and not callable(getattr(factory, "offload", None))
         )
-
-    @staticmethod
-    def with_process_cfg(
-        env_cfg: Any,
-        process_cfg: Any,
-        *,
-        strip: bool = False,
-    ) -> Any:
-        """Return a copy of ``env_cfg`` with ``process`` updated or stripped."""
-        if env_cfg is None or (process_cfg is None and not strip):
-            return env_cfg
-        proc_dict = process_cfg.to_dict() if process_cfg is not None else None
-        try:
-            from omegaconf import OmegaConf, open_dict
-
-            if OmegaConf.is_config(env_cfg):
-                cloned = copy.deepcopy(env_cfg)
-                with open_dict(cloned):
-                    if strip:
-                        cloned.pop("process", None)
-                    else:
-                        cloned["process"] = proc_dict
-                return cloned
-        except ImportError:
-            pass
-        if isinstance(env_cfg, Mapping):
-            cloned_dict = dict(env_cfg)
-            if strip:
-                cloned_dict.pop("process", None)
-            else:
-                cloned_dict["process"] = proc_dict
-            return cloned_dict
-        return env_cfg
 
     @classmethod
     def collect_methods(cls, env_obj: Any) -> set[str]:
@@ -471,7 +457,6 @@ class _EnvInspector:
         total_num_processes: int,
         worker_info: Any,
         sandbox: Sandbox | None,
-        process: Any = None,
     ) -> Any:
         """Construct one environment instance, forwarding declared context parameters."""
         try:
@@ -490,7 +475,6 @@ class _EnvInspector:
             "total_num_processes": total_num_processes,
             "worker_info": worker_info,
             "sandbox": sandbox,
-            "process": process,
         }
         var_kw_keys = (
             ("cfg", "num_envs", "seed_offset", "total_num_processes", "worker_info")
@@ -502,9 +486,7 @@ class _EnvInspector:
             if key in params:
                 param = params[key]
                 if val is not None or (
-                    is_vector_mode
-                    and key != "process"
-                    and param.default is inspect.Parameter.empty
+                    is_vector_mode and param.default is inspect.Parameter.empty
                 ):
                     kwargs[key] = val
             elif has_var_kw and key in var_kw_keys and val is not None:
@@ -783,12 +765,8 @@ class _YamlConfigLoader:
         )
         env_dir = OmegaConf.select(cfg, "env.dir", default=None)
         env_python = OmegaConf.select(cfg, "env.python", default=None)
-        raw_env_process = OmegaConf.select(cfg, "env.process", default=None)
-        env_process = (
-            OmegaConf.to_container(raw_env_process, resolve=True)
-            if OmegaConf.is_config(raw_env_process)
-            else raw_env_process
-        )
+        env_sandbox = OmegaConf.select(cfg, "env.sandbox", default=None)
+        env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
@@ -805,7 +783,8 @@ class _YamlConfigLoader:
             "sandboxes": sandboxes,
             "env_dir": env_dir,
             "env_python": env_python,
-            "env_process": env_process,
+            "env_sandbox": env_sandbox,
+            "env_warm_size": env_warm_size,
             "delay_sampler": delay_sampler,
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
@@ -892,7 +871,8 @@ class _YamlConfigLoader:
             "sandboxes": raw_dict.get("sandboxes"),
             "env_dir": env_root.get("dir"),
             "env_python": env_root.get("python"),
-            "env_process": env_root.get("process"),
+            "env_sandbox": env_root.get("sandbox"),
+            "env_warm_size": env_root.get("warm_size"),
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,

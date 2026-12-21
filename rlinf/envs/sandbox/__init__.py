@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python per-lease sandbox isolation backends and registry."""
+"""Pluggable Sandbox isolation backends and registry."""
 
 from __future__ import annotations
 
@@ -31,6 +31,7 @@ from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
 from .local import LocalSandbox
 from .nono import NonoSandbox
+from .process import ProcessSandbox
 from .registry import SandboxRegistry
 
 __all__ = [
@@ -45,6 +46,7 @@ __all__ = [
     "LocalWorkspaceSandbox",
     "NonoSandbox",
     "ProcessGroupMixin",
+    "ProcessSandbox",
     "Sandbox",
     "SandboxCapabilities",
     "SandboxRegistry",

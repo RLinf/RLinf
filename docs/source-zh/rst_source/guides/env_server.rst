@@ -1,82 +1,84 @@
-隔离安装与常驻环境服务
-======================
+环境服务与隔离部署
+==================
 
-在以下场景按本指南配置环境：把模拟器放进独立 Python 虚拟环境、把非线程安全环境隔离到子进程、在沙箱中运行 Agent 任务，或常驻冷启动较慢的模拟器供多轮训练复用。连接常驻服务后，训练无需重复冷启动，张量仍通过共享内存、CUDA IPC、TCP 或 CCL 传输。
+本指南介绍如何将模拟器隔离在独立的 Python 虚拟环境中、用子进程沙箱托管线程不安全或需要卸载显存的模拟器、为不可信 Agent 任务配置工作区或容器沙箱，以及在多次训练间复用常驻 HTTP 环境服务。借助常驻服务，训练任务可以直接接入并跳过冷启动，同时张量依然通过共享内存、CUDA IPC、TCP 或 CCL 高效传输。
 
-开始前请先安装 ``rlinf-cli``\ （见 :doc:`../start/installation`\ ）；原理解释见 :doc:`../concepts/env_server`。
+开始前请先安装 ``rlinf-cli``\ （参见 :doc:`../start/installation`）。关于服务端架构、并行模式与统一沙箱模型的设计说明，请参阅 :doc:`../concepts/env_server`。
 
-安装与检查隔离环境
-------------------
+安装与检查环境
+--------------
 
-隔离安装的虚拟环境和注册表文件默认存放在 ``./.rlinf``，可用 ``--dir`` 指定其他目录。
+``rlinf env`` 将所有隔离虚拟环境与注册元数据统一保存在 ``--dir`` 目录下（默认为 ``./.rlinf``）。
 
-1. 用内置环境名，或包含 ``manifest.yaml`` 或 ``openenv.yaml`` 的目录路径安装环境：
-
-   .. code-block:: bash
-
-      rlinf env install python_sandbox --sandbox local --dir ./.rlinf
-
-   安装无需沙箱的普通 Python 环境或模拟器时，省略 ``--sandbox`` 即可。加上 ``--dry-run`` 仅预览计划不写盘，加上 ``--use-mirror`` 使用国内 PyPI 镜像源。
-
-2. 检查宿主机沙箱支持情况，并列出所有可用环境（含内置、已注册与已安装环境）：
+1. 按内置名称安装环境（例如 ``shell``），或传入包含 ``manifest.yaml`` / ``openenv.yaml`` 的本地目录：
 
    .. code-block:: bash
 
-      rlinf env doctor python_sandbox --dir ./.rlinf
+      rlinf env install shell --sandbox local --dir ./.rlinf
+
+   省略 ``--sandbox`` 时将使用该环境的默认配置。可附加 ``--dry-run`` 预览安装计划而不改动磁盘，或附加 ``--use-mirror`` 使用中国大陆 PyPI 镜像源。
+
+2. 检查宿主机沙箱支持情况，并列出所有可用环境（内置、已注册与已安装）：
+
+   .. code-block:: bash
+
+      rlinf env doctor shell --dir ./.rlinf
       rlinf env list --dir ./.rlinf
 
-3. 移除已安装的环境：
+3. 卸载已安装的环境：
 
    .. code-block:: bash
 
-      rlinf env remove python_sandbox --dir ./.rlinf
+      rlinf env remove shell --dir ./.rlinf
 
-在 YAML 中配置运行环境与沙箱
+在 YAML 中配置虚拟环境与沙箱
 ----------------------------
 
-在训练或评测环境配置下，设置 ``python`` 或 ``dir`` 可在独立虚拟环境中启动服务。将 ``process`` 设为 ``true`` 可开启默认子进程隔离，也可直接配置线程上限、绑核、RPC 超时和卸载模式；内部已经启动多进程 worker 的模拟器会直接继承这些参数，不会额外嵌套子进程。
+在训练或评测环境配置块下设置 ``python`` 或 ``dir``，即可让环境服务运行在指定的 Python 虚拟环境中。
 
-需要为每次活跃任务会话提供工作区或容器沙箱时，在顶层 ``sandboxes`` 下声明，再用 ``sandbox`` 按名称引用（多模拟器混合训练见 :doc:`hetero_envs`\ ）：
+如果需要为环境启用沙箱——无论是把整个模拟器放进子进程沙箱，还是向 Agent 环境注入工作区或容器沙箱——都在顶层 ``sandboxes`` 下声明具名沙箱，并在对应环境块中通过 ``sandbox`` 引用（同一任务混合使用多个隔离环境参见 :doc:`hetero_envs`）：
 
 .. code-block:: yaml
 
    sandboxes:
-     dev:
+     sim_proc:
+       type: process
+       num_threads: 4
+     dev_container:
        type: container
        image: "python:3.11-slim"
-       cpu: 4
        memory_mb: 8192
-       warm_size: 4  # 预热备用容器数
+       warm_size: 4  # 预热的备用容器数量
 
    env:
      train:
        env_type: maniskill
        total_num_envs: 64
        python: /opt/venv/maniskill/bin/python
-       process:
-         num_threads: 4
-         cpu_affinity: [0, 1, 2, 3]
+       sandbox: sim_proc
      eval:
-       env_type: swe_bench
+       env_type: shell
        total_num_envs: 8
-       sandbox: dev
+       sandbox: dev_container
 
-如果要连接已有的常驻服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``\ ）设为服务地址。在低带宽跨机链路上，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd`` 开启压缩。
+对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
 
-启动常驻环境服务
+如需接入已启动的常驻环境服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``）设为对应 HTTP 地址。跨节点带宽受限时，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``。
+
+运行常驻环境服务
 ----------------
 
-既可以按训练或评测 YAML 在单机启动常驻服务，也可以加上 ``--cluster`` 在已有 Ray 集群上启动多分片服务并对外暴露单个 head 地址：
+你可以直接用任意训练或评测 YAML 启动单机常驻服务，或加上 ``--cluster`` 在现有 Ray 集群上启动多节点分片并暴露单一头节点地址：
 
 .. code-block:: bash
 
-   # 单机常驻环境服务
+   # 单节点常驻服务
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000
 
-   # 多节点 Ray 集群服务（单入口 head 地址）
+   # 多节点 Ray 集群常驻服务（统一头节点地址）
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster
 
-启动训练并指向该地址。单机服务对应 1 个 env worker，需设置 ``cluster.component_placement.env=0``：
+随后在训练命令中指向该服务地址。单节点服务只对接 1 个环境 worker，因此需同步设置 ``cluster.component_placement.env=0``：
 
 .. code-block:: bash
 
@@ -84,7 +86,7 @@
        cluster.component_placement.env=0 \
        +env.train.endpoint=http://127.0.0.1:8000
 
-使用 ``--cluster`` 部署在两台机器上且 ``pipeline_stage_num: 2`` 时，各进程分工如下：
+在两节点集群且 ``pipeline_stage_num: 2`` 时，加上 ``--cluster`` 后的流量分工如下：
 
 .. list-table::
    :header-rows: 1
@@ -92,32 +94,32 @@
 
    * - 进程
      - 职责
-     - 全局实例索引
-     - 数据路径
-   * - Head（``:8000``）
-     - 服务发现与实例表
-     - 提供 0–3
-     - 仅负责服务发现，不转发张量数据
+     - 全局实例编号
+     - 数据通道
+   * - 头节点（``:8000``）
+     - 服务发现与实例映射
+     - 对外宣告 0–3
+     - 仅负责发现，不转发张量
    * - 分片 0（节点 0）
-     - 单 GPU 进程托管阶段 0 与 1
+     - 在同一 GPU 进程内托管阶段 0 与 1
      - 0、1
-     - 通过 CUDA IPC、共享内存或 CCL 直连 env worker 0
+     - 与环境 worker 0 直连 CUDA IPC、共享内存或 CCL
    * - 分片 1（节点 1）
-     - 单 GPU 进程托管阶段 0 与 1
+     - 在同一 GPU 进程内托管阶段 0 与 1
      - 2、3
-     - 通过 CUDA IPC、共享内存或 CCL 直连 env worker 1
+     - 与环境 worker 1 直连 CUDA IPC、共享内存或 CCL
 
-在 Python 中直接启动与连接
---------------------------
+从 Python 脚本直接调用
+----------------------
 
-独立 Python 脚本可以直接拉起本地环境服务或连接已有常驻服务，没有安装 PyTorch 或 Ray 也能运行：
+独立 Python 脚本可以直接拉起托管服务或接入已有地址，无需安装 PyTorch 或 Ray：
 
 .. code-block:: python
 
    from rlinf.envs import EnvClient, LocalSandbox
 
    with EnvClient.launch(
-       "python_sandbox",
+       "shell",
        num_envs=4,
        dir="./.rlinf",
        sandbox=LocalSandbox(),
@@ -127,21 +129,21 @@
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-离开 ``with`` 代码块时，客户端自动释放占用的实例并关闭托管服务。需要独立虚拟环境时传入 ``python=...``，需要子进程隔离时传入 ``process=True`` 或进程配置字典；连接已有常驻服务则直接调用 ``EnvClient("http://127.0.0.1:8000")``。需要把单场景 Python 环境扩展到多进程并行时，见 :doc:`../extending/new_env`。
+退出 ``with`` 代码块时会自动释放所占用的实例并停止托管服务。传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2)`` 可将常规 Python 或模拟器环境托管进独立子进程，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接已运行的常驻服务。如需编写自定义环境或将单场景 CPU 模拟器并行化，请参阅 :doc:`../extending/new_env`。
 
 注意事项
 --------
 
 .. warning::
 
-   同一次运行同时开启训练与评测时，不要复用顶层的 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练与评测客户端争抢同一批环境实例。
+   同时开启训练与评测时，切勿共用顶层 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练和评测客户端争抢同一批托管实例。
 
-具身训练在正常结束或异常退出时都会关闭 env worker，常驻服务的实例会立即归还。客户端进程被 ``SIGKILL`` 强杀后，服务端会在空闲超时（默认 120 秒）后自动回收实例。
+训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。若进程被 ``SIGKILL`` 强杀，服务端会在空闲超时（默认 120 秒）后自动回收对应实例。
 
-相关页面
+延伸阅读
 --------
 
-- 查看客户端与实例对应关系、并行模式与两级隔离结构，见 :doc:`../concepts/env_server`。
-- 查看传输通道协商与跨机性能数据，见 :doc:`../concepts/http_transport`。
-- 查看如何新增单实例任务、多进程 CPU 模拟器、批量 GPU 模拟器或接入 OpenEnv 服务，见 :doc:`../extending/new_env`。
-- 查看如何实现自定义沙箱后端，见 :doc:`../extending/new_sandbox`。
+- :doc:`../concepts/env_server`：客户端与托管实例模型、并行模式及统一沙箱边界。
+- :doc:`../concepts/http_transport`：传输协商机制与跨节点性能基准。
+- :doc:`../extending/new_env`：开发自定义 Python 任务、注入沙箱任务、多进程 CPU 模拟器、批量 GPU 模拟器或接入 OpenEnv。
+- :doc:`../extending/new_sandbox`：实现自定义沙箱隔离后端。

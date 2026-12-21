@@ -128,14 +128,12 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
     from rlinf.envs.sim.world_model.env import WorldModelEnv
 
-    # Every built-in manifest resolves lazily through EnvRegistry with zero string loaders.
-    assert len(BUILTIN_ENV_MANIFESTS) >= 29
+    # Every built-in manifest resolves lazily through EnvRegistry with a real LazyEnvLoader.
+    assert len(BUILTIN_ENV_MANIFESTS) >= 28
     for name, expected in BUILTIN_ENV_MANIFESTS.items():
         manifest = EnvRegistry.get(name)
         assert manifest == expected
-        assert not isinstance(manifest.loader, str)
-        if manifest.mode is EnvMode.VECTOR:
-            assert isinstance(manifest.loader, LazyEnvLoader)
+        assert isinstance(manifest.loader, LazyEnvLoader)
 
     # Canonical names resolve cleanly; retired aliases are rejected.
     real_manifest = EnvRegistry.get("real")

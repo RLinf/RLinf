@@ -1,21 +1,21 @@
 Add an Env
 ==========
 
-Add a custom Python task, a multi-process CPU simulator, a native batched GPU simulator, or an external OpenEnv service to RLinf so training scripts and Hydra configs can drive it through ``EnvServer`` and ``EnvClient``. You can serve or register out-of-tree environments from your own repository without forking RLinf.
+Add a custom Python task, a multi-process CPU simulator, a native batched GPU simulator, or an external OpenEnv service to RLinf so training scripts and Hydra configs can drive it through ``EnvServer`` and ``EnvClient``. Every environment in RLinf implements one of two core base classes—``Env`` for single-instance episodes or ``VectorEnv`` for batched scenes—and you can register and serve out-of-tree environments from your own repository without forking RLinf.
 
 .. list-table::
    :header-rows: 1
    :widths: 26 32 42
 
    * - Environment Type
-     - Base Class or Adapter
+     - Interface or Utility
      - When to Use
    * - Single-instance task
      - ``Env``
-     - Agent tasks, games, or benchmarks where one object runs one episode
+     - Agent tasks, shell/coding benchmarks, or games where one object runs one episode
    * - Multi-process CPU simulator
-     - ``BatchVectorEnv``
-     - Single-scene CPU simulators (such as MuJoCo, LIBERO, or CALVIN) scaled to ``N`` worker processes
+     - ``VectorEnv`` + ``BatchVectorEnv``
+     - Single-scene CPU simulators (such as MuJoCo, LIBERO, or CALVIN) parallelized across ``N`` worker processes
    * - Native batched simulator
      - ``VectorEnv`` (or ``gym.Env``)
      - GPU physics engines or simulators that step ``num_envs`` scenes in one batch
@@ -54,9 +54,15 @@ Interfaces to Implement
    * - ``step(action)``
      - Yes
      - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
+   * - ``__init__(sandbox: Sandbox)``
+     - Optional
+     - Declare a ``sandbox`` parameter when the environment needs an injected command/file sandbox for untrusted code.
    * - ``evaluate(sample)``
      - Optional
      - Grade an episode and return a float or ``EvalResult``.
+   * - ``get_state()`` / ``load_state()``
+     - Optional
+     - Snapshot and restore episode state for branching (``fork``) or child-process respawn offload.
    * - ``on_release()``
      - Optional
      - Clean up per-episode state when a client releases a reused instance.
@@ -67,8 +73,8 @@ Interfaces to Implement
      - Optional
      - Every public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
 
-Implementation Example
-~~~~~~~~~~~~~~~~~~~~~~
+Plain Python Env
+~~~~~~~~~~~~~~~~
 
 Subclass ``Env``, implement ``reset`` and ``step``, and add any helper methods (such as ``set_goal``) you want clients to call:
 
@@ -100,20 +106,71 @@ Subclass ``Env``, implement ``reset`` and ``step``, and add any helper methods (
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-To run each hosted instance in its own child process (for thread-unsafe C++ or OpenGL engines, CPU thread limits, or core pinning), pass ``process=True`` or a ``ProcessConfig`` to ``EnvServer`` or ``EnvClient.launch``.
+Because this environment does not declare a ``sandbox`` parameter, ``EnvServer`` runs it in-process by default. To isolate each instance in its own OS child process (for thread-unsafe C++ or OpenGL engines, CPU thread limits, or core pinning) without modifying the environment class, attach ``ProcessSandbox`` at launch time:
+
+.. code-block:: python
+
+   from rlinf.envs import EnvServer, ProcessSandbox
+
+   server = EnvServer(
+       GridGoalEnv,
+       num_envs=4,
+       sandbox=ProcessSandbox(num_threads=2),
+   )
+
+Running Inside a Sandbox (Injected Sandbox)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When an agent runs untrusted shell commands or modifies files (for example a coding benchmark or SWE-bench), declare ``sandbox: Sandbox`` on ``__init__``. ``EnvServer`` starts an isolated workspace or container sandbox (such as ``LocalSandbox`` or ``ContainerSandbox``) per active instance and injects it into your environment. Your grading logic and hidden test suites stay outside the sandbox on the trusted server side, so untrusted agent commands cannot tamper with them:
+
+.. code-block:: python
+
+   from rlinf.envs import Env, EvalResult, Sandbox
+
+
+   class CodeCheckEnv(Env):
+       def __init__(self, sandbox: Sandbox) -> None:
+           self.sandbox = sandbox
+           self.expected = "42"
+
+       async def reset(self, *, seed=None, options=None):
+           await self.sandbox.reset()
+           self.expected = str((options or {}).get("expected", "42"))
+           return {"prompt": f"Write solve.py printing {self.expected}"}, {}
+
+       async def step(self, action: dict):
+           if "write_file" in action:
+               path, content = action["write_file"]
+               await self.sandbox.put_file(path, content.encode())
+               return {"written": path}, 0.0, False, False, {}
+           res = await self.sandbox.exec(action["command"], timeout_s=10.0)
+           return {"stdout": res.stdout, "exit_code": res.exit_code}, 0.0, False, res.timed_out, {}
+
+       async def evaluate(self, sample=None) -> EvalResult:
+           res = await self.sandbox.exec(["python3", "solve.py"], timeout_s=10.0)
+           passed = res.exit_code == 0 and res.stdout.strip() == self.expected
+           return EvalResult(reward=1.0 if passed else 0.0, success=passed)
+
+       def get_state(self) -> dict:
+           return {"expected": self.expected}
+
+       def load_state(self, state: dict) -> None:
+           self.expected = str(state["expected"])
+
+Implementing ``get_state`` and ``load_state`` lets clients branch episodes with ``client.fork(n)``, combining copy-on-write workspace cloning with your Python episode state. For a ready-made shell environment following this exact pattern, see the built-in ``ShellEnv`` (registered as ``"shell"``).
 
 Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
-2. ``EnvClient`` connects and occupies an exclusive instance (or addresses one directly with ``client[i]``).
-3. Calls to ``reset``, ``step``, ``evaluate``, and custom public methods run on that bound instance and return directly.
-4. Closing the client releases the instance immediately so subsequent episodes can reuse it.
+2. Depending on whether ``__init__`` declares ``sandbox``, the server either hosts the entire instance in a hosting sandbox (such as ``ProcessSandbox``) or injects a command/file sandbox into each instance.
+3. ``EnvClient`` connects, occupies an exclusive instance (or addresses one directly with ``client[i]``), and calls ``reset``, ``step``, ``evaluate``, and custom public methods directly.
+4. Closing the client releases the instance immediately so subsequent episodes can reuse it (and returns healthy recyclable sandboxes to the warm pool).
 
 Multi-Process CPU Env (BatchVectorEnv)
 --------------------------------------
 
-Use ``BatchVectorEnv`` to run ``N`` copies of a single-scene CPU simulator across parallel worker processes behind one ``VectorEnv`` handle over local shared-memory IPC. Each worker gets its own OS main thread for OpenGL/EGL rendering, avoids the Python GIL, and receives ``ProcessConfig`` settings directly.
+``BatchVectorEnv`` is a public utility that subclasses ``VectorEnv`` to run ``N`` copies of a single-scene CPU simulator across parallel worker processes over local shared-memory IPC. Each worker gets its own OS main thread for OpenGL/EGL rendering, avoids the Python GIL, and applies ``ProcessConfig`` settings directly.
 
 Key Interfaces
 ~~~~~~~~~~~~~~
@@ -156,7 +213,7 @@ For direct local parallelization, pass a single-instance ``Env`` class (or per-w
        vec.on([1, 2]).set_goal(per_env([6, 7]))
        obs, rewards, terminated, truncated, info = vec.step([1, 2, 1, 3])
 
-When wrapping a single-scene CPU simulator for Hydra training configs, compose ``BatchVectorEnv`` inside a ``VectorEnv`` subclass and forward ``ProcessConfig.from_cfg(cfg)`` so YAML ``process:`` settings apply straight to the worker pool:
+When wrapping a single-scene CPU simulator for Hydra training configs, compose ``BatchVectorEnv`` inside a standard ``VectorEnv`` subclass and forward ``ProcessConfig.from_cfg(cfg)`` so YAML ``process`` settings apply straight to the worker pool:
 
 .. code-block:: python
 
@@ -185,10 +242,9 @@ When wrapping a single-scene CPU simulator for Hydra training configs, compose `
 Call Flow
 ~~~~~~~~~
 
-1. ``BatchVectorEnv`` spawns ``N`` persistent worker processes, applies ``ProcessConfig`` (threads, affinity, env vars) inside each worker, and connects over local shared-memory IPC.
-2. Vectorized calls scatter inputs across workers in parallel and stack homogeneous observations before returning.
-3. Subset calls (``vec[i]`` and ``vec.on(ids)``) touch only the addressed workers, leaving others idle.
-4. When hosted by ``EnvServer`` with ``manages_subprocesses=True`` (see `Built-In Simulator Registration`_), the outer server runs your wrapper class in-process while ``BatchVectorEnv`` owns the single subprocess layer.
+1. ``EnvServer`` treats your wrapper class like any regular ``VectorEnv`` and runs it in-process unless you attach a sandbox.
+2. Inside the wrapper, ``BatchVectorEnv`` spawns ``N`` persistent worker processes, applies ``ProcessConfig`` (threads, affinity, env vars) inside each worker, and connects over local shared-memory IPC.
+3. Vectorized calls scatter inputs across workers in parallel and stack homogeneous observations before returning; subset calls (``vec[i]`` and ``vec.on(ids)``) touch only the addressed workers.
 
 Native Batched Simulator Env
 ----------------------------
@@ -227,7 +283,7 @@ Interfaces to Implement
      - Optional
      - Serialize and restore simulator state when sharing GPUs with training workers.
 
-Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode=EnvMode.VECTOR``.
+Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode=EnvMode.VECTOR``. If a batched simulator needs an isolated OS process (for example IsaacLab's ``AppLauncher`` or main-thread rendering), keep the class itself a plain ``VectorEnv`` and select ``sandbox="process"`` in registration or config—you do not need subprocess boilerplate inside your simulator class.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -297,7 +353,7 @@ The example below implements a complete 2D point-reaching simulator on CPU using
 
 .. dropdown:: Optional GPU state offload (``get_state`` and ``load_state``)
 
-   When a GPU simulator shares GPUs with training workers and ``enable_offload: true`` is set, ``EnvServer`` hosts the environment in a respawnable child process. Offload exits the child process to free GPU memory while the server process stays up across respawns.
+   When a GPU simulator shares GPUs with training workers and ``enable_offload: true`` is set, ``EnvServer`` automatically hosts the environment inside a ``ProcessSandbox`` configured with ``offload="process_respawn"``. Offload exits the child process to free GPU memory while the server process stays up across respawns.
 
    Implement ``get_state`` and ``load_state`` directly on your environment class (returning ``None`` if offload runs before the first ``reset``):
 
@@ -349,8 +405,9 @@ Call Flow
 ~~~~~~~~~
 
 1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage (for example ``num_envs=[32, 32]`` for two 32-env stages sharing one GPU server process) with a distinct ``seed_offset``.
-2. During rollout, ``EnvWorker`` resets and steps each environment (or calls ``chunk_step`` for action-chunk policies), running ``prepare_actions`` on the server right before stepping.
-3. Between rollout and actor updates, RLinf calls ``get_state`` and ``load_state`` when simulator offload is enabled.
+2. If a hosting sandbox (such as ``ProcessSandbox``) is configured or ``enable_offload: true`` is set, ``EnvServer`` runs each batched instance inside its own child process transparently.
+3. During rollout, ``EnvWorker`` resets and steps each environment (or calls ``chunk_step`` for action-chunk policies), running ``prepare_actions`` on the server right before stepping.
+4. Between rollout and actor updates, RLinf calls ``get_state`` and ``load_state`` when simulator offload is enabled.
 
 Register and Run Your Env
 -------------------------
@@ -380,7 +437,9 @@ Choose the registration level that matches how you use RLinf:
 Out-of-Tree Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Decorate your class with ``@register_env``, using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators (including ``BatchVectorEnv`` wrappers). Add ``sandbox=...`` only when each active session needs an isolated workspace (see :doc:`../guides/env_server`):
+Decorate your class with ``@register_env`` using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators.
+
+To set a default sandbox (hosting or injected), pass ``sandbox="process"`` or an injected sandbox name such as ``"nono"`` (see :doc:`../guides/env_server`):
 
 .. code-block:: python
 
@@ -389,6 +448,10 @@ Decorate your class with ``@register_env``, using ``EnvMode.SESSION`` for single
 
    @register_env("grid_goal", mode=EnvMode.SESSION)
    class GridGoalEnv(Env):
+       ...
+
+   @register_env("code_check", mode=EnvMode.SESSION, sandbox="nono")
+   class CodeCheckEnv(Env):
        ...
 
    @register_env("point_reach", mode=EnvMode.VECTOR)
@@ -413,7 +476,7 @@ Because Ray workers run in separate processes, make your environment discoverabl
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a loader method and an ``EnvManifest`` entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import in ``LazyEnvLoader`` so optional simulator packages load only when selected:
+For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a loader method and manifest entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import in ``LazyEnvLoader`` so optional simulator packages load only when selected, and pass ``sandbox="process"`` only if the simulator needs a dedicated child process by default (such as IsaacLab):
 
 .. code-block:: python
 
@@ -430,8 +493,6 @@ For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a loader method a
        "point_reach",
        loader=LazyEnvLoader(cls.load_point_reach),
    ),
-
-When a built-in simulator wraps ``BatchVectorEnv`` (or otherwise manages its own worker processes), pass ``manages_subprocesses=True`` to ``EnvManifest.embodied(...)`` so ``EnvServer`` forwards ``process`` settings directly without nesting another subprocess.
 
 Config and Launch
 ~~~~~~~~~~~~~~~~~
@@ -452,7 +513,7 @@ Create a static Hydra env config file (for example ``examples/embodiment/config/
      save_video: false
      video_base_dir: ${runner.logger.log_path}/video/train
 
-Then launch training with ``rlinf train <your_config.yaml>``, or start a resident server with ``rlinf env serve`` (see :doc:`../guides/env_server` for isolated ``--dir`` installs and cluster serving).
+Then launch training with ``rlinf train <your_config.yaml>``, or start a resident server with ``rlinf env serve`` (see :doc:`../guides/env_server` for isolated ``--dir`` installs, sandbox config, and cluster serving).
 
 Connect an OpenEnv Server
 -------------------------
@@ -514,6 +575,48 @@ Verify your environment locally on CPU before launching a Ray job:
                      assert o0 == {"pos": 3} and o1 == {"pos": 10}
                      await b0.close(); await b1.close()
              print("Single-instance env check passed")
+
+         asyncio.run(main())
+         '
+
+   .. tab-item:: Injected Sandbox Env
+
+      Verify an ``Env(sandbox=...)`` coding task with isolated file writes, command execution, grading, and workspace branching without GPU, PyTorch, or Ray:
+
+      .. code-block:: bash
+
+         python3 -c '
+         import asyncio
+         from rlinf.envs import Env, EnvServer, EvalResult, LocalSandbox, Sandbox
+
+         class CodeCheckEnv(Env):
+             def __init__(self, sandbox: Sandbox):
+                 self.sandbox = sandbox
+                 self.expected = "42"
+             async def reset(self, *, seed=None, options=None):
+                 await self.sandbox.reset()
+                 self.expected = str((options or {}).get("expected", "42"))
+                 return {"expected": self.expected}, {}
+             async def step(self, action):
+                 await self.sandbox.put_file("solve.py", action.encode())
+                 return {"written": True}, 0.0, False, False, {}
+             async def evaluate(self, sample=None):
+                 res = await self.sandbox.exec(["python3", "solve.py"])
+                 ok = res.exit_code == 0 and res.stdout.strip() == self.expected
+                 return EvalResult(reward=float(ok), success=ok)
+             def get_state(self): return {"expected": self.expected}
+             def load_state(self, state): self.expected = state["expected"]
+
+         async def main():
+             async with EnvServer(CodeCheckEnv, num_envs=2, sandbox=LocalSandbox()) as srv:
+                 async with srv.client() as c:
+                     await c.reset(options={"expected": "42"})
+                     await c.step("print(6 * 7)\n")
+                     assert (await c.evaluate()).success is True
+                     (branch,) = await c.fork(1)
+                     assert (await branch.evaluate()).success is True
+                     await branch.close()
+             print("Injected sandbox env check passed")
 
          asyncio.run(main())
          '

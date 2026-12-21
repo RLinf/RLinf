@@ -58,15 +58,17 @@ from rlinf.envs import (
     NonoSandbox,
     OpenEnvAdapter,
     ProcessConfig,
-    ProcessEnv,
+    ProcessSandbox,
     ResourceSpec,
     SandboxCapabilities,
     SandboxRegistry,
     ShardConfig,
+    ShellEnv,
     SyncEnvClient,
     VectorEnv,
     register_env,
 )
+from rlinf.envs.process.host import ProcessEnv
 from rlinf.envs.sandbox import ExecResult
 from rlinf.envs.sim.g1_mimic.constants import ACTION_DIM
 from rlinf.envs.utils import get_env_attr
@@ -454,7 +456,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         from rlinf.envs import (
             Env, EvalResult, EnvServer, EnvClient, SyncEnvClient,
             EnvInstaller, EnvManifest, EnvRegistry, SandboxRegistry,
-            LocalSandbox, ProcessEnv, OpenEnvAdapter, register_env,
+            LocalSandbox, ProcessSandbox, ShellEnv, OpenEnvAdapter, register_env,
         )
 
         class _Grid(Env):
@@ -548,15 +550,16 @@ def test_env_server_rejects_string_constructor_and_supports_from_name_and_from_y
                 textwrap.dedent(
                     """
                     sandboxes:
-                      local_ws:
-                        type: local
+                      sim_proc:
+                        type: process
+                        num_threads: 2
                     rollout:
                       pipeline_stage_num: 2
                     env:
                       train:
                         env_type: unit_counter_env
                         total_num_envs: 4
-                        sandbox: local_ws
+                        sandbox: sim_proc
                     """
                 ),
                 encoding="utf-8",
@@ -736,11 +739,9 @@ def test_physical_env_hold_called_on_lease_expiry_and_immediate_release_on_close
 
 
 def test_sandbox_server_exec_files_cow_fork_and_cancel_group():
-    manifest = EnvManifest(name="ws_test", mode="session", sandbox="local")
-
     async def _run():
-        async with EnvServer.from_manifest(
-            manifest,
+        async with EnvServer.from_name(
+            "shell",
             num_envs=6,
             warm_size=1,
             sandbox=LocalSandbox(),
@@ -752,6 +753,12 @@ def test_sandbox_server_exec_files_cow_fork_and_cancel_group():
                 assert await root.get_file("data/seed.txt") == b"base-state"
                 res = await root.exec(["python3", "-c", "print(2 + 40)"])
                 assert res.exit_code == 0 and res.stdout.strip() == "42"
+                step_obs, rew, term, trunc, step_info = await root.step(
+                    ["python3", "-c", "print('shell-step')"]
+                )
+                assert step_obs.strip() == "shell-step"
+                assert rew == 0.0 and not term and not trunc
+                assert step_info["exit_code"] == 0
 
                 # Path traversal must be rejected with HTTP 400.
                 with pytest.raises(RPCError) as trav:
@@ -937,6 +944,11 @@ def test_sandboxes_yaml_parsing_and_validation():
     cfg = OmegaConf.create(
         {
             "sandboxes": {
+                "sim_proc": {
+                    "type": "process",
+                    "num_threads": 2,
+                    "rpc_timeout_s": 60.0,
+                },
                 "ws": {"type": "local"},
                 "dev": {"type": "container", "image": "python:3.11-slim", "cpu": 4},
             },
@@ -944,12 +956,11 @@ def test_sandboxes_yaml_parsing_and_validation():
                 "train": {
                     "env_type": "maniskill",
                     "python": "/opt/venv/maniskill/bin/python",
-                    "process": {"num_threads": 2, "rpc_timeout_s": 60.0},
-                    "sandbox": "ws",
+                    "sandbox": "sim_proc",
                     "transport_compression": "none",
                 },
                 "eval": {
-                    "env_type": "swe_bench",
+                    "env_type": "shell",
                     "sandbox": "dev",
                     "endpoint": "http://127.0.0.1:8000",
                 },
@@ -958,6 +969,10 @@ def test_sandboxes_yaml_parsing_and_validation():
     )
     validate_env_sandbox_cfg(cfg)
     sbs = parse_sandboxes_cfg(cfg.sandboxes)
+    resolved_proc = resolve_env_sandbox("sim_proc", sbs)
+    assert isinstance(resolved_proc, ProcessSandbox)
+    assert resolved_proc.num_threads == 2
+    assert resolved_proc.rpc_timeout_s == 60.0
     assert isinstance(resolve_env_sandbox("ws", sbs), LocalSandbox)
     assert isinstance(resolve_env_sandbox("dev", sbs), ContainerSandbox)
 
@@ -1399,7 +1414,7 @@ def test_from_yaml_composes_hydra_defaults_and_enforces_sandboxes_schema(
             """
             env:
               train:
-                env_type: python_sandbox
+                env_type: shell
                 sandbox: local
             """
         ),
@@ -1894,7 +1909,9 @@ def test_from_yaml_embodied_recipes_and_spec_file_serve_entrypoint(
         check=False,
     )
     assert cli_proc.returncode == 0, cli_proc.stderr
-    assert "python_sandbox" in cli_proc.stdout
+    assert "shell" in cli_proc.stdout
+    assert "python_sandbox" not in cli_proc.stdout
+    assert "swe_bench" not in cli_proc.stdout
 
     # 3. `rlinf env serve` execve spec-file launch runs without ready_file, prints banner,
     #    serves HTTP /health, unlinks spec, and exits cleanly on SIGTERM (F2).
@@ -2104,7 +2121,10 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
     async def _run():
         nonlocal gate_started, gate_release, slow_mode
         manifest = EnvManifest(
-            name="slow_task_env", mode="session", sandbox="slow_task_sb"
+            name="slow_task_env",
+            mode="session",
+            loader=ShellEnv,
+            sandbox="slow_task_sb",
         )
         # 1. cancel_group() during slow sandbox start in _handle_reset cleans up without leak (F4).
         async with EnvServer.from_manifest(
@@ -2707,7 +2727,10 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
     #    normalized shard env counts, preventing cross-shard collisions (F4).
     shard_spec = {
         "manifest": EnvManifest(
-            name="shard_session_demo", mode="session", sandbox="local"
+            name="shard_session_demo",
+            mode="session",
+            loader=ShellEnv,
+            sandbox="local",
         ).to_dict(),
         "num_envs": 4,
         "sandbox": LocalSandbox().to_config(),
@@ -2907,7 +2930,10 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         seen_tasks.clear()
         task_sandboxes.clear()
         task_manifest = EnvManifest(
-            name="recording_task_env", mode="session", sandbox="recording_task_sb"
+            name="recording_task_env",
+            mode="session",
+            loader=ShellEnv,
+            sandbox="recording_task_sb",
         )
         async with EnvServer.from_manifest(
             task_manifest, num_envs=1, sandbox=_RecordingTaskSandbox()
@@ -2938,6 +2964,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         tpl_manifest = EnvManifest(
             name="templated_img_env",
             mode="session",
+            loader=ShellEnv,
             sandbox="container",
             image="repo/{task_id}:latest",
         )
@@ -2952,7 +2979,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
         # and recycle back into the warm pool on release.
         warm_manifest = EnvManifest(
-            name="warm_local_env", mode="session", sandbox="local"
+            name="warm_local_env", mode="session", loader=ShellEnv, sandbox="local"
         )
         async with EnvServer.from_manifest(
             warm_manifest, num_envs=2, sandbox=LocalSandbox(), warm_size=2
@@ -3118,6 +3145,7 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
         c_manifest = EnvManifest(
             name="container_warm_demo",
             mode="session",
+            loader=ShellEnv,
             sandbox="container",
             image="python:3.11-slim",
         )
@@ -3189,7 +3217,10 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
                 teardown_state["completed"] = True
 
         reap_manifest = EnvManifest(
-            name="reap_shield_demo", mode="session", sandbox="slow_close_reap_sb"
+            name="reap_shield_demo",
+            mode="session",
+            loader=ShellEnv,
+            sandbox="slow_close_reap_sb",
         )
         srv_reap = EnvServer.from_manifest(
             reap_manifest,
@@ -3544,15 +3575,24 @@ def test_batch_vector_env_respawn_offload_and_tensor_ownership():
 def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
     from rlinf.envs import (
         BatchVectorEnv,
-        ProcessEnv,
+        ProcessSandbox,
         SandboxRegistry,
         per_env,
     )
-    from rlinf.envs.sim.isaaclab.isaaclab_env import _IsaacLabWorkerEnv
     from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 
-    # 1. Built-in sandboxes exclude hollow 'process' backend.
-    assert "process" not in SandboxRegistry.list_sandboxes()
+    # 1. ProcessSandbox is registered as a hosting sandbox (supports_env_host=True, supports_exec=False),
+    #    and built-in isaaclab / polaris manifests declare sandbox="process" cleanly.
+    assert "process" in SandboxRegistry.list_sandboxes()
+    proc_caps = ProcessSandbox.probe()
+    assert proc_caps.supports_env_host is True
+    assert proc_caps.supports_exec is False
+    assert proc_caps.supports_vectorized is True
+    assert proc_caps.supports_gpu is True
+    assert EnvRegistry.get("isaaclab").sandbox == "process"
+    assert EnvRegistry.get("polaris").sandbox == "process"
+    assert EnvRegistry.get("libero").sandbox is None
+    assert EnvRegistry.get("shell").sandbox == "nono"
 
     # 2. BatchVectorEnv wraps Env × N transparently in subprocess mode with offload.
     with BatchVectorEnv(
@@ -3655,12 +3695,30 @@ def test_process_sandbox_batch_vector_env_and_migrated_worker_wrappers():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         marker = str(Path(tmpdir) / "closed.txt")
-        with ProcessEnv(
-            functools.partial(
-                _IsaacLabWorkerEnv, lambda: (_FakeIsaacEnv(), _FakeSimApp(marker))
-            )
+        proc_sb = ProcessSandbox()
+
+        class _FakeIsaacVectorEnv(VectorEnv):
+            num_envs = 2
+            device = torch.device("cpu")
+
+            def __init__(self, log_file: str) -> None:
+                self._env = _FakeIsaacEnv()
+                self._sim_app = _FakeSimApp(log_file)
+
+            def reset(self, *, seed=None, options=None, env_ids=None):
+                del options
+                return self._env.reset(seed=seed, env_ids=env_ids)
+
+            def step(self, actions):
+                return self._env.step(actions)
+
+            def close(self) -> None:
+                self._env.close()
+                self._sim_app.close()
+
+        with proc_sb.host_env(
+            functools.partial(_FakeIsaacVectorEnv, marker), default_num_envs=2
         ) as worker:
-            assert worker.call("device") == torch.device("cpu")
             obs, _ = worker.reset(seed=7, env_ids=torch.tensor([0, 1]))
             assert obs == {"seed": 7, "ids": [0, 1]}
             step_obs, rew, *_ = worker.step(torch.tensor([1.0, 2.0]))
@@ -3687,14 +3745,15 @@ assert "numpy" not in sys.modules, "sandbox import must not pull numpy"
 assert "torch" not in sys.modules, "sandbox import must not pull torch"
 assert "ray" not in sys.modules, "sandbox import must not pull ray"
 assert "local" in SandboxRegistry.list_sandboxes()
+assert "process" in SandboxRegistry.list_sandboxes()
 assert "venv" not in SandboxRegistry.list_sandboxes()
-assert "process" not in SandboxRegistry.list_sandboxes()
 assert SandboxRegistry.get("local") is LocalSandbox
+assert SandboxRegistry.get("process").probe().supports_env_host is True
 assert "msgpack" not in sys.modules, "SandboxRegistry must stay pure Python"
 assert "torch" not in sys.modules, "RLINF_EXT_MODULE load must not pull torch"
 assert "ray" not in sys.modules, "RLINF_EXT_MODULE load must not pull ray"
 
-from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessConfig, per_env
+from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessConfig, ProcessSandbox, ShellEnv, per_env
 
 assert "torch" not in sys.modules, "torch should not be imported"
 assert "ray" not in sys.modules, "ray should not be imported"
@@ -4123,7 +4182,7 @@ class _TuningProbeEnv(Env):
 
 
 class _ManagedBatchTuningEnv(BatchVectorEnv[_TuningProbeEnv]):
-    """BatchVectorEnv subclass hosted directly by EnvServer (must not double-nest)."""
+    """BatchVectorEnv subclass reading ``ProcessConfig.from_cfg(cfg)``."""
 
     def __init__(
         self,
@@ -4131,8 +4190,10 @@ class _ManagedBatchTuningEnv(BatchVectorEnv[_TuningProbeEnv]):
         process: Any = None,
         cfg: Any = None,
     ) -> None:
-        del cfg
-        super().__init__(_TuningProbeEnv, num_envs=num_envs, process=process)
+        resolved_process = (
+            process if process is not None else ProcessConfig.from_cfg(cfg)
+        )
+        super().__init__(_TuningProbeEnv, num_envs=num_envs, process=resolved_process)
 
 
 class _CfgForwardManagedEnv(VectorEnv):
@@ -4236,9 +4297,9 @@ def test_env_server_auto_state_offload_preserves_state_and_record_video_wrapper(
     asyncio.run(_run())
 
 
-def test_process_config_os_tuning_and_single_layer_subprocess_guarantee():
-    """ProcessConfig applies OS tuning in children and EnvServer never double-nests subprocesses."""
-    from rlinf.envs import BatchVectorEnv, ProcessConfig, ProcessEnv
+def test_process_config_os_tuning_and_process_sandbox_hosting():
+    """ProcessConfig applies OS tuning in ProcessSandbox and BatchVectorEnv children."""
+    from rlinf.envs import BatchVectorEnv, ProcessConfig, ProcessSandbox
     from rlinf.envs.serving.inspector import _EnvInspector
 
     chosen_cores: tuple[int, ...] | None = None
@@ -4252,9 +4313,14 @@ def test_process_config_os_tuning_and_single_layer_subprocess_guarantee():
         cpu_affinity=chosen_cores,
         env_vars={"RLINF_PROC_TUNING_TAG": "tuned"},
     )
+    proc_sb = ProcessSandbox(
+        num_threads=2,
+        cpu_affinity=chosen_cores,
+        env_vars={"RLINF_PROC_TUNING_TAG": "tuned"},
+    )
 
-    # 1. ProcessEnv applies num_threads, env_vars, and cpu_affinity inside child.
-    with ProcessEnv(_TuningProbeEnv, process=cfg) as penv:
+    # 1. ProcessSandbox applies num_threads, env_vars, and cpu_affinity inside child.
+    with proc_sb.clone().host_env(_TuningProbeEnv) as penv:
         info = penv.probe()
         assert info["pid"] != os.getpid()
         assert info["ppid"] == os.getpid()
@@ -4275,13 +4341,27 @@ def test_process_config_os_tuning_and_single_layer_subprocess_guarantee():
             if chosen_cores is not None:
                 assert info["affinity"] == list(chosen_cores)
 
-    # 3. EnvServer never wraps BatchVectorEnv or manages_subprocesses=True envs in ProcessEnv;
-    #    it forwards ProcessConfig so there is strictly at most 1 subprocess layer.
+    # 3. EnvServer hosts both Env and VectorEnv cleanly in ProcessSandbox, while
+    #    BatchVectorEnv subclasses run in-process on EnvServer with their own pool.
     async def _run():
+        async with EnvServer(
+            _TuningProbeEnv,
+            num_envs=2,
+            sandbox=proc_sb,
+        ) as proc_srv:
+            async with proc_srv.client() as root:
+                obs0, _ = await root[0].reset()
+                obs1, _ = await root[1].reset()
+                assert obs0["pid"] != os.getpid() and obs1["pid"] != os.getpid()
+                assert obs0["pid"] != obs1["pid"]
+                assert obs0["omp"] == "2" and obs0["tag"] == "tuned"
+                if chosen_cores is not None:
+                    assert obs0["affinity"] == list(chosen_cores)
+
         async with EnvServer(
             _ManagedBatchTuningEnv,
             num_envs=2,
-            process=cfg,
+            env_cfg={"process": cfg.to_dict()},
         ) as batch_srv:
             assert _EnvInspector.find_process_env(batch_srv._envs[0].env) is None
             async with batch_srv.client() as client:
@@ -4291,24 +4371,6 @@ def test_process_config_os_tuning_and_single_layer_subprocess_guarantee():
                 assert obs_batch["ppid"] == [os.getpid(), os.getpid()]
                 assert obs_batch["omp"] == ["2", "2"]
                 assert obs_batch["tag"] == ["tuned", "tuned"]
-
-        manifest = EnvManifest.embodied(
-            "cfg_fwd_managed",
-            loader=_CfgForwardManagedEnv,
-            manages_subprocesses=True,
-        )
-        async with EnvServer.from_manifest(
-            manifest,
-            num_envs=2,
-            process={"num_threads": 3, "env_vars": {"RLINF_PROC_TUNING_TAG": "fwd"}},
-            env_cfg={"foo": "bar"},
-        ) as managed_srv:
-            assert _EnvInspector.find_process_env(managed_srv._envs[0].env) is None
-            async with managed_srv.client() as client:
-                received = await client[0].get_received_process()
-                assert received is not None
-                assert received["num_threads"] == 3
-                assert received["env_vars"] == {"RLINF_PROC_TUNING_TAG": "fwd"}
 
     asyncio.run(_run())
 
@@ -5243,19 +5305,21 @@ def test_process_env_lifecycle_error_propagation_nonblocking_close_and_timeout()
         timed.close()
 
 
-def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
+def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
     tmp_path: Path,
 ):
-    """Layer 1 (python), Layer 2 (subprocess), and Layer 3 (LocalSandbox) compose cleanly."""
+    """Venv isolation + unified Sandbox modes (Mode A hosted / Mode B injected) compose cleanly."""
     # Invalid combinations fail fast at construction time.
-    with pytest.raises(ValueError, match="Cannot combine process="):
-        EnvServer(CounterEnv, process=True, sandbox=LocalSandbox())
-    with pytest.raises(
-        ValueError, match="neither a Python loader/factory nor a Sandbox"
-    ):
+    with pytest.raises(ValueError, match="does not support host_env"):
+        EnvServer(CounterEnv, sandbox=LocalSandbox())
+    with pytest.raises(ValueError, match="does not support command/file execution"):
+        EnvServer(ShellEnv, sandbox=ProcessSandbox())
+    with pytest.raises(ValueError, match="requires an injected sandbox"):
+        EnvServer(ShellEnv)
+    with pytest.raises(ValueError, match="must declare an Env or VectorEnv"):
         EnvServer.from_manifest(EnvManifest(name="empty_env", mode="session"))
 
-    # Layer 1 + Layer 3 combined: explicit python venv + per-lease LocalSandbox.
+    # Venv + Mode B (injected LocalSandbox): isolated Python server + per-instance workspace.
     wrapper_py = tmp_path / "layer1_py"
     wrapper_py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
     wrapper_py.chmod(0o755)
@@ -5270,24 +5334,24 @@ def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
             assert iso_srv._child_proc is not None
             async with iso_srv.client() as c:
                 await c.reset(seed=7)
-                await c.put_file("hello.txt", b"layer1+layer3")
-                assert await c.get_file("hello.txt") == b"layer1+layer3"
+                await c.put_file("hello.txt", b"venv+injected")
+                assert await c.get_file("hello.txt") == b"venv+injected"
                 res = await c.exec(["cat", "hello.txt"])
-                assert res.exit_code == 0 and res.stdout == "layer1+layer3"
+                assert res.exit_code == 0 and res.stdout == "venv+injected"
 
-        # Layer 2: process=True gives each hosted instance its own child process,
+        # Mode A (hosted in ProcessSandbox): each hosted instance gets its own child process,
         # preserves static_spec, filters reset kwargs, runs hold() -> on_release(),
         # and shuts down promptly even if a child call is hung.
         async with EnvServer(
             _SubprocessLifecycleEnv,
             num_envs=2,
-            process=True,
+            sandbox=ProcessSandbox(),
             env_cfg=OmegaConf.create({"tag": "v2"}),
         ) as sub_srv:
             async with sub_srv.client() as root:
                 # static_spec is advertised on /health before any reset().
                 assert root.spec == {"kind": "subprocess_demo", "tag": "v2"}
-                # Reset passes extra env_ids kwarg; ProcessEnv filters to child's reset(seed=...).
+                # Reset passes extra env_ids kwarg; ProcessSandbox filters to child's reset(seed=...).
                 obs0, info0 = await root[0].reset(seed=10, env_ids=[0])
                 obs1, info1 = await root[1].reset(seed=10)
                 assert obs0["pid"] != os.getpid()
@@ -5296,12 +5360,12 @@ def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
                 assert info0["seed_offset"] == 0 and info1["seed_offset"] == 1
                 assert obs0["pos"] == 10 and obs1["pos"] == 11
 
-                # Releasing warm subprocess slot runs hold() then on_release() in order.
+                # Releasing warm subprocess instance runs hold() then on_release() in order.
                 await root[0].release()
                 await root[0].reset(seed=1)
                 assert await root[0].get_events() == ["hold", "on_release"]
 
-                # Starting a hung step on slot 1 does not stall EnvServer.close().
+                # Starting a hung step on instance 1 does not stall EnvServer.close().
                 hung_task = asyncio.create_task(root[1].step("hang"))
                 await asyncio.sleep(0.2)
                 t0 = time.monotonic()
@@ -5311,6 +5375,80 @@ def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
                     await asyncio.wait_for(hung_task, timeout=3.0)
                 except Exception:
                     pass
+
+        # Mode A also works on VectorEnv (unified Sandbox for both Env and VectorEnv).
+        async with EnvServer(
+            _StateOffloadVectorEnv,
+            num_envs=2,
+            sandbox=ProcessSandbox(num_threads=2),
+        ) as vec_proc_srv:
+            async with vec_proc_srv.client() as root:
+                await root[0].reset()
+                await root[0].step(3)
+                rc, sc, pid = await root[0].counts()
+                assert (rc, sc) == (1, 3) and pid != os.getpid()
+
+        # F1: ProcessSandbox fails fast on unsupported Sandbox resource/network fields.
+        with pytest.raises(ValueError, match="Invalid fields for ProcessSandbox"):
+            SandboxRegistry.from_config({"type": "process", "memory_mb": 4096})
+        with pytest.raises(ValueError, match="Invalid fields for ProcessSandbox"):
+            SandboxRegistry.from_config({"type": "process", "network": False})
+
+        # F2: Mode A forwards manifest.env_vars to ProcessSandbox, and async-started
+        #     ProcessSandbox allows hosting one environment cleanly.
+        env_manifest = EnvManifest(
+            name="manifest_env_probe",
+            mode="session",
+            loader=_TuningProbeEnv,
+            sandbox="process",
+            env_vars={"RLINF_PROC_TUNING_TAG": "from_manifest"},
+        )
+        async with EnvServer.from_manifest(env_manifest, num_envs=1) as manifest_srv:
+            async with manifest_srv.client() as c:
+                obs, _ = await c.reset()
+                assert obs["pid"] != os.getpid()
+                assert obs["tag"] == "from_manifest"
+
+        async with ProcessSandbox(
+            env_vars={"RLINF_PROC_TUNING_TAG": "from_async_ctx"}
+        ) as ctx_sb:
+            hosted = ctx_sb.host_env(_TuningProbeEnv)
+            assert hosted.probe()["tag"] == "from_async_ctx"
+            with pytest.raises(RuntimeError, match="already hosting"):
+                ctx_sb.host_env(_TuningProbeEnv)
+
+        # F3: Minimal built-in manifests inherit built-in sandbox unless explicitly overridden.
+        assert (
+            EnvRegistry.from_raw_manifest({"name": "isaaclab", "deps": ["foo"]}).sandbox
+            == "process"
+        )
+        assert EnvRegistry.from_raw_manifest({"name": "shell"}).sandbox == "nono"
+        assert (
+            EnvRegistry.from_raw_manifest({"name": "isaaclab", "sandbox": None}).sandbox
+            is None
+        )
+
+        # F4: EnvServer.from_yaml inherits top-level env.sandbox and env.warm_size (EnvWorker parity).
+        top_yaml = tmp_path / "top_env_defaults.yaml"
+        top_yaml.write_text(
+            textwrap.dedent(
+                """
+                sandboxes:
+                  ws_default:
+                    type: local
+                env:
+                  sandbox: ws_default
+                  warm_size: 1
+                  train:
+                    env_type: shell
+                    total_num_envs: 2
+                """
+            ),
+            encoding="utf-8",
+        )
+        async with EnvServer.from_yaml(top_yaml, split="train") as top_srv:
+            assert top_srv.warm_count == 1
+            assert isinstance(top_srv._sandbox_blueprint, LocalSandbox)
 
     asyncio.run(_run())
 
@@ -5754,8 +5892,10 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
                 )
                 await c.pause()
 
-        # 6. Env defining offload(clear_cache=...) without onload() works under process=True.
-        async with EnvServer(_OffloadOnlyEnv, num_envs=1, process=True) as off_srv:
+        # 6. Env defining offload(clear_cache=...) without onload() works under ProcessSandbox.
+        async with EnvServer(
+            _OffloadOnlyEnv, num_envs=1, sandbox=ProcessSandbox()
+        ) as off_srv:
             async with off_srv.client() as c:
                 assert "offload" in c.methods and "onload" not in c.methods
                 await c.reset()
@@ -5763,11 +5903,11 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
                 await c.pause()
                 assert await c.get_offload_calls() == [False, True]
 
-        # 7. VectorEnv with cfg-dependent static_spec(cfg) preserves spec under process=True.
+        # 7. VectorEnv with cfg-dependent static_spec(cfg) preserves spec under ProcessSandbox.
         async with EnvServer(
             _VectorStaticSpecEnv,
             num_envs=2,
-            process=True,
+            sandbox=ProcessSandbox(),
             env_cfg={"tag": "v2"},
         ) as spec_srv:
             async with spec_srv.client() as c:
@@ -5781,48 +5921,22 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
         ) as opt_out_srv:
             assert _EnvInspector.find_process_env(opt_out_srv._envs[0].env) is None
 
-        # 9. Explicit process=False strips env_cfg.process for manages_subprocesses=True envs,
-        #    while unset process=None preserves tri-state None in write_launch_spec, and
-        #    process=False + enable_offload=True fails fast for state-offload envs.
-        managed_manifest = EnvManifest.embodied(
-            "strip_proc_managed",
-            loader=_CfgForwardManagedEnv,
-            manages_subprocesses=True,
-        )
-        async with EnvServer.from_manifest(
-            managed_manifest,
+        # 9. enable_offload=True upgrades explicit ProcessSandbox(num_threads=2) to
+        #    process_respawn while preserving OS tuning, and write_launch_spec serializes it cleanly.
+        async with EnvServer(
+            _StateOffloadVectorEnv,
             num_envs=2,
-            process=False,
-            env_cfg={"process": {"num_threads": 4}},
-        ) as strip_srv:
-            spec_disabled = tmp_path / "spec_disabled.json"
-            strip_srv.write_launch_spec(spec_disabled)
-            assert (
-                json.loads(spec_disabled.read_text(encoding="utf-8"))["process"]
-                is False
-            )
-            async with strip_srv.client() as c:
-                assert await c[0].get_received_process() is None
-
-        inherit_srv = EnvServer.from_manifest(
-            managed_manifest,
-            num_envs=2,
-            env_cfg={"process": {"num_threads": 4}},
-        )
-        spec_unset = tmp_path / "spec_unset.json"
-        inherit_srv.write_launch_spec(spec_unset)
-        assert json.loads(spec_unset.read_text(encoding="utf-8"))["process"] is None
-
-        with pytest.raises(
-            ValueError, match="Cannot combine process=False with enable_offload=True"
-        ):
-            async with EnvServer(
-                _StateOffloadVectorEnv,
-                num_envs=2,
-                process=False,
-                env_cfg={"enable_offload": True},
-            ):
-                pass
+            sandbox=ProcessSandbox(num_threads=2),
+            env_cfg={"enable_offload": True},
+        ) as offload_proc_srv:
+            spec_proc = tmp_path / "spec_proc.json"
+            offload_proc_srv.write_launch_spec(spec_proc)
+            spec_data = json.loads(spec_proc.read_text(encoding="utf-8"))
+            assert spec_data["sandbox"]["type"] == "process"
+            assert spec_data["sandbox"]["num_threads"] == 2
+            proc_env = _EnvInspector.find_process_env(offload_proc_srv._envs[0].env)
+            assert proc_env is not None and proc_env.supports_offload
+            assert proc_env.process_config.num_threads == 2
 
     asyncio.run(_run())
 
@@ -5918,11 +6032,11 @@ def test_process_boundary_rpc_isolation_offload_parity_and_async_in_process():
         assert obs == [5, 10]
     assert all(inst.closed for inst in async_instances)
 
-    # 6. EnvServer excludes BatchVectorEnv.call from /rpc, rejects cooperative-stop + process=True,
+    # 6. EnvServer excludes BatchVectorEnv.call from /rpc, rejects cooperative-stop + ProcessSandbox,
     #    and sync in-process async calls fail fast inside a running asyncio event loop.
     async def _run_async() -> None:
         with pytest.raises(ValueError, match="cooperative stop"):
-            async with EnvServer(_CoopStopBoundaryEnv, process=True):
+            async with EnvServer(_CoopStopBoundaryEnv, sandbox=ProcessSandbox()):
                 pass
 
         async with EnvServer(_HostedSecretBatchEnv) as srv:

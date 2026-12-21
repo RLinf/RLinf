@@ -1,50 +1,52 @@
 Serve and Isolate Environments
 ==============================
 
-Use this guide to isolate simulators in separate Python virtual environments, run thread-unsafe tasks in child processes, contain agent tasks in sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
+Use this guide to isolate simulators in separate Python virtual environments, host thread-unsafe or GPU-offloaded simulators in child-process sandboxes, contain untrusted agent tasks in workspace or container sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
 
-Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and two-level isolation work, see :doc:`../concepts/env_server`.
+Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and unified sandbox boundary work, see :doc:`../concepts/env_server`.
 
 Install and Verify Environments
 -------------------------------
 
 ``rlinf env`` stores isolated virtual environments and registry metadata under one ``--dir`` root (default ``./.rlinf``).
 
-1. Install an environment by built-in name, or pass a directory containing ``manifest.yaml`` or ``openenv.yaml``:
+1. Install an environment by built-in name (such as ``shell``), or pass a directory containing ``manifest.yaml`` or ``openenv.yaml``:
 
    .. code-block:: bash
 
-      rlinf env install python_sandbox --sandbox local --dir ./.rlinf
+      rlinf env install shell --sandbox local --dir ./.rlinf
 
-   Omit ``--sandbox`` for plain Python tasks or simulators that do not need a sandbox. Add ``--dry-run`` to preview the plan without writing files, or ``--use-mirror`` to use mainland China PyPI mirrors.
+   Omit ``--sandbox`` to use the environment's default runtime. Add ``--dry-run`` to preview the plan without writing files, or ``--use-mirror`` to use mainland China PyPI mirrors.
 
 2. Check host sandbox support and list available environments (built-in, registered, and installed):
 
    .. code-block:: bash
 
-      rlinf env doctor python_sandbox --dir ./.rlinf
+      rlinf env doctor shell --dir ./.rlinf
       rlinf env list --dir ./.rlinf
 
 3. Remove an installed environment:
 
    .. code-block:: bash
 
-      rlinf env remove python_sandbox --dir ./.rlinf
+      rlinf env remove shell --dir ./.rlinf
 
-Configure Runtime and Sandboxes in YAML
----------------------------------------
+Configure Venvs and Sandboxes in YAML
+-------------------------------------
 
-Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment. Set ``process`` to ``true`` for default subprocess isolation, or set nested keys under ``process`` to tune CPU threads, affinity, RPC timeouts, and offload mode; simulators that already run multiple worker processes inherit these settings directly without nesting another process layer.
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another Python virtual environment.
 
-To give each active session a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
+To attach a sandbox—either hosting an entire simulator in a child-process sandbox or injecting a workspace or container sandbox into an agent environment—define named sandboxes under top-level ``sandboxes`` and reference one with ``sandbox`` (for mixing multiple isolated environments in one run, see :doc:`hetero_envs`):
 
 .. code-block:: yaml
 
    sandboxes:
-     dev:
+     sim_proc:
+       type: process
+       num_threads: 4
+     dev_container:
        type: container
        image: "python:3.11-slim"
-       cpu: 4
        memory_mb: 8192
        warm_size: 4  # pre-warmed standby containers
 
@@ -53,13 +55,13 @@ To give each active session a workspace or container sandbox, define it under ``
        env_type: maniskill
        total_num_envs: 64
        python: /opt/venv/maniskill/bin/python
-       process:
-         num_threads: 4
-         cpu_affinity: [0, 1, 2, 3]
+       sandbox: sim_proc
      eval:
-       env_type: swe_bench
+       env_type: shell
        total_num_envs: 8
-       sandbox: dev
+       sandbox: dev_container
+
+Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
 
 To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
 
@@ -117,7 +119,7 @@ Standalone Python scripts can launch a managed local server or attach to an exis
    from rlinf.envs import EnvClient, LocalSandbox
 
    with EnvClient.launch(
-       "python_sandbox",
+       "shell",
        num_envs=4,
        dir="./.rlinf",
        sandbox=LocalSandbox(),
@@ -127,7 +129,7 @@ Standalone Python scripts can launch a managed local server or attach to an exis
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-Exiting the ``with`` block releases the occupied instance and stops the managed server. Pass ``python=...`` for a separate virtual environment, or pass ``process=True`` or a dict of process options for subprocess isolation; call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To parallelize a single-scene Python environment across local worker processes, see :doc:`../extending/new_env`.
+Exiting the ``with`` block releases the occupied instance and stops the managed server. Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2)`` to run a standard Python or simulator environment inside a dedicated child process, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To build custom environments or parallelize a single-scene CPU simulator across worker processes, see :doc:`../extending/new_env`.
 
 Caveats
 -------
@@ -141,7 +143,7 @@ Training runs close env workers on both normal and failed exits and release resi
 See Also
 --------
 
-- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and two-level isolation.
+- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and unified sandbox boundary.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
-- :doc:`../extending/new_env` to add a custom Python task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
+- :doc:`../extending/new_env` to add a custom Python task, injected-sandbox task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

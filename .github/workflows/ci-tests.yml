@@ -160,6 +160,7 @@ jobs:
               - 'rlinf/envs/__init__.py'
               - 'rlinf/envs/builtins.py'
               - 'rlinf/envs/env.py'
+              - 'rlinf/envs/shell_env.py'
               - 'rlinf/envs/install/**'
               - 'rlinf/envs/layout.py'
               - 'rlinf/envs/policy_obs.py'

@@ -425,15 +425,6 @@ class EnvWorker(Worker):
         )
         env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
         python_exec = env_cfg.get("python", None) or self.cfg.env.get("python", None)
-        raw_process = env_cfg.get("process", None)
-        if raw_process is None:
-            raw_process = self.cfg.env.get("process", None)
-        if raw_process is None or isinstance(raw_process, bool):
-            process_cfg: Any = raw_process
-        elif OmegaConf.is_config(raw_process):
-            process_cfg = OmegaConf.to_container(raw_process, resolve=True)
-        else:
-            process_cfg = raw_process
         sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
         sandbox_ref = env_cfg.get("sandbox", None) or self.cfg.env.get("sandbox", None)
         sandbox_override = resolve_env_sandbox(sandbox_ref, sandboxes, path=env_path)
@@ -549,7 +540,6 @@ class EnvWorker(Worker):
                     num_envs=stage_num_envs,
                     dir=env_dir,
                     python=python_exec,
-                    process=process_cfg,
                     sandbox=sandbox_override,
                     env_cfg=env_cfg,
                     warm_size=warm_size,

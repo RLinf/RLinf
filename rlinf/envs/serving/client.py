@@ -47,7 +47,6 @@ from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
-from ..process.config import ProcessConfig
 from ..sandbox import ExecResult, Sandbox
 from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
 from .server import EnvServer
@@ -323,7 +322,6 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -348,7 +346,6 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -373,7 +370,6 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -397,7 +393,6 @@ class EnvClient(Generic[EnvT]):
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         env_cfg: Any = None,
         cluster: Cluster | None = None,
@@ -424,7 +419,6 @@ class EnvClient(Generic[EnvT]):
                 host=host,
                 port=port,
                 python=python,
-                process=process,
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,
@@ -443,7 +437,6 @@ class EnvClient(Generic[EnvT]):
                 host=host,
                 port=port,
                 python=python,
-                process=process,
                 sandbox=sandbox,
                 dir=dir,
                 warm_size=warm_size,

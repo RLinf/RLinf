@@ -35,6 +35,11 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.shell_env.ShellEnv
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
 环境服务
 --------
 
@@ -50,14 +55,10 @@ Env 接口
    :members:
    :member-order: bysource
 
-子进程托管
-----------
+进程配置
+--------
 
 .. autoclass:: rlinf.envs.process.config.ProcessConfig
-   :members:
-   :member-order: bysource
-
-.. autoclass:: rlinf.envs.process.host.ProcessEnv
    :members:
    :member-order: bysource
 
@@ -95,6 +96,11 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.sandbox.process.ProcessSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
    :show-inheritance:
    :members:
@@ -105,11 +111,30 @@ Env 接口
    :members:
    :member-order: bysource
 
+.. autoclass:: rlinf.envs.sandbox.nono.NonoSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.bwrap.BwrapSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.container.ContainerSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
 .. autoclass:: rlinf.envs.sandbox.base.IsolationLevel
    :members:
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.sandbox.base.SandboxCapabilities
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.LeaseSpec
    :members:
    :member-order: bysource
 

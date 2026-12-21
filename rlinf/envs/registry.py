@@ -30,7 +30,6 @@ from rlinf.utils.ext_module import load_user_extension_module
 from .builtins import BUILTIN_ENV_CONFIG_POLICIES, BUILTIN_ENV_MANIFESTS
 from .env import EnvConfigPolicy, EnvMode
 from .install.manifest import EnvManifest, ResourceSpec
-from .process.config import ProcessConfig
 
 logger = logging.getLogger(__name__)
 
@@ -153,11 +152,11 @@ class EnvRegistry:
                 "mode",
                 "loader",
                 "physical",
-                "process",
-                "manages_subprocesses",
             ):
                 if field_name not in raw or raw[field_name] is None:
                     overrides[field_name] = getattr(builtin, field_name)
+            if "sandbox" not in raw and builtin.sandbox is not None:
+                overrides["sandbox"] = builtin.sandbox
             if overrides:
                 manifest = replace(manifest, **overrides)
         return manifest
@@ -245,8 +244,6 @@ def register_env(
     mode: EnvMode | str = EnvMode.SESSION,
     sandbox: str | None = None,
     physical: bool = False,
-    process: ProcessConfig | Mapping[str, Any] | bool | None = None,
-    manages_subprocesses: bool = False,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
     command: tuple[str, ...] = (),
@@ -267,10 +264,6 @@ def register_env(
             sandbox=sandbox,
             loader=target,
             physical=physical,
-            process=ProcessConfig.parse(
-                process, path=f"register_env({name!r}).process"
-            ),
-            manages_subprocesses=manages_subprocesses,
             image=image,
             command=tuple(command),
             deps=tuple(deps),

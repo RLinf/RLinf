@@ -452,7 +452,7 @@ class EnvInstaller:
                 resolved_manifest, sandbox=str(entry["sandbox"])
             )
         inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
-        if inst is None:
+        if inst is None or not type(inst).probe().supports_exec:
             py_candidate = (
                 self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
             )
@@ -481,7 +481,7 @@ class EnvInstaller:
                 detail = "python environment ready"
             return VerifyReport(
                 name=name,
-                sandbox="none",
+                sandbox=inst.name if inst is not None else "none",
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,

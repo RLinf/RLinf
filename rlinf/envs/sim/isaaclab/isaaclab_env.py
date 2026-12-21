@@ -13,8 +13,7 @@
 # limitations under the License.
 
 import copy
-import functools
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import gymnasium as gym
 import numpy as np
@@ -22,40 +21,6 @@ import torch
 from omegaconf import open_dict
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.process import ProcessConfig, ProcessEnv
-
-
-class _IsaacLabWorkerEnv:
-    """Single IsaacLab GPU simulator instance hosted inside a :class:`ProcessEnv` worker."""
-
-    def __init__(self, env_fn: Callable[[], tuple[Any, Any]]) -> None:
-        self.isaac_env, self.sim_app = env_fn()
-        self._device = self.isaac_env.device
-        self._closed = False
-
-    def device(self) -> Any:
-        return self._device
-
-    def reset(
-        self,
-        seed: Optional[int] = None,
-        env_ids: Optional[torch.Tensor] = None,
-    ) -> Any:
-        if env_ids is None:
-            return self.isaac_env.reset(seed=seed)
-        return self.isaac_env.reset(seed=seed, env_ids=env_ids.to(self._device))
-
-    def step(self, action: torch.Tensor) -> Any:
-        return self.isaac_env.step(action)
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self.isaac_env.close()
-        finally:
-            self.sim_app.close()
 
 
 class IsaaclabBaseEnv(gym.Env):
@@ -82,8 +47,9 @@ class IsaaclabBaseEnv(gym.Env):
         self.total_num_processes = total_num_processes
         self.worker_info = worker_info
         self.video_cfg = cfg.video_cfg
+        self._closed = False
         self._init_isaaclab_env()
-        self.device = self.env.call("device")
+        self.device = self.env.device
 
         self.task_description = cfg.init_params.task_description
         self._is_start = True  # if this is first time for simulator
@@ -101,13 +67,7 @@ class IsaaclabBaseEnv(gym.Env):
         raise NotImplementedError
 
     def _init_isaaclab_env(self):
-        env_fn = self._make_env_function()
-        self.env = ProcessEnv(
-            functools.partial(_IsaacLabWorkerEnv, env_fn),
-            process=ProcessConfig.from_cfg(self.cfg),
-            default_num_envs=self.num_envs,
-            cfg=self.cfg,
-        )
+        self.env, self._sim_app = self._make_env_function()()
         self.env.reset(seed=self.seed)
 
     def _init_metrics(self):
@@ -151,7 +111,7 @@ class IsaaclabBaseEnv(gym.Env):
         if env_ids is None:
             obs, _ = self.env.reset(seed=seed)
         else:
-            obs, _ = self.env.reset(seed=seed, env_ids=env_ids)
+            obs, _ = self.env.reset(seed=seed, env_ids=env_ids.to(self.device))
         infos = {}
         obs = self._wrap_obs(obs)
         self._reset_metrics(env_ids)
@@ -270,7 +230,13 @@ class IsaaclabBaseEnv(gym.Env):
         raise NotImplementedError
 
     def close(self):
-        self.env.close()
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.env.close()
+        finally:
+            self._sim_app.close()
 
     def update_reset_state_ids(self):
         """

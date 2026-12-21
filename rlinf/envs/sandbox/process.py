@@ -1,0 +1,213 @@
+# Copyright 2026 The RLinf Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""OS child-process Sandbox hosting an ``Env`` or ``VectorEnv`` over LocalConnection."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
+from typing import Any, ClassVar, TypeVar
+
+from ..install.manifest import EnvManifest
+from ..process.config import OffloadMode, ProcessConfig, StartMethod
+from .base import IsolationLevel, LeaseSpec, Sandbox, SandboxCapabilities
+from .registry import SandboxRegistry
+
+_ProcessSandboxSelfT = TypeVar("_ProcessSandboxSelfT", bound="ProcessSandbox")
+
+
+@SandboxRegistry.register("process")
+class ProcessSandbox(Sandbox):
+    """Isolate an :class:`Env` or :class:`VectorEnv` in a dedicated OS child process.
+
+    Runs the hosted environment on the child process's main thread over
+    :class:`LocalConnection` (shared memory, zero-pickle binary frames, and
+    CUDA IPC) with CPU thread caps, core pinning, RPC timeouts, and
+    ``offload="process_respawn"`` GPU memory release.
+    """
+
+    name: ClassVar[str] = "process"
+
+    def __init__(
+        self,
+        *,
+        start_method: StartMethod | str = StartMethod.SPAWN,
+        offload: OffloadMode | str = OffloadMode.NONE,
+        rpc_timeout_s: float | None = None,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool = True,
+    ) -> None:
+        super().__init__(env_vars=env_vars)
+        self._process_cfg = ProcessConfig(
+            start_method=StartMethod.parse(start_method),
+            offload=OffloadMode.parse(offload),
+            rpc_timeout_s=rpc_timeout_s,
+            num_threads=num_threads,
+            cpu_affinity=(tuple(cpu_affinity) if cpu_affinity is not None else None),
+            env_vars=dict(self.env_vars),
+            daemon=daemon,
+        )
+        self._hosted_env: Any = None
+
+    @property
+    def process_config(self) -> ProcessConfig:
+        """Resolved :class:`ProcessConfig` applied to the child process."""
+        return self._process_cfg
+
+    @property
+    def start_method(self) -> StartMethod:
+        return self._process_cfg.start_method
+
+    @property
+    def offload(self) -> OffloadMode:
+        return self._process_cfg.offload
+
+    @property
+    def rpc_timeout_s(self) -> float | None:
+        return self._process_cfg.rpc_timeout_s
+
+    @property
+    def num_threads(self) -> int | None:
+        return self._process_cfg.num_threads
+
+    @property
+    def cpu_affinity(self) -> tuple[int, ...] | None:
+        return self._process_cfg.cpu_affinity
+
+    @property
+    def daemon(self) -> bool:
+        return self._process_cfg.daemon
+
+    def with_offload(
+        self,
+        offload: OffloadMode | str = OffloadMode.PROCESS_RESPAWN,
+        *,
+        default_rpc_timeout_s: float = 120.0,
+        daemon: bool = False,
+    ) -> ProcessSandbox:
+        """Return an unstarted copy with ``offload`` enabled for respawn GPU release."""
+        cfg = self.to_config()
+        cfg["offload"] = OffloadMode.parse(offload).value
+        if cfg.get("rpc_timeout_s") is None:
+            cfg["rpc_timeout_s"] = default_rpc_timeout_s
+        cfg["daemon"] = daemon
+        return type(self).from_config(cfg)
+
+    def to_config(self) -> dict[str, Any]:
+        data = super().to_config()
+        proc_dict = self._process_cfg.to_dict()
+        proc_dict.pop("env_vars", None)
+        data.update(proc_dict)
+        return data
+
+    def _merge_env_vars(
+        self,
+        manifest: EnvManifest | None,
+        lease: LeaseSpec | None,
+    ) -> dict[str, str]:
+        merged = dict(manifest.env_vars) if manifest is not None else {}
+        merged.update(self._process_cfg.env_vars)
+        merged.update(self.env_vars)
+        if lease is not None and lease.env_vars:
+            merged.update(lease.env_vars)
+        return merged
+
+    @classmethod
+    def probe(cls) -> SandboxCapabilities:
+        return SandboxCapabilities(
+            isolation=IsolationLevel.OS,
+            supports_snapshot=False,
+            supports_fork=False,
+            supports_pause=True,
+            supports_gpu=True,
+            supports_vectorized=True,
+            supports_env_host=True,
+            supports_exec=False,
+            available=True,
+        )
+
+    def host_env(
+        self,
+        env_fn: Callable[[], Any],
+        *,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+        default_num_envs: int = 1,
+        cfg: Any = None,
+    ) -> Any:
+        """Launch ``env_fn`` inside a dedicated child process and return its handle."""
+        from ..process.host import ProcessEnv
+
+        if self._hosted_env is not None:
+            raise RuntimeError(
+                f"ProcessSandbox {self.instance_id!r} is already hosting an environment."
+            )
+        resolved = self._resolve_lease(manifest, lease)
+        if self.instance_id is None:
+            self.instance_id = resolved.lease_id
+        merged_env = self._merge_env_vars(manifest, resolved)
+        self.env_vars = merged_env
+        effective_cfg = replace(self._process_cfg, env_vars=merged_env)
+        self._process_cfg = effective_cfg
+        hosted = ProcessEnv(
+            env_fn,
+            process=effective_cfg,
+            default_num_envs=default_num_envs,
+            cfg=cfg,
+        )
+        self._hosted_env = hosted
+        self._started = True
+        self._alive = True
+        return hosted
+
+    async def start(
+        self: _ProcessSandboxSelfT,
+        manifest: EnvManifest | None = None,
+        lease: LeaseSpec | None = None,
+    ) -> _ProcessSandboxSelfT:
+        self._require_unstarted()
+        resolved = self._resolve_lease(manifest, lease)
+        self.instance_id = resolved.lease_id
+        merged_env = self._merge_env_vars(manifest, resolved)
+        self.env_vars = merged_env
+        self._process_cfg = replace(self._process_cfg, env_vars=merged_env)
+        self._started = True
+        self._alive = True
+        return self
+
+    async def health(self) -> bool:
+        if not self._alive:
+            return False
+        if self._hosted_env is not None:
+            return not self._hosted_env.is_closed
+        return True
+
+    async def pause(self) -> None:
+        if self._hosted_env is not None and self._hosted_env.supports_offload:
+            await asyncio.to_thread(self._hosted_env.offload)
+
+    async def resume(self) -> None:
+        if self._hosted_env is not None and self._hosted_env.supports_offload:
+            await asyncio.to_thread(self._hosted_env.onload)
+
+    async def close(self) -> None:
+        self._alive = False
+        hosted = self._hosted_env
+        self._hosted_env = None
+        if hosted is not None:
+            await asyncio.to_thread(hosted.close)

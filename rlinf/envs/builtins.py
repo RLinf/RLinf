@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 from .env import EnvConfigPolicy, EnvMode
-from .install.manifest import EnvManifest, LazyEnvLoader, ResourceSpec
+from .install.manifest import EnvManifest, LazyEnvLoader
 
 
 class BuiltinEnvCatalog:
@@ -206,6 +206,12 @@ class BuiltinEnvCatalog:
 
         return G1MimicEnv
 
+    @staticmethod
+    def load_shell(_env_cfg: Any = None) -> type[Any]:
+        from rlinf.envs.shell_env import ShellEnv
+
+        return ShellEnv
+
     # --- Embodied training-config validation hooks ---
 
     @staticmethod
@@ -280,38 +286,22 @@ class BuiltinEnvCatalog:
             "maniskill_rlt": embodied(
                 "maniskill_rlt", loader=LazyEnvLoader(cls.load_maniskill_rlt)
             ),
-            "libero": embodied(
-                "libero",
-                loader=LazyEnvLoader(cls.load_libero),
-                manages_subprocesses=True,
-            ),
+            "libero": embodied("libero", loader=LazyEnvLoader(cls.load_libero)),
             "robotwin": embodied("robotwin", loader=LazyEnvLoader(cls.load_robotwin)),
             "robodojo": embodied("robodojo", loader=LazyEnvLoader(cls.load_robodojo)),
             "isaaclab": embodied(
                 "isaaclab",
                 loader=LazyEnvLoader(cls.load_isaaclab),
-                manages_subprocesses=True,
+                sandbox="process",
             ),
             "metaworld": embodied(
-                "metaworld",
-                loader=LazyEnvLoader(cls.load_metaworld),
-                manages_subprocesses=True,
+                "metaworld", loader=LazyEnvLoader(cls.load_metaworld)
             ),
             "behavior": embodied("behavior", loader=LazyEnvLoader(cls.load_behavior)),
-            "calvin": embodied(
-                "calvin",
-                loader=LazyEnvLoader(cls.load_calvin),
-                manages_subprocesses=True,
-            ),
-            "robocasa": embodied(
-                "robocasa",
-                loader=LazyEnvLoader(cls.load_robocasa),
-                manages_subprocesses=True,
-            ),
+            "calvin": embodied("calvin", loader=LazyEnvLoader(cls.load_calvin)),
+            "robocasa": embodied("robocasa", loader=LazyEnvLoader(cls.load_robocasa)),
             "robocasa365": embodied(
-                "robocasa365",
-                loader=LazyEnvLoader(cls.load_robocasa365),
-                manages_subprocesses=True,
+                "robocasa365", loader=LazyEnvLoader(cls.load_robocasa365)
             ),
             "real": embodied(
                 "real", loader=LazyEnvLoader(cls.load_real), physical=True
@@ -319,11 +309,7 @@ class BuiltinEnvCatalog:
             "frankasim": embodied(
                 "frankasim", loader=LazyEnvLoader(cls.load_frankasim)
             ),
-            "habitat": embodied(
-                "habitat",
-                loader=LazyEnvLoader(cls.load_habitat),
-                manages_subprocesses=True,
-            ),
+            "habitat": embodied("habitat", loader=LazyEnvLoader(cls.load_habitat)),
             "world_model": embodied(
                 "world_model", loader=LazyEnvLoader(cls.load_world_model)
             ),
@@ -335,11 +321,7 @@ class BuiltinEnvCatalog:
                 "roboverse", loader=LazyEnvLoader(cls.load_roboverse)
             ),
             "geniesim": embodied("geniesim", loader=LazyEnvLoader(cls.load_geniesim)),
-            "d4rl": embodied(
-                "d4rl",
-                loader=LazyEnvLoader(cls.load_d4rl),
-                manages_subprocesses=True,
-            ),
+            "d4rl": embodied("d4rl", loader=LazyEnvLoader(cls.load_d4rl)),
             "mujoco_warp": embodied(
                 "mujoco_warp", loader=LazyEnvLoader(cls.load_mujoco_warp)
             ),
@@ -349,29 +331,18 @@ class BuiltinEnvCatalog:
             "polaris": embodied(
                 "polaris",
                 loader=LazyEnvLoader(cls.load_polaris),
-                manages_subprocesses=True,
+                sandbox="process",
             ),
-            "dexjoco": embodied(
-                "dexjoco",
-                loader=LazyEnvLoader(cls.load_dexjoco),
-                manages_subprocesses=True,
-            ),
+            "dexjoco": embodied("dexjoco", loader=LazyEnvLoader(cls.load_dexjoco)),
             "robolab": embodied("robolab", loader=LazyEnvLoader(cls.load_robolab)),
             "simple": embodied("simple", loader=LazyEnvLoader(cls.load_simple)),
             "g1_mimic": embodied("g1_mimic", loader=LazyEnvLoader(cls.load_g1_mimic)),
-            "python_sandbox": EnvManifest(
-                name="python_sandbox",
+            "shell": EnvManifest(
+                name="shell",
                 mode=EnvMode.SESSION,
+                loader=LazyEnvLoader(cls.load_shell),
                 sandbox="nono",
-                command=("python3",),
                 network=False,
-            ),
-            "swe_bench": EnvManifest(
-                name="swe_bench",
-                mode=EnvMode.SESSION,
-                sandbox="container",
-                network=False,
-                resources=ResourceSpec(cpu=2.0, memory_mb=4096, pids_limit=512),
             ),
         }
 

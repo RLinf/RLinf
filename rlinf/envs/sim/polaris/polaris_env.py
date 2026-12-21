@@ -29,7 +29,8 @@ class PolarisEnv(IsaaclabBaseEnv):
     """RLinf wrapper for PolaRiS environments.
 
     The wrapper:
-    - Launches PolaRiS inside a subprocess via ``ProcessEnv``.
+    - Runs under ``ProcessSandbox`` (declared in ``BuiltinEnvCatalog``) when
+      hosted by ``EnvServer``.
     - Exposes the canonical RLinf observation dict (``main_images``,
       ``wrist_images``, ``states``, ``task_descriptions``).
     - Supports ``chunk_step``, metrics tracking, auto-reset and
@@ -62,10 +63,9 @@ class PolarisEnv(IsaaclabBaseEnv):
         )
 
     def _make_env_function(self):
-        """Return a factory that creates the PolaRiS env inside a subprocess.
+        """Return a factory creating the PolaRiS env and Isaac Sim ``AppLauncher``.
 
-        The factory is pickled and shipped to a child process by
-        ``ProcessEnv``.  It must:
+        It must:
         1. Start the Isaac Sim ``AppLauncher``.
         2. Create a ``ManagerBasedRLSplatEnv`` wrapped inside a thin
            ``InnerPolarisEnv`` adapter that translates the standard

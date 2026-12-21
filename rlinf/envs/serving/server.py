@@ -47,7 +47,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar, overload
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError, TransportMode
@@ -55,15 +55,16 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EnvMode, EnvPhase, EvalResult, ShardConfig
 from ..install.manifest import EnvManifest
-from ..process import OffloadMode, ProcessConfig, ProcessEnv
+from ..process import OffloadMode
 from ..registry import EnvRegistry
 from ..sandbox import (
     LeaseSpec,
+    ProcessSandbox,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
 )
-from ..vector_env import BatchVectorEnv, VectorEnv
+from ..vector_env import VectorEnv
 from .inspector import (
     STOPPED_HTTP_STATUS,
     _EnvInspector,
@@ -98,9 +99,8 @@ def _build_hosted_env_instance(
     total_num_processes: int,
     worker_info: Any,
     sandbox: Sandbox | None,
-    process: ProcessConfig | None = None,
 ) -> Any:
-    """Construct one raw hosted environment instance (picklable for ``ProcessEnv``)."""
+    """Construct one raw hosted environment instance (picklable for ``ProcessSandbox``)."""
     return _EnvInspector.instantiate(
         factory,
         is_vector_mode=is_vector_mode,
@@ -110,7 +110,6 @@ def _build_hosted_env_instance(
         total_num_processes=total_num_processes,
         worker_info=worker_info,
         sandbox=sandbox,
-        process=process,
     )
 
 
@@ -246,7 +245,6 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
@@ -269,7 +267,6 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
@@ -291,7 +288,6 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
@@ -328,10 +324,6 @@ class EnvServer(Generic[EnvT]):
         is_vector = isinstance(env_cls_or_factory, type) and issubclass(
             env_cls_or_factory, VectorEnv
         )
-        manages_subprocesses = isinstance(env_cls_or_factory, type) and issubclass(
-            env_cls_or_factory, BatchVectorEnv
-        )
-        parsed_process = ProcessConfig.parse(process, path="process")
         manifest = EnvManifest(
             name=name
             or _EnvInspector.sanitize_env_name(
@@ -339,8 +331,6 @@ class EnvServer(Generic[EnvT]):
             ),
             mode=EnvMode.VECTOR if is_vector else EnvMode.SESSION,
             sandbox=sandbox.sandbox_name if sandbox is not None else None,
-            process=parsed_process,
-            manages_subprocesses=manages_subprocesses,
             loader=env_cls_or_factory,
         )
         self._init_from_manifest(
@@ -350,8 +340,6 @@ class EnvServer(Generic[EnvT]):
             host=host,
             port=port,
             python=python,
-            process=parsed_process,
-            process_explicitly_disabled=process is False,
             sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
@@ -373,8 +361,6 @@ class EnvServer(Generic[EnvT]):
         host: str,
         port: int,
         python: str | Path | None,
-        process: ProcessConfig | None,
-        process_explicitly_disabled: bool = False,
         sandbox: Sandbox | None,
         dir: str | Path,
         warm_size: int,
@@ -415,8 +401,6 @@ class EnvServer(Generic[EnvT]):
         self._host = host
         self._port = int(port)
         self._python: str | None = resolved_python
-        self._process: ProcessConfig | None = process
-        self._process_explicitly_disabled: bool = bool(process_explicitly_disabled)
         self._env_sizes: tuple[int, ...] = env_sizes
         self._num_envs: int = sum(env_sizes)
         self._warm_size = int(
@@ -452,26 +436,13 @@ class EnvServer(Generic[EnvT]):
                 )
             self._sandbox_caps = caps
 
-        if (
-            self._process is not None
-            and not self._manifest.manages_subprocesses
-            and self._sandbox_blueprint is not None
-        ):
+        if env_factory is None and manifest.loader is None:
             raise ValueError(
-                f"Cannot combine process={self._process!r} with a per-lease Sandbox "
-                f"({self._sandbox_blueprint.sandbox_name!r}) for {manifest.name!r}: "
-                "ProcessEnv runs each Python env in a local child process whose boundary "
-                "does not forward a live Sandbox handle."
+                f"Environment {manifest.name!r} must declare an Env or VectorEnv "
+                "loader/factory."
             )
-        if (
-            env_factory is None
-            and manifest.loader is None
-            and self._sandbox_blueprint is None
-        ):
-            raise ValueError(
-                f"Environment {manifest.name!r} declares neither a Python "
-                "loader/factory nor a Sandbox."
-            )
+        if env_factory is not None:
+            self._resolve_sandbox_mode(env_factory)
 
         self._is_vector_mode = manifest.mode is EnvMode.VECTOR
         self._capacity = len(env_sizes)
@@ -559,7 +530,6 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
@@ -573,11 +543,6 @@ class EnvServer(Generic[EnvT]):
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` directly from an :class:`EnvManifest`."""
         resolved_sb = SandboxRegistry.resolve(manifest, override=sandbox)
-        resolved_process = (
-            manifest.process
-            if process is None
-            else ProcessConfig.parse(process, path="process")
-        )
         inst: EnvServer[Any] = cls.__new__(cls)
         inst._init_from_manifest(
             manifest,
@@ -586,8 +551,6 @@ class EnvServer(Generic[EnvT]):
             host=host,
             port=port,
             python=python,
-            process=resolved_process,
-            process_explicitly_disabled=process is False,
             sandbox=resolved_sb,
             dir=dir,
             warm_size=warm_size,
@@ -610,7 +573,6 @@ class EnvServer(Generic[EnvT]):
         host: str = "127.0.0.1",
         port: int = 0,
         python: str | Path | None = None,
-        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
         sandbox: Sandbox | None = None,
         dir: str | Path = ".rlinf",
         warm_size: int = 0,
@@ -633,7 +595,6 @@ class EnvServer(Generic[EnvT]):
             host=host,
             port=port,
             python=python,
-            process=process,
             sandbox=sandbox,
             dir=dir,
             warm_size=warm_size,
@@ -732,7 +693,7 @@ class EnvServer(Generic[EnvT]):
             total_instances = shard_count * envs_per_shard
 
         sandbox_override: Sandbox | None = None
-        sandbox_ref = split_dict_mutable.get("sandbox")
+        sandbox_ref = split_dict_mutable.get("sandbox") or slices.get("env_sandbox")
         sandboxes_root = slices["sandboxes"]
         if sandbox_ref is not None:
             if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
@@ -756,6 +717,8 @@ class EnvServer(Generic[EnvT]):
             )
 
         raw_warm = split_dict_mutable.get("warm_size")
+        if raw_warm is None:
+            raw_warm = slices.get("env_warm_size")
         warm_size = int(raw_warm) if raw_warm is not None else 0
         wrapper_cfg: dict[str, Any] = {}
         if split == "train" and slices["delay_sampler"]:
@@ -767,18 +730,6 @@ class EnvServer(Generic[EnvT]):
             wrapper_cfg["data_collection"] = split_dict_mutable["data_collection"]
 
         python_override = split_dict_mutable.get("python") or slices.get("env_python")
-        raw_process = split_dict_mutable.get("process")
-        if raw_process is None:
-            raw_process = slices.get("env_process")
-        process_override: ProcessConfig | bool | None
-        if raw_process is None:
-            process_override = None
-        elif raw_process is False:
-            process_override = False
-        else:
-            process_override = ProcessConfig.parse(
-                raw_process, path=f"env.{split}.process"
-            )
         split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
         return cls.from_name(
             env_name,
@@ -786,7 +737,6 @@ class EnvServer(Generic[EnvT]):
             host=host,
             port=port,
             python=python_override,
-            process=process_override,
             sandbox=sandbox_override,
             dir=resolved_dir,
             warm_size=warm_size,
@@ -907,13 +857,26 @@ class EnvServer(Generic[EnvT]):
     def _child_proc(self) -> Any:
         return self._isolated_proc.proc if self._isolated_proc is not None else None
 
-    def _resolve_factory(self) -> Callable[..., Any] | None:
+    def _resolve_factory(self) -> Callable[..., Any]:
         if self._env_factory is not None:
             return self._env_factory
         if self._manifest.loader is not None:
             self._env_factory = self._manifest.resolve_env_cls(self._env_cfg)
             return self._env_factory
-        return None
+        raise ValueError(
+            f"Environment {self._manifest.name!r} must declare an Env or VectorEnv loader."
+        )
+
+    def _sandbox_supports_warm_pool(self) -> bool:
+        if (
+            self._sandbox_blueprint is None
+            or self._sandbox_caps is None
+            or self._is_vector_mode
+            or not self._sandbox_caps.supports_exec
+            or self._sandbox_requires_task_start
+        ):
+            return False
+        return _EnvInspector.accepts_sandbox_arg(self._resolve_factory())
 
     async def _create_sandbox_instance(
         self,
@@ -957,12 +920,7 @@ class EnvServer(Generic[EnvT]):
         return await self._create_sandbox_instance(lease_id=lease_id, task=task)
 
     async def _fill_warm_pool(self, target: int) -> int:
-        if (
-            self._sandbox_blueprint is None
-            or self._is_vector_mode
-            or self._resolve_factory() is not None
-            or self._sandbox_requires_task_start
-        ):
+        if not self._sandbox_supports_warm_pool():
             return 0
         created = 0
         while not self._closed:
@@ -996,11 +954,8 @@ class EnvServer(Generic[EnvT]):
         """Replenish standby warm sandboxes in the background when a non-recyclable one closes."""
         if (
             self._closed
-            or self._sandbox_blueprint is None
             or self._warm_size <= 0
-            or self._is_vector_mode
-            or self._resolve_factory() is not None
-            or self._sandbox_requires_task_start
+            or not self._sandbox_supports_warm_pool()
         ):
             return
         if self._warm_refill_task is not None and not self._warm_refill_task.done():
@@ -1059,48 +1014,64 @@ class EnvServer(Generic[EnvT]):
             with contextlib.suppress(Exception):
                 await sandbox.close()
 
-    def _resolve_effective_process(
-        self, factory: Callable[..., Any] | None
-    ) -> tuple[ProcessConfig | None, bool]:
-        """Resolve ``(process_env_cfg, manages_subprocesses)`` without double-nesting."""
-        manages_subprocesses = self._manifest.manages_subprocesses or (
-            isinstance(factory, type) and issubclass(factory, BatchVectorEnv)
-        )
-        if manages_subprocesses:
-            return None, True
-        effective = self._process
+    def _resolve_sandbox_mode(
+        self, factory: Callable[..., Any]
+    ) -> tuple[Sandbox | None, Literal["none", "host", "inject"]]:
+        """Resolve ``(effective_sandbox, mode)`` from ``factory`` signature and sandbox capabilities.
+
+        - Mode ``"inject"``: ``factory`` declares a ``sandbox`` parameter, so a
+          command/workspace sandbox (``supports_exec=True``) is started and injected.
+        - Mode ``"host"``: ``factory`` does not declare ``sandbox``, so the whole
+          ``Env`` or ``VectorEnv`` runs inside a hosting sandbox (``supports_env_host=True``).
+        - Mode ``"none"``: runs in-process directly inside ``EnvServer``.
+        """
         enable_offload = bool(
             _EnvInspector.cfg_get(self._env_cfg, "enable_offload", False)
         )
+        sb = self._sandbox_blueprint
+        if sb is None:
+            if _EnvInspector.requires_sandbox_arg(factory):
+                raise ValueError(
+                    f"Environment {self._manifest.name!r} requires an injected sandbox "
+                    "(declares a required 'sandbox' parameter); pass sandbox=... "
+                    "(e.g. LocalSandbox() or NonoSandbox())."
+                )
+            if enable_offload and _EnvInspector.supports_state_offload(factory):
+                return (
+                    ProcessSandbox(
+                        offload=OffloadMode.PROCESS_RESPAWN,
+                        rpc_timeout_s=120.0,
+                        daemon=False,
+                    ),
+                    "host",
+                )
+            return None, "none"
+
+        caps = self._sandbox_caps or type(sb).probe()
+        if _EnvInspector.accepts_sandbox_arg(factory):
+            if not caps.supports_exec:
+                raise ValueError(
+                    f"Environment {self._manifest.name!r} declares a 'sandbox' parameter "
+                    f"(injected mode), but sandbox {sb.sandbox_name!r} does not support "
+                    "command/file execution (supports_exec=False)."
+                )
+            return sb, "inject"
+
+        if not caps.supports_env_host:
+            raise ValueError(
+                f"Environment {self._manifest.name!r} does not declare a 'sandbox' "
+                f"parameter (hosted mode), and sandbox {sb.sandbox_name!r} does not "
+                "support host_env() (supports_env_host=False). Accept 'sandbox' in "
+                "__init__ for injected mode, or use ProcessSandbox (type: process)."
+            )
         if (
             enable_offload
-            and self._sandbox_blueprint is None
+            and isinstance(sb, ProcessSandbox)
+            and sb.offload is OffloadMode.NONE
             and _EnvInspector.supports_state_offload(factory)
         ):
-            if self._process_explicitly_disabled:
-                raise ValueError(
-                    f"Cannot combine process=False with enable_offload=True for "
-                    f"{self._manifest.name!r}: state-snapshot offload requires a "
-                    "respawnable ProcessEnv child process."
-                )
-            if effective is None:
-                effective = ProcessConfig(
-                    offload=OffloadMode.PROCESS_RESPAWN,
-                    rpc_timeout_s=120.0,
-                    daemon=False,
-                )
-            elif effective.offload is OffloadMode.NONE:
-                effective = replace(
-                    effective,
-                    offload=OffloadMode.PROCESS_RESPAWN,
-                    rpc_timeout_s=(
-                        effective.rpc_timeout_s
-                        if effective.rpc_timeout_s is not None
-                        else 120.0
-                    ),
-                    daemon=False,
-                )
-        return effective, False
+            sb = sb.with_offload(OffloadMode.PROCESS_RESPAWN)
+        return sb, "host"
 
     async def _prepare_env_runtime(
         self,
@@ -1114,82 +1085,73 @@ class EnvServer(Generic[EnvT]):
 
         Returns ``(env_obj, sandbox_obj, created_env, created_sandbox)``.
         """
-        factory = self._resolve_factory()
-        if factory is not None:
-            if existing_env is not None:
-                return existing_env, existing_sandbox, False, False
-            sb: Sandbox | None = existing_sandbox
-            created_sb = False
-            if sb is None and self._sandbox_blueprint is not None:
-                sb = await self._acquire_sandbox(
-                    lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
-                    task=task,
-                )
-                created_sb = True
-            try:
-                effective_process, manages_subprocesses = (
-                    self._resolve_effective_process(factory)
-                )
-                if manages_subprocesses and self._process is not None:
-                    effective_env_cfg = _EnvInspector.with_process_cfg(
-                        self._env_cfg, self._process
-                    )
-                elif manages_subprocesses and self._process_explicitly_disabled:
-                    effective_env_cfg = _EnvInspector.with_process_cfg(
-                        self._env_cfg, None, strip=True
-                    )
-                else:
-                    effective_env_cfg = self._env_cfg
-                raw_build_fn = functools.partial(
-                    _build_hosted_env_instance,
-                    factory,
-                    is_vector_mode=self._is_vector_mode,
-                    env_cfg=effective_env_cfg,
-                    num_envs=entry.num_envs,
-                    seed_offset=entry.seed_offset,
-                    total_num_processes=entry.total_num_processes,
-                    worker_info=self._worker_info,
-                    sandbox=sb,
-                    process=self._process if manages_subprocesses else None,
-                )
-                if effective_process is not None:
-                    raw_env: Any = await entry.run_sync(
-                        ProcessEnv,
-                        raw_build_fn,
-                        process=effective_process,
-                        default_num_envs=entry.num_envs,
-                        cfg=effective_env_cfg,
-                    )
-                else:
-                    raw_env = await entry.run_sync(raw_build_fn)
-                # Server-side wrappers (InsertDelay, RecordVideo, CollectEpisode)
-                # stay outside ProcessEnv so buffered frames, delays, and episode
-                # records survive child offload/respawn cycles.
-                try:
-                    env_obj = await entry.run_sync(
-                        _EnvInspector.apply_wrappers,
-                        raw_env,
-                        wrapper_cfg=self._wrapper_cfg,
-                        num_envs=entry.num_envs,
-                    )
-                except BaseException:
-                    with contextlib.suppress(Exception):
-                        await self._invoke_env_hook(entry, raw_env, "close")
-                    raise
-            except BaseException:
-                if created_sb and sb is not None:
-                    with contextlib.suppress(Exception):
-                        await sb.close()
-                raise
-            return env_obj, sb, True, created_sb
+        if existing_env is not None:
+            return existing_env, existing_sandbox, False, False
 
-        if existing_sandbox is not None:
-            return None, existing_sandbox, False, False
-        sb = await self._acquire_sandbox(
-            lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
-            task=task,
-        )
-        return None, sb, False, True
+        factory = self._resolve_factory()
+        effective_sb, mode = self._resolve_sandbox_mode(factory)
+
+        sb: Sandbox | None = existing_sandbox
+        created_sb = False
+        if mode == "inject" and sb is None:
+            sb = await self._acquire_sandbox(
+                lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
+                task=task,
+            )
+            created_sb = True
+
+        try:
+            raw_build_fn = functools.partial(
+                _build_hosted_env_instance,
+                factory,
+                is_vector_mode=self._is_vector_mode,
+                env_cfg=self._env_cfg,
+                num_envs=entry.num_envs,
+                seed_offset=entry.seed_offset,
+                total_num_processes=entry.total_num_processes,
+                worker_info=self._worker_info,
+                sandbox=sb if mode == "inject" else None,
+            )
+            if mode == "host":
+                assert effective_sb is not None
+                host_sb = effective_sb.clone()
+                host_lease = LeaseSpec(
+                    lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
+                    task=dict(task or {}),
+                    resources=self._manifest.resources,
+                    env_dir=self._env_dir,
+                )
+                raw_env: Any = await entry.run_sync(
+                    host_sb.host_env,
+                    raw_build_fn,
+                    manifest=self._manifest,
+                    lease=host_lease,
+                    default_num_envs=entry.num_envs,
+                    cfg=self._env_cfg,
+                )
+            else:
+                raw_env = await entry.run_sync(raw_build_fn)
+
+            # Server-side wrappers (InsertDelay, RecordVideo, CollectEpisode)
+            # stay outside hosted child processes so buffered frames, delays,
+            # and episode records survive offload/respawn cycles.
+            try:
+                env_obj = await entry.run_sync(
+                    _EnvInspector.apply_wrappers,
+                    raw_env,
+                    wrapper_cfg=self._wrapper_cfg,
+                    num_envs=entry.num_envs,
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._invoke_env_hook(entry, raw_env, "close")
+                raise
+        except BaseException:
+            if created_sb and sb is not None:
+                with contextlib.suppress(Exception):
+                    await sb.close()
+            raise
+        return env_obj, (sb if mode == "inject" else None), True, created_sb
 
     def _commit_env_runtime_locked(
         self,
@@ -1601,55 +1563,23 @@ class EnvServer(Generic[EnvT]):
                 return res[0], res[1]
             return res, {}
 
-        if entry.sandbox is None:
-            raise RPCError(
-                400,
-                f"Environment index {entry.env_index} is not initialized; call reset() first.",
-            )
-        await entry.sandbox.reset()
-        entry.step_count = 0
-        entry.last_options = dict(options) if isinstance(options, Mapping) else None
-        instruction = (
-            options.get("instruction")
-            if isinstance(options, Mapping) and "instruction" in options
-            else None
+        raise RPCError(
+            400,
+            f"Environment index {entry.env_index} is not initialized; call reset() first.",
         )
-        return instruction, {"workdir": str(entry.sandbox.workdir or "")}
 
     async def _call_env_step(self, entry: _HostedEnv, action: Any) -> Any:
-        if entry.env is not None:
-            if inspect.iscoroutinefunction(entry.env.step):
-                res = await self._await_or_interrupt(entry.env.step(action))
-            else:
-                res = await entry.run_sync(entry.env.step, action)
-            entry.step_count += 1
-            return res
-
-        if entry.sandbox is None:
+        if entry.env is None:
             raise RPCError(
                 400,
                 f"Environment index {entry.env_index} is not initialized; call reset() first.",
             )
-        if isinstance(action, Mapping) and "command" in action:
-            cmd = action["command"]
-            timeout_s = float(action.get("timeout_s", 30.0))
-            exec_res = await entry.sandbox.exec(cmd, timeout_s=timeout_s)
-        elif isinstance(action, (str, list, tuple)):
-            exec_res = await entry.sandbox.exec(action)
+        if inspect.iscoroutinefunction(entry.env.step):
+            res = await self._await_or_interrupt(entry.env.step(action))
         else:
-            raise RPCError(
-                400,
-                f"Sandbox step() expects a command string, argv list, or "
-                f"{{'command': ...}}, got {action!r}.",
-            )
+            res = await entry.run_sync(entry.env.step, action)
         entry.step_count += 1
-        return (
-            exec_res.stdout,
-            0.0,
-            False,
-            exec_res.timed_out,
-            exec_res.to_dict(),
-        )
+        return res
 
     def _effective_env_cfg(self, env_obj: Any) -> Any:
         if self._env_cfg is not None:
@@ -2322,11 +2252,14 @@ class EnvServer(Generic[EnvT]):
                 get_state_fn = _EnvInspector.resolve_method(parent_env, "get_state")
                 load_state_fn = _EnvInspector.resolve_method(parent_env, "load_state")
                 has_state_api = callable(get_state_fn) and callable(load_state_fn)
-                if parent_sb is not None and not has_state_api:
+                if (
+                    parent_sb is not None
+                    or _EnvInspector.find_process_env(parent_env) is not None
+                ) and not has_state_api:
                     raise RPCError(
                         400,
-                        f"Cannot fork {self.name!r}: Python Env paired with a Sandbox "
-                        "must implement get_state() and load_state().",
+                        f"Cannot fork {self.name!r}: sandboxed Env must implement "
+                        "get_state() and load_state().",
                     )
             if parent_sb is not None and parent_sb.workdir is None:
                 raise RPCError(
@@ -2739,11 +2672,6 @@ class EnvServer(Generic[EnvT]):
     def _serialized_num_envs(self) -> int | list[int]:
         return list(self._env_sizes) if self._is_vector_mode else self._num_envs
 
-    def _serialized_process(self) -> dict[str, Any] | bool | None:
-        if self._process is not None:
-            return self._process.to_dict()
-        return False if self._process_explicitly_disabled else None
-
     def write_launch_spec(
         self,
         spec_path: Path,
@@ -2761,7 +2689,6 @@ class EnvServer(Generic[EnvT]):
             "host": self._host,
             "port": self._port,
             "python": self._python,
-            "process": self._serialized_process(),
             "sandbox": (
                 self._sandbox_blueprint.to_config()
                 if self._sandbox_blueprint is not None
@@ -2832,7 +2759,6 @@ class EnvServer(Generic[EnvT]):
             ),
             "num_envs": self._serialized_num_envs(),
             "python": self._python,
-            "process": self._serialized_process(),
             "sandbox": (
                 self._sandbox_blueprint.to_config()
                 if self._sandbox_blueprint is not None
@@ -2975,22 +2901,22 @@ class EnvServer(Generic[EnvT]):
                     await self._ensure_env_instance(entry)
             else:
                 factory = self._resolve_factory()
-                if factory is not None:
-                    if isinstance(factory, type):
-                        self._allowed_methods.update(
-                            _EnvInspector.collect_class_methods(factory)
-                        )
-                    effective_process, _ = self._resolve_effective_process(factory)
-                    if (
-                        effective_process is not None
-                        and effective_process.offload is OffloadMode.PROCESS_RESPAWN
-                    ):
-                        self._allowed_methods.update(("offload", "onload"))
-                    factory_spec = _EnvInspector.extract_factory_spec(
-                        factory, self._env_cfg
+                effective_sb, sb_mode = self._resolve_sandbox_mode(factory)
+                if isinstance(factory, type):
+                    self._allowed_methods.update(
+                        _EnvInspector.collect_class_methods(factory)
                     )
-                    if factory_spec:
-                        self._meta["spec"] = factory_spec
+                if (
+                    sb_mode == "host"
+                    and isinstance(effective_sb, ProcessSandbox)
+                    and effective_sb.offload is OffloadMode.PROCESS_RESPAWN
+                ):
+                    self._allowed_methods.update(("offload", "onload"))
+                factory_spec = _EnvInspector.extract_factory_spec(
+                    factory, self._env_cfg
+                )
+                if factory_spec:
+                    self._meta["spec"] = factory_spec
                 if self._warm_size > 0:
                     await self._fill_warm_pool(self._warm_size)
 

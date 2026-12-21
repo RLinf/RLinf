@@ -72,8 +72,8 @@ class StartMethod(str, Enum):
 class ProcessConfig:
     """Subprocess isolation, respawn offload, and OS runtime tuning configuration.
 
-    Shared by :class:`ProcessEnv`, :class:`BatchVectorEnv`, :class:`EnvServer`,
-    and YAML ``env.<split>.process`` blocks.
+    Shared by :class:`ProcessSandbox`, :class:`BatchVectorEnv`, and YAML
+    ``env.<split>.process`` blocks.
 
     Attributes:
         start_method: Multiprocessing start method (``"spawn"``, ``"fork"``,
