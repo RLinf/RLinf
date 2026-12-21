@@ -842,6 +842,7 @@ class _FrameBlobSink(_BlobSink):
             return msgpack.ExtType(
                 self._codec._ExtCode.PKL, self._codec._pickle_leaf(obj)
             )
+        assert _np is not None
         orig_shape = list(obj.shape)
         arr = _np.ascontiguousarray(obj)
         if arr.nbytes == 0:
@@ -997,7 +998,7 @@ class _FrameBlobSource(_BlobSource):
                     raw_nbytes,
                 )
                 return np_mod.frombuffer(
-                    memoryview(dst_u8.numpy()).cast("B"),
+                    dst_u8.numpy().data.cast("B"),
                     dtype=dtype,
                     count=count,
                     offset=0,
@@ -1088,6 +1089,7 @@ class _SplitBlobSink(_BlobSink):
             return msgpack.ExtType(
                 self._codec._ExtCode.PKL, self._codec._pickle_leaf(obj)
             )
+        assert _np is not None
         orig_shape = list(obj.shape)
         arr = _np.ascontiguousarray(obj)
         if arr.nbytes == 0:
@@ -1427,7 +1429,7 @@ class BinaryFrameCodec:
             return empty, memoryview(b"")
         u8 = flat.view(torch_mod.uint8)
         if _np is not None:
-            return u8, memoryview(u8.numpy()).cast("B")
+            return u8, u8.numpy().data.cast("B")
         raw_buf = (ctypes.c_ubyte * u8.numel()).from_address(u8.data_ptr())
         return u8, memoryview(raw_buf).cast("B")
 
@@ -1695,8 +1697,9 @@ class BinaryFrameCodec:
             )
             extra_owners = [staging_tensor]
 
-        # 3. Enqueue non-blocking D2H copies into the staging slice, then sync
-        #    each touched device stream once before exposing memoryviews.
+        # 3. Copy device tensors into the staging slice; use non-blocking D2H
+        #    copies with a single per-device sync only when the ring is pinned.
+        use_nb = bool(lease is not None and self._d2h_ring.is_pinned)
         staged: dict[int, tuple[Any, memoryview]] = {}
         devices_to_sync: dict[str, torch.device] = {}
         pos = 0
@@ -1712,10 +1715,12 @@ class BinaryFrameCodec:
                 )
                 nbytes = flat_u8.numel()
                 end = pos + nbytes
+                assert staging_tensor is not None
                 staging_slice = staging_tensor[pos:end]
-                staging_slice.copy_(flat_u8, non_blocking=True)
+                staging_slice.copy_(flat_u8, non_blocking=use_nb)
                 staged[tid] = (staging_slice, staging_mv[pos:end])
-                devices_to_sync[str(tensor.device)] = tensor.device
+                if use_nb:
+                    devices_to_sync[str(tensor.device)] = tensor.device
                 pos = end
             for dev in devices_to_sync.values():
                 self._sync_device_stream(dev)
@@ -2003,7 +2008,7 @@ class BinaryFrameCodec:
                 return StagingRingBuffer._tensor_memoryview(dst[:n], n), dst
         if self.compression == "lz4":
             try:
-                import lz4.block as py_lz4_block
+                import lz4.block as py_lz4_block  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system liblz4 nor python lz4 is installed."
@@ -2011,7 +2016,7 @@ class BinaryFrameCodec:
             return py_lz4_block.compress(view, store_size=False), None
         if self.compression == "zstd":
             try:
-                import zstandard as py_zstd
+                import zstandard as py_zstd  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
@@ -2025,7 +2030,7 @@ class BinaryFrameCodec:
     ) -> bytearray:
         if codec_name == "lz4":
             try:
-                import lz4.block as py_lz4_block
+                import lz4.block as py_lz4_block  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system liblz4 nor python lz4 is installed."
@@ -2035,7 +2040,7 @@ class BinaryFrameCodec:
             )
         if codec_name == "zstd":
             try:
-                import zstandard as py_zstd
+                import zstandard as py_zstd  # pyright: ignore[reportMissingImports]
             except ImportError as exc:
                 raise RuntimeError(
                     "Neither system libzstd nor python zstandard is installed."
@@ -2298,3 +2303,45 @@ class BinaryFrameCodec:
         finally:
             if owns_raw_mv:
                 raw_mv.release()
+
+    def encode_meta(self, obj: Any) -> bytes | bytearray:
+        """Encode control metadata via ``RLF1`` with ``PKL1`` pickle fallback."""
+        try:
+            return self.encode(obj)
+        except (TypeError, ValueError, OverflowError):
+            import pickle
+
+            try:
+                raw = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                import cloudpickle
+
+                raw = cloudpickle.dumps(obj)
+            return b"PKL1" + raw
+
+    def decode_meta(self, raw: bytes | bytearray | memoryview) -> Any:
+        """Decode control metadata produced by :meth:`encode_meta`."""
+        mv, owns_mv = self._as_byte_view(raw)
+        try:
+            if len(mv) >= 4:
+                magic_slice = mv[:4]
+                try:
+                    magic = bytes(magic_slice)
+                finally:
+                    magic_slice.release()
+                if magic == b"RLF1":
+                    return self.decode(mv)
+                if magic == b"PKL1":
+                    import pickle
+
+                    pkl_slice = mv[4:]
+                    try:
+                        return pickle.loads(pkl_slice)
+                    finally:
+                        pkl_slice.release()
+            import pickle
+
+            return pickle.loads(bytes(mv))
+        finally:
+            if owns_mv:
+                mv.release()

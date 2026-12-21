@@ -28,6 +28,7 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing import shared_memory
+from types import TracebackType
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 if TYPE_CHECKING:
@@ -68,6 +69,8 @@ class _UntrackedSharedMemory:
     def __init__(self, name: str) -> None:
         if not name:
             raise ValueError("Expected non-empty shared memory segment name.")
+        if _posixshmem is None:
+            raise RuntimeError("POSIX shared memory (_posixshmem) is unavailable.")
         norm_name = name.lstrip("/")
         assert _posixshmem is not None
         fd = _posixshmem.shm_open(f"/{norm_name}", os.O_RDWR, mode=0o600)
@@ -261,17 +264,10 @@ class SHMBufferPool:
         """Return the segment size in bytes."""
         return self._size
 
-    def _require_open(self) -> _SharedMemoryHandle:
-        if self._shm is None:
+    def _require_open(self) -> tuple[_SharedMemoryHandle, memoryview]:
+        if self._shm is None or self._shm.buf is None:
             raise RuntimeError(f"SHMBufferPool {self._name!r} is already closed.")
-        return self._shm
-
-    def _require_buf(self) -> memoryview:
-        shm = self._require_open()
-        buf = shm.buf
-        if buf is None:
-            raise RuntimeError(f"SHMBufferPool {self._name!r} mapping is closed.")
-        return buf
+        return self._shm, self._shm.buf
 
     def _alloc(self, aligned_size: int) -> int:
         for idx, (start, length) in enumerate(self._free_blocks):
@@ -289,6 +285,49 @@ class SHMBufferPool:
             f"SHMBufferPool {self._name!r} (size={self._size}) has no contiguous "
             f"free block of {aligned_size} bytes."
         )
+
+    def alloc_slot(self, nbytes: int) -> SHMTensorRef:
+        """Reserve an aligned ``nbytes`` slot in this owner pool for repeated writes."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if nbytes <= 0:
+            raise ValueError(f"Expected positive SHM slot size, got {nbytes}.")
+        aligned_size = self._align_up(nbytes)
+        with self._lock:
+            self._require_open()
+            offset = self._alloc(aligned_size)
+        return SHMTensorRef(
+            pool_name=self._name,
+            offset=offset,
+            nbytes=nbytes,
+            dtype="u8",
+            shape=(nbytes,),
+        )
+
+    def write_slot(self, slot: SHMTensorRef, mv: memoryview) -> None:
+        """Overwrite bytes ``[0 : len(mv)]`` inside an owned ``slot`` under ``_lock``."""
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot write to attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if slot.pool_name != self._name:
+            raise ValueError(
+                f"SHMTensorRef pool {slot.pool_name!r} does not match "
+                f"SHMBufferPool {self._name!r}."
+            )
+        nbytes = len(mv)
+        if nbytes > slot.nbytes or slot.offset < 0 or slot.offset + nbytes > self._size:
+            raise ValueError(
+                f"SHM write of {nbytes} bytes exceeds slot "
+                f"[{slot.offset}:{slot.offset + slot.nbytes}] in pool size {self._size}."
+            )
+        if nbytes == 0:
+            return
+        with self._lock:
+            _, buf = self._require_open()
+            buf[slot.offset : slot.offset + nbytes] = mv
 
     def put_view(
         self,
@@ -383,7 +422,7 @@ class SHMBufferPool:
             )
         aligned_size = self._align_up(total_bytes)
         with self._lock:
-            buf = self._require_buf()
+            _, buf = self._require_open()
             offset = self._alloc(aligned_size)
             try:
                 pos = offset
@@ -465,7 +504,7 @@ class SHMBufferPool:
             )
         dtype = BinaryFrameCodec.wire_name_to_dtype(ref.dtype)
         with self._lock:
-            buf = self._require_buf()
+            _, buf = self._require_open()
             tensor = BinaryFrameCodec.tensor_from_buffer(
                 buf,
                 dtype=dtype,
@@ -495,7 +534,7 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return
         with self._lock:
-            buf = self._require_buf()
+            _, buf = self._require_open()
             dst[: ref.nbytes] = buf[ref.offset : ref.offset + ref.nbytes]
 
     def read_with(
@@ -521,7 +560,7 @@ class SHMBufferPool:
         if ref.nbytes == 0:
             return reader(memoryview(b""))
         with self._lock:
-            buf = self._require_buf()
+            _, buf = self._require_open()
             view = buf[ref.offset : ref.offset + ref.nbytes].toreadonly()
             try:
                 return reader(view)
@@ -634,7 +673,12 @@ class SHMBufferPool:
         """Return self when entering a context manager."""
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         """Close (and unlink if owner) when leaving a context manager."""
         del exc_type, exc, tb
         self.close()
