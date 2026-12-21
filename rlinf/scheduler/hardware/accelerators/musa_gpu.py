@@ -128,6 +128,11 @@ class MUSAGPUManager(AcceleratorManager):
         return "mccl"
 
     @staticmethod
+    def supports_tensor_ipc() -> bool:
+        """Return whether MUSA cross-process tensor IPC handles are supported."""
+        return True
+
+    @staticmethod
     def get_ccl_socket_ifname_env_var() -> str:
         """Get the network socket interface name environment variable.
 

@@ -3889,6 +3889,7 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
 
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NV_GPU) is True
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.AMD_GPU) is True
+    assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.MUSA_GPU) is True
     assert isinstance(AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NPU), bool)
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.INTEL_GPU) is False
     assert AcceleratorUtil.supports_tensor_ipc(AcceleratorType.NO_ACCEL) is False
