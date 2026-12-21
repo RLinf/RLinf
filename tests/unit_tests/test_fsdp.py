@@ -15,9 +15,11 @@
 """Tests for FSDP meshes, wrapping, precision policies, and optimizer dtypes."""
 
 import copy
+import gc
 import logging
 import os
 import socket
+import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 
@@ -70,6 +72,36 @@ def free_port() -> str:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         return str(probe.getsockname()[1])
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(fn, args=args, nprocs=nprocs, join=False)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.fixture
@@ -465,6 +497,7 @@ def _check_fp32_master_fsdp2_checkpoint(
             rtol=0,
             atol=0,
         )
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -473,7 +506,7 @@ def _check_fp32_master_fsdp2_checkpoint(
 def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
     tmp_path, reshard_after_forward
 ):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fp32_master_fsdp2_checkpoint,
         args=(
             str(tmp_path / "rendezvous"),
@@ -481,7 +514,6 @@ def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
             reshard_after_forward,
         ),
         nprocs=2,
-        join=True,
     )
 
 
@@ -1229,11 +1261,10 @@ def _check_sharded_retained_gradients(rank, init_file):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="Requires two CUDA GPUs")
 def test_sharded_retained_gradient_dtype(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_sharded_retained_gradients,
         args=(str(tmp_path / "init"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2086,12 +2117,13 @@ def _check_dagger_lerobot_ranks(rank, root):
             actor._skip_lerobot_training()
         if rank == 1:
             assert isinstance(error.value.__cause__, ConnectionError)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
-    torch.multiprocessing.spawn(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
+    _spawn_with_timeout(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
 
 
 def test_preprocess_loss_inputs_reads_trailing_action_dim_for_3d_logprobs():
@@ -2346,17 +2378,21 @@ def _multi_turn_fsdp_uneven_inference(rank, dynamic, rendezvous):
         assert len(batch["input_ids"]) == len(actual) == count
         for row, expected_row in zip(actual, expected, strict=True):
             torch.testing.assert_close(row, expected_row)
+        dist.barrier()
     finally:
+        # Release DDP's strong reference to ProcessGroupGloo before destroying the
+        # group so Gloo tears down synchronously while both ranks are still alive.
+        actor.model = None
+        gc.collect()
         dist.destroy_process_group()
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _multi_turn_fsdp_uneven_inference,
         args=(dynamic, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2826,17 +2862,17 @@ def _prefix_async_uneven_replay(rank, rendezvous):
                 dist.barrier()
                 metrics = worker.replay_service.collect_metrics()
                 assert metrics["replay/actor_switch_rate"] == 1.0
+        dist.barrier()
     finally:
         dist.destroy_process_group()
         worker.replay_service.replay_buffer.close()
 
 
 def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _prefix_async_uneven_replay,
         args=(str(tmp_path / "prefix-replay"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3059,6 +3095,7 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         elif mode == "missing":
             # Must not deadlock when ema_checkpoint/ is absent on multi-rank resume.
             ema.load_checkpoint(model, ckpt_dir)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -3066,38 +3103,33 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
 def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
     ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
     # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_save_2"), ckpt_2_to_1, "save", 3.25),
         nprocs=2,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_load_1"), ckpt_2_to_1, "load", 3.25),
         nprocs=1,
-        join=True,
     )
     # Save on 1 rank, load on 2 ranks (scale-up reshard).
     ckpt_1_to_2 = str(tmp_path / "ema_reshard_1_to_2")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(1, str(tmp_path / "r_save_1"), ckpt_1_to_2, "save", -1.75),
         nprocs=1,
-        join=True,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_load_2"), ckpt_1_to_2, "load", -1.75),
         nprocs=2,
-        join=True,
     )
     # Missing-EMA multi-rank resume must not deadlock.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ema_reshard_worker,
         args=(2, str(tmp_path / "r_missing"), str(tmp_path / "absent"), "missing", 0.0),
         nprocs=2,
-        join=True,
     )
 
 
@@ -5428,24 +5460,23 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
             w0 = muon_sub.param_groups[0]["params"][0]
             assert muon_sub.state[w0]["momentum_buffer"].full_tensor().norm() > 0
             assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
 def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
     ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(2, str(tmp_path / "r_2"), ckpt_dir, "save_and_resume"),
         nprocs=2,
-        join=True,
     )
     # Cross-world-size reshard: load 2-rank Muon DCP checkpoint on 1 rank.
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _fsdp2_muon_dcp_worker,
         args=(1, str(tmp_path / "r_1"), ckpt_dir, "reshard_load"),
         nprocs=1,
-        join=True,
     )
 
 
@@ -8000,6 +8031,7 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_pat
                 atol=1e-5,
                 rtol=1e-5,
             )
+            dist.barrier()
         finally:
             dist.destroy_process_group()
 
@@ -8075,11 +8107,10 @@ def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
         },
         ref_path,
     )
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _check_fsdp_cross_dp_dynamic_batch_parity,
         args=(str(tmp_path / "fsdp_dp2"), ref_path),
         nprocs=2,
-        join=True,
     )
 
 
@@ -9133,6 +9164,7 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
             if ".visual." in name:
                 checked_visual += 1
         assert checked_visual > 0
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -9142,11 +9174,10 @@ def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
     """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
     micro-batch and rank 1 runs a DP-padded all-None micro-batch."""
     _require_cpu_fsdp2_qwen3_vl()
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ma_fsdp2_multimodal_visual_sync_worker,
         args=(dynamic, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -9448,6 +9479,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         lps = actor.forward_batch(batch)
         assert len(lps) == 1 and len(lps[0]) == len(batch["input_ids"][0])
         (lps[0][-1] if rank == 0 else lps[0].sum() * 0.0).backward()
+        dist.barrier()
     finally:
         dist.destroy_process_group()
 
@@ -9456,9 +9488,8 @@ def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
     """FSDP2 visual sync matches collective counts when rank 0 has both image
     and video (2 visual calls) while rank 1 has image-only (1 visual call)."""
     _require_cpu_fsdp2_qwen3_vl()
-    torch.multiprocessing.spawn(
+    _spawn_with_timeout(
         _ma_fsdp2_mixed_image_video_sync_worker,
         args=(str(tmp_path / "rendezvous"),),
         nprocs=2,
-        join=True,
     )
