@@ -928,6 +928,7 @@ def _kl_clip_cfg(**overrides):
                     "model_type": "openpi",
                     "num_steps": 5,
                     "openpi": {
+                        "task": "rl",
                         "noise_method": "flow_sde",
                         "noise_level": 0.5,
                         "joint_logprob": False,
@@ -952,17 +953,35 @@ def _kl_clip_cfg(**overrides):
 
 
 @pytest.mark.parametrize("loss_type", ["actor", "actor_critic"])
-@pytest.mark.parametrize("rollout_backend", ["huggingface", None])
+@pytest.mark.parametrize("omit_rollout_backend", [False, True])
 def test_validate_kl_clip_accepts_sync_fsdp_embodied_configs(
-    loss_type, rollout_backend
+    loss_type, omit_rollout_backend
 ):
-    cfg = _kl_clip_cfg(
-        **{
-            "algorithm.loss_type": loss_type,
-            "rollout.rollout_backend": rollout_backend,
-        }
-    )
+    cfg = _kl_clip_cfg(**{"algorithm.loss_type": loss_type})
+    if omit_rollout_backend:
+        del cfg.rollout["rollout_backend"]
     _validate_kl_clip_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
+
+
+def test_validate_kl_clip_handles_struct_cfg_with_new_rollout_openpi_keys():
+    cfg = _kl_clip_cfg()
+    del cfg.actor.model.openpi["joint_logprob"]
+    del cfg.actor.model.openpi["is_nft"]
+    OmegaConf.update(cfg, "rollout.model", {"openpi": {"ignore_last": True}})
+    OmegaConf.set_struct(cfg, True)
+    OmegaConf.set_struct(cfg.actor.model.openpi, True)
+
+    _validate_kl_clip_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
+    assert OmegaConf.is_struct(cfg) is True
+    assert OmegaConf.is_struct(cfg.actor.model.openpi) is True
+
+    bad_cfg = _kl_clip_cfg()
+    del bad_cfg.actor.model.openpi["joint_logprob"]
+    OmegaConf.update(bad_cfg, "rollout.model", {"openpi": {"joint_logprob": True}})
+    OmegaConf.set_struct(bad_cfg, True)
+    OmegaConf.set_struct(bad_cfg.actor.model.openpi, True)
+    with pytest.raises(ValueError, match="rollout.model.openpi.joint_logprob=False"):
+        _validate_kl_clip_cfg(bad_cfg, SupportedModel.OPENPI, only_eval=False)
 
 
 @pytest.mark.parametrize(
@@ -1008,11 +1027,51 @@ def test_validate_kl_clip_rejects_invalid_targets(target_kl):
             "rollout_backend",
         ),
         (
+            {"rollout.rollout_backend": None},
+            SupportedModel.OPENPI,
+            "rollout_backend",
+        ),
+        (
+            {"rollout.rollout_backend": ""},
+            SupportedModel.OPENPI,
+            "rollout_backend",
+        ),
+        (
+            {"actor.model.openpi": True},
+            SupportedModel.OPENPI,
+            "Expected mapping for actor.model.openpi",
+        ),
+        (
+            {"rollout.model": {"openpi": "bad"}},
+            SupportedModel.OPENPI,
+            "Expected mapping for rollout.model.openpi",
+        ),
+        (
             {"algorithm.loss_type": "embodied_refl"},
             SupportedModel.OPENPI,
             "supports_kl_clip",
         ),
         ({}, SupportedModel.OPENVLA, "currently only supports openpi"),
+        (
+            {"actor.model.openpi.task": None},
+            SupportedModel.OPENPI,
+            "actor.model.openpi.task='rl'",
+        ),
+        (
+            {"actor.model.openpi.task": "sft"},
+            SupportedModel.OPENPI,
+            "actor.model.openpi.task='rl'",
+        ),
+        (
+            {"actor.model.openpi.task": "eval"},
+            SupportedModel.OPENPI,
+            "actor.model.openpi.task='rl'",
+        ),
+        (
+            {"rollout.model": {"openpi": {"task": "eval"}}},
+            SupportedModel.OPENPI,
+            "rollout.model.openpi.task='rl'",
+        ),
         (
             {"actor.model.openpi.noise_method": "flow_ode"},
             SupportedModel.OPENPI,
@@ -1027,12 +1086,31 @@ def test_validate_kl_clip_rejects_invalid_targets(target_kl):
         ({"actor.model.openpi.is_nft": True}, SupportedModel.OPENPI, "is_nft"),
         ({"actor.model.openpi.num_steps": 0}, SupportedModel.OPENPI, "num_steps"),
         (
+            {"actor.model.openpi.num_steps": 3.5},
+            SupportedModel.OPENPI,
+            "integer actor num_steps",
+        ),
+        (
+            {"actor.model.openpi.num_steps": True},
+            SupportedModel.OPENPI,
+            "integer actor num_steps",
+        ),
+        (
             {"rollout.model": {"openpi": {"noise_level": 0.2}}},
             SupportedModel.OPENPI,
             "matching actor and rollout openpi.noise_level",
         ),
         (
             {"rollout.model": {"openpi": {"num_steps": 3}}},
+            SupportedModel.OPENPI,
+            "matching actor and rollout denoise num_steps",
+        ),
+        (
+            {
+                "actor.model.num_steps": None,
+                "actor.model.openpi.num_steps": None,
+                "rollout.model": {"openpi": {"num_steps": 3}},
+            },
             SupportedModel.OPENPI,
             "matching actor and rollout denoise num_steps",
         ),
@@ -1079,10 +1157,27 @@ def test_kl_clip_transition_kl_handles_std_and_deterministic_branches():
     assert torch.isinf(kl[2])
     assert torch.isinf(kl[3])
 
-    with pytest.raises(ValueError, match="matching Gaussian transition shapes"):
+    kl_bf16 = transition_kl(
+        {"mean": old_mean[:1].bfloat16(), "std": old_std[:1].bfloat16()},
+        {"mean": new_mean[:1].bfloat16(), "std": new_std[:1].bfloat16()},
+    )
+    assert kl_bf16.dtype == torch.float32
+    assert kl_bf16[0].item() == pytest.approx(kl[0].item(), rel=1e-3)
+
+    with pytest.raises(ValueError, match="matching >=2D Gaussian transition shapes"):
         transition_kl(
             {"mean": torch.zeros(2, 3), "std": torch.ones(2, 3)},
             {"mean": torch.zeros(2, 4), "std": torch.ones(2, 4)},
+        )
+    with pytest.raises(ValueError, match="matching >=2D Gaussian transition shapes"):
+        transition_kl(
+            {"mean": torch.zeros(2, 3), "std": torch.ones(2, 1)},
+            {"mean": torch.zeros(2, 3), "std": torch.ones(2, 3)},
+        )
+    with pytest.raises(ValueError, match="matching >=2D Gaussian transition shapes"):
+        transition_kl(
+            {"mean": torch.zeros(2), "std": torch.ones(2)},
+            {"mean": torch.zeros(2), "std": torch.ones(2)},
         )
 
 
@@ -1129,6 +1224,42 @@ def test_kl_clip_boundary_scaling_and_empty_mask():
     assert metrics["actor/kl_clip_tightened_fraction"] == 0.0
     assert metrics["actor/kl_clip_extra_fraction"] == 0.0
 
+    # Sample-weighted SUM reduction across unequal valid counts (1 valid vs 3 valid vs 0 valid).
+    agg_metrics: dict[str, list[float]] = {}
+    for kl_vals, mask_vals in (
+        (torch.tensor([0.5, 9.0]), torch.tensor([[True], [False]])),
+        (
+            torch.tensor([0.1, 0.1, 0.1]),
+            torch.tensor([[True], [True], [True]]),
+        ),
+        (torch.tensor([0.8]), torch.tensor([[False]])),
+    ):
+        lp = torch.full((kl_vals.numel(), 1, 1), math.log(1.15))
+        _, mb_metrics = policy_loss(
+            task_type="embodied",
+            loss_type="actor",
+            logprob_type="chunk_level",
+            reward_type="chunk_level",
+            single_action_dim=1,
+            logprobs=lp,
+            old_logprobs=torch.zeros_like(lp),
+            advantages=torch.ones(kl_vals.numel(), 1),
+            loss_mask=mask_vals,
+            loss_mask_ratio=torch.ones(kl_vals.numel(), 1),
+            clip_ratio_low=0.2,
+            clip_ratio_high=0.2,
+            conditional_kl=kl_vals,
+            kl_clip_target=0.2,
+        )
+        for key, val in mb_metrics.items():
+            agg_metrics.setdefault(key, []).append(val)
+    stats = pop_kl_clip_stats(agg_metrics)
+    finalize_kl_clip_metrics(stats)
+    # Weighted mean: (0.5 + 0.1*3) / 4 = 0.2 (unweighted microbatch mean would be 0.3).
+    assert stats["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert stats["actor/kl_clip_tightened_fraction"] == pytest.approx(1 / 4)
+    assert stats["actor/kl_clip_extra_fraction"] == pytest.approx(1 / 4)
+
 
 def test_kl_clip_edge_cases_nan_inf_dual_clip_and_contract():
     # 1. Valid-row NaN and +inf KL must not poison gradients or conditional_kl_mean.
@@ -1163,7 +1294,7 @@ def test_kl_clip_edge_cases_nan_inf_dual_clip_and_contract():
     assert metrics["actor/kl_clip_tightened_fraction"] == pytest.approx(2 / 3)
     assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(2 / 3)
 
-    # 2. Dual-clipped negative-advantage rows are excluded from kl_clip_extra_fraction.
+    # 2. Dual-clip and KL-adaptive clipping coexist cleanly on negative-advantage rows.
     dual_ratios = torch.tensor([4.0, 0.85])
     dual_lp = dual_ratios.log().reshape(-1, 1, 1)
     _, dual_metrics = policy_loss(
@@ -1247,6 +1378,15 @@ def test_kl_clip_edge_cases_nan_inf_dual_clip_and_contract():
             conditional_kl=torch.ones(3),
             loss_mask=torch.ones(2, 1, dtype=torch.bool),
             target_kl=0.05,
+        )
+    with pytest.raises(ValueError, match="finite positive algorithm.kl_clip_target"):
+        compute_kl_clip_ratio(
+            torch.ones(2),
+            clip_low=0.2,
+            clip_high=0.2,
+            conditional_kl=torch.ones(2),
+            loss_mask=torch.ones(2, dtype=torch.bool),
+            target_kl=0.0,
         )
 
 

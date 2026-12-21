@@ -297,6 +297,8 @@ class Pi0RL(EnvIO, Pi0):
         env_name: str | None = None,
         return_transition_stats: bool = False,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
+        if return_transition_stats:
+            self.validate_transition_stats_support()
         rl_cfg = self.rl_cfg
         device = self.device
         io_spec = self._env_io(env_name)
@@ -663,6 +665,8 @@ class Pi0RL(EnvIO, Pi0):
         **kwargs,
     ) -> dict[str, Any]:
         """Score the stored chain, optionally collecting transition stats or a KL probe."""
+        if return_transition_stats:
+            self.validate_transition_stats_support()
         rl_cfg = self.rl_cfg
         if denoise_probe is not None and rl_cfg.joint_logprob:
             raise ValueError(

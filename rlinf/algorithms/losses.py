@@ -394,7 +394,7 @@ def compute_ppo_actor_loss(
         with torch.no_grad():
             standard_ratio = ratio.clamp(clip_min, clip_max)
             standard_clip = policy_loss1 < -advantages * standard_ratio
-            extra_clipped = clip_mask & ~standard_clip & ~dual_clip_mask & kl_valid_mask
+            extra_clipped = clip_mask & ~standard_clip & kl_valid_mask
             kl_clip_stats = compute_kl_clip_stats(
                 sample_kl, kl_scale, kl_valid_mask, extra_clipped
             )

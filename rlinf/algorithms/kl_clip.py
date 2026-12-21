@@ -36,6 +36,15 @@ class TransitionStatsPolicy(Protocol):
     def validate_transition_stats_support(self) -> None: ...
 
 
+def validate_kl_clip_target(target_kl: Any) -> float:
+    """Validate and return a finite positive ``algorithm.kl_clip_target``."""
+    if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
+        raise ValueError(
+            f"Expected a finite positive algorithm.kl_clip_target, got {target_kl!r}."
+        )
+    return float(target_kl)
+
+
 def require_transition_stats(policy: Any) -> None:
     """Validate that a loaded policy can return Gaussian transition statistics."""
     if not isinstance(policy, TransitionStatsPolicy):
@@ -50,22 +59,25 @@ def transition_kl(
     behavior: dict[str, torch.Tensor], current: dict[str, torch.Tensor]
 ) -> torch.Tensor:
     """Return per-sample Gaussian KL over dimensions with stochastic logprobs."""
-    old_mean, old_std = behavior["mean"], behavior["std"]
-    new_mean, new_std = current["mean"], current["std"]
-    if old_mean.shape != new_mean.shape:
+    old_mean, old_std = behavior["mean"].float(), behavior["std"].float()
+    new_mean, new_std = current["mean"].float(), current["std"].float()
+    if old_mean.ndim < 2 or not (
+        old_mean.shape == old_std.shape == new_mean.shape == new_std.shape
+    ):
         raise ValueError(
-            f"Expected matching Gaussian transition shapes, got "
-            f"{tuple(old_mean.shape)} and {tuple(new_mean.shape)}."
+            "Expected matching >=2D Gaussian transition shapes for behavior "
+            f"({tuple(old_mean.shape)}, {tuple(old_std.shape)}) and current "
+            f"({tuple(new_mean.shape)}, {tuple(new_std.shape)})."
         )
-    old_deterministic = old_std == 0
-    new_deterministic = new_std == 0
-    new_std = new_std.masked_fill(new_deterministic, 1.0)
-    ratio = old_std.masked_fill(old_deterministic, 1.0) / new_std
-    shift = (old_mean - new_mean) / new_std
+    old_det = old_std == 0
+    new_det = new_std == 0
+    safe_new_std = new_std.masked_fill(new_det, 1.0)
+    ratio = old_std.masked_fill(old_det, 1.0) / safe_new_std
+    shift = (old_mean - new_mean) / safe_new_std
     variance_kl = ratio.square() - 1.0 - 2.0 * ratio.log()
     kl = 0.5 * (shift.square() + variance_kl.clamp_min(0.0))
-    kl = kl.masked_fill(old_deterministic & new_deterministic, 0.0)
-    kl = kl.masked_fill(old_deterministic ^ new_deterministic, torch.inf)
+    kl = kl.masked_fill(old_det & new_det, 0.0)
+    kl = kl.masked_fill(old_det ^ new_det, torch.inf)
     return kl.flatten(1).sum(dim=1)
 
 
@@ -78,6 +90,7 @@ def compute_kl_clip_ratio(
     target_kl: float,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return KL-adapted clipped ratio, detached KL, scale, and broadcast mask."""
+    target_kl = validate_kl_clip_target(target_kl)
     kl = conditional_kl.detach().to(device=ratio.device, dtype=torch.float32)
     if kl.shape != ratio.shape:
         raise ValueError(
@@ -113,25 +126,20 @@ def compute_kl_clip_stats(
     }
 
 
-def _sum_stat_value(value: Any) -> float:
-    if isinstance(value, list):
-        return float(
-            sum(
-                item.detach().item() if isinstance(item, torch.Tensor) else float(item)
-                for item in value
-            )
-        )
-    if isinstance(value, torch.Tensor):
-        return float(value.detach().item())
-    return float(value)
-
-
 def pop_kl_clip_stats(metrics: dict[str, Any]) -> dict[str, float]:
     """Pop hidden KL-clipping sufficient statistics and sum microbatch values."""
     stats: dict[str, float] = {}
     for key in _KL_CLIP_STAT_KEYS:
-        if key in metrics:
-            stats[key] = _sum_stat_value(metrics.pop(key))
+        if key not in metrics:
+            continue
+        value = metrics.pop(key)
+        items = value if isinstance(value, list) else (value,)
+        stats[key] = float(
+            sum(
+                item.detach().item() if isinstance(item, torch.Tensor) else float(item)
+                for item in items
+            )
+        )
     return stats
 
 

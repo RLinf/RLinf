@@ -10816,9 +10816,19 @@ def test_pi0_rl_validate_transition_stats_rejects_unsupported(
         def predict_action_batch(self, **kwargs):
             return None
 
-    model, _ = _tiny_transition_pi0_rl(monkeypatch, **rl_overrides)
+    model, cfg = _tiny_transition_pi0_rl(monkeypatch, **rl_overrides)
     with pytest.raises(ValueError, match=pattern):
         require_transition_stats(model)
+    with pytest.raises(ValueError, match=pattern):
+        model._predict_train(
+            cfg.fake_obs(batch_size=1),
+            noise=None,
+            rng=None,
+            compute_values=False,
+            return_transition_stats=True,
+        )
+    with pytest.raises(ValueError, match=pattern):
+        model.default_forward({}, return_transition_stats=True, compute_values=False)
     with pytest.raises(
         NotImplementedError, match="KL clipping requires transition statistics"
     ):

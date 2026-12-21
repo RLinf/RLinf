@@ -125,6 +125,8 @@ This mode requires synchronous, non-pipelined embodied training with
 ``actor/behav_approx_kl``, and ``actor/recomputed_logprob_abs_diff`` to measure
 rollout-actor divergence.
 
+.. _kl-adaptive-clip-bounds:
+
 KL-Adaptive Clip Bounds
 ^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -138,20 +140,21 @@ OpenPI supports ``algorithm.kl_clip_target`` when all of the following hold:
 - ``algorithm.loss_type`` is ``actor`` or ``actor_critic``.
 - Both ``algorithm.logprob_type`` and ``algorithm.reward_type`` are ``chunk_level``.
 - ``algorithm.recompute_logprobs`` is ``false`` so the policy ratio uses the rollout log probabilities.
-- The OpenPI policy uses Flow-SDE (``actor.model.openpi.noise_method: flow_sde``) with positive finite ``actor.model.openpi.noise_level``, ``actor.model.openpi.joint_logprob: false``, ``actor.model.openpi.is_nft: false``, and matching actor and rollout ``noise_level`` and denoising step counts.
+- OpenPI runs in RL mode (``actor.model.openpi.task: rl``) using Flow-SDE (``noise_method: flow_sde`` with a finite positive ``noise_level``) and matching actor and rollout ``noise_level`` and denoising step counts.
+- Single-step scoring is enabled (``joint_logprob: false`` and ``is_nft: false`` under ``openpi``).
 
-Set a finite positive target in the training YAML. Omit the key or set it to ``null`` to turn the option off.
+Set a finite positive target in the training YAML (or pass ``+algorithm.kl_clip_target=0.05`` on the Hydra CLI, since base algorithm presets omit the key). Omit the key or set it to ``null`` to turn the option off.
 
 .. code-block:: yaml
 
    algorithm:
      kl_clip_target: 0.05
 
-Recorded metrics (aggregated across all valid chunks in the rollout update):
+Recorded metrics (logged under ``train/`` and aggregated across all valid chunks in the rollout update; see :doc:`Training Metrics <../metrics>`):
 
-- ``actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
-- ``actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
-- ``actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
+- ``train/actor/conditional_kl_mean``: Mean conditional KL across valid action chunks.
+- ``train/actor/kl_clip_tightened_fraction``: Fraction of valid action chunks whose clip bounds narrowed.
+- ``train/actor/kl_clip_extra_fraction``: Fraction of valid action chunks clipped only because of the narrowed bounds.
 
 This option only narrows clip bounds; it does not stop updates early or change the configured number of update epochs.
 

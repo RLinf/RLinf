@@ -641,8 +641,6 @@ class MultiStepRolloutWorker(Worker):
         mode: Literal["train", "eval"] = "train",
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
-        *,
-        collect_transition_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Act on one batch of observations.
 
@@ -687,10 +685,15 @@ class MultiStepRolloutWorker(Worker):
         if policy_kwargs:
             kwargs = {**kwargs, **policy_kwargs}
 
-        collect_stats = (
-            mode == "train"
-            and self._collect_transition_stats
-            and collect_transition_stats
+        # _predict_bootstrap sets return_transition_stats=False in policy_kwargs to
+        # skip behavior-stat capture on terminal bootstrap forwards.
+        want_stats = (
+            kwargs.pop("return_transition_stats")
+            if "return_transition_stats" in kwargs
+            else True
+        )
+        collect_stats = bool(
+            mode == "train" and self._collect_transition_stats and want_stats
         )
         if collect_stats:
             kwargs = {**kwargs, "return_transition_stats": True}
@@ -769,8 +772,6 @@ class MultiStepRolloutWorker(Worker):
         stage_id: int = 0,
         policy_kwargs: dict[str, Any] | None = None,
         dagger_beta: float | None = None,
-        *,
-        collect_transition_stats: bool = True,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         if self.prefix_runtime is not None:
             if mode == "train" and self.prefix_runtime.gate is not None:
@@ -810,14 +811,12 @@ class MultiStepRolloutWorker(Worker):
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
             )
-        predict_kwargs: dict[str, Any] = {
-            "mode": mode,
-            "policy_kwargs": policy_kwargs,
-            "dagger_beta": dagger_beta,
-        }
-        if self._collect_transition_stats and not collect_transition_stats:
-            predict_kwargs["collect_transition_stats"] = False
-        return self.predict(request.obs, **predict_kwargs)
+        return self.predict(
+            request.obs,
+            mode=mode,
+            policy_kwargs=policy_kwargs,
+            dagger_beta=dagger_beta,
+        )
 
     def _build_policy_output(
         self, actions: torch.Tensor, result: dict[str, Any]
@@ -953,10 +952,14 @@ class MultiStepRolloutWorker(Worker):
             and self._can_predict_value_only()
         ):
             return {"prev_values": self.hf_model.predict_value_batch(env_obs)}
+        bootstrap_kwargs = (
+            {**(policy_kwargs or {}), "return_transition_stats": False}
+            if self._collect_transition_stats
+            else policy_kwargs
+        )
         _, result = self._predict_rollout_actions(
             PolicyInput(obs=env_obs),
-            policy_kwargs=policy_kwargs,
-            collect_transition_stats=False,
+            policy_kwargs=bootstrap_kwargs,
         )
         return result
 

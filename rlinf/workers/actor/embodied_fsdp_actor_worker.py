@@ -1347,7 +1347,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             loss_kwargs["kl_clip_target"] = self._kl_clip_target
 
         loss, metrics_data = policy_loss(**loss_kwargs)
-        entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
+        entropy_loss = torch.tensor(0.0, device=self.device)
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
             if entropy is not None and self.cfg.algorithm.entropy_bonus <= 0:
