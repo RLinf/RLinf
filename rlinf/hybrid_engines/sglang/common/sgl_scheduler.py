@@ -58,9 +58,6 @@ from .weight_target import receive_hf_weights
 logger.setLevel(logging.WARNING)
 
 
-_SHARED_EMBED_SPECULATIVE_ALGORITHMS = frozenset({"NEXTN", "EAGLE", "EAGLE3"})
-
-
 def _resolve_static_state_helpers():
     """Resolve SGLang's static-state export/import helpers across versions.
 
@@ -209,6 +206,7 @@ class Scheduler(_Scheduler):
         self.weight_norm_dict = None
         self._draft_model = None
         self._sync_draft_model = None
+        self._draft_shared_embed_head = (False, False)
         self._draft_static_state = None
 
         try:
@@ -447,27 +445,47 @@ class Scheduler(_Scheduler):
             del weight
         batch_weight.clear()
 
-    @torch.no_grad()
-    def _sync_draft_embed_and_head(self) -> None:
-        """Refresh the draft's copies of target embeddings and output weights."""
-        target = self.tp_worker.worker.model_runner.model
-        draft = self._draft_model
+    @staticmethod
+    def _embed_and_head_pairs(target, draft):
         if draft is None or not (
             hasattr(target, "get_embed_and_head")
             and hasattr(draft, "get_embed_and_head")
         ):
+            return None
+        return tuple(
+            zip(target.get_embed_and_head(), draft.get_embed_and_head(), strict=True)
+        )
+
+    @classmethod
+    def _detect_shared_draft_embed_and_head(cls, target, draft) -> tuple[bool, bool]:
+        """Record which of (embed, head) SGLang aliased to target at startup."""
+        pairs = cls._embed_and_head_pairs(target, draft)
+        if pairs is None:
+            return (False, False)
+        return tuple(
+            source is not None
+            and dest is not None
+            and source.data_ptr() == dest.data_ptr()
+            for source, dest in pairs
+        )
+
+    @torch.no_grad()
+    def _sync_draft_embed_and_head(self) -> None:
+        """Refresh draft copies of target embeddings/lm_head that SGLang shares."""
+        pairs = self._embed_and_head_pairs(
+            self.tp_worker.worker.model_runner.model, self._draft_model
+        )
+        if pairs is None:
             return
-        if (
-            self._sync_draft_model is None
-            and self._speculative_algorithm()
-            not in _SHARED_EMBED_SPECULATIVE_ALGORITHMS
-        ):
-            return
-        for source, dest in zip(
-            target.get_embed_and_head(), draft.get_embed_and_head(), strict=True
-        ):
+        shared_mask = (
+            (True, True)
+            if self._sync_draft_model is not None
+            else self._draft_shared_embed_head
+        )
+        for is_shared, (source, dest) in zip(shared_mask, pairs, strict=True):
             if (
-                source is None
+                not is_shared
+                or source is None
                 or dest is None
                 or source.shape != dest.shape
                 or source.data_ptr() == dest.data_ptr()
@@ -672,6 +690,9 @@ class Scheduler(_Scheduler):
                 patch_sglang_presharded_weights(self._sync_draft_model)
             else:
                 self._draft_model = self._resolve_required_draft_model()
+            self._draft_shared_embed_head = self._detect_shared_draft_embed_and_head(
+                model, self._draft_model
+            )
             # it's important to use load_weight to load resharded weight from megatron
             sync_models = (
                 (model,)

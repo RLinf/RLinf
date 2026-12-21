@@ -4523,6 +4523,7 @@ def weight_sync_receiver(monkeypatch):
         scheduler.enable_overlap = False
         scheduler._draft_model = None
         scheduler._sync_draft_model = None
+        scheduler._draft_shared_embed_head = (False, False)
         monkeypatch.setattr(native.Scheduler, "flush_cache", flush_cache)
         monkeypatch.setattr(
             Worker,
@@ -5258,9 +5259,16 @@ class TestMegatronSGLangWeightSync:
         ]
         assert replies == []
 
-    @pytest.mark.parametrize("algorithm", ["NEXTN", "STANDALONE"])
+    @pytest.mark.parametrize(
+        "shared_embed,shared_head",
+        [
+            (True, True),  # e.g. Qwen3.5 NEXTN / EAGLE sharing embed + lm_head
+            (True, False),  # e.g. full-vocab EAGLE3 / Gemma4 MTP with own lm_head
+            (False, False),  # e.g. STANDALONE / Step3.5 MTP with own embed + lm_head
+        ],
+    )
     def test_sglang_weight_sync_frozen_draft_embed_head_guard(
-        self, weight_sync_receiver, algorithm
+        self, weight_sync_receiver, shared_embed, shared_head
     ):
         from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
 
@@ -5272,12 +5280,17 @@ class TestMegatronSGLangWeightSync:
             expected,
             [{name: value.clone() for name, value in expected.items()}],
         )
-        scheduler.server_args = SimpleNamespace(speculative_algorithm=algorithm)
         draft = torch.nn.Module()
-        for name, value in expected.items():
-            draft.register_parameter(
-                name, torch.nn.Parameter(torch.full_like(value, -7.0))
-            )
+        draft.embedding = (
+            target.embedding
+            if shared_embed
+            else torch.nn.Parameter(torch.full_like(expected["embedding"], -7.0))
+        )
+        draft.head = (
+            target.head
+            if shared_head
+            else torch.nn.Parameter(torch.full_like(expected["head"], -7.0))
+        )
         target.get_embed_and_head = lambda: (target.embedding, target.head)
         draft.get_embed_and_head = lambda: (draft.embedding, draft.head)
         draft.load_weights = lambda _weights: (_ for _ in ()).throw(
@@ -5285,16 +5298,26 @@ class TestMegatronSGLangWeightSync:
         )
         scheduler._draft_model = draft
         scheduler._sync_draft_model = None
+        # Detect init-time aliasing just as init_rlinf_worker does, then simulate
+        # separate storage after offload/reload before weight sync.
+        scheduler._draft_shared_embed_head = (
+            scheduler._detect_shared_draft_embed_and_head(target, draft)
+        )
+        assert scheduler._draft_shared_embed_head == (shared_embed, shared_head)
+        if shared_embed:
+            draft.embedding = torch.nn.Parameter(
+                torch.full_like(expected["embedding"], -7.0)
+            )
+        if shared_head:
+            draft.head = torch.nn.Parameter(torch.full_like(expected["head"], -7.0))
         scheduler.sync_hf_weight(SyncHFWeightInput())
 
-        for name, value in expected.items():
+        for (name, value), is_shared in zip(
+            expected.items(), (shared_embed, shared_head), strict=True
+        ):
             _assert_tensor_bits_equal(target.get_parameter(name), value)
-            if algorithm == "NEXTN":
-                _assert_tensor_bits_equal(draft.get_parameter(name), value)
-            else:
-                _assert_tensor_bits_equal(
-                    draft.get_parameter(name), torch.full_like(value, -7.0)
-                )
+            expected_draft = value if is_shared else torch.full_like(value, -7.0)
+            _assert_tensor_bits_equal(draft.get_parameter(name), expected_draft)
         assert replies == []
 
     @pytest.mark.parametrize(
@@ -7180,6 +7203,7 @@ class TestSGLang0522Compatibility:
                 sched.server_args = SimpleNamespace(speculative_algorithm="NEXTN")
                 sched._draft_model = draft_model
                 sched._sync_draft_model = None
+                sched._draft_shared_embed_head = (True, True)
                 sched._draft_static_state = None
                 sched.tp_worker = SimpleNamespace(
                     worker=SimpleNamespace(
@@ -7200,35 +7224,55 @@ class TestSGLang0522Compatibility:
                     ("import", draft_model, "saved-static"),
                 ]
 
-                # NEXTN refreshes non-aliased target embed/head into frozen draft.
+                # Shared embed+head (e.g. NEXTN / EAGLE) refreshes both decoupled copies.
+                assert Scheduler._detect_shared_draft_embed_and_head(
+                    target_model,
+                    SimpleNamespace(
+                        get_embed_and_head=lambda: (target_emb, target_head)
+                    ),
+                ) == (True, True)
                 sched._sync_draft_embed_and_head()
                 torch.testing.assert_close(draft_emb, target_emb)
                 torch.testing.assert_close(draft_head, target_head)
 
-                # STANDALONE must never copy target embed/head even when shapes match.
+                # Unshared draft (e.g. STANDALONE / Step3.5 MTP) never copies embed/head.
                 standalone_emb = torch.full((2,), -9.0)
                 standalone_head = torch.full((2,), -8.0)
-                sched.server_args = SimpleNamespace(speculative_algorithm="STANDALONE")
-                sched._draft_model = SimpleNamespace(
+                standalone_draft = SimpleNamespace(
                     get_embed_and_head=lambda: (standalone_emb, standalone_head)
                 )
+                sched._draft_shared_embed_head = (
+                    Scheduler._detect_shared_draft_embed_and_head(
+                        target_model, standalone_draft
+                    )
+                )
+                assert sched._draft_shared_embed_head == (False, False)
+                sched._draft_model = standalone_draft
                 sched._sync_draft_embed_and_head()
                 torch.testing.assert_close(standalone_emb, torch.full((2,), -9.0))
                 torch.testing.assert_close(standalone_head, torch.full((2,), -8.0))
 
-                # EAGLE3 with reduced draft vocab copies matching embed and skips mismatched head.
+                # Embed-only sharing (e.g. full-vocab EAGLE3 / Gemma4 MTP) refreshes
+                # decoupled embed while preserving an independent same-shape lm_head.
                 eagle3_emb = torch.zeros(2)
-                eagle3_head = torch.full((1,), -5.0)
-                sched.server_args = SimpleNamespace(speculative_algorithm="EAGLE3")
+                eagle3_head = torch.full((2,), -5.0)
+                assert Scheduler._detect_shared_draft_embed_and_head(
+                    target_model,
+                    SimpleNamespace(
+                        get_embed_and_head=lambda: (target_emb, eagle3_head)
+                    ),
+                ) == (True, False)
+                sched._draft_shared_embed_head = (True, False)
                 sched._draft_model = SimpleNamespace(
                     get_embed_and_head=lambda: (eagle3_emb, eagle3_head)
                 )
                 sched._sync_draft_embed_and_head()
                 torch.testing.assert_close(eagle3_emb, target_emb)
-                torch.testing.assert_close(eagle3_head, torch.full((1,), -5.0))
+                torch.testing.assert_close(eagle3_head, torch.full((2,), -5.0))
 
                 # Pipeline-parallel None entries are skipped cleanly.
                 pp_head = torch.zeros(2)
+                sched._draft_shared_embed_head = (False, True)
                 sched._draft_model = SimpleNamespace(
                     get_embed_and_head=lambda: (None, pp_head)
                 )
