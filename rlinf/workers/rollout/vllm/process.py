@@ -16,26 +16,29 @@
 
 from __future__ import annotations
 
-import atexit
 import os
+import shutil
 import signal
 import socket
 import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from pathlib import Path
+from typing import Any, Optional
 
 import psutil
 
+from rlinf.utils.http_client import no_proxy_env
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.wte_http_client import WteHttpClient
+from rlinf.workers.rollout.vllm.wte.client import WteHttpClient
 
 
 @dataclass
 class ManagedServerConfig:
     """Configuration for auto-launching an external vLLM or vLLM-Omni HTTP server.
 
-    Set ``gpu_ids`` to the comma-separated NVIDIA device IDs for the child.
+    Accelerators are assigned to the parent Worker by Cluster placement.
     Use ``env`` to enable the development endpoints on a trusted vLLM server
     (``VLLM_SERVER_DEV_MODE=1``). CUDA IPC with pickled handles also requires
     ``VLLM_ALLOW_INSECURE_SERIALIZATION=1`` on the receiver.
@@ -44,13 +47,12 @@ class ManagedServerConfig:
     command: list[str]
     host: str = "127.0.0.1"
     port: int = 8100
-    gpu_ids: str = "0"
     env: dict[str, str] = field(default_factory=dict)
     log_path: Optional[str] = None
     startup_timeout_s: float = 300.0
 
 
-class ManagedHttpServerLauncher:
+class VLLMServerProcess:
     """Lifecycle & fault-tolerance manager for an external vLLM / vLLM-Omni server."""
 
     _ISOLATED_DIST_ENV_KEYS = (
@@ -70,25 +72,12 @@ class ManagedHttpServerLauncher:
         self.client = WteHttpClient(self.base_url)
         self._proc: Optional[subprocess.Popen] = None
         self._log_file: Optional[Any] = None
-        self.restart_count = 0
-        atexit.register(self.stop)
 
     def _build_env(self) -> dict[str, str]:
-        from rlinf.scheduler.hardware.accelerators import (
-            AcceleratorType,
-            AcceleratorUtil,
-        )
-
-        env = os.environ.copy()
-        for key in self._ISOLATED_DIST_ENV_KEYS:
+        with no_proxy_env():
+            env = os.environ.copy()
+        for key in (*self._ISOLATED_DIST_ENV_KEYS, "PYTHONPATH", "VIRTUAL_ENV"):
             env.pop(key, None)
-        env["MASTER_ADDR"] = "127.0.0.1"
-        env["MASTER_PORT"] = str(29500 + (self.cfg.port % 1000))
-        env.update(
-            AcceleratorUtil.get_accelerator_env_var(
-                AcceleratorType.NV_GPU, str(self.cfg.gpu_ids).split(",")
-            )
-        )
         env.update(self.cfg.env)
         return env
 
@@ -147,21 +136,24 @@ class ManagedHttpServerLauncher:
             self._log_file = open(self.cfg.log_path, "ab")
             stdout_target = self._log_file
 
-        get_logger().info(
-            "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
-            self.cfg.gpu_ids,
-            self.base_url,
-            " ".join(self.cfg.command),
-        )
+        get_logger().info("Starting vLLM at %s", self.base_url)
         try:
+            env = self._build_env()
+            if not shutil.which(self.cfg.command[0], path=env.get("PATH")):
+                raise FileNotFoundError(self.cfg.command[0])
             self._proc = subprocess.Popen(
-                self.cfg.command,
-                env=self._build_env(),
+                [
+                    sys.executable,
+                    "-S",
+                    str(Path(__file__).with_name("_watchdog.py")),
+                    str(os.getpid()),
+                    *self.cfg.command,
+                ],
+                env=env,
                 stdout=stdout_target,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-            self.client = WteHttpClient(self.base_url)
             if wait_ready:
                 self.wait_ready()
         except BaseException:
@@ -218,26 +210,4 @@ class ManagedHttpServerLauncher:
             if self._log_file is not None:
                 self._log_file.close()
                 self._log_file = None
-
-    def ensure_healthy_or_restart(
-        self,
-        on_restart_catchup: Optional[Callable[[WteHttpClient], None]] = None,
-    ) -> bool:
-        """Respawn an unhealthy/dead server and replay the latest weights."""
-        if self.is_alive():
-            return False
-        get_logger().warning(
-            "ManagedHttpServerLauncher: server %s unhealthy/dead; restarting (attempt #%d)",
-            self.base_url,
-            self.restart_count + 1,
-        )
-        self.stop()
-        self.restart_count += 1
-        self.start(wait_ready=True)
-        if on_restart_catchup is not None:
-            try:
-                on_restart_catchup(self.client)
-            except Exception:
-                self.stop()
-                raise
-        return True
+            self.client.close()

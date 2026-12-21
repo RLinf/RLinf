@@ -32,7 +32,7 @@ from typing import Any, Optional
 import torch
 
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.wte_cuda import validate_cuda_device
+from rlinf.workers.rollout.vllm.wte.cuda_ipc import validate_cuda_device
 
 _NCCL_UNIQUE_ID_BYTES = 128
 
@@ -76,45 +76,66 @@ _NCCL_IN_PROGRESS = 7
 
 
 def _resolve_nccl_lib_path(nccl_lib_path: Optional[str] = None) -> str:
-    if nccl_lib_path and os.path.exists(nccl_lib_path):
-        return nccl_lib_path
-    env_path = os.environ.get("RLINF_WTE_NCCL_LIB")
-    if env_path and os.path.exists(env_path):
-        return env_path
-    return "libnccl.so.2"
+    path = nccl_lib_path or os.environ.get("RLINF_WTE_NCCL_LIB")
+    if not path:
+        return "libnccl.so.2"
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Configured NCCL library does not exist: {path}")
+    return path
 
 
-@contextmanager
-def _receiver_posts(
-    clients: list[Any], path: str, payloads: list[dict], deadline: float
-) -> Iterator[list[Future]]:
-    """Run cancellable HTTP requests while the caller drives CUDA collectives."""
-    loop = asyncio.new_event_loop()
+class _ReceiverPosts:
+    """Keep the HTTP pool on one loop while the caller drives GPU collectives."""
 
-    def serve() -> None:
+    def __init__(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.session = None
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
+        self.thread.start()
+
+    async def _send(
+        self, client: Any, path: str, payload: dict, deadline: float
+    ) -> dict:
+        import aiohttp
+
+        if self.session is None:
+            self.session = aiohttp.ClientSession(trust_env=True)
+        return await client.post_collective(
+            path, payload, deadline, session=self.session
+        )
+
+    @contextmanager
+    def post(
+        self, clients: list[Any], path: str, payloads: list[dict], deadline: float
+    ) -> Iterator[list[Future]]:
+        futures = [
+            asyncio.run_coroutine_threadsafe(
+                self._send(client, path, payload, deadline), self.loop
+            )
+            for client, payload in zip(clients, payloads, strict=True)
+        ]
         try:
-            loop.run_forever()
+            yield futures
         finally:
-            tasks = asyncio.all_tasks(loop)
+            for future in futures:
+                future.cancel()
+
+    def close(self) -> None:
+        async def shutdown() -> None:
+            tasks = asyncio.all_tasks() - {asyncio.current_task()}
             for task in tasks:
                 task.cancel()
             if tasks:
-                loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
-            loop.close()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if self.session is not None:
+                await self.session.close()
 
-    thread = threading.Thread(target=serve)
-    thread.start()
-    try:
-        futures = [
-            asyncio.run_coroutine_threadsafe(
-                client.post_collective(path, body, deadline), loop
-            )
-            for client, body in zip(clients, payloads, strict=True)
-        ]
-        yield futures
-    finally:
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join()
+        try:
+            asyncio.run_coroutine_threadsafe(shutdown(), self.loop).result(timeout=5)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=5)
+            self.loop.close()
 
 
 class NcclWteSender:
@@ -134,6 +155,7 @@ class NcclWteSender:
         self._lib = ctypes.CDLL(self.lib_path)
         self._comm = ctypes.c_void_p(None)
         self._clients = ()
+        self._http: Optional[_ReceiverPosts] = None
         self._setup_ctypes()
 
     def _setup_ctypes(self) -> None:
@@ -196,8 +218,21 @@ class NcclWteSender:
         """Return whether this sender owns a live NCCL communicator."""
         return bool(self._comm.value)
 
-    def destroy(self, abort: bool = False) -> None:
+    def _receiver_posts(
+        self, clients: list[Any], path: str, payloads: list[dict], deadline: float
+    ):
+        if self._http is None:
+            self._http = _ReceiverPosts()
+        return self._http.post(clients, path, payloads, deadline)
+
+    def destroy(self, abort: bool = True) -> None:
         """Release the communicator and invalidate all receiver bindings."""
+        if self._http is not None:
+            http, self._http = self._http, None
+            try:
+                http.close()
+            except Exception:
+                get_logger().exception("Could not close NCCL HTTP connections")
         if self._comm.value:
             try:
                 fn = self._lib.ncclCommAbort if abort else self._lib.ncclCommDestroy
@@ -293,7 +328,7 @@ class NcclWteSender:
             deadline = time.monotonic() + self.timeout
             for client in clients:
                 client._wte_initialized = False
-            with _receiver_posts(
+            with self._receiver_posts(
                 clients, "/init_weight_transfer_engine", payloads, deadline
             ) as futs:
                 try:
@@ -375,7 +410,7 @@ class NcclWteSender:
 
             deadline = time.monotonic() + self.timeout
             payloads = [client.weight_update_payload(update_info) for client in clients]
-            with _receiver_posts(
+            with self._receiver_posts(
                 clients, "/update_weights", payloads, deadline
             ) as futs:
                 stream = torch.cuda.current_stream(self.device_index)

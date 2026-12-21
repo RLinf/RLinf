@@ -21,13 +21,17 @@ import os
 import ssl
 import time
 import uuid
-from typing import Any, Optional
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    import aiohttp
 
 import requests
 import torch
 
 from rlinf.utils.logging import get_logger
-from rlinf.workers.rollout.wte_cuda import (
+from rlinf.workers.rollout.vllm.wte.cuda_ipc import (
     _encode_cuda_ipc_handles,
     validate_cuda_device,
 )
@@ -65,11 +69,21 @@ class WteHttpClient:
         self.wte_backend = wte_backend
         self.nccl_lib_path = nccl_lib_path
         self.device_index = device_index
-        self._uncertain_start: Optional[str] = None
+        self._uncertain_update: Optional[str] = None
         self._chunk_update_id: Optional[str] = None
         self._session = requests.Session()
         self._wte_initialized = False
         self._nccl_sender: Any = None
+
+    def close(self) -> None:
+        """Release the trainer communicator and pooled HTTP connections."""
+        try:
+            if self._nccl_sender is not None:
+                self._nccl_sender.destroy()
+        finally:
+            self._nccl_sender = None
+            self._wte_initialized = False
+            self._session.close()
 
     def _post(
         self,
@@ -85,7 +99,14 @@ class WteHttpClient:
         resp.raise_for_status()
         return resp.json() if resp.content else {}
 
-    async def post_collective(self, path: str, payload: dict, deadline: float) -> dict:
+    async def post_collective(
+        self,
+        path: str,
+        payload: dict,
+        deadline: float,
+        *,
+        session: aiohttp.ClientSession,
+    ) -> dict:
         """Send a collective control request within the group's wall-clock deadline."""
         import aiohttp
 
@@ -114,22 +135,23 @@ class WteHttpClient:
         if remaining <= 0:
             raise TimeoutError(f"Weight transfer deadline expired before {path}")
         timeout = aiohttp.ClientTimeout(total=remaining, ceil_threshold=float("inf"))
-        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            try:
-                async with session.post(url, json=payload, ssl=tls) as response:
-                    response.raise_for_status()
-                    return (
-                        await response.json(content_type=None)
-                        if await response.read()
-                        else {}
-                    )
-            except aiohttp.ClientResponseError as exc:
-                reply = requests.Response()
-                reply.status_code = exc.status
-                reply.url = str(exc.request_info.real_url)
-                raise requests.HTTPError(str(exc), response=reply) from exc
-            except aiohttp.ClientConnectionError as exc:
-                raise requests.ConnectionError(str(exc)) from exc
+        try:
+            async with session.post(
+                url, json=payload, ssl=tls, timeout=timeout
+            ) as response:
+                response.raise_for_status()
+                return (
+                    await response.json(content_type=None)
+                    if await response.read()
+                    else {}
+                )
+        except aiohttp.ClientResponseError as exc:
+            reply = requests.Response()
+            reply.status_code = exc.status
+            reply.url = str(exc.request_info.real_url)
+            raise requests.HTTPError(str(exc), response=reply) from exc
+        except aiohttp.ClientConnectionError as exc:
+            raise requests.ConnectionError(str(exc)) from exc
 
     def _get(self, path: str, timeout: Optional[float] = None) -> Any:
         resp = self._session.get(
@@ -232,7 +254,7 @@ class WteHttpClient:
         ):
             return
         if self.wte_backend == "nccl":
-            from rlinf.workers.rollout.nccl_wte_sender import NcclWteSender
+            from rlinf.workers.rollout.vllm.wte.nccl_sender import NcclWteSender
 
             if self._nccl_sender is None:
                 self._nccl_sender = NcclWteSender(
@@ -303,9 +325,9 @@ class WteHttpClient:
         return update_id
 
     def _start_update(self, payload: dict[str, Any]) -> dict[str, Any]:
-        if self._uncertain_start is not None:
+        if self._uncertain_update is not None:
             raise RuntimeError(
-                f"Start {self._uncertain_start} at {self.base_url} is unresolved. "
+                f"Update {self._uncertain_update} at {self.base_url} is unresolved. "
                 "Keep inference paused, restore the receiver, then reconnect with a new client."
             )
         update_id = payload.get("update_id")
@@ -328,7 +350,7 @@ class WteHttpClient:
                     )
                 else:
                     raise exc
-            self._uncertain_start = update_id or "(unidentified)"
+            self._uncertain_update = update_id or "(unidentified)"
             raise RuntimeError(
                 f"Unknown start outcome at {self.base_url}. Keep inference paused, "
                 "restore the receiver, then reconnect with a new client."
@@ -336,6 +358,10 @@ class WteHttpClient:
 
     def weight_update_payload(self, info: dict[str, Any]) -> dict[str, Any]:
         """Bind a chunk to this receiver's acknowledged session."""
+        if self._uncertain_update is not None:
+            raise RuntimeError(
+                "Unresolved weight update; restore the receiver before sending weights"
+            )
         if self._chunk_update_id is not None:
             info = {**info, "update_id": self._chunk_update_id}
         return {"update_info": info}
@@ -430,25 +456,33 @@ class WteHttpClient:
             return self.abort_weight_update(update_id=update_id)
         if reset_prefix_cache is not None:
             payload["reset_prefix_cache"] = reset_prefix_cache
-        if update_id is not None:
-            payload["update_id"] = update_id
-        response = self._post("/finish_weight_update", payload)
-        if update_id == self._chunk_update_id:
-            self._chunk_update_id = None
-        return response
+        return self._end_update("/finish_weight_update", payload, update_id)
 
     def abort_weight_update(self, update_id: Optional[str] = None) -> dict[str, Any]:
         """Request cancellation without assuming previously written tensors roll back."""
-        payload = {"update_id": update_id} if update_id is not None else {}
-        response = self._post("/abort_weight_update", payload)
-        if update_id == self._chunk_update_id:
+        return self._end_update("/abort_weight_update", {}, update_id)
+
+    def _end_update(self, path: str, payload: dict, update_id: Optional[str]) -> dict:
+        active = self._chunk_update_id
+        if update_id is None:
+            update_id = active
+        elif active is not None and update_id != active:
+            raise ValueError(f"Expected active update {active!r}, got {update_id!r}")
+        if update_id is not None:
+            payload["update_id"] = update_id
+        try:
+            return self._post(path, payload)
+        except Exception:
+            # Losing the response does not prove that the receiver rolled back.
+            self._uncertain_update = update_id or "(unidentified)"
+            raise
+        finally:
             self._chunk_update_id = None
-        return response
 
     # ------------------------------------------------------------------
     # High-level sync helpers
     # ------------------------------------------------------------------
-    def sync_full_weights_ipc(
+    def sync_full_weights(
         self,
         tensors: dict[str, torch.Tensor],
         weight_version: Optional[str] = None,
@@ -463,18 +497,47 @@ class WteHttpClient:
             raise ValueError("chunk_size must be positive")
         if not tensors:
             raise ValueError("Expected at least one weight tensor")
-        validate_cuda_device(self.device_index)
         if self.wte_backend == "nccl":
-            from rlinf.workers.rollout.nccl_wte_sender import validate_nccl_dtypes
+            from rlinf.workers.rollout.vllm.wte.nccl_sender import validate_nccl_dtypes
 
             validate_nccl_dtypes(tensors)
         # Snapshot the chunk order before opening the receiver session.
         items = list(tensors.items())
+        return self.sync_buckets(
+            (dict(items[i : i + chunk_size]) for i in range(0, len(items), chunk_size)),
+            weight_version,
+        )
+
+    def sync_buckets(
+        self,
+        buckets: Iterable[dict[str, torch.Tensor]],
+        weight_version: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Publish a nonempty, prevalidated stream while inference is paused.
+
+        The caller owns distributed gather order and metadata validation.
+        A failed stream can leave partial weights. Keep the receiver paused
+        until a consistent checkpoint has been restored.
+        """
+        validate_cuda_device(self.device_index)
+        stream = iter(buckets)
+        first = next(stream, None)
+        if not first:
+            raise ValueError("Expected a nonempty first weight bucket")
         update_id = uuid.uuid4().hex
-        self.start_weight_update(weight_version=weight_version, update_id=update_id)
+        start = self.start_weight_update(
+            weight_version=weight_version, update_id=update_id
+        )
+        if start.get("outcome") == "COMMITTED":
+            return start
         try:
-            for i in range(0, len(items), chunk_size):
-                self.update_weights(dict(items[i : i + chunk_size]))
+            self.update_weights(first)
+            del first
+            for bucket in stream:
+                if not bucket:
+                    raise ValueError("Unexpected empty weight bucket")
+                self.update_weights(bucket)
+                del bucket
             return self.finish_weight_update(
                 weight_version=weight_version, update_id=update_id
             )
@@ -540,18 +603,3 @@ class WteHttpClient:
             "adapters": results,
             "finish": results[lora_adapters[-1]["lora_name"]]["finish"],
         }
-
-    # ------------------------------------------------------------------
-    # Inference helpers
-    # ------------------------------------------------------------------
-    def chat_completions(
-        self, payload: dict[str, Any], timeout: Optional[float] = None
-    ) -> dict[str, Any]:
-        """Submit a chat request to the OpenAI-compatible endpoint."""
-        return self._post("/v1/chat/completions", payload, timeout=timeout)
-
-    def completions(
-        self, payload: dict[str, Any], timeout: Optional[float] = None
-    ) -> dict[str, Any]:
-        """Submit a text completion request to the receiver."""
-        return self._post("/v1/completions", payload, timeout=timeout)

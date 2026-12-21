@@ -807,8 +807,8 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
-              - &wte_transport 'rlinf/workers/rollout/*wte*.py'
-              - 'tests/unit_tests/test_wte_ipc.py'
+              - &wte_transport 'rlinf/workers/rollout/vllm/**'
+              - 'tests/unit_tests/test_wte_transport.py'
               - 'tests/conftest.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'
