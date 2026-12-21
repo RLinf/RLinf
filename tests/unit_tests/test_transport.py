@@ -5067,15 +5067,18 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             *,
             fail_import: bool = False,
             fail_set_pid: bool = False,
+            reject_import_flags: set[int] | None = None,
             on_import: Callable[[], None] | None = None,
         ):
             self.fail_import = fail_import
             self.fail_set_pid = fail_set_pid
+            self.reject_import_flags = set(reject_import_flags or ())
             self.on_import = on_import
             self.allocs: dict[int, ctypes.Array] = {}
             self.exported: dict[bytes, tuple[int, int]] = {}
             self.imported: set[bytes] = set()
             self.events: list[tuple[str, Any]] = []
+            self.import_flags_seen: list[int] = []
             self._next_id = 0
             self._lock = threading.Lock()
             self._tls = threading.local()
@@ -5129,16 +5132,18 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             )
             return 507001 if self.fail_set_pid else 0
 
-        def aclrtIpcMemImportByKey(self, dev_ptr_ref, key, _flags):
+        def aclrtIpcMemImportByKey(self, dev_ptr_ref, key, flags):
             if not self._has_ctx():
                 return self.ACL_ERROR_RT_CONTEXT_NULL
             if self.on_import is not None:
                 self.on_import()
             key_b = bytes(key)
+            flag_i = int(flags)
             with self._lock:
-                if self.fail_import:
+                self.import_flags_seen.append(flag_i)
+                if self.fail_import or flag_i in self.reject_import_flags:
                     self.events.append(("import_fail", key_b))
-                    return 507002
+                    return 207000 if flag_i in self.reject_import_flags else 507002
                 addr, _ = self.exported[key_b]
                 self.imported.add(key_b)
                 dev_ptr_ref._obj.value = addr
@@ -5175,8 +5180,9 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             pid_ref._obj.value = 42424
             return 0
 
-    # 1. Direct AscendIpcRuntime unit checks: PID whitelisting, fallback to flag=1,
-    #    cross-thread ACL context binding on close, and deferred DeviceIpcSlabSession close.
+    # 1. Direct AscendIpcRuntime unit checks: 2 MiB alignment, PID whitelisting,
+    #    export flag fallback, import flag adaptation (0 <-> 1), CANN 9.x
+    #    libacl_rt.so discovery, cross-thread context binding, and deferred close.
     lib_fallback = _FakeAscendCLLib(fail_set_pid=True)
     rt_fb = AscendIpcRuntime(
         lib_fallback,
@@ -5187,6 +5193,12 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     dev_cpu = torch.device("cpu")
     ptr, key = rt_fb.alloc_exported_slab(4096, dev_cpu, peer_pid=9999)
     assert key.endswith(b"-f1")
+    # Sub-2 MiB allocations round up to 2 MiB for Ascend 910B/910C/950 page checks.
+    assert lib_fallback.exported[key][1] == AscendIpcRuntime.ACL_IPC_ALIGN_BYTES
+    assert (
+        AscendIpcRuntime._align_ipc_size(AscendIpcRuntime.ACL_IPC_ALIGN_BYTES)
+        == AscendIpcRuntime.ACL_IPC_ALIGN_BYTES
+    )
     session = DeviceIpcSlabSession(
         role="tx", runtime=rt_fb, device=dev_cpu, slab_bytes=4096, slabs=[(ptr, key)]
     )
@@ -5199,6 +5211,67 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         closer.join(timeout=5)
         assert len(lib_fallback.allocs) == 1
     assert len(lib_fallback.allocs) == 0
+
+    # 1b. Import flag adaptation: retry ENABLE_PEER_ACCESS (1) when DEFAULT (0)
+    #     fails and cache the working flag; report both flag errors when both fail.
+    lib_peer_flag = _FakeAscendCLLib(reject_import_flags={0})
+    rt_peer = AscendIpcRuntime(
+        lib_peer_flag,
+        stream_provider=lambda _d: 1,
+        device_setter=lib_peer_flag.set_device,
+    )
+    p1, k1 = rt_peer.alloc_exported_slab(4096, dev_cpu, peer_pid=1234)
+    p2, k2 = rt_peer.alloc_exported_slab(4096, dev_cpu, peer_pid=1234)
+    try:
+        assert rt_peer.import_slab(k1, dev_cpu) == p1
+        assert rt_peer.import_slab(k2, dev_cpu) == p2
+        # First import fell back 0 -> 1; second import used cached flag=1 directly.
+        assert lib_peer_flag.import_flags_seen == [0, 1, 1]
+    finally:
+        rt_peer.close_imported_slab(k1, dev_cpu)
+        rt_peer.close_imported_slab(k2, dev_cpu)
+        rt_peer.free_exported_slab(p1, k1, dev_cpu)
+        rt_peer.free_exported_slab(p2, k2, dev_cpu)
+
+    lib_both_fail = _FakeAscendCLLib(reject_import_flags={0, 1})
+    rt_both_fail = AscendIpcRuntime(
+        lib_both_fail,
+        stream_provider=lambda _d: 1,
+        device_setter=lib_both_fail.set_device,
+    )
+    pf, kf = rt_both_fail.alloc_exported_slab(4096, dev_cpu)
+    try:
+        with pytest.raises(RuntimeError, match=r"flag=0: rc=207000.*flag=1: rc=207000"):
+            rt_both_fail.import_slab(kf, dev_cpu)
+    finally:
+        rt_both_fail.free_exported_slab(pf, kf, dev_cpu)
+
+    # 1c. Library discovery skips legacy libs lacking aclrtIpcMem* symbols and
+    #     finds CANN 8.5/9.x libacl_rt.so under /usr/local/Ascend/cann/lib64/.
+    class _LegacyLib:
+        aclrtMalloc = object()
+
+    valid_cann9_lib = _FakeAscendCLLib()
+    probed_paths: list[str] = []
+
+    def _fake_cdll(path: str):
+        probed_paths.append(path)
+        if path == "libascendcl.so":
+            return _LegacyLib()
+        if path == "/usr/local/Ascend/cann/lib64/libacl_rt.so":
+            return valid_cann9_lib
+        raise OSError(f"missing {path}")
+
+    with monkeypatch.context() as mp:
+        mp.delenv("ASCEND_HOME_PATH", raising=False)
+        mp.delenv("ASCEND_TOOLKIT_HOME", raising=False)
+        mp.setattr(ctypes, "CDLL", _fake_cdll)
+        assert AscendIpcRuntime._load_ascendcl() is valid_cann9_lib
+    assert probed_paths == [
+        "libacl_rt.so",
+        "libascendcl.so",
+        "/usr/local/Ascend/cann/lib64/libacl_rt.so",
+    ]
 
     # 2. Full Connection P2P round-trip using persistent double-buffered slabs
     #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
