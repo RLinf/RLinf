@@ -18,12 +18,13 @@ from __future__ import annotations
 import os
 import socket
 import sys
+import tempfile
 import threading
 import weakref
 from contextlib import AbstractContextManager
-from typing import ClassVar
+from typing import BinaryIO, ClassVar
 
-from ..manager import DeviceLockManager, PortLockManager
+from ..manager import DeviceLockManager
 from .worker import Worker
 
 
@@ -89,7 +90,8 @@ class PortLock:
     atomic across processes, Ray clusters, and containers sharing a network
     namespace, do not block subsequent ``AF_INET`` binds on the reserved port,
     and are automatically released by the kernel when the worker exits. On
-    non-Linux platforms, acquisition falls back to :class:`PortLockManager`.
+    other POSIX platforms, acquisition falls back to a local ``fcntl.flock``
+    lock file.
     """
 
     ABSTRACT_SOCKET_PREFIX: ClassVar[str] = "rlinf-port-lock-"
@@ -101,19 +103,22 @@ class PortLock:
         """Initialize the port lock."""
         self._worker = worker
         self._use_abstract_socket = sys.platform == "linux"
-        self._lock_manager = (
-            None if self._use_abstract_socket else PortLockManager.get_proxy()
-        )
         self._lock = threading.Lock()
-        self._held_sockets: dict[int, socket.socket] = {}
-        if self._use_abstract_socket:
-            self._ensure_fork_hook()
-            self._INSTANCES.add(self)
+        self._held_locks: dict[int, socket.socket | BinaryIO] = {}
+        self._ensure_fork_hook()
+        self._INSTANCES.add(self)
 
     @classmethod
     def _abstract_socket_address(cls, port: int) -> bytes:
         """Build the Linux abstract-namespace ``AF_UNIX`` address for ``port``."""
         return f"\x00{cls.ABSTRACT_SOCKET_PREFIX}{port}".encode("ascii")
+
+    @classmethod
+    def _lock_file_path(cls, port: int) -> str:
+        """Build the fallback ``fcntl.flock`` file path for ``port`` on non-Linux POSIX."""
+        return os.path.join(
+            tempfile.gettempdir(), f"{cls.ABSTRACT_SOCKET_PREFIX}{port}.lock"
+        )
 
     @classmethod
     def _ensure_fork_hook(cls) -> None:
@@ -131,13 +136,34 @@ class PortLock:
         cls._FORK_HOOK_LOCK = threading.Lock()
         for inst in list(cls._INSTANCES):
             inst._lock = threading.Lock()
-            held = list(inst._held_sockets.values())
-            inst._held_sockets.clear()
-            for sock in held:
+            held = list(inst._held_locks.values())
+            inst._held_locks.clear()
+            for handle in held:
                 try:
-                    sock.close()
+                    handle.close()
                 except OSError:
                     pass
+
+    def _acquire_os_lock(self, port: int) -> socket.socket | BinaryIO | None:
+        """Claim the OS-level mutual-exclusion handle for ``port``."""
+        if self._use_abstract_socket:
+            lock_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                lock_sock.bind(self._abstract_socket_address(port))
+            except OSError:
+                lock_sock.close()
+                return None
+            return lock_sock
+
+        import fcntl
+
+        lock_file = open(self._lock_file_path(port), "a+b")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock_file.close()
+            return None
+        return lock_file
 
     def acquire(self, port: int) -> bool:
         """Lock a network port for the current worker.
@@ -155,50 +181,42 @@ class PortLock:
         """
         if self._worker is None:
             raise RuntimeError("Cannot lock ports when not running in a worker.")
-        if not self._use_abstract_socket:
-            assert self._lock_manager is not None
-            return self._lock_manager.acquire(
-                self._worker._cluster_node_rank, self._worker._worker_name, port
-            )
 
-        # Claim the netns-scoped abstract AF_UNIX lock first, then verify the
-        # TCP port is still unbound so no non-RLinf process owns it.
-        lock_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            lock_sock.bind(self._abstract_socket_address(port))
-        except OSError:
-            lock_sock.close()
+        # Claim the OS-level port lock first, then verify the TCP port is still
+        # unbound so no non-RLinf process owns it.
+        lock_handle = self._acquire_os_lock(port)
+        if lock_handle is None:
             return False
 
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                 probe.bind(("", port))
         except OSError:
-            lock_sock.close()
+            lock_handle.close()
             return False
 
         with self._lock:
-            self._held_sockets[port] = lock_sock
+            self._held_locks[port] = lock_handle
         return True
 
     def release(self, port: int) -> None:
         """Release a previously acquired port lock (idempotent)."""
         with self._lock:
-            sock = self._held_sockets.pop(port, None)
-        if sock is not None:
+            handle = self._held_locks.pop(port, None)
+        if handle is not None:
             try:
-                sock.close()
+                handle.close()
             except OSError:
                 pass
 
     def close(self) -> None:
         """Release all port locks held by this instance (idempotent)."""
         with self._lock:
-            held = list(self._held_sockets.values())
-            self._held_sockets.clear()
-        for sock in held:
+            held = list(self._held_locks.values())
+            self._held_locks.clear()
+        for handle in held:
             try:
-                sock.close()
+                handle.close()
             except OSError:
                 pass
 

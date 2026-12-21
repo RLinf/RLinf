@@ -511,7 +511,6 @@ class Cluster:
             Manager,
             NetEmulationManager,
             NodeManager,
-            PortLockManager,
             Tracer,
             WorkerManager,
         )
@@ -539,9 +538,6 @@ class Cluster:
             )
             self._device_lock_manager_actor = self._launch_manager_actor(
                 DeviceLockManager, manager_node, runtime_env
-            )
-            self._port_lock_manager_actor = self._launch_manager_actor(
-                PortLockManager, manager_node, runtime_env
             )
             # Optional tracer manager, launched only when tracing is enabled
             tracer_cfg = cluster_cfg.get("tracer", None) if cluster_cfg else None
