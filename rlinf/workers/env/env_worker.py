@@ -2186,7 +2186,10 @@ class EnvWorker(Worker):
                 )
                 if close is not None:
                     try:
-                        close()
+                        if isinstance(env, SyncEnvClient):
+                            await asyncio.to_thread(close)
+                        else:
+                            close()
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc

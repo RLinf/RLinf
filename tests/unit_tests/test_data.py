@@ -5335,7 +5335,7 @@ def test_async_env_initialization_and_concurrent_close_wait_for_hardware():
         worker._envs_ready = False
         worker._group_name, worker._world_size = "test", 1
         worker.broadcast = Mock(return_value=SimpleNamespace(async_wait=AsyncMock()))
-        worker.cfg = OmegaConf.create({})
+        worker.cfg = OmegaConf.create({"env": {}})
         worker.use_reward_model = False
         worker.enable_train, worker.enable_eval = True, False
         worker.stage_num = worker.train_num_envs_per_stage = 1
@@ -5529,7 +5529,7 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
         worker.eval_env_list = []
         worker._group_name, worker._world_size = "test", 1
         worker.broadcast = Mock(return_value=SimpleNamespace(async_wait=AsyncMock()))
-        worker.cfg = OmegaConf.create({})
+        worker.cfg = OmegaConf.create({"env": {}})
         worker.use_reward_model = False
         worker.enable_train, worker.enable_eval = True, False
         worker.stage_num = worker.train_num_envs_per_stage = 1
@@ -5568,7 +5568,7 @@ def test_async_env_close_prevents_init_hardware_reset(timing):
     asyncio.run(run())
 
 
-def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
+def test_async_env_multi_rank_init_barrier_and_cooperative_targets(tmp_path):
     async def run():
         entered = 0
         both_entered = asyncio.Event()
@@ -5593,7 +5593,7 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
             worker.broadcast = Mock(
                 side_effect=lambda *a, **kw: SimpleNamespace(async_wait=barrier_wait)
             )
-            worker.cfg = OmegaConf.create({})
+            worker.cfg = OmegaConf.create({"env": {}})
             worker.use_reward_model = False
             worker.enable_train, worker.enable_eval = True, False
             worker.stage_num = worker.train_num_envs_per_stage = 1
@@ -5617,7 +5617,19 @@ def test_async_env_multi_rank_init_barrier_and_cooperative_targets():
         sim_worker = make_worker("maniskill")
         assert sim_worker.cooperative_stop_targets() == (False, False)
 
+        custom = make_worker("custom_probe")
+        custom.cfg.env.dir = str(tmp_path)
+        manifest = {"name": "custom_probe", "mode": "vector"}
+        (tmp_path / "registry.json").write_text(
+            json.dumps({"envs": {"custom_probe": {"manifest": manifest}}})
+        )
+        assert custom.cooperative_stop_targets() == (False, False)
+
         unsupported = make_worker("real")
+        del unsupported.train_assignment.cfg.init_params.id
+        assert unsupported.cooperative_stop_targets() == (False, False)
+        unsupported.train_assignment.cfg.init_params.id = "SandboxOnly-v0"
+        assert unsupported.cooperative_stop_targets() == (False, False)
         unsupported.train_assignment.cfg.init_params.id = "SO101ReachEnv-v1"
         assert unsupported.cooperative_stop_targets() == (False, False)
         mixed = make_worker("real")
@@ -5685,6 +5697,7 @@ def test_async_env_setup_stop_and_eval_close_are_cooperative(failure_timing):
         worker._train_stop_requested = worker._envs_ready = worker.should_stop = False
         worker.env_list, worker.eval_env_list = [], []
         worker.enable_train, worker.enable_eval = True, True
+        worker.cfg = OmegaConf.create({"env": {}})
         cfg = OmegaConf.create(
             {"env_type": "real", "init_params": {"id": "DualARX5TCPEnv-v1"}}
         )

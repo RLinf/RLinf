@@ -14,9 +14,9 @@
 
 import asyncio
 
-from omegaconf.omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 
-from rlinf.envs import SupportedEnvType
+from rlinf.envs import EnvRegistry, SupportedEnvType
 from rlinf.envs.utils import get_env_attr
 from rlinf.scheduler import Channel, Worker
 from rlinf.workers.env.env_worker import EnvWorker
@@ -49,17 +49,22 @@ class AsyncEnvWorker(EnvWorker):
             return train, eval_
         targets = []
         for assignment in (self.train_assignment, self.eval_assignment):
-            capable = False
-            if (
-                assignment is not None
-                and SupportedEnvType(assignment.cfg.env_type) is SupportedEnvType.REAL
-            ):
-                from rlinf.envs.real.registry import task_supports_cooperative_stop
-
-                capable = task_supports_cooperative_stop(assignment.cfg.init_params.id)
-            if assignment is not None and not capable:
+            if assignment is None:
+                targets.append(False)
+                continue
+            cfg = assignment.cfg
+            env_dir = cfg.get("dir") or self.cfg.env.get("dir") or ".rlinf"
+            env_type = EnvRegistry.resolve_supported_env_type(
+                cfg.env_type, env_dir=env_dir
+            )
+            if env_type is not SupportedEnvType.REAL:
                 return False, False
-            targets.append(capable)
+            from rlinf.envs.real.registry import task_supports_cooperative_stop
+
+            task_id = OmegaConf.select(cfg, "init_params.id")
+            if not task_supports_cooperative_stop(task_id):
+                return False, False
+            targets.append(True)
         return tuple(targets)
 
     def _call_stoppable(self, func, args, kwargs):

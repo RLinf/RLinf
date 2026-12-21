@@ -76,12 +76,15 @@ def register_tasks(
     return sorted(names)
 
 
-def task_supports_cooperative_stop(task_id: str) -> bool:
+def task_supports_cooperative_stop(task_id: str | None) -> bool:
     """Read a task's stop capability without constructing hardware."""
     from . import load_tasks
 
     load_tasks(setup=False)
-    creator = gym.spec(task_id).entry_point
+    spec = gym.registry.get(task_id)
+    if spec is None:
+        return False
+    creator = spec.entry_point
     if isinstance(creator, str):
         creator = load_env_creator(creator)
     return bool(getattr(creator, "supports_cooperative_stop", False))

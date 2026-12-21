@@ -7019,7 +7019,8 @@ def test_arx5_close_releases_sessions_and_executors(monkeypatch, state):
             executor.submit(lambda: None)
 
 
-def test_arx5_close_opens_both_grippers_before_parking(monkeypatch):
+@pytest.mark.parametrize("fail_left", [False, True])
+def test_arx5_close_opens_both_grippers_before_parking(monkeypatch, fail_left):
     from robot_mocks.sdks import arx5
 
     from rlinf.envs.real.arx5 import DualARX5Env
@@ -7031,6 +7032,13 @@ def test_arx5_close_opens_both_grippers_before_parking(monkeypatch):
         {"require_camera": False}, robot_info=_robot_info(DualARX5Config(node_rank=0))
     )
     expected = [arm.gripper_open for arm in env._arms]
+    if fail_left:
+        monkeypatch.setattr(
+            sdk.SingleArm.instances[0],
+            "set_gripper_pos",
+            Mock(side_effect=RuntimeError("CAN gripper timeout")),
+        )
+        expected[0] = 0.0
     parked_with = []
     command = sdk.SingleArm.set_joint_positions
 
