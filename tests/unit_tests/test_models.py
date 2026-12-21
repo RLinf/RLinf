@@ -11253,6 +11253,7 @@ class _Flux3NativePolicy(torch.nn.Module):
             n_obs_steps=1,
             num_inference_steps=30,
             quantization=None,
+            sampler_shift=None,
             text_fixed_length=None,
             video_position_fps=2.0,
             window_frames=2,
@@ -11375,6 +11376,7 @@ def _install_flux3_stream_stubs(monkeypatch):
         torch.arange(chunk_size).float().div(fps)[None].expand(batch_size, -1)
     )
     packing.pack_windows = lambda kwargs, contexts, vec_dim: (kwargs, None)
+    packing.rational_time_shift = lambda t, shift: shift * t / (1.0 + (shift - 1.0) * t)
     monkeypatch.setitem(sys.modules, packing.__name__, packing)
 
 
@@ -11604,6 +11606,51 @@ def test_flux3_action_train_rollout_and_nft_replay_contract(monkeypatch):
             {**forward_inputs, "nft_x0": forward_inputs["nft_x0"] + 1.0},
             {"x_t": x_t, "timesteps": timesteps},
         )
+
+
+def test_flux3_action_train_rollout_follows_sampler_shift(monkeypatch):
+    _install_flux3_stream_stubs(monkeypatch)
+    from rlinf.models.embodiment.flux3_action.policy import Flux3ActionPolicy
+
+    native = _Flux3NativePolicy()
+    policy = Flux3ActionPolicy(
+        native, model_cfg=_flux3_model_cfg(), nft_num_steps=2, noise_level=0.5
+    )
+
+    def conditioning(batch):
+        batch_size = batch["state"].shape[0]
+        return {
+            "x_video_cond": torch.zeros(batch_size, 1, 2),
+            "x_action_cond": torch.zeros(batch_size, 1, 3),
+        }, []
+
+    timesteps = []
+
+    def joint_velocity(
+        video, action, t, video_ids, action_ids, conditioning_inputs, contexts
+    ):
+        del video_ids, action_ids, conditioning_inputs, contexts
+        timesteps.append(t.detach().clone())
+        return torch.zeros_like(video), torch.zeros_like(action)
+
+    monkeypatch.setattr(policy, "_conditioning", conditioning)
+    monkeypatch.setattr(policy, "_joint_velocity", joint_velocity)
+
+    policy.predict_action_batch(_flux3_env_obs(), mode="train")
+    torch.testing.assert_close(timesteps[0], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(timesteps[1], torch.tensor([0.5, 0.5]))
+
+    timesteps.clear()
+    native.config.sampler_shift = 5.0
+    policy.predict_action_batch(_flux3_env_obs(), mode="train")
+    grid = torch.tensor([1.0, 0.5, 0.0])
+    shifted = 5.0 * grid / (1.0 + 4.0 * grid)
+    torch.testing.assert_close(timesteps[0], shifted[0].expand(2))
+    torch.testing.assert_close(timesteps[1], shifted[1].expand(2))
+
+    native.config.sampler_shift = 0.0
+    with pytest.raises(ValueError, match="sampler_shift must be finite and positive"):
+        policy.predict_action_batch(_flux3_env_obs(), mode="train")
 
 
 def test_flux3_action_velocity_parity_uses_complete_replay_contract(monkeypatch):

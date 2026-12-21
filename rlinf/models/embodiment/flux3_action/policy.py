@@ -382,6 +382,17 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
         schedule = torch.linspace(
             1.0, 0.0, self.config.num_steps + 1, device=self.device
         )
+        shift = cfg.sampler_shift
+        if shift is not None:
+            if not math.isfinite(shift) or shift <= 0.0:
+                raise ValueError(
+                    f"Flux3 sampler_shift must be finite and positive, got {shift}"
+                )
+            # Use the eval sampler's rational shift so both grids space the
+            # noise levels the same way.
+            from flux_action.processing import packing
+
+            schedule = packing.rational_time_shift(schedule, shift)
         for step in range(self.config.num_steps):
             t = schedule[step].expand(batch_size)
             t_next = schedule[step + 1].expand(batch_size)
