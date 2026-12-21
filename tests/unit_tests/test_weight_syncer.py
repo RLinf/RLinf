@@ -7288,13 +7288,19 @@ class TestSGLang0522Compatibility:
                 assert cpu_sched._sync_draft_model is None
 
                 # Under weight_reload='cpu' without pre-populated self.cfg,
-                # draftless NGRAM resolves cleanly to None while unmapped NEXTN raises.
-                for alg, should_raise in (("NGRAM", False), ("NEXTN", True)):
+                # draftless NGRAM / disabled spec resolve cleanly to None while
+                # unmapped or missing NEXTN draft workers fail fast.
+                for alg, draft_w, should_raise in (
+                    (None, None, False),
+                    ("NGRAM", SimpleNamespace(), False),
+                    ("NEXTN", SimpleNamespace(), True),
+                    ("NEXTN", None, True),
+                ):
                     fresh_sched = object.__new__(Scheduler)
                     fresh_sched._draft_model = None
                     fresh_sched._sync_draft_model = None
                     fresh_sched._tp_world = lambda: (1, 0)
-                    fresh_sched.draft_worker = SimpleNamespace()
+                    fresh_sched.draft_worker = draft_w
                     fresh_sched.tp_worker = SimpleNamespace(
                         worker=SimpleNamespace(
                             model_runner=SimpleNamespace(model=target_model)

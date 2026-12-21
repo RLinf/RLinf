@@ -675,10 +675,7 @@ class Scheduler(_Scheduler):
                 self._draft_model = self._resolve_required_draft_model()
                 self._sync_draft_model = self._draft_model
                 patch_sglang_presharded_weights(self._sync_draft_model)
-            elif (
-                self.cfg.rollout.sglang.get("speculative_algorithm") is not None
-                and self.draft_worker is not None
-            ):
+            elif self.cfg.rollout.sglang.get("speculative_algorithm") is not None:
                 self._draft_model = self._resolve_required_draft_model()
             # it's important to use load_weight to load resharded weight from megatron
             sync_models = (
@@ -718,8 +715,7 @@ class Scheduler(_Scheduler):
                 cpu_state_dict[key] = value.to("cpu", non_blocking=True)
             self.cpu_state_dict = cpu_state_dict
             Worker.torch_platform.synchronize()
-            if self.draft_worker is not None:
-                self._draft_model = self._resolve_required_draft_model()
+            self._draft_model = self._resolve_required_draft_model()
 
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "
