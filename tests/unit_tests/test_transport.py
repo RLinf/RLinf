@@ -5840,6 +5840,12 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         seen_devices.append(device)
         return torch.full(tensor_size, 2.0, dtype=dtype)
 
+    # Out-of-tree backends (torch_musa, torch_npu) rename PrivateUse1, so derive
+    # expected string/device representations from the active runtime device type.
+    dev_zero = torch.device("privateuseone:0")
+    dev_int = torch.device("privateuseone:2")
+    dev_obj = torch.device("privateuseone:3")
+    dev_str = torch.device("privateuseone:1")
     with monkeypatch.context() as mp:
         mp.setattr(AccelPlane, "set_current_device", classmethod(lambda cls, _d: None))
         with AccelPlane.open_ipc_tensor(
@@ -5847,27 +5853,27 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                 _fake_rebuild_npu_int,
                 (torch.Tensor, (4,), (1,), 0, object, torch.float32, 0, b"handle"),
             ),
-            torch.device("privateuseone:2"),
+            dev_int,
         ) as t_int:
             assert torch.equal(t_int, torch.ones(4, dtype=torch.float32))
         with AccelPlane.open_ipc_tensor(
             (
                 _fake_rebuild_vendor_dev,
-                ((3,), torch.float32, torch.device("privateuseone:0"), b"h2"),
+                ((3,), torch.float32, dev_zero, b"h2"),
             ),
-            torch.device("privateuseone:3"),
+            dev_obj,
         ) as t_dev:
             assert torch.equal(t_dev, torch.full((3,), 2.0, dtype=torch.float32))
         with AccelPlane.open_ipc_tensor(
             (
                 _fake_rebuild_vendor_dev,
-                ((2,), torch.float32, "privateuseone:0", b"h3"),
+                ((2,), torch.float32, str(dev_zero), b"h3"),
             ),
-            torch.device("privateuseone:1"),
+            dev_str,
         ) as t_str:
             assert torch.equal(t_str, torch.full((2,), 2.0, dtype=torch.float32))
 
-    assert seen_devices == [2, torch.device("privateuseone:3"), "privateuseone:1"]
+    assert seen_devices == [2, dev_obj, str(dev_str)]
 
     # 4. AccelPlane.open_ipc_tensor must synchronize the accelerator stream before
     #    dropping the remote tensor handle on both normal exit and exception unwind.
