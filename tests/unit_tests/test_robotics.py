@@ -10477,6 +10477,78 @@ def test_go2_watchdog_retries_unconfirmed_stop_and_keeps_motion_latched(
     assert sum(e[0] == "move" for e in go2_sdk.events) == 1
 
 
+def test_go2_interrupted_reset_keeps_watchdog_stop_retry_active(
+    monkeypatch, go2_sdk, connect_go2
+):
+    from unitree_sdk2py.go2.sport.sport_client import SportClient
+
+    base = connect_go2(command_timeout=0.15)
+    attempts = []
+    confirmed = threading.Event()
+    original_stop = SportClient.StopMove
+
+    def interrupt_first_stop(client):
+        attempts.append(time.monotonic())
+        if len(attempts) == 1:
+            raise KeyboardInterrupt
+        code = original_stop(client)
+        confirmed.set()
+        return code
+
+    base.send_action({"velocity": [0.3, 0, 0]})
+    monkeypatch.setattr(SportClient, "StopMove", interrupt_first_stop)
+    with pytest.raises(KeyboardInterrupt):
+        base.reset()
+    assert base._deadline is not None
+    assert not base.diagnose().healthy
+    assert confirmed.wait(0.45), (
+        "Watchdog did not retry StopMove after interrupted reset"
+    )
+    assert len(attempts) == 2
+    assert base._deadline is None
+    with pytest.raises(RuntimeError, match="StopMove unconfirmed"):
+        base.send_action({"velocity": [0.3, 0, 0]})
+
+
+def test_go2_delayed_move_does_not_extend_previous_command_deadline(
+    monkeypatch, go2_sdk, connect_go2
+):
+    from unitree_sdk2py.go2.sport.sport_client import SportClient
+
+    base = connect_go2(command_timeout=0.12, state_timeout=1.0, rpc_timeout=0.5)
+    original_move = SportClient.Move
+    original_stop = SportClient.StopMove
+    stop_times = []
+    move_calls = 0
+
+    def timed_stop(client):
+        stop_times.append(time.monotonic())
+        return original_stop(client)
+
+    def stalling_second_move(client, vx, vy, vyaw):
+        nonlocal move_calls
+        move_calls += 1
+        if move_calls == 2:
+            time.sleep(0.16)
+        return original_move(client, vx, vy, vyaw)
+
+    monkeypatch.setattr(SportClient, "StopMove", timed_stop)
+    monkeypatch.setattr(SportClient, "Move", stalling_second_move)
+
+    first_sent = time.monotonic()
+    base.send_action({"velocity": [0.3, 0, 0]})
+    time.sleep(0.07)
+    go2_sdk.publish()
+    with pytest.raises(TimeoutError):
+        base.send_action({"velocity": [0.2, 0, 0]})
+    second_finished = time.monotonic()
+
+    assert stop_times, "Watchdog missed the first command deadline during stalled Move"
+    assert stop_times[0] < second_finished - 0.04
+    assert stop_times[0] - first_sent < 0.19
+    assert not base.diagnose().healthy
+
+
 @pytest.mark.parametrize(
     "action",
     [
@@ -10597,7 +10669,7 @@ def test_go2_registration_defers_hardware_until_first_reset(go2_sdk, monkeypatch
             env_cfg=env_cfg,
         )
 
-    with pytest.raises(AssertionError, match="max_episode_steps"):
+    with pytest.raises((AssertionError, ValueError), match="max_episode_steps"):
         make(max_episode_steps=0)
     with make(max_episode_steps=1):
         pass

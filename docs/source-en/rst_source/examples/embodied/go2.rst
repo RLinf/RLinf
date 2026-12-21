@@ -73,8 +73,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env go2_sport
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env go2_sport && source .venv/bin/activate
 
       Configure the network interface as described in the SDK instructions. The controller computer needs no GPU or policy weights.
 

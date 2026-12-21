@@ -44,6 +44,8 @@ ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos
 
 
 class RealWorldEnv(gym.Env):
+    _pending_reset: tuple[Observation, EnvInfos] | None = None
+
     def __init__(
         self,
         cfg: DictConfig,

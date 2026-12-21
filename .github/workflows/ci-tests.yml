@@ -244,6 +244,7 @@ jobs:
               - 'tests/e2e_tests/embodied/*dagger*'
               - 'tests/e2e_tests/evaluations/*realworld*'
               - 'tests/e2e_tests/evaluations/*sac*'
+              - 'tests/e2e_tests/evaluations/*go2*'
             embodied_d4rl: &embodied_d4rl
               - 'rlinf/envs/sim/d4rl/**'
               - 'rlinf/data/datasets/d4rl.py'

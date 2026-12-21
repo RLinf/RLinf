@@ -73,8 +73,8 @@ Go2 高层运动控制
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env go2_sport
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env go2_sport && source .venv/bin/activate
 
       按 SDK 说明配置机器人网卡。控制电脑无需 GPU 或 policy 权重。
 

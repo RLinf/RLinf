@@ -205,19 +205,27 @@ class Go2Base(MobileBase):
     def _stop(self) -> None:
         if self._fault is None and self._motion_expired(time.monotonic()):
             self._fault = "Command or state timed out; reconnect before motion."
-        self._deadline = None
         if self._client is None:
+            self._deadline = None
             return
         try:
             code = self._client.StopMove()
             if code != 0:
                 raise RuntimeError(f"StopMove returned {code}")
+        except KeyboardInterrupt as exc:
+            detail = str(exc) or type(exc).__name__
+            self._fault = (
+                f"StopMove unconfirmed ({detail}); use the remote emergency stop."
+            )
+            self._retry_stop_at = time.monotonic() + 0.2
+            raise
         except Exception as exc:
             self._fault = (
                 f"StopMove unconfirmed ({exc}); use the remote emergency stop."
             )
             self._retry_stop_at = time.monotonic() + 0.2
             raise RuntimeError(self._fault) from exc
+        self._deadline = None
         # A pending Move can publish after a successful StopMove.
         self._retry_stop_at = time.monotonic() + 0.2 if self._move_in_flight else None
 
@@ -335,6 +343,8 @@ class Go2Base(MobileBase):
                     expires = min(
                         command_deadline, state_deadline, now + self.rpc_timeout
                     )
+                    if self._deadline is not None:
+                        expires = min(expires, self._deadline)
                     # Expire an unmatched Move at the first 100-ms SDK2 discovery poll.
                     if now >= expires:
                         raise TimeoutError("Go2 Move expired before dispatch.")
@@ -345,7 +355,11 @@ class Go2Base(MobileBase):
                     raise TimeoutError("Go2 Move expired before dispatch.")
                 code = move_client.Move(*(float(v) for v in velocity))
                 with self._lock:
-                    if self._deadline is None or time.monotonic() >= expires:
+                    if (
+                        self._fault is not None
+                        or self._deadline is None
+                        or time.monotonic() >= expires
+                    ):
                         raise TimeoutError(
                             "Go2 Move expired or stopped during dispatch."
                         )

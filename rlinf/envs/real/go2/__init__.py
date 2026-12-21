@@ -14,17 +14,17 @@
 
 """Go2 high-level tasks; importing this package never connects hardware."""
 
-from gymnasium.envs.registration import register
+from rlinf.envs.real.registry import register_tasks
 
 from .base import Go2Env, Go2EnvConfig
 from .drive import Go2DriveEnv, Go2DriveWrappers
 
 TASKS = {"Go2DriveEnv-v1": Go2DriveEnv}
-for env_id, env_cls in TASKS.items():
-    register(
-        id=env_id,
-        entry_point=f"{__name__}:{env_cls.__name__}",
-        additional_wrappers=(Go2DriveWrappers.wrapper_spec(),),
-    )
+register_tasks(
+    __name__,
+    globals(),
+    TASKS,
+    additional_wrappers=(Go2DriveWrappers.wrapper_spec(),),
+)
 
 __all__ = ["TASKS", "Go2Env", "Go2EnvConfig", "Go2DriveEnv"]

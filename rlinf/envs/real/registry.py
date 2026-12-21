@@ -51,6 +51,8 @@ def register_tasks(
     module: str,
     namespace: dict[str, Any],
     tasks: Mapping[str, type],
+    *,
+    additional_wrappers: tuple[Any, ...] = (),
 ) -> list[str]:
     """Register real-world tasks and publish their generated entry points.
 
@@ -62,12 +64,21 @@ def register_tasks(
         module: Dotted path of the calling package, i.e. ``__name__``.
         namespace: The caller's ``globals()``, where entry points are bound.
         tasks: Mapping from Gymnasium ID to environment class.
+        additional_wrappers: Optional Gymnasium wrapper specs applied after
+            outer wrappers such as ``TimeLimit`` instead of ``task_factory``.
 
     Returns:
         The entry point names bound into ``namespace``, for ``__all__``.
     """
     names = []
     for env_id, env_cls in tasks.items():
+        if additional_wrappers:
+            register(
+                id=env_id,
+                entry_point=f"{module}:{env_cls.__name__}",
+                additional_wrappers=additional_wrappers,
+            )
+            continue
         entry_point = task_factory(env_cls)
         namespace[entry_point.__name__] = entry_point
         register(id=env_id, entry_point=f"{module}:{entry_point.__name__}")

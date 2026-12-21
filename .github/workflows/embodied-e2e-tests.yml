@@ -134,9 +134,7 @@ jobs:
         timeout-minutes: 20
         run: |
           unset PYTHONPATH
-          export REPO_PATH=$(pwd)
-          source .venv/bin/activate
-          bash tests/e2e_tests/evaluations/run.sh go2_drive_dummy_mlp_eval
+          rlinf eval tests/e2e_tests/evaluations/go2_drive_dummy_mlp_eval.yaml
 
       - name: Xsquare-turtle2 SAC dummy test
         timeout-minutes: 20
