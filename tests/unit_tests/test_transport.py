@@ -64,6 +64,39 @@ class _CustomLeaf:
         )
 
 
+def _make_tcp_stores(
+    world_size: int = 2, *, timeout_s: float = 20.0
+) -> tuple[int, list[Any]]:
+    """Bind an ephemeral-port master TCPStore atomically and open peer clients."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    timeout = timedelta(seconds=timeout_s)
+    master = dist.TCPStore(
+        "127.0.0.1",
+        0,
+        world_size,
+        is_master=True,
+        timeout=timeout,
+        wait_for_workers=False,
+    )
+    port = master.port
+    stores: list[Any] = [master]
+    for _ in range(1, world_size):
+        stores.append(
+            dist.TCPStore(
+                "127.0.0.1",
+                port,
+                world_size,
+                is_master=False,
+                timeout=timeout,
+                wait_for_workers=False,
+            )
+        )
+    return port, stores
+
+
 @dataclass(frozen=True)
 class _FrozenStep:
     step_id: int
@@ -2818,9 +2851,6 @@ def test_wave8_loopback_binding_auth_handshake_and_split_payload_types(monkeypat
 def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
     """Wave-8 C1, M3, M5: cross-stream GPU sync on _no_accel_ccl/standalone WQ, fresh NCCL options, server set_device."""
     import threading
-    from datetime import timedelta
-
-    import torch.distributed as dist
 
     from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
     from rlinf.scheduler.hardware import AcceleratorType
@@ -2833,9 +2863,7 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
     pid = os.getpid()
     user_stream = torch.cuda.Stream(device=0)
     for use_wq in (True, False):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = int(s.getsockname()[1])
+        port, (store0, store1) = _make_tcp_stores(2, timeout_s=15)
         addr0 = WorkerAddress(f"NoCclA_{use_wq}", 0)
         addr1 = WorkerAddress(f"NoCclB_{use_wq}", 0)
         peers = (
@@ -2863,22 +2891,6 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
             peers=peers,
             master_addr="127.0.0.1",
             master_port=port,
-        )
-        store0 = dist.TCPStore(
-            "127.0.0.1",
-            port,
-            2,
-            is_master=True,
-            timeout=timedelta(seconds=15),
-            wait_for_workers=False,
-        )
-        store1 = dist.TCPStore(
-            "127.0.0.1",
-            port,
-            2,
-            is_master=False,
-            timeout=timedelta(seconds=15),
-            wait_for_workers=False,
         )
         c0_box: list[Connection] = []
         c1_box: list[Connection] = []
@@ -4237,8 +4249,6 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     import time
     from datetime import timedelta
 
-    import torch.distributed as dist
-
     from rlinf.scheduler import ConnectionSpec, PeerSpec
     from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
     from rlinf.scheduler.transport import Transport
@@ -4355,9 +4365,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     # 3. CPUTensorGroup native MODE_SHM_STREAM: tensors and byte frames exceeding
     #    shm_pool_bytes // 2 stream over POSIX SHM without falling back to UDS and
     #    release every SHM slot cleanly.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = int(s.getsockname()[1])
+    port, stream_stores = _make_tcp_stores(2, timeout_s=20)
 
     payloads = [
         torch.arange(1024, dtype=torch.float32) + 1.0,  # 4 KB inline
@@ -4372,11 +4380,8 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     errors: list[BaseException] = []
 
     def _run_rank(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1", port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20)
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=stream_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=1,
@@ -4423,22 +4428,13 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
 
     # 4. Peer reset during MODE_SHM_STREAM ACK wait must propagate ConnectionResetError / EOFError
     #    directly instead of being swallowed by SHM fallback.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        err_port = int(s.getsockname()[1])
+    err_port, err_stores = _make_tcp_stores(2, timeout_s=20)
 
     drain_err: list[BaseException] = []
 
     def _run_reset_case(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1",
-            err_port,
-            2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=20),
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=err_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=1,
@@ -4478,9 +4474,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
 
     # 5. Chunk-0 SHM contention falls back cleanly to inline socket without corrupting
     #    the persistent stream, for both broadcast (raw view) and send_stream (iterator).
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        contend_port = int(s.getsockname()[1])
+    contend_port, contend_stores = _make_tcp_stores(2, timeout_s=20)
 
     contend_t1 = (
         torch.arange(384 * 1024, dtype=torch.float32) + 7.0
@@ -4491,15 +4485,8 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     contend_errs: list[BaseException] = []
 
     def _run_contend_case(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1",
-            contend_port,
-            2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=20),
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=contend_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=1,
@@ -4575,9 +4562,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
 
     # 6. A non-socket exception mid-send_stream must evict the outgoing socket and
     #    release SHM slots so the peer unblocks with EOF instead of hanging/desyncing.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        mid_port = int(s.getsockname()[1])
+    mid_port, mid_stores = _make_tcp_stores(2, timeout_s=20)
 
     mid_sender_err: list[BaseException] = []
     mid_recv_err: list[BaseException] = []
@@ -4585,15 +4570,8 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     mid_sender_leaked: list[int] = []
 
     def _run_mid_fail_case(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1",
-            mid_port,
-            2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=20),
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=mid_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=1,
@@ -4652,9 +4630,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
 
     # 7. Concurrent MODE_SHM_STREAM channels sharing a tight SHMBufferPool reserve
     #    1-2 fixed slots upfront and reuse them without mid-stream MemoryError.
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        conc_port = int(s.getsockname()[1])
+    conc_port, conc_stores = _make_tcp_stores(2, timeout_s=20)
 
     conc_src = [
         torch.arange(512 * 1024, dtype=torch.float32) + 1.0,  # 2 MB (4 x 512 KB)
@@ -4664,15 +4640,8 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     conc_errs: list[BaseException] = []
 
     def _run_conc_case(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1",
-            conc_port,
-            2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=20),
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=conc_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=2,
@@ -4749,9 +4718,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
 
     # 8. MODE_SHM_STREAM receive honors receiver chunk_bytes when sender emits
     #    larger SHM slices (512 KiB sender vs 256 KiB receiver buffers).
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        sub_port = int(s.getsockname()[1])
+    sub_port, sub_stores = _make_tcp_stores(2, timeout_s=20)
 
     sub_payload = bytes(i % 251 for i in range(1024 * 1024))
     sub_rx = bytearray(len(sub_payload))
@@ -4759,15 +4726,8 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     sub_errs: list[BaseException] = []
 
     def _run_subchunk_case(rank: int) -> None:
-        store = dist.TCPStore(
-            "127.0.0.1",
-            sub_port,
-            2,
-            is_master=(rank == 0),
-            timeout=timedelta(seconds=20),
-        )
         grp = CPUTensorGroup(
-            store=store,
+            store=sub_stores[rank],
             rank=rank,
             world_size=2,
             num_channels=1,
@@ -4828,9 +4788,7 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
         (300 * 1024, (256 * 1024, 94 * 1024), 256 * 1024),
         (1024, (512, 512, 256), 512),
     ):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            ovf_port = int(s.getsockname()[1])
+        ovf_port, ovf_stores = _make_tcp_stores(2, timeout_s=20)
 
         ovf_tx_err: list[BaseException] = []
         ovf_rx_trailing: list[bytes] = []
@@ -4839,21 +4797,15 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
             rank: int,
             *,
             _port: int = ovf_port,
+            _stores: list[Any] = ovf_stores,
             _total: int = total_nbytes,
             _sizes: tuple[int, ...] = chunks_sizes,
             _chunk: int = chunk_bytes,
             _tx_err: list[BaseException] = ovf_tx_err,
             _trailing: list[bytes] = ovf_rx_trailing,
         ) -> None:
-            store = dist.TCPStore(
-                "127.0.0.1",
-                _port,
-                2,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             grp = CPUTensorGroup(
-                store=store,
+                store=_stores[rank],
                 rank=rank,
                 world_size=2,
                 num_channels=1,
@@ -5086,17 +5038,12 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
     # Subtest C: 3-rank non-CCL _broadcast_accel_coalesced(sync_after=False) must
     # report needs_sync=True on receivers (so diff_dev_repr schedules stream sync).
     import threading
-    from datetime import timedelta
-
-    import torch.distributed as dist
 
     from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
     from rlinf.scheduler.hardware import AcceleratorType
     from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        nccl_port = int(s.getsockname()[1])
+    nccl_port, nccl_stores = _make_tcp_stores(3, timeout_s=20)
 
     host_id = SocketStreamIO.get_host_id()
     addrs3 = [WorkerAddress("NonCcl3", i) for i in range(3)]
@@ -5134,17 +5081,10 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
         torch.cuda.set_device(0)
         c = None
         try:
-            store = dist.TCPStore(
-                "127.0.0.1",
-                nccl_port,
-                3,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             c = Connection(
                 spec3,
                 rank=rank,
-                store=store,
+                store=nccl_stores[rank],
                 start_work_queues=False,
                 local_device=dev0,
             )
@@ -5202,8 +5142,6 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     import threading
     from collections.abc import Callable
     from datetime import timedelta
-
-    import torch.distributed as dist
 
     from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec, WorkerAddress
     from rlinf.scheduler.hardware import AcceleratorType, AcceleratorUtil
@@ -5453,9 +5391,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                 staticmethod(lambda _t: False),
             )
 
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("127.0.0.1", 0))
-                port = int(s.getsockname()[1])
+            port, pair_stores = _make_tcp_stores(2, timeout_s=20)
 
             host_id = SocketStreamIO.get_host_id()
             addr0 = WorkerAddress("AscendIpc", 0)
@@ -5505,17 +5441,10 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             errs: list[BaseException] = []
 
             def _worker(rank: int) -> None:
-                store = dist.TCPStore(
-                    "127.0.0.1",
-                    port,
-                    2,
-                    is_master=(rank == 0),
-                    timeout=timedelta(seconds=20),
-                )
                 c = Connection(
                     spec,
                     rank=rank,
-                    store=store,
+                    store=pair_stores[rank],
                     start_work_queues=False,
                     local_device=torch.device("cpu"),
                 )
@@ -5618,9 +5547,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         mp.setattr(
             AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
         )
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            oom_port = int(s.getsockname()[1])
+        oom_port, oom_stores = _make_tcp_stores(2, timeout_s=20)
 
         host_id = SocketStreamIO.get_host_id()
         oa0 = WorkerAddress("AscendOom", 0)
@@ -5660,17 +5587,10 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         oom_errs: list[BaseException] = []
 
         def _oom_worker(rank: int) -> None:
-            store = dist.TCPStore(
-                "127.0.0.1",
-                oom_port,
-                2,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             c = Connection(
                 oom_spec,
                 rank=rank,
-                store=store,
+                store=oom_stores[rank],
                 start_work_queues=False,
                 local_device=torch.device("cpu"),
             )
@@ -5767,9 +5687,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         mp.setattr(
             AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
         )
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            drop_port = int(s.getsockname()[1])
+        drop_port, drop_stores = _make_tcp_stores(2, timeout_s=20)
 
         host_id = SocketStreamIO.get_host_id()
         da0 = WorkerAddress("AscendDrop", 0)
@@ -5805,17 +5723,10 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         tx_allocs_before_close: list[int] = []
 
         def _drop_worker(rank: int) -> None:
-            store = dist.TCPStore(
-                "127.0.0.1",
-                drop_port,
-                2,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             c = Connection(
                 drop_spec,
                 rank=rank,
-                store=store,
+                store=drop_stores[rank],
                 start_work_queues=False,
                 local_device=torch.device("cpu"),
             )
@@ -6010,9 +5921,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
         )
         mp.setattr(CPUTensorChannel, "send_stream", _spy_send_stream)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            ack_port = int(s.getsockname()[1])
+        ack_port, ack_stores = _make_tcp_stores(2, timeout_s=20)
 
         host_id = SocketStreamIO.get_host_id()
         aa0 = WorkerAddress("BounceAck", 0)
@@ -6049,17 +5958,10 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
         ack_errs: list[BaseException] = []
 
         def _ack_worker(rank: int) -> None:
-            store = dist.TCPStore(
-                "127.0.0.1",
-                ack_port,
-                2,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             c = Connection(
                 ack_spec,
                 rank=rank,
-                store=store,
+                store=ack_stores[rank],
                 start_work_queues=False,
                 local_device=torch.device("cpu"),
             )
@@ -6091,9 +5993,7 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
     assert len(ack_rx) == 1 and torch.equal(ack_rx[0], small_t)
 
     if torch.cuda.is_available():
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            bcast_port = int(s.getsockname()[1])
+        bcast_port, bcast_stores = _make_tcp_stores(2, timeout_s=20)
 
         host_id = SocketStreamIO.get_host_id()
         bcast_spec = ConnectionSpec(
@@ -6141,15 +6041,8 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
         def _bcast_dma_worker(rank: int) -> None:
             torch.cuda.set_device(0)
-            store = dist.TCPStore(
-                "127.0.0.1",
-                bcast_port,
-                2,
-                is_master=(rank == 0),
-                timeout=timedelta(seconds=20),
-            )
             tr = Transport(rank=rank, num_channels=1, spec=bcast_spec)
-            tr.init(store=store, timeout=timedelta(seconds=20))
+            tr.init(store=bcast_stores[rank], timeout=timedelta(seconds=20))
             try:
                 # 5a. Sync Transport.broadcast on _no_accel_ccl synchronizes and returns dst.
                 if rank == 0:
@@ -6403,20 +6296,14 @@ def test_codec_bulk_buffer_offload_and_exttype_roundtrip():
 
 def test_connection_broadcast_tensor_free_src_rank_returns_original():
     """Real 2-rank Connection.broadcast on src_rank returns original object without reassembling."""
-    import socket as _socket
     import threading as _threading
-    from datetime import timedelta as _timedelta
-
-    import torch.distributed as _dist
 
     from rlinf.scheduler.connection.connection import Connection
     from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
     from rlinf.scheduler.hardware import AcceleratorType
     from rlinf.scheduler.transport import SocketStreamIO
 
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port, bcast_stores = _make_tcp_stores(2, timeout_s=30)
 
     host_id = SocketStreamIO.get_host_id()
     spec = ConnectionSpec(
@@ -6445,17 +6332,10 @@ def test_connection_broadcast_tensor_free_src_rank_returns_original():
     errors: list[BaseException] = []
 
     def _worker(rank: int) -> None:
-        store = _dist.TCPStore(
-            "127.0.0.1",
-            port,
-            2,
-            is_master=(rank == 0),
-            timeout=_timedelta(seconds=30),
-        )
         conn = Connection(
             spec,
             rank=rank,
-            store=store,
+            store=bcast_stores[rank],
             worker_addresses=["rank0", "rank1"],
             start_work_queues=False,
             local_device=None,
@@ -6610,11 +6490,8 @@ def test_shm_put_chunks_and_connection_batched_bulk_bytes():
 
 def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_retry_keeps_owners():
     """Decoder exceptions in recv_bytes_decode must not abort Transport, and failed presplit send preserves owners."""
-    import socket as _socket
     import threading as _threading
     from datetime import timedelta as _timedelta
-
-    import torch.distributed as _dist
 
     from rlinf.scheduler.connection.connection import Connection
     from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
@@ -6623,9 +6500,7 @@ def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_re
 
     # 1. Transport.recv_bytes_decode isolates decoder ValueError from transport I/O errors
     #    on both SHM (>= 256 KiB) and inline (< 256 KiB) frames without aborting Transport.
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port, peer_stores = _make_tcp_stores(2, timeout_s=30)
 
     host_id = SocketStreamIO.get_host_id()
     spec = ConnectionSpec(
@@ -6655,15 +6530,8 @@ def test_recv_bytes_decode_decoder_error_keeps_transport_healthy_and_presplit_re
     got_final: list[bytes] = []
 
     def _peer(rank: int) -> None:
-        store = _dist.TCPStore(
-            "127.0.0.1",
-            port,
-            2,
-            is_master=(rank == 0),
-            timeout=_timedelta(seconds=30),
-        )
         tr = Transport(rank=rank, num_channels=1, spec=spec)
-        tr.init(store=store, timeout=_timedelta(seconds=30))
+        tr.init(store=peer_stores[rank], timeout=_timedelta(seconds=30))
         try:
             if rank == 0:
                 tr.send_bytes(large_blob, channel_id=0)
@@ -6816,13 +6684,10 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
     """Codec encode/decode/frame release and Connection sync/async send never leak buffer exports."""
     import array
     import gc
-    import socket as _socket
     import threading as _threading
     import warnings as _warnings
     import weakref as _weakref
     from datetime import timedelta as _timedelta
-
-    import torch.distributed as _dist
 
     from rlinf.scheduler.connection.connection import Connection
     from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
@@ -6884,9 +6749,7 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
             assert len(caught) == 0
 
     # 3. Real Connection(start_work_queues=True) sync + async Path 2/3 allow immediate resize & edit.
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port, (st0, st1) = _make_tcp_stores(2, timeout_s=20)
 
     host_id = SocketStreamIO.get_host_id()
     spec = ConnectionSpec(
@@ -6911,22 +6774,6 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
                 accelerator_type=AcceleratorType.NO_ACCEL,
             ),
         ),
-    )
-    st0 = _dist.TCPStore(
-        "127.0.0.1",
-        port,
-        2,
-        is_master=True,
-        timeout=_timedelta(seconds=20),
-        wait_for_workers=False,
-    )
-    st1 = _dist.TCPStore(
-        "127.0.0.1",
-        port,
-        2,
-        is_master=False,
-        timeout=_timedelta(seconds=20),
-        wait_for_workers=False,
     )
     conns: list[Any] = [None, None]
     t0 = _threading.Thread(
@@ -7068,30 +6915,12 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
             pool.close()
 
     # Standalone (start_work_queues=False) failed sync send also releases presplit exports.
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port_sa = s.getsockname()[1]
+    port_sa, (st_sa0, st_sa1) = _make_tcp_stores(2, timeout_s=10)
     spec_sa = ConnectionSpec(
         name=f"test_buf_fail_sa_{port_sa}",
         master_addr="127.0.0.1",
         master_port=port_sa,
         peers=spec.peers,
-    )
-    st_sa0 = _dist.TCPStore(
-        "127.0.0.1",
-        port_sa,
-        2,
-        is_master=True,
-        timeout=_timedelta(seconds=10),
-        wait_for_workers=False,
-    )
-    st_sa1 = _dist.TCPStore(
-        "127.0.0.1",
-        port_sa,
-        2,
-        is_master=False,
-        timeout=_timedelta(seconds=10),
-        wait_for_workers=False,
     )
     sa_conns: list[Any] = [None, None]
     ts0 = _threading.Thread(
@@ -7135,9 +6964,7 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         assert torch.equal(dec["kkkk"], t_payload["kkkk"])
 
     # 4. world_size=1 recv_bytes_decode isolates decoder ValueError without aborting Transport.
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port1 = s.getsockname()[1]
+    port1, (st_ws1,) = _make_tcp_stores(1, timeout_s=10)
     spec1 = ConnectionSpec(
         name=f"test_ws1_decode_{port1}",
         master_addr="127.0.0.1",
@@ -7151,14 +6978,6 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
                 accelerator_type=AcceleratorType.NO_ACCEL,
             ),
         ),
-    )
-    st_ws1 = _dist.TCPStore(
-        "127.0.0.1",
-        port1,
-        1,
-        is_master=True,
-        timeout=_timedelta(seconds=10),
-        wait_for_workers=False,
     )
     tr1 = Transport(rank=0, num_channels=1, spec=spec1)
     tr1.init(store=st_ws1, timeout=_timedelta(seconds=10))
@@ -7176,12 +6995,8 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
 def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     """Connection.try_send_inline uses select.poll() for FDs >= FD_SETSIZE and clears cache on close."""
     import select as _select
-    import socket as _socket
     import threading as _threading
-    from datetime import timedelta as _timedelta
     from types import SimpleNamespace
-
-    import torch.distributed as _dist
 
     from rlinf.scheduler.connection.connection import Connection
     from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
@@ -7189,9 +7004,7 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     from rlinf.scheduler.transport import SocketStreamIO
 
     # 1. Real 2-rank Connection inline send/recv round-trip via select.poll() + cache cleanup.
-    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port, (st0, st1) = _make_tcp_stores(2, timeout_s=10)
     host_id = SocketStreamIO.get_host_id()
     spec = ConnectionSpec(
         name=f"test_inline_poll_{port}",
@@ -7213,22 +7026,6 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
                 accelerator_type=AcceleratorType.NO_ACCEL,
             ),
         ),
-    )
-    st0 = _dist.TCPStore(
-        "127.0.0.1",
-        port,
-        2,
-        is_master=True,
-        timeout=_timedelta(seconds=10),
-        wait_for_workers=False,
-    )
-    st1 = _dist.TCPStore(
-        "127.0.0.1",
-        port,
-        2,
-        is_master=False,
-        timeout=_timedelta(seconds=10),
-        wait_for_workers=False,
     )
     conns: list[Connection | None] = [None, None]
     t0 = _threading.Thread(

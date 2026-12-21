@@ -1244,7 +1244,6 @@ class AccelPlane:
             BackendConfig,
             DebugLevel,
             GroupMember,
-            GroupName,
             _check_valid_timeout,
             _create_process_group_wrapper,
             _find_pg_by_ranks_and_tag,
@@ -1455,7 +1454,7 @@ class AccelPlane:
         assert group_desc is not None, (
             "Expected non-None group_desc when registering stateless process group."
         )
-        pg_name = GroupName(group_name)
+        pg_name: Any = group_name
         pg._set_group_name(pg_name)
         pg._set_group_desc(group_desc)
 
