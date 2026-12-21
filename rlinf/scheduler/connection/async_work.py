@@ -257,6 +257,9 @@ class AsyncFuncWork(AsyncWork):
             if self._settled:
                 return False
             self._settled = True
+            self._func = None
+            self._args = ()
+            self._kwargs = {}
         self._done.set_result(True)
         return True
 

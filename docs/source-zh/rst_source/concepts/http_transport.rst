@@ -126,4 +126,5 @@ tensor 和数组跳过 JSON、base64 和 pickle 后，同一个 HTTP 接口的�
 --------
 
 - 了解 worker 间的异步队列和点对点通信，见 :doc:`channel` 与 :doc:`collective`\ 。
+- 了解环境服务与纯 Python 沙箱如何搭建在这套传输层之上，见 :doc:`env_server`\ 。
 - 查看 worker 上的 HTTP 辅助接口，见 :doc:`../reference/api/worker`\ 。
