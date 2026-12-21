@@ -677,10 +677,9 @@ class CPUTensorGroup:
         self._timeout_s = max(1.0, float(timeout.total_seconds()))
         self._connect_timeout_s = max(
             0.5,
-            min(
-                self._timeout_s,
-                float(connect_timeout_s) if connect_timeout_s is not None else 5.0,
-            ),
+            float(connect_timeout_s)
+            if connect_timeout_s is not None
+            else min(self._timeout_s, 5.0),
         )
         self._logger = logger or logging.getLogger(__name__)
         self._shm_threshold_bytes = shm_threshold_bytes
@@ -1046,7 +1045,7 @@ class CPUTensorGroup:
 
     def _complete_incoming_handshake(self, conn: socket.socket) -> None:
         try:
-            conn.settimeout(min(self._HANDSHAKE_TIMEOUT_S, self._timeout_s))
+            conn.settimeout(min(self._HANDSHAKE_TIMEOUT_S, self._connect_timeout_s))
             SocketStreamIO.tune_socket(conn)
             hdr = bytearray(self._HANDSHAKE_STRUCT.size)
             SocketStreamIO.recv_exact_into(conn, memoryview(hdr))

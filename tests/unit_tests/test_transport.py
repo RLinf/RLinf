@@ -2557,6 +2557,11 @@ def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeyp
                         )
                     )
                     assert [r["idx"] for r in replies] == list(range(12))
+                    assert srv._connections
+                    for server_conn in srv._connections.values():
+                        server_cpu = server_conn._transport._cpu_plane
+                        assert server_cpu._timeout_s == 1.0
+                        assert server_cpu._connect_timeout_s == 5.0
                 finally:
                     await asyncio.gather(*(cli.close() for cli in clients))
 
