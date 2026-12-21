@@ -178,9 +178,12 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
          rlinf train robotwin_click_bell_grpo_lingbotvlav2
 
       For Hanging Mug, set the same paths in the GRPO config. Each episode
-      lasts up to 900 steps (``max_episode_steps: 900``). RLinf collects 256
-      trajectories per batch (``global_batch_size: 256``) over four rollout
-      epochs (``rollout_epoch: 4``).
+      lasts up to 900 steps (``max_episode_steps: 900``). At each training step,
+      64 environments (``total_num_envs: 64``) collect 256 trajectories over
+      four rollout epochs (``rollout_epoch: 4``).
+
+      Each actor optimizer update uses a global batch of 256 action-chunk
+      samples (``actor.global_batch_size: 256``).
 
       RLinf bundles seed lists for 22 RoboTwin tasks. Since ``hanging_mug``
       has no bundled list, leaving ``seeds_path: null`` selects random seeds.
