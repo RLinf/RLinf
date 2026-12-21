@@ -148,7 +148,7 @@ class EnvRegistry:
             # Minimal manifests for built-in environments may only declare install
             # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
             overrides: dict[str, Any] = {}
-            for field_name in ("mode", "loader", "physical"):
+            for field_name in ("mode", "loader", "physical", "subprocess"):
                 if field_name not in raw or raw[field_name] is None:
                     overrides[field_name] = getattr(builtin, field_name)
             if overrides:
@@ -236,8 +236,9 @@ def register_env(
     name: str,
     *,
     mode: EnvMode | str = EnvMode.SESSION,
-    sandbox: str = "venv",
+    sandbox: str | None = None,
     physical: bool = False,
+    subprocess: bool = False,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
     command: tuple[str, ...] = (),
@@ -258,6 +259,7 @@ def register_env(
             sandbox=sandbox,
             loader=target,
             physical=physical,
+            subprocess=subprocess,
             image=image,
             command=tuple(command),
             deps=tuple(deps),

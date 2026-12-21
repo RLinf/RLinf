@@ -50,6 +50,27 @@ Environment Serving
    :members:
    :member-order: bysource
 
+Process Hosting
+---------------
+
+.. autoclass:: rlinf.envs.process.host.ProcessEnv
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.group.ProcessEnvGroup
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.group.OffloadMode
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.process.group.StartMethod
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.process.group.per_env
+
 Environment Registry
 --------------------
 
@@ -75,6 +96,11 @@ Sandbox Interface
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.sandbox.base.LocalWorkspaceSandbox
+   :show-inheritance:
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.local.LocalSandbox
    :show-inheritance:
    :members:
    :member-order: bysource

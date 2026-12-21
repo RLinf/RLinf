@@ -2886,7 +2886,7 @@ def test_cli_env_install_doctor_list_remove_and_install_dir(tmp_path):
     manifest_dir = tmp_path / "my_env_pkg"
     manifest_dir.mkdir()
     (manifest_dir / "manifest.yaml").write_text(
-        "name: cli_demo_env\nmode: session\nsandbox: venv\n",
+        "name: cli_demo_env\nmode: session\nsandbox: local\n",
         encoding="utf-8",
     )
 
@@ -2931,7 +2931,7 @@ def test_cli_env_install_doctor_list_remove_and_install_dir(tmp_path):
         err_stream=err,
     )
     assert rc == 0, err.getvalue()
-    assert "Target 'cli_demo_env': ready via sandbox=venv" in out.getvalue()
+    assert "Target 'cli_demo_env': ready via sandbox=local" in out.getvalue()
 
     out, err = io.StringIO(), io.StringIO()
     rc = cli_main(

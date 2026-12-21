@@ -21,7 +21,7 @@ import torch
 from omegaconf import OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.robocasa.utils import (
     OBS_KEY_CAMERA_NAME_MAPPING,
     OBS_KEY_ROBOCASA_IMAGE_MAPPING,

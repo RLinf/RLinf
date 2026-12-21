@@ -12,12 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pure-Python sandbox isolation backends, registry, and lazy process-group exports."""
+"""Pure-Python per-lease sandbox isolation backends and registry."""
 
 from __future__ import annotations
-
-import importlib
-from typing import TYPE_CHECKING, Any
 
 from .base import (
     ArtifactRef,
@@ -32,19 +29,9 @@ from .base import (
 )
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
+from .local import LocalSandbox
 from .nono import NonoSandbox
 from .registry import SandboxRegistry
-from .venv import VenvSandbox
-
-if TYPE_CHECKING:
-    from .process import OffloadMode, ProcessEnvGroup, StartMethod, per_env
-
-_LAZY_EXPORTS: dict[str, str] = {
-    "OffloadMode": ".process",
-    "ProcessEnvGroup": ".process",
-    "StartMethod": ".process",
-    "per_env": ".process",
-}
 
 __all__ = [
     "ArtifactRef",
@@ -54,26 +41,11 @@ __all__ = [
     "ExecResult",
     "IsolationLevel",
     "LeaseSpec",
+    "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
-    "OffloadMode",
-    "ProcessEnvGroup",
     "ProcessGroupMixin",
     "Sandbox",
     "SandboxCapabilities",
     "SandboxRegistry",
-    "StartMethod",
-    "VenvSandbox",
-    "per_env",
 ]
-
-
-def __getattr__(name: str) -> Any:
-    """Resolve process-group exports lazily so sandbox imports stay pure Python."""
-    mod_name = _LAZY_EXPORTS.get(name)
-    if mod_name is None:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module = importlib.import_module(mod_name, __name__)
-    value = getattr(module, name)
-    globals()[name] = value
-    return value

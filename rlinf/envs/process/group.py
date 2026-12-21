@@ -17,10 +17,16 @@
 from __future__ import annotations
 
 import contextlib
+import faulthandler
+import inspect
+import logging
 import multiprocessing
 import numbers
 import operator
+import os
 import pickle
+import signal
+import sys
 import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
@@ -33,8 +39,52 @@ from rlinf.scheduler.connection import LocalConnection
 if TYPE_CHECKING:
     from multiprocessing.process import BaseProcess
 
+logger = logging.getLogger(__name__)
+
 EnvT = TypeVar("EnvT")
 _ItemT = TypeVar("_ItemT")
+
+_SIGUSR1_FLUSH_WAIT_S: float = 0.2
+
+
+def _register_hang_dump_signal_handler() -> None:
+    """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
+    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+        faulthandler.enable(file=target, all_threads=True)
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is not None:
+        with contextlib.suppress(OSError, RuntimeError, ValueError, AttributeError):
+            faulthandler.register(sigusr1, file=target, all_threads=True, chain=False)
+
+
+def _dump_hung_child_tracebacks(
+    proc: BaseProcess,
+    *,
+    label: str,
+    action: str,
+    timeout_s: float | None,
+) -> None:
+    """Ask a timed-out child process to dump all-thread tracebacks via SIGUSR1 before kill."""
+    pid = proc.pid
+    if pid is None or not proc.is_alive():
+        return
+    sigusr1 = getattr(signal, "SIGUSR1", None)
+    if sigusr1 is None:
+        logger.warning("%s pid=%s timed out %s.", label, pid, action)
+        return
+    logger.warning(
+        "%s pid=%s timed out %s (timeout=%ss); requesting SIGUSR1 traceback dump before kill.",
+        label,
+        pid,
+        action,
+        timeout_s,
+    )
+    try:
+        os.kill(pid, sigusr1)
+    except OSError:
+        return
+    time.sleep(_SIGUSR1_FLUSH_WAIT_S)
 
 
 class OffloadMode(str, Enum):
@@ -56,7 +106,7 @@ class OffloadMode(str, Enum):
 
 
 class StartMethod(str, Enum):
-    """Multiprocessing start method for :class:`ProcessEnvGroup` workers."""
+    """Multiprocessing start method for subprocess environment workers."""
 
     SPAWN = "spawn"
     FORK = "fork"
@@ -139,24 +189,37 @@ class _ProcessWorker:
         self,
         child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
+        *,
+        send_metadata: bool = False,
+        default_num_envs: int = 1,
     ) -> None:
         self._conn = child_conn
         self._env_fn_box = env_fn_box
+        self._send_metadata = send_metadata
+        self._default_num_envs = default_num_envs
         self._env: Any = None
         self._closed = False
+        self._async_loop: Any = None
 
     @staticmethod
     def run(
         child_conn: LocalConnection,
         env_fn_box: _CloudpickleBox,
         inherited_parent_conns: tuple[LocalConnection, ...] = (),
+        send_metadata: bool = False,
+        default_num_envs: int = 1,
     ) -> None:
         """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
         # Close parent-end sockets inherited across fork() so parent close/death
         # delivers EOF to this child immediately.
         for conn in inherited_parent_conns:
             conn.close()
-        _ProcessWorker(child_conn, env_fn_box).serve()
+        _ProcessWorker(
+            child_conn,
+            env_fn_box,
+            send_metadata=send_metadata,
+            default_num_envs=default_num_envs,
+        ).serve()
 
     @staticmethod
     def close_env(env: Any, *, suppress_errors: bool = False) -> None:
@@ -170,8 +233,54 @@ class _ProcessWorker:
         else:
             close_fn()
 
+    def _collect_ready_metadata(self) -> dict[str, Any]:
+        from ..serving.inspector import _EnvInspector
+
+        reset_fn = _EnvInspector.resolve_method(self._env, "reset")
+        reset_has_var_kw = True
+        reset_params: list[str] = []
+        if callable(reset_fn):
+            try:
+                sig = inspect.signature(reset_fn)
+            except (TypeError, ValueError):
+                pass
+            else:
+                reset_has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                reset_params = list(sig.parameters.keys())
+
+        return {
+            "methods": sorted(_EnvInspector.collect_methods(self._env)),
+            "meta": _EnvInspector.extract_static_meta(
+                self._env, default_num_envs=self._default_num_envs
+            ),
+            "physical": _EnvInspector.is_physical(self._env),
+            "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
+            "has_chunk_step": callable(
+                _EnvInspector.resolve_method(self._env, "chunk_step")
+            ),
+            "has_evaluate": callable(
+                _EnvInspector.resolve_method(self._env, "evaluate")
+            ),
+            "has_prepare_actions": callable(
+                _EnvInspector.resolve_method(self._env, "prepare_actions")
+            ),
+            "has_request_stop": callable(
+                _EnvInspector.resolve_method(self._env, "request_stop")
+            ),
+            "has_state_api": (
+                callable(_EnvInspector.resolve_method(self._env, "get_state"))
+                and callable(_EnvInspector.resolve_method(self._env, "load_state"))
+            ),
+            "reset_has_var_kw": reset_has_var_kw,
+            "reset_params": reset_params,
+        }
+
     def serve(self) -> None:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
+        _register_hang_dump_signal_handler()
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
         except ImportError:
@@ -180,9 +289,15 @@ class _ProcessWorker:
             omegaconf_register()
 
         try:
-            # Phase 1: construct the environment instance and signal readiness.
+            # Phase 1: construct the environment instance on the child's main
+            # thread and signal readiness.
             self._env = self._env_fn_box.unwrap()()
-            self._conn.send(("ready", None))
+            # Re-register after simulator init in case native runtimes reset SIGUSR1.
+            _register_hang_dump_signal_handler()
+            ready_payload = (
+                self._collect_ready_metadata() if self._send_metadata else None
+            )
+            self._conn.send(("ready", ready_payload))
 
             # Phase 2: serve request-reply RPC messages until explicit close or EOF.
             while True:
@@ -194,6 +309,20 @@ class _ProcessWorker:
                 if op == "close":
                     self._handle_close()
                     break
+
+                if op == "setattr":
+                    attr_name, attr_val = payload
+                    try:
+                        setattr(self._env, attr_name, attr_val)
+                        self._conn.send(("ok", None))
+                    except Exception as exc:
+                        self._conn.send(
+                            (
+                                "error",
+                                (type(exc).__name__, str(exc), traceback.format_exc()),
+                            )
+                        )
+                    continue
 
                 if op != "call":
                     self._conn.send(
@@ -215,12 +344,28 @@ class _ProcessWorker:
             # Drop env references before closing so exported accelerator IPC
             # storages can be reclaimed cleanly before process exit.
             self._env = None
+            if self._async_loop is not None:
+                with contextlib.suppress(Exception):
+                    self._async_loop.close()
+                self._async_loop = None
             with contextlib.suppress(Exception):
                 self._conn.close()
 
+    def _run_awaitable(self, awaitable: Any) -> Any:
+        import asyncio
+
+        if self._async_loop is None:
+            self._async_loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._async_loop)
+        return self._async_loop.run_until_complete(awaitable)
+
     def _handle_close(self) -> None:
         try:
-            self.close_env(self._env)
+            close_fn = getattr(self._env, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if inspect.isawaitable(res):
+                    self._run_awaitable(res)
             self._closed = True
             self._conn.send(("ok", None))
         except Exception as exc:
@@ -240,6 +385,8 @@ class _ProcessWorker:
                     f"Attribute {method_name!r} on {type(self._env).__name__} is not callable."
                 )
             result = target(*args, **kwargs)
+            if inspect.isawaitable(result):
+                result = self._run_awaitable(result)
             self._conn.send(("ok", result))
         except (BrokenPipeError, ConnectionResetError, EOFError):
             raise
@@ -504,11 +651,25 @@ class ProcessEnvGroup(Generic[EnvT]):
                     deadline, worker_idx=first_idx, action=wait_action
                 )
             except TimeoutError as exc:
+                for _, idx, proc in pending.values():
+                    _dump_hung_child_tracebacks(
+                        proc,
+                        label=f"ProcessEnvGroup worker {idx}",
+                        action=wait_action,
+                        timeout_s=self._rpc_timeout_s,
+                    )
                 first_error = first_error or exc
                 fault_reason = f"timed out {wait_action}"
                 break
             ready = LocalConnection.wait(pending.keys(), timeout=timeout)
             if not ready:
+                for _, idx, proc in pending.values():
+                    _dump_hung_child_tracebacks(
+                        proc,
+                        label=f"ProcessEnvGroup worker {idx}",
+                        action=wait_action,
+                        timeout_s=self._rpc_timeout_s,
+                    )
                 first_error = first_error or TimeoutError(
                     f"ProcessEnvGroup worker {first_idx} timed out {wait_action}."
                 )
@@ -523,6 +684,12 @@ class ProcessEnvGroup(Generic[EnvT]):
                     )
                     tag, payload = conn.recv(timeout=recv_timeout)
                 except TimeoutError as exc:
+                    _dump_hung_child_tracebacks(
+                        proc,
+                        label=f"ProcessEnvGroup worker {idx}",
+                        action=wait_action,
+                        timeout_s=self._rpc_timeout_s,
+                    )
                     err = TimeoutError(
                         f"ProcessEnvGroup worker {idx} timed out {wait_action}."
                     )

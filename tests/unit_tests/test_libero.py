@@ -114,7 +114,7 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
         "robot0_gripper_qpos": np.zeros(2),
     }
     env.current_raw_obs = [raw_obs.copy(), raw_obs.copy()]
-    from rlinf.envs.sandbox.process import ProcessEnvGroup
+    from rlinf.envs.process import ProcessEnvGroup
 
     class _StubLiberoWorker:
         def seed(self, _seed):
@@ -441,7 +441,7 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     monkeypatch, num_trials
 ):
     gym = pytest.importorskip("gym")
-    from rlinf.envs.sandbox.process import ProcessEnvGroup
+    from rlinf.envs.process import ProcessEnvGroup
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     raw_obs = {

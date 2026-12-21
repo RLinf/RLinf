@@ -23,7 +23,7 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.robocasa.utils import RobocasaWorkerEnv
 from rlinf.envs.sim.robocasa365.utils import (
     _build_benchmark_selection,

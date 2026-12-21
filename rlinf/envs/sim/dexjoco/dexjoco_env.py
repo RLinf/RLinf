@@ -23,7 +23,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.dexjoco.utils import TASK_STEP_LIMITS
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,

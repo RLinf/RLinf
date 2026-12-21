@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, ClassVar
@@ -176,23 +176,46 @@ class Env(ABC):
         *,
         seed: int | None = None,
         options: dict[str, Any] | None = None,
-    ) -> tuple[Any, dict[str, Any]]:
+    ) -> tuple[Any, dict[str, Any]] | Awaitable[tuple[Any, dict[str, Any]]]:
         """Reset the environment and return ``(observation, info)``."""
 
     @abstractmethod
-    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+    def step(
+        self, action: Any
+    ) -> (
+        tuple[Any, float, bool, bool, dict[str, Any]]
+        | Awaitable[tuple[Any, float, bool, bool, dict[str, Any]]]
+    ):
         """Advance one step and return ``(obs, reward, terminated, truncated, info)``."""
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""
         return context.to_numpy(raw_chunk_actions)
 
-    def hold(self) -> None:
+    def hold(self) -> None | Awaitable[None]:
         """Move a physical environment into a safe holding state on abort or fault."""
         if self.physical:
             raise NotImplementedError(
                 f"Physical environment {type(self).__name__} must implement hold()."
             )
+        return None
 
-    def close(self) -> None:
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        """Return pre-instantiation metadata advertised on ``GET /health``."""
+        del cfg
+        return {}
+
+    def on_release(self) -> None | Awaitable[None]:
+        """Clean up active episode state when a lease ends while keeping the instance warm.
+
+        Invoked by :class:`EnvServer` outside the lease lock when a lease is
+        released, expired, or cancelled without calling :meth:`close`. Always
+        runs after :meth:`hold` for physical environments; implementations must
+        be idempotent and may be either regular functions or ``async def``.
+        """
+        return None
+
+    def close(self) -> None | Awaitable[None]:
         """Release any resources owned by this environment instance."""
+        return None

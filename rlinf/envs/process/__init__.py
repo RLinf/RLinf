@@ -12,12 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Typed multi-process environment group and respawn-offload primitives."""
+"""Subprocess environment hosting (:class:`ProcessEnv`, :class:`ProcessEnvGroup`)."""
+
+from __future__ import annotations
 
 from .group import OffloadMode, ProcessEnvGroup, StartMethod, per_env
+from .host import ProcessEnv
 
 __all__ = [
     "OffloadMode",
+    "ProcessEnv",
     "ProcessEnvGroup",
     "StartMethod",
     "per_env",

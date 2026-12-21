@@ -324,7 +324,7 @@ class ProcessGroupMixin:
 class Sandbox(ABC):
     """Unified typed sandbox contract serving as both blueprint and live instance.
 
-    Constructing a concrete subclass (e.g. :class:`VenvSandbox`, :class:`NonoSandbox`,
+    Constructing a concrete subclass (e.g. :class:`LocalSandbox`, :class:`NonoSandbox`,
     :class:`BwrapSandbox`, :class:`ContainerSandbox`) creates an unstarted blueprint
     that can be passed directly to :class:`EnvServer` or started standalone via
     ``async with sandbox:``.

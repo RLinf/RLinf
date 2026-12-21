@@ -35,21 +35,27 @@ Interfaces to Implement
    :header-rows: 1
    :widths: 28 16 56
 
-   * - Method or Attribute
+   * - Method
      - Required
      - Role
    * - ``reset(*, seed, options)``
      - Yes
-     - Reset episode state and return ``(observation, info)``.
+     - Reset episode state and return ``(obs, info)``.
    * - ``step(action)``
      - Yes
      - Advance one step and return ``(obs, reward, terminated, truncated, info)``.
    * - ``evaluate(sample)``
      - Optional
      - Grade an episode and return a float or ``EvalResult``.
+   * - ``on_release()``
+     - Optional
+     - Clean up per-episode state when a client releases a reused instance.
+   * - ``static_spec(cfg)``
+     - Optional
+     - Return static metadata (such as schemas) that clients can read on connect, before the first ``reset``.
    * - Custom public methods
      - Optional
-     - Any public method is automatically callable on ``EnvClient``.
+     - Any public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -84,7 +90,7 @@ Subclass ``Env`` and implement ``reset`` and ``step``. Public helper methods suc
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-To run multiple copies of a single-instance ``Env`` in parallel across worker processes, wrap it with ``BatchVectorEnv``:
+To isolate each hosted instance in its own child process (for thread-unsafe C++ or OpenGL simulators), pass ``subprocess=True`` to ``EnvServer`` or ``EnvClient.launch``. To run multiple copies of a single-instance ``Env`` as one vectorized handle across worker processes, wrap it with ``BatchVectorEnv``:
 
 .. code-block:: python
 
@@ -290,14 +296,14 @@ Choose the registration level that matches how you use RLinf:
 Out-of-Tree Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Decorate your class with ``@register_env``: use ``EnvMode.SESSION`` for single-instance tasks and ``EnvMode.VECTOR`` for batched simulators, with ``sandbox`` setting the default isolation backend (see :doc:`../concepts/env_server` and :doc:`../guides/env_server`):
+Decorate your class with ``@register_env``, using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators. Add ``sandbox=...`` only when each lease needs an isolated workspace (see :doc:`../guides/env_server`):
 
 .. code-block:: python
 
    from rlinf.envs import EnvMode, register_env
 
 
-   @register_env("grid_goal", mode=EnvMode.SESSION, sandbox="venv")
+   @register_env("grid_goal", mode=EnvMode.SESSION)
    class GridGoalEnv(Env):
        ...
 
@@ -305,21 +311,20 @@ Decorate your class with ``@register_env``: use ``EnvMode.SESSION`` for single-i
    class PointReachEnv(VectorEnv):
        ...
 
-Because Ray workers start in separate processes, expose the registration using one of three mechanisms:
+Because Ray workers run in separate processes, make your environment discoverable to workers in one of three ways:
 
 - Export ``RLINF_EXT_MODULE=my_pkg.rlinf_ext`` pointing to a module with a ``register()`` function.
 - Declare ``[project.entry-points."rlinf.envs"]`` in your package's ``pyproject.toml``.
-- Ship a ``manifest.yaml`` alongside your package and install it into an isolated environment with ``rlinf env install ./my_env --dir ./.rlinf``:
+- Add a ``manifest.yaml`` in your project directory and install it into an isolated environment with ``rlinf env install ./my_env --dir ./.rlinf``:
 
-.. code-block:: yaml
+  .. code-block:: yaml
 
-   name: grid_goal
-   mode: session
-   sandbox: venv
-   loader: "my_pkg.grid_env:GridGoalEnv"
-   deps:
-     - "numpy>=1.26"
-   verify_import: "my_pkg.grid_env"
+     name: grid_goal
+     mode: session
+     loader: "my_pkg.grid_env:GridGoalEnv"
+     deps:
+       - "numpy>=1.26"
+     verify_import: "my_pkg.grid_env"
 
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

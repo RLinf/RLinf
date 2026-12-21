@@ -32,7 +32,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.libero.art_state import ART_PHASES, cluster_features, object_state
 from rlinf.envs.sim.libero.utils import (
     build_interleaved_eval_reset_state_ids,

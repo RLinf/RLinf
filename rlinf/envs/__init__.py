@@ -46,6 +46,13 @@ if TYPE_CHECKING:
         ResourceSpec,
         VerifyReport,
     )
+    from .process import (
+        OffloadMode,
+        ProcessEnv,
+        ProcessEnvGroup,
+        StartMethod,
+        per_env,
+    )
     from .registry import EnvRegistry, register_env
     from .sandbox import (
         ArtifactRef,
@@ -54,16 +61,12 @@ if TYPE_CHECKING:
         ExecResult,
         IsolationLevel,
         LeaseSpec,
+        LocalSandbox,
         LocalWorkspaceSandbox,
         NonoSandbox,
-        OffloadMode,
-        ProcessEnvGroup,
         Sandbox,
         SandboxCapabilities,
         SandboxRegistry,
-        StartMethod,
-        VenvSandbox,
-        per_env,
     )
     from .serving import (
         EnvClient,
@@ -112,23 +115,25 @@ _LAZY_EXPORTS: dict[str, str] = {
     "LazyEnvLoader": ".install",
     "ResourceSpec": ".install",
     "VerifyReport": ".install",
-    # sandboxes & process groups
+    # process hosting
+    "OffloadMode": ".process",
+    "ProcessEnv": ".process",
+    "ProcessEnvGroup": ".process",
+    "StartMethod": ".process",
+    "per_env": ".process",
+    # sandboxes
     "ArtifactRef": ".sandbox",
     "BwrapSandbox": ".sandbox",
     "ContainerSandbox": ".sandbox",
     "ExecResult": ".sandbox",
     "IsolationLevel": ".sandbox",
     "LeaseSpec": ".sandbox",
+    "LocalSandbox": ".sandbox",
     "LocalWorkspaceSandbox": ".sandbox",
     "NonoSandbox": ".sandbox",
-    "OffloadMode": ".sandbox",
-    "ProcessEnvGroup": ".sandbox",
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
     "SandboxRegistry": ".sandbox",
-    "StartMethod": ".sandbox",
-    "VenvSandbox": ".sandbox",
-    "per_env": ".sandbox",
 }
 
 __all__ = [
@@ -156,11 +161,13 @@ __all__ = [
     "IsolationLevel",
     "LazyEnvLoader",
     "LeaseSpec",
+    "LocalSandbox",
     "LocalWorkspaceSandbox",
     "NonoSandbox",
     "OffloadMode",
     "OpenEnvAdapter",
     "OpenEnvState",
+    "ProcessEnv",
     "ProcessEnvGroup",
     "ResourceSpec",
     "Sandbox",
@@ -172,7 +179,6 @@ __all__ = [
     "ToolResult",
     "ToolSchema",
     "VectorEnv",
-    "VenvSandbox",
     "VerifyReport",
     "per_env",
     "register_env",

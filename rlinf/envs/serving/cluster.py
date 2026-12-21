@@ -92,6 +92,8 @@ class EnvServerShardWorker(Worker):
             num_envs=shard_num_envs,
             host="0.0.0.0",
             port=0,
+            python=spec.get("python"),
+            subprocess=spec.get("subprocess"),
             sandbox=sb,
             dir=spec["dir"],
             warm_size=int(spec["warm_size"]),

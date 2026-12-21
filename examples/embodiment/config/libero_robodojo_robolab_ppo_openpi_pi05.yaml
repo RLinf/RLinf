@@ -82,24 +82,13 @@ algorithm:
   # One trajectory from each env weighs the same, whatever its horizon.
   env_weighting: trajectory
 
-sandboxes:
-  libero:
-    type: venv
-    python: /path/to/.venv-libero/bin/python
-  robodojo:
-    type: venv
-    python: /path/to/.venv-robodojo/bin/python
-  robolab:
-    type: venv
-    python: /path/to/.venv-robolab/bin/python
-
 env:
   group_name: EnvGroup
   train:
     envs:
       libero:
         total_num_envs: 2
-        sandbox: libero
+        python: /path/to/.venv-libero/bin/python
         rollout_epoch: 1
         max_episode_steps: 80
         max_steps_per_rollout_epoch: 80
@@ -111,7 +100,7 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/train
       robodojo:
         total_num_envs: 2
-        sandbox: robodojo
+        python: /path/to/.venv-robodojo/bin/python
         rollout_epoch: 1
         auto_reset: true
         ignore_terminations: false
@@ -130,7 +119,7 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/train
       robolab:
         total_num_envs: 2
-        sandbox: robolab
+        python: /path/to/.venv-robolab/bin/python
         rollout_epoch: 1
         auto_reset: true
         ignore_terminations: false
@@ -149,7 +138,7 @@ env:
     envs:
       libero:
         total_num_envs: 2
-        sandbox: libero
+        python: /path/to/.venv-libero/bin/python
         auto_reset: true
         ignore_terminations: true
         max_episode_steps: 20
@@ -160,7 +149,7 @@ env:
           save_video: false
       robodojo:
         total_num_envs: 2
-        sandbox: robodojo
+        python: /path/to/.venv-robodojo/bin/python
         auto_reset: true
         ignore_terminations: false
         is_eval: true
@@ -176,7 +165,7 @@ env:
           video_base_dir: ${runner.logger.log_path}/video/eval
       robolab:
         total_num_envs: 2
-        sandbox: robolab
+        python: /path/to/.venv-robolab/bin/python
         auto_reset: false
         ignore_terminations: false
         is_eval: true

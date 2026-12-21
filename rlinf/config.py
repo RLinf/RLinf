@@ -2973,7 +2973,15 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     if env_root is None:
         return
     valid_compressions = get_args(CompressionCodec)
-    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
+    serving_keys = (
+        "dir",
+        "python",
+        "subprocess",
+        "sandbox",
+        "endpoint",
+        "warm_size",
+        "transport_compression",
+    )
     blocks: list[tuple[str, Any]] = [("env", env_root)]
     for mode in ("train", "eval"):
         sub = env_root.get(mode, None)
@@ -2994,6 +3002,18 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
             blocks.append((f"env.{mode}", sub))
     for path, block in blocks:
         EnvLayout._reject_removed_interpreter(block, path)
+        python_exec = block.get("python", None)
+        if python_exec is not None and (
+            not isinstance(python_exec, str) or not python_exec.strip()
+        ):
+            raise ValueError(
+                f"Expected non-empty string for {path}.python, got {python_exec!r}."
+            )
+        subproc_flag = block.get("subprocess", None)
+        if subproc_flag is not None and not isinstance(subproc_flag, bool):
+            raise ValueError(
+                f"Expected bool for {path}.subprocess, got {subproc_flag!r}."
+            )
         resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:

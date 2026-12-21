@@ -1,7 +1,7 @@
 Sandbox Backend
 ===============
 
-Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond RLinf's built-in virtual environment, OS sandbox, and container backends—for example a microVM, Kubernetes pod, or remote execution service. If you only want to configure built-in sandboxes in YAML, see :doc:`../guides/env_server`.
+Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond RLinf's built-in local workspace, OS sandbox, and container backends—for example a microVM, Kubernetes pod, or remote execution service. If you only want to configure built-in sandboxes in YAML, see :doc:`../guides/env_server`.
 
 .. list-table::
    :header-rows: 1

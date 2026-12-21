@@ -20,13 +20,13 @@ import numbers
 import operator
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from .env import ActionContext
 
 if TYPE_CHECKING:
-    from .sandbox.process.group import OffloadMode, ProcessEnvGroup, StartMethod
+    from .process.group import OffloadMode, ProcessEnvGroup, StartMethod
 
 EnvT = TypeVar("EnvT")
 
@@ -43,7 +43,7 @@ class VectorEnv(ABC):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
         env_ids: Any = None,
-    ) -> tuple[Any, dict[str, Any]]:
+    ) -> tuple[Any, dict[str, Any]] | Awaitable[tuple[Any, dict[str, Any]]]:
         """Reset all environments (or ``env_ids``) and return ``(obs, info)``."""
 
     @abstractmethod
@@ -58,8 +58,19 @@ class VectorEnv(ABC):
         """Adapt raw policy action chunks into this environment's action format."""
         return context.to_numpy(raw_chunk_actions)
 
-    def close(self) -> None:
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        """Return pre-instantiation metadata advertised on ``GET /health``."""
+        del cfg
+        return {}
+
+    def on_release(self) -> None | Awaitable[None]:
+        """Clean up active episode state when a lease ends while keeping the instance warm."""
+        return None
+
+    def close(self) -> None | Awaitable[None]:
         """Release simulator resources idempotently."""
+        return None
 
 
 class BatchVectorEnv(VectorEnv, Generic[EnvT]):
@@ -139,7 +150,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
 
-        from .sandbox.process.group import ProcessEnvGroup
+        from .process.group import ProcessEnvGroup
 
         self.group: ProcessEnvGroup[EnvT] = ProcessEnvGroup(
             factories,
@@ -198,7 +209,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         env_ids: Any = None,
     ) -> tuple[Any, dict[str, Any]]:
         """Reset all (or ``env_ids``) instances in parallel and return batched ``(obs, info)``."""
-        from .sandbox.process.group import per_env
+        from .process.group import per_env
 
         target_ids = self.group.normalize_indices(env_ids)
         kwargs: dict[str, Any] = {}
@@ -251,7 +262,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         self, actions: Any
     ) -> tuple[Any, list[Any], list[bool], list[bool], dict[str, Any]]:
         """Scatter ``actions`` across all instances in parallel and batch step outputs."""
-        from .sandbox.process.group import per_env
+        from .process.group import per_env
 
         if isinstance(actions, (Mapping, str, bytes, bytearray)):
             raise TypeError(

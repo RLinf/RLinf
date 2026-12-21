@@ -1,22 +1,22 @@
 Serve and Isolate Environments
 ==============================
 
-Use this guide to keep simulator dependencies in isolated virtual environments, run agent tasks inside OS or container sandboxes, or host slow-starting simulators behind a resident HTTP URL across multiple training runs. Once running, training jobs attach directly to the server with no cold simulator startup, while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
+Use this guide to run simulators in separate Python virtual environments, isolate thread-unsafe tasks in child processes, run agent tasks in sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
 
-Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For the architecture behind serving, sandboxes, and leases, see :doc:`../concepts/env_server`.
+Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, isolation layers, and leases work, see :doc:`../concepts/env_server`.
 
 Install and Verify Environments
 -------------------------------
 
-Isolated environments, virtual environments, and registry metadata live under one explicit ``--dir`` root (default ``./.rlinf``).
+``rlinf env`` stores isolated virtual environments and registry metadata under one ``--dir`` root (default ``./.rlinf``).
 
 1. Install an environment by built-in name, or pass a directory containing ``manifest.yaml`` or ``openenv.yaml``:
 
    .. code-block:: bash
 
-      rlinf env install python_sandbox --sandbox venv --dir ./.rlinf
+      rlinf env install python_sandbox --sandbox local --dir ./.rlinf
 
-   Add ``--dry-run`` to preview the plan without writing files, or ``--use-mirror`` to use mainland China PyPI mirrors. The installer starts and verifies the sandbox before completing the installation.
+   Omit ``--sandbox`` for plain Python tasks or simulators that do not need a sandbox. Add ``--dry-run`` to preview the plan without writing files, or ``--use-mirror`` to use mainland China PyPI mirrors.
 
 2. Check host sandbox support and list available environments (built-in, registered, and installed):
 
@@ -25,22 +25,20 @@ Isolated environments, virtual environments, and registry metadata live under on
       rlinf env doctor python_sandbox --dir ./.rlinf
       rlinf env list --dir ./.rlinf
 
-3. Remove an installed environment when it is no longer needed:
+3. Remove an installed environment:
 
    .. code-block:: bash
 
       rlinf env remove python_sandbox --dir ./.rlinf
 
-Configure Sandboxes in YAML
----------------------------
+Configure Runtime and Sandboxes in YAML
+---------------------------------------
 
-Declare named sandboxes under top-level ``sandboxes:`` and reference them from ``env.train.sandbox`` or ``env.eval.sandbox`` (see :doc:`hetero_envs` for combining multiple isolated simulators in one training run). RLinf validates sandbox names and resource limits before workers start.
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment, and set ``subprocess: true`` to isolate each Python instance in a child process. To give each lease a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
 
 .. code-block:: yaml
 
    sandboxes:
-     sim:
-       type: venv
      dev:
        type: container
        image: "python:3.11-slim"
@@ -52,8 +50,11 @@ Declare named sandboxes under top-level ``sandboxes:`` and reference them from `
      train:
        env_type: maniskill
        total_num_envs: 64
-       sandbox: sim
-       dir: ./.rlinf
+       python: /opt/venv/maniskill/bin/python
+     eval:
+       env_type: swe_bench
+       total_num_envs: 8
+       sandbox: dev
 
 To attach to an existing resident server, set ``env.train.endpoint`` (or ``env.eval.endpoint``) to its HTTP URL. On low-bandwidth cross-node links, set ``env.train.transport_compression`` to ``lz4`` or ``zstd``.
 
@@ -70,7 +71,7 @@ Launch a standalone server from any training or evaluation YAML on one machine, 
    # Multi-node Ray cluster server (single head URL)
    rlinf env serve --config examples/embodiment/config/maniskill_ppo_openvla.yaml --split train --port 8000 --cluster
 
-Point training at that URL. A single-node server serves one env worker, so set ``cluster.component_placement.env=0`` (for multi-node training, launch the server with ``--cluster``):
+Point training at that URL. A single-node server serves one env worker, so set ``cluster.component_placement.env=0``:
 
 .. code-block:: bash
 
@@ -78,7 +79,7 @@ Point training at that URL. A single-node server serves one env worker, so set `
        cluster.component_placement.env=0 \
        +env.train.endpoint=http://127.0.0.1:8000
 
-With two nodes and ``pipeline_stage_num: 2``, traffic flows as follows:
+With ``--cluster`` on two nodes and ``pipeline_stage_num: 2``, traffic flows as follows:
 
 .. list-table::
    :header-rows: 1
@@ -95,36 +96,33 @@ With two nodes and ``pipeline_stage_num: 2``, traffic flows as follows:
    * - Shard 0 (Node 0)
      - Hosts stages 0 and 1 in one GPU process
      - 0, 1
-     - Direct CUDA IPC / SHM / CCL to env worker rank 0
+     - Direct CUDA IPC, shared memory, or CCL to env worker 0
    * - Shard 1 (Node 1)
      - Hosts stages 0 and 1 in one GPU process
      - 2, 3
-     - Direct CUDA IPC / SHM / CCL to env worker rank 1
+     - Direct CUDA IPC, shared memory, or CCL to env worker 1
 
 Drive Environments From Python
 ------------------------------
 
-Standalone Python scripts can launch a managed local server or attach to an existing URL—even in lightweight Python environments without PyTorch or Ray:
+Standalone Python scripts can launch a managed local server or attach to an existing URL, even without PyTorch or Ray installed:
 
 .. code-block:: python
 
-   from rlinf.envs import EnvClient, VenvSandbox
+   from rlinf.envs import EnvClient, LocalSandbox
 
    with EnvClient.launch(
        "python_sandbox",
        num_envs=4,
        dir="./.rlinf",
-       sandbox=VenvSandbox(),
+       sandbox=LocalSandbox(),
    ).sync() as env:
        env.reset()
        env.put_file("hello.py", b"print(6 * 7)\n")
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-   # Or attach directly to a running resident server:
-   # with EnvClient("http://127.0.0.1:8000").sync() as env: ...
-
-Exiting the ``with`` block releases the lease and shuts down the managed server automatically.
+Exiting the ``with`` block releases the lease and stops the managed server. Pass ``python=...`` or ``subprocess=True`` to ``EnvClient.launch`` for virtual-environment or subprocess isolation, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server.
 
 Caveats
 -------
@@ -133,12 +131,12 @@ Caveats
 
    Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation leases never contend for the same hosted instances.
 
-Embodied runners close environment workers on both normal and failed exits so resident servers release instances immediately. If a client is killed with ``SIGKILL``, the server reaps the lease after its timeout expires (120 seconds by default).
+Embodied runners close env workers on both normal and failed exits, releasing resident instances immediately. After a ``SIGKILL``, the server reaps the lease once its timeout expires (120 seconds by default).
 
 See Also
 --------
 
-- :doc:`../concepts/env_server` for serving architecture, isolation levels, and lease behavior.
+- :doc:`../concepts/env_server` for the client-instance model, isolation layers, and lease behavior.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
 - :doc:`../extending/new_env` to add a custom Python task, simulator, or OpenEnv integration.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

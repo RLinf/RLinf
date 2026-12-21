@@ -26,7 +26,7 @@ from habitat.core.registry import registry
 from habitat_baselines.config.default import get_config
 from hydra.core.global_hydra import GlobalHydra
 
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.habitat.extensions.utils import observations_to_image
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
 

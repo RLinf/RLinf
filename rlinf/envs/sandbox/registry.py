@@ -91,7 +91,7 @@ class SandboxRegistry:
             if not cls._BUILTINS_LOADED:
                 cls._BUILTINS_LOADED = True
                 # Built-ins self-register via @SandboxRegistry.register on import.
-                from . import bwrap, container, nono, venv  # noqa: F401
+                from . import bwrap, container, local, nono  # noqa: F401
 
             if not cls._ENTRY_POINTS_LOADED:
                 for ep in importlib.metadata.entry_points(group=cls.ENTRY_POINT_GROUP):
@@ -169,8 +169,8 @@ class SandboxRegistry:
         manifest: EnvManifest,
         *,
         override: Sandbox | None = None,
-    ) -> Sandbox:
-        """Validate that the selected sandbox is available and return an unstarted blueprint.
+    ) -> Sandbox | None:
+        """Validate and return an unstarted :class:`Sandbox` blueprint, or ``None`` if unsandboxed.
 
         Raises:
             TypeError: If ``override`` is not a :class:`Sandbox` instance.
@@ -190,7 +190,7 @@ class SandboxRegistry:
                 )
             blueprint = override.clone()
             sandbox_cls = type(blueprint)
-        else:
+        elif manifest.sandbox is not None:
             try:
                 sandbox_cls = cls.get(manifest.sandbox)
             except KeyError as exc:
@@ -199,6 +199,8 @@ class SandboxRegistry:
                     f"is unavailable: {exc}"
                 ) from exc
             blueprint = sandbox_cls()
+        else:
+            return None
 
         caps = sandbox_cls.probe()
         if not caps.available:

@@ -1,7 +1,7 @@
 沙箱后端
 ========
 
-内置的虚拟环境、操作系统沙箱与容器后端无法满足隔离需求时（例如接入微虚拟机、Kubernetes Pod 或远程执行服务），可以实现自定义 ``Sandbox`` 后端。如果只需在 YAML 中配置内置沙箱，见 :doc:`../guides/env_server`。
+内置的本地工作区、操作系统沙箱与容器后端无法满足隔离需求时（例如接入微虚拟机、Kubernetes Pod 或远程执行服务），可以实现自定义 ``Sandbox`` 后端。如果只需在 YAML 中配置内置沙箱，见 :doc:`../guides/env_server`。
 
 .. list-table::
    :header-rows: 1

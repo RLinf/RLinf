@@ -163,6 +163,7 @@ jobs:
               - 'rlinf/envs/install/**'
               - 'rlinf/envs/layout.py'
               - 'rlinf/envs/policy_obs.py'
+              - 'rlinf/envs/process/**'
               - 'rlinf/envs/registry.py'
               - 'rlinf/envs/sandbox/**'
               - 'rlinf/envs/serving/**'

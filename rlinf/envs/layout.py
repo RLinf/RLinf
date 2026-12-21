@@ -380,8 +380,7 @@ class EnvLayout:
             and env_cfg.get("python_interpreter_path") is not None
         ):
             raise ValueError(
-                f"{path}.python_interpreter_path has been removed. Declare a "
-                "'venv' sandbox under top-level 'sandboxes:' (with 'python: ...') "
-                f"and reference it via '{path}.sandbox', or install the environment "
-                "with 'rlinf env install <name> --dir <dir>'."
+                f"{path}.python_interpreter_path has been removed. Set "
+                f"'{path}.python' directly to the interpreter path, or install "
+                "the environment with 'rlinf env install <name> --dir <dir>'."
             )

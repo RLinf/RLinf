@@ -52,16 +52,17 @@ from rlinf.envs import (
     EnvServer,
     EvalResult,
     LeaseSpec,
+    LocalSandbox,
     LocalWorkspaceSandbox,
     NonoSandbox,
     OpenEnvAdapter,
+    ProcessEnv,
     ResourceSpec,
     SandboxCapabilities,
     SandboxRegistry,
     ShardConfig,
     SyncEnvClient,
     VectorEnv,
-    VenvSandbox,
     register_env,
 )
 from rlinf.envs.sandbox import ExecResult
@@ -80,8 +81,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 class CounterEnv(Env):
     """Simple single-instance environment with typed methods and state cloning."""
 
-    def __init__(self, *, seed_offset: int = 0) -> None:
-        self.seed_offset = int(seed_offset)
+    def __init__(self) -> None:
         self.pos = 0
         self.tag = "init"
         self.is_start = False
@@ -92,7 +92,7 @@ class CounterEnv(Env):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, int], dict[str, Any]]:
-        self.pos = int(seed or 0) + self.seed_offset
+        self.pos = int(seed or 0)
         return {"pos": self.pos}, {"is_start": self.is_start, "options": options}
 
     def step(
@@ -434,7 +434,7 @@ class FakeG1MimicContractEnv(VectorEnv):
 
 
 def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path):
-    """Importing and running EnvServer/EnvClient/VenvSandbox/Installer needs zero torch or ray."""
+    """Importing and running EnvServer/EnvClient/LocalSandbox/Installer needs zero torch or ray."""
     script = textwrap.dedent(
         f"""
         import asyncio, sys
@@ -452,7 +452,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         from rlinf.envs import (
             Env, EvalResult, EnvServer, EnvClient, SyncEnvClient,
             EnvInstaller, EnvManifest, EnvRegistry, SandboxRegistry,
-            VenvSandbox, OpenEnvAdapter, register_env,
+            LocalSandbox, ProcessEnv, OpenEnvAdapter, register_env,
         )
 
         class _Grid(Env):
@@ -491,7 +491,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         env_dir = Path({str(tmp_path / "inst")!r})
         installer = EnvInstaller(env_dir=env_dir)
         mfile = Path({str(tmp_path / "manifest.yaml")!r})
-        mfile.write_text("name: pure_py_env\\nmode: session\\nsandbox: venv\\n", encoding="utf-8")
+        mfile.write_text("name: pure_py_env\\nmode: session\\nsandbox: local\\n", encoding="utf-8")
         plan = installer.resolve_plan(mfile)
         rec, rep = installer.install(plan)
         assert rep is not None and rep.passed
@@ -526,7 +526,7 @@ def test_env_server_rejects_string_constructor_and_supports_from_name_and_from_y
     with pytest.raises(TypeError, match="EnvServer.from_name"):
         EnvServer("maniskill")
 
-    @register_env("unit_counter_env", mode="session", sandbox="venv", override=True)
+    @register_env("unit_counter_env", mode="session", override=True)
     class _RegCounter(CounterEnv):
         pass
 
@@ -546,15 +546,15 @@ def test_env_server_rejects_string_constructor_and_supports_from_name_and_from_y
                 textwrap.dedent(
                     """
                     sandboxes:
-                      local_venv:
-                        type: venv
+                      local_ws:
+                        type: local
                     rollout:
                       pipeline_stage_num: 2
                     env:
                       train:
                         env_type: unit_counter_env
                         total_num_envs: 4
-                        sandbox: local_venv
+                        sandbox: local_ws
                     """
                 ),
                 encoding="utf-8",
@@ -734,14 +734,14 @@ def test_physical_env_hold_called_on_lease_expiry_and_immediate_release_on_close
 
 
 def test_sandbox_server_exec_files_cow_fork_and_cancel_group():
-    manifest = EnvManifest(name="ws_test", mode="session", sandbox="venv")
+    manifest = EnvManifest(name="ws_test", mode="session", sandbox="local")
 
     async def _run():
         async with EnvServer.from_manifest(
             manifest,
             num_envs=6,
             warm_size=1,
-            sandbox=VenvSandbox(),
+            sandbox=LocalSandbox(),
         ) as srv:
             assert srv.warm_count == 1
             async with srv.client() as root:
@@ -862,12 +862,11 @@ def test_isolated_dir_venv_spawns_direct_child_server_without_parent_proxy(
         "version": 1,
         "envs": {
             "iso_counter": {
-                "sandbox": "venv",
+                "sandbox": None,
                 "slot_dir": str(env_dir / "envs" / "iso_counter"),
                 "manifest": {
                     "name": "iso_counter",
                     "mode": "session",
-                    "sandbox": "venv",
                     "loader": f"{CounterEnv.__module__}:CounterEnv",
                 },
                 "installed_at": 0.0,
@@ -904,7 +903,7 @@ def test_extension_module_register_runs_exactly_once(tmp_path: Path, monkeypatch
                 global CALLS
                 CALLS += 1
                 EnvRegistry.register(
-                    EnvManifest(name="ext_once_env", mode="session", sandbox="venv")
+                    EnvManifest(name="ext_once_env", mode="session", sandbox="local")
                 )
             """
         ),
@@ -936,13 +935,15 @@ def test_sandboxes_yaml_parsing_and_validation():
     cfg = OmegaConf.create(
         {
             "sandboxes": {
-                "sim": {"type": "venv"},
+                "ws": {"type": "local"},
                 "dev": {"type": "container", "image": "python:3.11-slim", "cpu": 4},
             },
             "env": {
                 "train": {
                     "env_type": "maniskill",
-                    "sandbox": "sim",
+                    "python": "/opt/venv/maniskill/bin/python",
+                    "subprocess": True,
+                    "sandbox": "ws",
                     "transport_compression": "none",
                 },
                 "eval": {
@@ -955,7 +956,7 @@ def test_sandboxes_yaml_parsing_and_validation():
     )
     validate_env_sandbox_cfg(cfg)
     sbs = parse_sandboxes_cfg(cfg.sandboxes)
-    assert isinstance(resolve_env_sandbox("sim", sbs), VenvSandbox)
+    assert isinstance(resolve_env_sandbox("ws", sbs), LocalSandbox)
     assert isinstance(resolve_env_sandbox("dev", sbs), ContainerSandbox)
 
     bad_cfg = OmegaConf.create(
@@ -1216,7 +1217,7 @@ def test_venv_symlink_identity_subprocess_logs_and_callable_loader(tmp_path: Pat
         async with EnvServer(
             NoisyCounterEnv,
             num_envs=1,
-            sandbox=VenvSandbox(python=str(wrapper_py)),
+            python=str(wrapper_py),
             device=0 if torch.cuda.is_available() else "cpu",
         ) as srv:
             assert srv._child_proc is not None
@@ -1397,12 +1398,12 @@ def test_from_yaml_composes_hydra_defaults_and_enforces_sandboxes_schema(
             env:
               train:
                 env_type: python_sandbox
-                sandbox: venv
+                sandbox: local
             """
         ),
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="references unknown sandbox 'venv'"):
+    with pytest.raises(ValueError, match="references unknown sandbox 'local'"):
         EnvServer.from_yaml(bad_yaml, split="train")
 
 
@@ -1720,7 +1721,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
     # 2. Heterogeneous envs: rejects mode-level serving fields and accepts per-env fields (F9).
     bad_hetero = OmegaConf.create(
         {
-            "sandboxes": {"sim": {"type": "venv"}},
+            "sandboxes": {"sim": {"type": "local"}},
             "env": {
                 "train": {
                     "sandbox": "sim",
@@ -1737,13 +1738,14 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
 
     good_hetero = OmegaConf.create(
         {
-            "sandboxes": {"sim": {"type": "venv"}},
+            "sandboxes": {"sim": {"type": "local"}},
             "env": {
                 "train": {
                     "envs": {
                         "a": {
                             "env_type": "maniskill",
                             "total_num_envs": 4,
+                            "python": "/opt/venv/maniskill/bin/python",
                             "sandbox": "sim",
                         },
                         "b": {
@@ -1821,7 +1823,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
         manifest_dir = tmp_path / "async_manifest"
         manifest_dir.mkdir()
         (manifest_dir / "manifest.yaml").write_text(
-            "name: async_loop_env\nmode: session\nsandbox: venv\n",
+            "name: async_loop_env\nmode: session\nsandbox: local\n",
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=env_dir)
@@ -2037,7 +2039,6 @@ def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discover
     manifest = EnvManifest(
         name="iso_cluster_counter",
         mode="session",
-        sandbox="venv",
         loader="test_env_server:CounterEnv",
     )
 
@@ -2384,7 +2385,7 @@ def test_maniskill_offload_forwarding_worker_info_serialization_and_resolve_env_
         async with EnvServer(
             CounterEnv,
             num_envs=1,
-            sandbox=VenvSandbox(python=str(wrapper_py)),
+            python=str(wrapper_py),
             shard=ShardConfig(seed_offset=0, total_num_processes=1, worker_info=gpu_wi),
         ) as srv:
             async with srv.client() as c:
@@ -2566,7 +2567,6 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
         "manifest": EnvManifest(
             name="shard_rank_test",
             mode="session",
-            sandbox="venv",
             loader="test_env_server:CounterEnv",
         ).to_dict(),
         "num_envs": 1,
@@ -2707,10 +2707,10 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
     #    normalized shard env counts, preventing cross-shard collisions (F4).
     shard_spec = {
         "manifest": EnvManifest(
-            name="shard_session_demo", mode="session", sandbox="venv"
+            name="shard_session_demo", mode="session", sandbox="local"
         ).to_dict(),
         "num_envs": 4,
-        "sandbox": VenvSandbox().to_config(),
+        "sandbox": LocalSandbox().to_config(),
         "dir": str(tmp_path / "rlinf_root"),
         "warm_size": 0,
         "env_cfg": None,
@@ -2952,10 +2952,10 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
         # and recycle back into the warm pool on release.
         warm_manifest = EnvManifest(
-            name="warm_venv_env", mode="session", sandbox="venv"
+            name="warm_local_env", mode="session", sandbox="local"
         )
         async with EnvServer.from_manifest(
-            warm_manifest, num_envs=2, sandbox=VenvSandbox(), warm_size=2
+            warm_manifest, num_envs=2, sandbox=LocalSandbox(), warm_size=2
         ) as srv:
             assert len(srv._warm_sandboxes) == 2
             async with srv.client() as c:
@@ -3678,20 +3678,21 @@ def test_phase2_standalone_zero_torch_zero_ray_import(tmp_path: Path):
     ext_file.write_text(
         "from rlinf.envs import EnvManifest, EnvRegistry\n"
         "def register():\n"
-        "    EnvRegistry.register(EnvManifest(name='standalone_ext_env', mode='session', sandbox='venv'))\n",
+        "    EnvRegistry.register(EnvManifest(name='standalone_ext_env', mode='session', sandbox='local'))\n",
         encoding="utf-8",
     )
     script = """
 import sys
-from rlinf.envs.sandbox import SandboxRegistry, VenvSandbox
+from rlinf.envs.sandbox import LocalSandbox, SandboxRegistry
 
 assert "msgpack" not in sys.modules, "sandbox import must not pull msgpack"
 assert "numpy" not in sys.modules, "sandbox import must not pull numpy"
 assert "torch" not in sys.modules, "sandbox import must not pull torch"
 assert "ray" not in sys.modules, "sandbox import must not pull ray"
-assert "venv" in SandboxRegistry.list_sandboxes()
+assert "local" in SandboxRegistry.list_sandboxes()
+assert "venv" not in SandboxRegistry.list_sandboxes()
 assert "process" not in SandboxRegistry.list_sandboxes()
-assert SandboxRegistry.get("venv") is VenvSandbox
+assert SandboxRegistry.get("local") is LocalSandbox
 assert "msgpack" not in sys.modules, "SandboxRegistry must stay pure Python"
 assert "torch" not in sys.modules, "RLINF_EXT_MODULE load must not pull torch"
 assert "ray" not in sys.modules, "RLINF_EXT_MODULE load must not pull ray"
@@ -4049,7 +4050,7 @@ def test_phase2_review_regressions_sim_closures_and_d4rl_seed(tmp_path: Path):
                 """
                 import functools
                 import numpy as np
-                from rlinf.envs.sandbox.process import ProcessEnvGroup
+                from rlinf.envs.process import ProcessEnvGroup
                 from rlinf.envs.sim.d4rl.d4rl_env import _D4RLWorkerEnv
 
                 with ProcessEnvGroup(
@@ -4422,23 +4423,21 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
         "envs": {
             # Pre-Phase-2 / minimal built-in entry omitting mode and loader.
             "libero": {
-                "sandbox": "venv",
+                "sandbox": None,
                 "slot_dir": str(env_dir / "envs" / "libero"),
                 "manifest": {
                     "name": "libero",
-                    "sandbox": "venv",
                     "deps": ["custom-dep"],
                 },
                 "installed_at": 0.0,
             },
             # Built-in name with explicit custom loader: must NOT inherit built-in class.
             "calvin": {
-                "sandbox": "venv",
+                "sandbox": None,
                 "slot_dir": str(env_dir / "envs" / "calvin"),
                 "manifest": {
                     "name": "calvin",
                     "mode": "vector",
-                    "sandbox": "venv",
                     "loader": f"{VectorSimEnv.__module__}:VectorSimEnv",
                 },
                 "installed_at": 0.0,
@@ -4677,9 +4676,10 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
     installer = EnvInstaller(env_dir=env_dir)
 
     libero_yaml = tmp_path / "libero_manifest.yaml"
-    libero_yaml.write_text("name: libero\nsandbox: venv\n", encoding="utf-8")
+    libero_yaml.write_text("name: libero\n", encoding="utf-8")
     plan_libero = installer.resolve_plan(libero_yaml)
     assert plan_libero.manifest.mode == EnvMode.VECTOR
+    assert plan_libero.sandbox is None
     assert isinstance(plan_libero.manifest.loader, LazyEnvLoader)
     installer.install(plan_libero, verify=False)
     reloaded_libero = EnvRegistry.get("libero", env_dir=env_dir)
@@ -4692,7 +4692,6 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
             [
                 "name: custom_lazy_sim",
                 "mode: vector",
-                "sandbox: venv",
                 "loader:",
                 "  lazy_resolver: rlinf.envs.builtins:BuiltinEnvCatalog.load_libero",
             ]
@@ -4896,19 +4895,21 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
     with pytest.raises(TypeError):
         BatchVectorEnv(_MinimalEnv, num_envs=True, in_process=True)  # type: ignore[arg-type]
 
-    # 10. EnvInstaller.resolve_plan skips uv venv creation when VenvSandbox(python=...)
-    #     supplies an explicit interpreter; EnvCLI returns exit code 2 on bad --venv.
+    # 10. EnvInstaller.resolve_plan installs deps regardless of sandbox=None/LocalSandbox;
+    #     EnvCLI returns exit code 2 on bad --venv.
     from rlinf.cli.env import EnvCLI
 
     dep_manifest = tmp_path / "dep_explicit_py.yaml"
     dep_manifest.write_text(
-        "name: dep_explicit_py\nmode: session\nsandbox: venv\ndeps:\n  - packaging\n",
+        "name: dep_explicit_py\nmode: session\ndeps:\n  - packaging\n",
         encoding="utf-8",
     )
-    plan_explicit = installer.resolve_plan(
-        dep_manifest, sandbox=VenvSandbox(python=sys.executable)
-    )
-    assert plan_explicit.install_venv_deps is False
+    plan_unsandboxed = installer.resolve_plan(dep_manifest)
+    assert plan_unsandboxed.sandbox is None
+    assert plan_unsandboxed.install_venv_deps is True
+    plan_local = installer.resolve_plan(dep_manifest, sandbox=LocalSandbox())
+    assert isinstance(plan_local.sandbox, LocalSandbox)
+    assert plan_local.install_venv_deps is True
 
     import argparse
     import io
@@ -4939,3 +4940,339 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
         err_stream=err_list,
     )
     assert rc_list == 0 and "libero" in out_list.getvalue()
+
+
+class _SubprocessLifecycleEnv(Env):
+    """Top-level Env for testing ProcessEnv / EnvServer(subprocess=True) across spawn."""
+
+    physical = True
+
+    def __init__(self, *, seed_offset: int = 0, fail_close: bool = False) -> None:
+        self.seed_offset = int(seed_offset)
+        self.fail_close = bool(fail_close)
+        self.pos = 0
+        self.events: list[str] = []
+
+    @classmethod
+    def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+        return {"kind": "subprocess_demo", "tag": getattr(cfg, "tag", "default")}
+
+    def reset(
+        self, *, seed: int | None = None
+    ) -> tuple[dict[str, int], dict[str, Any]]:
+        self.pos = int(seed or 0) + self.seed_offset
+        return {"pos": self.pos, "pid": os.getpid()}, {"seed_offset": self.seed_offset}
+
+    def step(self, action: Any):
+        if action == "hang":
+            time.sleep(30.0)
+        if action == "boom":
+            raise ValueError("child step error")
+        self.pos += int(action)
+        return {"pos": self.pos, "pid": os.getpid()}, float(self.pos), False, False, {}
+
+    def get_pid(self) -> int:
+        return os.getpid()
+
+    def get_events(self) -> list[str]:
+        return list(self.events)
+
+    def hold(self) -> None:
+        self.events.append("hold")
+
+    def on_release(self) -> None:
+        self.events.append("on_release")
+
+    def close(self) -> None:
+        if self.fail_close:
+            raise RuntimeError("subprocess close error")
+
+
+def test_process_env_lifecycle_error_propagation_nonblocking_close_and_timeout():
+    """ProcessEnv forwards RPCs, filters reset kwargs, propagates errors, and force-kills hung children."""
+    with ProcessEnv(_SubprocessLifecycleEnv) as penv:
+        assert penv.is_alive and not penv.is_closed
+        assert penv.physical is True
+        assert penv.has_custom_on_release is True
+        assert penv.reset_signature_info == (False, frozenset({"seed"}))
+        child_pid = penv.get_pid()
+        assert child_pid != os.getpid()
+
+        obs, info = penv.reset(seed=10)
+        assert obs == {"pos": 10, "pid": child_pid}
+        assert info == {"seed_offset": 0}
+        obs2, rew, *_ = penv.step(5)
+        assert obs2["pos"] == 15 and rew == 15.0
+
+        with pytest.raises(ValueError, match="child step error"):
+            penv.step("boom")
+        # Child remains usable after non-fatal step error.
+        assert penv.get_pid() == child_pid
+
+    assert not penv.is_alive and penv.is_closed
+
+    # Graceful close() propagates child close() error while still terminating child.
+    fail_penv = ProcessEnv(functools.partial(_SubprocessLifecycleEnv, fail_close=True))
+    with pytest.raises(RuntimeError, match="subprocess close error"):
+        fail_penv.close()
+    assert not fail_penv.is_alive and fail_penv.is_closed
+
+    # close() unblocks a hung child RPC immediately without blocking behind _rpc_lock.
+    hung = ProcessEnv(_SubprocessLifecycleEnv)
+    err_box: list[BaseException] = []
+
+    def _run_hang() -> None:
+        try:
+            hung.step("hang")
+        except BaseException as exc:
+            err_box.append(exc)
+
+    worker = threading.Thread(target=_run_hang, daemon=True)
+    worker.start()
+    time.sleep(0.2)
+    t0 = time.monotonic()
+    hung.close()
+    elapsed = time.monotonic() - t0
+    worker.join(timeout=3.0)
+    assert elapsed < 4.0
+    assert not worker.is_alive()
+    assert not hung.is_alive
+    assert err_box and isinstance(err_box[0], RuntimeError)
+
+    # Tight rpc_timeout_s raises TimeoutError (and triggers SIGUSR1 dump path) then faults cleanly.
+    timed = ProcessEnv(_SubprocessLifecycleEnv, rpc_timeout_s=30.0)
+    try:
+        timed._rpc_timeout_s = 0.15
+        with pytest.raises(TimeoutError):
+            timed.step("hang")
+        assert not timed.is_alive
+    finally:
+        timed.close()
+
+
+def test_env_server_three_layer_separation_python_subprocess_and_local_sandbox(
+    tmp_path: Path,
+):
+    """Layer 1 (python), Layer 2 (subprocess), and Layer 3 (LocalSandbox) compose cleanly."""
+    # Invalid combinations fail fast at construction time.
+    with pytest.raises(ValueError, match="Cannot combine subprocess=True"):
+        EnvServer(CounterEnv, subprocess=True, sandbox=LocalSandbox())
+    with pytest.raises(
+        ValueError, match="neither a Python loader/factory nor a Sandbox"
+    ):
+        EnvServer.from_manifest(EnvManifest(name="empty_env", mode="session"))
+
+    # Layer 1 + Layer 3 combined: explicit python venv + per-lease LocalSandbox.
+    wrapper_py = tmp_path / "layer1_py"
+    wrapper_py.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    wrapper_py.chmod(0o755)
+
+    async def _run():
+        async with EnvServer(
+            StatefulSandboxEnv,
+            num_envs=1,
+            python=str(wrapper_py),
+            sandbox=LocalSandbox(),
+        ) as iso_srv:
+            assert iso_srv._child_proc is not None
+            async with iso_srv.client() as c:
+                await c.reset(seed=7)
+                await c.put_file("hello.txt", b"layer1+layer3")
+                assert await c.get_file("hello.txt") == b"layer1+layer3"
+                res = await c.exec(["cat", "hello.txt"])
+                assert res.exit_code == 0 and res.stdout == "layer1+layer3"
+
+        # Layer 2: subprocess=True gives each hosted instance its own child process,
+        # preserves static_spec, filters reset kwargs, runs hold() -> on_release(),
+        # and shuts down promptly even if a child call is hung.
+        async with EnvServer(
+            _SubprocessLifecycleEnv,
+            num_envs=2,
+            subprocess=True,
+            env_cfg=OmegaConf.create({"tag": "v2"}),
+        ) as sub_srv:
+            async with sub_srv.client() as root:
+                # static_spec is advertised on /health before any reset().
+                assert root.spec == {"kind": "subprocess_demo", "tag": "v2"}
+                # Reset passes extra env_ids kwarg; ProcessEnv filters to child's reset(seed=...).
+                obs0, info0 = await root[0].reset(seed=10, env_ids=[0])
+                obs1, info1 = await root[1].reset(seed=10)
+                assert obs0["pid"] != os.getpid()
+                assert obs1["pid"] != os.getpid()
+                assert obs0["pid"] != obs1["pid"]
+                assert info0["seed_offset"] == 0 and info1["seed_offset"] == 1
+                assert obs0["pos"] == 10 and obs1["pos"] == 11
+
+                # Releasing warm subprocess slot runs hold() then on_release() in order.
+                await root[0].release()
+                await root[0].reset(seed=1)
+                assert await root[0].get_events() == ["hold", "on_release"]
+
+                # Starting a hung step on slot 1 does not stall EnvServer.close().
+                hung_task = asyncio.create_task(root[1].step("hang"))
+                await asyncio.sleep(0.2)
+                t0 = time.monotonic()
+                await sub_srv.close()
+                assert time.monotonic() - t0 < 5.0
+                try:
+                    await asyncio.wait_for(hung_task, timeout=3.0)
+                except Exception:
+                    pass
+
+    asyncio.run(_run())
+
+
+def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context():
+    """Verify static_spec, async Env, on_release ordering, inflight non-overlap, and session context."""
+    events: list[str] = []
+    step_started = asyncio.Event()
+    allow_step_finish = asyncio.Event()
+
+    class _AsyncLifecycleEnv(Env):
+        physical = True
+
+        def __init__(
+            self,
+            *,
+            cfg: Any = None,
+            seed_offset: int = 0,
+            total_num_processes: int = 1,
+        ) -> None:
+            self.cfg = cfg
+            self.seed_offset = seed_offset
+            self.total_num_processes = total_num_processes
+            self.active_step = False
+
+        @classmethod
+        def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
+            return {"mode": "async", "prefix": (cfg or {}).get("prefix", "none")}
+
+        async def reset(self, *, seed: int | None = None, options: Any = None):
+            del options
+            events.append(f"reset:{self.seed_offset}:{seed}")
+            return {
+                "seed": seed,
+                "seed_offset": self.seed_offset,
+                "total": self.total_num_processes,
+                "prefix": self.cfg["prefix"],
+            }, {}
+
+        async def step(self, action: Any):
+            self.active_step = True
+            events.append(f"step_start:{action}")
+            step_started.set()
+            if action == "wait":
+                await allow_step_finish.wait()
+            events.append(f"step_end:{action}")
+            self.active_step = False
+            return {"a": action}, 1.0, False, False, {}
+
+        async def hold(self) -> None:
+            events.append("hold")
+
+        async def on_release(self) -> None:
+            assert not self.active_step, "on_release overlapped an in-flight step()"
+            events.append("on_release")
+
+    # Plain Env (NO custom on_release) must ALSO block slot reuse while an op is in flight.
+    plain_started = asyncio.Event()
+    plain_release = asyncio.Event()
+
+    class _PlainSlowAsyncEnv(Env):
+        async def reset(self, *, seed: int | None = None, options: Any = None):
+            del options
+            return {"seed": seed}, {}
+
+        async def step(self, action: Any):
+            return {"a": action}, 0.0, False, False, {}
+
+        async def chunk_step(self, actions: Any):
+            plain_started.set()
+            await plain_release.wait()
+            return {"chunk": actions}
+
+    async def _run():
+        # 1. Async Env: static_spec pre-reset, session cfg/seed_offset/total_num_processes,
+        #    on_release excluded from /rpc, hold -> wait_inflight_idle -> on_release ordering.
+        async with EnvServer(
+            _AsyncLifecycleEnv,
+            num_envs=2,
+            env_cfg={"prefix": "sess"},
+            shard=ShardConfig(seed_offset=10, total_num_processes=4),
+        ) as srv:
+            async with srv.client() as root:
+                assert root.spec == {"mode": "async", "prefix": "sess"}
+                assert "on_release" not in root.methods
+                assert "static_spec" not in root.methods
+
+                o0, _ = await root[0].reset(seed=1)
+                o1, _ = await root[1].reset(seed=2)
+                assert o0 == {
+                    "seed": 1,
+                    "seed_offset": 10,
+                    "total": 4,
+                    "prefix": "sess",
+                }
+                assert o1 == {
+                    "seed": 2,
+                    "seed_offset": 11,
+                    "total": 4,
+                    "prefix": "sess",
+                }
+
+                # Invoking excluded lifecycle hook over /rpc returns 404.
+                with pytest.raises(RPCError) as rpc_err:
+                    await root[0]._invoke_rpc("on_release", (), {})
+                assert rpc_err.value.status == 404
+
+                # Start a blocked step() on slot 0, then release its lease concurrently.
+                events.clear()
+                step_task = asyncio.create_task(root[0].step("wait"))
+                await asyncio.wait_for(step_started.wait(), timeout=2.0)
+                rel_task = asyncio.create_task(root[0].release())
+                await asyncio.sleep(0.05)
+
+                # While step() is in flight, hold() has run, on_release() has NOT overlapped,
+                # and another client cannot claim slot 0 yet (409).
+                assert "hold" in events
+                assert "on_release" not in events
+                async with srv.client() as c_other:
+                    with pytest.raises(RPCError) as busy_err:
+                        await c_other[0].reset(seed=99)
+                    assert busy_err.value.status == 409
+
+                allow_step_finish.set()
+                await asyncio.wait_for(step_task, timeout=2.0)
+                await asyncio.wait_for(rel_task, timeout=2.0)
+                assert events == [
+                    "step_start:wait",
+                    "hold",
+                    "step_end:wait",
+                    "on_release",
+                ]
+
+                # Now slot 0 is cleanly free for a new client.
+                async with srv.client() as c_new:
+                    o_new, _ = await c_new[0].reset(seed=5)
+                    assert o_new["seed"] == 5
+
+        # 2. Plain Env without custom on_release: in-flight /chunk_step still blocks reuse.
+        async with EnvServer(_PlainSlowAsyncEnv, num_envs=1) as plain_srv:
+            async with plain_srv.client() as c1, plain_srv.client() as c2:
+                await c1.reset(seed=1)
+                chunk_task = asyncio.create_task(c1.chunk_step([1, 2]))
+                await asyncio.wait_for(plain_started.wait(), timeout=2.0)
+                await c1.release()
+                # Slot is detached, but chunk_step is still in flight -> c2 gets 409!
+                with pytest.raises(RPCError) as busy_plain:
+                    await c2.reset(seed=2)
+                assert busy_plain.value.status == 409
+                plain_release.set()
+                assert await asyncio.wait_for(chunk_task, timeout=2.0) == {
+                    "chunk": [1, 2]
+                }
+                # Once chunk_step completes, c2 claims the slot cleanly.
+                o2, _ = await c2.reset(seed=2)
+                assert o2 == {"seed": 2}
+
+    asyncio.run(_run())

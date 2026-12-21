@@ -32,6 +32,7 @@ import yaml
 
 from ..env import Env
 from ..sandbox import Sandbox
+from ..vector_env import VectorEnv
 
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
 # server event loop stays alive and EnvClient can re-raise KeyboardInterrupt.
@@ -87,7 +88,9 @@ class _EnvInspector:
     """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
     EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS
+        RESERVED_CLIENT_NAMES
+        | _GYM_WRAPPER_INTROSPECTION_METHODS
+        | {"on_release", "static_spec"}
     )
 
     @staticmethod
@@ -183,9 +186,17 @@ class _EnvInspector:
                     methods.add(name)
         return methods
 
+    @staticmethod
+    def _is_process_env(obj: Any) -> bool:
+        from ..process.host import ProcessEnv
+
+        return isinstance(obj, ProcessEnv)
+
     @classmethod
     def collect_methods(cls, env_obj: Any) -> set[str]:
         """Collect public callable method names along ``env_obj`` and its wrapper chain."""
+        if cls._is_process_env(env_obj):
+            return set(env_obj.remote_methods)
         methods: set[str] = set()
         for target in cls.walk_chain(env_obj):
             methods.update(cls.collect_class_methods(type(target)))
@@ -205,6 +216,29 @@ class _EnvInspector:
         cls, env_obj: Any, method_name: str
     ) -> Callable[..., Any] | None:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
+        if cls._is_process_env(env_obj):
+            if method_name in ("reset", "step", "on_release", "hold", "close"):
+                return getattr(env_obj, method_name)
+            if method_name in (
+                "chunk_step",
+                "evaluate",
+                "prepare_actions",
+                "request_stop",
+            ):
+                return (
+                    getattr(env_obj, method_name)
+                    if env_obj.supports_hook(method_name)
+                    else None
+                )
+            if method_name in ("get_state", "load_state"):
+                return (
+                    getattr(env_obj, method_name)
+                    if env_obj.supports_hook("state_api")
+                    else None
+                )
+            if method_name in env_obj.remote_methods:
+                return getattr(env_obj, method_name)
+            return None
         for target in cls.walk_chain(env_obj):
             for base in type(target).__mro__:
                 if base is object:
@@ -227,10 +261,44 @@ class _EnvInspector:
         return None
 
     @classmethod
+    def has_custom_on_release(cls, env_obj: Any) -> bool:
+        """Return True iff ``env_obj`` overrides the default no-op ``on_release`` hook."""
+        if cls._is_process_env(env_obj):
+            return bool(env_obj.has_custom_on_release)
+        release_fn = cls.resolve_method(env_obj, "on_release")
+        if not callable(release_fn):
+            return False
+        raw_fn = getattr(release_fn, "__func__", release_fn)
+        return raw_fn not in (Env.on_release, VectorEnv.on_release)
+
+    @classmethod
+    def extract_factory_spec(cls, factory: Any, env_cfg: Any = None) -> dict[str, Any]:
+        """Extract pre-instantiation spec metadata from an environment class or factory."""
+        static_spec_fn = getattr(factory, "static_spec", None)
+        if callable(static_spec_fn):
+            raw_fn = getattr(static_spec_fn, "__func__", static_spec_fn)
+            if raw_fn not in (
+                Env.static_spec.__func__,
+                VectorEnv.static_spec.__func__,
+            ):
+                raw_spec = static_spec_fn(env_cfg)
+                if isinstance(raw_spec, Mapping):
+                    return copy.deepcopy(dict(raw_spec))
+        return {}
+
+    @classmethod
     def extract_static_meta(
-        cls, env_obj: Any, *, default_num_envs: int
+        cls,
+        env_obj: Any,
+        *,
+        default_num_envs: int,
+        env_cfg: Any = None,
     ) -> dict[str, Any]:
         """Extract read-only metadata cached once on ``GET /health``."""
+        if cls._is_process_env(env_obj):
+            meta = dict(env_obj.remote_meta)
+            meta.setdefault("num_envs", default_num_envs)
+            return meta
         meta: dict[str, Any] = {
             "num_envs": default_num_envs,
             "device": None,
@@ -261,11 +329,14 @@ class _EnvInspector:
         if callable(spec_fn):
             raw_spec = spec_fn()
             if isinstance(raw_spec, Mapping):
-                meta["spec"] = dict(raw_spec)
+                meta["spec"] = copy.deepcopy(dict(raw_spec))
+        if not meta["spec"]:
+            meta["spec"] = cls.extract_factory_spec(type(env_obj), env_cfg)
         return meta
 
-    @staticmethod
+    @classmethod
     def filter_reset_kwargs(
+        cls,
         reset_fn: Callable[..., Any],
         *,
         seed: Any,
@@ -274,15 +345,20 @@ class _EnvInspector:
         extra_kwargs: Mapping[str, Any],
     ) -> dict[str, Any]:
         """Filter reset kwargs against ``reset_fn``'s signature (shared by sync/async)."""
-        try:
-            sig = inspect.signature(reset_fn)
-            has_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            accepted = set(sig.parameters.keys())
-        except (TypeError, ValueError):
-            has_var_kw = True
-            accepted = set()
+        owner = getattr(reset_fn, "__self__", None)
+        if owner is not None and cls._is_process_env(owner):
+            has_var_kw, accepted = owner.reset_signature_info
+        else:
+            try:
+                sig = inspect.signature(reset_fn)
+                has_var_kw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+                accepted = frozenset(sig.parameters.keys())
+            except (TypeError, ValueError):
+                has_var_kw = True
+                accepted = frozenset()
         call_kw: dict[str, Any] = {}
         if seed is not None and (has_var_kw or "seed" in accepted):
             call_kw["seed"] = seed
@@ -307,7 +383,7 @@ class _EnvInspector:
         worker_info: Any,
         sandbox: Sandbox | None,
     ) -> Any:
-        """Construct one environment instance according to its explicit mode contract."""
+        """Construct one environment instance, forwarding declared context parameters."""
         try:
             sig = inspect.signature(factory)
         except (TypeError, ValueError):
@@ -317,26 +393,28 @@ class _EnvInspector:
         has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
         )
-
-        if not is_vector_mode:
-            if sandbox is not None and (has_var_kw or "sandbox" in params):
-                return factory(sandbox=sandbox)
-            return factory()
-
-        vector_args: dict[str, Any] = {
+        all_args: dict[str, Any] = {
             "cfg": env_cfg,
             "num_envs": num_envs,
             "seed_offset": seed_offset,
             "total_num_processes": total_num_processes,
             "worker_info": worker_info,
+            "sandbox": sandbox,
         }
+        var_kw_keys = (
+            ("cfg", "num_envs", "seed_offset", "total_num_processes", "worker_info")
+            if is_vector_mode
+            else ("sandbox",)
+        )
         kwargs: dict[str, Any] = {}
-        for key, val in vector_args.items():
+        for key, val in all_args.items():
             if key in params:
                 param = params[key]
-                if val is not None or param.default is inspect.Parameter.empty:
+                if val is not None or (
+                    is_vector_mode and param.default is inspect.Parameter.empty
+                ):
                     kwargs[key] = val
-            elif has_var_kw and val is not None:
+            elif has_var_kw and key in var_kw_keys and val is not None:
                 kwargs[key] = val
         return factory(**kwargs)
 
@@ -390,6 +468,8 @@ class _EnvInspector:
 
     @classmethod
     def is_physical(cls, env_obj: Any) -> bool:
+        if cls._is_process_env(env_obj):
+            return bool(env_obj.physical)
         return any(
             isinstance(target, Env) and target.physical
             for target in cls.walk_chain(env_obj)

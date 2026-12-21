@@ -424,6 +424,10 @@ class EnvWorker(Worker):
             else f"env.{split}"
         )
         env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
+        python_exec = env_cfg.get("python", None) or self.cfg.env.get("python", None)
+        use_subprocess = env_cfg.get("subprocess", None)
+        if use_subprocess is None:
+            use_subprocess = self.cfg.env.get("subprocess", None)
         sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
         sandbox_ref = env_cfg.get("sandbox", None) or self.cfg.env.get("sandbox", None)
         sandbox_override = resolve_env_sandbox(sandbox_ref, sandboxes, path=env_path)
@@ -538,6 +542,8 @@ class EnvWorker(Worker):
                     str(env_cfg.env_type),
                     num_envs=stage_num_envs,
                     dir=env_dir,
+                    python=python_exec,
+                    subprocess=use_subprocess,
                     sandbox=sandbox_override,
                     env_cfg=env_cfg,
                     warm_size=warm_size,

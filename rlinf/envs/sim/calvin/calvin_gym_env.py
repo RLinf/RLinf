@@ -24,7 +24,7 @@ import numpy as np
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup, per_env
+from rlinf.envs.process import ProcessEnvGroup, per_env
 from rlinf.envs.sim.calvin import CalvinBenchmark, make_env
 from rlinf.envs.utils import list_of_dict_to_dict_of_list, to_tensor
 

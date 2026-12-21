@@ -22,7 +22,7 @@ import torch
 from omegaconf import open_dict
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup
+from rlinf.envs.process import ProcessEnvGroup
 
 
 class _IsaacLabWorkerEnv:

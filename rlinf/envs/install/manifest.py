@@ -110,11 +110,15 @@ class EnvManifest:
     Attributes:
         name: Unique environment name (e.g. ``"maniskill"``, ``"swe_bench"``).
         mode: Native interaction style (:attr:`EnvMode.VECTOR` or :attr:`EnvMode.SESSION`).
-        sandbox: Default sandbox type name (e.g. ``"venv"``, ``"nono"``, ``"bwrap"``,
-            ``"container"``).
+        sandbox: Optional per-lease sandbox type name (e.g. ``"local"``,
+            ``"nono"``, ``"bwrap"``, ``"container"``), or ``None`` for Python
+            environments that do not require command/container sandboxing.
         loader: Python class, :class:`LazyEnvLoader`, callable factory, or
             ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
+        subprocess: Whether each hosted instance should run on its own persistent
+            child process's main thread (for thread-unsafe simulators such as
+            MuJoCo OpenGL/EGL or Isaac Sim).
         image: OCI container image or VM artifact reference.
         command: Optional default command executed inside a sandbox.
         deps: Python dependency specifiers installed into an isolated venv.
@@ -131,9 +135,10 @@ class EnvManifest:
 
     name: str
     mode: EnvMode = EnvMode.SESSION
-    sandbox: str = "venv"
+    sandbox: str | None = None
     loader: EnvLoaderRef | None = None
     physical: bool = False
+    subprocess: bool = False
     image: str | None = None
     command: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
@@ -165,8 +170,17 @@ class EnvManifest:
                 f"{EnvMode.SESSION.value!r}), got {self.mode!r}."
             ) from exc
         object.__setattr__(self, "mode", coerced_mode)
-        if not self.sandbox or not self.sandbox.strip():
-            raise ValueError("EnvManifest.sandbox must be a non-empty string.")
+        if self.sandbox is not None and (
+            not isinstance(self.sandbox, str) or not self.sandbox.strip()
+        ):
+            raise ValueError(
+                f"EnvManifest.sandbox must be None or a non-empty string, got {self.sandbox!r}."
+            )
+        if not isinstance(self.subprocess, bool):
+            raise TypeError(
+                f"Expected EnvManifest.subprocess to be bool, got "
+                f"{type(self.subprocess).__name__} ({self.subprocess!r})."
+            )
         if not isinstance(self.network, bool):
             raise TypeError(
                 f"Expected EnvManifest.network to be bool, got "
@@ -180,14 +194,16 @@ class EnvManifest:
         *,
         loader: EnvLoaderRef | None = None,
         physical: bool = False,
+        subprocess: bool = False,
     ) -> EnvManifest:
         """Build a manifest for a vectorized embodied simulator or real-world env."""
         return cls(
             name=name,
             mode=EnvMode.VECTOR,
-            sandbox="venv",
+            sandbox=None,
             loader=loader,
             physical=physical,
+            subprocess=subprocess,
         )
 
     @staticmethod
@@ -308,6 +324,8 @@ class EnvManifest:
             data["loader"] = serialized_loader
         if self.physical:
             data["physical"] = True
+        if self.subprocess:
+            data["subprocess"] = True
         return data
 
     @classmethod
@@ -324,12 +342,19 @@ class EnvManifest:
             loader = LazyEnvLoader(str(raw_loader["lazy_resolver"]))
         else:
             loader = raw_loader
+        raw_sandbox = data.get("sandbox")
+        sandbox = (
+            str(raw_sandbox).strip()
+            if raw_sandbox is not None and str(raw_sandbox).strip()
+            else None
+        )
         return cls(
             name=str(data["name"]),
             mode=EnvMode(data.get("mode") or EnvMode.SESSION.value),
-            sandbox=str(data.get("sandbox") or "venv"),
+            sandbox=sandbox,
             loader=loader,
             physical=bool(data.get("physical", False)),
+            subprocess=bool(data.get("subprocess", False)),
             image=data.get("image"),
             command=tuple(data.get("command", ())),
             deps=tuple(data.get("deps", ())),

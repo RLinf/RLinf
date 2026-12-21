@@ -26,7 +26,7 @@
 单实例 Env
 ----------
 
-如果一个 Python 对象对应一条独立 episode（如代码任务、交互式评测或单场景模拟），从单实例 ``Env`` 起步。
+如果一个 Python 对象对应一条独立 episode（如代码任务、交互式评测或单场景模拟器），从单实例 ``Env`` 起步。
 
 需要实现的接口
 ~~~~~~~~~~~~~~
@@ -35,21 +35,27 @@
    :header-rows: 1
    :widths: 28 16 56
 
-   * - 方法或属性
+   * - 方法
      - 是否必需
      - 作用
    * - ``reset(*, seed, options)``
      - 必需
-     - 重置 episode 状态并返回 ``(observation, info)``。
+     - 重置 episode 状态并返回 ``(obs, info)``。
    * - ``step(action)``
      - 必需
      - 推进单步并返回 ``(obs, reward, terminated, truncated, info)``。
    * - ``evaluate(sample)``
      - 可选
      - 对当前 episode 打分，返回浮点数或 ``EvalResult``。
+   * - ``on_release()``
+     - 可选
+     - 客户端释放复用实例时，清理本轮 episode 状态。
+   * - ``static_spec(cfg)``
+     - 可选
+     - 返回静态元数据（如 schema），供客户端在首次 ``reset`` 前连接时读取。
    * - 自定义公开方法
      - 可选
-     - 所有公开方法都会自动暴露到 ``EnvClient`` 上供远程调用。
+     - 所有公开的 ``def`` 或 ``async def`` 方法都会自动暴露在 ``EnvClient`` 上。
 
 实现示例
 ~~~~~~~~
@@ -84,7 +90,7 @@
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-想把单实例 ``Env`` 扩展为多进程并行执行时，用 ``BatchVectorEnv`` 包装即可：
+需要把每个托管实例隔离到独立子进程运行（例如非线程安全的 C++ 或 OpenGL 模拟器）时，在 ``EnvServer`` 或 ``EnvClient.launch`` 中传入 ``subprocess=True``。想把多个单实例 ``Env`` 包装为单个向量化句柄并行执行时，使用 ``BatchVectorEnv``：
 
 .. code-block:: python
 
@@ -290,14 +296,14 @@
 仓库外注册
 ~~~~~~~~~~
 
-用 ``@register_env`` 声明环境名称与模式：单实例任务使用 ``EnvMode.SESSION``，批量模拟器使用 ``EnvMode.VECTOR``，``sandbox`` 指定默认隔离后端（见 :doc:`../concepts/env_server` 与 :doc:`../guides/env_server`\ ）：
+用 ``@register_env`` 声明环境名称与模式：单实例任务用 ``EnvMode.SESSION``，批量模拟器用 ``EnvMode.VECTOR``。需要按租约隔离工作区时，再传入 ``sandbox`` 参数（见 :doc:`../guides/env_server`\ ）：
 
 .. code-block:: python
 
    from rlinf.envs import EnvMode, register_env
 
 
-   @register_env("grid_goal", mode=EnvMode.SESSION, sandbox="venv")
+   @register_env("grid_goal", mode=EnvMode.SESSION)
    class GridGoalEnv(Env):
        ...
 
@@ -305,21 +311,20 @@
    class PointReachEnv(VectorEnv):
        ...
 
-Ray worker 在独立进程中启动，用下面任意一种方式让各进程加载注册信息：
+Ray worker 运行在独立进程中，用以下任意一种方式让各进程发现你的环境：
 
-- 导出 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，并在模块内提供 ``register()`` 函数。
+- 设置环境变量 ``RLINF_EXT_MODULE=my_pkg.rlinf_ext``，并在模块中定义 ``register()`` 函数。
 - 在包的 ``pyproject.toml`` 中声明 ``[project.entry-points."rlinf.envs"]`` 入口点。
-- 在包目录旁编写 ``manifest.yaml``，然后执行 ``rlinf env install ./my_env --dir ./.rlinf`` 完成隔离安装：
+- 在项目目录中编写 ``manifest.yaml``，再运行 ``rlinf env install ./my_env --dir ./.rlinf`` 安装：
 
-.. code-block:: yaml
+  .. code-block:: yaml
 
-   name: grid_goal
-   mode: session
-   sandbox: venv
-   loader: "my_pkg.grid_env:GridGoalEnv"
-   deps:
-     - "numpy>=1.26"
-   verify_import: "my_pkg.grid_env"
+     name: grid_goal
+     mode: session
+     loader: "my_pkg.grid_env:GridGoalEnv"
+     deps:
+       - "numpy>=1.26"
+     verify_import: "my_pkg.grid_env"
 
 仓库内置模拟器注册
 ~~~~~~~~~~~~~~~~~~

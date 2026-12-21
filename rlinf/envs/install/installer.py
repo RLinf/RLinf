@@ -31,6 +31,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -43,10 +44,10 @@ from ..registry import EnvRegistry
 from ..sandbox import (
     ArtifactRef,
     LeaseSpec,
+    LocalSandbox,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
-    VenvSandbox,
 )
 from .manifest import EnvManifest
 
@@ -70,16 +71,16 @@ class EnvInstallPlan:
 
     manifest: EnvManifest
     env_dir: Path
-    sandbox: Sandbox
+    sandbox: Sandbox | None
     slot_dir: Path
     install_venv_deps: bool = False
     use_mirror: bool = False
     steps: tuple[str, ...] = ()
 
     @property
-    def sandbox_name(self) -> str:
-        """Registered name of the selected sandbox."""
-        return self.sandbox.name
+    def sandbox_name(self) -> str | None:
+        """Registered name of the selected sandbox, or ``None`` if unsandboxed."""
+        return self.sandbox.name if self.sandbox is not None else None
 
 
 @dataclass(frozen=True)
@@ -87,7 +88,7 @@ class InstalledEnvRecord:
     """Registry record stored in ``<dir>/registry.json`` after Stage 3."""
 
     name: str
-    sandbox: str
+    sandbox: str | None
     slot_dir: str
     manifest: dict[str, Any]
     installed_at: float
@@ -207,11 +208,7 @@ class EnvInstaller:
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
-        install_venv_deps = (
-            isinstance(resolved_sandbox, VenvSandbox)
-            and resolved_sandbox.python is None
-            and len(manifest.deps) > 0
-        )
+        install_venv_deps = len(manifest.deps) > 0
         if install_venv_deps:
             steps.append(f"uv venv + install {len(manifest.deps)} deps into {slot_dir}")
 
@@ -285,7 +282,16 @@ class EnvInstaller:
         else:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
 
-        artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
+        if plan.sandbox is not None:
+            artifact = plan.sandbox.prepare(plan.manifest, plan.env_dir)
+        else:
+            py_candidate = plan.slot_dir / "bin" / "python"
+            artifact = ArtifactRef(
+                path=plan.slot_dir,
+                python_executable=(
+                    str(py_candidate) if py_candidate.is_file() else sys.executable
+                ),
+            )
 
         record = InstalledEnvRecord(
             name=plan.manifest.name,
@@ -446,6 +452,41 @@ class EnvInstaller:
                 resolved_manifest, sandbox=str(entry["sandbox"])
             )
         inst = SandboxRegistry.resolve(manifest_for_resolve, override=sandbox)
+        if inst is None:
+            py_candidate = (
+                self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
+            )
+            python_cmd = str(py_candidate) if py_candidate.is_file() else sys.executable
+            if resolved_manifest.verify_import:
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    [
+                        python_cmd,
+                        "-c",
+                        "import importlib, sys; importlib.import_module(sys.argv[1])",
+                        resolved_manifest.verify_import,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                )
+                passed = proc.returncode == 0
+                detail = (
+                    "quick check passed"
+                    if passed
+                    else f"exit={proc.returncode}, stderr={proc.stderr.strip()}"
+                )
+            else:
+                passed = True
+                detail = "python environment ready"
+            return VerifyReport(
+                name=name,
+                sandbox="none",
+                passed=passed,
+                detail=detail,
+                duration_s=time.monotonic() - start,
+            )
+
         if inst.requires_task_start(resolved_manifest):
             return VerifyReport(
                 name=name,
@@ -472,11 +513,12 @@ class EnvInstaller:
                     duration_s=time.monotonic() - start,
                 )
             if resolved_manifest.verify_import:
-                from ..sandbox.venv import VenvSandbox
-
+                py_candidate = (
+                    self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
+                )
                 python_cmd = (
-                    inst.python_executable
-                    if isinstance(inst, VenvSandbox) and inst.python_executable
+                    str(py_candidate)
+                    if isinstance(inst, LocalSandbox) and py_candidate.is_file()
                     else "python3"
                 )
                 res = await inst.exec(
@@ -547,8 +589,9 @@ class EnvInstaller:
         installed = reg.get("envs") or {}
         lines.append(f"Installed envs ({len(installed)}):")
         for env_name, info in sorted(installed.items()):
+            sb_label = info.get("sandbox") or "none"
             lines.append(
-                f"  - {env_name} (sandbox={info['sandbox']}, slot={info['slot_dir']})"
+                f"  - {env_name} (sandbox={sb_label}, slot={info['slot_dir']})"
             )
 
         if name is not None:
@@ -558,10 +601,17 @@ class EnvInstaller:
                 manifest = replace(manifest, sandbox=installed_sb)
             try:
                 chosen = SandboxRegistry.resolve(manifest)
-                lines.append(
-                    f"Target {name!r}: ready via sandbox={chosen.name} "
-                    f"(installed={'yes' if name in installed else 'no'})"
-                )
+                installed_flag = "yes" if name in installed else "no"
+                if chosen is not None:
+                    lines.append(
+                        f"Target {name!r}: ready via sandbox={chosen.name} "
+                        f"(installed={installed_flag})"
+                    )
+                else:
+                    lines.append(
+                        f"Target {name!r}: ready (python env, "
+                        f"installed={installed_flag})"
+                    )
             except RuntimeError as exc:
                 lines.append(f"Target {name!r}: NOT READY ({exc})")
 

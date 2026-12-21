@@ -71,7 +71,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox type override (venv, nono, bwrap, container).",
+            help="Explicit sandbox type override (local, nono, bwrap, container).",
         )
         p_install.add_argument(
             "--use-mirror",
@@ -398,7 +398,7 @@ class EnvCLI:
             )
             stream.write(
                 f"Env install plan: {plan.manifest.name} "
-                f"(sandbox={plan.sandbox_name}, dir={plan.env_dir})\n"
+                f"(sandbox={plan.sandbox_name or 'none'}, dir={plan.env_dir})\n"
             )
             for step in plan.steps:
                 stream.write(f"  - {step}\n")

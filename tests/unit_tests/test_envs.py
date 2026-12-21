@@ -71,8 +71,8 @@ def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
 
 def test_hetero_env_assigns_rank_blocks_and_sandboxes():
     mode_cfg = _hetero_mode(
-        libero=_env("libero", 4, sandbox="libero"),
-        robodojo=_env("robodojo", 2, sandbox="robodojo"),
+        libero=_env("libero", 4, python="/opt/venv/libero/bin/python"),
+        robodojo=_env("robodojo", 2, python="/opt/venv/robodojo/bin/python"),
     )
     layout = EnvLayout(mode_cfg, world_size=3, path="env.train")
 
@@ -83,15 +83,7 @@ def test_hetero_env_assigns_rank_blocks_and_sandboxes():
         ("libero", 1, 2),
         ("robodojo", 0, 1),
     ]
-    cfg = OmegaConf.create(
-        {
-            "sandboxes": {
-                "libero": {"type": "venv", "python": "/opt/venv/libero/bin/python"},
-                "robodojo": {"type": "venv", "python": "/opt/venv/robodojo/bin/python"},
-            },
-            "env": {"train": mode_cfg},
-        }
-    )
+    cfg = OmegaConf.create({"env": {"train": mode_cfg}})
     validate_env_sandbox_cfg(cfg)
 
 
@@ -114,7 +106,7 @@ def test_removed_env_python_interpreter_path_fails_fast():
         EnvLayout(hetero_cfg, world_size=2, path="env.train")
 
     full_cfg = OmegaConf.create({"env": {"train": homogeneous_cfg}})
-    with pytest.raises(ValueError, match="sandboxes:"):
+    with pytest.raises(ValueError, match="python"):
         validate_env_sandbox_cfg(full_cfg)
 
 
@@ -238,7 +230,7 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     finally:
         EnvRegistry.unregister("unit_registry_action_env")
 
-    # Migrated multi-env config declares sandboxes without env-level python_interpreter_path.
+    # Migrated multi-env config declares per-env python without env-level python_interpreter_path.
     repo_root = Path(__file__).resolve().parents[2]
     hetero_yaml = yaml.safe_load(
         (
@@ -246,11 +238,12 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             / "examples/embodiment/config/libero_robodojo_robolab_ppo_openpi_pi05.yaml"
         ).read_text(encoding="utf-8")
     )
-    assert set(hetero_yaml["sandboxes"]) == {"libero", "robodojo", "robolab"}
+    assert "sandboxes" not in hetero_yaml
     for split in ("train", "eval"):
         for env_name, block in hetero_yaml["env"][split]["envs"].items():
             assert "python_interpreter_path" not in block
-            assert block["sandbox"] == env_name
+            assert "sandbox" not in block
+            assert env_name in block["python"]
 
 
 def test_listed_envs_get_contiguous_worker_blocks_sized_by_their_share():

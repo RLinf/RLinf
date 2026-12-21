@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -36,8 +37,29 @@ from rlinf.cli.launcher import VenvResolver
 
 from ..env import ShardConfig
 from ..install.manifest import EnvManifest
-from ..sandbox import SandboxRegistry, VenvSandbox
+from ..sandbox import SandboxRegistry
 from .inspector import _EnvInspector
+
+
+def resolve_python_executable(python_spec: str | Path) -> str:
+    """Resolve and validate an explicit Python executable path or command name."""
+    raw = str(python_spec).strip()
+    if not raw:
+        raise ValueError(f"Expected non-empty Python executable, got {python_spec!r}.")
+    expanded = os.path.expanduser(raw)
+    if os.sep not in expanded and (os.altsep is None or os.altsep not in expanded):
+        found = shutil.which(expanded)
+        if found is None:
+            raise FileNotFoundError(
+                f"Configured Python executable {raw!r} not found in PATH."
+            )
+        return os.path.abspath(found)
+    resolved = os.path.abspath(expanded)
+    if not os.path.isfile(resolved):
+        raise FileNotFoundError(
+            f"Configured Python executable {raw!r} does not exist at {resolved!r}."
+        )
+    return resolved
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -211,15 +233,8 @@ def _run_subprocess_server(spec_path: Path) -> int:
         sandbox = (
             SandboxRegistry.from_config(sandbox_cfg)
             if isinstance(sandbox_cfg, Mapping)
-            else VenvSandbox()
+            else None
         )
-        # Inside the isolated child venv, sys.executable IS the target python.
-        if isinstance(sandbox, VenvSandbox):
-            sandbox = VenvSandbox(
-                python=sys.executable,
-                env_vars=sandbox.env_vars,
-                warm_size=sandbox.warm_size,
-            )
         raw_env_cfg = spec.get("env_cfg")
         env_cfg = (
             _EnvInspector.to_cfg_obj(raw_env_cfg) if raw_env_cfg is not None else None
@@ -239,6 +254,8 @@ def _run_subprocess_server(spec_path: Path) -> int:
             num_envs=num_envs,
             host=str(spec["host"]),
             port=int(spec["port"]),
+            python=sys.executable,
+            subprocess=bool(spec.get("subprocess", manifest.subprocess)),
             sandbox=sandbox,
             dir=spec["dir"],
             warm_size=int(spec["warm_size"]),

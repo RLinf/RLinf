@@ -19,7 +19,7 @@ from typing import Any
 import torch
 
 from rlinf.envs.env import ActionContext
-from rlinf.envs.sandbox.process import ProcessEnvGroup
+from rlinf.envs.process import ProcessEnvGroup
 from rlinf.envs.sim.maniskill.maniskill_env import ManiskillEnv
 from rlinf.envs.sim.maniskill.utils import (
     get_batch_rng_state,
