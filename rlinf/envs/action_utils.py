@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation as R
@@ -78,6 +80,8 @@ def prepare_actions_for_libero(
     model_type,
 ) -> np.ndarray:
     chunk_actions = raw_chunk_actions
+    if SupportedModel(model_type) == SupportedModel.OPENWAM:
+        return _openwam_eef10_to_libero7(chunk_actions)
     if SupportedModel(model_type) in [
         SupportedModel.OPENVLA,
         SupportedModel.OPENVLA_OFT,
@@ -88,6 +92,36 @@ def prepare_actions_for_libero(
         chunk_actions[..., -1] = 2 * chunk_actions[..., -1] - 1
         chunk_actions[..., -1] = np.sign(chunk_actions[..., -1]) * -1.0
     return chunk_actions
+
+
+def _openwam_eef10_to_libero7(raw_chunk_actions: np.ndarray) -> np.ndarray:
+    """Convert native OpenWAM EEF10 deltas to LIBERO's 7-D OSC action."""
+    from scipy.spatial.transform import Rotation
+
+    from rlinf.utils.rot6d import rot6d_to_quat_xyzw_safe
+
+    raw = np.asarray(raw_chunk_actions, dtype=np.float32)
+    if raw.shape[-1] != 10:
+        raise ValueError(
+            f"OpenWAM LIBERO rollout expects 10-D EEF actions, got {raw.shape}"
+        )
+    if not np.all(np.isfinite(raw)):
+        raise ValueError(
+            "OpenWAM EEF action contains non-finite values; refusing to send "
+            "NaN or Inf into the LIBERO controller."
+        )
+    # LIBERO uses rotation deltas: a degenerate prediction keeps orientation.
+    rotations = raw[..., 3:9].reshape(-1, 6)
+    identity = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
+    quaternions = np.stack(
+        [rot6d_to_quat_xyzw_safe(rotation, identity) for rotation in rotations]
+    )
+    rotvec = Rotation.from_quat(quaternions).as_rotvec().astype(np.float32)
+    output = np.concatenate(
+        [raw[..., :3], rotvec.reshape(raw.shape[:-1] + (3,)), -raw[..., 9:10]],
+        axis=-1,
+    )
+    return np.clip(output, -1.0, 1.0).astype(np.float32)
 
 
 def prepare_actions_for_isaaclab(
@@ -374,6 +408,7 @@ def prepare_actions(
     policy: str = "widowx_bridge",
     wm_env_type=None,
     env_cfg=None,
+    env_dir=None,
 ) -> torch.Tensor | np.ndarray:
     if isinstance(raw_chunk_actions, torch.Tensor):
         raw_chunk_actions = raw_chunk_actions.detach().cpu().contiguous()
@@ -381,7 +416,31 @@ def prepare_actions(
             raw_chunk_actions = raw_chunk_actions.float()
         raw_chunk_actions = raw_chunk_actions.numpy()
 
-    env_type = SupportedEnvType(env_type)
+    from rlinf.envs import EnvRegistry
+
+    resolved_env_dir = (
+        env_dir
+        or (env_cfg.get("dir", None) if isinstance(env_cfg, Mapping) else None)
+        or ".rlinf"
+    )
+    resolved_env_type = EnvRegistry.resolve_supported_env_type(
+        env_type, env_dir=resolved_env_dir
+    )
+    if resolved_env_type is None:
+        manifest = EnvRegistry.get(env_type, env_dir=resolved_env_dir)
+        preparer = manifest.resolve_action_preparer()
+        if preparer is not None:
+            return preparer(
+                raw_chunk_actions=raw_chunk_actions,
+                model_type=model_type,
+                num_action_chunks=num_action_chunks,
+                action_dim=action_dim,
+                action_scale=action_scale,
+                policy=policy,
+                env_cfg=env_cfg,
+            )
+        return raw_chunk_actions
+    env_type = resolved_env_type
     if env_type == SupportedEnvType.LIBERO:
         chunk_actions = prepare_actions_for_libero(
             raw_chunk_actions=raw_chunk_actions,

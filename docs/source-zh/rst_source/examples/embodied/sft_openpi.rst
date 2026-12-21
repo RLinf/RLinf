@@ -35,10 +35,12 @@ OpenPI 监督微调
    .. grid-item-card:: 硬件
       :text-align: center
 
-      1 张及以上 GPU（推荐 80 GB；开启 ``gradient_checkpointing`` 可用 48 GB）
+      NVIDIA CUDA · 1 张及以上 GPU（推荐 80 GB；开启 ``gradient_checkpointing`` 可用 48 GB）· :ref:`天数智芯 CoreX <sft-openpi-hardware>`
 
-| **你将完成：** 安装环境 → 下载 LeRobot v2.0/v2.1 数据集并计算 ``norm_stats.json`` → 将官方 JAX 基座权重转为 FP32 → 启动 ``run_vla_sft.sh`` → 直接评测。
+| **你将完成：** 安装环境 → 下载 LeRobot v2.0/v2.1 数据集并计算 ``norm_stats.json`` → 将官方 JAX 基座权重转为 FP32 → 启动 ``rlinf train`` → 直接评测。
 | **前置条件：** :doc:`安装指南 </rst_source/start/installation>` · ``gsutil``\ （或 ``gcloud``，用于拉取官方 JAX checkpoint）· LeRobot v2.0 / v2.1 格式数据集（JSONL 元数据 + ``data/``；暂不直接支持 LeRobot v3.0 Parquet 元数据）。
+
+.. _sft-openpi-hardware:
 
 安装与运行
 ----------
@@ -71,10 +73,18 @@ OpenPI 监督微调
      - ``robotwin_adjust_bottle_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_aloha_robotwin``
+   * - RoboTwin π₀.₅
+     - ``robotwin_adjust_bottle_sft_openpi_pi05.yaml``
+     - ``model/pi0_5``
+     - ``pi05_aloha_robotwin``
    * - 真机 Franka π₀
      - ``realworld_bin_relocation_sft_openpi.yaml``
      - ``model/pi0``
      - ``pi0_realworld``
+   * - 真机双臂 ARX X5 π₀.₅
+     - ``realworld_sft_openpi_dual_arx5_tcp_rot6d.yaml``
+     - ``model/pi0_5``
+     - ``pi05_dualarx5_tcp_rot6d``
    * - 自定义 LeRobot
      - ``custom_sft_openpi.yaml``
      - ``model/pi0`` / ``pi0_5``
@@ -90,7 +100,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. 下载数据集并计算归一化统计**
@@ -128,20 +139,20 @@ OpenPI 监督微调
            --action-horizon 10 \
            --max-token-len 200
 
-      按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。若已有官方 OpenPI PyTorch checkpoint（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动映射（也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换），但仍建议优先从 JAX 权重直接导出 FP32 版本。
+      按具体任务调整 ``--action-horizon``\ （LIBERO π₀.₅ / ManiSkill 为 10，双臂 Franka / 双臂 ARX X5 为 20，BEHAVIOR 为 32，RoboTwin / LIBERO π₀ 为 50）。若已有官方 OpenPI PyTorch checkpoint（键名为 ``paligemma_with_expert.*``），RLinf 加载时可自动映射（也可通过 ``--mode openpi_pytorch_to_openpi`` 预先转换），但仍建议优先从 JAX 权重直接导出 FP32 版本。
 
       **4. 启动训练**
 
       .. code-block:: bash
 
          # π₀.₅（默认开启 FP32 主权重、openpi_cosine 与 EMA=0.999）
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi_pi05 \
+         rlinf train libero_sft_openpi_pi05 \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
            actor.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
 
          # π₀
-         bash examples/sft/run_vla_sft.sh libero_sft_openpi \
+         rlinf train libero_sft_openpi \
            data.train_data_paths="${LIBERO_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi
 
@@ -153,7 +164,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env behavior
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env behavior
          source .venv/bin/activate
 
       **2. 下载数据集并准备 FP32 基座权重**
@@ -172,7 +184,7 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh behavior_sft_openpi_pi05 \
+         rlinf train behavior_sft_openpi_pi05 \
            data.train_data_paths="${BEHAVIOR_DATA_DIR}" \
            data.behavior_dataset_root="${BEHAVIOR_DATA_DIR}" \
            actor.model.model_path=./pi05_base_openpi \
@@ -188,7 +200,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env robotwin
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin
          source .venv/bin/activate
 
       **2. 下载数据集**
@@ -206,11 +219,67 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh robotwin_adjust_bottle_sft_openpi \
+         rlinf train robotwin_adjust_bottle_sft_openpi \
            data.train_data_paths=./robotwin-adjust-bottle-data \
            actor.model.model_path=./pi0_base_openpi
 
       切换任务时修改配置中 ``actor.model.openpi_data.norm_stats_path`` 对应的任务子目录即可。
+
+   .. tab-item:: 天数智芯 CoreX
+      :sync: iluvatar
+
+      OpenPI π₀.₅ SFT 已在单机 8 卡天数智芯 BI-V150 上完成 RoboTwin ``adjust_bottle`` 任务验证，默认配置 ``robotwin_adjust_bottle_sft_openpi_pi05.yaml`` 使用 GPU ``0-7``。其余 RoboTwin 任务、π₀ 以及 RL 训练暂未在天数智芯平台上验证。
+
+      **1. 安装环境**
+
+      请在已预装天数智芯 CoreX PyTorch 的宿主机或容器中执行安装，``--platform iluvatar`` 会直接复用环境中的 PyTorch。
+
+      .. code-block:: bash
+
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env robotwin --platform iluvatar
+         source .venv/bin/activate
+
+      **2. 下载数据集并计算归一化统计**
+
+      下载数据集，并使用与训练一致的 ``--config-name pi05_aloha_robotwin`` 计算归一化统计文件：
+
+      .. code-block:: bash
+
+         hf download RLinf/RoboTwin-adjust_bottle-official-demo_clean50-Pi0_processed-data \
+           --repo-type dataset --local-dir ./robotwin-adjust-bottle-data
+         ROBOTWIN_DATA_DIR="$(realpath ./robotwin-adjust-bottle-data)"
+         python -m toolkits.lerobot.calculate_norm_stats \
+           --config-name pi05_aloha_robotwin \
+           --repo-id "${ROBOTWIN_DATA_DIR}"
+
+      **3. 转换 π₀.₅ 权重**
+
+      下载官方 ``pi05_base`` JAX 权重，并按 ``--action-horizon 50`` 转换为 FP32 权重：
+
+      .. code-block:: bash
+
+         mkdir -p ./checkpoints/jax
+         gsutil -m cp -r gs://openpi-assets/checkpoints/pi05_base ./checkpoints/jax/
+         python -m rlinf.utils.ckpt_convertor.openpi.convert --mode jax_to_openpi \
+           --input-model ./checkpoints/jax/pi05_base \
+           --input-norm-stats "${ROBOTWIN_DATA_DIR}/norm_stats.json" \
+           --output-model ./pi05_base_openpi \
+           --output-norm-stats ./pi05_base_openpi/physical-intelligence/robotwin/adjust_bottle/norm_stats.json \
+           --action-dim 32 \
+           --action-horizon 50 \
+           --max-token-len 200
+
+      **4. 启动训练**
+
+      若可用卡数少于 8 张，请覆盖 ``cluster.component_placement`` 调整卡数，并保证 ``global_batch_size`` 为 ``micro_batch_size × 卡数`` 的整数倍：
+
+      .. code-block:: bash
+
+         rlinf train robotwin_adjust_bottle_sft_openpi_pi05 \
+           data.train_data_paths="${ROBOTWIN_DATA_DIR}" \
+           actor.model.model_path=./pi05_base_openpi
 
    .. tab-item:: 自定义 LeRobot 数据集
       :sync: custom-lerobot
@@ -220,7 +289,8 @@ OpenPI 监督微调
       .. code-block:: bash
 
          git clone https://github.com/RLinf/RLinf.git && cd RLinf
-         bash requirements/install.sh embodied --model openpi --env maniskill_libero
+         pip install rlinf-cli
+         rlinf install embodied --model openpi --env maniskill_libero
          source .venv/bin/activate
 
       **2. 注册数据配置并计算归一化统计**
@@ -238,7 +308,7 @@ OpenPI 监督微调
 
       .. code-block:: bash
 
-         bash examples/sft/run_vla_sft.sh custom_sft_openpi \
+         rlinf train custom_sft_openpi \
            data.train_data_paths="${CUSTOM_DATA_DIR}" \
            actor.model.model_path=./pi0_base_openpi \
            +actor.model.openpi_data.norm_stats_path="${CUSTOM_DATA_DIR}/norm_stats.json"
@@ -308,7 +378,7 @@ JAX 对齐与收敛关键配置
 
 .. code-block:: bash
 
-   bash evaluations/run_eval.sh libero libero_spatial_openpi_pi05_eval \
+   rlinf eval libero/libero_spatial_openpi_pi05_eval \
      rollout.model.model_path=./logs/<timestamp>-libero_sft_openpi_pi05/<experiment_name>/checkpoints/global_step_30000 \
      ++rollout.model.openpi.discrete_state_input=False \
      ++rollout.model.openpi_data.norm_stats_path="${LIBERO_DATA_DIR}/norm_stats.json"
@@ -327,11 +397,15 @@ JAX 对齐与收敛关键配置
         - LIBERO
       * - ``pi0_realworld``
         - 真机 Franka
+      * - ``pi05_dualarx5_tcp_rot6d``
+        - 真机双臂 ARX X5
+      * - ``pi05_ur5e``
+        - 真机 UR5e
       * - ``pi05_yam_joint``
         - 真机双臂 YAM
       * - ``pi05_so101_joint``
         - 真机 SO-101
-      * - ``pi0_aloha_robotwin``
+      * - ``pi0_aloha_robotwin`` · ``pi05_aloha_robotwin``
         - RoboTwin（ALOHA）
       * - ``pi05_behavior``
         - BEHAVIOR-1K（流式加载）
@@ -343,3 +417,5 @@ JAX 对齐与收敛关键配置
         - CALVIN
       * - ``pi05_dexjoco``
         - DexJoCo WaterPlant
+      * - ``pi0_custom``
+        - 自定义 LeRobot

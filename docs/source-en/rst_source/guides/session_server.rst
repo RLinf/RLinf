@@ -1,9 +1,9 @@
 Session Server
 ==============
 
-The session server collects multi-turn agent trajectories directly on the rollout nodes and assembles them into training data. Instead of streaming full trajectories through the buffer worker on node 0, the session server keeps trajectory payloads on the rollout side, forwards generation requests through an SGLang router, and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
+The session server keeps multi-turn trajectories on the rollout nodes. The buffer worker on node 0 receives group metadata, and the actor fetches each turn’s inputs, responses, and logprobs to build training sequences. The session server forwards requests through the SGLang router and exposes an OpenAI-compatible ``/v1/chat/completions`` endpoint.
 
-If you are new to the overall data plane or asynchronous agentic training, read :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>` first.
+For multi-turn image tasks, see :ref:`Send Images from a Custom Agent <session-server-images>`. For background, see :doc:`Session Server Architecture <../concepts/session_server_architecture>` and :doc:`Async Agentic RL <async_agentic>`. For embodied SGLang evaluation and RL (which run over ``session_server.transport: channel``), see :doc:`Embodied Rollout Model (SGLang) <../extending/sglang_embodied_model>`.
 
 When to Use It
 --------------
@@ -17,21 +17,21 @@ When to Use It
    * - **When to enable**
      - Trajectories share long prefixes, groups have large payloads (for example long contexts or large group sizes), node 0 memory is tight, or your agents call the OpenAI chat completions API.
    * - **Keep default when**
-     - You use a synchronous/evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes.
+     - For agentic tasks: you use a synchronous or evaluation runner, need ``pause_mode: drain``, or run small jobs that do not need extra server processes. Embodied SGLang training and evaluation enable the session server automatically over ``transport: channel``.
    * - **What starts**
-     - ``session_server.num_servers`` HTTP servers on rollout nodes, ``payload_shards`` payload channels per server, and one shared SGLang router.
+     - For agentic tasks: HTTP session servers on rollout nodes, per-server payload channels, and one shared SGLang router. For embodied SGLang tasks: channel-based session servers (``transport: channel``, no HTTP server) with an optional SGLang router.
 
 Enable and Launch
 -----------------
 
-Add ``session_server.enable: true`` to an asynchronous agentic config:
+The setup below applies to **agentic** tasks (embodied SGLang runs enable the session server automatically over ``transport: channel``). Add ``session_server.enable: true`` to an asynchronous agentic config:
 
 .. code-block:: yaml
 
    session_server:
      enable: true
 
-Startup config validation requires:
+Startup config validation for agentic tasks requires:
 
 .. list-table::
    :header-rows: 1
@@ -40,11 +40,13 @@ Startup config validation requires:
    * - Setting / Package
      - Requirement
    * - ``runner.async_mode`` & Actor
-     - ``True`` with a Megatron actor
+     - ``True`` with a Megatron or FSDP actor
+   * - ``session_server.transport``
+     - ``http`` (required for agentic tasks; embodied tasks require ``channel``)
+   * - ``rollout.router.enable``
+     - ``True`` (default for agentic tasks)
    * - ``rollout.sglang.backend_type``
      - ``server``
-   * - ``reward.reward_type``
-     - ``searchr1`` (Search-R1 agent)
    * - ``rollout.pause_mode``
      - ``retract`` or ``in_place`` (not ``drain``)
    * - ``cluster.auto_scheduler``
@@ -61,10 +63,19 @@ Start a 2-node Ray cluster (:doc:`multi_node`) and the retrieval server (:doc:`S
 
 .. code-block:: bash
 
-   bash examples/agent/searchr1/run_train.sh train_qwen2.5_async_session_server \
-     'data.train_data_paths=["./data/searchr1_train.jsonl"]' \
-     rollout.model.model_path=./models/Qwen2.5-3B-Instruct \
+   rlinf train searchr1/train_qwen2.5_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
      tools.search.server_addr=0.0.0.0:8000
+
+For a single-node 8-GPU run without multi-node Ray setup, use ``examples/agent/searchr1/config/train_qwen2.5_fsdp_async_session_server.yaml`` (FSDP2 actor on GPUs 0–3, 4 TP1 SGLang rollout instances on GPUs 4–7):
+
+.. code-block:: bash
+
+   rlinf train searchr1/train_qwen2.5_fsdp_async_session_server \
+     'data.train_data_paths=["./Search-R1-Data/train.jsonl"]' \
+     rollout.model.model_path=./Qwen2.5-3B-Instruct \
+     tools.search.server_addr=localhost:8000
 
 How It Works
 ------------
@@ -100,6 +111,51 @@ Weight sync and control calls still go straight from each rollout worker to its 
 .. note::
 
    **Failure semantics:** Only connection failures to the router are retried (before reaching an engine). An isolated payload write failure or timeout voids and drops that single group; a generate timeout, engine abort, or crashed payload channel stops the run.
+
+.. _session-server-images:
+
+Send Images from a Custom Agent
+-------------------------------
+
+With an FSDP or Megatron-Bridge Qwen3-VL / Qwen3.5-VL actor and an HTTP session server, call ``generate_multimodal`` from the first turn, even if it contains only text. Send only the new ``text`` and any new ``image_data`` each turn. The server retains previous images and replies. Leave ``session_server.verify_assembly=false``.
+
+For multi-turn training, we recommend SGLang 0.5.22 and passing the new text's ``input_ids`` on every turn. This lets the server reuse the exact token IDs the model sampled. Include one placeholder per image and leave expansion to the processor.
+
+Agents without a tokenizer can set ``rollout.detokenize=true`` and omit ``input_ids`` on every turn. The engine then tokenizes the accumulated text again, which can change earlier token IDs. Use the same mode throughout the session.
+
+This example sends a Base64-encoded image (``image_b64``) in ``run_session_trajectory``, then asks about the object's color. Render ``first_text`` with the chat template, including the question and ``<|vision_start|><|image_pad|><|vision_end|>``. Choose the follow-up text based on whether the first reply already ends with a stop token.
+
+.. code-block:: python
+
+   from rlinf.data.multimodal_episode import render_incremental_user_delta
+
+   async def ask(text, images=None):
+       return await self.session_proxy.generate_multimodal(
+           binding.group_id,
+           binding.session_id,
+           text=text,
+           input_ids=self.tokenizer.encode(text, add_special_tokens=False),
+           image_data=images,
+       )
+
+   first = await ask(first_text, [image_b64])
+   followup, after_eos = render_incremental_user_delta(
+       self.tokenizer, {"role": "user", "content": "What color is it?"}, {}
+   )
+   ended = first["output_ids"][-1:] == [self.tokenizer.eos_token_id]
+   reply = await ask(after_eos if ended else followup)
+   text = self.tokenizer.decode(reply["output_ids"], skip_special_tokens=True)
+   reward = float(text.strip() == answer.strip())
+   return None, {}, reward
+
+The runner closes the session and reports the reward. All turns form a single training sequence. If you need ``extra_fields_train``, replace the empty dictionary with a mapping such as ``{"extra_fields_train": {"idx_to_sub_traj": [0]}}``. Supply one value per field.
+
+.. dropdown:: Troubleshoot mismatched images or token IDs
+
+   - Send new images in the order of their markers in ``text``. Swapping two images' token counts can leave the total length unchanged.
+   - Use the same resize and normalization settings for rollout and training.
+   - SGLang 0.5.12.post1 can re-tokenize earlier replies even when you pass ``input_ids``. Compare individual token IDs because the total length may stay the same.
+   - If a reply contains an image or video placeholder ID from the model configuration, the session server drops that group so the actor cannot mistake a reply token for a visual feature.
 
 Choose a Routing Policy
 -----------------------
@@ -153,15 +209,19 @@ Reported every step under ``rollout/session_server/`` (counts/times are per-step
      - Groups voided by payload write failures (should stay 0).
    * - ``pending_payload_bytes``
      - In-flight payload bytes. If near ``max_pending_payload_bytes``, raise the budget or add ``num_servers`` / ``payload_shards``.
+   * - ``retained_history_bytes``, ``media_store_bytes``
+     - Stateless multimodal turn history and content-addressed ``/media/<sha256>`` image bytes retained for live sessions (both return to 0 once active groups close).
    * - ``payload_queued_groups``, ``payload_queued_bytes``
      - Queued payload data. ``payload_queued_groups`` should track ``rollout/buffer/size``; a growing gap indicates leaked payloads.
    * - ``chat_reasoning_responses``, ``chat_tool_call_responses``, ``chat_tool_call_parse_failed``
      - Chat completions responses with parsed reasoning, tool calls, or unparseable tool-call blocks.
 
-Verify Assembly
-~~~~~~~~~~~~~~~
+Configuration and Limits
+~~~~~~~~~~~~~~~~~~~~~~~~
 
-When onboarding a new token-ID agent, run a short check with ``session_server.verify_assembly=true``. The Actor compares every assembled group field by field (tokens, lengths, logprobs, rewards, extra fields, and sampling params) against the direct-channel path and fails on any mismatch. Turn it off for production runs because it reduces throughput.
+.. dropdown:: Verify Text-Only Trajectories
+
+   Use ``session_server.verify_assembly=true`` only for text agents that send token IDs through ``generate``. Before training, the actor compares the assembled fields against the direct channel path and reports any mismatch by field name. Run this check for a few steps during setup because it reduces throughput.
 
 .. dropdown:: Configuration reference (session_server & rollout.router)
 
@@ -175,11 +235,17 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Default
         - Description
       * - ``enable``
-        - ``False``
-        - Enable the session server data plane.
+        - ``False`` (agentic) / ``True`` (embodied SGLang)
+        - Enable the session server data plane (auto-enabled when omitted and required to stay ``True`` for embodied SGLang runs).
+      * - ``transport``
+        - ``http`` (agentic) / ``channel`` (embodied)
+        - Caller transport: ``http`` (required for agentic tasks and ``/v1/chat/completions``); ``channel`` (required for embodied tasks).
       * - ``num_servers``
-        - ``1``
-        - Number of session server workers, placed round-robin over rollout nodes.
+        - ``1`` (agentic) / ``null`` (embodied)
+        - Number of session servers placed round-robin over rollout nodes; ``null`` launches one server per rollout node.
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting session server placement.
       * - ``payload_shards``
         - ``1``
         - Payload channel processes per server; raise if payload writes become CPU-bound.
@@ -189,6 +255,12 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - ``generate_timeout_s``
         - ``600``
         - Per-request timeout including weight-sync pauses; exceeding fails the run.
+      * - ``max_concurrent_requests``
+        - ``null``
+        - Per-server cap on concurrent encoding and backend HTTP calls for embodied SGLang tasks (``>= 1``; ``null`` auto-derives a limit from the rollout worker count and data-parallel size, at least 2). Unused by agentic tasks, which bound concurrency via ``rollout_buffer.max_inflight_groups``.
+      * - ``http_max_retries`` / ``http_retry_backoff_s``
+        - ``0`` (train) / ``5`` (eval); ``1.0`` s
+        - Retry limit and backoff for embodied backend HTTP calls; RL training keeps ``http_max_retries: 0``.
       * - ``per_task.<task>.generate_timeout_s``
         - ``generate_timeout_s``
         - Per-task override for the generate timeout.
@@ -206,10 +278,19 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
         - Rollout server idle HTTP keep-alive in whole seconds (must exceed the router's 50 s pool timeout).
       * - ``verify_assembly``
         - ``False``
-        - Field-by-field assembly check against the direct-channel path (token-ID agents only).
+        - Field-by-field assembly check against the direct-channel path (text-only agents using ``generate``).
+      * - ``topk_log_probs``
+        - ``0``
+        - Per-token top-K candidate logprobs collected from the engine for agentic score centering (``0`` disables collection).
       * - ``chat_template_kwargs``
         - ``{}``
         - Fixed chat template kwargs for ``/v1/chat/completions`` (for example ``clear_thinking``).
+      * - ``use_media_urls``
+        - ``True``
+        - Serve historical multimodal turn images via content-addressed ``GET /media/<sha256>`` URLs (paired with ``rollout.sglang.mm_preprocess_cache_size_mb`` and ``trust_mm_content_hashes: True`` for O(1) cross-turn preprocess cache hits through the shared SGLang router).
+      * - ``max_media_store_bytes``
+        - 8 GiB
+        - Memory cap in bytes for cached ``/media/<sha256>`` image blobs (positive integer or ``null`` for unbounded). Requests that would exceed this cap return HTTP 503.
 
    ``rollout.router`` (separate from ``router_server_args`` in :doc:`SGLang Server & Routing <sglang_server>`):
 
@@ -220,14 +301,23 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Key
         - Default
         - Description
+      * - ``enable``
+        - ``True`` (agentic) / ``False`` (embodied)
+        - Launch the shared SGLang router (must stay ``True`` for agentic session server runs; embodied tasks require a router build with embodied routes when enabled).
+      * - ``type``
+        - ``sglang``
+        - Router backend type (must be ``sglang``).
+      * - ``node_group``
+        - ``null``
+        - Optional Ray node group name restricting router placement.
       * - ``policy``
-        - ``manual``
-        - ``manual`` or ``cache_aware``.
+        - ``manual`` (agentic) / ``round_robin`` (embodied)
+        - ``manual`` or ``cache_aware`` for agentic; ``round_robin``, ``random``, ``manual``, or ``cache_aware`` for embodied.
       * - ``assignment_mode``
         - ``min_load``
         - How ``manual`` picks an engine for a new group.
       * - ``request_timeout_secs``
-        - ``1800``
+        - ``1800`` (agentic) / ``600`` (embodied)
         - Router request timeout (must be ``>=`` every generate timeout).
       * - ``max_idle_secs``
         - ``600``
@@ -248,13 +338,15 @@ When onboarding a new token-ID agent, run a short check with ``session_server.ve
       * - Area
         - Limitation
       * - Runner & backend
-        - Requires the async runner, Megatron actor, SGLang server backend, and Search-R1 agent. To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+        - Agentic tasks require the async runner, Megatron or FSDP actor, and SGLang server backend (embodied SGLang tasks use ``transport: channel`` in synchronous RL and standalone evaluation). To wire another runner, see :ref:`Reusing the Data Plane in Other Runners <session-server-custom-runner>`.
+      * - Multimodal actor
+        - Built-in multimodal session server training supports FSDP actors and Megatron-Bridge Qwen3-VL / Qwen3.5-VL actors (set ``actor.optim.overlap_grad_reduce: False`` when vision modules are unfrozen); other Megatron models fail fast on multimodal payloads.
       * - Chat streaming
         - No token-by-token streaming: ``stream: true`` returns the full turn in one chunk followed by ``[DONE]``.
       * - Chat parameters
         - Does not support ``tool_choice: required``, named functions, or ``response_format``; ignores ``seed``.
       * - Assembly check
-        - ``session_server.verify_assembly`` supports token-ID agent loops only and rejects chat completions requests.
+        - ``session_server.verify_assembly`` supports only text agents using ``generate`` and rejects chat completions and multimodal requests.
       * - Extra fields & logging
         - Only ``extra_fields_train`` is accepted; ``agentloop.print_outputs`` prints only when ``verify_assembly`` is enabled.
       * - Fault tolerance

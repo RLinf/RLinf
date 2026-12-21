@@ -16,15 +16,18 @@ import os
 
 import numpy as np
 import torch
+from omegaconf import OmegaConf
 
 from rlinf.algorithms.diffusion.nft import (
     build_nft_schedule,
     compute_nft_loss,
     get_nft_tau,
+    init_nft_ema_state,
     nft_requires_ema,
     resample_nft_inputs,
     update_nft_ema,
 )
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.distributed import all_reduce_dict
@@ -34,12 +37,31 @@ from rlinf.utils.nested_dict_process import (
     split_dict_to_chunk,
 )
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
 
+def _should_apply_ref_mixed_precision(actor_cfg) -> bool:
+    """Return whether the unsharded NFT ref model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
+
+
 class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
     """Embodied FSDP policy worker for NFT with off-policy support."""
+
+    _nft_env_name: str | None = None
 
     # =======================================================================
     # Initialization & Rollout Model Management
@@ -56,7 +78,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         The parent implementation only moves FSDP model parameters and
         gradients to CPU.  However, ``rollout_model_state_dict`` is a full
         (un-sharded) copy of the model weights that stays on GPU if not
-        explicitly moved — consuming sizeof(bf16) x number of params of GPU memory
+        explicitly moved — including FP32 copies of mutable weights in GPU memory
         even during ``recv_rollout_trajectories`` when the model itself is
         offloaded.  By piggybacking on the parent's offload, the rollout
         state dict follows the same lifecycle: on CPU when the model is
@@ -96,14 +118,18 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
     def init_rollout_model(self) -> None:
         """Initialize rollout model state for off-policy support."""
         self.rollout_model_state_dict = {}
+        self._rollout_state_dtypes = {}
         self._cached_ref_model = None  # lazy-init, reused across iterations
         if nft_requires_ema(self.cfg.algorithm.get("nft_tau", 1.0)):
             src = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
-            for key, value in src.items():
-                if torch.is_tensor(value):
-                    self.rollout_model_state_dict[key] = value.clone()
-                else:
-                    self.rollout_model_state_dict[key] = value
+            self._rollout_state_dtypes = {
+                key: value.dtype for key, value in src.items() if torch.is_tensor(value)
+            }
+            self.rollout_model_state_dict = init_nft_ema_state(
+                src,
+                self.param_names_need_sync,
+                use_fp32=self.cfg.algorithm.get("nft_ema_fp32", False),
+            )
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         """Save actor training state and the replicated NFT EMA weights."""
@@ -157,11 +183,12 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             if torch.is_tensor(target) and (
                 not torch.is_tensor(value)
                 or value.shape != target.shape
-                or value.dtype != target.dtype
+                or value.dtype not in (target.dtype, self._rollout_state_dtypes[key])
             ):
                 raise ValueError(
                     f"NFT EMA checkpoint tensor '{key}' expected shape "
-                    f"{tuple(target.shape)} and dtype {target.dtype}, found "
+                    f"{tuple(target.shape)} and dtype {target.dtype} or "
+                    f"{self._rollout_state_dtypes[key]}, found "
                     f"shape {getattr(value, 'shape', None)} and dtype "
                     f"{getattr(value, 'dtype', None)}."
                 )
@@ -212,11 +239,16 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
         self.model.train()
         self._order_training_batch()
         assert len(self.rollout_batches) == 1, (
-            "NFT training expects every env to send the policy the same "
-            f"observation format, got {len(self.rollout_batches)} formats; set "
-            "env.train.policy_obs to match them."
+            "NFT training expects every env to share one observation format "
+            f"and model I/O pool, got {len(self.rollout_batches)} pools; align "
+            "observations with env.train.policy_obs and do not split training "
+            "envs across multiple actor.model.envs profiles."
         )
         self.rollout_batch = self.rollout_batches[0]
+        assert len(self._pool_env_names) == 1, (
+            f"Expected 1 pool env name for NFT training, got {len(self._pool_env_names)}."
+        )
+        self._nft_env_name = self._pool_env_names[0]
         with torch.no_grad():
             self._precompute_nft_training_inputs()
 
@@ -301,12 +333,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 self.torch_platform.empty_cache()
 
                 grad_norm, lr_list = self.optimizer_step()
-                data = {
-                    "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
-                }
-                if len(lr_list) > 1:
-                    data["critic/lr"] = lr_list[1]
+                data = self.build_optimizer_step_metrics(grad_norm, lr_list)
                 append_to_dict(metrics, data)
         # put LR scheduler step here
         self.lr_scheduler.step()
@@ -374,8 +401,10 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                 # Compiling the reference model adds repeated compilation and cache overhead.
                 if hasattr(ref_config, "compile_transformer_forward"):
                     ref_config.compile_transformer_forward = False
-                ref_model.eval()
+                if _should_apply_ref_mixed_precision(self.cfg.actor):
+                    fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
                 ref_model.requires_grad_(False)
+                ref_model.eval()
                 prepare_reference = getattr(
                     ref_model, "prepare_nft_reference_model", None
                 )
@@ -389,6 +418,9 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             ref_model.to(self.device)
             cleanup_rollout_model = True
 
+        env_kwargs = (
+            {"env_name": self._nft_env_name} if self._nft_env_name is not None else {}
+        )
         with torch.no_grad():
             for start in range(0, xcur.shape[0], micro_bs):
                 end = min(start + micro_bs, xcur.shape[0])
@@ -404,6 +436,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
                         "timesteps": t[start:end].to(device=self.device),
                     },
                     compute_values=False,
+                    **env_kwargs,
                 )
                 v_old_buffer.append(out["v_theta"].detach().cpu())
 
@@ -432,12 +465,16 @@ class EmbodiedNFTFSDPPolicy(EmbodiedFSDPActor):
             x_t.dtype,
             num_steps=self.model.config.num_steps,
         )
+        env_kwargs = (
+            {"env_name": self._nft_env_name} if self._nft_env_name is not None else {}
+        )
         with self.amp_context:
             output = self.model(
                 forward_type=ForwardType.NFT,
                 forward_inputs=forward_inputs,
                 nft_inputs={"x_t": x_t, "timesteps": timesteps},
                 compute_values=False,
+                **env_kwargs,
             )
         loss, metrics = compute_nft_loss(
             output["v_theta"],

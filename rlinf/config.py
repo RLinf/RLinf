@@ -17,22 +17,24 @@ import importlib.util
 import logging
 import math
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
-from omegaconf import OmegaConf, open_dict
+from omegaconf import ListConfig, OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
 from rlinf.envs import SupportedEnvType
-from rlinf.envs.layout import EnvLayout, EnvSpec
-from rlinf.scheduler.cluster import Cluster
+from rlinf.envs.layout import EnvLayout, EnvSpec, resolve_env_worker_interpreter
+from rlinf.scheduler.cluster import Cluster, load_user_extension_module
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
 from rlinf.utils.placement import (
+    EmbodiedComponentPlacement,
     HybridComponentPlacement,
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -119,6 +121,7 @@ SupportedModel.DEXBOTIC_DM0 = SupportedModel.register("dexbotic_dm0", force=True
 SupportedModel.DREAMZERO = SupportedModel.register("dreamzero", force=True)
 SupportedModel.FASTWAM = SupportedModel.register("fastwam", force=True)
 SupportedModel.COSMOS3 = SupportedModel.register("cosmos3", force=True)
+SupportedModel.OPENWAM = SupportedModel.register("openwam", force=True)
 SupportedModel.CNN_POLICY = SupportedModel.register("cnn_policy", force=True)
 SupportedModel.FLOW_POLICY = SupportedModel.register("flow_policy", force=True)
 SupportedModel.CMA_POLICY = SupportedModel.register("cma", force=True)
@@ -180,6 +183,7 @@ EMBODIED_MODEL = set(
         SupportedModel.DREAMZERO,
         SupportedModel.FASTWAM,
         SupportedModel.COSMOS3,
+        SupportedModel.OPENWAM,
         SupportedModel.CNN_POLICY,
         SupportedModel.FLOW_POLICY,
         SupportedModel.CMA_POLICY,
@@ -214,6 +218,7 @@ SUPPORTED_TASK_TYPE = [
     "offline",
 ]
 SUPPORTED_TRAINING_BACKENDS = ["megatron", "fsdp"]
+
 __all__ = ["build_config"]
 
 
@@ -362,13 +367,35 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"rollout.sglang.backend_type must be 'engine' or 'server', "
             f"but got {backend_type!r}."
         )
-        # Only SGLangWorker (serving_mode unset) reads backend_type; the
-        # embodied / worker_http workers would silently ignore 'server'.
+        # For LLM rollout, only SGLangWorker (serving_mode unset) supports
+        # backend_type='server'; serving_mode='worker_http' runs in-process.
         assert not (serving_mode is not None and backend_type == "server"), (
             f"rollout.sglang.serving_mode={serving_mode!r} does not support "
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        raw_env = cfg.get("env", None)
+        if raw_env is not None:
+            if not isinstance(raw_env, (dict, DictConfig)):
+                raise ValueError(
+                    f"rollout.sglang.env must be a mapping, found {raw_env!r}."
+                )
+            for key, value in raw_env.items():
+                if not isinstance(key, str) or not key:
+                    raise ValueError(
+                        "rollout.sglang.env keys must be non-empty strings, "
+                        f"found {key!r}."
+                    )
+                if not isinstance(value, str):
+                    raise ValueError(
+                        f"rollout.sglang.env[{key!r}] must be a string, "
+                        f"found {value!r}."
+                    )
+            if len(raw_env) > 0 and backend_type != "server":
+                raise ValueError(
+                    "rollout.sglang.env is only supported with "
+                    f"rollout.sglang.backend_type='server', found {backend_type!r}."
+                )
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -446,7 +473,9 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                         "actor.model.load_mtp=True requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
+                    mamba_strategy = cfg.sglang.get(
+                        "mamba_scheduler_strategy"
+                    ) or cfg.sglang.get("mamba_radix_cache_strategy")
                     if mamba_strategy is None:
                         mamba_strategy = "no_buffer"
                     defaults = {
@@ -640,11 +669,111 @@ def validate_fp32_master_adamw_config(
     """Validate the FSDP backend supported by FP32 master AdamW."""
     strategy = str(strategy).lower()
     sharding_strategy = str(sharding_strategy).lower()
-    if strategy != "fsdp" or sharding_strategy != "no_shard":
+    if (strategy, sharding_strategy) not in (
+        ("fsdp", "no_shard"),
+        ("fsdp2", "full_shard"),
+    ):
         raise ValueError(
-            "use_fp32_master_params requires FSDP1 "
-            "with fsdp_config.strategy=fsdp and sharding_strategy=no_shard."
+            "use_fp32_master_params requires FSDP1 no_shard or FSDP2 full_shard; "
+            f"got strategy={strategy}, sharding_strategy={sharding_strategy}."
         )
+
+
+def validate_streamed_adamw_config(
+    *,
+    optimizer: str = "adamw",
+    strategy: str,
+    use_orig_params: bool = False,
+    use_fp32_master_params: bool = False,
+    grad_scaler_enabled: bool = False,
+    chunk_bytes: Any = None,
+) -> None:
+    """Validate FSDP and optimizer settings supported by ``StreamedAdamW``."""
+    if str(optimizer).lower() == "muon":
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with optim.optimizer='muon'."
+        )
+    if str(strategy).lower() == "fsdp" and not use_orig_params:
+        raise ValueError(
+            "optim.streamed_adamw=True with fsdp_config.strategy=fsdp "
+            "requires fsdp_config.use_orig_params=True (or strategy=fsdp2)."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "optim.use_fp32_master_params=True because StreamedAdamW "
+            "already maintains host-resident FP32 master weights."
+        )
+    if grad_scaler_enabled:
+        raise ValueError(
+            "optim.streamed_adamw=True cannot be combined with "
+            "fsdp_config.grad_scaler.enabled=True."
+        )
+    if chunk_bytes is not None and (
+        isinstance(chunk_bytes, bool) or int(chunk_bytes) <= 0
+    ):
+        raise ValueError(
+            f"optim.streamed_adamw_chunk_bytes must be positive, got {chunk_bytes}."
+        )
+
+
+def validate_muon_config(
+    *,
+    strategy: str,
+    use_fp32_master_params: bool = False,
+    cpu_offload: bool = False,
+    exclude_patterns: Any = None,
+) -> None:
+    """Validate FSDP settings supported by the hybrid Muon optimizer."""
+    strategy = str(strategy).lower()
+    if strategy != "fsdp2":
+        raise ValueError(
+            "optim.optimizer='muon' requires fsdp_config.strategy='fsdp2', "
+            f"got {strategy!r}."
+        )
+    if use_fp32_master_params:
+        raise ValueError(
+            "optim.optimizer='muon' does not support use_fp32_master_params=true."
+        )
+    if cpu_offload:
+        raise ValueError(
+            "optim.optimizer='muon' does not support fsdp_config.cpu_offload=true."
+        )
+    if exclude_patterns is not None:
+        if isinstance(exclude_patterns, (str, bytes)) or not isinstance(
+            exclude_patterns, Sequence
+        ):
+            raise ValueError(
+                "optim.muon_exclude_patterns must be a sequence of strings, "
+                f"got {type(exclude_patterns).__name__} {exclude_patterns!r}."
+            )
+        if not all(isinstance(pattern, str) for pattern in exclude_patterns):
+            raise ValueError(
+                "optim.muon_exclude_patterns entries must be strings, "
+                f"got {list(exclude_patterns)!r}."
+            )
+
+
+def validate_gradient_checkpointing_ratio(raw_ratio: Any) -> float:
+    """Validate and normalize ``fsdp_config.gradient_checkpointing_ratio``.
+
+    ``None`` defaults to ``1.0`` (full checkpointing). Non-null values must be
+    finite numbers in ``(0.0, 1.0]``.
+    """
+    if raw_ratio is None:
+        return 1.0
+    if isinstance(raw_ratio, bool) or not isinstance(raw_ratio, (int, float)):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be a float in "
+            f"(0.0, 1.0], got {raw_ratio!r}."
+        )
+    ratio = float(raw_ratio)
+    if not math.isfinite(ratio) or not (0.0 < ratio <= 1.0):
+        raise ValueError(
+            "fsdp_config.gradient_checkpointing_ratio must be in (0.0, 1.0], "
+            f"got {raw_ratio!r}."
+        )
+    return ratio
 
 
 def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
@@ -753,6 +882,18 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
         cfg.fsdp_config.enable_gradient_accumulation = cfg.fsdp_config.get(
             "enable_gradient_accumulation", False
         )
+        ckpt_ratio = validate_gradient_checkpointing_ratio(
+            cfg.fsdp_config.get("gradient_checkpointing_ratio", 1.0)
+        )
+        if ckpt_ratio < 1.0 and not bool(
+            cfg.fsdp_config.get("gradient_checkpointing", False)
+        ):
+            logging.warning(
+                "fsdp_config.gradient_checkpointing_ratio=%s has no effect when "
+                "fsdp_config.gradient_checkpointing is False.",
+                ckpt_ratio,
+            )
+        cfg.fsdp_config.gradient_checkpointing_ratio = ckpt_ratio
 
         assert cfg.fsdp_config.backward_prefetch in [
             None,
@@ -789,7 +930,38 @@ def validate_fsdp_cfg(cfg: DictConfig) -> DictConfig:
                     "for its FP32 modules."
                 )
 
-        if cfg.get("optim", {}).get("use_fp32_master_params", False):
+        optim_cfg = cfg.get("optim", None) or {}
+        raw_optimizer = optim_cfg.get("optimizer", None)
+        optimizer_name = (
+            "adamw" if raw_optimizer is None else str(raw_optimizer).lower()
+        )
+        if optimizer_name not in ("adam", "adamw", "muon"):
+            raise ValueError(
+                f"Unsupported optim.optimizer {raw_optimizer!r}; "
+                "expected 'adam', 'adamw', or 'muon'."
+            )
+        if optim_cfg.get("streamed_adamw", False):
+            grad_scaler_cfg = cfg.fsdp_config.get("grad_scaler", None) or {}
+            validate_streamed_adamw_config(
+                optimizer=optimizer_name,
+                strategy=cfg.fsdp_config.strategy,
+                use_orig_params=bool(cfg.fsdp_config.use_orig_params),
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                grad_scaler_enabled=bool(grad_scaler_cfg.get("enabled", False)),
+                chunk_bytes=optim_cfg.get("streamed_adamw_chunk_bytes", None),
+            )
+        if optimizer_name == "muon":
+            validate_muon_config(
+                strategy=cfg.fsdp_config.strategy,
+                use_fp32_master_params=bool(
+                    optim_cfg.get("use_fp32_master_params", False)
+                ),
+                cpu_offload=bool(cfg.fsdp_config.cpu_offload),
+                exclude_patterns=optim_cfg.get("muon_exclude_patterns", None),
+            )
+        elif optim_cfg.get("use_fp32_master_params", False):
             validate_fp32_master_adamw_config(
                 strategy=cfg.fsdp_config.strategy,
                 sharding_strategy=cfg.fsdp_config.sharding_strategy,
@@ -1299,6 +1471,43 @@ def validate_weight_sync_overlap_cfg(cfg):
     )
 
 
+def validate_openwam_eval_cfg(cfg: DictConfig) -> None:
+    """Validate chunk lengths and every LIBERO evaluation configuration."""
+    model_cfg = cfg.rollout.model
+    horizon = OmegaConf.select(model_cfg, "openwam.inference_horizon", default=None)
+    chunk = (
+        int(horizon)
+        if horizon is not None
+        else int(OmegaConf.select(model_cfg, "num_frames", default=49)) - 1
+    )
+    num_action_chunks = int(model_cfg.num_action_chunks)
+    if chunk <= 0 or num_action_chunks <= 0:
+        raise ValueError(
+            "OpenWAM requires a positive generated chunk length and "
+            f"num_action_chunks; got chunk={chunk}, num_action_chunks={num_action_chunks}."
+        )
+    if num_action_chunks != chunk:
+        raise ValueError(
+            "OpenWAM executes one generated chunk per step: set "
+            f"rollout.model.num_action_chunks={chunk} to match "
+            "rollout.model.openwam.inference_horizon (or num_frames - 1 when the "
+            f"horizon is null); got num_action_chunks={num_action_chunks}."
+        )
+    for path, env_cfg in EnvLayout.env_cfgs(
+        cfg.env.get("eval", None), "env.eval"
+    ).items():
+        if env_cfg.env_type != "libero":
+            raise ValueError(
+                f"OpenWAM evaluation supports LIBERO; got {path}.env_type={env_cfg.env_type!r}."
+            )
+        max_steps = env_cfg.get("max_steps_per_rollout_epoch", None)
+        if max_steps is not None and int(max_steps) % num_action_chunks != 0:
+            raise ValueError(
+                f"{path}.max_steps_per_rollout_epoch must be a multiple of "
+                f"rollout.model.num_action_chunks ({num_action_chunks}); got {max_steps}."
+            )
+
+
 def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
     """Require per-step observations when online LeRobot collection is enabled.
 
@@ -1326,10 +1535,15 @@ def validate_online_lerobot_env_cfg(cfg: DictConfig) -> None:
         SupportedEnvType.LIBERO: False,
         SupportedEnvType.BEHAVIOR: False,
     }
+    from rlinf.envs import EnvRegistry
+
     train_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("train", None), "env.train")
+    env_dir = cfg.env.train.get("dir", None) or cfg.env.get("dir", None) or ".rlinf"
     for path, train_env in train_env_cfgs.items():
-        env_type = SupportedEnvType(train_env.env_type)
-        if env_type not in skip_intermediate_renders_default:
+        env_type = EnvRegistry.resolve_supported_env_type(
+            train_env.env_type, env_dir=train_env.get("dir", None) or env_dir
+        )
+        if env_type is None or env_type not in skip_intermediate_renders_default:
             continue
         skip_intermediate_renders = bool(
             train_env.get(
@@ -1365,6 +1579,76 @@ def resolve_env_mode_cfg(mode_cfg: DictConfig, path: str, env_world_size: int) -
             "smoothed actions bypass the policy and cannot share a rollout "
             "batch with the policy actions of other envs."
         )
+
+
+def validate_model_envs(cfg: DictConfig, model_cfg: DictConfig) -> None:
+    """Validate per-env model I/O entries under ``model.envs``.
+
+    Each entry under ``model.envs.<name>`` configures how one shared policy
+    handles observations and actions for the heterogeneous env ``<name>``.
+    Model-specific fields inside each entry are checked by the model's
+    registered ``validate_env_cfg`` hook.
+    """
+    model_envs = model_cfg.get("envs", None)
+    if model_envs is None:
+        return
+    assert isinstance(model_envs, DictConfig) and len(model_envs) > 0, (
+        f"model.envs must map env names to per-env model configs, got {model_envs!r}."
+    )
+    only_eval = bool(
+        OmegaConf.select(cfg, "runner.only_eval", default=False)
+        or OmegaConf.select(cfg, "runner.task_type", default=None) == "embodied_eval"
+    )
+    active_modes = ("eval",) if only_eval else ("train", "eval")
+    env_names: list[str] = []
+    for mode in active_modes:
+        mode_cfg = OmegaConf.select(cfg, f"env.{mode}", default=None)
+        if mode_cfg is not None and EnvLayout.is_heterogeneous(mode_cfg):
+            for name in mode_cfg[EnvLayout.ENVS_KEY]:
+                name_str = str(name)
+                if name_str not in env_names:
+                    env_names.append(name_str)
+    if only_eval:
+        assert env_names, (
+            "model.envs requires heterogeneous env configs under env.eval.envs."
+        )
+    else:
+        assert env_names, (
+            "model.envs requires heterogeneous env configs under env.train.envs or "
+            "env.eval.envs."
+        )
+
+    from rlinf.models import validate_model_env_cfg
+
+    for name, env_model_cfg in model_envs.items():
+        name_str = str(name)
+        assert name_str in env_names, (
+            f"model.envs.{name_str} must name an env under "
+            f"{' or '.join(f'env.{mode}.envs' for mode in active_modes)} "
+            f"({env_names}), got {name_str!r}."
+        )
+        assert isinstance(env_model_cfg, DictConfig), (
+            f"model.envs.{name_str} must be a mapping, got {env_model_cfg!r}."
+        )
+        validate_model_env_cfg(model_cfg, name_str, env_model_cfg)
+
+    if (
+        not only_eval
+        and OmegaConf.select(cfg, "algorithm.loss_type", default=None) == "embodied_nft"
+    ):
+        train_cfg = OmegaConf.select(cfg, "env.train", default=None)
+        if train_cfg is not None and EnvLayout.is_heterogeneous(train_cfg):
+            model_env_names = {str(name) for name in model_envs}
+            pool_profiles = {
+                str(name) if str(name) in model_env_names else None
+                for name in train_cfg[EnvLayout.ENVS_KEY]
+            }
+            assert len(pool_profiles) == 1, (
+                "NFT training requires every training env to share one model "
+                "I/O pool, so heterogeneous NFT cannot split training envs "
+                f"across model.envs profiles; got {sorted(model_env_names)} "
+                f"for env.train.envs {list(train_cfg[EnvLayout.ENVS_KEY])}."
+            )
 
 
 def validate_env_policy_fields(cfg: DictConfig, model_cfg: DictConfig) -> None:
@@ -1536,6 +1820,15 @@ def validate_eval_env_cfg(
 
 def validate_refl_cfg(cfg: DictConfig) -> None:
     """Validate ReFL sampling and the sample budget of each runner step."""
+    rollout_backend = (
+        OmegaConf.select(cfg, "rollout.rollout_backend", default="huggingface")
+        or "huggingface"
+    )
+    if rollout_backend != "huggingface":
+        raise ValueError(
+            "ReFL requires rollout.rollout_backend='huggingface', "
+            f"got {rollout_backend!r}."
+        )
     if cfg.env.get("train") is not None:
         raise ValueError("ReFL reads actor.refl_data; expected env.train=null.")
     if cfg.actor.refl_data.type != "visual.prompt_dataset":
@@ -1559,17 +1852,207 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
+_ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
+
+
+def _parse_rollout_match_actor_precision(cfg: DictConfig) -> bool:
+    rollout_cfg = cfg.get("rollout") or {}
+    match_actor_precision = rollout_cfg.get("match_actor_precision", False)
+    if not isinstance(match_actor_precision, bool):
+        raise ValueError(
+            "Expected a boolean for rollout.match_actor_precision, "
+            f"got {match_actor_precision!r}."
+        )
+    return match_actor_precision
+
+
+def _validate_rollout_precision_cfg(
+    cfg: DictConfig, model_type: Optional[SupportedModel | str], only_eval: bool
+) -> None:
+    if not _parse_rollout_match_actor_precision(cfg):
+        return
+    rollout_cfg = cfg.get("rollout") or {}
+
+    if only_eval:
+        raise ValueError(
+            "rollout.match_actor_precision=True is not supported when only_eval=True "
+            "or task_type='embodied_eval'."
+        )
+    if model_type not in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS:
+        supported = ", ".join(m.value for m in _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS)
+        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
+        raise ValueError(
+            f"rollout.match_actor_precision=True currently only supports {supported}, "
+            f"got model_type={got!r}."
+        )
+    if rollout_cfg.get("rollout_backend", "huggingface") != "huggingface":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "rollout.rollout_backend='huggingface'."
+        )
+    actor_cfg = cfg.get("actor")
+    if actor_cfg is None or actor_cfg.get("training_backend") != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True requires actor.training_backend='fsdp'."
+        )
+
+    from rlinf.hybrid_engines.fsdp.mixed_precision import (
+        has_root_forward_input_cast,
+        normalize_fsdp_strategy,
+    )
+
+    fsdp_cfg = actor_cfg.get("fsdp_config") or {}
+    strategy = normalize_fsdp_strategy(fsdp_cfg)
+    if strategy != "fsdp":
+        raise ValueError(
+            "rollout.match_actor_precision=True currently only supports "
+            f"actor.fsdp_config.strategy='fsdp', got {strategy!r}."
+        )
+    if OmegaConf.select(cfg, "actor.fsdp_config.amp_autocast.enabled", default=False):
+        raise ValueError(
+            "rollout.match_actor_precision=True requires "
+            "actor.fsdp_config.amp_autocast.enabled=False."
+        )
+    if has_root_forward_input_cast(fsdp_cfg.get("mixed_precision")):
+        raise ValueError(
+            "rollout.match_actor_precision=True with a root mixed_precision.param_dtype "
+            "requires actor.fsdp_config.mixed_precision.cast_root_forward_inputs=False "
+            "and cast_forward_inputs=False."
+        )
+
+    weight_syncer_cfg = cfg.get("weight_syncer") or {}
+    if weight_syncer_cfg.get("type", "bucket") == "bucket":
+        from rlinf.utils.utils import normalize_dtype
+
+        bucket_dtype = OmegaConf.select(
+            cfg, "weight_syncer.bucket.bucket_dtype", default=None
+        )
+        try:
+            resolved_bucket_dtype = normalize_dtype(bucket_dtype)
+        except TypeError as exc:
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            ) from exc
+        if resolved_bucket_dtype not in (None, torch.float32):
+            raise ValueError(
+                "rollout.match_actor_precision=True with bucket weight sync requires "
+                "weight_syncer.bucket.bucket_dtype to be null or fp32, "
+                f"got {bucket_dtype!r}."
+            )
+
+    actor_model_cfg = actor_cfg.model
+    rollout_model_cfg = rollout_cfg.get("model") or {}
+    actor_precision = torch_dtype_from_precision(actor_model_cfg.get("precision", None))
+    if "precision" in rollout_model_cfg:
+        rollout_precision = torch_dtype_from_precision(
+            rollout_model_cfg.get("precision")
+        )
+        if rollout_precision != actor_precision:
+            raise ValueError(
+                "rollout.match_actor_precision=True requires rollout.model.precision "
+                f"({rollout_model_cfg.get('precision')!r}) to match "
+                f"actor.model.precision ({actor_model_cfg.get('precision')!r})."
+            )
+    if model_type == SupportedModel.OPENPI:
+        rollout_openpi_cfg = rollout_model_cfg.get("openpi") or {}
+        if "embed_dtype" in rollout_openpi_cfg:
+            from rlinf.models.embodiment.openpi import resolve_openpi_embed_dtype
+
+            rollout_embed = rollout_openpi_cfg.get("embed_dtype")
+            actor_embed = OmegaConf.select(
+                cfg, "actor.model.openpi.embed_dtype", default=None
+            )
+            actor_embed_dtype = resolve_openpi_embed_dtype(actor_embed, actor_precision)
+            rollout_embed_dtype = resolve_openpi_embed_dtype(
+                rollout_embed, actor_precision
+            )
+            if rollout_embed_dtype != actor_embed_dtype:
+                raise ValueError(
+                    "rollout.match_actor_precision=True requires "
+                    f"rollout.model.openpi.embed_dtype ({rollout_embed!r}) to match "
+                    f"actor effective embed_dtype ({actor_embed_dtype})."
+                )
+
+
+def validate_embodied_sglang_weight_sync_cfg(cfg: DictConfig) -> None:
+    """Validate incremental updates to resident, unsharded serving parameters."""
+    syncer = cfg.get("weight_syncer")
+    if syncer is None:
+        return
+    if syncer.get("type") != "patch":
+        raise ValueError("Embodied SGLang weight_syncer must have type='patch'")
+    patch = syncer.get("patch") or {}
+    init = patch.get("init_sync") or {}
+    if not init.get("enabled", False) or init.get("prefixes") is not None:
+        raise ValueError(
+            "SGLang patch sync requires init_sync.enabled=true and prefixes=null "
+            "to establish the complete serving weight baseline"
+        )
+    server = cfg.rollout.sglang.get("server") or {}
+    if server.get("quantization") is not None:
+        raise ValueError("SGLang patch sync requires unquantized serving weights")
+    tp_size = server.get("tp_size")
+    if tp_size is not None and int(tp_size) != 1:
+        raise ValueError(
+            "SGLang patch sync requires tp_size=1; omit weight_syncer to use "
+            "full weight synchronization with tensor parallelism"
+        )
+    if server.get("dit_cpu_offload", False) or server.get(
+        "dit_layerwise_offload", False
+    ):
+        raise ValueError("SGLang patch sync requires resident serving weights")
+
+
 def validate_embodied_cfg(cfg):
+    with open_dict(cfg.rollout):
+        cfg.rollout.rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
+    if cfg.rollout.rollout_backend == "sglang":
+        if cfg.rollout.get("sglang") is None:
+            raise ValueError(
+                "Embodied SGLang requires a rollout.sglang configuration block, "
+                "got rollout.sglang=None."
+            )
+        with open_dict(cfg.rollout.sglang):
+            cfg.rollout.sglang.backend_type = cfg.rollout.sglang.get(
+                "backend_type", "server"
+            )
+        if cfg.rollout.sglang.backend_type != "server":
+            raise ValueError(
+                "Embodied SGLang requires backend_type='server', got "
+                f"{cfg.rollout.sglang.backend_type!r}"
+            )
+        with open_dict(cfg):
+            if cfg.get("session_server", None) is None:
+                cfg.session_server = {"enable": True}
+            elif cfg.session_server.get("enable", None) is None:
+                cfg.session_server.enable = True
+        if not bool(cfg.session_server.enable):
+            raise ValueError(
+                "Embodied SGLang requires session_server.enable=true, got "
+                f"{cfg.session_server.enable!r}."
+            )
+    validate_session_server_cfg(cfg)
     only_eval = (
         cfg.runner.get("only_eval", False)
         or cfg.runner.get("task_type") == "embodied_eval"
     )
+    if cfg.rollout.rollout_backend == "sglang" and not only_eval:
+        validate_embodied_sglang_weight_sync_cfg(cfg)
     if only_eval:
         validate_only_eval_rollout_model(cfg.rollout.model)
     else:
+        assert OmegaConf.select(cfg, "rollout.model.envs", default=None) is None, (
+            "Set per-env model profiles under actor.model.envs during training; "
+            "rollout.model.envs is only read when runner.only_eval=True or "
+            "runner.task_type='embodied_eval'."
+        )
         _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
     model_cfg = cfg.rollout.model if only_eval else cfg.actor.model
     algorithm_cfg = cfg.get("algorithm", {}) or {}
+    if not only_eval and cfg.get("algorithm", None) is not None:
+        _validate_ppo_clip_cfg(cfg.algorithm)
     if not only_eval and algorithm_cfg.get("loss_type") == "embodied_refl":
         validate_refl_cfg(cfg)
     model_type = SupportedModel(model_cfg.model_type)
@@ -1578,7 +2061,18 @@ def validate_embodied_cfg(cfg):
         f"Supported embodied models: {sorted([x.value for x in EMBODIED_MODEL])}; "
         f"supported diffusion models: {sorted([x.value for x in DIFFUSION_MODELS])}."
     )
+    if model_type == SupportedModel.OPENWAM:
+        if not only_eval:
+            raise ValueError(
+                "OpenWAM supports supervised fine-tuning (runner.task_type=sft) and "
+                "evaluation (runner.task_type=embodied_eval or runner.only_eval=True) "
+                "only; RL training with the OpenWAM policy is not implemented."
+            )
+        validate_openwam_eval_cfg(cfg)
+
+    _validate_rollout_precision_cfg(cfg, model_type, only_eval)
     validate_env_policy_fields(cfg, model_cfg)
+    validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
         assert adapter.get("path"), (
             f"Expected merged_loras[{index}] of the model config to set path, "
@@ -1638,6 +2132,10 @@ def validate_embodied_cfg(cfg):
             _validate_psi0_train_cfg(cfg, model_cfg, only_eval)
 
     if model_type == SupportedModel.LINGBOTVLAV2:
+        if model_cfg.get("is_sft", False) or cfg.rollout.model.get("is_sft", False):
+            raise ValueError(
+                "Expected is_sft=false for LingBot-VLA V2 PPO and evaluation."
+            )
         # V2 always computes in bf16; only the FSDP actor stores fp32 weights,
         # because the rollout has no FSDP cast to bring them back to bf16.
         rollout_precision = cfg.rollout.model.get("precision", model_cfg.precision)
@@ -1676,6 +2174,97 @@ def validate_embodied_cfg(cfg):
                 "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
             )
 
+    if not only_eval:
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
+            raise ValueError(
+                f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
+            )
+        kl_stop = raw_kl_stop or {}
+        unknown_keys = sorted(
+            set(kl_stop.keys()) - {"enabled", "target_kl", "cache_prefix"}
+        )
+        if unknown_keys:
+            raise ValueError(
+                "Unexpected keys in algorithm.kl_stop: "
+                f"{unknown_keys}; expected only "
+                "['cache_prefix', 'enabled', 'target_kl']."
+            )
+        kl_stop_enabled = kl_stop.get("enabled", False)
+        if not isinstance(kl_stop_enabled, bool):
+            raise ValueError(
+                f"Expected boolean algorithm.kl_stop.enabled, got {kl_stop_enabled!r}."
+            )
+        if kl_stop_enabled:
+            cache_prefix = kl_stop.get("cache_prefix", False)
+            if not isinstance(cache_prefix, bool):
+                raise ValueError(
+                    "Expected boolean algorithm.kl_stop.cache_prefix, "
+                    f"got {cache_prefix!r}."
+                )
+            target_kl = kl_stop.get("target_kl")
+            if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
+                raise ValueError(
+                    "Expected a finite positive algorithm.kl_stop.target_kl, "
+                    f"got {target_kl!r}."
+                )
+            raw_algorithm_envs = algorithm_cfg.get("envs")
+            if raw_algorithm_envs is not None and not isinstance(
+                raw_algorithm_envs, Mapping
+            ):
+                raise ValueError(
+                    f"Expected mapping for algorithm.envs, got {raw_algorithm_envs!r}."
+                )
+            env_algo_cfgs = [algorithm_cfg]
+            for env_name, env_overrides in (raw_algorithm_envs or {}).items():
+                if not isinstance(env_overrides, Mapping):
+                    raise ValueError(
+                        f"Expected mapping for algorithm.envs.{env_name}, "
+                        f"got {env_overrides!r}."
+                    )
+                env_algo_cfgs.append(env_overrides)
+            openpi_cfg = model_cfg.get("openpi")
+            has_openpi_cfg = isinstance(openpi_cfg, Mapping)
+            noise_level = openpi_cfg.get("noise_level", 0) if has_openpi_cfg else None
+            update_epoch = algorithm_cfg.get("update_epoch", 1)
+            task = openpi_cfg.get("task") if has_openpi_cfg else None
+            algo_modes_valid = all(
+                env_cfg.get("loss_type", algorithm_cfg.get("loss_type"))
+                in ("actor", "actor_critic")
+                and env_cfg.get("logprob_type", algorithm_cfg.get("logprob_type"))
+                == "chunk_level"
+                and env_cfg.get("reward_type", algorithm_cfg.get("reward_type"))
+                == "chunk_level"
+                for env_cfg in env_algo_cfgs
+            )
+            if not (
+                model_type == SupportedModel.OPENPI
+                and has_openpi_cfg
+                and isinstance(task, str)
+                and task.lower() == "rl"
+                and not openpi_cfg.get("is_nft", False)
+                and openpi_cfg.get("noise_method") == "flow_sde"
+                and type(noise_level) in (int, float)
+                and 0 < noise_level < float("inf")
+                and not openpi_cfg.get("joint_logprob", False)
+                and algo_modes_valid
+                and type(update_epoch) is int
+                and update_epoch >= 1
+                and not cfg.runner.get("use_training_pipeline", False)
+                and cfg.actor.training_backend == "fsdp"
+            ):
+                raise ValueError(
+                    "algorithm.kl_stop requires synchronous FSDP OpenPI "
+                    "PPO or GRPO (is_nft=False) with chunk-level rewards and "
+                    "logprobs, at least one update epoch, and single-step "
+                    "flow_sde with positive noise."
+                )
+            if cache_prefix and not openpi_cfg.get("train_expert_only", False):
+                raise ValueError(
+                    "algorithm.kl_stop.cache_prefix requires "
+                    "actor.model.openpi.train_expert_only=True."
+                )
+
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
         # the OpenVLA family and LingBot-VLA V2. OpenPI already returns the
@@ -1699,16 +2288,65 @@ def validate_embodied_cfg(cfg):
             raise ValueError(
                 f"Expected bool for rollout.{bootstrap_flag}, got {flag_value!r}."
             )
+    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     if (
         cfg.rollout.get("batch_bootstrap_inference", False)
         or cfg.rollout.get("value_only_bootstrap", False)
-    ) and cfg.rollout.get("rollout_backend", "huggingface") != "huggingface":
+    ) and rollout_backend != "huggingface":
         raise ValueError(
             "rollout.batch_bootstrap_inference and rollout.value_only_bootstrap "
             "require rollout.rollout_backend='huggingface'."
         )
+    if rollout_backend == "phyai":
+        phyai_cfg = cfg.rollout.get("phyai", {})
+        serving_mode = phyai_cfg.get("serving_mode", "engine")
+        assert serving_mode in {"engine", "gateway"}, (
+            "Expected rollout.phyai.serving_mode in "
+            "('engine', 'gateway'), "
+            f"got {serving_mode!r}."
+        )
+        model_name = phyai_cfg.get("model_name", "pi05")
+        assert isinstance(model_name, str) and model_name.strip(), (
+            f"Expected a nonempty rollout.phyai.model_name, got {model_name!r}."
+        )
+        if serving_mode == "gateway":
+            assert only_eval, (
+                "rollout.phyai.serving_mode='gateway' requires runner.only_eval=True."
+            )
+            max_batch_size = phyai_cfg.get("max_batch_size", None)
+            if max_batch_size is not None:
+                assert (
+                    isinstance(max_batch_size, int)
+                    and not isinstance(max_batch_size, bool)
+                    and max_batch_size > 0
+                ), (
+                    "Expected positive int or None for rollout.phyai.max_batch_size, "
+                    f"got {max_batch_size!r}."
+                )
+            gateway_url = phyai_cfg.get("gateway_url")
+            missing_auto_launch = []
+            server_cfg = phyai_cfg.get("server")
+            if not isinstance(server_cfg, (dict, DictConfig)) or not server_cfg:
+                missing_auto_launch.append("server")
+            for field in ("checkpoint_dir", "tokenizer_dir"):
+                if not (
+                    isinstance(phyai_cfg.get(field), str)
+                    and phyai_cfg.get(field).strip()
+                ):
+                    missing_auto_launch.append(field)
+            assert (
+                isinstance(gateway_url, str) and gateway_url.strip()
+            ) or not missing_auto_launch, (
+                "Expected a nonempty rollout.phyai.gateway_url or the automatic "
+                "Gateway launch fields (server, checkpoint_dir, "
+                f"tokenizer_dir); missing {missing_auto_launch}."
+            )
+            if not (isinstance(gateway_url, str) and gateway_url.strip()):
+                assert max_batch_size is not None, (
+                    "Automatic PhyAI Gateway launch requires a positive "
+                    "rollout.phyai.max_batch_size."
+                )
     # Only the HF rollout worker serves each env configuration on its own loop.
-    rollout_backend = cfg.rollout.get("rollout_backend", "huggingface")
     listed = [
         f"env.{mode}.envs"
         for mode in ("train", "eval")
@@ -1811,7 +2449,8 @@ def validate_embodied_cfg(cfg):
         if enable_eval:
             assert cfg.env.get("eval", None) is not None, (
                 "env.eval config is required when runner.val_check_interval > 0, "
-                "runner.only_eval=True, or runner.task_type=embodied_eval."
+                "runner.only_eval=True, or "
+                "runner.task_type=embodied_eval."
             )
             for eval_env_cfg in EnvLayout.env_cfgs(cfg.env.eval, "env.eval").values():
                 eval_env_cfg.group_size = eval_env_cfg.get("group_size", 1)
@@ -1878,31 +2517,7 @@ def validate_embodied_cfg(cfg):
                 )
 
         if not only_eval:
-            importance_sampling_fix = algorithm_cfg.get(
-                "importance_sampling_fix", False
-            )
-            if importance_sampling_fix:
-                assert cfg.algorithm.loss_type in {"actor", "actor_critic"}, (
-                    "Expected algorithm.loss_type 'actor' or 'actor_critic' with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {cfg.algorithm.loss_type!r}."
-                )
-                importance_sampling_clip = algorithm_cfg.get(
-                    "importance_sampling_clip", None
-                )
-                assert (
-                    importance_sampling_clip is not None
-                    and importance_sampling_clip > 0
-                ), (
-                    "Expected a positive algorithm.importance_sampling_clip with "
-                    "algorithm.importance_sampling_fix=True, "
-                    f"got {importance_sampling_clip!r}."
-                )
-                assert algorithm_cfg.get("recompute_logprobs", False), (
-                    "Expected algorithm.recompute_logprobs=True with "
-                    "algorithm.importance_sampling_fix=True, got "
-                    f"{algorithm_cfg.get('recompute_logprobs')!r}."
-                )
+            _validate_importance_sampling_cfg(algorithm_cfg)
             if algorithm_cfg.get("recompute_logprobs", False):
                 assert not cfg.runner.get("use_training_pipeline", False), (
                     "algorithm.recompute_logprobs is not supported with "
@@ -1915,19 +2530,16 @@ def validate_embodied_cfg(cfg):
             "when runner.use_training_pipeline is True."
         )
 
-    # NOTE: Currently we only support actor_critic as PPO algorithm loss, and only support value_head as critic model.
-    # This will be updated in the future to support more algorithms and critic models.
-    # Check that actor_critic loss requires value_head (training only; eval does not need critic)
-    if not only_eval and (
-        cfg.algorithm.loss_type == "actor_critic"
-        or cfg.algorithm.loss_type == "decoupled_actor_critic"
-    ):
-        add_value_head = cfg.actor.model.get("add_value_head", False)
-        assert add_value_head, (
-            f"When using PPO algorithm (algorithm.loss_type='actor_critic'), "
-            f"actor.model.add_value_head must be True. "
-            f"Current value: {add_value_head}"
-        )
+    if not only_eval:
+        loss_type = cfg.algorithm.loss_type
+        loss_spec = _get_policy_loss_spec(loss_type)
+        if loss_spec is not None and loss_spec.requires_value_head:
+            add_value_head = cfg.actor.model.get("add_value_head", False)
+            assert add_value_head, (
+                f"When using algorithm.loss_type={loss_type!r}, "
+                f"actor.model.add_value_head must be True. "
+                f"Current value: {add_value_head}"
+            )
 
     # MolmoAct2 caches an action queue per batch index inside the LeRobot policy.
     # Pipeline stages hand the same indices to different environments on
@@ -1941,7 +2553,7 @@ def validate_embodied_cfg(cfg):
         )
 
     # process num-envs
-    component_placement = HybridComponentPlacement(cfg, Cluster())
+    component_placement = EmbodiedComponentPlacement(cfg, Cluster())
     stage_num = cfg.rollout.pipeline_stage_num
     env_world_size = component_placement.get_world_size("env")
     if model_type == SupportedModel.PSI0:
@@ -1979,9 +2591,12 @@ def validate_embodied_cfg(cfg):
         assert not algorithm_cfg.get("filter_rewards", False), (
             "DiffusionART requires algorithm.filter_rewards=False; got True."
         )
-        assert model_type in DIFFUSION_MODELS, (
-            "algorithm.loss_type='embodied_art' requires a diffusion model."
+        assert model_type in DIFFUSION_MODELS or model_type == SupportedModel.OPENPI, (
+            "algorithm.loss_type='embodied_art' requires SD3, Wan, or OpenPi."
         )
+        action_art = model_type == SupportedModel.OPENPI
+        if action_art:
+            validate_openpi_art_cfg(cfg)
         assert cfg.actor.training_backend == "fsdp", (
             "algorithm.loss_type='embodied_art' currently requires actor.training_backend='fsdp'."
         )
@@ -2002,11 +2617,26 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.group_size == algorithm_cfg.group_size, (
             "DiffusionART requires env.train.group_size to match algorithm.group_size."
         )
-        assert (
-            cfg.env.train.max_steps_per_rollout_epoch == model_cfg.num_action_chunks
-        ), "DiffusionART requires one generated sample per rollout epoch."
+        decisions = 1
+        if action_art:
+            decisions = (
+                cfg.env.train.max_steps_per_rollout_epoch // model_cfg.num_action_chunks
+            )
+        else:
+            assert (
+                cfg.env.train.max_steps_per_rollout_epoch == model_cfg.num_action_chunks
+            ), (
+                "Image/video DiffusionART requires one generated sample per rollout epoch."
+            )
+            assert algorithm_cfg.get("art_grouping", "index") == "index", (
+                "algorithm.art_grouping='cluster' requires OpenPi; got "
+                f"{algorithm_cfg.get('art_grouping')!r} for {model_type.value}."
+            )
         expected_global_batch_size = (
-            cfg.env.train.total_num_envs * cfg.env.train.rollout_epoch // art_updates
+            cfg.env.train.total_num_envs
+            * cfg.env.train.rollout_epoch
+            * decisions
+            // art_updates
         )
         assert cfg.actor.global_batch_size == expected_global_batch_size, (
             "DiffusionART actor.global_batch_size must equal one disjoint update "
@@ -2014,6 +2644,10 @@ def validate_embodied_cfg(cfg):
         )
         actor_world_size = component_placement.get_world_size("actor")
         shard_count = math.lcm(env_world_size, actor_world_size)
+        if action_art:
+            shard_count = math.lcm(
+                shard_count, component_placement.get_world_size("rollout")
+            )
         assert (
             cfg.env.train.total_num_envs % (shard_count * algorithm_cfg.group_size) == 0
         ), (
@@ -2062,6 +2696,9 @@ def validate_embodied_cfg(cfg):
             "art_timestep_fraction",
             "art_reward_reduction",
             "art_eps",
+            "art_grouping",
+            "art_cluster_radius",
+            "art_cluster_min_size",
         }
         unsupported_art_options = sorted(
             option
@@ -2138,7 +2775,8 @@ def validate_embodied_cfg(cfg):
     if enable_eval:
         assert cfg.env.get("eval", None) is not None, (
             "env.eval config is required when runner.val_check_interval > 0, "
-            "runner.only_eval=True, or runner.task_type=embodied_eval."
+            "runner.only_eval=True, or "
+            "runner.task_type=embodied_eval."
         )
         eval_envs_per_stage = validate_eval_env_cfg(
             cfg, env_world_size, stage_num, model_cfg.num_action_chunks
@@ -2205,6 +2843,8 @@ def validate_embodied_cfg(cfg):
             stage_num=stage_num,
             actor_world_size=component_placement.get_world_size("actor"),
         )
+    for rank in range(env_world_size):
+        resolve_env_worker_interpreter(cfg, rank, env_world_size)
     with open_dict(cfg):
         weight_sync_interval = cfg.runner.get("weight_sync_interval", 1)
         assert weight_sync_interval > 0, "weight_sync_interval must be greater than 0"
@@ -2220,34 +2860,58 @@ def validate_embodied_cfg(cfg):
             env_cfg.get("enable_offload", False) for env_cfg in train_env_cfgs.values()
         )
         eval_env_cfgs = EnvLayout.env_cfgs(cfg.env.get("eval", None), "env.eval")
+        terminal_offload_envs = {
+            SupportedEnvType.ROBODOJO,
+            SupportedEnvType.ROBOLAB,
+        }
+        from rlinf.envs import EnvRegistry
+
+        env_root_dir = cfg.env.get("dir", None) or ".rlinf"
+        train_mode_dir = (
+            cfg.env.train.get("dir", None)
+            if cfg.env.get("train", None) is not None
+            else None
+        )
+        eval_mode_dir = (
+            cfg.env.eval.get("dir", None)
+            if cfg.env.get("eval", None) is not None
+            else None
+        )
+        for env_path, env_cfg in {**train_env_cfgs, **eval_env_cfgs}.items():
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
+            )
+            if env_type in terminal_offload_envs:
+                assert not env_cfg.get("enable_offload", False), (
+                    f"{env_path}.enable_offload must be false for {env_type.value}; "
+                    "its Isaac simulator lifecycle does not support suspend/resume."
+                )
         for env_cfg in eval_env_cfgs.values():
-            if SupportedEnvType(env_cfg.env_type) == SupportedEnvType.MANISKILL:
+            eval_env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or eval_mode_dir or env_root_dir,
+            )
+            if eval_env_type == SupportedEnvType.MANISKILL:
                 with open_dict(env_cfg):
                     env_cfg._reconfigure_on_full_reset = (
                         env_cfg.use_fixed_reset_state_ids
                     )
 
-        def get_robot_control_mode(robot: str):
-            if robot == "panda-qpos":
-                return "pd_joint_delta_pos"
-            elif robot == "panda-ee-dpos":
-                return "pd_ee_delta_pos"
-            elif robot == "panda-ee-target-dpos":  # for GSEnv
-                return "pd_ee_target_delta_pose"
-            elif "google_robot_static" in robot:
-                return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
-            elif "widowx" in robot:
-                return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
-            elif "panda" in robot:
-                return "pd_ee_body_target_delta_pose_real_root_frame"
-            else:
-                raise NotImplementedError(f"Robot {robot} not supported")
-
         env_cfgs = {**train_env_cfgs, **eval_env_cfgs}
         for env_path, env_cfg in env_cfgs.items():
-            env_type = SupportedEnvType(env_cfg.env_type)
+            mode_dir = (
+                train_mode_dir if env_path.startswith("env.train") else eval_mode_dir
+            )
+            env_type = EnvRegistry.resolve_supported_env_type(
+                env_cfg.env_type,
+                env_dir=env_cfg.get("dir", None) or mode_dir or env_root_dir,
+            )
             if env_type == SupportedEnvType.MANISKILL:
-                env_cfg.init_params.control_mode = get_robot_control_mode(
+                env_cfg.init_params.control_mode = resolve_robot_control_mode(
                     model_cfg.policy_setup
                 )
             elif env_type == SupportedEnvType.BEHAVIOR:
@@ -2265,9 +2929,299 @@ def validate_embodied_cfg(cfg):
         validate_supermimic_cfg(cfg, only_eval=only_eval)
         if not only_eval:
             check_supermimic_placement(cfg, component_placement)
+    validate_env_sandbox_cfg(cfg)
     validate_online_lerobot_env_cfg(cfg)
     validate_weight_sync_overlap_cfg(cfg)
     return cfg
+
+
+def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
+    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
+    if sandboxes_cfg is None:
+        return {}
+    if not isinstance(sandboxes_cfg, (dict, DictConfig)):
+        raise ValueError(
+            "Expected top-level 'sandboxes' to be a mapping of name -> sandbox config, "
+            f"got {sandboxes_cfg!r}."
+        )
+    from rlinf.envs.sandbox import SandboxRegistry
+
+    resolved: dict[str, Any] = {}
+    for name, entry in sandboxes_cfg.items():
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"Expected non-empty sandbox name under 'sandboxes', got {name!r}."
+            )
+        clean_name = name.strip()
+        if clean_name in resolved:
+            raise ValueError(
+                f"Duplicate sandbox name {clean_name!r} under top-level 'sandboxes:'."
+            )
+        container = (
+            OmegaConf.to_container(entry, resolve=True)
+            if OmegaConf.is_config(entry)
+            else entry
+        )
+        resolved[clean_name] = SandboxRegistry.from_config(
+            container, path=f"sandboxes.{clean_name}"
+        )
+    return resolved
+
+
+def resolve_env_sandbox(
+    sandbox_ref: Any,
+    sandboxes: Mapping[str, Any],
+    *,
+    path: str = "env",
+) -> Any:
+    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
+    if sandbox_ref is None:
+        return None
+    if not isinstance(sandbox_ref, str) or not sandbox_ref.strip():
+        raise ValueError(
+            f"Expected {path}.sandbox to be a sandbox name defined under top-level "
+            f"'sandboxes:', got {sandbox_ref!r}."
+        )
+    ref = sandbox_ref.strip()
+    if ref not in sandboxes:
+        known = sorted(sandboxes)
+        raise ValueError(
+            f"{path}.sandbox references unknown sandbox {ref!r}; declare it under "
+            f"top-level 'sandboxes:' (defined: {known})."
+        )
+    return sandboxes[ref].clone()
+
+
+def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
+    """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
+    from typing import get_args
+
+    from rlinf.scheduler.transport.codec import CompressionCodec
+
+    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
+    env_root = cfg.get("env", None)
+    if env_root is None:
+        return
+    valid_compressions = get_args(CompressionCodec)
+    serving_keys = ("dir", "sandbox", "endpoint", "warm_size", "transport_compression")
+    blocks: list[tuple[str, Any]] = [("env", env_root)]
+    for mode in ("train", "eval"):
+        sub = env_root.get(mode, None)
+        if sub is None:
+            continue
+        if EnvLayout.is_heterogeneous(sub):
+            for key in serving_keys:
+                if sub.get(key, None) is not None:
+                    raise ValueError(
+                        f"env.{mode} lists its envs under env.{mode}.{EnvLayout.ENVS_KEY}, "
+                        f"so env.{mode}.{key} cannot be set at mode level; set it on each "
+                        f"env under env.{mode}.{EnvLayout.ENVS_KEY} instead."
+                    )
+            for item_path, item in EnvLayout.env_cfgs(sub, f"env.{mode}").items():
+                if isinstance(item, (dict, DictConfig)):
+                    blocks.append((item_path, item))
+        else:
+            blocks.append((f"env.{mode}", sub))
+    for path, block in blocks:
+        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
+        comp = block.get("transport_compression", None)
+        if comp is not None and str(comp) not in valid_compressions:
+            raise ValueError(
+                f"Expected {path}.transport_compression in {valid_compressions}, got {comp!r}."
+            )
+        warm_size = block.get("warm_size", None)
+        if warm_size is not None and int(warm_size) < 0:
+            raise ValueError(f"Expected {path}.warm_size >= 0, got {warm_size!r}.")
+        endpoint = block.get("endpoint", None)
+        if endpoint is not None:
+            if isinstance(endpoint, str):
+                endpoints = [endpoint]
+            elif isinstance(endpoint, (list, tuple, ListConfig)):
+                endpoints = list(endpoint)
+                if not endpoints:
+                    raise ValueError(f"Expected non-empty list in {path}.endpoint.")
+            else:
+                raise ValueError(
+                    f"Expected HTTP/HTTPS string or list in {path}.endpoint, got {endpoint!r}."
+                )
+            for ep in endpoints:
+                ep_str = str(ep)
+                if not (ep_str.startswith("http://") or ep_str.startswith("https://")):
+                    raise ValueError(
+                        f"Expected HTTP/HTTPS URL in {path}.endpoint, got {ep!r}."
+                    )
+
+    top_endpoint = env_root.get("endpoint", None)
+    if top_endpoint is not None:
+        train_sub = env_root.get("train", None)
+        eval_sub = env_root.get("eval", None)
+        runner_cfg = cfg.get("runner", None)
+        eval_enabled = eval_sub is not None and (
+            runner_cfg is None
+            or runner_cfg.get("only_eval", False)
+            or int(runner_cfg.get("val_check_interval", 0)) > 0
+        )
+        train_enabled = train_sub is not None and (
+            runner_cfg is None or not runner_cfg.get("only_eval", False)
+        )
+
+        def _mode_has_explicit_endpoints(sub: Any, path: str) -> bool:
+            env_cfgs = EnvLayout.env_cfgs(sub, path)
+            return bool(env_cfgs) and all(
+                isinstance(item, (dict, DictConfig))
+                and item.get("endpoint", None) is not None
+                for item in env_cfgs.values()
+            )
+
+        if (
+            train_enabled
+            and eval_enabled
+            and (
+                not _mode_has_explicit_endpoints(train_sub, "env.train")
+                or not _mode_has_explicit_endpoints(eval_sub, "env.eval")
+            )
+        ):
+            raise ValueError(
+                "Top-level env.endpoint cannot be shared when both env.train and "
+                "env.eval are enabled; set env.train.endpoint and/or env.eval.endpoint separately."
+            )
+
+
+def resolve_robot_control_mode(robot: str) -> str:
+    """Derive ManiSkill ``control_mode`` from a model ``policy_setup`` string."""
+    if robot == "panda-qpos":
+        return "pd_joint_delta_pos"
+    elif robot == "panda-ee-dpos":
+        return "pd_ee_delta_pos"
+    elif robot == "panda-ee-target-dpos":  # for GSEnv
+        return "pd_ee_target_delta_pose"
+    elif "google_robot_static" in robot:
+        return "arm_pd_ee_delta_pose_align_interpolate_by_planner_gripper_pd_joint_target_delta_pos_interpolate_by_planner"
+    elif "widowx" in robot:
+        return "arm_pd_ee_target_delta_pose_align2_gripper_pd_joint_pos"
+    elif "panda" in robot:
+        return "pd_ee_body_target_delta_pose_real_root_frame"
+    else:
+        raise NotImplementedError(f"Robot {robot} not supported")
+
+
+def resolve_embodied_env_defaults(
+    env_type: str,
+    env_cfg: dict[str, Any],
+    full_cfg: dict[str, Any],
+    *,
+    mode: str = "train",
+) -> None:
+    """Fill derived embodied env defaults from a full training YAML dict."""
+    try:
+        resolved_type = SupportedEnvType(env_type)
+    except ValueError:
+        return
+    if resolved_type == SupportedEnvType.BEHAVIOR:
+        base_name = env_cfg.get("base_config_name")
+        if base_name is not None and base_name != "r1pro_behavior":
+            raise ValueError(
+                f"Only r1pro_behavior is supported for omnigibson, got base_config_name={base_name!r}."
+            )
+        return
+    if resolved_type != SupportedEnvType.MANISKILL:
+        return
+    if mode == "eval" and "use_fixed_reset_state_ids" in env_cfg:
+        env_cfg.setdefault(
+            "_reconfigure_on_full_reset", env_cfg["use_fixed_reset_state_ids"]
+        )
+    init_params = env_cfg.get("init_params")
+    if not isinstance(init_params, dict):
+        return
+    if init_params.get("control_mode") not in (None, "None", ""):
+        return
+    policy_setup = None
+    for section in ("actor", "rollout"):
+        model_block = (full_cfg.get(section) or {}).get("model")
+        if isinstance(model_block, dict) and model_block.get("policy_setup"):
+            policy_setup = str(model_block["policy_setup"])
+            break
+    if not policy_setup:
+        init_params["control_mode"] = None
+        return
+    init_params["control_mode"] = resolve_robot_control_mode(policy_setup)
+
+
+def validate_openpi_art_cfg(cfg: DictConfig) -> None:
+    """Validate grouped, finite-horizon LIBERO rollouts for OpenPi ART."""
+    train = cfg.env.train
+    model = cfg.actor.model
+    options = model.openpi
+    assert train.env_type == "libero", (
+        "OpenPi ART currently requires env.train.env_type='libero'."
+    )
+    assert options.get("task", "rl") == "rl", "OpenPi ART requires openpi.task='rl'."
+    assert options.get("rl_mode") == "art", "OpenPi ART requires openpi.rl_mode='art'."
+    assert not options.get("is_nft", False), "OpenPi ART requires openpi.is_nft=False."
+    assert (
+        options.get("noise_method") == "flow_ode"
+        and float(options.get("noise_level", 0)) == 0
+    ), "OpenPi ART requires noise_method='flow_ode' and noise_level=0.0."
+    assert not train.auto_reset and not train.ignore_terminations, (
+        "OpenPi ART requires auto_reset=False and ignore_terminations=False for training."
+    )
+    assert train.get("use_fixed_reset_state_ids", False), (
+        "OpenPi ART requires use_fixed_reset_state_ids=True to group identical initial states."
+    )
+    assert cfg.algorithm.group_size >= 2, (
+        "OpenPi ART requires algorithm.group_size >= 2."
+    )
+    assert cfg.algorithm.get("art_reward_reduction", "sum") == "sum", (
+        "OpenPi ART uses episode returns and requires art_reward_reduction='sum'."
+    )
+    grouping = cfg.algorithm.get("art_grouping", "index")
+    assert grouping in {"index", "cluster"}, (
+        "algorithm.art_grouping must be 'index' (natural_anchor) or 'cluster'."
+    )
+    assert train.rollout_epoch == 1, (
+        "OpenPi ART treats each episode column as one trajectory; rollout_epoch must be 1."
+    )
+    if grouping == "cluster":
+        supported_suites = {"libero_object", "libero_spatial", "libero_10"}
+        assert train.task_suite_name in supported_suites, (
+            "OpenPI ART cluster grouping requires task_suite_name in "
+            f"{sorted(supported_suites)}, got {train.task_suite_name!r}."
+        )
+        radius = cfg.algorithm.get("art_cluster_radius", None)
+        assert (
+            isinstance(radius, (int, float))
+            and not isinstance(radius, bool)
+            and math.isfinite(radius)
+            and radius > 0
+        ), "algorithm.art_cluster_radius must be a positive finite number."
+        minimum = cfg.algorithm.get("art_cluster_min_size", None)
+        assert type(minimum) is int and 2 <= minimum <= cfg.algorithm.group_size, (
+            "algorithm.art_cluster_min_size must be an integer between 2 and group_size."
+        )
+    action_chunk = options.get("action_chunk", model.num_action_chunks)
+    assert action_chunk is None or int(action_chunk) == model.num_action_chunks, (
+        "OpenPi ART requires openpi.action_chunk to match num_action_chunks."
+    )
+    action_dim = int(options.get("action_env_dim", model.action_dim))
+    assert action_dim == model.action_dim and action_dim <= int(
+        options.model_action_dim
+    ), "OpenPi ART requires action_env_dim=action_dim <= model_action_dim."
+    assert (
+        train.max_steps_per_rollout_epoch > 0
+        and train.max_steps_per_rollout_epoch % model.num_action_chunks == 0
+    ), (
+        "OpenPi ART requires max_steps_per_rollout_epoch to be a positive multiple of num_action_chunks."
+    )
+    assert train.max_steps_per_rollout_epoch >= train.max_episode_steps, (
+        "OpenPi ART requires complete episodes: max_steps_per_rollout_epoch >= max_episode_steps."
+    )
+    assert not cfg.actor.get("enable_sft_co_train", False), (
+        "OpenPi ART currently requires actor.enable_sft_co_train=False."
+    )
+    # Training starts from aligned reset groups; only cluster needs state features.
+    with open_dict(cfg):
+        train.art_grouping = grouping
+        train.art_grouped_reset = True
 
 
 def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
@@ -2296,6 +3250,7 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
         raise AssertionError("offline training requires algorithm.gamma")
     if actor_seed is None:
         raise AssertionError("offline training requires actor.seed")
+    validate_env_sandbox_cfg(cfg)
 
     actor_global_int = int(actor_global)
     actor_micro_int = int(actor_micro)
@@ -2333,6 +3288,26 @@ def validate_offline_cfg(cfg: DictConfig) -> DictConfig:
     with open_dict(cfg):
         cfg.runner.only_eval = bool(runner_only_eval)
     _inherit_rollout_model_path(cfg.get("rollout", None), cfg.get("actor", None))
+    if _parse_rollout_match_actor_precision(cfg):
+        raw_model_type = OmegaConf.select(
+            cfg,
+            "rollout.model.model_type"
+            if cfg.runner.only_eval
+            else "actor.model.model_type",
+            default=None,
+        )
+        if raw_model_type is None:
+            raw_model_type = OmegaConf.select(
+                cfg, "actor.model.model_type", default=None
+            )
+        if raw_model_type is None:
+            model_type: Optional[SupportedModel | str] = None
+        else:
+            try:
+                model_type = SupportedModel(raw_model_type)
+            except NotImplementedError:
+                model_type = raw_model_type
+        _validate_rollout_precision_cfg(cfg, model_type, cfg.runner.only_eval)
 
     if cfg.runner.val_check_interval > 0 or cfg.runner.only_eval:
         component_placement = HybridComponentPlacement(cfg, Cluster())
@@ -2393,6 +3368,12 @@ def validate_sft_cfg(cfg: DictConfig) -> DictConfig:
             )
 
             cfg.actor.model = validate_cosmos3_sft_model_cfg(cfg.actor.model)
+        elif SupportedModel(model_type) == SupportedModel.LINGBOTVLAV2:
+            from rlinf.models.embodiment.lingbotvlav2.utils import (
+                validate_lingbotvlav2_sft_cfg,
+            )
+
+            validate_lingbotvlav2_sft_cfg(cfg)
 
         _validate_steam_ensemble_cfg(cfg.actor)
 
@@ -2424,8 +3405,25 @@ def _validate_steam_ensemble_cfg(actor_cfg: DictConfig) -> None:
         model_cfg.ensemble_size = ensemble_size
 
 
+def _is_ma_fsdp_reinforce(cfg: DictConfig) -> bool:
+    """Return True when ``cfg`` uses MAFSDPActor with REINFORCE policy loss."""
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    return (
+        isinstance(loss_type, str)
+        and loss_type.lower() == "reinforce"
+        and OmegaConf.select(cfg, "actor.training_backend", default=None) == "fsdp"
+        and bool(
+            OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
+        )
+    )
+
+
 def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
-    assert cfg.algorithm.recompute_logprobs or cfg.rollout.return_logprobs, (
+    assert (
+        _is_ma_fsdp_reinforce(cfg)
+        or cfg.algorithm.recompute_logprobs
+        or cfg.rollout.return_logprobs
+    ), (
         "One of `algorithm.recompute_logprobs` or `rollout.return_logprobs` must be True to compute `prev_logprobs`."
     )
 
@@ -2459,6 +3457,15 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(
+            cfg.algorithm,
+            is_dynamic_rollout_batch=bool(
+                OmegaConf.select(
+                    cfg, "agentloop.is_dynamic_rollout_batch", default=False
+                )
+            ),
+        )
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -2466,56 +3473,24 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     return cfg
 
 
-def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
-    """Validate SearchR1 multi-agent training requirements before launch."""
-    expected_adv_type = (
-        "gae_dynamic"
-        if OmegaConf.select(cfg, "critic.use_critic_model", default=False)
-        else "grpo_dynamic"
-    )
-    if (
-        OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
-        and cfg.algorithm.adv_type != expected_adv_type
-    ):
-        raise ValueError(
-            f"Multi-turn training requires algorithm.adv_type={expected_adv_type!r}, "
-            f"got {cfg.algorithm.adv_type!r}."
-        )
-    reward_cfg = cfg.get("reward", None)
-    if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
-        return cfg
+def _load_advantage_specs():
+    """Ensure built-in and ``RLINF_EXT_MODULE`` advantage specs are registered."""
+    # Imported lazily to avoid circular imports through rlinf.algorithms ->
+    # rlinf.agents -> rlinf.models -> rlinf.config.
+    import rlinf.algorithms.advantages  # noqa: F401
+    from rlinf.algorithms.registry import ADV_REGISTRY, get_advantage_spec
 
-    with open_dict(cfg.agentloop):
-        cfg.agentloop.setdefault("truncate_response", True)
-    if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
-        raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
-    if cfg.actor.training_backend == "fsdp" and cfg.algorithm.get(
-        "importance_sampling_fix", False
-    ):
-        raise ValueError(
-            "SearchR1 with the FSDP multi-agent actor does not support "
-            "algorithm.importance_sampling_fix=True."
-        )
-    expect_rollout_logprobs = not cfg.algorithm.recompute_logprobs
-    if cfg.rollout.get("return_logprobs", False) != expect_rollout_logprobs:
-        raise ValueError(
-            "SearchR1 requires rollout.return_logprobs == "
-            "not algorithm.recompute_logprobs "
-            f"(algorithm.recompute_logprobs={cfg.algorithm.recompute_logprobs}, "
-            f"rollout.return_logprobs={cfg.rollout.get('return_logprobs', False)}). "
-            "The agent loop slices the rollout logprobs returned by the engine; "
-            "set rollout.return_logprobs: ${not:${algorithm.recompute_logprobs}}."
-        )
-    if cfg.data.get("apply_chat_template_kwargs", {}) and not cfg.data.get(
-        "apply_chat_template", False
-    ):
-        raise ValueError(
-            "data.apply_chat_template_kwargs is set but "
-            "data.apply_chat_template is False: the kwargs only reach the chat "
-            "template through dataset prompt rendering. Set "
-            "data.apply_chat_template: True or remove the kwargs."
-        )
-    agentic_tokenizer = cfg.agentloop.get("agentic_tokenizer", "default")
+    load_user_extension_module()
+    return {name: get_advantage_spec(name) for name in ADV_REGISTRY}
+
+
+def _validate_agentic_tokenizer_cfg(cfg: DictConfig) -> None:
+    """Validate that agentloop.agentic_tokenizer matches rollout.sglang.tool_call_parser."""
+    agentic_tokenizer = OmegaConf.select(
+        cfg, "agentloop.agentic_tokenizer", default=None
+    )
+    if agentic_tokenizer is None or agentic_tokenizer == "default":
+        return
     # Imported lazily: a top-level import would be circular, since
     # rlinf.agents imports rlinf.models, which imports rlinf.config.
     from rlinf.agents.tokenization.agentic_tokenizer import (
@@ -2533,6 +3508,63 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             f"rollout.sglang.tool_call_parser={actual_parser!r}."
         )
 
+
+def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate SearchR1 multi-agent training requirements before launch."""
+    if OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False):
+        use_critic = bool(
+            OmegaConf.select(cfg, "critic.use_critic_model", default=False)
+        )
+        adv_specs = _load_advantage_specs()
+        adv_type = cfg.algorithm.adv_type
+        spec = adv_specs.get(adv_type.lower()) if isinstance(adv_type, str) else None
+        if spec is None or not spec.dynamic or spec.requires_critic != use_critic:
+            expected = sorted(
+                name
+                for name, candidate in adv_specs.items()
+                if candidate.dynamic and candidate.requires_critic == use_critic
+            )
+            raise ValueError(
+                f"Multi-turn training with critic.use_critic_model={use_critic} "
+                f"requires a dynamic advantage estimator in {expected}, "
+                f"got {adv_type!r}."
+            )
+        if cfg.algorithm.get("importance_sampling_fix", False):
+            raise ValueError(
+                "Dynamic rollout batch multi-agent actors do not support "
+                "algorithm.importance_sampling_fix=True."
+            )
+    _validate_agentic_tokenizer_cfg(cfg)
+    reward_cfg = cfg.get("reward", None)
+    if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
+        return cfg
+
+    with open_dict(cfg.agentloop):
+        cfg.agentloop.setdefault("truncate_response", True)
+    if not cfg.agentloop.get("is_dynamic_rollout_batch", False):
+        raise ValueError("SearchR1 requires agentloop.is_dynamic_rollout_batch=True.")
+    recompute = bool(cfg.algorithm.recompute_logprobs)
+    return_lp = bool(cfg.rollout.get("return_logprobs", False))
+    allow_no_logprobs = _is_ma_fsdp_reinforce(cfg) and not recompute and not return_lp
+    if not allow_no_logprobs and return_lp != (not recompute):
+        raise ValueError(
+            "SearchR1 requires rollout.return_logprobs == "
+            "not algorithm.recompute_logprobs "
+            f"(algorithm.recompute_logprobs={cfg.algorithm.recompute_logprobs}, "
+            f"rollout.return_logprobs={cfg.rollout.get('return_logprobs', False)}). "
+            "The agent loop slices the rollout logprobs returned by the engine; "
+            "set rollout.return_logprobs: ${not:${algorithm.recompute_logprobs}}."
+        )
+    if cfg.data.get("apply_chat_template_kwargs", {}) and not cfg.data.get(
+        "apply_chat_template", False
+    ):
+        raise ValueError(
+            "data.apply_chat_template_kwargs is set but "
+            "data.apply_chat_template is False: the kwargs only reach the chat "
+            "template through dataset prompt rendering. Set "
+            "data.apply_chat_template: True or remove the kwargs."
+        )
+
     if cfg.critic.get("use_critic_model", False):
         if not cfg.runner.get("synchronous", False):
             raise ValueError("SearchR1 PPO requires runner.synchronous=True.")
@@ -2547,14 +3579,8 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
         if "sglang" not in cfg.rollout:
             cfg.rollout.sglang = {}
         cfg.rollout.sglang.setdefault("backend_type", "server")
-        if (
-            cfg.algorithm.adv_type != "gae_dynamic"
-            or cfg.algorithm.kl_beta != 0
-            or cfg.algorithm.get("reinpp_kl_beta", 0) != 0
-        ):
-            raise ValueError(
-                "SearchR1 PPO requires gae_dynamic and zero KL reward/loss coefficients."
-            )
+        if cfg.algorithm.kl_beta != 0 or cfg.algorithm.get("reinpp_kl_beta", 0) != 0:
+            raise ValueError("SearchR1 PPO requires zero KL reward/loss coefficients.")
         if cfg.algorithm.group_size != 1:
             raise ValueError("SearchR1 PPO requires algorithm.group_size=1.")
         if cfg.algorithm.get("loss_agg_func", "token-mean") != "token-mean":
@@ -2592,273 +3618,434 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
             "to share the same GPUs."
         )
     if not component_placement.is_collocated:
-        # The Megatron MA actor gathers the full rollout batch before
-        # training, so it also runs under disaggregated placement. The FSDP
-        # MA actor still asserts collocated placement internally.
-        if cfg.actor.training_backend != "megatron":
+        # Both the Megatron and FSDP multi-agent actors gather the full
+        # rollout batch before training, so they also run under disaggregated
+        # placement.
+        if cfg.actor.training_backend not in ("megatron", "fsdp"):
             raise ValueError(
                 "SearchR1 multi-agent actors support only collocated component "
-                "placement unless actor.training_backend is megatron."
-            )
-    if cfg.runner.get("async_mode", False):
-        if not component_placement.is_disaggregated:
-            raise ValueError(
-                "SearchR1 async training requires the actor and the rollout "
-                "to be deployed on separate GPUs (disaggregated placement); "
-                "the current placement mode is "
-                f"{component_placement.placement_mode.name}."
-            )
-        # Deliberately no setdefault for backend_type: this runs after
-        # validate_sglang_cfg, and filling a default here would bypass its
-        # mutual-exclusion check between serving_mode and the server backend.
-        rollout_backend = cfg.rollout.get("rollout_backend", None)
-        backend_type = OmegaConf.select(
-            cfg, "rollout.sglang.backend_type", default="engine"
-        )
-        if rollout_backend != "sglang" or backend_type != "server":
-            raise ValueError(
-                "SearchR1 async training requires "
-                "rollout.rollout_backend: sglang with "
-                "rollout.sglang.backend_type: server: the weight sync "
-                "pauses and resumes generation through the SGLang server "
-                f"HTTP interface. Found rollout.rollout_backend="
-                f"{rollout_backend!r} and rollout.sglang.backend_type="
-                f"{backend_type!r}."
-            )
-        if cfg.algorithm.get("staleness_threshold", None) is not None:
-            raise ValueError(
-                f"algorithm.staleness_threshold is the embodied async "
-                f"runner's admission setting and is not used by async agent "
-                f"training (found {cfg.algorithm.staleness_threshold}). "
-                "Admission is controlled by rollout_buffer."
-                "max_inflight_groups and rollout_buffer.max_buffered_groups; "
-                "how stale training data may be is bounded by "
-                "rollout_buffer.max_buffered_groups and agentloop."
-                "max_actor_accept_staleness. Remove the field."
-            )
-        task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
-        if task_name is None:
-            raise ValueError(
-                "agentloop.task_name is required in async training: it keys "
-                "the rollout buffer's per-task state and is stamped on "
-                "every rollout request. Set it to the agent task's name "
-                "(e.g. 'searchr1')."
-            )
-        max_actor_accept_staleness = OmegaConf.select(
-            cfg, "agentloop.max_actor_accept_staleness", default=None
-        )
-        if max_actor_accept_staleness is not None and (max_actor_accept_staleness < 0):
-            raise ValueError(
-                f"agentloop.max_actor_accept_staleness must be >= 0, found "
-                f"{max_actor_accept_staleness}: a negative value would drop "
-                "every group as stale."
-            )
-        # Defaults are set here once; the async runner and the rollout
-        # buffer read the fields without further fallbacks.
-        with open_dict(cfg):
-            if cfg.rollout.get("pause_mode", None) is None:
-                cfg.rollout.pause_mode = "retract"
-            rollout_batch_size = cfg.data.get("rollout_batch_size", None)
-            max_running_requests = cfg.rollout.get("max_running_requests", None)
-            if cfg.get("rollout_buffer", None) is None:
-                cfg.rollout_buffer = {}
-            if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
-                if rollout_batch_size is not None:
-                    cfg.rollout_buffer.max_dropped_groups_per_step = (
-                        10 * rollout_batch_size
-                    )
-            if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-                if rollout_batch_size is not None and max_running_requests is not None:
-                    group_size = cfg.algorithm.group_size
-                    num_instances = component_placement.rollout_num_model_instances
-                    # In-flight groups' trajectories run at about 1.2x the
-                    # engine capacity: the margin covers in-flight groups
-                    # whose trajectories are waiting on tools or on the
-                    # group's slowest member.
-                    cfg.rollout_buffer.max_inflight_groups = math.ceil(
-                        max_running_requests * num_instances * 1.2 / group_size
-                    )
-            if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
-                if rollout_batch_size is not None:
-                    cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
-        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-            raise ValueError(
-                "rollout_buffer.max_inflight_groups is not set and cannot "
-                "be derived: async training derives it from "
-                "rollout.max_running_requests. Set rollout."
-                "max_running_requests or rollout_buffer.max_inflight_groups."
-            )
-        if cfg.rollout_buffer.max_inflight_groups < 1:
-            raise ValueError(
-                f"rollout_buffer.max_inflight_groups must be >= 1, found "
-                f"{cfg.rollout_buffer.max_inflight_groups}."
-            )
-        rollout_batch_size = cfg.data.get("rollout_batch_size", None)
-        if rollout_batch_size is not None and (
-            cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
-        ):
-            raise ValueError(
-                f"rollout_buffer.max_buffered_groups "
-                f"({cfg.rollout_buffer.max_buffered_groups}) must be >= "
-                f"data.rollout_batch_size ({rollout_batch_size}): a smaller "
-                "buffer can never hold a full training batch."
-            )
-        if cfg.rollout_buffer.max_dropped_groups_per_step < 1:
-            raise ValueError(
-                f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
-                f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
-            )
-        if (
-            max_actor_accept_staleness is not None
-            and rollout_batch_size is not None
-            and max_actor_accept_staleness
-            < math.ceil(cfg.rollout_buffer.max_buffered_groups / rollout_batch_size)
-        ):
-            # When the actor is the bottleneck, the oldest buffered group
-            # has waited about max_buffered_groups / rollout_batch_size
-            # steps; a stricter staleness cap would systematically drop it
-            # and waste the generate compute behind it.
-            logging.warning(
-                f"agentloop.max_actor_accept_staleness "
-                f"({max_actor_accept_staleness}) is below the buffer's "
-                f"depth in steps (rollout_buffer.max_buffered_groups "
-                f"{cfg.rollout_buffer.max_buffered_groups} / "
-                f"data.rollout_batch_size {rollout_batch_size}). When "
-                "training is the bottleneck, the oldest buffered groups "
-                "have waited about that many steps and will be dropped "
-                "as stale, wasting the generate compute behind them; the "
-                "actor only waits for new groups when so many are dropped "
-                "that the buffer cannot fill a batch. Raise "
-                "max_actor_accept_staleness or lower max_buffered_groups."
-            )
-        down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
-        if down_sampling_cfg.get("do_down_sampling", False):
-            down_sampling_config = (
-                down_sampling_cfg.get("down_sampling_config", None) or {}
-            )
-            if not down_sampling_config.get("reject_equal_reward", False):
-                raise ValueError(
-                    "Async runs support only reject_equal_reward under "
-                    "algorithm.down_sampling.down_sampling_config: group "
-                    "filtering runs in the RolloutBufferWorker and "
-                    "within-group down sampling is not implemented there."
-                )
-            unsupported = {
-                key: value
-                for key, value in down_sampling_config.items()
-                if key != "reject_equal_reward" and value
-            }
-            if unsupported:
-                raise ValueError(
-                    f"Async runs support only reject_equal_reward under "
-                    f"algorithm.down_sampling.down_sampling_config; found "
-                    f"enabled options {sorted(unsupported.keys())}. Group "
-                    "filtering runs in the RolloutBufferWorker and "
-                    "within-group down sampling is not implemented there."
-                )
-            if cfg.runner.get("max_steps", -1) < 0:
-                raise ValueError(
-                    "algorithm.down_sampling.down_sampling_config."
-                    "reject_equal_reward requires an explicit "
-                    "runner.max_steps: dropped groups consume prompts "
-                    "faster than steps, so the epoch-derived step count "
-                    "is wrong."
-                )
-        if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
-            raise ValueError(
-                f"rollout.pause_mode must be one of in_place/retract/drain, "
-                f"found {cfg.rollout.pause_mode!r}."
-            )
-        if cfg.data.get("rollout_batch_size", None) is not None:
-            actor_dp_size = component_placement.actor_dp_size
-            if cfg.data.rollout_batch_size % actor_dp_size != 0:
-                raise ValueError(
-                    f"data.rollout_batch_size ({cfg.data.rollout_batch_size}) "
-                    f"must be divisible by the actor data-parallel size "
-                    f"({actor_dp_size}): each DP rank takes "
-                    f"rollout_batch_size // {actor_dp_size} groups per step, "
-                    "and a remainder would leave groups behind in "
-                    "rollout_channel to be picked up by the next step."
-                )
-        if cfg.rollout.pause_mode == "in_place":
-            logging.warning(
-                "rollout.pause_mode=in_place keeps the prefix cache across "
-                "weight syncs, so later requests reuse prefix KV computed "
-                "with older weights; this staleness is not reflected in "
-                "version_start/version_end. retract is recommended for "
-                "training."
+                "placement unless actor.training_backend is 'megatron' or 'fsdp', "
+                f"found {cfg.actor.training_backend!r}."
             )
     return cfg
 
 
-def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
-    """Fill the session_server defaults and check the enabled path.
-
-    Configs without a `session_server` block return unchanged: every
-    default below and every check is conditioned on the block (the
-    enabled path additionally on `enable`), so existing yamls never see
-    new keys or new failures.
-    """
-    if cfg.get("session_server", None) is None:
+def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate generic async agentic training settings and fill rollout_buffer defaults."""
+    if not cfg.runner.get("async_mode", False):
         return cfg
+    if (
+        cfg.runner.get("task_type", None) != "reasoning"
+        and cfg.get("agentloop", None) is None
+    ):
+        return cfg
+
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    if training_backend is not None and training_backend not in ("megatron", "fsdp"):
+        raise ValueError(
+            "Async agent training supports only actor.training_backend "
+            f"'megatron' or 'fsdp', found {training_backend!r}."
+        )
+    if training_backend == "fsdp" and OmegaConf.select(
+        cfg, "algorithm.importance_sampling_fix", default=False
+    ):
+        raise ValueError(
+            "Async agent training with the FSDP multi-agent actor does not "
+            "support algorithm.importance_sampling_fix=True."
+        )
+
+    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if not component_placement.is_disaggregated:
+        raise ValueError(
+            "Async agent training requires the actor and the rollout "
+            "to be deployed on separate GPUs (disaggregated placement); "
+            "the current placement mode is "
+            f"{component_placement.placement_mode.name}."
+        )
+    # Deliberately no setdefault for backend_type: this runs after
+    # validate_sglang_cfg, and filling a default here would bypass its
+    # mutual-exclusion check between serving_mode and the server backend.
+    rollout_backend = cfg.rollout.get("rollout_backend", None)
+    backend_type = OmegaConf.select(
+        cfg, "rollout.sglang.backend_type", default="engine"
+    )
+    if rollout_backend != "sglang" or backend_type != "server":
+        raise ValueError(
+            "Async agent training requires "
+            "rollout.rollout_backend: sglang with "
+            "rollout.sglang.backend_type: server: the weight sync "
+            "pauses and resumes generation through the SGLang server "
+            f"HTTP interface. Found rollout.rollout_backend="
+            f"{rollout_backend!r} and rollout.sglang.backend_type="
+            f"{backend_type!r}."
+        )
+    if cfg.algorithm.get("staleness_threshold", None) is not None:
+        raise ValueError(
+            f"algorithm.staleness_threshold is the embodied async "
+            f"runner's admission setting and is not used by async agent "
+            f"training (found {cfg.algorithm.staleness_threshold}). "
+            "Admission is controlled by rollout_buffer."
+            "max_inflight_groups and rollout_buffer.max_buffered_groups; "
+            "how stale training data may be is bounded by "
+            "rollout_buffer.max_buffered_groups and agentloop."
+            "max_actor_accept_staleness. Remove the field."
+        )
+    task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
+    if task_name is None:
+        raise ValueError(
+            "agentloop.task_name is required in async training: it keys "
+            "the rollout buffer's per-task state and is stamped on "
+            "every rollout request. Set it to the agent task's name "
+            "(e.g. 'searchr1')."
+        )
+    max_actor_accept_staleness = OmegaConf.select(
+        cfg, "agentloop.max_actor_accept_staleness", default=None
+    )
+    if max_actor_accept_staleness is not None and (max_actor_accept_staleness < 0):
+        raise ValueError(
+            f"agentloop.max_actor_accept_staleness must be >= 0, found "
+            f"{max_actor_accept_staleness}: a negative value would drop "
+            "every group as stale."
+        )
+    # Defaults are set here once; the async runner and the rollout
+    # buffer read the fields without further fallbacks.
     with open_dict(cfg):
-        session_cfg = cfg.session_server
-        session_cfg.enable = bool(session_cfg.get("enable", False))
-        if session_cfg.get("group_name", None) is None:
-            session_cfg.group_name = "SessionServer"
-        session_cfg.host = session_cfg.get("host", "0.0.0.0")
-        session_cfg.port = int(session_cfg.get("port", 8030))
-        session_cfg.num_servers = int(session_cfg.get("num_servers", 1))
-        session_cfg.payload_shards = int(session_cfg.get("payload_shards", 1))
-        session_cfg.payload_put_timeout_s = float(
-            session_cfg.get("payload_put_timeout_s", 300.0)
+        if cfg.rollout.get("pause_mode", None) is None:
+            cfg.rollout.pause_mode = "retract"
+        rollout_batch_size = cfg.data.get("rollout_batch_size", None)
+        max_running_requests = cfg.rollout.get("max_running_requests", None)
+        if cfg.get("rollout_buffer", None) is None:
+            cfg.rollout_buffer = {}
+        if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
+            if rollout_batch_size is not None:
+                cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
+        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+            if rollout_batch_size is not None and max_running_requests is not None:
+                group_size = cfg.algorithm.group_size
+                num_instances = component_placement.rollout_num_model_instances
+                # In-flight groups' trajectories run at about 1.2x the
+                # engine capacity: the margin covers in-flight groups
+                # whose trajectories are waiting on tools or on the
+                # group's slowest member.
+                cfg.rollout_buffer.max_inflight_groups = math.ceil(
+                    max_running_requests * num_instances * 1.2 / group_size
+                )
+        if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
+            if rollout_batch_size is not None:
+                cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
+    if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+        raise ValueError(
+            "rollout_buffer.max_inflight_groups is not set and cannot "
+            "be derived: async training derives it from "
+            "rollout.max_running_requests. Set rollout."
+            "max_running_requests or rollout_buffer.max_inflight_groups."
         )
-        session_cfg.max_pending_payload_bytes = int(
-            session_cfg.get("max_pending_payload_bytes", 512 * 1024 * 1024)
+    if cfg.rollout_buffer.max_inflight_groups < 1:
+        raise ValueError(
+            f"rollout_buffer.max_inflight_groups must be >= 1, found "
+            f"{cfg.rollout_buffer.max_inflight_groups}."
         )
-        session_cfg.generate_timeout_s = float(
-            session_cfg.get("generate_timeout_s", 600.0)
+    rollout_batch_size = cfg.data.get("rollout_batch_size", None)
+    if rollout_batch_size is not None and (
+        cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
+    ):
+        raise ValueError(
+            f"rollout_buffer.max_buffered_groups "
+            f"({cfg.rollout_buffer.max_buffered_groups}) must be >= "
+            f"data.rollout_batch_size ({rollout_batch_size}): a smaller "
+            "buffer can never hold a full training batch."
         )
-        # Whole seconds: uvicorn's timeout_keep_alive and sglang's EnvInt
-        # SGLANG_TIMEOUT_KEEP_ALIVE both take ints, and str() of a float
-        # fails EnvInt's parse (it warns and falls back to its default).
-        # Integer-valued floats normalize here; the enabled-path check
-        # below rejects fractional values.
-        for name, default in (("keep_alive_s", 5), ("engine_keep_alive_s", 120)):
-            value = session_cfg.get(name, default)
-            if isinstance(value, float) and value.is_integer():
-                value = int(value)
-            session_cfg[name] = value
-        if session_cfg.get("per_task", None) is None:
-            session_cfg.per_task = {}
-        for task_settings in session_cfg.per_task.values():
-            # A per-task entry without its own timeout falls back to the
-            # default one, so the worker can read it unconditionally.
-            if task_settings.get("generate_timeout_s", None) is None:
-                task_settings.generate_timeout_s = session_cfg.generate_timeout_s
-        session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
-        # Checked before the conversion: dict() of anything else raises a
-        # TypeError naming the call, not the config key.
-        chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
-        if chat_template_kwargs is not None and not isinstance(
-            chat_template_kwargs, (dict, DictConfig)
+    if cfg.rollout_buffer.max_dropped_groups_per_step < 1:
+        raise ValueError(
+            f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
+            f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
+        )
+    if (
+        max_actor_accept_staleness is not None
+        and rollout_batch_size is not None
+        and max_actor_accept_staleness
+        < math.ceil(cfg.rollout_buffer.max_buffered_groups / rollout_batch_size)
+    ):
+        # When the actor is the bottleneck, the oldest buffered group
+        # has waited about max_buffered_groups / rollout_batch_size
+        # steps; a stricter staleness cap would systematically drop it
+        # and waste the generate compute behind it.
+        logging.warning(
+            f"agentloop.max_actor_accept_staleness "
+            f"({max_actor_accept_staleness}) is below the buffer's "
+            f"depth in steps (rollout_buffer.max_buffered_groups "
+            f"{cfg.rollout_buffer.max_buffered_groups} / "
+            f"data.rollout_batch_size {rollout_batch_size}). When "
+            "training is the bottleneck, the oldest buffered groups "
+            "have waited about that many steps and will be dropped "
+            "as stale, wasting the generate compute behind them; the "
+            "actor only waits for new groups when so many are dropped "
+            "that the buffer cannot fill a batch. Raise "
+            "max_actor_accept_staleness or lower max_buffered_groups."
+        )
+    down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
+    if down_sampling_cfg.get("do_down_sampling", False):
+        down_sampling_config = down_sampling_cfg.get("down_sampling_config", None) or {}
+        if not down_sampling_config.get("reject_equal_reward", False):
+            raise ValueError(
+                "Async runs support only reject_equal_reward under "
+                "algorithm.down_sampling.down_sampling_config: group "
+                "filtering runs in the RolloutBufferWorker and "
+                "within-group down sampling is not implemented there."
+            )
+        unsupported = {
+            key: value
+            for key, value in down_sampling_config.items()
+            if key != "reject_equal_reward" and value
+        }
+        if unsupported:
+            raise ValueError(
+                f"Async runs support only reject_equal_reward under "
+                f"algorithm.down_sampling.down_sampling_config; found "
+                f"enabled options {sorted(unsupported.keys())}. Group "
+                "filtering runs in the RolloutBufferWorker and "
+                "within-group down sampling is not implemented there."
+            )
+        if cfg.runner.get("max_steps", -1) < 0:
+            raise ValueError(
+                "algorithm.down_sampling.down_sampling_config."
+                "reject_equal_reward requires an explicit "
+                "runner.max_steps: dropped groups consume prompts "
+                "faster than steps, so the epoch-derived step count "
+                "is wrong."
+            )
+    if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
+        raise ValueError(
+            f"rollout.pause_mode must be one of in_place/retract/drain, "
+            f"found {cfg.rollout.pause_mode!r}."
+        )
+    if cfg.data.get("rollout_batch_size", None) is not None:
+        actor_dp_size = component_placement.actor_dp_size
+        if cfg.data.rollout_batch_size % actor_dp_size != 0:
+            raise ValueError(
+                f"data.rollout_batch_size ({cfg.data.rollout_batch_size}) "
+                f"must be divisible by the actor data-parallel size "
+                f"({actor_dp_size}): each DP rank takes "
+                f"rollout_batch_size // {actor_dp_size} groups per step, "
+                "and a remainder would leave groups behind in "
+                "rollout_channel to be picked up by the next step."
+            )
+    if cfg.rollout.pause_mode == "in_place":
+        logging.warning(
+            "rollout.pause_mode=in_place keeps the prefix cache across "
+            "weight syncs, so later requests reuse prefix KV computed "
+            "with older weights; this staleness is not reflected in "
+            "version_start/version_end. retract is recommended for "
+            "training."
+        )
+    return cfg
+
+
+AGENTIC_SESSION_TASK_TYPES = ("reasoning", "coding_online_rl")
+EMBODIED_SESSION_TASK_TYPES = ("embodied", "embodied_eval")
+
+_SESSION_SERVER_TASK_DEFAULTS: dict[str, dict[str, Any]] = {
+    "agentic": {"transport": "http", "num_servers": 1},
+    "embodied": {"transport": "channel", "num_servers": None},
+}
+
+
+def resolve_session_task_type(
+    cfg: DictConfig, *, allow_unknown: bool = False
+) -> Optional[str]:
+    """Resolve the session server task family from ``cfg``.
+
+    Args:
+        cfg: Full RLinf config.
+        allow_unknown: When ``True``, return ``None`` instead of raising for
+            configs whose task type does not use the session server.
+
+    Raises:
+        ValueError: If ``allow_unknown`` is ``False`` and neither
+            ``runner.task_type`` nor ``rollout.sglang.serving_mode`` matches a
+            supported session server task family.
+    """
+    raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
+    serving_mode = str(
+        OmegaConf.select(cfg, "rollout.sglang.serving_mode", default="") or ""
+    )
+    if raw_task_type in AGENTIC_SESSION_TASK_TYPES:
+        return "agentic"
+    elif raw_task_type in EMBODIED_SESSION_TASK_TYPES or serving_mode == "embodied":
+        return "embodied"
+    elif allow_unknown:
+        return None
+    else:
+        raise ValueError(
+            "Unsupported session server task_type: "
+            f"runner.task_type={raw_task_type!r}, "
+            f"rollout.sglang.serving_mode={serving_mode!r}. "
+            f"Expected runner.task_type in "
+            f"{AGENTIC_SESSION_TASK_TYPES + EMBODIED_SESSION_TASK_TYPES}."
+        )
+
+
+def _coerce_cfg_int(section: DictConfig, key: str, default: int, *, path: str) -> int:
+    raw = section.get(key, None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.")
+        return int(raw)
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{path}.{key} must be an integer, found {raw!r}.") from exc
+
+
+def _coerce_cfg_float(
+    section: DictConfig, key: str, default: float, *, path: str
+) -> float:
+    raw = section.get(key, None)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{path}.{key} must be a number, found {raw!r}.")
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{path}.{key} must be a number, found {raw!r}.") from exc
+
+
+def _validate_embodied_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    if bool(OmegaConf.select(cfg, "runner.enable_decoupled_mode", default=False)):
+        raise ValueError(
+            "Embodied SGLang rollout requires runner.enable_decoupled_mode=False, "
+            "found True."
+        )
+    if cfg.session_server.transport != "channel":
+        raise ValueError(
+            "session_server.enable requires session_server.transport "
+            f"'channel' for embodied tasks, found {cfg.session_server.transport!r}."
+        )
+    if not only_eval and cfg.session_server.http_max_retries != 0:
+        raise ValueError(
+            "Embodied SGLang training requires session_server.http_max_retries=0, "
+            f"found {cfg.session_server.http_max_retries!r}."
+        )
+    if cfg.session_server.topk_log_probs > 0:
+        raise ValueError(
+            "session_server.topk_log_probs is only supported for agentic "
+            f"session server tasks, found {cfg.session_server.topk_log_probs!r}."
+        )
+    with open_dict(cfg):
+        if cfg.rollout.get("router", None) is None:
+            cfg.rollout.router = {}
+        router_cfg = cfg.rollout.router
+        router_cfg.enable = bool(router_cfg.get("enable", False))
+        if router_cfg.enable:
+            router_cfg.type = router_cfg.get("type", None) or "sglang"
+            router_cfg.group_name = (
+                router_cfg.get("group_name", None) or "SGLangRouterGroup"
+            )
+            router_cfg.node_group = router_cfg.get("node_group", None)
+            router_cfg.policy = router_cfg.get("policy", None) or "round_robin"
+            router_cfg.disable_retries = bool(
+                True
+                if router_cfg.get("disable_retries", None) is None
+                else router_cfg.get("disable_retries")
+            )
+            router_cfg.disable_health_check = bool(
+                True
+                if router_cfg.get("disable_health_check", None) is None
+                else router_cfg.get("disable_health_check")
+            )
+            router_cfg.request_timeout_secs = _coerce_cfg_int(
+                router_cfg,
+                "request_timeout_secs",
+                max(600, math.ceil(cfg.session_server.generate_timeout_s)),
+                path="rollout.router",
+            )
+            router_cfg.log_level = router_cfg.get("log_level", None) or "warn"
+
+    if cfg.rollout.router.enable:
+        if cfg.rollout.router.type != "sglang":
+            raise ValueError(
+                f"rollout.router.type must be 'sglang' when "
+                f"rollout.router.enable is true, found {cfg.rollout.router.type!r}."
+            )
+        allowed_policies = ("round_robin", "random", "manual", "cache_aware")
+        if cfg.rollout.router.policy not in allowed_policies:
+            raise ValueError(
+                f"rollout.router.policy must be one of {allowed_policies} "
+                f"when rollout.router.enable is true (the peer-address "
+                f"whitelist blocks /v1/loads), found {cfg.rollout.router.policy!r}."
+            )
+        if not cfg.rollout.router.disable_health_check:
+            raise ValueError(
+                "rollout.router.disable_health_check must be true when "
+                "rollout.router.enable is true so periodic /health probes "
+                f"do not hit offloaded engines, found "
+                f"{cfg.rollout.router.disable_health_check!r}."
+            )
+        if float(cfg.rollout.router.request_timeout_secs) < float(
+            cfg.session_server.generate_timeout_s
         ):
             raise ValueError(
-                f"session_server.chat_template_kwargs must be a mapping of chat "
-                f"template arguments, found {chat_template_kwargs!r}."
+                f"rollout.router.request_timeout_secs "
+                f"({cfg.rollout.router.request_timeout_secs}) must be >= "
+                f"session_server.generate_timeout_s "
+                f"({cfg.session_server.generate_timeout_s})."
             )
-        session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
-    if not cfg.session_server.enable:
-        return cfg
+        router_pool_idle = _coerce_cfg_float(
+            cfg.rollout.router,
+            "pool_idle_timeout_secs",
+            50.0,
+            path="rollout.router",
+        )
+        if not math.isfinite(router_pool_idle) or router_pool_idle < 0:
+            raise ValueError(
+                "rollout.router.pool_idle_timeout_secs must be finite and >= 0, "
+                f"found {router_pool_idle!r}."
+            )
+        if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
+            raise ValueError(
+                f"session_server.engine_keep_alive_s "
+                f"({cfg.session_server.engine_keep_alive_s}) must be greater "
+                f"than rollout.router.pool_idle_timeout_secs "
+                f"({router_pool_idle}) to avoid ECONNRESET on pooled idle "
+                "connections."
+            )
+        try:
+            import sglang_router  # noqa: F401
+        except ImportError:
+            raise ValueError(
+                "rollout.router.type 'sglang' requires the sglang_router "
+                "package; install it in the training environment."
+            )
+    else:
+        if cfg.session_server.engine_keep_alive_s <= 4:
+            raise ValueError(
+                f"session_server.engine_keep_alive_s "
+                f"({cfg.session_server.engine_keep_alive_s}) must be > 4 when "
+                "rollout.router.enable is false: direct backend HTTP clients "
+                "hold idle connections for 4.0 s, so 4 or less risks "
+                "ECONNRESET on pooled idle connections."
+            )
 
-    reward_cfg = cfg.get("reward", None)
-    reward_type = (
-        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
-    )
-    if reward_type != "searchr1":
+
+def _validate_agentic_session_server_cfg(cfg: DictConfig, *, only_eval: bool) -> None:
+    del only_eval
+    _validate_agentic_tokenizer_cfg(cfg)
+    if cfg.session_server.transport != "http":
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
-            f"found {reward_type!r}."
+            "session_server.enable currently requires session_server.transport "
+            f"'http' for agentic tasks, found {cfg.session_server.transport!r}."
+        )
+    if cfg.session_server.max_concurrent_requests is not None:
+        raise ValueError(
+            "session_server.max_concurrent_requests is only used by embodied "
+            "SGLang tasks; leave it unset (null) for agentic tasks and control "
+            "concurrency via rollout_buffer.max_inflight_groups, found "
+            f"{cfg.session_server.max_concurrent_requests!r}."
         )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -2866,20 +4053,11 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "async runner drives the session servers (the synchronous and "
             "eval runners keep the generate channels)."
         )
-    if cfg.actor.training_backend != "megatron":
+    if cfg.actor.training_backend not in ("megatron", "fsdp"):
         raise ValueError(
-            f"session_server.enable requires actor.training_backend "
-            f"'megatron' (the session payload is assembled by "
-            f"MAMegatronActor), found {cfg.actor.training_backend!r}."
-        )
-    backend_type = OmegaConf.select(
-        cfg, "rollout.sglang.backend_type", default="engine"
-    )
-    if backend_type != "server":
-        raise ValueError(
-            f"session_server.enable requires rollout.sglang.backend_type "
-            f"'server', found {backend_type!r}: the session servers forward "
-            "generates to the engines' HTTP frontends."
+            f"session_server.enable requires actor.training_backend to be "
+            f"'megatron' or 'fsdp' (the session payload is assembled by "
+            f"MAMegatronActor or MAFSDPActor), found {cfg.actor.training_backend!r}."
         )
     if cfg.rollout.get("pause_mode", None) == "drain":
         raise ValueError(
@@ -2895,25 +4073,45 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout.get("router", None) is None:
             cfg.rollout.router = {}
         router_cfg = cfg.rollout.router
-        router_cfg.type = router_cfg.get("type", "sglang")
-        router_cfg.policy = router_cfg.get("policy", "manual")
-        router_cfg.assignment_mode = router_cfg.get("assignment_mode", "min_load")
-        router_cfg.disable_retries = bool(router_cfg.get("disable_retries", True))
-        router_cfg.request_timeout_secs = int(
-            router_cfg.get("request_timeout_secs", 1800)
+        if router_cfg.get("enable", None) is None:
+            router_cfg.enable = True
+        else:
+            router_cfg.enable = bool(router_cfg.enable)
+        router_cfg.type = router_cfg.get("type", None) or "sglang"
+        router_cfg.policy = router_cfg.get("policy", None) or "manual"
+        router_cfg.assignment_mode = (
+            router_cfg.get("assignment_mode", None) or "min_load"
+        )
+        router_cfg.disable_retries = bool(
+            True
+            if router_cfg.get("disable_retries", None) is None
+            else router_cfg.get("disable_retries")
+        )
+        router_cfg.request_timeout_secs = _coerce_cfg_int(
+            router_cfg, "request_timeout_secs", 1800, path="rollout.router"
         )
         # int, not float: the router CLI's argparse declares type=int for
         # max-idle-secs, and str(600.0) would make the process exit at
         # startup.
-        router_cfg.max_idle_secs = int(router_cfg.get("max_idle_secs", 600))
+        router_cfg.max_idle_secs = _coerce_cfg_int(
+            router_cfg, "max_idle_secs", 600, path="rollout.router"
+        )
         router_cfg.disable_health_check = bool(
-            router_cfg.get("disable_health_check", True)
+            True
+            if router_cfg.get("disable_health_check", None) is None
+            else router_cfg.get("disable_health_check")
         )
-        router_cfg.max_concurrent_requests = int(
-            router_cfg.get("max_concurrent_requests", -1)
+        router_cfg.max_concurrent_requests = _coerce_cfg_int(
+            router_cfg, "max_concurrent_requests", -1, path="rollout.router"
         )
-        router_cfg.log_level = router_cfg.get("log_level", "warn")
+        router_cfg.log_level = router_cfg.get("log_level", None) or "warn"
 
+    if not cfg.rollout.router.enable:
+        raise ValueError(
+            "session_server.enable requires rollout.router.enable to be true "
+            "for agentic tasks: the session servers forward generates through "
+            "a router so a group's requests stay on one engine."
+        )
     if cfg.rollout.router.type != "sglang":
         raise ValueError(
             f"session_server.enable requires rollout.router.type 'sglang': "
@@ -2958,30 +4156,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "auto-scheduler migration moves requests between rollout "
             "instances, which breaks the router's per-group worker pinning."
         )
-    for name in ("keep_alive_s", "engine_keep_alive_s"):
-        if not isinstance(cfg.session_server[name], int) or isinstance(
-            cfg.session_server[name], bool
-        ):
-            raise ValueError(
-                f"session_server.{name} must be a whole number of seconds "
-                f"(uvicorn's timeout_keep_alive and sglang's "
-                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
-                f"{cfg.session_server[name]!r}."
-            )
-    if cfg.session_server.keep_alive_s <= 1:
-        raise ValueError(
-            f"session_server.keep_alive_s must be > 1, found "
-            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
-            "clients hold idle connections one second shorter than this, "
-            "and a value of 1 or less leaves them no keepalive window."
-        )
     # The router's forwarding client holds idle connections for
     # pool_idle_timeout_secs. sglang-router 0.3.x has no such key and
     # hardcodes 50 s (sgl-model-gateway
     # app_context.rs, `.pool_idle_timeout(Duration::from_secs(50))`), so
     # fall back to that hardcoded value; newer routers expose it as a CLI
     # flag with the same default.
-    router_pool_idle = float(cfg.rollout.router.get("pool_idle_timeout_secs", 50))
+    router_pool_idle = _coerce_cfg_float(
+        cfg.rollout.router,
+        "pool_idle_timeout_secs",
+        50.0,
+        path="rollout.router",
+    )
+    if not math.isfinite(router_pool_idle) or router_pool_idle < 0:
+        raise ValueError(
+            "rollout.router.pool_idle_timeout_secs must be finite and >= 0, "
+            f"found {router_pool_idle!r}."
+        )
     if cfg.session_server.engine_keep_alive_s <= router_pool_idle:
         raise ValueError(
             f"session_server.engine_keep_alive_s "
@@ -3010,6 +4201,445 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "session_server.enable with a single rollout instance: the "
             "router adds a forwarding hop but no routing; it stays "
             "supported so single-node runs need no separate config."
+        )
+
+
+def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
+    """Fill the session_server defaults and check the enabled path.
+
+    Configs without a ``session_server`` block return unchanged: every
+    default below and every check is conditioned on the block (the
+    enabled path additionally on ``enable``), so existing yamls never see
+    new keys or new failures.
+    """
+    if cfg.get("session_server", None) is None:
+        return cfg
+
+    raw_task_type = str(OmegaConf.select(cfg, "runner.task_type", default="") or "")
+    default_task_type = resolve_session_task_type(cfg, allow_unknown=True)
+    task_defaults = _SESSION_SERVER_TASK_DEFAULTS.get(
+        default_task_type,
+        {"transport": "http", "num_servers": 1},
+    )
+    only_eval = bool(
+        OmegaConf.select(cfg, "runner.only_eval", default=False)
+        or raw_task_type == "embodied_eval"
+    )
+    default_transport = task_defaults["transport"]
+
+    with open_dict(cfg):
+        session_cfg = cfg.session_server
+        session_cfg.enable = bool(session_cfg.get("enable", False))
+        session_cfg.transport = str(
+            session_cfg.get("transport", default_transport) or default_transport
+        )
+        if session_cfg.get("group_name", None) is None:
+            session_cfg.group_name = "SessionServer"
+        session_cfg.node_group = session_cfg.get("node_group", None)
+        session_cfg.host = session_cfg.get("host", None) or "0.0.0.0"
+        session_cfg.port = _coerce_cfg_int(
+            session_cfg, "port", 8030, path="session_server"
+        )
+        raw_num_servers = session_cfg.get("num_servers", None)
+        if raw_num_servers is None:
+            session_cfg.num_servers = task_defaults["num_servers"]
+        else:
+            session_cfg.num_servers = _coerce_cfg_int(
+                session_cfg, "num_servers", 1, path="session_server"
+            )
+        session_cfg.payload_shards = _coerce_cfg_int(
+            session_cfg, "payload_shards", 1, path="session_server"
+        )
+        session_cfg.payload_put_timeout_s = _coerce_cfg_float(
+            session_cfg, "payload_put_timeout_s", 300.0, path="session_server"
+        )
+        session_cfg.max_pending_payload_bytes = _coerce_cfg_int(
+            session_cfg,
+            "max_pending_payload_bytes",
+            512 * 1024 * 1024,
+            path="session_server",
+        )
+        session_cfg.generate_timeout_s = _coerce_cfg_float(
+            session_cfg, "generate_timeout_s", 600.0, path="session_server"
+        )
+        raw_max_concurrent = session_cfg.get("max_concurrent_requests", None)
+        session_cfg.max_concurrent_requests = (
+            None
+            if raw_max_concurrent is None
+            else _coerce_cfg_int(
+                session_cfg, "max_concurrent_requests", 1, path="session_server"
+            )
+        )
+        session_cfg.http_max_retries = _coerce_cfg_int(
+            session_cfg,
+            "http_max_retries",
+            5 if only_eval else 0,
+            path="session_server",
+        )
+        session_cfg.http_retry_backoff_s = _coerce_cfg_float(
+            session_cfg, "http_retry_backoff_s", 1.0, path="session_server"
+        )
+        # Whole seconds: uvicorn's timeout_keep_alive and sglang's EnvInt
+        # SGLANG_TIMEOUT_KEEP_ALIVE both take ints, and str() of a float
+        # fails EnvInt's parse (it warns and falls back to its default).
+        # Integer-valued floats normalize here; the enabled-path check
+        # below rejects fractional values.
+        for name, default in (("keep_alive_s", 5), ("engine_keep_alive_s", 120)):
+            raw_value = session_cfg.get(name, None)
+            value = default if raw_value is None else raw_value
+            if isinstance(value, float) and value.is_integer():
+                value = int(value)
+            session_cfg[name] = value
+        raw_per_task = session_cfg.get("per_task", None)
+        if raw_per_task is None:
+            session_cfg.per_task = {}
+        elif not isinstance(raw_per_task, (dict, DictConfig)):
+            raise ValueError(
+                "session_server.per_task must be a mapping of task settings, "
+                f"found {raw_per_task!r}."
+            )
+        for task_name, task_settings in session_cfg.per_task.items():
+            if not isinstance(task_settings, (dict, DictConfig)):
+                raise ValueError(
+                    f"session_server.per_task.{task_name} must be a mapping, "
+                    f"found {task_settings!r}."
+                )
+            # A per-task entry without its own timeout falls back to the
+            # default one, so the worker can read it unconditionally.
+            if task_settings.get("generate_timeout_s", None) is None:
+                task_settings.generate_timeout_s = session_cfg.generate_timeout_s
+        session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.topk_log_probs = _coerce_cfg_int(
+            session_cfg, "topk_log_probs", 0, path="session_server"
+        )
+        raw_use_media_urls = session_cfg.get("use_media_urls", True)
+        session_cfg.use_media_urls = (
+            True if raw_use_media_urls is None else bool(raw_use_media_urls)
+        )
+        if "max_media_store_bytes" not in session_cfg:
+            session_cfg.max_media_store_bytes = 8 * 1024**3
+        elif session_cfg.max_media_store_bytes is not None:
+            session_cfg.max_media_store_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_media_store_bytes",
+                8 * 1024**3,
+                path="session_server",
+            )
+        # Checked before the conversion: dict() of anything else raises a
+        # TypeError naming the call, not the config key.
+        chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
+        if chat_template_kwargs is not None and not isinstance(
+            chat_template_kwargs, (dict, DictConfig)
+        ):
+            raise ValueError(
+                f"session_server.chat_template_kwargs must be a mapping of chat "
+                f"template arguments, found {chat_template_kwargs!r}."
+            )
+        session_cfg.chat_template_kwargs = dict(chat_template_kwargs or {})
+    if not cfg.session_server.enable:
+        return cfg
+
+    if cfg.session_server.transport not in ("channel", "http"):
+        raise ValueError(
+            "session_server.transport must be 'channel' or 'http', "
+            f"found {cfg.session_server.transport!r}."
+        )
+    if (
+        cfg.session_server.num_servers is not None
+        and cfg.session_server.num_servers < 1
+    ):
+        raise ValueError(
+            "session_server.num_servers must be >= 1 or None, "
+            f"found {cfg.session_server.num_servers!r}."
+        )
+    if cfg.session_server.payload_shards < 1:
+        raise ValueError(
+            "session_server.payload_shards must be >= 1, "
+            f"found {cfg.session_server.payload_shards!r}."
+        )
+    if cfg.session_server.topk_log_probs < 0:
+        raise ValueError(
+            "session_server.topk_log_probs must be >= 0, "
+            f"found {cfg.session_server.topk_log_probs!r}."
+        )
+    if cfg.session_server.http_max_retries < 0:
+        raise ValueError(
+            "session_server.http_max_retries must be >= 0, "
+            f"found {cfg.session_server.http_max_retries!r}."
+        )
+    if (
+        not math.isfinite(cfg.session_server.http_retry_backoff_s)
+        or cfg.session_server.http_retry_backoff_s < 0
+    ):
+        raise ValueError(
+            "session_server.http_retry_backoff_s must be finite and >= 0, "
+            f"found {cfg.session_server.http_retry_backoff_s!r}."
+        )
+    if (
+        not math.isfinite(cfg.session_server.generate_timeout_s)
+        or cfg.session_server.generate_timeout_s <= 0
+    ):
+        raise ValueError(
+            "session_server.generate_timeout_s must be finite and > 0, "
+            f"found {cfg.session_server.generate_timeout_s!r}."
+        )
+    for task_name, task_settings in cfg.session_server.per_task.items():
+        task_timeout = _coerce_cfg_float(
+            task_settings,
+            "generate_timeout_s",
+            cfg.session_server.generate_timeout_s,
+            path=f"session_server.per_task.{task_name}",
+        )
+        if not math.isfinite(task_timeout) or task_timeout <= 0:
+            raise ValueError(
+                f"session_server.per_task.{task_name}.generate_timeout_s must be "
+                f"finite and > 0, found {task_timeout!r}."
+            )
+        with open_dict(task_settings):
+            task_settings.generate_timeout_s = task_timeout
+    if (
+        not math.isfinite(cfg.session_server.payload_put_timeout_s)
+        or cfg.session_server.payload_put_timeout_s <= 0
+    ):
+        raise ValueError(
+            "session_server.payload_put_timeout_s must be finite and > 0, "
+            f"found {cfg.session_server.payload_put_timeout_s!r}."
+        )
+    if cfg.session_server.max_pending_payload_bytes <= 0:
+        raise ValueError(
+            "session_server.max_pending_payload_bytes must be > 0, "
+            f"found {cfg.session_server.max_pending_payload_bytes!r}."
+        )
+    if (
+        cfg.session_server.max_media_store_bytes is not None
+        and cfg.session_server.max_media_store_bytes <= 0
+    ):
+        raise ValueError(
+            "session_server.max_media_store_bytes must be a positive int "
+            f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
+        cfg.session_server.max_concurrent_requests is not None
+        and cfg.session_server.max_concurrent_requests < 1
+    ):
+        raise ValueError(
+            "session_server.max_concurrent_requests must be >= 1 or None, "
+            f"found {cfg.session_server.max_concurrent_requests!r}."
+        )
+    for name in ("keep_alive_s", "engine_keep_alive_s"):
+        if (
+            not isinstance(cfg.session_server[name], int)
+            or isinstance(cfg.session_server[name], bool)
+            or cfg.session_server[name] <= 0
+        ):
+            raise ValueError(
+                f"session_server.{name} must be a positive whole number of seconds "
+                f"(uvicorn's timeout_keep_alive and sglang's "
+                f"SGLANG_TIMEOUT_KEEP_ALIVE both take ints), found "
+                f"{cfg.session_server[name]!r}."
+            )
+    if cfg.session_server.transport == "http" and cfg.session_server.keep_alive_s <= 1:
+        raise ValueError(
+            f"session_server.keep_alive_s must be > 1, found "
+            f"{cfg.session_server.keep_alive_s}: the session server's HTTP "
+            "clients hold idle connections one second shorter than this, "
+            "and a value of 1 or less leaves them no keepalive window."
+        )
+
+    rollout_backend = OmegaConf.select(cfg, "rollout.rollout_backend", default=None)
+    if rollout_backend is not None and rollout_backend != "sglang":
+        raise ValueError(
+            f"session_server.enable requires rollout.rollout_backend 'sglang', "
+            f"found {rollout_backend!r}."
+        )
+    backend_type = OmegaConf.select(
+        cfg, "rollout.sglang.backend_type", default="engine"
+    )
+    if backend_type != "server":
+        raise ValueError(
+            f"session_server.enable requires rollout.sglang.backend_type "
+            f"'server', found {backend_type!r}: the session servers forward "
+            "generates to the engines' HTTP frontends."
+        )
+    sglang_env = OmegaConf.select(cfg, "rollout.sglang.env", default=None)
+    if isinstance(sglang_env, (dict, DictConfig)) and (
+        "SGLANG_TIMEOUT_KEEP_ALIVE" in sglang_env
+    ):
+        raise ValueError(
+            "rollout.sglang.env must not set 'SGLANG_TIMEOUT_KEEP_ALIVE' when "
+            "session_server.enable is true; configure "
+            "session_server.engine_keep_alive_s instead."
+        )
+
+    session_task_type = resolve_session_task_type(cfg)
+    if session_task_type == "agentic":
+        _validate_agentic_session_server_cfg(cfg, only_eval=only_eval)
+    elif session_task_type == "embodied":
+        _validate_embodied_session_server_cfg(cfg, only_eval=only_eval)
+    else:
+        raise ValueError(
+            f"session_server.enable is not supported for runner.task_type "
+            f"{raw_task_type or session_task_type!r}."
+        )
+    return cfg
+
+
+def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate algorithm score-centering settings."""
+    if not bool(OmegaConf.select(cfg, "algorithm.score_centering", default=False)):
+        return cfg
+
+    task_type = OmegaConf.select(cfg, "runner.task_type", default=None)
+    if bool(OmegaConf.select(cfg, "runner.only_eval", default=False)) or task_type in (
+        "embodied_eval",
+        "reasoning_eval",
+    ):
+        return cfg
+
+    if task_type is not None and task_type != "reasoning":
+        raise ValueError(
+            "algorithm.score_centering=True is only supported for "
+            f"runner.task_type='reasoning', found {task_type!r}."
+        )
+
+    backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    is_dynamic = OmegaConf.select(
+        cfg, "agentloop.is_dynamic_rollout_batch", default=None
+    )
+
+    loss_type = OmegaConf.select(cfg, "algorithm.loss_type", default=None)
+    if not isinstance(loss_type, str) or loss_type.lower() != "reinforce":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"algorithm.loss_type='reinforce', found {loss_type!r}."
+        )
+    if bool(OmegaConf.select(cfg, "algorithm.importance_sampling_fix", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True cannot be combined with "
+            "algorithm.importance_sampling_fix=True."
+        )
+    if backend is not None and backend != "fsdp":
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"actor.training_backend='fsdp', found {backend!r}."
+        )
+    if (
+        OmegaConf.select(cfg, "actor", default=None) is not None
+        or is_dynamic is not None
+    ) and not bool(is_dynamic):
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            "agentloop.is_dynamic_rollout_batch=True (MAFSDPActor)."
+        )
+
+    # Match SGLangWorker.get_default_sampling_params() precedence: rollout
+    # overrides algorithm when present.
+    rollout_sampling_cfg = OmegaConf.select(
+        cfg, "rollout.sampling_params", default=None
+    )
+    algo_sampling_cfg = OmegaConf.select(cfg, "algorithm.sampling_params", default=None)
+    sampling_cfg = (
+        rollout_sampling_cfg
+        if rollout_sampling_cfg is not None
+        else (algo_sampling_cfg if algo_sampling_cfg is not None else {})
+    )
+    raw_temp = sampling_cfg.get("temperature", 1.0)
+    if (
+        isinstance(raw_temp, bool)
+        or not isinstance(raw_temp, (int, float))
+        or not math.isfinite(float(raw_temp))
+        or float(raw_temp) <= 0.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            f"sampling (temperature > 0), found temperature={raw_temp!r}."
+        )
+    if rollout_sampling_cfg is not None:
+        algo_temp = OmegaConf.select(
+            cfg, "algorithm.sampling_params.temperature", default=None
+        )
+        if (
+            isinstance(algo_temp, bool)
+            or not isinstance(algo_temp, (int, float))
+            or not math.isfinite(float(algo_temp))
+            or float(algo_temp) <= 0.0
+            or float(algo_temp) != float(raw_temp)
+        ):
+            raise ValueError(
+                "algorithm.score_centering=True requires "
+                "rollout.sampling_params.temperature to match "
+                "algorithm.sampling_params.temperature, found "
+                f"rollout={raw_temp!r}, algorithm={algo_temp!r}."
+            )
+    do_sample = sampling_cfg.get("do_sample", True)
+    if do_sample is False:
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            "sampling (do_sample=True), found do_sample=False."
+        )
+    use_greedy = sampling_cfg.get("use_greedy", False)
+    if use_greedy is True:
+        raise ValueError(
+            "algorithm.score_centering=True requires stochastic full-support "
+            "sampling (use_greedy=False), found use_greedy=True."
+        )
+    raw_top_p = sampling_cfg.get("top_p", 1.0)
+    if raw_top_p is not None and (
+        isinstance(raw_top_p, bool)
+        or not isinstance(raw_top_p, (int, float))
+        or not math.isfinite(float(raw_top_p))
+        or float(raw_top_p) != 1.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_p=1.0), found top_p={raw_top_p!r}."
+        )
+    raw_top_k = sampling_cfg.get("top_k", -1)
+    if raw_top_k is not None and (
+        isinstance(raw_top_k, bool) or not isinstance(raw_top_k, int) or raw_top_k != -1
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (top_k=-1), found top_k={raw_top_k!r}."
+        )
+    raw_min_p = sampling_cfg.get("min_p", None)
+    if raw_min_p is not None and (
+        isinstance(raw_min_p, bool)
+        or not isinstance(raw_min_p, (int, float))
+        or not math.isfinite(float(raw_min_p))
+        or float(raw_min_p) != 0.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            f"sampling (min_p=0.0 or null), found min_p={raw_min_p!r}."
+        )
+    raw_rep_pen = sampling_cfg.get("repetition_penalty", None)
+    if raw_rep_pen is not None and (
+        isinstance(raw_rep_pen, bool)
+        or not isinstance(raw_rep_pen, (int, float))
+        or not math.isfinite(float(raw_rep_pen))
+        or float(raw_rep_pen) != 1.0
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support "
+            "sampling (repetition_penalty=1.0 or null), "
+            f"found repetition_penalty={raw_rep_pen!r}."
+        )
+    if not bool(OmegaConf.select(cfg, "session_server.enable", default=False)):
+        raise ValueError(
+            "algorithm.score_centering=True requires session_server.enable=True "
+            "with session_server.topk_log_probs > 0: no rollout worker without "
+            "session_server currently populates rollout_topk_ids / "
+            "rollout_topk_logprobs."
+        )
+    session_cfg = OmegaConf.select(cfg, "session_server", default=None)
+    topk_log_probs = _coerce_cfg_int(
+        session_cfg, "topk_log_probs", 0, path="session_server"
+    )
+    if topk_log_probs <= 0:
+        raise ValueError(
+            "algorithm.score_centering=True requires "
+            f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
         )
     return cfg
 
@@ -3082,6 +4712,8 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_importance_sampling_cfg(cfg.algorithm)
+        _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3117,11 +4749,12 @@ def adv_requires_group_baseline(
     """
     if not adv_type:
         return False
-    adv_type = adv_type.lower()
-    if adv_type in ("grpo", "grpo_dynamic"):
-        return True
-    if adv_type == "reinpp":
+    key = adv_type.lower()
+    if key == "reinpp":
         return bool(use_reinpp_baseline)
+    spec = _load_advantage_specs().get(key)
+    if spec is not None:
+        return spec.requires_group_baseline
     return False
 
 
@@ -3155,7 +4788,134 @@ def _validate_lm_head_chunk_size(cfg: DictConfig) -> None:
         )
 
 
+def _get_policy_loss_spec(loss_type: Optional[str]):
+    """Return the registered PolicyLossSpec for ``loss_type``, or None."""
+    if not isinstance(loss_type, str):
+        return None
+    import rlinf.algorithms.losses  # noqa: F401
+    from rlinf.algorithms.registry import LOSS_REGISTRY, get_policy_loss_spec
+
+    load_user_extension_module()
+    if loss_type.lower() not in LOSS_REGISTRY:
+        return None
+    return get_policy_loss_spec(loss_type)
+
+
+def _validate_importance_sampling_cfg(
+    algorithm_cfg: DictConfig, *, is_dynamic_rollout_batch: bool = False
+) -> None:
+    """Validate ``algorithm.importance_sampling_fix`` requirements."""
+    if not algorithm_cfg.get("importance_sampling_fix", False):
+        return
+    if is_dynamic_rollout_batch:
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors do not support "
+            "algorithm.importance_sampling_fix=True."
+        )
+    loss_type = algorithm_cfg.get("loss_type", None)
+    loss_spec = _get_policy_loss_spec(loss_type)
+    assert loss_spec is not None and loss_spec.supports_importance_sampling_fix, (
+        "Expected a policy loss registered with "
+        "supports_importance_sampling_fix=True with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {loss_type!r}."
+    )
+    importance_sampling_clip = algorithm_cfg.get("importance_sampling_clip", None)
+    assert (
+        isinstance(importance_sampling_clip, (int, float))
+        and not isinstance(importance_sampling_clip, bool)
+        and math.isfinite(importance_sampling_clip)
+        and importance_sampling_clip > 0
+    ), (
+        "Expected a positive algorithm.importance_sampling_clip with "
+        "algorithm.importance_sampling_fix=True, "
+        f"got {importance_sampling_clip!r}."
+    )
+    assert algorithm_cfg.get("recompute_logprobs", False), (
+        "Expected algorithm.recompute_logprobs=True with "
+        "algorithm.importance_sampling_fix=True, got "
+        f"{algorithm_cfg.get('recompute_logprobs')!r}."
+    )
+
+
+def _validate_loss_agg_cfg(
+    algorithm_cfg: DictConfig,
+    critic_cfg: Optional[DictConfig] = None,
+    task_type: Optional[str] = None,
+) -> None:
+    """Validate ``algorithm.loss_agg_func``, ``loss_agg_norm_constant``, and loss scaling."""
+    from rlinf.algorithms.registry import get_loss_agg_func
+    from rlinf.utils.utils import (
+        masked_mean,
+        validate_positive_norm_constant,
+        validate_valid_token_scale_cfg,
+    )
+
+    norm_constant = algorithm_cfg.get("loss_agg_norm_constant", None)
+    if norm_constant is not None:
+        validate_positive_norm_constant(
+            norm_constant, "algorithm.loss_agg_norm_constant"
+        )
+
+    use_valid_token_scale = validate_valid_token_scale_cfg(algorithm_cfg)
+    if use_valid_token_scale and task_type == "embodied":
+        raise ValueError(
+            "algorithm.use_valid_token_scale=True is not supported for "
+            "runner.task_type='embodied'."
+        )
+    if (critic_cfg or {}).get("use_critic_model", False) and algorithm_cfg.get(
+        "loss_scales"
+    ):
+        raise ValueError(
+            "critic.use_critic_model=True cannot be combined with "
+            f"non-empty algorithm.loss_scales={algorithm_cfg.get('loss_scales')!r}."
+        )
+
+    loss_agg_func = algorithm_cfg.get("loss_agg_func", None)
+    if loss_agg_func is not None:
+        load_user_extension_module()
+        resolved = get_loss_agg_func(loss_agg_func, algorithm_cfg=algorithm_cfg)
+        if use_valid_token_scale and resolved is not masked_mean:
+            raise ValueError(
+                "algorithm.use_valid_token_scale=True requires "
+                f"algorithm.loss_agg_func='token-mean', got {loss_agg_func!r}."
+            )
+
+
+def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate PPO dual-clip and log-ratio clipping options in ``algorithm``."""
+    from rlinf.algorithms.utils import resolve_clip_ratio_c
+
+    resolve_clip_ratio_c(algorithm_cfg.get("clip_ratio_c", None))
+    clip_min = algorithm_cfg.get("clip_log_ratio_min", None)
+    clip_max = algorithm_cfg.get("clip_log_ratio_max", None)
+    for name, value in (
+        ("algorithm.clip_log_ratio_min", clip_min),
+        ("algorithm.clip_log_ratio_max", clip_max),
+    ):
+        if value is None:
+            continue
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+        ):
+            raise ValueError(
+                f"Expected {name} to be None or a finite number, got {value!r}."
+            )
+    if (
+        clip_min is not None
+        and clip_max is not None
+        and float(clip_min) > float(clip_max)
+    ):
+        raise ValueError(
+            "Expected algorithm.clip_log_ratio_min <= algorithm.clip_log_ratio_max, "
+            f"got {clip_min!r} > {clip_max!r}."
+        )
+
+
 def validate_cfg(cfg: DictConfig) -> DictConfig:
+    load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
 
     with open_dict(cfg):
@@ -3165,6 +4925,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             cfg.runner.per_worker_log_path = os.path.join(
                 cfg.runner.logger.log_path, "worker_logs"
             )
+        max_ckpt_to_keep = cfg.runner.get("max_ckpt_to_keep", None)
+        if max_ckpt_to_keep is not None:
+            if isinstance(max_ckpt_to_keep, bool) or not isinstance(
+                max_ckpt_to_keep, int
+            ):
+                raise ValueError(
+                    "runner.max_ckpt_to_keep must be an integer or None, "
+                    f"got {max_ckpt_to_keep!r}."
+                )
+        cfg.runner.max_ckpt_to_keep = max_ckpt_to_keep
         profiling_cfg = cfg.cluster.get("profiling", None)
         if profiling_cfg is not None and bool(profiling_cfg.get("enabled", True)):
             if not profiling_cfg.get("output_dir", None):
@@ -3191,16 +4961,24 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 "trace/trace_events.jsonl",
             )
 
+    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
+        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
+    )
+    cfg = validate_score_centering_cfg(cfg)
+
     # Init cluster
     Cluster(
         cluster_cfg=cfg.cluster,
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
-    assert cfg.runner.task_type in SUPPORTED_TASK_TYPE, (
-        f"task_type must be one of {SUPPORTED_TASK_TYPE}"
-    )
     _validate_lm_head_chunk_size(cfg)
+    if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
+        if _parse_rollout_match_actor_precision(cfg):
+            raise ValueError(
+                "rollout.match_actor_precision=True is only supported for "
+                f"embodied and offline tasks, got task_type={cfg.runner.task_type!r}."
+            )
     actor_hf_config = None
     if OmegaConf.select(
         cfg, "actor.training_backend"
@@ -3253,6 +5031,12 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"within-group baseline and requires algorithm.group_size > 1, "
                 f"got {cfg.algorithm.group_size}."
             )
+        if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
+            _validate_loss_agg_cfg(
+                cfg.algorithm,
+                cfg.get("critic", None),
+                task_type=cfg.runner.task_type,
+            )
 
     assert cfg.actor.training_backend in SUPPORTED_TRAINING_BACKENDS, (
         f"Unsupported training_backend {cfg.actor.training_backend}. Supported training backends are {SUPPORTED_TRAINING_BACKENDS}."
@@ -3301,7 +5085,9 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
 
-    cfg = validate_session_server_cfg(cfg)
+    cfg = validate_async_agent_cfg(cfg)
+    if cfg.runner.task_type != "embodied":
+        cfg = validate_session_server_cfg(cfg)
     return cfg
 
 
@@ -3489,6 +5275,16 @@ def build_transformer_config(cfg) -> "TransformerConfig":
         "enable_cuda_graph": cfg.get("enable_cuda_graph", False),
     }
 
+    if "attention_backend" in cfg and cfg.get("attention_backend") is not None:
+        raise ValueError(
+            "Configure Megatron attention_backend under "
+            "model.mcore_customization_config.attention_backend instead of "
+            "top-level model.attention_backend."
+        )
+
+    valid_transformer_fields = {
+        field.name for field in dataclasses.fields(TransformerConfig)
+    }
     # populate the transformer config dict
     for field in dataclasses.fields(TransformerConfig):
         # config mapping has second highest priority
@@ -3503,13 +5299,38 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
+    # Apply TransformerConfig fields from mcore_customization_config before
+    # construction so __post_init__ checks run, while still allowing
+    # subclass/provider-specific fields (validated against provider on mbridge).
+    extra_custom_fields: dict[str, Any] = {}
+    mcore_customization_config_dict = cfg.get("mcore_customization_config", None)
+    if mcore_customization_config_dict is not None:
+        if not isinstance(mcore_customization_config_dict, (dict, DictConfig)):
+            raise ValueError(
+                "mcore_customization_config must be a mapping, "
+                f"got {type(mcore_customization_config_dict).__name__}."
+            )
+        for key, value in mcore_customization_config_dict.items():
+            if key in valid_transformer_fields:
+                transformer_config_dict[key] = value
+            else:
+                extra_custom_fields[key] = value
+
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
+
+        backend = transformer_config_dict["attention_backend"]
+        try:
+            transformer_config_dict["attention_backend"] = AttnBackend[backend]
+        except KeyError as error:
+            valid = ", ".join(AttnBackend.__members__)
+            raise ValueError(
+                f"Unknown Megatron attention backend {backend!r}; expected one of: {valid}."
+            ) from error
+
     transformer_config = TransformerConfig(**transformer_config_dict)
-
-    # pass mcore customization configs directly to mcore
-    mcore_customization_config_dict = cfg.get("mcore_customization_config", {})
-    for key, value in mcore_customization_config_dict.items():
+    for key, value in extra_custom_fields.items():
         setattr(transformer_config, key, value)
-
     return transformer_config
 
 
