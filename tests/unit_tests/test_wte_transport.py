@@ -50,6 +50,14 @@ def _mock_json_response(payload: dict, status_code: int = 200) -> MagicMock:
     return resp
 
 
+@pytest.fixture
+def cuda_trainer(monkeypatch):
+    """Expose a single CUDA device for protocol tests without a GPU."""
+    monkeypatch.setattr(torch.version, "cuda", "12.6")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+
+
 def test_encode_safetensors_b64_roundtrip() -> None:
     from safetensors.torch import load as safetensors_load
 
@@ -65,6 +73,7 @@ def test_encode_safetensors_b64_roundtrip() -> None:
 
 
 @pytest.mark.parametrize("receiver", ["omni", "legacy_omni", "vllm"])
+@pytest.mark.usefixtures("cuda_trainer")
 def test_wte_http_client_full_lifecycle_and_abort_on_error(receiver) -> None:
     cli = WteHttpClient("http://127.0.0.1:8200", timeout=2.0)
     calls: list[tuple[str, dict]] = []
@@ -148,6 +157,7 @@ def test_version_query_uses_backend_route(legacy):
     assert paths == expected
 
 
+@pytest.mark.usefixtures("cuda_trainer")
 def test_unsupported_abort_never_commits_partial_weights():
     client = WteHttpClient("http://receiver")
     paths = []
@@ -205,6 +215,7 @@ def test_wte_http_client_lora_http() -> None:
     assert calls[2][1]["reset_prefix_cache"] is True
 
 
+@pytest.mark.usefixtures("cuda_trainer")
 def test_ipc_lora_initializes_before_start_and_aborts_failed_transfer():
     client = WteHttpClient("http://receiver")
     paths = []
@@ -332,7 +343,7 @@ def test_nccl_chunk_id_is_receiver_specific(echo_id):
     tensor = torch.ones(2)
     with (
         patch("ctypes.CDLL") as cdll,
-        patch("torch.cuda.set_device"),
+        patch("torch.cuda.device"),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
         patch.object(torch.Tensor, "to", return_value=tensor),
         patch.object(
@@ -446,6 +457,7 @@ def test_managed_launcher_env_isolation_and_restart_catchup(
     catchup.assert_called_once_with(launcher.client)
 
 
+@pytest.mark.usefixtures("cuda_trainer")
 def test_nccl_wte_sender_path_resolution_and_mocked_init(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
@@ -470,7 +482,7 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
 
     with (
         patch("ctypes.CDLL", return_value=mock_cdll),
-        patch("torch.cuda.set_device"),
+        patch("torch.cuda.device"),
         patch("torch.cuda.synchronize"),
         patch("torch.zeros", return_value=MagicMock(data_ptr=lambda: 1024)),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
@@ -506,12 +518,13 @@ def test_nccl_wte_sender_path_resolution_and_mocked_init(
 
 
 @pytest.mark.parametrize("operation", ["init", "broadcast"])
+@pytest.mark.usefixtures("cuda_trainer")
 def test_nccl_cleanup_preserves_original_failure(operation, caplog):
     client = MagicMock()
     client.post_collective = AsyncMock(return_value={})
     with (
         patch("ctypes.CDLL") as cdll,
-        patch("torch.cuda.set_device"),
+        patch("torch.cuda.device"),
         patch("torch.cuda.current_stream", return_value=MagicMock(cuda_stream=2048)),
     ):
         lib = cdll.return_value
@@ -547,6 +560,7 @@ def test_nccl_cleanup_preserves_original_failure(operation, caplog):
 @pytest.mark.parametrize("backend", ["full", "lora", "nccl"])
 @pytest.mark.parametrize("supports_abort", [True, False])
 @pytest.mark.parametrize("response_status", [None, 408])
+@pytest.mark.usefixtures("cuda_trainer")
 def test_lost_start_ack(backend, supports_abort, response_status):
     client = WteHttpClient("http://receiver")
     client._wte_initialized = True
@@ -567,14 +581,17 @@ def test_lost_start_ack(backend, supports_abort, response_status):
 
     def sync():
         if backend == "full":
-            client.sync_full_weights_ipc({})
+            client.sync_full_weights_ipc({"w": torch.ones(1)})
         elif backend == "lora":
-            client.sync_lora_adapters([{"lora_name": "a"}], {"a": {}}, mode="http")
+            client.sync_lora_adapters(
+                [{"lora_name": "a"}], {"a": {"w": torch.ones(1)}}, mode="http"
+            )
         else:
             sender = object.__new__(NcclWteSender)
             sender._comm = ctypes.c_void_p(1)
             sender._clients = (client,)
-            sender.sync_weights({}, [client])
+            sender.device_index = 0
+            sender.sync_weights({"w": torch.ones(1)}, [client])
 
     with patch.object(client, "_post", side_effect=post):
         with pytest.raises(
@@ -851,3 +868,65 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
         stack.callback(launcher.stop)
         launcher.start()
         assert launcher.is_alive()
+
+
+@pytest.mark.parametrize("backend", ["ipc", "nccl"])
+def test_full_update_preflight_has_no_remote_side_effects(
+    backend, cuda_trainer, monkeypatch
+):
+    client = WteHttpClient("http://receiver", wte_backend=backend, device_index=1)
+    with patch.object(client._session, "request") as request:
+        with pytest.raises(ValueError, match="at least one"):
+            client.sync_full_weights_ipc({})
+        with pytest.raises(ValueError, match="device index"):
+            client.sync_full_weights_ipc({"w": torch.ones(1)})
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(RuntimeError, match="NVIDIA CUDA"):
+            client.sync_full_weights_ipc({"w": torch.ones(1)})
+        request.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "weights", [{}, {"w": torch.ones(1), "bad": torch.tensor(True)}]
+)
+def test_nccl_rejects_invalid_update_before_first_chunk(weights, cuda_trainer):
+    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    with patch("ctypes.CDLL"), patch.object(client._session, "request") as request:
+        sender = NcclWteSender()
+        sender._comm = ctypes.c_void_p(1)
+        sender._clients = (client,)
+        for sync in (
+            client.sync_full_weights_ipc,
+            lambda weights, **kw: sender.sync_weights(weights, [client], **kw),
+        ):
+            with pytest.raises(
+                ValueError,
+                match="Unsupported NCCL dtype for bad" if weights else "at least one",
+            ):
+                sync(weights, chunk_size=1)
+        request.assert_not_called()
+
+
+def test_lora_preflight_checks_all_adapters_before_start():
+    client = WteHttpClient("http://receiver", wte_backend="nccl")
+    adapters = [{"lora_name": "a"}, {"lora_name": "b"}]
+    weights = {"a": {"w": torch.ones(1)}, "b": {}}
+    with patch.object(client._session, "request") as request:
+        with pytest.raises(ValueError, match="IPC LoRA"):
+            client.sync_lora_adapters(adapters, weights)
+        with pytest.raises(ValueError, match="adapter 'b'"):
+            client.sync_lora_adapters(adapters, weights, mode="http")
+        request.assert_not_called()
+
+
+def test_direct_updates_reject_incompatible_transports():
+    tensors = {"w": torch.ones(1)}
+    for backend, method in (
+        ("ipc", "update_weights_nccl"),
+        ("nccl", "update_weights_ipc"),
+    ):
+        client = WteHttpClient("http://receiver", wte_backend=backend)
+        with patch.object(client._session, "request") as request:
+            with pytest.raises(ValueError, match="wte_backend"):
+                getattr(client, method)(tensors)
+            request.assert_not_called()

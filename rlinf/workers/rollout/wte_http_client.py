@@ -12,24 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified HTTP + Native Weight Transfer Engine (WTE) client and managed server
-launcher shared by RLinf's vLLM and vLLM-Omni rollout workers.
-
-Requires zero ``vllm`` / ``vllm_omni`` imports in the RLinf training venv:
-- Control plane: HTTP (``vllm#69590`` WTE lifecycle, ``vllm#70513`` WTE LoRA,
-  ``vllm#70514`` pure-HTTP ``safetensors_b64`` LoRA, ``/sleep``, ``/wake_up``,
-  ``/pause``, ``/resume``, ``/v1/chat/completions``, ``/v1/realtime/batch_step``).
-- Data plane: PyTorch CUDA IPC handles (``backend="ipc"``), cross-node NCCL
-  broadcast (``backend="nccl"`` via :class:`NcclWteSender`), or pure HTTP
-  base64 safetensors for lightweight LoRA updates.
-"""
+"""Control external vLLM and vLLM-Omni servers and synchronize weights over WTE."""
 
 from __future__ import annotations
 
 import base64
-import logging
 import os
-import pickle
 import ssl
 import time
 import uuid
@@ -38,54 +26,11 @@ from typing import Any, Optional
 import requests
 import torch
 
-logger = logging.getLogger(__name__)
-
-
-def _encode_cuda_ipc_handles(
-    tensors: dict[str, torch.Tensor],
-    device_index: Optional[int] = None,
-) -> tuple[dict[str, Any], list[torch.Tensor]]:
-    """Serialize CUDA tensors into a vLLM ``IPCWeightTransferEngine`` payload.
-
-    Returns ``(payload, live_tensors)``; callers must keep ``live_tensors`` alive
-    until the HTTP ``/update_weights`` request completes so CUDA IPC handles stay valid.
-    """
-    from torch.multiprocessing.reductions import reduce_tensor
-
-    target_device = (
-        torch.device(f"cuda:{device_index}") if device_index is not None else None
-    )
-    names: list[str] = []
-    dtype_names: list[str] = []
-    shapes: list[list[int]] = []
-    handle_dicts: list[dict[str, tuple]] = []
-    live_tensors: list[torch.Tensor] = []
-
-    for name, tensor in tensors.items():
-        t = tensor.detach()
-        if target_device is not None:
-            t = t.to(device=target_device)
-        elif not t.is_cuda:
-            t = t.cuda()
-        t = t.contiguous()
-        live_tensors.append(t)
-        dev_uuid = str(torch.cuda.get_device_properties(t.device).uuid)
-        _, args = reduce_tensor(t)
-        names.append(name)
-        dtype_names.append(str(t.dtype).replace("torch.", ""))
-        shapes.append(list(t.shape))
-        handle_dicts.append({dev_uuid: args})
-
-    torch.cuda.synchronize(target_device)
-    payload = {
-        "names": names,
-        "dtype_names": dtype_names,
-        "shapes": shapes,
-        "ipc_handles_pickled": base64.b64encode(pickle.dumps(handle_dicts)).decode(
-            "ascii"
-        ),
-    }
-    return payload, live_tensors
+from rlinf.utils.logging import get_logger
+from rlinf.workers.rollout.wte_cuda import (
+    _encode_cuda_ipc_handles,
+    validate_cuda_device,
+)
 
 
 def _encode_safetensors_b64(tensors: dict[str, torch.Tensor]) -> str:
@@ -97,7 +42,13 @@ def _encode_safetensors_b64(tensors: dict[str, torch.Tensor]) -> str:
 
 
 class WteHttpClient:
-    """Unified HTTP + Native WTE client for vLLM nightly & vLLM-Omni servers."""
+    """Control vLLM and vLLM-Omni receivers and transfer trainer weights.
+
+    IPC requires a shared NVIDIA GPU. NCCL connects NVIDIA GPUs across
+    processes or hosts. HTTP control and HTTP LoRA need no CUDA device.
+    Keep inference paused through the update. After a partial transfer,
+    restore a consistent checkpoint before resuming inference.
+    """
 
     def __init__(
         self,
@@ -197,6 +148,7 @@ class WteHttpClient:
     # Health, version & server lifecycle
     # ------------------------------------------------------------------
     def is_healthy(self, timeout: float = 3.0) -> bool:
+        """Return whether the health endpoint responds with HTTP 200."""
         try:
             resp = self._session.get(f"{self.base_url}/health", timeout=timeout)
             return resp.status_code == 200
@@ -204,6 +156,7 @@ class WteHttpClient:
             return False
 
     def wait_ready(self, timeout_s: float = 300.0, poll_interval: float = 1.0) -> None:
+        """Poll the health endpoint until ready or raise TimeoutError."""
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.is_healthy(timeout=2.0):
@@ -214,6 +167,7 @@ class WteHttpClient:
         )
 
     def get_weight_version(self) -> Any:
+        """Fetch receiver version metadata, including legacy Omni responses."""
         try:
             return self._get("/weight_info", timeout=10.0)
         except requests.HTTPError as exc:
@@ -222,18 +176,22 @@ class WteHttpClient:
             return self._get("/get_weight_version", timeout=10.0)
 
     def sleep(self, level: int = 1) -> dict[str, Any]:
+        """Release receiver resources according to the requested sleep level."""
         return self._post(f"/sleep?level={level}")
 
     def wake_up(self, tags: Optional[list[str]] = None) -> dict[str, Any]:
+        """Restore all receiver resources or just the specified tags."""
         q = "?" + "&".join(f"tags={t}" for t in tags) if tags else ""
         return self._post(f"/wake_up{q}")
 
     def pause(self, mode: str = "wait", clear_cache: bool = True) -> dict[str, Any]:
+        """Pause inference and clear cached prefixes by default."""
         return self._post(
             f"/pause?mode={mode}&clear_cache={'true' if clear_cache else 'false'}"
         )
 
     def resume(self) -> dict[str, Any]:
+        """Resume inference after all receivers have consistent weights."""
         return self._post("/resume")
 
     # ------------------------------------------------------------------
@@ -245,6 +203,7 @@ class WteHttpClient:
         *,
         timeout: Optional[float] = None,
     ) -> dict[str, Any]:
+        """Initialize the receiver with the transport-specific group settings."""
         res = self._post(
             "/init_weight_transfer_engine",
             {"init_info": init_info or {}},
@@ -267,6 +226,7 @@ class WteHttpClient:
         return size
 
     def ensure_wte_initialized(self, packed: bool = False) -> None:
+        """Initialize the selected transport once per live receiver group."""
         if self._wte_initialized and (
             self._nccl_sender is None or self._nccl_sender.is_initialized
         ):
@@ -299,6 +259,7 @@ class WteHttpClient:
         lora_adapter: Optional[dict[str, Any]] = None,
         update_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Open an update after the caller has paused inference on the receiver."""
         self.ensure_wte_initialized()
         payload: dict[str, Any] = {}
         if weight_version is not None:
@@ -362,7 +323,7 @@ class WteHttpClient:
                 try:
                     self.abort_weight_update(update_id=update_id)
                 except requests.RequestException:
-                    logger.warning(
+                    get_logger().warning(
                         "Could not confirm abort of %s", update_id, exc_info=True
                     )
                 else:
@@ -387,6 +348,8 @@ class WteHttpClient:
         is_checkpoint_format: bool = True,
     ) -> dict[str, Any]:
         """Push tensors over CUDA IPC WTE (base weights and #70513 LoRA)."""
+        if self.wte_backend != "ipc":
+            raise ValueError("IPC updates require wte_backend='ipc'")
         if not is_checkpoint_format:
             raise ValueError("CUDA IPC updates require checkpoint-format tensors")
         if not tensors:
@@ -413,10 +376,13 @@ class WteHttpClient:
 
     def update_weights_nccl(self, tensors: dict[str, torch.Tensor]) -> list[Any]:
         """Push tensors over cross-node NCCL WTE via :class:`NcclWteSender`."""
+        if self.wte_backend != "nccl":
+            raise ValueError("NCCL updates require wte_backend='nccl'")
         if not tensors:
             return []
         self.ensure_wte_initialized()
-        assert self._nccl_sender is not None
+        if self._nccl_sender is None:
+            raise RuntimeError("NCCL updates require a client-owned NCCL sender")
         return self._nccl_sender.broadcast_tensors(tensors, [self])
 
     def update_weights(
@@ -456,6 +422,7 @@ class WteHttpClient:
         reset_prefix_cache: Optional[bool] = None,
         update_id: Optional[str] = None,
     ) -> dict[str, Any]:
+        """Publish the update or abort it when requested by the caller."""
         payload: dict[str, Any] = {}
         if weight_version is not None:
             payload["weight_version"] = str(weight_version)
@@ -471,6 +438,7 @@ class WteHttpClient:
         return response
 
     def abort_weight_update(self, update_id: Optional[str] = None) -> dict[str, Any]:
+        """Request cancellation without assuming previously written tensors roll back."""
         payload = {"update_id": update_id} if update_id is not None else {}
         response = self._post("/abort_weight_update", payload)
         if update_id == self._chunk_update_id:
@@ -493,9 +461,17 @@ class WteHttpClient:
         """
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
+        if not tensors:
+            raise ValueError("Expected at least one weight tensor")
+        validate_cuda_device(self.device_index)
+        if self.wte_backend == "nccl":
+            from rlinf.workers.rollout.nccl_wte_sender import validate_nccl_dtypes
+
+            validate_nccl_dtypes(tensors)
+        # Snapshot the chunk order before opening the receiver session.
+        items = list(tensors.items())
         update_id = uuid.uuid4().hex
         self.start_weight_update(weight_version=weight_version, update_id=update_id)
-        items = list(tensors.items())
         try:
             for i in range(0, len(items), chunk_size):
                 self.update_weights(dict(items[i : i + chunk_size]))
@@ -510,7 +486,7 @@ class WteHttpClient:
         try:
             self.abort_weight_update(update_id=update_id)
         except Exception:
-            logger.exception(
+            get_logger().exception(
                 "Could not abort weight update at %s; restore the receiver before serving",
                 self.base_url,
             )
@@ -523,17 +499,25 @@ class WteHttpClient:
         weight_version: Optional[str] = None,
         reset_prefix_cache: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Sync one or more LoRA adapters via #70513 (mode='ipc') or #70514 (mode='http')."""
+        """Sync adapters over colocated IPC or device-independent HTTP."""
         if mode not in ("ipc", "http"):
             raise ValueError(f"Unsupported LoRA sync mode: {mode}")
         if not lora_adapters:
             raise ValueError("Expected at least one LoRA adapter")
+        if mode == "ipc":
+            if self.wte_backend != "ipc":
+                raise ValueError("IPC LoRA requires wte_backend='ipc'")
+            validate_cuda_device(self.device_index)
+        for spec in lora_adapters:
+            name = spec["lora_name"]
+            if not adapter_tensors.get(name):
+                raise ValueError(f"Expected at least one tensor for adapter {name!r}")
+        if mode == "ipc":
+            self.ensure_wte_initialized()
         results: dict[str, Any] = {}
         for spec in lora_adapters:
             name = spec["lora_name"]
             tdict = adapter_tensors[name]
-            if mode == "ipc":
-                self.ensure_wte_initialized()
             update_id = uuid.uuid4().hex
             start_res = self._start_update(
                 {"lora_adapter": spec, "update_id": update_id}
@@ -563,9 +547,11 @@ class WteHttpClient:
     def chat_completions(
         self, payload: dict[str, Any], timeout: Optional[float] = None
     ) -> dict[str, Any]:
+        """Submit a chat request to the OpenAI-compatible endpoint."""
         return self._post("/v1/chat/completions", payload, timeout=timeout)
 
     def completions(
         self, payload: dict[str, Any], timeout: Optional[float] = None
     ) -> dict[str, Any]:
+        """Submit a text completion request to the receiver."""
         return self._post("/v1/completions", payload, timeout=timeout)

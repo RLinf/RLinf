@@ -19,18 +19,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import ctypes
-import logging
 import os
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
 from itertools import accumulate
 from typing import Any, Optional
 
 import torch
 
-logger = logging.getLogger(__name__)
+from rlinf.utils.logging import get_logger
+from rlinf.workers.rollout.wte_cuda import validate_cuda_device
 
 _NCCL_UNIQUE_ID_BYTES = 128
 
@@ -46,6 +48,13 @@ _TORCH_TO_NCCL_DTYPE: dict[torch.dtype, int] = {
 }
 
 _NCCL_SUM = 0
+
+
+def validate_nccl_dtypes(tensors: dict[str, torch.Tensor]) -> None:
+    """Check the entire update before broadcasting its first chunk."""
+    for name, tensor in tensors.items():
+        if tensor.dtype not in _TORCH_TO_NCCL_DTYPE:
+            raise ValueError(f"Unsupported NCCL dtype for {name}: {tensor.dtype}")
 
 
 class _NcclUniqueId(ctypes.Structure):
@@ -76,11 +85,13 @@ def _resolve_nccl_lib_path(nccl_lib_path: Optional[str] = None) -> str:
 
 
 @contextmanager
-def _receiver_posts(clients, path, payloads, deadline):
+def _receiver_posts(
+    clients: list[Any], path: str, payloads: list[dict], deadline: float
+) -> Iterator[list[Future]]:
     """Run cancellable HTTP requests while the caller drives CUDA collectives."""
     loop = asyncio.new_event_loop()
 
-    def serve():
+    def serve() -> None:
         try:
             loop.run_forever()
         finally:
@@ -182,9 +193,11 @@ class NcclWteSender:
 
     @property
     def is_initialized(self) -> bool:
+        """Return whether this sender owns a live NCCL communicator."""
         return bool(self._comm.value)
 
     def destroy(self, abort: bool = False) -> None:
+        """Release the communicator and invalidate all receiver bindings."""
         if self._comm.value:
             try:
                 fn = self._lib.ncclCommAbort if abort else self._lib.ncclCommDestroy
@@ -200,9 +213,15 @@ class NcclWteSender:
         try:
             self.destroy(abort=True)
         except Exception:
-            logger.exception("Could not abort the failed NCCL communicator")
+            get_logger().exception("Could not abort the failed NCCL communicator")
 
-    def _wait_collective(self, result, requests, deadline, stream=None) -> None:
+    def _wait_collective(
+        self,
+        result: int,
+        requests: list[Future],
+        deadline: float,
+        stream: Optional[torch.cuda.Stream] = None,
+    ) -> None:
         """Poll both NCCL and HTTP so a failed receiver can unblock rank 0."""
         if result != _NCCL_IN_PROGRESS:
             self._check(result, "collective")
@@ -248,68 +267,75 @@ class NcclWteSender:
             raise ValueError("Packed NCCL broadcasts are unsupported")
         if not clients or rank_offset_start != 1:
             raise ValueError("Expected at least one receiver starting at rank 1")
+        validate_cuda_device(self.device_index)
         if self.is_initialized:
             self.destroy(abort=True)
 
-        torch.cuda.set_device(self.device_index)
-        uid = _NcclUniqueId()
-        self._check(self._lib.ncclGetUniqueId(ctypes.byref(uid)), "ncclGetUniqueId")
-        uid_b64 = base64.b64encode(bytes(uid.internal)).decode("ascii")
+        with torch.cuda.device(self.device_index):
+            uid = _NcclUniqueId()
+            self._check(self._lib.ncclGetUniqueId(ctypes.byref(uid)), "ncclGetUniqueId")
+            uid_b64 = base64.b64encode(bytes(uid.internal)).decode("ascii")
 
-        world_size = 1 + sum(sizes)
-        rank_offsets = list(accumulate(sizes, initial=rank_offset_start))
+            world_size = 1 + sum(sizes)
+            rank_offsets = list(accumulate(sizes, initial=rank_offset_start))
 
-        payloads = [
-            {
-                "init_info": {
-                    "nccl_unique_id_b64": uid_b64,
-                    "rank_offset": offset,
-                    "world_size": world_size,
-                    "packed": packed,
+            payloads = [
+                {
+                    "init_info": {
+                        "nccl_unique_id_b64": uid_b64,
+                        "rank_offset": offset,
+                        "world_size": world_size,
+                        "packed": packed,
+                    }
                 }
-            }
-            for offset in rank_offsets[:-1]
-        ]
-        deadline = time.monotonic() + self.timeout
-        for client in clients:
-            client._wte_initialized = False
-        with _receiver_posts(
-            clients, "/init_weight_transfer_engine", payloads, deadline
-        ) as futs:
-            try:
-                config = _NcclConfig(ctypes.sizeof(_NcclConfig), 0xCAFE_BEEF, 21400, 0)
-                result = self._lib.ncclCommInitRankConfig(
-                    ctypes.byref(self._comm), world_size, uid, 0, ctypes.byref(config)
-                )
-                self._wait_collective(result, futs, deadline)
-                # Match the float warmup in PyNcclCommunicator.from_unique_id_bytes.
-                warmup = torch.zeros(
-                    1, dtype=torch.float32, device=f"cuda:{self.device_index}"
-                )
-                stream = torch.cuda.current_stream(self.device_index)
-                ptr = ctypes.c_void_p(warmup.data_ptr())
-                result = self._lib.ncclAllReduce(
-                    ptr,
-                    ptr,
-                    1,
-                    _TORCH_TO_NCCL_DTYPE[torch.float32],
-                    _NCCL_SUM,
-                    self._comm,
-                    ctypes.c_void_p(stream.cuda_stream),
-                )
-                self._wait_collective(result, futs, deadline, stream)
-                responses = [
-                    future.result(timeout=max(0, deadline - time.monotonic()))
-                    for future in futs
-                ]
-            except BaseException:
-                self._abort_after_failure()
-                raise
-        for client in clients:
-            client._wte_initialized = True
-        self._clients = tuple(clients)
+                for offset in rank_offsets[:-1]
+            ]
+            deadline = time.monotonic() + self.timeout
+            for client in clients:
+                client._wte_initialized = False
+            with _receiver_posts(
+                clients, "/init_weight_transfer_engine", payloads, deadline
+            ) as futs:
+                try:
+                    config = _NcclConfig(
+                        ctypes.sizeof(_NcclConfig), 0xCAFE_BEEF, 21400, 0
+                    )
+                    result = self._lib.ncclCommInitRankConfig(
+                        ctypes.byref(self._comm),
+                        world_size,
+                        uid,
+                        0,
+                        ctypes.byref(config),
+                    )
+                    self._wait_collective(result, futs, deadline)
+                    # Match the float warmup in PyNcclCommunicator.from_unique_id_bytes.
+                    warmup = torch.zeros(
+                        1, dtype=torch.float32, device=f"cuda:{self.device_index}"
+                    )
+                    stream = torch.cuda.current_stream(self.device_index)
+                    ptr = ctypes.c_void_p(warmup.data_ptr())
+                    result = self._lib.ncclAllReduce(
+                        ptr,
+                        ptr,
+                        1,
+                        _TORCH_TO_NCCL_DTYPE[torch.float32],
+                        _NCCL_SUM,
+                        self._comm,
+                        ctypes.c_void_p(stream.cuda_stream),
+                    )
+                    self._wait_collective(result, futs, deadline, stream)
+                    responses = [
+                        future.result(timeout=max(0, deadline - time.monotonic()))
+                        for future in futs
+                    ]
+                except BaseException:
+                    self._abort_after_failure()
+                    raise
+            for client in clients:
+                client._wte_initialized = True
+            self._clients = tuple(clients)
 
-        return {"world_size": world_size, "responses": responses}
+            return {"world_size": world_size, "responses": responses}
 
     def _check_receivers(self, clients: list[Any]) -> None:
         if not self.is_initialized:
@@ -324,57 +350,57 @@ class NcclWteSender:
     ) -> list[Any]:
         """Broadcast a batch of CUDA tensors over NCCL concurrently with HTTP /update_weights."""
         self._check_receivers(clients)
-        torch.cuda.set_device(self.device_index)
+        validate_nccl_dtypes(tensors)
+        with torch.cuda.device(self.device_index):
+            names: list[str] = []
+            dtype_names: list[str] = []
+            shapes: list[list[int]] = []
+            cuda_tensors: list[torch.Tensor] = []
 
-        names: list[str] = []
-        dtype_names: list[str] = []
-        shapes: list[list[int]] = []
-        cuda_tensors: list[torch.Tensor] = []
+            for name, tensor in tensors.items():
+                t = tensor.detach().contiguous()
+                if not t.is_cuda or t.device.index != self.device_index:
+                    t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
+                names.append(name)
+                dtype_names.append(str(t.dtype).replace("torch.", ""))
+                shapes.append(list(t.shape))
+                cuda_tensors.append(t)
 
-        for name, tensor in tensors.items():
-            if tensor.dtype not in _TORCH_TO_NCCL_DTYPE:
-                raise ValueError(f"Unsupported NCCL dtype for {name}: {tensor.dtype}")
-            t = tensor.detach().contiguous()
-            if not t.is_cuda or t.device.index != self.device_index:
-                t = t.to(device=f"cuda:{self.device_index}", non_blocking=False)
-            names.append(name)
-            dtype_names.append(str(t.dtype).replace("torch.", ""))
-            shapes.append(list(t.shape))
-            cuda_tensors.append(t)
+            update_info = {
+                "names": names,
+                "dtype_names": dtype_names,
+                "shapes": shapes,
+                "src": 0,
+            }
 
-        update_info = {
-            "names": names,
-            "dtype_names": dtype_names,
-            "shapes": shapes,
-            "src": 0,
-        }
-
-        deadline = time.monotonic() + self.timeout
-        payloads = [client.weight_update_payload(update_info) for client in clients]
-        with _receiver_posts(clients, "/update_weights", payloads, deadline) as futs:
-            stream = torch.cuda.current_stream(self.device_index)
-            stream_ptr = ctypes.c_void_p(stream.cuda_stream)
-            try:
-                for t in cuda_tensors:
-                    ptr = ctypes.c_void_p(t.data_ptr())
-                    result = self._lib.ncclBroadcast(
-                        ptr,
-                        ptr,
-                        t.numel(),
-                        _TORCH_TO_NCCL_DTYPE[t.dtype],
-                        0,
-                        self._comm,
-                        stream_ptr,
-                    )
-                    self._wait_collective(result, futs, deadline)
-                self._wait_collective(0, futs, deadline, stream)
-                return [
-                    future.result(timeout=max(0, deadline - time.monotonic()))
-                    for future in futs
-                ]
-            except BaseException:
-                self._abort_after_failure()
-                raise
+            deadline = time.monotonic() + self.timeout
+            payloads = [client.weight_update_payload(update_info) for client in clients]
+            with _receiver_posts(
+                clients, "/update_weights", payloads, deadline
+            ) as futs:
+                stream = torch.cuda.current_stream(self.device_index)
+                stream_ptr = ctypes.c_void_p(stream.cuda_stream)
+                try:
+                    for t in cuda_tensors:
+                        ptr = ctypes.c_void_p(t.data_ptr())
+                        result = self._lib.ncclBroadcast(
+                            ptr,
+                            ptr,
+                            t.numel(),
+                            _TORCH_TO_NCCL_DTYPE[t.dtype],
+                            0,
+                            self._comm,
+                            stream_ptr,
+                        )
+                        self._wait_collective(result, futs, deadline)
+                    self._wait_collective(0, futs, deadline, stream)
+                    return [
+                        future.result(timeout=max(0, deadline - time.monotonic()))
+                        for future in futs
+                    ]
+                except BaseException:
+                    self._abort_after_failure()
+                    raise
 
     def sync_weights(
         self,
@@ -393,11 +419,16 @@ class NcclWteSender:
         self._check_receivers(clients)
         if chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
+        if not tensors:
+            raise ValueError("Expected at least one weight tensor")
+        validate_nccl_dtypes(tensors)
+        validate_cuda_device(self.device_index)
         update_id = uuid.uuid4().hex
         pending = []
         starts = []
         finishes = []
         try:
+            # Only receivers that acknowledged start can be aborted here.
             for client in clients:
                 starts.append(
                     client.start_weight_update(
@@ -410,6 +441,7 @@ class NcclWteSender:
             items = list(tensors.items())
             for i in range(0, len(items), chunk_size):
                 self.broadcast_tensors(dict(items[i : i + chunk_size]), clients)
+            # A successful finish publishes the version on that receiver.
             for client in clients:
                 finishes.append(
                     client.finish_weight_update(
@@ -424,6 +456,6 @@ class NcclWteSender:
                 try:
                     client.abort_weight_update(update_id=update_id)
                 except Exception:
-                    logger.exception("Could not abort receiver weight update")
+                    get_logger().exception("Could not abort receiver weight update")
             raise
         return {"starts": starts, "finishes": finishes}

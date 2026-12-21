@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import atexit
-import logging
 import os
 import signal
 import socket
@@ -28,15 +27,15 @@ from typing import Any, Callable, Optional
 
 import psutil
 
+from rlinf.utils.logging import get_logger
 from rlinf.workers.rollout.wte_http_client import WteHttpClient
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
 class ManagedServerConfig:
     """Configuration for auto-launching an external vLLM or vLLM-Omni HTTP server.
 
+    Set ``gpu_ids`` to the comma-separated NVIDIA device IDs for the child.
     Use ``env`` to enable the development endpoints on a trusted vLLM server
     (``VLLM_SERVER_DEV_MODE=1``). CUDA IPC with pickled handles also requires
     ``VLLM_ALLOW_INSECURE_SERIALIZATION=1`` on the receiver.
@@ -75,16 +74,25 @@ class ManagedHttpServerLauncher:
         atexit.register(self.stop)
 
     def _build_env(self) -> dict[str, str]:
+        from rlinf.scheduler.hardware.accelerators import (
+            AcceleratorType,
+            AcceleratorUtil,
+        )
+
         env = os.environ.copy()
         for key in self._ISOLATED_DIST_ENV_KEYS:
             env.pop(key, None)
         env["MASTER_ADDR"] = "127.0.0.1"
         env["MASTER_PORT"] = str(29500 + (self.cfg.port % 1000))
-        env["CUDA_VISIBLE_DEVICES"] = str(self.cfg.gpu_ids)
+        env.update(
+            AcceleratorUtil.get_accelerator_env_var(
+                AcceleratorType.NV_GPU, str(self.cfg.gpu_ids).split(",")
+            )
+        )
         env.update(self.cfg.env)
         return env
 
-    def _addresses(self):
+    def _addresses(self) -> list[tuple]:
         return socket.getaddrinfo(self.cfg.host, self.cfg.port, type=socket.SOCK_STREAM)
 
     def _check_port_available(self) -> None:
@@ -124,6 +132,7 @@ class ManagedHttpServerLauncher:
             return False
 
     def start(self, wait_ready: bool = True) -> WteHttpClient:
+        """Launch the managed process and optionally wait for its own listener."""
         if self._proc is not None:
             if self._proc.poll() is None:
                 if wait_ready:
@@ -138,7 +147,7 @@ class ManagedHttpServerLauncher:
             self._log_file = open(self.cfg.log_path, "ab")
             stdout_target = self._log_file
 
-        logger.info(
+        get_logger().info(
             "ManagedHttpServerLauncher: starting server on GPU %s (%s): %s",
             self.cfg.gpu_ids,
             self.base_url,
@@ -161,6 +170,7 @@ class ManagedHttpServerLauncher:
         return self.client
 
     def wait_ready(self) -> None:
+        """Poll the health endpoint until ready or raise TimeoutError."""
         deadline = time.monotonic() + self.cfg.startup_timeout_s
         while time.monotonic() < deadline:
             if self._proc is not None and self._proc.poll() is not None:
@@ -177,6 +187,7 @@ class ManagedHttpServerLauncher:
         )
 
     def is_alive(self) -> bool:
+        """Check that the managed process is running and serving requests."""
         return (
             self._proc is not None
             and self._proc.poll() is None
@@ -185,6 +196,7 @@ class ManagedHttpServerLauncher:
         )
 
     def stop(self) -> None:
+        """Terminate the managed process group and close its log file."""
         proc = self._proc
         try:
             if proc is not None:
@@ -214,7 +226,7 @@ class ManagedHttpServerLauncher:
         """Respawn an unhealthy/dead server and replay the latest weights."""
         if self.is_alive():
             return False
-        logger.warning(
+        get_logger().warning(
             "ManagedHttpServerLauncher: server %s unhealthy/dead; restarting (attempt #%d)",
             self.base_url,
             self.restart_count + 1,

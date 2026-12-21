@@ -807,6 +807,8 @@ jobs:
               - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
             unit_accel: &unit_accel
+              - &wte_transport 'rlinf/workers/rollout/*wte*.py'
+              - 'tests/unit_tests/test_wte_ipc.py'
               - 'tests/conftest.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'
@@ -889,7 +891,7 @@ jobs:
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
               - 'examples/reward/preprocess_reward_dataset.py'
-              - 'rlinf/workers/rollout/*wte*.py'
+              - *wte_transport
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
@@ -980,6 +982,7 @@ jobs:
             # Used by filter-coverage-test so any newly added file under rlinf/,
             # requirements/, or docker/ must be explicitly routed.
             checked_files_filter:
+              - *wte_transport
               - *install
               - *docker
               - *shared

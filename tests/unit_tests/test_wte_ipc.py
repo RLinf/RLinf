@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Exercise the CUDA IPC payload between processes with rank-local device IDs."""
+"""Exercise CUDA IPC and NCCL device selection on NVIDIA GPUs."""
 
 import base64
 import multiprocessing
@@ -21,12 +21,14 @@ import os
 import pickle
 import time
 from contextlib import ExitStack
+from unittest.mock import patch
 
 import pytest
 import torch
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-from rlinf.workers.rollout.wte_http_client import _encode_cuda_ipc_handles
+from rlinf.workers.rollout.nccl_wte_sender import NcclWteSender
+from rlinf.workers.rollout.wte_cuda import _encode_cuda_ipc_handles
 
 
 def _send(connection, gpu_uuid, pair, senders_ready):
@@ -119,3 +121,21 @@ def _stop_process(process):
         process.kill()
     process.join()
     process.close()
+
+
+def test_nccl_init_failure_restores_trainer_device():
+    if not torch.version.cuda or torch.cuda.device_count() < 2:
+        pytest.skip("Device restoration requires two visible NVIDIA GPUs")
+    original = torch.cuda.current_device()
+    target = (original + 1) % torch.cuda.device_count()
+
+    def fail_on_sender_device(uid):
+        assert torch.cuda.current_device() == target
+        raise RuntimeError("injected NCCL initialization failure")
+
+    with patch("ctypes.CDLL") as library:
+        library.return_value.ncclGetUniqueId.side_effect = fail_on_sender_device
+        sender = NcclWteSender(device_index=target)
+        with pytest.raises(RuntimeError, match="injected NCCL"):
+            sender.init_group([object()])
+    assert torch.cuda.current_device() == original
