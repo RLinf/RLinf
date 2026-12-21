@@ -25,12 +25,33 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/clip_fraction``
      - Fraction of tokens or actions whose importance ratio was clipped.
      - Sustained values above ``0.3`` mean the policy is moving too fast per epoch.
+   * - ``train/actor/dual_clip_fraction``
+     - Fraction of entries hitting the dual-clip bound ``clip_ratio_c`` (both synchronous PPO/GRPO and Async PPO; ``0.0`` when disabled).
+     - Persistent high fraction signals overly large policy shifts.
    * - ``train/actor/clipped_ratio``
      - Mean clipped probability ratio.
      - Should remain close to ``1.0``.
    * - ``train/actor/grad_norm``
      - Actor gradient norm before clipping.
      - Repeated spikes or ``NaN`` point to numerical instability or bad reward scaling.
+   * - ``train/actor/kl_stop/first_kl``
+     - Mean conditional KL on the probe batch after the first optimizer step of the round (when ``algorithm.kl_stop.enabled`` is ``true``).
+     - Values already above ``algorithm.kl_stop.target_kl`` mean a single optimizer step exceeds the target; lower actor learning rate or raise ``target_kl``.
+   * - ``train/actor/kl_stop/last_kl``
+     - Mean conditional KL on the probe batch after the last optimizer step of the round.
+     - Compare with ``first_kl`` to see how much the policy moved across the round.
+   * - ``train/actor/kl_stop/probe_count``
+     - Total number of valid stochastic action chunks scored across actor ranks.
+     - ``0`` means no valid probe chunks were found, so KL early stopping did not run for that round.
+   * - ``train/actor/kl_stop/steps_used``
+     - Number of optimizer steps executed in the round before stopping or reaching the budget.
+     - Consistently ``1`` indicates the target is hit on the first step; equal to the full budget means early stopping did not trigger.
+   * - ``train/actor/kl_stop/stopped``
+     - ``1`` if KL reached ``target_kl`` during the round, ``0`` otherwise.
+     - Sustained ``0`` means ``target_kl`` is looser than normal update drift.
+   * - ``train/actor/kl_stop/used_frac``
+     - Fraction of scheduled optimizer steps executed in the round (``steps_used / step_budget``).
+     - Drops below ``1.0`` when early stopping trims redundant updates.
    * - ``train/actor/lr``
      - Current actor learning rate.
      - Confirm warmup and decay schedule match the config.
@@ -217,9 +238,6 @@ Logged by ``compute_decoupled_ppo_actor_loss`` during :doc:`Async PPO <algorithm
    * - ``train/actor/behav_clip_fraction``
      - Fraction of samples filtered by ``behave_weight_threshold``.
      - High drop rates mean stale samples are being discarded instead of trained on.
-   * - ``train/actor/dual_clip_fraction``
-     - Fraction of entries hitting the dual-clip bound ``clip_ratio_c``.
-     - Persistent high fraction signals overly large policy shifts.
    * - ``train/actor/average_version`` / ``train/actor/current_version``
      - Mean behavior-policy version of the training batch vs. current actor version.
      - Gap ``current_version - average_version`` directly measures policy staleness in steps.

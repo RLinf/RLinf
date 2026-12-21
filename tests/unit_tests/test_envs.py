@@ -21,7 +21,6 @@ import pytest
 import torch
 from omegaconf import OmegaConf
 
-import rlinf.workers.env.env_worker as env_worker_module
 from rlinf.config import (
     resolve_env_mode_cfg,
     validate_embodied_cfg,
@@ -939,7 +938,9 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         requested.append(env_type)
         return Simulator
 
-    monkeypatch.setattr(env_worker_module, "get_env_cls", get_env_cls)
+    import rlinf.envs as envs_module
+
+    monkeypatch.setattr(envs_module, "get_env_cls", get_env_cls)
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
         maniskill=_env(
@@ -952,18 +953,25 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
     worker._worker_info = None
     worker.use_reward_model = False
     worker.use_realworld_reward = False
+    worker.env_list = []
+    worker.eval_env_list = []
     # The last of 4 workers is the second of the 2 hosting ManiSkill.
     worker.train_assignment = EnvLayout(mode_cfg, 4, "env.train").assign(3)
     worker.eval_assignment = None
 
     worker.update_env_cfg()
-    worker._setup_env_and_wrappers(
-        worker.train_assignment, num_envs_per_stage=2, insert_delay=False
+    envs = worker._setup_env_and_wrappers(
+        worker.train_assignment,
+        num_envs_per_stage=2,
+        insert_delay=False,
     )
-
-    assert requested == ["maniskill"]
-    assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
-    assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
+    try:
+        assert requested == ["maniskill"]
+        assert all(isinstance(env, envs_module.SyncEnvClient) for env in envs)
+        assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
+        assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
+    finally:
+        worker._close_env_clients()
 
 
 def test_config_gives_a_heterogeneous_mode_the_loop_fields_rollout_reads():
@@ -1180,7 +1188,10 @@ def test_config_runs_listed_envs_only_on_the_hf_rollout_backend():
         {
             "runner": {"only_eval": False, "task_type": "embodied"},
             "actor": {"model": {"model_type": "openvla_oft"}},
-            "rollout": {"rollout_backend": "sglang"},
+            "rollout": {
+                "rollout_backend": "sglang",
+                "sglang": {"backend_type": "server"},
+            },
             "algorithm": {},
             "env": {
                 "eval": {
@@ -1922,7 +1933,7 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
     monkeypatch.setattr(config_module, "Cluster", lambda: None)
     monkeypatch.setattr(
         config_module,
-        "HybridComponentPlacement",
+        "EmbodiedComponentPlacement",
         lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 1),
     )
     with initialize_config_dir(config_dir=str(config_dir), version_base=None):
