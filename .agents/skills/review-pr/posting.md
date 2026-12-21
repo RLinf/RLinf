@@ -32,8 +32,8 @@ python3 .agents/skills/review-pr/lint_review.py update --pr "$N" --review <id> r
 
 ## 2. Where each finding goes
 
-- **Inline (`comments[]`)**: any finding anchored to a diff line (or block `start_line`..`line`). Use `"side": "LEFT"` only for a deleted line that should stay. For a docs-style rule repeated on many lines of one page, comment on the first line and note the remaining lines rather than opening a thread per line.
-- **Main comment (`here`)**: findings with no diff line (missing doc page, missing test, untouched file that should have changed, PR metadata).
+- **Inline (`comments[]`)**: findings tied to a specific diff line or block (`start_line`..`line`). Use `"side": "LEFT"` only for a deleted line that should stay. For a docs-style rule repeated on many lines of one page, comment on the first line and note the remaining lines rather than opening a thread per line.
+- **Main comment (`here`)**: findings with no single diff line (cross-function or module-wide design changes, missing doc page, missing test, untouched file that should have changed, PR metadata). If a design finding fits cleanly on a class or function definition line in the diff, you may post it inline there instead.
 - **Existing threads**: reply instead of opening a duplicate thread on the same line:
 
 ```bash
@@ -46,7 +46,7 @@ Write for a reader who may not know both RLinf internals and this module. Each i
 
 1. **Header**: first line `**F<n> · <severity> · <category>: <plain title>**` matching its row in the Findings table.
 2. **Problem (1–3 sentences)**: start from what the code or doc is trying to do, state what happens instead and why it matters, then cite identifiers or `main:<path>:<line>` as needed.
-3. **`Suggested fix:`**: one sentence stating what to change, followed by a `suggestion` block when replacing the exact commented lines (verify indentation, target lines, and syntax), or a fenced code block otherwise.
+3. **`Suggested fix:`**: state the change in one direct sentence. Use a `suggestion` block only for a small, direct replacement on the commented lines (verify indentation, target lines, and syntax). When the right fix changes the design, moves ownership, simplifies an abstraction, or spans multiple functions, describe the structural change and what code to remove—use a short fenced sketch if helpful, or omit the code block when the sentence is already clear; never shrink a design fix into a local patch just to fit a `suggestion` block.
 4. **`Evidence:`**: one short line with the check/command result or exact trace (for unresolved findings, what settles it).
 
 Keep prose plain and direct: short sentences, active voice, one line per paragraph (GitHub turns newlines into line breaks), no HTML, no hedging, no filler, and no praise. Write in English unless asked otherwise.
