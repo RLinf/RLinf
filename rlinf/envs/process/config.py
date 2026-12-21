@@ -17,11 +17,12 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import operator
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, ClassVar
 
@@ -130,9 +131,9 @@ class ProcessConfig:
                     f"Expected float > 0 or None for rpc_timeout_s, got {self.rpc_timeout_s!r}."
                 )
             timeout_val = float(self.rpc_timeout_s)
-            if timeout_val <= 0:
+            if not math.isfinite(timeout_val) or timeout_val <= 0:
                 raise ValueError(
-                    f"Expected rpc_timeout_s > 0 or None, got {self.rpc_timeout_s!r}."
+                    f"Expected finite rpc_timeout_s > 0 or None, got {self.rpc_timeout_s!r}."
                 )
             object.__setattr__(self, "rpc_timeout_s", timeout_val)
 
@@ -221,20 +222,62 @@ class ProcessConfig:
                 f"Unknown field(s) in {path}: {unknown}; allowed: "
                 f"{sorted(cls._ALLOWED_DICT_KEYS)}."
             )
-        raw_aff = data.get("cpu_affinity")
-        affinity = tuple(raw_aff) if raw_aff is not None else None
-        raw_env = data.get("env_vars")
+        raw_aff: Any = data.get("cpu_affinity")
+        raw_env: Any = data.get("env_vars")
         return cls(
             start_method=StartMethod.parse(data.get("start_method")),
             offload=OffloadMode.parse(data.get("offload", OffloadMode.NONE)),
             rpc_timeout_s=data.get("rpc_timeout_s"),
             num_threads=data.get("num_threads"),
-            cpu_affinity=affinity,
-            env_vars=dict(raw_env) if raw_env is not None else {},
-            daemon=bool(data.get("daemon", True))
-            if isinstance(data.get("daemon", True), bool)
-            else data["daemon"],
+            cpu_affinity=raw_aff,
+            env_vars={} if raw_env is None else raw_env,
+            daemon=data.get("daemon", True),
         )
+
+    @classmethod
+    def resolve(
+        cls,
+        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
+        *,
+        start_method: StartMethod | str | None = None,
+        offload: OffloadMode | str | None = None,
+        rpc_timeout_s: float | None = None,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        daemon: bool | None = None,
+        path: str = "process",
+    ) -> ProcessConfig:
+        """Resolve an optional base ``process`` config plus explicit keyword overrides."""
+        if process is False:
+            raise ValueError(
+                f"Expected a ProcessConfig, mapping, True, or None for {path}; "
+                "process=False is invalid."
+            )
+        base_cfg = cls.parse(process, path=path) if process is not None else cls()
+        assert base_cfg is not None
+        overrides: dict[str, Any] = {}
+        if start_method is not None:
+            overrides["start_method"] = StartMethod.parse(start_method)
+        if offload is not None:
+            overrides["offload"] = OffloadMode.parse(offload)
+        if rpc_timeout_s is not None:
+            overrides["rpc_timeout_s"] = rpc_timeout_s
+        if num_threads is not None:
+            overrides["num_threads"] = num_threads
+        if cpu_affinity is not None:
+            overrides["cpu_affinity"] = cpu_affinity
+        if env_vars is not None:
+            if not isinstance(env_vars, Mapping):
+                raise TypeError(
+                    f"Expected mapping for env_vars, got {type(env_vars).__name__}."
+                )
+            merged_env = dict(base_cfg.env_vars)
+            merged_env.update({str(k): str(v) for k, v in env_vars.items()})
+            overrides["env_vars"] = merged_env
+        if daemon is not None:
+            overrides["daemon"] = daemon
+        return replace(base_cfg, **overrides) if overrides else base_cfg
 
     @classmethod
     def parse(

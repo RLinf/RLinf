@@ -20,8 +20,7 @@ import contextlib
 import multiprocessing
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
@@ -49,6 +48,10 @@ class ProcessEnv(Generic[EnvT]):
     :meth:`close`, and ``offload="process_respawn"`` GPU memory release.
     """
 
+    _CAPABILITY_HOOKS: ClassVar[frozenset[str]] = frozenset(
+        {"chunk_step", "evaluate", "prepare_actions", "get_state", "load_state"}
+    )
+
     def __init__(
         self,
         env_fn: Callable[[], EnvT],
@@ -68,34 +71,16 @@ class ProcessEnv(Generic[EnvT]):
             raise TypeError(
                 f"Expected callable env_fn in ProcessEnv(), got {type(env_fn).__name__}."
             )
-        if process is False:
-            raise ValueError(
-                "ProcessEnv requires a ProcessConfig or mapping; process=False is invalid."
-            )
-        base_cfg = (
-            ProcessConfig.parse(process, path="process")
-            if process is not None
-            else ProcessConfig()
+        resolved_cfg = ProcessConfig.resolve(
+            process,
+            start_method=start_method,
+            offload=offload,
+            rpc_timeout_s=rpc_timeout_s,
+            num_threads=num_threads,
+            cpu_affinity=cpu_affinity,
+            env_vars=env_vars,
+            daemon=daemon,
         )
-        assert base_cfg is not None
-        overrides: dict[str, Any] = {}
-        if start_method is not None:
-            overrides["start_method"] = StartMethod.parse(start_method)
-        if offload is not None:
-            overrides["offload"] = OffloadMode.parse(offload)
-        if rpc_timeout_s is not None:
-            overrides["rpc_timeout_s"] = rpc_timeout_s
-        if num_threads is not None:
-            overrides["num_threads"] = num_threads
-        if cpu_affinity is not None:
-            overrides["cpu_affinity"] = tuple(cpu_affinity)
-        if env_vars is not None:
-            merged_env = dict(base_cfg.env_vars)
-            merged_env.update({str(k): str(v) for k, v in env_vars.items()})
-            overrides["env_vars"] = merged_env
-        if daemon is not None:
-            overrides["daemon"] = daemon
-        resolved_cfg = replace(base_cfg, **overrides) if overrides else base_cfg
 
         self._env_fn = env_fn
         self._process_cfg: ProcessConfig = resolved_cfg
@@ -127,8 +112,7 @@ class ProcessEnv(Generic[EnvT]):
         self._remote_capabilities: dict[str, bool] = {}
         self._reset_has_var_kw: bool = True
         self._reset_params: frozenset[str] = frozenset()
-        self._has_seed: bool = False
-        self._seed_value: int | None = None
+        self._remote_attrs: dict[str, Any] = {}
         self._metadata: dict[str, Any] = {}
         self._is_start_value: bool = False
 
@@ -242,7 +226,7 @@ class ProcessEnv(Generic[EnvT]):
     def is_start(self, value: bool) -> None:
         self._is_start_value = bool(value)
         self._send_op(
-            "setattr", ("is_start", self._is_start_value), action="setattr(is_start)"
+            "setattr", ("is_start", self._is_start_value), method_name="setattr"
         )
 
     def _spawn(self) -> None:
@@ -302,9 +286,17 @@ class ProcessEnv(Generic[EnvT]):
                 fault_on_error=False,
             )
             if isinstance(payload, dict):
-                self._remote_methods = frozenset(payload.get("methods") or ())
                 if isinstance(payload.get("meta"), dict):
                     self._remote_meta = dict(payload["meta"])
+                if payload.get("has_cooperative_stop", False) or self._remote_meta.get(
+                    "supports_cooperative_stop", False
+                ):
+                    raise ValueError(
+                        "Cannot host an environment with cooperative stop / request_stop() "
+                        "in ProcessEnv: ProcessEnv serializes RPCs on one worker thread "
+                        "and cannot deliver out-of-band request_stop() calls."
+                    )
+                self._remote_methods = frozenset(payload.get("methods") or ())
                 self._remote_physical = bool(payload.get("physical", False))
                 self._remote_has_custom_on_release = bool(
                     payload.get("has_custom_on_release", False)
@@ -313,7 +305,6 @@ class ProcessEnv(Generic[EnvT]):
                     "chunk_step": bool(payload.get("has_chunk_step", False)),
                     "evaluate": bool(payload.get("has_evaluate", False)),
                     "prepare_actions": bool(payload.get("has_prepare_actions", False)),
-                    "request_stop": bool(payload.get("has_request_stop", False)),
                     "get_state": bool(payload.get("has_get_state", False)),
                     "load_state": bool(payload.get("has_load_state", False)),
                     "state_api": bool(payload.get("has_state_api", False)),
@@ -323,8 +314,8 @@ class ProcessEnv(Generic[EnvT]):
                 }
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())
-                self._has_seed = bool(payload.get("has_seed", False))
-                self._seed_value = payload.get("seed")
+                self._remote_attrs = dict(payload.get("attrs") or {})
+                self._is_start_value = bool(payload.get("is_start", False))
                 if isinstance(payload.get("metadata"), dict):
                     self._metadata = dict(payload["metadata"])
         except BaseException:
@@ -392,8 +383,9 @@ class ProcessEnv(Generic[EnvT]):
             f"ProcessEnv child sent unexpected reply tag {tag!r} during {method_name}()."
         )
 
-    def _send_op_locked(self, op: str, payload: Any, *, action: str) -> Any:
+    def _send_op_locked(self, op: str, payload: Any, *, method_name: str) -> Any:
         """Send one op and receive its reply while caller holds ``_rpc_lock``."""
+        action = f"{method_name}()"
         with self._state_lock:
             if self._closed:
                 raise RuntimeError(f"Cannot run {action} on a closed ProcessEnv.")
@@ -428,7 +420,7 @@ class ProcessEnv(Generic[EnvT]):
             self._fault(f"interrupted while sending {action}")
             raise
 
-        _, reply = self._recv_reply(conn, proc, method_name=action, ok_tag="ok")
+        _, reply = self._recv_reply(conn, proc, method_name=method_name, ok_tag="ok")
         return reply
 
     def _onload_locked(self) -> bool:
@@ -459,7 +451,7 @@ class ProcessEnv(Generic[EnvT]):
         if saved is not None:
             try:
                 self._send_op_locked(
-                    "call", ("load_state", (saved,), {}), action="load_state()"
+                    "call", ("load_state", (saved,), {}), method_name="load_state"
                 )
             except BaseException:
                 with self._state_lock:
@@ -479,28 +471,28 @@ class ProcessEnv(Generic[EnvT]):
         op: str,
         payload: Any,
         *,
-        action: str,
+        method_name: str,
         lock_timeout_s: float | None = None,
     ) -> Any:
         if lock_timeout_s is None:
             self._rpc_lock.acquire()
         elif not self._rpc_lock.acquire(timeout=lock_timeout_s):
             raise TimeoutError(
-                f"ProcessEnv is busy in another RPC; timed out acquiring lock for {action}."
+                f"ProcessEnv is busy in another RPC; timed out acquiring lock for {method_name}()."
             )
         try:
             with self._state_lock:
                 is_offloaded = self._offloaded
             if is_offloaded:
                 self._onload_locked()
-            return self._send_op_locked(op, payload, action=action)
+            return self._send_op_locked(op, payload, method_name=method_name)
         finally:
             self._rpc_lock.release()
 
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Invoke ``method_name(*args, **kwargs)`` on the child environment."""
         return self._send_op(
-            "call", (method_name, args, kwargs), action=f"{method_name}()"
+            "call", (method_name, args, kwargs), method_name=method_name
         )
 
     def reset(self, *args: Any, **kwargs: Any) -> Any:
@@ -518,7 +510,7 @@ class ProcessEnv(Generic[EnvT]):
     def hold(self) -> Any:
         """Forward ``hold()`` to the child environment without stalling behind a hung RPC."""
         return self._send_op(
-            "call", ("hold", (), {}), action="hold()", lock_timeout_s=0.2
+            "call", ("hold", (), {}), method_name="hold", lock_timeout_s=0.2
         )
 
     def offload(self, *args: Any, keep_state: bool | None = None, **kwargs: Any) -> Any:
@@ -564,7 +556,7 @@ class ProcessEnv(Generic[EnvT]):
             saved_state: bytes | None = None
             if effective_keep_state:
                 raw_state = self._send_op_locked(
-                    "call", ("get_state", (), {}), action="get_state()"
+                    "call", ("get_state", (), {}), method_name="get_state"
                 )
                 if raw_state is None:
                     saved_state = None
@@ -607,24 +599,12 @@ class ProcessEnv(Generic[EnvT]):
             raise AttributeError(
                 f"'{type(self).__name__}' object has no attribute '{name}'"
             )
-        if name == "seed" and self._has_seed:
-            return self._seed_value
-        if name in self._remote_methods or name in (
-            "chunk_step",
-            "evaluate",
-            "prepare_actions",
-            "request_stop",
-            "get_state",
-            "load_state",
-        ):
-            if name in (
-                "chunk_step",
-                "evaluate",
-                "prepare_actions",
-                "request_stop",
-                "get_state",
-                "load_state",
-            ) and not self._remote_capabilities.get(name, False):
+        if name in self._remote_attrs:
+            return self._remote_attrs[name]
+        if name in self._remote_methods or name in self._CAPABILITY_HOOKS:
+            if name in self._CAPABILITY_HOOKS and not self._remote_capabilities.get(
+                name, False
+            ):
                 raise AttributeError(
                     f"'{type(self).__name__}' object has no attribute '{name}'"
                 )

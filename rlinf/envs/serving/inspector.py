@@ -92,6 +92,10 @@ class _EnvInspector:
         | _GYM_WRAPPER_INTROSPECTION_METHODS
         | {"on_release", "static_spec"}
     )
+    # Local Python scatter/gather helpers on BatchVectorEnv; never exposed over /rpc.
+    EXCLUDED_BATCH_METHODS: ClassVar[frozenset[str]] = frozenset(
+        {"call", "on", "normalize_indices"}
+    )
 
     @staticmethod
     def sanitize_env_name(raw: str | None) -> str:
@@ -268,7 +272,7 @@ class _EnvInspector:
                 break
             target_methods = cls.collect_class_methods(type(target))
             if isinstance(target, BatchVectorEnv):
-                target_methods.difference_update({"on", "normalize_indices"})
+                target_methods.difference_update(cls.EXCLUDED_BATCH_METHODS)
                 if not target.supports_offload:
                     target_methods.difference_update({"offload", "onload"})
             methods.update(target_methods)
@@ -296,7 +300,6 @@ class _EnvInspector:
                     "chunk_step",
                     "evaluate",
                     "prepare_actions",
-                    "request_stop",
                     "offload",
                     "onload",
                     "get_state",
@@ -311,7 +314,7 @@ class _EnvInspector:
                     return getattr(target, method_name)
                 return None
             if isinstance(target, BatchVectorEnv):
-                if method_name in ("on", "normalize_indices"):
+                if method_name in cls.EXCLUDED_BATCH_METHODS:
                     return None
                 if method_name in ("offload", "onload") and not target.supports_offload:
                     return None

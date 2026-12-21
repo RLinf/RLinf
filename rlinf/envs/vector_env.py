@@ -21,7 +21,6 @@ import operator
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from .env import ActionContext
@@ -206,7 +205,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                     f"Expected num_envs ({num_envs}) to match len(env_fns) ({len(factories)})."
                 )
 
-        from .process.config import OffloadMode, ProcessConfig, StartMethod
+        from .process.config import ProcessConfig
         from .process.worker import _ProcessPool
 
         if process is False:
@@ -214,30 +213,16 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
                 "BatchVectorEnv does not accept process=False; pass in_process=True "
                 "to run workers in the current process."
             )
-        base_cfg = (
-            ProcessConfig.parse(process, path="process")
-            if process is not None
-            else ProcessConfig()
+        resolved_cfg = ProcessConfig.resolve(
+            process,
+            start_method=start_method,
+            offload=offload,
+            rpc_timeout_s=rpc_timeout_s,
+            num_threads=num_threads,
+            cpu_affinity=cpu_affinity,
+            env_vars=env_vars,
+            daemon=daemon,
         )
-        assert base_cfg is not None
-        overrides: dict[str, Any] = {}
-        if offload is not None:
-            overrides["offload"] = OffloadMode.parse(offload)
-        if start_method is not None:
-            overrides["start_method"] = StartMethod.parse(start_method)
-        if rpc_timeout_s is not None:
-            overrides["rpc_timeout_s"] = rpc_timeout_s
-        if num_threads is not None:
-            overrides["num_threads"] = num_threads
-        if cpu_affinity is not None:
-            overrides["cpu_affinity"] = tuple(cpu_affinity)
-        if env_vars is not None:
-            merged_env = dict(base_cfg.env_vars)
-            merged_env.update({str(k): str(v) for k, v in env_vars.items()})
-            overrides["env_vars"] = merged_env
-        if daemon is not None:
-            overrides["daemon"] = daemon
-        resolved_cfg = replace(base_cfg, **overrides) if overrides else base_cfg
 
         self._pool: _ProcessPool[EnvT] = _ProcessPool(
             factories,

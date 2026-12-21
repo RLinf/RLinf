@@ -5611,6 +5611,84 @@ class _FailOnceSpawnEnv(Env):
         self.val = int(state.decode())
 
 
+class _CoopStopBoundaryEnv(VectorEnv):
+    """Cooperative-stop env that must fail fast if wrapped in ProcessEnv."""
+
+    num_envs = 1
+    supports_cooperative_stop = True
+
+    def reset(self, *, seed: Any = None, options: Any = None, env_ids: Any = None):
+        del seed, options, env_ids
+        return {"ok": True}, {}
+
+    def step(self, actions: Any):
+        del actions
+        return {"ok": True}, [0.0], [False], [False], {}
+
+    def request_stop(self) -> None:
+        pass
+
+
+class _UserNetErrAndAttrsEnv(Env):
+    """Spawn-safe env testing recoverable user socket/EOF errors and forwarded attrs."""
+
+    rewards_at_chunk_end = True
+
+    def __init__(self) -> None:
+        self.seed = 77
+        self.is_start = True
+
+    def reset(self, *, seed: Any = None, options: Any = None):
+        del seed, options
+        return "ready", {}
+
+    def step(self, action: Any):
+        if action == "conn_reset":
+            raise ConnectionResetError("upstream reset")
+        if action == "eof":
+            raise EOFError("upstream eof")
+        return action, 1.0, False, False, {}
+
+
+class _SecretMethodWorkerEnv(Env):
+    """Worker env with a private method to verify BatchVectorEnv /rpc boundary."""
+
+    def reset(self, *, seed: Any = None, options: Any = None):
+        del seed, options
+        return 0, {}
+
+    def step(self, action: Any):
+        return action, 0.0, False, False, {}
+
+    def _secret(self) -> str:
+        return "private"
+
+
+class _HostedSecretBatchEnv(BatchVectorEnv[_SecretMethodWorkerEnv]):
+    def __init__(self) -> None:
+        super().__init__(_SecretMethodWorkerEnv, num_envs=2, in_process=True)
+
+
+class _AsyncInProcessEnv(Env):
+    """Async env testing synchronous in-process execution and close()."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    async def reset(self, *, seed: Any = None, options: Any = None):
+        del seed, options
+        await asyncio.sleep(0)
+        return 0, {}
+
+    async def step(self, action: Any):
+        await asyncio.sleep(0)
+        return action + 1, 1.0, False, False, {}
+
+    async def close(self) -> None:
+        await asyncio.sleep(0)
+        self.closed = True
+
+
 def test_process_consolidation_audit_regressions(tmp_path: Path):
     """Regression coverage for wrapper walking, offload-only hooks, spawn retry, static_spec, and opt-out."""
     from rlinf.envs.serving.inspector import _EnvInspector
@@ -5766,3 +5844,117 @@ def test_process_consolidation_audit_regressions(tmp_path: Path):
     assert async_env.closed is True
     assert not [w for w in caught if "was never awaited" in str(w.message)]
     assert EnvRegistry.get_config_policy("maniskill_rlt").supports_offload is False
+
+
+def test_process_boundary_rpc_isolation_offload_parity_and_async_in_process():
+    """Verify ProcessEnv cooperative-stop rejection, BatchVectorEnv /rpc isolation,
+    recoverable user network errors, offload(keep_state=False) parity, wrapper attrs,
+    ProcessConfig validation, and async in-process execution."""
+    from rlinf.envs import per_env
+    from rlinf.envs.utils import get_env_attr
+    from rlinf.scheduler.connection.http import HTTPClient
+
+    # 1. ProcessEnv and EnvServer(process=True) fail fast on cooperative-stop envs.
+    with pytest.raises(ValueError, match="cooperative stop"):
+        ProcessEnv(_CoopStopBoundaryEnv)
+
+    # 2. User ConnectionResetError / EOFError stays recoverable without killing ProcessEnv,
+    #    error text has single parentheses, and wrapper attrs (rewards_at_chunk_end, is_start) propagate.
+    with ProcessEnv(_UserNetErrAndAttrsEnv) as penv:
+        assert penv.is_start is True
+        assert penv.seed == 77
+        assert get_env_attr(penv, "rewards_at_chunk_end", False) is True
+        with pytest.raises(RuntimeError, match=r"in step\(\): upstream reset"):
+            penv.step("conn_reset")
+        with pytest.raises(RuntimeError, match=r"in step\(\): upstream eof"):
+            penv.step("eof")
+        assert penv.is_alive is True
+        assert penv.step("ok")[0] == "ok"
+
+    # 3. BatchVectorEnv.offload(keep_state=False) clears saved state even when already offloaded.
+    with BatchVectorEnv(
+        [functools.partial(_StatefulProcessEnv, i) for i in range(2)],
+        offload="process_respawn",
+    ) as bv:
+        bv.reset()
+        bv.call("step", per_env([3, 4]))
+        bv.offload(keep_state=True)
+        assert bv.has_saved_state is True
+        bv.offload(keep_state=False)
+        assert bv.has_saved_state is False
+        assert bv.onload() is False
+
+    # 4. ProcessConfig rejects NaN/inf timeouts and invalid from_dict container types cleanly.
+    for bad_timeout in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite rpc_timeout_s"):
+            ProcessConfig(rpc_timeout_s=bad_timeout)
+    with pytest.raises(TypeError, match="cpu_affinity"):
+        ProcessConfig.from_dict({"cpu_affinity": 0})
+    with pytest.raises(TypeError, match="cpu_affinity"):
+        ProcessConfig.from_dict({"cpu_affinity": "01"})
+    with pytest.raises(TypeError, match="env_vars"):
+        ProcessConfig.from_dict({"env_vars": 123})
+    resolved = ProcessConfig.resolve(
+        ProcessConfig(num_threads=2, env_vars={"A": "1"}),
+        env_vars={"B": "2"},
+        cpu_affinity=[0, 1],
+    )
+    assert resolved.num_threads == 2
+    assert resolved.env_vars == {"A": "1", "B": "2"}
+    assert resolved.cpu_affinity == (0, 1)
+
+    # 5. BatchVectorEnv(in_process=True) awaits async methods/close on sync threads.
+    async_instances: list[_AsyncInProcessEnv] = []
+
+    def _make_async() -> _AsyncInProcessEnv:
+        inst = _AsyncInProcessEnv()
+        async_instances.append(inst)
+        return inst
+
+    with BatchVectorEnv(_make_async, num_envs=2, in_process=True) as abv:
+        obs, _ = abv.reset()
+        assert obs == [0, 0]
+        obs, _, _, _, _ = abv.step([4, 9])
+        assert obs == [5, 10]
+    assert all(inst.closed for inst in async_instances)
+
+    # 6. EnvServer excludes BatchVectorEnv.call from /rpc, rejects cooperative-stop + process=True,
+    #    and sync in-process async calls fail fast inside a running asyncio event loop.
+    async def _run_async() -> None:
+        with pytest.raises(ValueError, match="cooperative stop"):
+            async with EnvServer(_CoopStopBoundaryEnv, process=True):
+                pass
+
+        async with EnvServer(_HostedSecretBatchEnv) as srv:
+            assert "call" not in srv.allowed_methods
+            assert "on" not in srv.allowed_methods
+            assert "normalize_indices" not in srv.allowed_methods
+            async with EnvClient(srv.url) as client:
+                await client.connect()
+                await client.reset()
+                assert not hasattr(client, "call")
+                async with HTTPClient(srv.url) as raw_http:
+                    with pytest.raises(RPCError) as exc_info:
+                        await raw_http.post(
+                            "/rpc",
+                            {
+                                "lease_id": client.lease_id,
+                                "env_index": client.env_index,
+                                "method": "call",
+                                "args": ["_secret"],
+                                "kwargs": {},
+                            },
+                        )
+                    assert exc_info.value.status == 404
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            abv_in_loop = BatchVectorEnv(
+                _AsyncInProcessEnv, num_envs=1, in_process=True
+            )
+            with pytest.raises(RuntimeError, match="event loop is running"):
+                abv_in_loop.step([1])
+            abv_in_loop.close()
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+
+    asyncio.run(_run_async())

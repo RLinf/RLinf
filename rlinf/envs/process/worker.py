@@ -175,6 +175,45 @@ def per_env(values: Iterable[_ItemT] | _PerEnvArg[_ItemT]) -> _PerEnvArg[_ItemT]
     return _PerEnvArg.wrap(values)
 
 
+class _SyncAsyncRunner:
+    """Drive ``async def`` env hooks synchronously on a private event loop."""
+
+    def __init__(self, *, owner: str) -> None:
+        self._owner = owner
+        self._loop: Any = None
+
+    def run(self, awaitable: Any) -> Any:
+        import asyncio
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            if inspect.iscoroutine(awaitable):
+                awaitable.close()
+            raise RuntimeError(
+                f"Cannot synchronously await an async method on {self._owner} while "
+                "an asyncio event loop is running on this thread; use subprocess "
+                "mode (in_process=False) or run via asyncio.to_thread()."
+            )
+        if self._loop is None:
+            self._loop = asyncio.new_event_loop()
+        if not inspect.iscoroutine(awaitable):
+
+            async def _await() -> Any:
+                return await awaitable
+
+            return self._loop.run_until_complete(_await())
+        return self._loop.run_until_complete(awaitable)
+
+    def close(self) -> None:
+        if self._loop is not None:
+            with contextlib.suppress(Exception):
+                self._loop.close()
+            self._loop = None
+
+
 class _ProcessWorker:
     """Child-side RPC worker loop executing method calls on one environment instance."""
 
@@ -194,7 +233,7 @@ class _ProcessWorker:
         self._default_num_envs = default_num_envs
         self._env: Any = None
         self._closed = False
-        self._async_loop: Any = None
+        self._async_runner = _SyncAsyncRunner(owner="ProcessWorker")
 
     @staticmethod
     def run(
@@ -236,17 +275,11 @@ class _ProcessWorker:
                 if run_awaitable is not None:
                     run_awaitable(res)
                 else:
-                    import asyncio
-
-                    async def _await_res() -> None:
-                        await res
-
+                    runner = _SyncAsyncRunner(owner="close_env()")
                     try:
-                        running = asyncio.get_running_loop()
-                    except RuntimeError:
-                        asyncio.run(_await_res())
-                    else:
-                        running.create_task(_await_res())
+                        runner.run(res)
+                    finally:
+                        runner.close()
 
         if suppress_errors:
             with contextlib.suppress(Exception):
@@ -272,30 +305,33 @@ class _ProcessWorker:
                 )
                 reset_params = list(sig.parameters.keys())
 
+        attrs: dict[str, Any] = {}
         found_seed, seed_val = _EnvInspector._own_attr(self._env, "seed")
-        seed_attr: int | None = (
-            int(seed_val)
-            if found_seed
-            and isinstance(seed_val, int)
-            and not isinstance(seed_val, bool)
-            else None
-        )
+        if found_seed and isinstance(seed_val, int) and not isinstance(seed_val, bool):
+            attrs["seed"] = int(seed_val)
+        found_rce, rce_val = _EnvInspector._own_attr(self._env, "rewards_at_chunk_end")
+        if found_rce and isinstance(rce_val, bool):
+            attrs["rewards_at_chunk_end"] = rce_val
+        found_is_start, is_start_val = _EnvInspector._own_attr(self._env, "is_start")
         found_md, md_val = _EnvInspector._own_attr(self._env, "metadata")
         metadata_attr: dict[str, Any] | None = (
             dict(md_val) if found_md and isinstance(md_val, dict) else None
         )
 
         _, cfg_val = _EnvInspector._own_attr(self._env, "cfg")
+        meta = _EnvInspector.extract_static_meta(
+            self._env,
+            default_num_envs=self._default_num_envs,
+            env_cfg=cfg_val,
+        )
         has_get_state = callable(_EnvInspector.resolve_method(self._env, "get_state"))
         has_load_state = callable(_EnvInspector.resolve_method(self._env, "load_state"))
 
         return {
             "methods": sorted(_EnvInspector.collect_methods(self._env)),
-            "meta": _EnvInspector.extract_static_meta(
-                self._env,
-                default_num_envs=self._default_num_envs,
-                env_cfg=cfg_val,
-            ),
+            "meta": meta,
+            "has_cooperative_stop": bool(meta.get("supports_cooperative_stop", False))
+            or callable(_EnvInspector.resolve_method(self._env, "request_stop")),
             "physical": _EnvInspector.is_physical(self._env),
             "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
             "has_chunk_step": callable(
@@ -306,9 +342,6 @@ class _ProcessWorker:
             ),
             "has_prepare_actions": callable(
                 _EnvInspector.resolve_method(self._env, "prepare_actions")
-            ),
-            "has_request_stop": callable(
-                _EnvInspector.resolve_method(self._env, "request_stop")
             ),
             "has_get_state": has_get_state,
             "has_load_state": has_load_state,
@@ -324,8 +357,8 @@ class _ProcessWorker:
             ),
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,
-            "has_seed": seed_attr is not None,
-            "seed": seed_attr,
+            "attrs": attrs,
+            "is_start": bool(is_start_val) if found_is_start else False,
             "metadata": metadata_attr,
         }
 
@@ -369,7 +402,6 @@ class _ProcessWorker:
                     attr_name, attr_val = payload
                     try:
                         setattr(self._env, attr_name, attr_val)
-                        self._conn.send(("ok", None))
                     except Exception as exc:
                         self._conn.send(
                             (
@@ -377,6 +409,8 @@ class _ProcessWorker:
                                 (type(exc).__name__, str(exc), traceback.format_exc()),
                             )
                         )
+                    else:
+                        self._conn.send(("ok", None))
                     continue
 
                 if op != "call":
@@ -386,7 +420,7 @@ class _ProcessWorker:
                     continue
 
                 self._handle_call(payload)
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, EOFError, BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
             with contextlib.suppress(Exception):
@@ -398,36 +432,26 @@ class _ProcessWorker:
                 self.close_env(
                     self._env,
                     suppress_errors=True,
-                    run_awaitable=self._run_awaitable,
+                    run_awaitable=self._async_runner.run,
                 )
             # Drop env references before closing so exported accelerator IPC
             # storages can be reclaimed cleanly before process exit.
             self._env = None
-            if self._async_loop is not None:
-                with contextlib.suppress(Exception):
-                    self._async_loop.close()
-                self._async_loop = None
+            self._async_runner.close()
             with contextlib.suppress(Exception):
                 self._conn.close()
 
-    def _run_awaitable(self, awaitable: Any) -> Any:
-        import asyncio
-
-        if self._async_loop is None:
-            self._async_loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._async_loop)
-        return self._async_loop.run_until_complete(awaitable)
-
     def _handle_close(self) -> None:
         try:
-            self.close_env(self._env, run_awaitable=self._run_awaitable)
-            self._closed = True
-            self._conn.send(("ok", None))
+            self.close_env(self._env, run_awaitable=self._async_runner.run)
         except Exception as exc:
             self._closed = True
             self._conn.send(
                 ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
             )
+            return
+        self._closed = True
+        self._conn.send(("ok", None))
 
     def _handle_call(
         self, payload: tuple[str, tuple[Any, ...], dict[str, Any]]
@@ -441,14 +465,13 @@ class _ProcessWorker:
                 )
             result = target(*args, **kwargs)
             if inspect.isawaitable(result):
-                result = self._run_awaitable(result)
-            self._conn.send(("ok", result))
-        except (BrokenPipeError, ConnectionResetError, EOFError):
-            raise
+                result = self._async_runner.run(result)
         except Exception as exc:
             self._conn.send(
                 ("error", (type(exc).__name__, str(exc), traceback.format_exc()))
             )
+            return
+        self._conn.send(("ok", result))
 
 
 class _ProcessPool(Generic[EnvT]):
@@ -478,6 +501,7 @@ class _ProcessPool(Generic[EnvT]):
         self._rpc_timeout_s: float | None = process_cfg.rpc_timeout_s
 
         self._local_envs: list[EnvT] = []
+        self._async_runner = _SyncAsyncRunner(owner="BatchVectorEnv(in_process=True)")
         self._conns: list[LocalConnection] = []
         self._procs: list[BaseProcess] = []
         self._saved_states: list[bytes] | None = None
@@ -649,8 +673,15 @@ class _ProcessPool(Generic[EnvT]):
                 for fn in self._env_fns:
                     envs.append(fn())
             except BaseException:
-                for env in envs:
-                    _ProcessWorker.close_env(env, suppress_errors=True)
+                try:
+                    for env in envs:
+                        _ProcessWorker.close_env(
+                            env,
+                            suppress_errors=True,
+                            run_awaitable=self._async_runner.run,
+                        )
+                finally:
+                    self._async_runner.close()
                 raise
             self._local_envs = envs
             return
@@ -793,7 +824,10 @@ class _ProcessPool(Generic[EnvT]):
                     raise TypeError(
                         f"Attribute {method_name!r} on {type(env).__name__} is not callable."
                     )
-                results.append(target(*w_args, **w_kwargs))
+                result = target(*w_args, **w_kwargs)
+                if inspect.isawaitable(result):
+                    result = self._async_runner.run(result)
+                results.append(result)
             return results
 
         if len(set(target_ids)) != len(target_ids):
@@ -885,7 +919,11 @@ class _ProcessPool(Generic[EnvT]):
             raise ValueError(
                 f"offload() requires offload='process_respawn', got {self._process_cfg.offload!r}."
             )
-        if self._closed or self._offloaded:
+        if self._closed:
+            return
+        if self._offloaded:
+            if not keep_state:
+                self._saved_states = None
             return
         if self._faulted_reason is not None:
             if keep_state:
@@ -947,8 +985,15 @@ class _ProcessPool(Generic[EnvT]):
         if self._in_process:
             envs = self._local_envs
             self._local_envs = []
-            for env in envs:
-                _ProcessWorker.close_env(env, suppress_errors=True)
+            try:
+                for env in envs:
+                    _ProcessWorker.close_env(
+                        env,
+                        suppress_errors=True,
+                        run_awaitable=self._async_runner.run,
+                    )
+            finally:
+                self._async_runner.close()
             return
 
         conns = self._conns
