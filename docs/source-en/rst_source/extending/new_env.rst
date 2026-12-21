@@ -1,32 +1,42 @@
 Add an Env
 ==========
 
-Add a custom Python task, a batched simulator, or an external OpenEnv service to RLinf so training scripts and Hydra configs can drive it through ``EnvServer`` and ``EnvClient``. Out-of-tree environments can be served or registered from your own repository without forking RLinf.
+Add a custom Python task, a multi-process CPU simulator, a native batched GPU simulator, or an external OpenEnv service to RLinf so training scripts and Hydra configs can drive it through ``EnvServer`` and ``EnvClient``. You can serve or register out-of-tree environments from your own repository without forking RLinf.
 
 .. list-table::
    :header-rows: 1
-   :widths: 28 34 38
+   :widths: 26 32 42
 
    * - Environment Type
      - Base Class or Adapter
      - When to Use
    * - Single-instance task
-     - ``Env`` (with optional ``BatchVectorEnv``)
-     - Agent tasks, games, or CPU simulators where each instance runs one episode
-   * - Batched simulator
+     - ``Env``
+     - Agent tasks, games, or benchmarks where one object runs one episode
+   * - Multi-process CPU simulator
+     - ``BatchVectorEnv``
+     - Single-scene CPU simulators (such as MuJoCo, LIBERO, or CALVIN) scaled to ``N`` worker processes
+   * - Native batched simulator
      - ``VectorEnv`` (or ``gym.Env``)
-     - GPU-parallel or native multi-instance simulators stepping ``num_envs`` at once
+     - GPU physics engines or simulators that step ``num_envs`` scenes in one batch
    * - External OpenEnv server
      - ``OpenEnvAdapter`` + ``openenv.yaml``
-     - Existing HTTP services speaking the OpenEnv protocol
+     - Existing HTTP or MCP services speaking the OpenEnv protocol
    * - Physical robot or task
      - See :doc:`new_robot` and :doc:`new_task`
      - Real-world hardware bring-up or tasks on a supported robot
 
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/env_dev_paths.svg
+   :align: center
+   :width: 100%
+   :alt: Four developer paths to add an Env to RLinf converging on EnvRegistry, EnvServer, and EnvClient
+
+   Four ways to build or connect an Env, all converging on one registry and runtime.
+
 Single-Instance Env
 -------------------
 
-Start here for Python tasks, coding benchmarks, or simulators where one object represents one episode.
+Start here for Python tasks, coding benchmarks, or lightweight simulators where one object represents one episode.
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -52,15 +62,15 @@ Interfaces to Implement
      - Clean up per-episode state when a client releases a reused instance.
    * - ``static_spec(cfg)``
      - Optional
-     - Return static metadata (such as schemas) that clients can read on connect, before the first ``reset``.
+     - Return static metadata (such as schemas) that clients read on connect, before the first ``reset``.
    * - Custom public methods
      - Optional
-     - Any public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
+     - Every public ``def`` or ``async def`` method is exposed automatically on ``EnvClient``.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Subclass ``Env`` and implement ``reset`` and ``step``. Public helper methods such as ``set_goal`` are forwarded to remote clients automatically:
+Subclass ``Env``, implement ``reset`` and ``step``, and add any helper methods (such as ``set_goal``) you want clients to call:
 
 .. code-block:: python
 
@@ -90,35 +100,100 @@ Subclass ``Env`` and implement ``reset`` and ``step``. Public helper methods suc
            hit = self.pos >= self.goal
            return EvalResult(reward=1.0 if hit else 0.0, success=hit)
 
-To run each hosted instance in its own child process (for thread-unsafe C++ or OpenGL simulators, CPU thread limits, or core pinning), pass ``process=True`` or a ``ProcessConfig`` to ``EnvServer`` or ``EnvClient.launch``.
-
-To run multiple copies of a single-instance ``Env`` as one vectorized handle across worker processes, wrap it with ``BatchVectorEnv``. It supports per-worker indexing, subset targeting via ``on(ids)``, and per-worker arguments via ``per_env(...)``:
-
-.. code-block:: python
-
-   from rlinf.envs import BatchVectorEnv, ProcessConfig
-
-   with BatchVectorEnv(
-       GridGoalEnv,
-       num_envs=4,
-       process=ProcessConfig(num_threads=2),
-   ) as vec_env:
-       obs, info = vec_env.reset(seed=0)
-       obs, rewards, terminated, truncated, info = vec_env.step([1, 2, 1, 3])
-       vec_env[0].set_goal(8)
+To run each hosted instance in its own child process (for thread-unsafe C++ or OpenGL engines, CPU thread limits, or core pinning), pass ``process=True`` or a ``ProcessConfig`` to ``EnvServer`` or ``EnvClient.launch``.
 
 Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` hosts ``num_envs`` single-instance environments and exposes the class's public methods over HTTP.
-2. ``EnvClient`` connects and claims an exclusive instance (or indexes one directly with ``client[i]``).
-3. Calls to ``reset``, ``step``, ``evaluate``, or custom public methods run on that bound instance and return directly.
-4. Closing the client releases its instance immediately so subsequent episodes can reuse it.
+2. ``EnvClient`` connects and occupies an exclusive instance (or addresses one directly with ``client[i]``).
+3. Calls to ``reset``, ``step``, ``evaluate``, and custom public methods run on that bound instance and return directly.
+4. Closing the client releases the instance immediately so subsequent episodes can reuse it.
 
-Batched Simulator Env
----------------------
+Multi-Process CPU Env (BatchVectorEnv)
+--------------------------------------
 
-Use this path when a simulator already steps a batch of ``num_envs`` instances at once, such as a GPU physics engine.
+Use ``BatchVectorEnv`` to run ``N`` copies of a single-scene CPU simulator across parallel worker processes behind one ``VectorEnv`` handle over local shared-memory IPC. Each worker gets its own OS main thread for OpenGL/EGL rendering, avoids the Python GIL, and receives ``ProcessConfig`` settings directly.
+
+Key Interfaces
+~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - Interface
+     - Role
+   * - ``BatchVectorEnv(env_fns, ...)``
+     - Accepts either one factory with ``num_envs=N`` or a list of ``N`` factories, plus optional ``process=ProcessConfig(...)`` (pass ``in_process=True`` for single-process debugging).
+   * - ``reset`` / ``step`` / ``chunk_step``
+     - Run all workers (or ``env_ids``) in parallel and stack homogeneous NumPy arrays, PyTorch tensors, or nested dicts.
+   * - ``vec[i].method(...)``
+     - Invoke any method on worker ``i`` and return its raw result.
+   * - ``vec.on(ids).method(...)``
+     - Run a method only on the selected worker indices ``ids`` in order.
+   * - ``per_env(values)``
+     - Scatter per-worker arguments one-to-one in ``call(...)``, ``on(ids)``, or custom broadcast calls.
+   * - ``offload()`` / ``onload()``
+     - Snapshot worker state via ``get_state() -> bytes``, stop workers to free memory, and respawn with ``load_state(...)`` when configured with ``offload="process_respawn"``.
+
+Implementation Example
+~~~~~~~~~~~~~~~~~~~~~~
+
+For direct local parallelization, pass a single-instance ``Env`` class (or per-worker factories) to ``BatchVectorEnv``:
+
+.. code-block:: python
+
+   from rlinf.envs import BatchVectorEnv, ProcessConfig, per_env
+
+   with BatchVectorEnv(
+       GridGoalEnv,
+       num_envs=4,
+       process=ProcessConfig(num_threads=2),
+   ) as vec:
+       obs, info = vec.reset(seed=0)
+       vec[0].set_goal(8)
+       vec.on([1, 2]).set_goal(per_env([6, 7]))
+       obs, rewards, terminated, truncated, info = vec.step([1, 2, 1, 3])
+
+When wrapping a single-scene CPU simulator for Hydra training configs, compose ``BatchVectorEnv`` inside a ``VectorEnv`` subclass and forward ``ProcessConfig.from_cfg(cfg)`` so YAML ``process:`` settings apply straight to the worker pool:
+
+.. code-block:: python
+
+   from rlinf.envs import BatchVectorEnv, ProcessConfig, VectorEnv
+
+
+   class MultiGridSimulator(VectorEnv):
+       def __init__(self, cfg, num_envs: int, seed_offset: int = 0, **_kwargs):
+           self.num_envs = num_envs
+           self.device = "cpu"
+           self.env = BatchVectorEnv(
+               GridGoalEnv,
+               num_envs=num_envs,
+               process=ProcessConfig.from_cfg(cfg),
+           )
+
+       def reset(self, *, seed=None, options=None, env_ids=None):
+           return self.env.reset(seed=seed, options=options, env_ids=env_ids)
+
+       def step(self, actions):
+           return self.env.step(actions)
+
+       def close(self) -> None:
+           self.env.close()
+
+Call Flow
+~~~~~~~~~
+
+1. ``BatchVectorEnv`` spawns ``N`` persistent worker processes, applies ``ProcessConfig`` (threads, affinity, env vars) inside each worker, and connects over local shared-memory IPC.
+2. Vectorized calls scatter inputs across workers in parallel and stack homogeneous observations before returning.
+3. Subset calls (``vec[i]`` and ``vec.on(ids)``) touch only the addressed workers, leaving others idle.
+4. When hosted by ``EnvServer`` with ``manages_subprocesses=True`` (see `Built-In Simulator Registration`_), the outer server runs your wrapper class in-process while ``BatchVectorEnv`` owns the single subprocess layer.
+
+Native Batched Simulator Env
+----------------------------
+
+Use this path when a simulator already steps a batch of ``num_envs`` scenes at once, such as a GPU physics engine (ManiSkill or IsaacLab).
 
 Interfaces to Implement
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -135,7 +210,7 @@ Interfaces to Implement
      - Accept Hydra config, ``num_envs``, ``seed_offset``, ``total_num_processes``, and ``worker_info``; seed with ``cfg.seed + seed_offset``.
    * - ``reset(*, seed, options, env_ids)``
      - Yes
-     - Reset all environments (or ``env_ids``) and return ``(obs, info)`` with leading dimension ``num_envs``.
+     - Reset all scenes (or ``env_ids``) and return ``(obs, info)`` with leading dimension ``num_envs``.
    * - ``step(actions)``
      - Yes
      - Step ``[num_envs, action_dim]`` actions and return ``(obs, reward, terminated, truncated, info)``.
@@ -222,9 +297,9 @@ The example below implements a complete 2D point-reaching simulator on CPU using
 
 .. dropdown:: Optional GPU state offload (``get_state`` and ``load_state``)
 
-   When a GPU simulator shares GPUs with training workers and ``enable_offload: true`` is set, ``EnvServer`` hosts the environment in a respawnable child process. Offload frees all GPU memory while video recording and delay wrappers stay in the server process and keep their state across respawns.
+   When a GPU simulator shares GPUs with training workers and ``enable_offload: true`` is set, ``EnvServer`` hosts the environment in a respawnable child process. Offload exits the child process to free GPU memory while the server process stays up across respawns.
 
-   Implement ``get_state`` and ``load_state`` on your environment class (returning ``None`` if offload runs before the first ``reset``):
+   Implement ``get_state`` and ``load_state`` directly on your environment class (returning ``None`` if offload runs before the first ``reset``):
 
    .. code-block:: python
 
@@ -253,7 +328,7 @@ The example below implements a complete 2D point-reaching simulator on CPU using
               self.elapsed_steps = state["elapsed_steps"].to(self.device)
               self._generator.set_state(state["rng_state"])
 
-If a simulator needs action rescaling, gripper binarization, or coordinate remapping, override ``prepare_actions(raw_chunk_actions, context)`` directly on the environment class. Omit it to pass policy actions through as NumPy arrays unchanged:
+Override ``prepare_actions(raw_chunk_actions, context)`` if your simulator must adapt policy action chunks before stepping; omit it to receive raw NumPy arrays:
 
 .. code-block:: python
 
@@ -273,8 +348,8 @@ If a simulator needs action rescaling, gripper binarization, or coordinate remap
 Call Flow
 ~~~~~~~~~
 
-1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage (for example ``num_envs=[32, 32]`` for two 32-env stages in one server) with a distinct ``seed_offset``.
-2. During rollout, ``EnvWorker`` resets and steps each environment (or calls ``chunk_step`` for action-chunk policies), running the environment's ``prepare_actions`` on the server right before stepping.
+1. RLinf resolves the registered environment class from ``env_type`` and instantiates one batched environment per pipeline stage (for example ``num_envs=[32, 32]`` for two 32-env stages sharing one GPU server process) with a distinct ``seed_offset``.
+2. During rollout, ``EnvWorker`` resets and steps each environment (or calls ``chunk_step`` for action-chunk policies), running ``prepare_actions`` on the server right before stepping.
 3. Between rollout and actor updates, RLinf calls ``get_state`` and ``load_state`` when simulator offload is enabled.
 
 Register and Run Your Env
@@ -299,13 +374,13 @@ Choose the registration level that matches how you use RLinf:
      - Ship ``manifest.yaml`` and run ``rlinf env install``
      - Conflicting Python dependencies under ``--dir``
    * - Built-in RLinf simulator
-     - Add ``EnvManifest`` to ``BUILTIN_ENV_MANIFESTS``
+     - Add an ``EnvManifest`` to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``
      - Contributing a new simulator to RLinf
 
 Out-of-Tree Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Decorate your class with ``@register_env``, using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators. Add ``sandbox=...`` only when each lease needs an isolated workspace (see :doc:`../guides/env_server`):
+Decorate your class with ``@register_env``, using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators (including ``BatchVectorEnv`` wrappers). Add ``sandbox=...`` only when each active session needs an isolated workspace (see :doc:`../guides/env_server`):
 
 .. code-block:: python
 
@@ -338,7 +413,7 @@ Because Ray workers run in separate processes, make your environment discoverabl
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy loader method and ``EnvManifest`` entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import with ``LazyEnvLoader`` so optional simulator packages are imported only when selected, while keeping full IDE navigation and static type checking:
+For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a loader method and an ``EnvManifest`` entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import in ``LazyEnvLoader`` so optional simulator packages load only when selected:
 
 .. code-block:: python
 
@@ -356,7 +431,7 @@ For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a lazy loader met
        loader=LazyEnvLoader(cls.load_point_reach),
    ),
 
-If the simulator already manages its own worker processes, pass ``manages_subprocesses=True`` to ``EnvManifest.embodied(...)`` so ``EnvServer`` forwards ``process`` settings directly instead of nesting another subprocess.
+When a built-in simulator wraps ``BatchVectorEnv`` (or otherwise manages its own worker processes), pass ``manages_subprocesses=True`` to ``EnvManifest.embodied(...)`` so ``EnvServer`` forwards ``process`` settings directly without nesting another subprocess.
 
 Config and Launch
 ~~~~~~~~~~~~~~~~~
@@ -441,6 +516,36 @@ Verify your environment locally on CPU before launching a Ray job:
              print("Single-instance env check passed")
 
          asyncio.run(main())
+         '
+
+   .. tab-item:: Multi-Process BatchVectorEnv
+
+      Verify parallel worker stepping, per-worker indexing, subset calls, and ``per_env`` argument scattering on CPU:
+
+      .. code-block:: bash
+
+         python3 -c '
+         from rlinf.envs import BatchVectorEnv, Env, ProcessConfig, per_env
+
+         class GridGoalEnv(Env):
+             def __init__(self): self.pos, self.goal = 0, 5
+             def reset(self, *, seed=None, options=None):
+                 self.pos = int(seed or 0); return {"pos": self.pos}, {}
+             def step(self, action):
+                 self.pos += int(action)
+                 done = self.pos >= self.goal
+                 return {"pos": self.pos}, float(done), done, False, {}
+             def set_goal(self, goal: int) -> int:
+                 self.goal = int(goal); return self.goal
+
+         with BatchVectorEnv(GridGoalEnv, num_envs=3, process=ProcessConfig(num_threads=1)) as vec:
+             obs, _ = vec.reset(seed=0)
+             assert obs["pos"] == [0, 1, 2]
+             assert vec[0].set_goal(10) == 10
+             assert vec.on([1, 2]).set_goal(per_env([6, 7])) == [6, 7]
+             obs, rewards, term, trunc, _ = vec.step([1, 5, 5])
+             assert obs["pos"] == [1, 6, 7] and term == [False, True, True]
+         print("BatchVectorEnv check passed")
          '
 
    .. tab-item:: Batched Simulator Env

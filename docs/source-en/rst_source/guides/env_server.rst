@@ -1,9 +1,9 @@
 Serve and Isolate Environments
 ==============================
 
-Use this guide to run simulators in separate Python virtual environments, isolate thread-unsafe tasks in child processes, run agent tasks in sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
+Use this guide to isolate simulators in separate Python virtual environments, run thread-unsafe tasks in child processes, contain agent tasks in sandboxes, or keep slow-starting simulators behind a resident HTTP server across training runs. With a resident server, training jobs attach directly without cold starts while tensors still transfer over shared memory, CUDA IPC, TCP, or CCL.
 
-Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, isolation layers, and leases work, see :doc:`../concepts/env_server`.
+Before you start, install ``rlinf-cli`` (see :doc:`../start/installation`). For how the server, parallelization patterns, and isolation layers work, see :doc:`../concepts/env_server`.
 
 Install and Verify Environments
 -------------------------------
@@ -34,9 +34,9 @@ Install and Verify Environments
 Configure Runtime and Sandboxes in YAML
 ---------------------------------------
 
-Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment. Set ``process`` to ``true`` for default subprocess isolation, or pass a mapping to tune CPU threads, affinity, RPC timeouts, and offload mode.
+Under the train or eval environment block, set ``python`` or ``dir`` to run the server in another virtual environment. Set ``process`` to ``true`` for default subprocess isolation, or set nested keys under ``process`` to tune CPU threads, affinity, RPC timeouts, and offload mode; simulators that already run multiple worker processes inherit these settings directly without nesting another process layer.
 
-To give each lease a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
+To give each active session a workspace or container sandbox, define it under ``sandboxes`` and reference its name with ``sandbox`` (for mixing multiple isolated simulators in one run, see :doc:`hetero_envs`):
 
 .. code-block:: yaml
 
@@ -127,21 +127,21 @@ Standalone Python scripts can launch a managed local server or attach to an exis
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-Exiting the ``with`` block releases the lease and stops the managed server. Pass ``python=...`` for a separate virtual environment, or pass ``process=True`` or a process-option dict for subprocess isolation; call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server.
+Exiting the ``with`` block releases the occupied instance and stops the managed server. Pass ``python=...`` for a separate virtual environment, or pass ``process=True`` or a dict of process options for subprocess isolation; call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To parallelize a single-scene Python environment across local worker processes, see :doc:`../extending/new_env`.
 
 Caveats
 -------
 
 .. warning::
 
-   Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation leases never contend for the same hosted instances.
+   Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation clients never contend for the same hosted instances.
 
-Embodied runners close env workers on both normal and failed exits, releasing resident instances immediately. After a ``SIGKILL``, the server reaps the lease once its timeout expires (120 seconds by default).
+Training runs close env workers on both normal and failed exits and release resident instances immediately. After a ``SIGKILL``, the server reclaims inactive instances once the inactivity timeout expires (120 seconds by default).
 
 See Also
 --------
 
-- :doc:`../concepts/env_server` for the client-instance model, isolation layers, and lease behavior.
+- :doc:`../concepts/env_server` for the client-instance model, parallelization patterns, and isolation layers.
 - :doc:`../concepts/http_transport` for transport negotiation and cross-node benchmarks.
-- :doc:`../extending/new_env` to add a custom Python task, simulator, or OpenEnv integration.
+- :doc:`../extending/new_env` to add a custom Python task, multi-process CPU simulator, batched GPU simulator, or OpenEnv integration.
 - :doc:`../extending/new_sandbox` to implement a custom sandbox backend.

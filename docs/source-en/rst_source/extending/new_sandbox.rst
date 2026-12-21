@@ -21,6 +21,8 @@ Implement a custom ``Sandbox`` backend when you need an isolation runtime beyond
 Interfaces to Implement
 -----------------------
 
+A custom sandbox implements host probing, lifecycle management, command execution, and workspace file I/O:
+
 .. list-table::
    :header-rows: 1
    :widths: 28 16 56
@@ -33,7 +35,7 @@ Interfaces to Implement
      - Check host prerequisites and return ``SandboxCapabilities`` so missing runtimes fail fast.
    * - ``start(manifest, lease)``
      - Yes
-     - Start a running sandbox instance from its configuration.
+     - Start a sandbox instance from its configuration (``manifest``) and session context (``lease``).
    * - ``exec(command, ...)``
      - Yes
      - Run a command inside the isolated runtime and return ``ExecResult``.
@@ -50,7 +52,7 @@ Interfaces to Implement
 Implementation Example
 ----------------------
 
-Subclass ``LocalWorkspaceSandbox`` when your backend runs on the local host and can reuse workspace setup, ``start``, file I/O, and copy-on-write cloning—then you only need to implement ``probe`` and ``exec``. For remote or VM-based runtimes, subclass ``Sandbox`` directly and implement all required methods.
+If your backend runs on the local host, subclass ``LocalWorkspaceSandbox`` to reuse workspace setup, ``start``, file I/O, and copy-on-write cloning; you only implement ``probe`` and ``exec``. For remote or VM-based runtimes, subclass ``Sandbox`` directly and implement every required method.
 
 .. code-block:: python
 
@@ -83,16 +85,16 @@ Call Flow
 ---------
 
 1. Before starting any environment instance, RLinf calls ``probe()`` to confirm host support.
-2. ``EnvServer`` launches warm standby or per-lease instances via ``start(manifest, lease)``.
+2. ``EnvServer`` launches standby or per-session sandboxes via ``start(manifest, lease)``.
 3. Client calls to ``exec``, ``put_file``, ``get_file``, and ``fork`` run against the instance's bound sandbox.
-4. When a lease ends or the server exits, ``EnvServer`` resets healthy sandboxes for reuse or closes them.
+4. When a session ends or the server exits, ``EnvServer`` resets healthy sandboxes for reuse or closes them.
 
 Register and Configure
 ----------------------
 
 To expose a custom sandbox outside the RLinf repository, load the module with ``RLINF_EXT_MODULE=<your_pkg.module>`` or publish a ``[project.entry-points."rlinf.sandboxes"]`` entry point in ``pyproject.toml``.
 
-Once registered, reference the sandbox type in Hydra YAML or pass an instance directly in Python:
+Once registered, select your sandbox in Hydra YAML:
 
 .. code-block:: yaml
 
@@ -104,6 +106,8 @@ Once registered, reference the sandbox type in Hydra YAML or pass an instance di
      train:
        env_type: python_sandbox
        sandbox: demo
+
+Then run training with ``rlinf train <your_config.yaml>`` (or pass your sandbox instance directly to ``EnvClient.launch(..., sandbox=EchoSandbox())`` in Python).
 
 Local CPU Verification
 ----------------------
