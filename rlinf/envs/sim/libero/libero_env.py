@@ -44,6 +44,9 @@ from rlinf.envs.sim.libero.utils import (
 from rlinf.envs.sim.libero.venv import ReconfigureSubprocEnv
 from rlinf.envs.utils import (
     list_of_dict_to_dict_of_list,
+    parse_short_memory_config,
+    sample_short_memory_frames,
+    short_memory_window_capacity,
     to_tensor,
     valid_action_mask_from_counts,
 )
@@ -208,24 +211,17 @@ class LiberoEnv(gym.Env):
 
     def _init_history(self) -> None:
         self.short_memory = self.cfg.get("short_memory")
-        if self.short_memory is not None:
-            self.history_length = int(self.short_memory.num_frames)
-            self.history_stride = int(self.short_memory.stride)
-            self.history_fps = float(self.short_memory.fps)
-            if (
-                self.history_length < 1
-                or self.history_stride < 1
-                or self.history_fps <= 0
-            ):
-                raise ValueError(
-                    "short_memory requires num_frames >= 1, stride >= 1, and fps > 0."
-                )
+        parsed = parse_short_memory_config(self.short_memory)
+        if parsed is not None:
+            self.history_length, self.history_stride, self.history_fps = parsed
             if self.skip_intermediate_renders:
                 raise ValueError(
                     "short_memory requires skip_intermediate_renders=False "
                     "to record every control step."
                 )
-            capacity = (self.history_length - 1) * self.history_stride + 1
+            capacity = short_memory_window_capacity(
+                self.history_length, self.history_stride
+            )
             self._observation_history = [
                 deque(maxlen=capacity) for _ in range(self.num_envs)
             ]
@@ -883,10 +879,13 @@ class LiberoEnv(gym.Env):
             "time_offsets": torch.zeros(batch_shape, dtype=torch.float32),
         }
         for env_index, frames in enumerate(self._observation_history):
-            selected = list(frames)[:: -self.history_stride][: self.history_length]
-            selected.reverse()
-            missing = self.history_length - len(selected)
-            current = selected[-1]
+            selected, missing, frame_mask, time_offsets = sample_short_memory_frames(
+                frames,
+                self.history_length,
+                self.history_stride,
+                self.history_fps,
+                step_fn=lambda frame: frame[2],
+            )
             for key, image_index in (
                 ("main_images", 0),
                 ("wrist_images", 1),
@@ -897,11 +896,8 @@ class LiberoEnv(gym.Env):
                     [frame[image_index] for frame in selected],
                     out=images[missing:],
                 )
-            history["frame_mask"][env_index, missing:] = True
-            history["time_offsets"][env_index, missing:] = torch.tensor(
-                [(frame[2] - current[2]) / self.history_fps for frame in selected],
-                dtype=torch.float32,
-            )
+            history["frame_mask"][env_index] = torch.from_numpy(frame_mask)
+            history["time_offsets"][env_index] = torch.from_numpy(time_offsets)
         return history
 
     def _reconfigure(

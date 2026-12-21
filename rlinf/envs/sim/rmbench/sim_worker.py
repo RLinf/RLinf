@@ -27,6 +27,11 @@ from typing import Any
 
 import numpy as np
 
+from rlinf.envs.utils import (
+    parse_short_memory_config,
+    sample_short_memory_frames,
+    short_memory_window_capacity,
+)
 from rlinf.utils.logging import get_logger
 
 MAX_SEED_SCREEN_ATTEMPTS = 1000
@@ -70,13 +75,11 @@ class RMBenchSimulator:
         self.args["data_type"].update(endpose=False, third_view=False)
         self.task = class_decorator(self.task_name)
         self.history = None
-        if (short_memory := cfg["short_memory"]) is not None:
-            gaps = short_memory["num_frames"] - 1
-            self.stride = short_memory["stride"]
-            self.offsets = np.arange(-gaps, 1, dtype=np.float32) * (
-                self.stride / short_memory["fps"]
+        if (parsed_sm := parse_short_memory_config(cfg["short_memory"])) is not None:
+            self.history_length, self.stride, self.history_fps = parsed_sm
+            self.history = deque(
+                maxlen=short_memory_window_capacity(self.history_length, self.stride)
             )
-            self.history = deque(maxlen=gaps * self.stride + 1)
 
     def reset(self) -> dict[str, Any]:
         """Screen seeds with the expert and recreate the accepted scene."""
@@ -94,8 +97,17 @@ class RMBenchSimulator:
                 continue
             finally:
                 self.task.close_env()
-            if self.task.plan_success and self.task.check_success():
-                break
+            if not (self.task.plan_success and self.task.check_success()):
+                continue
+            try:
+                self.task.setup_demo(
+                    now_ep_num=self.episode, seed=seed, is_test=True, **self.args
+                )
+            except self._unstable_error:
+                self.task.close_env()
+                continue
+            self.active = True
+            break
         else:
             raise RuntimeError(
                 f"RMBench expert failed to find a valid seed for task "
@@ -103,10 +115,6 @@ class RMBenchSimulator:
                 f"attempts starting from seed {start_seed}."
             )
 
-        self.active = True
-        self.task.setup_demo(
-            now_ep_num=self.episode, seed=seed, is_test=True, **self.args
-        )
         descriptions = self._generate_descriptions(
             self.task_name, [expert_info["info"]], self.episodes
         )
@@ -182,21 +190,21 @@ class RMBenchSimulator:
             "task_descriptions": [self.instruction],
         }
         if self.history is not None:
-            n = len(self.offsets)
-            frames = list(self.history)[:: -self.stride][::-1]
-            missing = n - len(frames)
+            n = self.history_length
+            frames, missing, frame_mask, time_offsets = sample_short_memory_frames(
+                self.history, n, self.stride, self.history_fps
+            )
             main_history = np.zeros((1, n, *main.shape), dtype=main.dtype)
             wrist_history = np.zeros((1, n, 2, *left.shape), dtype=left.dtype)
             for i, (head, left_wrist, right_wrist) in enumerate(frames, start=missing):
                 main_history[0, i] = head
                 wrist_history[0, i, 0] = left_wrist
                 wrist_history[0, i, 1] = right_wrist
-            frame_mask = np.arange(n) >= missing
             observation["history"] = {
                 "main_images": main_history,
                 "wrist_images": wrist_history,
                 "frame_mask": frame_mask[None],
-                "time_offsets": np.where(frame_mask, self.offsets, 0.0)[None],
+                "time_offsets": time_offsets[None],
             }
         return observation
 

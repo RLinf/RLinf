@@ -255,6 +255,90 @@ def test_rmbench_simulator_raises_when_seed_screening_exhausted(monkeypatch):
     assert task.closes == 3
 
 
+def test_rmbench_simulator_retries_unstable_eval_replay(monkeypatch):
+    class _UnstableReplayTask:
+        step_lim = 5
+        eval_success = False
+        max_reward = 0.0
+
+        def __init__(self):
+            self.setup_seeds = []
+            self.closes = 0
+            self._replay_failed_once = False
+
+        def setup_demo(self, *, seed, **kwargs):
+            is_replay = seed in self.setup_seeds
+            self.setup_seeds.append(seed)
+            self.take_action_cnt = 0
+            self.plan_success = True
+            if is_replay and seed == 100000 and not self._replay_failed_once:
+                self._replay_failed_once = True
+                raise RuntimeError("unstable replay")
+
+        def play_once(self):
+            return {"info": {"seed": self.setup_seeds[-1]}}
+
+        def check_success(self):
+            return True
+
+        def close_env(self, clear_cache=False):
+            del clear_cache
+            self.closes += 1
+
+        def set_instruction(self, instruction):
+            self.instruction = instruction
+
+        def get_obs(self):
+            rgb = np.zeros((2, 2, 3), dtype=np.uint8)
+            return {
+                "observation": {
+                    "head_camera": {"rgb": rgb},
+                    "left_camera": {"rgb": rgb},
+                    "right_camera": {"rgb": rgb},
+                },
+                "joint_action": {"vector": np.zeros(14, dtype=np.float32)},
+            }
+
+    task = _UnstableReplayTask()
+    monkeypatch.setitem(
+        sys.modules,
+        "scripts.eval_policy_xpolicylab",
+        SimpleNamespace(
+            UnStableError=RuntimeError,
+            class_decorator=lambda name: task,
+            load_task_args=lambda args: (
+                {"data_type": {}, "clear_cache_freq": 2},
+                None,
+            ),
+            generate_episode_descriptions=lambda name, info, episodes: [
+                {"seen": [f"seed {info[0]['seed']}"]}
+            ],
+        ),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(rmbench.random, "seed", lambda seed: None)
+        simulator = rmbench.RMBenchSimulator(
+            {
+                "task_name": "observe_and_pickup",
+                "instruction_type": "seen",
+                "seed": 0,
+                "episodes": 1,
+                "max_episode_steps": 5,
+                "record_video": False,
+                "short_memory": None,
+            }
+        )
+    obs = simulator.reset()
+    assert obs["task_descriptions"] == ["seed 100001"]
+    assert task.setup_seeds == [100000, 100000, 100001, 100001]
+    assert simulator.active is True
+    # Closes: seed 100000 expert check + failed replay + seed 100001 expert check.
+    assert task.closes == 3
+    simulator.close()
+    assert simulator.active is False
+    assert task.closes == 4
+
+
 def test_homogeneous_mode_is_hosted_unchanged_by_every_worker():
     mode_cfg = OmegaConf.create(_env("libero", 8))
     layout = EnvLayout(mode_cfg, world_size=2, path="env.train")

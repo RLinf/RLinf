@@ -8760,6 +8760,13 @@ def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
     )
     converted = _rgb_image(bgr_buf.getvalue())
     with Image.open(BytesIO(converted)) as img:
+        assert img.format == "JPEG"
+        r, g, b = img.getpixel((0, 0))
+        assert r > 240 and g < 15 and b < 15
+
+    # Explicit PNG format preserves exact lossless RGB pixels.
+    converted_lossless = _rgb_image(bgr_buf.getvalue(), image_format="png")
+    with Image.open(BytesIO(converted_lossless)) as img:
         assert img.format == "PNG"
         r, g, b = img.getpixel((0, 0))
         assert r > 240 and g < 15 and b < 15
@@ -8779,10 +8786,13 @@ def test_rmbench_prepare_data_rgb_image_handles_xpl_rgb1_and_bgr_jpeg():
     # Non-JPEG bytes do not trigger JPEG COM scanning even if marker bytes appear.
     png_buf = BytesIO()
     Image.new("RGB", (4, 4), color=(0, 0, 255)).save(png_buf, format="PNG")
-    converted_png = _rgb_image(png_buf.getvalue())
+    converted_png = _rgb_image(png_buf.getvalue(), image_format="png")
     with Image.open(BytesIO(converted_png)) as img:
         assert img.format == "PNG"
         assert img.getpixel((0, 0)) == (255, 0, 0)
+
+    with pytest.raises(ValueError, match="image_format"):
+        _rgb_image(png_buf.getvalue(), image_format="webp")
 
 
 def test_rmbench_prepare_data_update_stats_windows_and_tail_padding():
@@ -8913,11 +8923,17 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
         Path(out_dir) / "norm_stats.json"
     ).write_text(json.dumps({"norm_stats": norm_stats}))
 
+    requested_configs: list[str] = []
     openpi_dataconfig_mod = ModuleType("rlinf.models.embodiment.openpi.dataconfig")
-    openpi_dataconfig_mod.get_openpi_config = lambda name: SimpleNamespace(
-        data=SimpleNamespace(policy_transforms=lambda: SimpleNamespace(inputs=[])),
-        model=SimpleNamespace(action_horizon=4),
-    )
+
+    def _get_openpi_config(name: str):
+        requested_configs.append(name)
+        return SimpleNamespace(
+            data=SimpleNamespace(policy_transforms=lambda: SimpleNamespace(inputs=[])),
+            model=SimpleNamespace(action_horizon=4),
+        )
+
+    openpi_dataconfig_mod.get_openpi_config = _get_openpi_config
 
     for mod_name, mod in (
         ("lerobot", ModuleType("lerobot")),
@@ -8949,9 +8965,10 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
         state_val: float = 1.0,
         action_val: float = 2.0,
         arm_dim: int = 6,
+        image_bytes: bytes | None = None,
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        img = _xpl_jpeg((255, 0, 0))
+        img = image_bytes if image_bytes is not None else _xpl_jpeg((255, 0, 0))
         with h5py.File(path, "w") as ep:
             ep.create_dataset("additional_info/frequency", data=fps)
             ep.create_dataset("instructions", data=json.dumps(["pick cup"]))
@@ -9024,7 +9041,50 @@ def test_rmbench_prepare_data_contract(tmp_path, monkeypatch):
     np.testing.assert_allclose(norm_stats["state"]["mean"], np.full(14, 1.0))
     np.testing.assert_allclose(norm_stats["actions"]["mean"], np.full(14, 2.0))
 
-    # 4. Invalid fps (!= 15) and invalid joint shape (!= 14D) raise ValueError.
+    # 4. val_episodes_per_task=0 writes all episodes to train without creating val,
+    #    config_name forwards to get_openpi_config, and image_format applies end-to-end.
+    bgr_buf = BytesIO()
+    Image.new("RGB", (4, 4), color=(10, 20, 200)).save(
+        bgr_buf, format="JPEG", quality=100
+    )
+    small_root = tmp_path / "small"
+    for i in range(2):
+        _write_episode(
+            small_root / "task_a/aloha_agilex/data" / f"ep_{i:02d}.hdf5",
+            image_bytes=bgr_buf.getvalue(),
+        )
+    out_all_train = tmp_path / "out_all_train"
+    prepare_data(
+        small_root,
+        out_all_train,
+        val_episodes_per_task=0,
+        config_name="custom_rmbench",
+        image_format="png",
+    )
+    all_train_parquets = sorted(
+        (out_all_train / "train/data/chunk-000").glob("*.parquet")
+    )
+    assert len(all_train_parquets) == 2
+    assert not (out_all_train / "val").exists()
+    assert requested_configs[-1] == "custom_rmbench"
+    png_cell = (
+        pq.read_table(all_train_parquets[0])
+        .column("observation.images.cam_high")[0]
+        .as_py()
+    )
+    assert png_cell["bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+    with Image.open(BytesIO(png_cell["bytes"])) as decoded:
+        pixel = np.asarray(decoded.convert("RGB"))[0, 0]
+    assert int(pixel[0]) > 180 and int(pixel[2]) < 30
+
+    with pytest.raises(ValueError, match="val_episodes_per_task >= 0"):
+        prepare_data(small_root, tmp_path / "out_neg_val", val_episodes_per_task=-1)
+    out_bad_fmt = tmp_path / "out_bad_fmt"
+    with pytest.raises(ValueError, match="image_format"):
+        prepare_data(small_root, out_bad_fmt, image_format="webp")
+    assert not out_bad_fmt.exists()
+
+    # 5. Invalid fps (!= 15) and invalid joint shape (!= 14D) raise ValueError.
     bad_fps_root = tmp_path / "bad_fps"
     for i in range(6):
         _write_episode(

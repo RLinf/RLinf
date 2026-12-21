@@ -29,6 +29,8 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from torch.utils._pytree import tree_map_only
 
+from rlinf.envs.utils import parse_short_memory_config
+
 
 class RMBenchEnv:
     """Run serial RMBench episodes through the standard evaluation worker."""
@@ -67,15 +69,8 @@ class RMBenchEnv:
                 f"episodes finish and report metrics, got {max_rollout_steps} < "
                 f"{cfg.max_episode_steps}."
             )
-        if (short_memory := cfg.get("short_memory")) is not None and (
-            short_memory.num_frames < 1
-            or short_memory.stride < 1
-            or short_memory.fps <= 0
-        ):
-            raise ValueError(
-                "RMBench short_memory requires num_frames >= 1, stride >= 1, and "
-                f"fps > 0, got {short_memory}."
-            )
+        short_memory = cfg.get("short_memory")
+        parse_short_memory_config(short_memory)
 
         self.cfg = cfg
         self.num_envs = num_envs

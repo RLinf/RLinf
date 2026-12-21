@@ -6,7 +6,7 @@ Fine-tune a RoboTwin π₀.₅ checkpoint on public Aloha demonstrations, then e
 Overview
 --------
 
-The policy receives eight historical RGB frames per camera (head and both wrists) plus proprioception and a language instruction to predict 32-step Aloha joint and gripper targets.
+The policy reads eight historical RGB frames per camera (head and both wrists), proprioception, and a language instruction to predict 32-step Aloha joint and gripper targets.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -37,18 +37,16 @@ The policy receives eight historical RGB frames per camera (head and both wrists
 Tasks
 ~~~~~
 
-.. list-table::
-   :header-rows: 1
-   :widths: 35 65
+The public ``demo_clean`` release includes 500 demonstrations across 10 tasks (50 episodes each), split by default into 450 training episodes (298,032 frames) and 50 validation episodes (32,509 frames).
 
-   * - Data
-     - Coverage
-   * - Public ``demo_clean`` release
-     - 500 demonstrations across 10 task directories
-   * - Training split
-     - 450 episodes, 298,032 frames
-   * - Validation split
-     - 50 episodes, 32,509 frames
+.. dropdown:: Included Tasks (10)
+
+   .. code-block:: text
+
+      battery_try          blocks_ranking_try   cover_blocks
+      observe_and_pickup   place_block_mat      press_button
+      put_back_block       rearrange_blocks     swap_T
+      swap_blocks
 
 Observation and Action
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -64,7 +62,7 @@ Observation and Action
    * - History
      - Eight frames per camera, including the current frame, sampled every 53 steps at 15 Hz (~24.7 s window).
    * - Action
-     - 32-step chunk of 14-dim Aloha targets (6 joints + 1 gripper per arm); training uses joint deltas and absolute gripper targets.
+     - 32-step action chunk of 14-dim Aloha targets (6 joints + 1 gripper per arm); training uses joint deltas and absolute gripper targets.
 
 See :doc:`Short Memory <pi0/short_memory>` for how the model uses the earlier frames.
 
@@ -80,7 +78,7 @@ Setup and Run
 
       **1. Install**
 
-      Install the OpenPI environment into ``.venv`` (``--model openpi --env rmbench`` installs OpenPI and data dependencies without SAPIEN/CuRobo, covering data preparation, SFT, and inference; evaluation adds a separate ``.rmbench-venv`` for the SAPIEN/CuRobo simulator worker and its asset download), then check out the pinned RMBench commit:
+      Clone RLinf, install and activate the OpenPI training and data environment in ``.venv``, and check out the pinned RMBench commit inside the RLinf root:
 
       .. code-block:: bash
 
@@ -97,10 +95,19 @@ Setup and Run
       .. code-block:: bash
 
          bash RMBench/scripts/_download_data.sh --revision 5d8ff21038fba32ea549e9eee8497aaba9aab5cf
-         python -m toolkits.rmbench.prepare_data --dataset-root RMBench/data/demo_clean \
+         python -m toolkits.rmbench.prepare_data \
+           --dataset-root RMBench/data/demo_clean \
            --output-dir rmbench_lerobot
 
-      Camera frames are embedded in the output Parquet files under ``rmbench_lerobot/train`` and ``rmbench_lerobot/val``, so keep tens of GB of free disk space for both the downloads and the converted dataset.
+      Expected output (with the default 5 validation episodes per task):
+
+      .. code-block:: text
+
+         train: 450 episodes, 298032 frames
+         val: 50 episodes, 32509 frames
+         Saved the LeRobot datasets and OpenPI norm_stats.json in rmbench_lerobot
+
+      Camera frames are embedded in Parquet files under ``rmbench_lerobot/train`` and ``rmbench_lerobot/val``, so keep tens of GB of free disk space. Pass ``--val-episodes-per-task 0`` to put all 500 demonstrations in ``train``.
 
       **3. Download the Model**
 
@@ -113,7 +120,7 @@ Setup and Run
 
       **4. Launch Training**
 
-      Launch full-parameter SFT using ``examples/sft/config/rmbench_sft_openpi_pi05.yaml`` for 11,642 optimizer steps with a global batch size of 128 (~5 epochs on 8 × 80 GB GPUs, micro-batch size 8). When changing the GPU count, adjust ``actor.micro_batch_size`` so ``global_batch_size`` remains divisible by ``GPUs × micro_batch_size``:
+      Launch full-parameter SFT using ``examples/sft/config/rmbench_sft_openpi_pi05.yaml`` for 11,642 optimizer steps (global batch size 128, ~5 epochs):
 
       .. code-block:: bash
 
@@ -122,11 +129,14 @@ Setup and Run
            actor.model.model_path="$PWD/checkpoints/rmbench_base" \
            actor.model.openpi_data.norm_stats_path="$PWD/rmbench_lerobot/norm_stats.json"
 
-      For current-frame SFT without Short Memory, append ``actor.model.openpi.short_memory=false`` to the launch command.
+      .. dropdown:: Batch Scaling and Current-Frame Control (Optional)
+
+         - **Different GPU counts:** The default layout uses micro-batch size 8 across 8 GPUs (global batch size 128). Adjust ``actor.micro_batch_size`` so ``128`` stays divisible by ``GPUs × micro_batch_size``.
+         - **Current-frame SFT without Short Memory:** Append ``actor.model.openpi.short_memory=false`` to the launch command.
 
 Visualization and Results
 -------------------------
 
 Track ``train/loss`` with ``tensorboard --logdir ./logs --port 6006`` (see :doc:`Training Metrics </rst_source/reference/metrics>` for metric definitions and Weights & Biases / SwanLab setup). A healthy run shows ``train/loss`` decreasing steadily across the 11,642 SFT steps.
 
-Checkpoints are saved every 2,329 steps up to ``global_step_11642`` under ``logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``. Pass a saved checkpoint directory and ``rmbench_lerobot/norm_stats.json`` to the :doc:`RMBench evaluation guide <../../evaluations/guides/rmbench>` to measure closed-loop ``eval/success_once`` in the simulator (default task: ``observe_and_pickup``).
+Checkpoints are saved every 2,329 steps up to ``global_step_11642`` under ``logs/<timestamp>-rmbench_sft_openpi_pi05/rmbench_pi05_short_memory_sft/checkpoints/global_step_<N>/``. Pass a saved checkpoint directory and ``rmbench_lerobot/norm_stats.json`` to the :doc:`RMBench evaluation guide <../../evaluations/guides/rmbench>` to set up the separate simulator environment and measure closed-loop ``eval/success_once`` (default task: ``observe_and_pickup``).

@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 from io import BytesIO
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from PIL import Image
@@ -62,7 +62,7 @@ def _read_joints(group: h5py.Group) -> np.ndarray:
     return np.concatenate([group[key][:] for key in JOINT_FIELDS], axis=-1)
 
 
-def _rgb_image(data: bytes) -> bytes:
+def _rgb_image(data: bytes, image_format: Literal["jpeg", "png"] = "jpeg") -> bytes:
     # XPolicyLab marks standard JPEGs with a COM segment before the scan data.
     if data[:2] == b"\xff\xd8":
         offset = 2
@@ -82,12 +82,25 @@ def _rgb_image(data: bytes) -> bytes:
     with Image.open(BytesIO(data)) as image:
         rgb = np.asarray(image.convert("RGB"))[:, :, ::-1]
     output = BytesIO()
-    Image.fromarray(rgb).save(output, format="PNG")
+    if image_format == "jpeg":
+        Image.fromarray(rgb).save(output, format="JPEG", quality=95, subsampling=0)
+    elif image_format == "png":
+        Image.fromarray(rgb).save(output, format="PNG")
+    else:
+        raise ValueError(
+            f"Expected image_format in ('jpeg', 'png'), got {image_format!r}."
+        )
     return output.getvalue()
 
 
-def prepare_data(dataset_root: Path, output_dir: Path) -> None:
-    """Write train/val LeRobot datasets and training-only OpenPI normalization."""
+def prepare_data(
+    dataset_root: Path,
+    output_dir: Path,
+    val_episodes_per_task: int = VAL_EPISODES_PER_TASK,
+    config_name: str = "pi05_rmbench",
+    image_format: Literal["jpeg", "png"] = "jpeg",
+) -> None:
+    """Write train (and optional val) LeRobot datasets and training-only OpenPI normalization."""
     import datasets
     import h5py
     import tqdm
@@ -97,6 +110,15 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
 
     from rlinf.data.storage.lerobot.writer import write_embedded_episode
     from rlinf.models.embodiment.openpi.dataconfig import get_openpi_config
+
+    if val_episodes_per_task < 0:
+        raise ValueError(
+            f"Expected val_episodes_per_task >= 0, got {val_episodes_per_task}."
+        )
+    if image_format not in ("jpeg", "png"):
+        raise ValueError(
+            f"Expected image_format in ('jpeg', 'png'), got {image_format!r}."
+        )
 
     dataset_root = Path(dataset_root).expanduser()
     output_dir = Path(output_dir).expanduser()
@@ -108,19 +130,20 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
     task_episodes: list[tuple[Path, list[Path]]] = []
     for task in tasks:
         paths = sorted(task.glob("*.hdf5"))
-        if len(paths) <= VAL_EPISODES_PER_TASK:
+        if len(paths) <= val_episodes_per_task:
             raise ValueError(
-                f"Expected more than {VAL_EPISODES_PER_TASK} episodes in {task}, "
+                f"Expected more than {val_episodes_per_task} episodes in {task}, "
                 f"found {len(paths)}."
             )
         task_episodes.append((task, paths))
-    config = get_openpi_config("pi05_rmbench")
+    config = get_openpi_config(config_name)
     transform = transforms.compose(config.data.policy_transforms().inputs)
     stats = {key: normalize.RunningStats() for key in ("state", "actions")}
     # Use the same Aloha transforms for norm stats without running image preprocessing.
     placeholder = {camera: np.zeros((1, 1, 3), dtype=np.uint8) for camera in CAMERAS}
     action_offsets = np.arange(config.model.action_horizon)
     datasets.disable_progress_bars()
+    splits = ("train", "val") if val_episodes_per_task > 0 else ("train",)
     metadata = {
         split: LeRobotDatasetMetadata.create(
             repo_id=f"rmbench/{split}",
@@ -130,11 +153,17 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
             features=FEATURES,
             use_videos=False,
         )
-        for split in ("train", "val")
+        for split in splits
     }
     for _, paths in tqdm.tqdm(task_episodes, desc="Preparing RMBench tasks"):
-        val_indices = set(
-            np.random.default_rng(42).permutation(len(paths))[:VAL_EPISODES_PER_TASK]
+        val_indices = (
+            set(
+                np.random.default_rng(42).permutation(len(paths))[
+                    :val_episodes_per_task
+                ]
+            )
+            if val_episodes_per_task > 0
+            else set()
         )
         for index, path in enumerate(paths):
             with h5py.File(path, "r") as episode:
@@ -156,7 +185,7 @@ def prepare_data(dataset_root: Path, output_dir: Path) -> None:
                 prompt = json.loads(episode["instructions"][()])[0]
                 images = {
                     f"observation.images.{camera}": [
-                        _rgb_image(bits)
+                        _rgb_image(bits, image_format=image_format)
                         for bits in episode[f"vision/{source}/colors"][:]
                     ]
                     for camera, source in CAMERAS.items()

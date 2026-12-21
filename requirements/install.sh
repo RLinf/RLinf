@@ -2891,6 +2891,8 @@ EOF
             install_common_embodied_deps
             install_lerobot "rlinf-openpi==0.1.1" h5py
             install_flash_attn
+            echo "[install.sh] Installed OpenPI training/data/inference dependencies for RMBench."
+            echo "[install.sh] Install the RMBench SAPIEN/CuRobo simulator separately (requires torch 2.6.0): rlinf install embodied --env rmbench --venv .rmbench-venv"
             ;;
         robotwin)
             create_and_sync_venv

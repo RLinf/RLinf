@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Protocol, Union
 
 import numpy as np
@@ -441,3 +441,51 @@ def partition_success_seeds(
 
     keep_count = (worker_seeds.numel() // num_group) * num_group
     return worker_seeds[:keep_count]
+
+
+def parse_short_memory_config(
+    short_memory: Mapping[str, Any] | None,
+) -> tuple[int, int, float] | None:
+    """Validate ``short_memory`` settings and return ``(num_frames, stride, fps)``."""
+    if short_memory is None:
+        return None
+    num_frames = int(short_memory["num_frames"])
+    stride = int(short_memory["stride"])
+    fps = float(short_memory["fps"])
+    if num_frames < 1 or stride < 1 or fps <= 0:
+        raise ValueError(
+            "short_memory requires num_frames >= 1, stride >= 1, and fps > 0, "
+            f"got {short_memory}."
+        )
+    return num_frames, stride, fps
+
+
+def short_memory_window_capacity(num_frames: int, stride: int) -> int:
+    """Return the ring-buffer capacity needed for ``num_frames`` at ``stride``."""
+    return (num_frames - 1) * stride + 1
+
+
+def sample_short_memory_frames(
+    frames: Sequence[Any],
+    num_frames: int,
+    stride: int,
+    fps: float,
+    step_fn: Callable[[Any], int | float] | None = None,
+) -> tuple[list[Any], int, np.ndarray, np.ndarray]:
+    """Sample oldest-to-current strided frames with left-padding mask and offsets."""
+    selected = list(frames)[::-stride][:num_frames]
+    selected.reverse()
+    missing = num_frames - len(selected)
+    frame_mask = np.arange(num_frames) >= missing
+    time_offsets = np.zeros(num_frames, dtype=np.float32)
+    if selected:
+        if step_fn is not None:
+            current_step = step_fn(selected[-1])
+            deltas = np.array(
+                [step_fn(frame) - current_step for frame in selected],
+                dtype=np.float32,
+            )
+        else:
+            deltas = np.arange(-(len(selected) - 1), 1, dtype=np.float32) * stride
+        time_offsets[missing:] = deltas / fps
+    return selected, missing, frame_mask, time_offsets
