@@ -40,7 +40,7 @@ class FSDPVlmSftWorker(FSDPSftWorker):
 
     def save_checkpoint(self, save_path: str, step: int = 0):
         super().save_checkpoint(save_path, step)
-        if self._rank == 0:
+        if self._rank == 0 and not self._uses_unified_data_checkpoint():
             self._save_data_state(save_path)
 
     def _load_data_state(self, load_path: str):
@@ -68,10 +68,15 @@ class FSDPVlmSftWorker(FSDPSftWorker):
                 ):
                     self.data_loader.sampler.set_epoch(self._data_epoch)
                 self.data_iter = iter(self.data_loader)
+        if self._data_scheduler is not None and self._data_scheduler.is_single_dataset:
+            primary = self._data_scheduler.primary_dataset
+            primary.epoch = self._data_epoch
+            primary.iter_offset = self._data_iter_offset
+            primary.iterator = self.data_iter
 
     def load_checkpoint(self, load_path: str):
         super().load_checkpoint(load_path)
-        if self.data_loader is not None:
+        if self.data_loader is not None and not self._uses_unified_data_checkpoint():
             # run the eval model not to load data_loader ckpt
             self._load_data_state(load_path)
 

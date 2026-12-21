@@ -17,22 +17,12 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol, Sequence, runtime_checkable
+from typing import Any, Sequence
 
-import numpy as np
-from torch.utils.data import Dataset
-
-from rlinf.data.datasets.common import forward_set_epoch, safe_hash
+from rlinf.data.datasets.common import forward_set_epoch
+from rlinf.data.datasets.common.mixture import SizedDataset, WeightedMixtureDataset
 
 logger = logging.getLogger(__name__)
-
-
-@runtime_checkable
-class SizedDataset(Protocol):
-    """Protocol for datasets that have both ``__len__`` and ``__getitem__``."""
-
-    def __len__(self) -> int: ...
-    def __getitem__(self, index: int) -> Any: ...
 
 
 class BaseDataLoaderImpl:
@@ -52,7 +42,7 @@ class BaseDataLoaderImpl:
         forward_set_epoch(self._data_loader, epoch)
 
 
-class ReCapMixtureDataset(Dataset):
+class ReCapMixtureDataset(WeightedMixtureDataset):
     """Shared weighted-mixture sampling dataset for ReCap pipelines."""
 
     mixture_name = "ReCapMixtureDataset"
@@ -64,43 +54,13 @@ class ReCapMixtureDataset(Dataset):
         balance_dataset_weights: bool = True,
         seed: int = 42,
     ):
-        valid_datasets = []
-        for ds, weight in datasets:
-            if len(ds) == 0:
-                logger.warning("Skipping empty dataset")
-                continue
-            valid_datasets.append((ds, weight))
-
-        if not valid_datasets:
-            raise ValueError("No valid (non-empty) datasets provided")
-
-        self.datasets = [ds for ds, _ in valid_datasets]
-        self._raw_weights = np.array([w for _, w in valid_datasets], dtype=np.float32)
-        self.mode = mode
-        self.balance_dataset_weights = balance_dataset_weights
-        self.seed = seed
-
-        self._dataset_lengths = np.array([len(ds) for ds in self.datasets])
-
-        self._dataset_sampling_weights = self._raw_weights.copy()
-        if self.balance_dataset_weights:
-            self._dataset_sampling_weights *= self._dataset_lengths
-
-        weight_sum = self._dataset_sampling_weights.sum()
-        if weight_sum <= 0 or np.isnan(weight_sum):
-            logger.warning(f"Invalid weight sum {weight_sum}, using uniform weights")
-            self._dataset_sampling_weights = np.ones(len(self.datasets)) / len(
-                self.datasets
-            )
-        else:
-            self._dataset_sampling_weights /= weight_sum
-
-        self._primary_indices = self._raw_weights == 1.0
-        if not np.any(self._primary_indices):
-            max_weight = self._raw_weights.max()
-            self._primary_indices = self._raw_weights == max_weight
-
-        self._epoch = 0
+        super().__init__(
+            datasets,
+            mode=mode,
+            balance_dataset_weights=balance_dataset_weights,
+            seed=seed,
+            eval_concat=False,
+        )
         self._log_initialization()
 
     def _log_initialization(self) -> None:
@@ -111,41 +71,3 @@ class ReCapMixtureDataset(Dataset):
         logger.info(f"  Raw weights: {self._raw_weights.tolist()}")
         logger.info(f"  Sampling weights: {self._dataset_sampling_weights.tolist()}")
         logger.info(f"  Mode: {self.mode}")
-
-    @property
-    def dataset_lengths(self) -> np.ndarray:
-        return self._dataset_lengths
-
-    @property
-    def dataset_sampling_weights(self) -> np.ndarray:
-        return self._dataset_sampling_weights
-
-    def set_epoch(self, epoch: int) -> None:
-        self._epoch = epoch
-
-    def __len__(self) -> int:
-        primary_lengths = self._dataset_lengths[self._primary_indices]
-        primary_weights = self._dataset_sampling_weights[self._primary_indices]
-
-        valid_mask = primary_weights > 0
-        if not np.any(valid_mask):
-            return int(self._dataset_lengths.sum())
-
-        ratios = primary_lengths[valid_mask] / primary_weights[valid_mask]
-        return int(ratios.max())
-
-    def _sample_step(self, index: int) -> tuple[SizedDataset, int]:
-        seed = (
-            index
-            if self.mode != "train"
-            else safe_hash((self._epoch, index, self.seed))
-        )
-        rng = np.random.default_rng(seed)
-        ds_idx = rng.choice(len(self.datasets), p=self._dataset_sampling_weights)
-        dataset = self.datasets[ds_idx]
-        sample_idx = int(rng.integers(0, len(dataset)))
-        return dataset, sample_idx
-
-    def __getitem__(self, index: int) -> dict[str, Any]:
-        dataset, sample_idx = self._sample_step(index)
-        return dataset[sample_idx]

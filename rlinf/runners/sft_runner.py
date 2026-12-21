@@ -116,10 +116,8 @@ class SFTRunner:
                     eval_metrics = eval_handle.wait()
 
                     if self.early_stop is not None:
-                        should_stop, best_val_acc_improved = self.early_stop.update(
-                            eval_metrics[0]
-                        )
-                        if best_val_acc_improved:
+                        should_stop, is_best = self.early_stop.update(eval_metrics[0])
+                        if is_best:
                             self._save_checkpoint(is_best=True)
 
             time_metrics = self.timer.consume_durations()
@@ -152,9 +150,10 @@ class SFTRunner:
             if should_stop:
                 break
 
-        if self.early_stop is not None and self.early_stop.best_val_acc > 0:
+        if self.early_stop is not None and self.early_stop.stopped_early:
             logger.info(
-                f"Early stopping triggered! Best val_acc: {self.early_stop.best_val_acc:.4f}"
+                f"Early stopping triggered! Best {self.early_stop.monitor}: "
+                f"{self.early_stop.best_value:.4f}"
             )
         self.metric_logger.finish()
 
@@ -198,7 +197,8 @@ class SFTRunner:
         self.actor.save_checkpoint(actor_save_path, self.global_step).wait()
         if is_best and self.early_stop is not None:
             logger.info(
-                f"Saved best model (val_acc={self.early_stop.best_val_acc:.4f}) to {base_output_dir}"
+                f"Saved best model ({self.early_stop.monitor}="
+                f"{self.early_stop.best_value:.4f}) to {base_output_dir}"
             )
         if not is_best:
             cleanup_old_checkpoints(
