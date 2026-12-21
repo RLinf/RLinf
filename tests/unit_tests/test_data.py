@@ -9394,3 +9394,60 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+def test_replay_buffer_checkpoint_restores_sampling_rng_without_reseeding_numpy(
+    tmp_path,
+):
+    import json
+
+    import numpy as np
+
+    ckpt_dir = tmp_path / "replay_ckpt"
+    buf = TrajectoryReplayBuffer(seed=42, sample_window_size=100)
+    resumed = TrajectoryReplayBuffer(seed=99, sample_window_size=100)
+    legacy_resumed = TrajectoryReplayBuffer(seed=99, sample_window_size=100)
+    try:
+        buf.add_trajectories([_scalar_trajectory(float(i)) for i in range(16)])
+        # Advance the buffer RNG before checkpointing.
+        buf.sample(4)
+        buf.sample(4)
+        buf.save_checkpoint(str(ckpt_dir))
+
+        # Expected next draw from the uninterrupted buffer.
+        expected_next = buf.sample(6)["rewards"].reshape(-1).tolist()
+
+        # Verify load_checkpoint does not disturb process-global NumPy RNG.
+        np.random.seed(12345)
+        expected_np = np.random.random(4).tolist()
+
+        np.random.seed(12345)
+        resumed.load_checkpoint(str(ckpt_dir))
+        actual_np = np.random.random(4).tolist()
+        assert actual_np == expected_np
+
+        resumed_next = resumed.sample(6)["rewards"].reshape(-1).tolist()
+        assert resumed_next == expected_next
+
+        # Backward compatibility: legacy checkpoints without sampling_rng_state still load.
+        legacy_dir = tmp_path / "legacy_ckpt"
+        legacy_dir.mkdir()
+        for src in ckpt_dir.iterdir():
+            dst = legacy_dir / src.name
+            if src.is_file():
+                dst.write_bytes(src.read_bytes())
+        meta_path = legacy_dir / "metadata.json"
+        meta = json.loads(meta_path.read_text())
+        meta.pop("sampling_rng_state", None)
+        meta_path.write_text(json.dumps(meta))
+
+        np.random.seed(12345)
+        legacy_resumed.load_checkpoint(str(legacy_dir))
+        assert np.random.random(4).tolist() == expected_np
+        assert legacy_resumed.seed == 42
+        assert legacy_resumed.sample(4)["rewards"].shape[0] == 4
+    finally:
+        buf.close()
+        resumed.close()
+        legacy_resumed.close()
+

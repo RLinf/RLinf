@@ -22,7 +22,6 @@ import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Optional
 
-import numpy as np
 import torch
 from sortedcontainers import SortedList
 
@@ -330,8 +329,7 @@ class TrajectoryReplayBuffer:
         self._init_random_generator(self.seed)
 
     def _init_random_generator(self, seed):
-        """(Re)initialize numpy and torch RNGs from self.seed."""
-        np.random.seed(seed)
+        """Initialize this buffer's sampling generator from self.seed."""
         self.random_generator = torch.Generator()
         self.random_generator.manual_seed(seed)
 
@@ -376,6 +374,7 @@ class TrajectoryReplayBuffer:
                 ),
                 "trajectory_counter": self._trajectory_counter,
                 "seed": self.seed,
+                "sampling_rng_state": self.random_generator.get_state().tolist(),
             }
             with open(self._get_metadata_path(save_path), "w") as f:
                 json.dump(metadata, f)
@@ -1101,6 +1100,11 @@ class TrajectoryReplayBuffer:
         if "seed" in metadata:
             self.seed = metadata["seed"]
             self._init_random_generator(self.seed)
+
+        if "sampling_rng_state" in metadata:
+            self.random_generator.set_state(
+                torch.tensor(metadata["sampling_rng_state"], dtype=torch.uint8)
+            )
 
         # Load trajectory index and uuid list from save_path
         index_path = os.path.join(load_path, "trajectory_index.json")
