@@ -511,7 +511,7 @@ class GenesisEnv(gym.Env):
         """Adapt policy action chunks for Genesis environments."""
         from rlinf.config import SupportedModel
 
-        raw = context.to_numpy(raw_chunk_actions)
+        raw = context.to_numpy(raw_chunk_actions, copy=True)
         chunk_actions = (
             torch.from_numpy(raw).float()
             if isinstance(raw, np.ndarray)

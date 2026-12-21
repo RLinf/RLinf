@@ -189,7 +189,7 @@ class IsolatedVenvProcess:
                 f"Timed out waiting for isolated EnvServer ({target_python}) to bind."
             )
         except BaseException:
-            self.terminate_sync()
+            await asyncio.shield(asyncio.to_thread(self.terminate_sync))
             raise
         finally:
             with contextlib.suppress(OSError):

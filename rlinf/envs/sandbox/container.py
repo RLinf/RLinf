@@ -221,7 +221,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout_b, stderr_b = await proc.communicate()
+        try:
+            stdout_b, stderr_b = await proc.communicate()
+        except BaseException:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                await proc.wait()
+            raise
         return (
             int(proc.returncode if proc.returncode is not None else -1),
             stdout_b.decode("utf-8", errors="replace"),
@@ -256,29 +263,39 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             explicit_workdir=resolved.workdir,
         )
         owns_workdir = resolved.workdir is None
-        network = self._resolve_network(manifest, resolved)
-        merged_env: dict[str, str] = {}
-        if manifest is not None:
-            merged_env.update(manifest.env_vars)
-        merged_env.update(self.env_vars)
-        merged_env.update(resolved.env_vars)
+        container_name = f"rlinf-{resolved.lease_id}"
+        try:
+            network = self._resolve_network(manifest, resolved)
+            merged_env: dict[str, str] = {}
+            if manifest is not None:
+                merged_env.update(manifest.env_vars)
+            merged_env.update(self.env_vars)
+            merged_env.update(resolved.env_vars)
 
-        argv = self.build_run_command(
-            cli=cli,
-            image=image,
-            workdir=workdir,
-            lease=resolved,
-            network=network,
-            env_vars=merged_env,
-        )
-        rc, stdout, stderr = await self._run_cli(argv)
-        if rc != 0:
-            if owns_workdir:
-                self.remove_workspace(workdir)
-            raise RuntimeError(
-                f"Failed to start container ({image}) via {cli}: "
-                f"{(stderr or stdout).strip()}"
+            argv = self.build_run_command(
+                cli=cli,
+                image=image,
+                workdir=workdir,
+                lease=resolved,
+                network=network,
+                env_vars=merged_env,
             )
+            rc, stdout, stderr = await self._run_cli(argv)
+            if rc != 0:
+                raise RuntimeError(
+                    f"Failed to start container ({image}) via {cli}: "
+                    f"{(stderr or stdout).strip()}"
+                )
+        except BaseException:
+            try:
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(
+                        self._run_cli([cli, "rm", "-f", container_name])
+                    )
+            finally:
+                if owns_workdir:
+                    self.remove_workspace(workdir)
+            raise
 
         self._cli = cli
         self.container_id = stdout.strip().splitlines()[-1].strip()

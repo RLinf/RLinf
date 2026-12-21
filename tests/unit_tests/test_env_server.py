@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit and integration tests for EnvServer, EnvClient, pure-Python Sandboxes, and EnvInstaller."""
+"""Unit and integration tests for EnvServer, EnvClient, Sandboxes, and EnvInstaller."""
 
 from __future__ import annotations
 
@@ -6599,5 +6599,227 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
 
             await asyncio.gather(_wait_close(), _wait_close())
             assert close_done == [True, True]
+
+    asyncio.run(_run_async())
+
+
+def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_container_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Round 2 serving, sandbox, and lifecycle invariants."""
+    from rlinf.envs.process import OffloadMode
+    from rlinf.envs.registry import EnvMode
+    from rlinf.envs.sandbox import Sandbox
+    from rlinf.envs.serving.process import IsolatedVenvProcess
+    from rlinf.envs.serving.server import EnvPhase
+
+    # 1. _build_launch_spec preserves default sandbox inheritance so isolated venvs
+    #    and Ray shards still honor env_cfg.process, while explicit sandbox= overrides win.
+    proc_manifest = EnvManifest(
+        name="proc_default_vec",
+        mode=EnvMode.VECTOR,
+        sandbox="process",
+        loader="test_env_server:VectorSimEnv",
+    )
+    proc_cfg_dict = {
+        "process": {
+            "offload": "process_respawn",
+            "num_threads": 2,
+            "rpc_timeout_s": 45.0,
+        }
+    }
+    default_srv = EnvServer.from_manifest(
+        proc_manifest,
+        num_envs=4,
+        env_cfg=proc_cfg_dict,
+        dir=tmp_path,
+    )
+    default_spec = default_srv._build_launch_spec(context="test")
+    assert default_spec["sandbox"] is None
+    rebuilt_default = EnvServer.from_manifest(
+        EnvManifest.from_dict(default_spec["manifest"]),
+        num_envs=default_spec["num_envs"],
+        sandbox=None,
+        env_cfg=default_spec["env_cfg"],
+        dir=tmp_path,
+    )
+    eff_sb, eff_mode, _ = rebuilt_default._resolve_sandbox_mode(VectorSimEnv)
+    assert eff_mode == "host"
+    assert isinstance(eff_sb, ProcessSandbox)
+    assert eff_sb.offload is OffloadMode.PROCESS_RESPAWN
+    assert eff_sb.num_threads == 2
+    assert eff_sb.rpc_timeout_s == 45.0
+
+    explicit_srv = EnvServer.from_manifest(
+        proc_manifest,
+        num_envs=4,
+        sandbox=ProcessSandbox(offload=OffloadMode.NONE, num_threads=4),
+        env_cfg=proc_cfg_dict,
+        dir=tmp_path,
+    )
+    explicit_spec = explicit_srv._build_launch_spec(context="test")
+    assert isinstance(explicit_spec["sandbox"], dict)
+    rebuilt_explicit = EnvServer.from_manifest(
+        EnvManifest.from_dict(explicit_spec["manifest"]),
+        num_envs=explicit_spec["num_envs"],
+        sandbox=SandboxRegistry.from_config(explicit_spec["sandbox"]),
+        env_cfg=explicit_spec["env_cfg"],
+        dir=tmp_path,
+    )
+    exp_sb, exp_mode, _ = rebuilt_explicit._resolve_sandbox_mode(VectorSimEnv)
+    assert exp_mode == "host"
+    assert isinstance(exp_sb, ProcessSandbox)
+    assert exp_sb.offload is OffloadMode.NONE
+    assert exp_sb.num_threads == 4
+
+    async def _run_async() -> None:
+        # 2. Failed _handle_phase leaves failed slots at their previous phase.
+        fail_flags = {"slot": 0}
+
+        class _SelectiveFailPhaseEnv(Env):
+            def __init__(self) -> None:
+                self.slot_id = fail_flags["slot"]
+                fail_flags["slot"] += 1
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"slot": self.slot_id}, {}
+
+            def step(self, action):
+                return {"slot": self.slot_id, "action": action}, 0.0, False, False, {}
+
+            async def offload(self) -> None:
+                if self.slot_id == 1:
+                    raise RuntimeError("offload boom on slot 1")
+
+            async def onload(self) -> None:
+                return None
+
+        async with EnvServer(_SelectiveFailPhaseEnv, num_envs=2) as srv:
+            async with srv.client() as root:
+                await root[0].reset(seed=1)
+                await root[1].reset(seed=2)
+                with pytest.raises(RuntimeError, match="offload boom on slot 1"):
+                    await srv._handle_phase({"phase": "actor_update"})
+                health = await root.health()
+                assert health["phase"] == "mixed"
+                assert srv._envs[0].phase is EnvPhase.ACTOR_UPDATE
+                assert srv._envs[1].phase is EnvPhase.ROLLOUT
+
+        # Single failing slot preserves rollout phase completely.
+        fail_flags["slot"] = 1
+        async with EnvServer(_SelectiveFailPhaseEnv, num_envs=1) as single_srv:
+            async with single_srv.client() as c:
+                await c.reset(seed=1)
+                with pytest.raises(RPCError):
+                    await c.pause()
+                assert (await c.health())["phase"] == "rollout"
+
+        # 3. Concurrent close() while start() is mid-flight cancels startup and leaks nothing.
+        entered_start = asyncio.Event()
+        release_start = asyncio.Event()
+
+        class _SlowWarmSandbox(LocalSandbox):
+            async def start(self, manifest=None, lease=None):
+                del manifest, lease
+                entered_start.set()
+                await release_start.wait()
+                return self
+
+        class _InjectedEnv(Env):
+            def __init__(self, sandbox: Sandbox) -> None:
+                self.sandbox = sandbox
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                return {"action": action}, 0.0, False, False, {}
+
+        racing_srv = EnvServer(
+            _InjectedEnv,
+            num_envs=1,
+            sandbox=_SlowWarmSandbox(),
+            warm_size=1,
+        )
+        start_task = asyncio.create_task(racing_srv.start())
+        await asyncio.wait_for(entered_start.wait(), timeout=5.0)
+        await racing_srv.close()
+        assert racing_srv._closed is True
+        assert racing_srv._started is False
+        assert racing_srv._http_server is None
+        assert racing_srv._reaper_task is None
+        assert len(racing_srv._warm_sandboxes) == 0
+        with pytest.raises(RuntimeError, match="closed during startup"):
+            await start_task
+
+        # 4. ContainerSandbox.start() cancellation removes owned workdir and runs rm -f.
+        run_entered = asyncio.Event()
+        rm_calls: list[list[str]] = []
+        created_workdirs: list[Path] = []
+
+        async def _blocking_run_cli(self, argv):
+            if len(argv) >= 2 and argv[1] == "run":
+                v_idx = argv.index("-v")
+                created_workdirs.append(Path(argv[v_idx + 1].split(":", 1)[0]))
+                run_entered.set()
+                await asyncio.Future()
+            if len(argv) >= 2 and argv[1] == "rm":
+                rm_calls.append(list(argv))
+            return 0, "", ""
+
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _blocking_run_cli)
+
+        scratch_dir = tmp_path / "container_cancel"
+        sb = ContainerSandbox(image="python:3.11-slim")
+        sb_task = asyncio.create_task(
+            sb.start(
+                lease=LeaseSpec(lease_id="cancel-case", scratch_root=str(scratch_dir))
+            )
+        )
+        await asyncio.wait_for(run_entered.wait(), timeout=5.0)
+        assert len(created_workdirs) == 1
+        expected_workdir = created_workdirs[0]
+        assert expected_workdir.is_dir()
+        sb_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sb_task
+        assert not expected_workdir.exists()
+        assert any(
+            cmd[:3] == ["/usr/bin/docker", "rm", "-f"]
+            and cmd[-1] == "rlinf-cancel-case"
+            for cmd in rm_calls
+        )
+
+        # 5. IsolatedVenvProcess.start() offloads terminate_sync off the event loop thread.
+        loop_tid = threading.get_ident()
+        term_tids: list[int] = []
+        proc_owner = IsolatedVenvProcess()
+        orig_terminate = proc_owner.terminate_sync
+
+        def _recording_terminate() -> None:
+            term_tids.append(threading.get_ident())
+            orig_terminate()
+
+        monkeypatch.setattr(proc_owner, "terminate_sync", _recording_terminate)
+        iso_task = asyncio.create_task(
+            proc_owner.start(
+                sys.executable,
+                write_spec=lambda sp, rp: sp.write_text("{}", encoding="utf-8"),
+                env=os.environ.copy(),
+                timeout_s=5.0,
+            )
+        )
+        await asyncio.sleep(0.02)
+        iso_task.cancel()
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await iso_task
+        assert term_tids and term_tids[0] != loop_tid
 
     asyncio.run(_run_async())

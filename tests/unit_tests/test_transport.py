@@ -5784,3 +5784,70 @@ def test_local_connection_timeout_poisoning_uuid_mapping_and_writable_no_torch_d
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "WRITABLE_DECODE_OK" in res.stdout
+
+
+def test_local_connection_protocol_error_poisoning_and_phase1_accel_encode_safety():
+    """Verify protocol/header errors poison LocalConnection while Phase-1 accel encode errors do not."""
+    import threading
+
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. Invalid header mode/flags/oversized nbytes and unexpected ACK poison receiver.
+    bad_frames = [
+        (LocalConnection._HEADER_STRUCT.pack(99, 0, 0, 0, 0), RuntimeError),
+        (LocalConnection._HEADER_STRUCT.pack(1, 0xFF, 0, 0, 0), RuntimeError),
+        (
+            LocalConnection._HEADER_STRUCT.pack(
+                1, 0, 0, LocalConnection._MAX_FRAME_BYTES + 1, 0
+            ),
+            ValueError,
+        ),
+        (LocalConnection._ACK_SHM_FRAME, RuntimeError),
+    ]
+    for raw_header, expected_exc in bad_frames:
+        a, b = LocalConnection.pair()
+        try:
+            assert a._sock is not None
+            a._sock.sendall(raw_header)
+            with pytest.raises(expected_exc):
+                b.recv(timeout=2.0)
+            assert b.closed, (
+                f"Expected receiver to be poisoned/closed after {expected_exc.__name__}"
+            )
+        finally:
+            a.close()
+            b.close()
+
+    # 2. Phase-1 encode error in _send_with_accel leaves the stream open and aligned.
+    a, b = LocalConnection.pair()
+    try:
+        unpicklable = threading.Lock()
+        if torch.cuda.is_available():
+            gpu_tensor = torch.arange(8, dtype=torch.float32, device="cuda")
+            with pytest.raises((TypeError, ValueError)):
+                a.send({"t": gpu_tensor, "bad": unpicklable}, timeout=2.0)
+        else:
+            with pytest.raises((TypeError, ValueError)):
+                a.send({"bad": unpicklable}, timeout=2.0)
+        assert not a.closed, "Phase-1 encode failure must not poison a clean stream"
+        a.send({"after": 42}, timeout=2.0)
+        assert b.recv(timeout=2.0) == {"after": 42}
+
+        # Also verify Phase-1 size rejection inside _send_encoded_payload after IPC packing.
+        if torch.cuda.is_available():
+            orig_limit = a._MAX_FRAME_BYTES
+            try:
+                a._MAX_FRAME_BYTES = 8
+                gpu_tensor = torch.arange(8, dtype=torch.float32, device="cuda")
+                with pytest.raises(ValueError, match="exceeds limit"):
+                    a.send({"t": gpu_tensor, "pad": "x" * 64}, timeout=2.0)
+            finally:
+                a._MAX_FRAME_BYTES = orig_limit
+            assert not a.closed, (
+                "Phase-1 size limit rejection must not poison a clean stream"
+            )
+            a.send({"after_limit": 99}, timeout=2.0)
+            assert b.recv(timeout=2.0) == {"after_limit": 99}
+    finally:
+        a.close()
+        b.close()

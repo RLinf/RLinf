@@ -511,16 +511,19 @@ class LocalConnection:
         if mode == self._MODE_ACK:
             return self._MODE_ACK, flags
         if mode not in (self._MODE_INLINE, self._MODE_SHM):
+            self.close()
             raise RuntimeError(
                 f"Unknown LocalConnection wire mode {mode!r}; expected "
                 f"{self._MODE_INLINE}, {self._MODE_SHM}, or {self._MODE_ACK}."
             )
         if flags not in self._VALID_FLAGS:
+            self.close()
             raise RuntimeError(
                 f"Unknown LocalConnection frame flags {flags!r}; expected one of "
                 f"{sorted(self._VALID_FLAGS)}."
             )
         if nbytes > self._MAX_FRAME_BYTES:
+            self.close()
             raise ValueError(
                 f"LocalConnection frame size {nbytes} exceeds limit "
                 f"{self._MAX_FRAME_BYTES}."
@@ -771,10 +774,11 @@ class LocalConnection:
                 deadline=deadline,
             )
             if used_ipc_devs:
-                self._wait_ack(sock, self._ACK_IPC, deadline=deadline)
-        except BaseException:
-            self.close()
-            raise
+                try:
+                    self._wait_ack(sock, self._ACK_IPC, deadline=deadline)
+                except BaseException:
+                    self.close()
+                    raise
         finally:
             keepalive_slabs.clear()
             for dev in used_ipc_devs:
@@ -902,6 +906,7 @@ class LocalConnection:
         try:
             mode, payload = self._recv_next_frame(sock, deadline=deadline)
             if mode == self._MODE_ACK:
+                self.close()
                 raise RuntimeError(
                     f"Unexpected LocalConnection ACK kind {payload!r} during recv()."
                 )

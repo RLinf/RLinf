@@ -465,6 +465,7 @@ class EnvServer(Generic[EnvT]):
         self._reaper_task: asyncio.Task[None] | None = None
         self._warm_refill_task: asyncio.Task[int] | None = None
         self._pending_teardowns: set[asyncio.Task[None]] = set()
+        self._start_task: asyncio.Task[None] | None = None
         self._close_task: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
@@ -2672,17 +2673,16 @@ class EnvServer(Generic[EnvT]):
                 target_envs = self._select_controlled_envs_locked(lease_id, env_index)
             else:
                 target_envs = [e for e in self._envs if not e.releasing]
-                self._phase = phase
+                if not target_envs:
+                    self._phase = phase
             for entry in target_envs:
-                entry.phase = phase
                 entry.begin_inflight()
-            if self._envs and all(e.phase == phase for e in self._envs):
-                self._phase = phase
             snapshots = [
                 (e, e.env, e.sandbox, e.sandbox_mode, e.sandbox_caps)
                 for e in target_envs
             ]
         offloading = phase in (EnvPhase.ACTOR_UPDATE, EnvPhase.IDLE)
+        succeeded: list[_HostedEnv] = []
         try:
             for entry, env_obj, sb, sb_mode, sb_caps in snapshots:
                 if sb is not None and sb_mode == "host":
@@ -2709,7 +2709,12 @@ class EnvServer(Generic[EnvT]):
                             await sb.pause()
                         else:
                             await sb.resume()
+                succeeded.append(entry)
         finally:
+            for entry in succeeded:
+                entry.phase = phase
+            if self._envs and all(e.phase == phase for e in self._envs):
+                self._phase = phase
             for entry in target_envs:
                 entry.end_inflight()
         return {"phase": phase.value}
@@ -2790,7 +2795,8 @@ class EnvServer(Generic[EnvT]):
             "python": self._python,
             "sandbox": (
                 self._sandbox_blueprint.to_config()
-                if self._sandbox_blueprint is not None
+                if self._explicit_sandbox_override
+                and self._sandbox_blueprint is not None
                 else None
             ),
             "dir": str(self._env_dir),
@@ -2882,6 +2888,76 @@ class EnvServer(Generic[EnvT]):
         self._capacity = len(manager.envs)
         self._http_server = head_http
 
+    async def _start_impl(self) -> None:
+        self._lease_lock = asyncio.Lock()
+
+        if self._cluster is not None:
+            await self._start_cluster_shards()
+            if self._closed:
+                raise asyncio.CancelledError
+            self._started = True
+            return
+
+        target_py = self.target_python
+        if target_py is not None:
+            self._external_url = await self._start_isolated_venv_subprocess(target_py)
+            if self._closed:
+                raise asyncio.CancelledError
+            self._started = True
+            return
+
+        self._envs = [
+            _HostedEnv(
+                env_index=idx,
+                num_envs=size,
+                seed_offset=self._seed_offset + idx,
+                total_num_processes=self._total_num_processes,
+                device=self._device,
+            )
+            for idx, size in enumerate(self._env_sizes)
+        ]
+
+        if self._is_vector_mode:
+            for entry in self._envs:
+                if self._closed:
+                    raise asyncio.CancelledError
+                await self._ensure_env_instance(entry)
+        else:
+            factory = self._resolve_factory()
+            effective_sb, sb_mode, _ = self._resolve_sandbox_mode(factory)
+            if isinstance(factory, type):
+                self._allowed_methods.update(
+                    _EnvInspector.collect_class_methods(factory)
+                )
+            if (
+                sb_mode == "host"
+                and isinstance(effective_sb, ProcessSandbox)
+                and effective_sb.offload is OffloadMode.PROCESS_RESPAWN
+            ):
+                self._allowed_methods.update(("offload", "onload"))
+            factory_spec = _EnvInspector.extract_factory_spec(factory, self._env_cfg)
+            if factory_spec:
+                self._meta["spec"] = factory_spec
+            if self._warm_size > 0:
+                await self._fill_warm_pool(self._warm_size)
+
+        if self._closed:
+            raise asyncio.CancelledError
+
+        http = HTTPServer(
+            host=self._host,
+            port=self._port,
+            compression=self._compression,
+            device=self._device,
+        )
+        self._register_routes(http)
+        self._http_server = http
+        await http.start()
+        if self._closed:
+            raise asyncio.CancelledError
+        self._reaper_task = asyncio.create_task(self._reap_expired_leases_loop())
+        self._started = True
+
     async def start(self) -> EnvServer[EnvT]:
         """Start serving environments and bind the HTTP/Connection endpoint."""
         if self._started:
@@ -2889,72 +2965,34 @@ class EnvServer(Generic[EnvT]):
         if self._closed:
             raise RuntimeError("Cannot restart a closed EnvServer.")
 
-        self._lease_lock = asyncio.Lock()
-
+        if self._start_task is None:
+            self._start_task = asyncio.create_task(self._start_impl())
+        task = self._start_task
         try:
-            if self._cluster is not None:
-                await self._start_cluster_shards()
-                self._started = True
-                return self
-
-            target_py = self.target_python
-            if target_py is not None:
-                self._external_url = await self._start_isolated_venv_subprocess(
-                    target_py
-                )
-                self._started = True
-                return self
-
-            self._envs = [
-                _HostedEnv(
-                    env_index=idx,
-                    num_envs=size,
-                    seed_offset=self._seed_offset + idx,
-                    total_num_processes=self._total_num_processes,
-                    device=self._device,
-                )
-                for idx, size in enumerate(self._env_sizes)
-            ]
-
-            if self._is_vector_mode:
-                for entry in self._envs:
-                    await self._ensure_env_instance(entry)
-            else:
-                factory = self._resolve_factory()
-                effective_sb, sb_mode, _ = self._resolve_sandbox_mode(factory)
-                if isinstance(factory, type):
-                    self._allowed_methods.update(
-                        _EnvInspector.collect_class_methods(factory)
-                    )
-                if (
-                    sb_mode == "host"
-                    and isinstance(effective_sb, ProcessSandbox)
-                    and effective_sb.offload is OffloadMode.PROCESS_RESPAWN
-                ):
-                    self._allowed_methods.update(("offload", "onload"))
-                factory_spec = _EnvInspector.extract_factory_spec(
-                    factory, self._env_cfg
-                )
-                if factory_spec:
-                    self._meta["spec"] = factory_spec
-                if self._warm_size > 0:
-                    await self._fill_warm_pool(self._warm_size)
-
-            http = HTTPServer(
-                host=self._host,
-                port=self._port,
-                compression=self._compression,
-                device=self._device,
-            )
-            self._register_routes(http)
-            await http.start()
-            self._http_server = http
-            self._reaper_task = asyncio.create_task(self._reap_expired_leases_loop())
-            self._started = True
+            await asyncio.shield(task)
+            if self._closed:
+                raise RuntimeError("EnvServer was closed during startup.")
             return self
+        except asyncio.CancelledError:
+            closed_concurrently = self._closed
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+            await self.close()
+            if closed_concurrently:
+                raise RuntimeError("EnvServer was closed during startup.") from None
+            raise
         except BaseException:
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
             await self.close()
             raise
+        finally:
+            if self._start_task is task and task.done():
+                self._start_task = None
 
     async def close(self) -> None:
         """Idempotently shut down HTTP server, workers, sandboxes, and hosted envs."""
@@ -2964,6 +3002,12 @@ class EnvServer(Generic[EnvT]):
         await asyncio.shield(self._close_task)
 
     async def _close_impl(self) -> None:
+        start_task = self._start_task
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await start_task
+
         if self._reaper_task is not None:
             self._reaper_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
