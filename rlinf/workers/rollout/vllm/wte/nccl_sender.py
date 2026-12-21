@@ -48,6 +48,19 @@ _TORCH_TO_NCCL_DTYPE: dict[torch.dtype, int] = {
 }
 
 _NCCL_SUM = 0
+_PACKED_BUFFER_BYTES = 1 << 30
+
+
+def _pack_bucket(tensors: list[torch.Tensor]) -> torch.Tensor:
+    """Produce one vLLM packed broadcast. The receiver views slices without padding."""
+    offset = 0
+    for tensor in tensors:
+        if offset % tensor.element_size():
+            raise ValueError("Unaligned packed tensor offset. Use unpacked NCCL.")
+        offset += tensor.nbytes
+    if offset > _PACKED_BUFFER_BYTES:
+        raise ValueError("Packed NCCL bucket exceeds 1 GiB. Reduce the bucket size.")
+    return torch.cat([tensor.view(-1).view(torch.uint8) for tensor in tensors])
 
 
 def validate_nccl_dtypes(tensors: dict[str, torch.Tensor]) -> None:
@@ -155,6 +168,7 @@ class NcclWteSender:
         self._lib = ctypes.CDLL(self.lib_path)
         self._comm = ctypes.c_void_p(None)
         self._clients = ()
+        self._packed = False
         self._http: Optional[_ReceiverPosts] = None
         self._setup_ctypes()
 
@@ -290,6 +304,8 @@ class NcclWteSender:
 
         Each HTTP endpoint defaults to one rank. Pass its WTE participant count
         (e.g. two for a TP2 service) to allocate contiguous rank ranges.
+        Opt into packed mode only on receivers supporting vLLM 0.34 packed
+        NCCL. Each bucket must fit in 1 GiB with naturally aligned tensors.
         """
         sizes = (
             [1] * len(clients) if receiver_world_sizes is None else receiver_world_sizes
@@ -298,8 +314,6 @@ class NcclWteSender:
             type(n) is not int or n < 1 for n in sizes
         ):
             raise ValueError("Expected one positive worker count per receiver")
-        if packed:
-            raise ValueError("Packed NCCL broadcasts are unsupported")
         if not clients or rank_offset_start != 1:
             raise ValueError("Expected at least one receiver starting at rank 1")
         validate_cuda_device(self.device_index)
@@ -321,6 +335,11 @@ class NcclWteSender:
                         "rank_offset": offset,
                         "world_size": world_size,
                         "packed": packed,
+                        **(
+                            {"packed_buffer_size_bytes": _PACKED_BUFFER_BYTES}
+                            if packed
+                            else {}
+                        ),
                     }
                 }
                 for offset in rank_offsets[:-1]
@@ -369,6 +388,7 @@ class NcclWteSender:
             for client in clients:
                 client._wte_initialized = True
             self._clients = tuple(clients)
+            self._packed = packed
 
             return {"world_size": world_size, "responses": responses}
 
@@ -400,6 +420,9 @@ class NcclWteSender:
                 dtype_names.append(str(t.dtype).replace("torch.", ""))
                 shapes.append(list(t.shape))
                 cuda_tensors.append(t)
+
+            if self._packed:
+                cuda_tensors = [_pack_bucket(cuda_tensors)]
 
             update_info = {
                 "names": names,

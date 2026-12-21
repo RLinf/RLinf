@@ -273,7 +273,9 @@ class WteHttpClient:
                 raise
             self._wte_initialized = True
             return
-        self.init_weight_transfer_engine({"packed": packed} if packed else {})
+        if packed:
+            raise ValueError("Packed updates require NCCL")
+        self.init_weight_transfer_engine({})
 
     def start_weight_update(
         self,

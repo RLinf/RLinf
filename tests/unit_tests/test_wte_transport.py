@@ -1079,3 +1079,19 @@ def test_missing_nccl_library(tmp_path, monkeypatch):
     monkeypatch.setenv("RLINF_WTE_NCCL_LIB", missing)
     with pytest.raises(FileNotFoundError):
         _resolve_nccl_lib_path()
+
+
+def test_packed_bucket_keeps_wire_order_and_checks_layout(monkeypatch):
+    from rlinf.workers.rollout.vllm.wte import nccl_sender
+
+    a = torch.arange(2, dtype=torch.bfloat16)
+    b = torch.tensor(1.5)
+    buf = nccl_sender._pack_bucket([a, b])
+    assert buf.dtype == torch.uint8
+    assert torch.equal(buf[:4].view(a.dtype), a)
+    assert torch.equal(buf[4:].view(b.dtype).reshape(()), b)
+    with pytest.raises(ValueError, match="Unaligned"):
+        nccl_sender._pack_bucket([a[:1], b])
+    monkeypatch.setattr(nccl_sender, "_PACKED_BUFFER_BYTES", 4)
+    with pytest.raises(ValueError, match="exceeds"):
+        nccl_sender._pack_bucket([a, b])
