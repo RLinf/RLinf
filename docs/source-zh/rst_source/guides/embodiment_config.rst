@@ -133,9 +133,7 @@ algorithm
    * - ``algorithm.gae_lambda``
      - GAE 平滑因子。
    * - ``algorithm.max_recompute_logprob_gap``
-     - 开启 ``algorithm.recompute_logprobs`` 时，若某个样本的总 log-probability 在 rollout
-       与 actor 之间的差值超过该值，则停止训练。``null``\ （默认）只把最大差值记录为
-       ``actor/rollout_train_joint_logprob_gap_max``。
+     - 开启 ``algorithm.recompute_logprobs`` 时，若某个样本的总 log-probability 在 rollout 与 actor 之间的差值超过该值，则停止训练。``null``\ （默认）只把最大差值记录为 ``actor/rollout_train_joint_logprob_gap_max``。OpenPI 减小跨 batch size 差异的配置见 :ref:`用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob <openpi-batch-invariant>`。
 
 ``algorithm.group_size``\ （每个 prompt 的回复数；GRPO 始终 > 1）为共享键，在
 :doc:`basic_config` 中说明。
@@ -399,9 +397,9 @@ actor
    * - ``actor.model.num_action_chunks``
      - 环境实际执行的动作块长度。对 OpenPI（``openpi``）而言，这 **不是** 网络 horizon：后者优先用 ``openpi.action_horizon``，否则用 ``openpi.config_name`` 对应官方 OpenPI ``TrainConfig.model.action_horizon``。参见 :doc:`../examples/embodied/pi0`。
    * - ``actor.model.openpi.batch_invariant_ops``
-     - 为 OpenPI 的 SigLIP 图像 patch 投影以及 action expert 的注意力投影、FFN、adaRMS 调制层、动作/状态/时间 MLP、value head 及 ``flow_noise`` 噪声头启用 batch-invariant Triton 算子，以减小不同 batch size 下的 log-prob 差异。参见 :doc:`../examples/embodied/pi0`。
+     - 为 OpenPI 的图像 patch 投影、线性层、FFN、RMSNorm 方差归约、注意力与 RL head 启用 batch-invariant 算子，以减小不同 batch size 下的 log-prob 差异。默认为 ``False``，需要 NVIDIA Ampere（SM80+）及以上 GPU、PyTorch 2.6+ 与 Triton。参见 :ref:`用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob <openpi-batch-invariant>`。
    * - ``actor.model.openpi.siglip_mha_fast_path``
-     - 是否允许 OpenPI 的 SigLIP ``nn.MultiheadAttention`` 使用 PyTorch 推理专用 fast path。默认为 ``null``\ （开启 ``batch_invariant_ops`` 时自动为 ``false``，否则为 ``true``），也可显式设为 ``true`` 或 ``false`` 覆盖。参见 :doc:`../examples/embodied/pi0`。
+     - 是否允许 OpenPI 的 SigLIP ``nn.MultiheadAttention`` 使用 PyTorch 推理专用 fast path。默认为 ``null``\ （开启 ``batch_invariant_ops`` 时自动为 ``False``，否则为 ``True``），也可显式设为 ``True`` 或 ``False`` 覆盖。参见 :ref:`用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob <openpi-batch-invariant>`。
    * - ``actor.model.use_proprio``
      - 是否向模型输入本体感受状态。
    * - ``actor.model.use_film``

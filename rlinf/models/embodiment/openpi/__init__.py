@@ -99,6 +99,11 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         )
 
         validate_batch_invariant_support()
+        if bool(OmegaConf.select(cfg, "is_lora", default=False)):
+            logger.warning(
+                "openpi: is_lora=True wraps matched layers with standard nn.Linear "
+                "LoRA adapters, which are not batch-invariant."
+            )
     set_torch_compile(
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
         and inductor_available()

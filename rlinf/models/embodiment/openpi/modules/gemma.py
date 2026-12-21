@@ -33,6 +33,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from . import lora
 from .lora import FeedForward as LoRAFeedForward
@@ -140,10 +141,12 @@ class RMSNorm(nn.Module):
         self,
         dim: int,
         adaptive: bool = False,
+        rms_var_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ):
         super().__init__()
         self.dim = dim
         self.adaptive = adaptive
+        self.rms_var_fn = rms_var_fn
         if not self.adaptive:
             self.scale = nn.Parameter(torch.zeros(dim))
         else:
@@ -165,7 +168,11 @@ class RMSNorm(nn.Module):
         """
         dtype = x.dtype
         x_float = x.float()
-        var = torch.mean(x_float**2, dim=-1, keepdim=True)
+        var = (
+            self.rms_var_fn(x_float)
+            if self.rms_var_fn is not None
+            else torch.mean(x_float**2, dim=-1, keepdim=True)
+        )
         normed = x_float * torch.rsqrt(var + 1e-6)
 
         if not self.adaptive:
@@ -216,10 +223,12 @@ class Attention(nn.Module):
         self,
         configs: Sequence[Config],
         pytorch_numerics: bool = False,
+        batch_invariant_attention: bool = False,
     ):
         super().__init__()
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
+        self.batch_invariant_attention = batch_invariant_attention
         self.num_heads = configs[0].num_heads
         self.num_kv_heads = configs[0].num_kv_heads
         self.head_dim = configs[0].head_dim
@@ -366,7 +375,7 @@ class Attention(nn.Module):
                 dtype
             )
             encoded = torch.matmul(probs, value).transpose(1, 2).contiguous()
-        elif sdpa_attention_enabled():
+        elif self.batch_invariant_attention or sdpa_attention_enabled():
             # Fused SDPA in (B, heads, T, H) layout with keys/values repeated per
             # query group. Selected per accelerator via Worker.accelerator_type so
             # rollout and training use the same attention backend.
@@ -380,9 +389,15 @@ class Attention(nn.Module):
             # that behavior, including zero query/key gradients for the row.
             q_r = q_r.masked_fill(~has_keys, 0)
             keep = keep | ~has_keys
-            encoded = F.scaled_dot_product_attention(
-                q_r, k_r, v_r, attn_mask=keep, scale=1.0
-            )
+            if self.batch_invariant_attention:
+                with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                    encoded = F.scaled_dot_product_attention(
+                        q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                    )
+            else:
+                encoded = F.scaled_dot_product_attention(
+                    q_r, k_r, v_r, attn_mask=keep, scale=1.0
+                )
             encoded = encoded.transpose(1, 2).reshape(
                 q.shape[0], q.shape[1], K * G, self.head_dim
             )
@@ -776,7 +791,7 @@ def _apply_rope_eager(
     return res.to(x.dtype)
 
 
-_apply_rope_compiled = torch.compile(_apply_rope_eager)
+_apply_rope_compiled = torch.compile(_apply_rope_eager, dynamic=True)
 
 
 def _apply_rope(
@@ -791,7 +806,9 @@ def _fused_gated_residual_eager(x, y, gate):
     return x + y * gate
 
 
-_fused_gated_residual_compiled = torch.compile(_fused_gated_residual_eager)
+_fused_gated_residual_compiled = torch.compile(
+    _fused_gated_residual_eager, dynamic=True
+)
 
 
 def _fused_gated_residual(x, y, gate):

@@ -26,9 +26,25 @@ except ImportError:
     triton = None
 
 
+_SUPPORTED_DTYPES = (torch.float32, torch.bfloat16, torch.float16)
+
+
 @functools.lru_cache(maxsize=None)
 def _is_sm80_or_newer(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] >= 8
+
+
+def _resolve_cuda_device_index(device: torch.device | int | None) -> int:
+    """Resolve a CUDA device selector to a concrete device index."""
+    if isinstance(device, torch.device):
+        if device.type != "cuda":
+            raise ValueError(
+                "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer CUDA GPU."
+            )
+        return torch.cuda.current_device() if device.index is None else device.index
+    if isinstance(device, int) and not isinstance(device, bool):
+        return device
+    return torch.cuda.current_device()
 
 
 def validate_batch_invariant_support(
@@ -41,18 +57,7 @@ def validate_batch_invariant_support(
         raise ValueError(
             "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer CUDA GPU."
         )
-    if isinstance(device, torch.device):
-        if device.type != "cuda":
-            raise ValueError(
-                "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer CUDA GPU."
-            )
-        device_index = (
-            torch.cuda.current_device() if device.index is None else device.index
-        )
-    elif isinstance(device, int):
-        device_index = device
-    else:
-        device_index = torch.cuda.current_device()
+    device_index = _resolve_cuda_device_index(device)
     if not _is_sm80_or_newer(device_index):
         raise ValueError(
             "batch_invariant_ops requires an NVIDIA Ampere (SM80+) or newer GPU."
@@ -136,6 +141,12 @@ if triton is not None:
         output = inputs.new_empty((*inputs.shape[:-1], n))
         if m == 0 or n == 0:
             return output
+        if k == 0:
+            if bias is not None:
+                output.copy_(bias.to(output.dtype))
+            else:
+                output.zero_()
+            return output
 
         block_m, block_n, block_k, num_warps, num_stages = _select_tile_config(
             n, k, inputs.dtype
@@ -180,6 +191,55 @@ if triton is not None:
 
     _linear.register_autograd(_backward, setup_context=_setup_context)
 
+    @triton.jit
+    def _rms_var_kernel(
+        inputs,
+        output,
+        d: tl.constexpr,
+        BLOCK_D: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D).to(tl.int64)
+        acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for tile in range(tl.cdiv(d, BLOCK_D)):
+            col = tile * BLOCK_D + offs
+            vals = tl.load(inputs + row * d + col, col < d, other=0.0).to(tl.float32)
+            acc += vals * vals
+        tl.store(output + row, tl.sum(acc, axis=0) / d)
+
+    @triton_op("rlinf::batch_invariant_rms_var", mutates_args={})
+    def _rms_var(inputs: torch.Tensor) -> torch.Tensor:
+        d = inputs.shape[-1]
+        m = math.prod(inputs.shape[:-1])
+        output = inputs.new_empty((*inputs.shape[:-1], 1), dtype=torch.float32)
+        if m == 0:
+            return output
+        if d == 0:
+            return output.zero_()
+        block_d = min(triton.next_power_of_2(d), 2048)
+        with torch.cuda.device(inputs.device):
+            wrap_triton(_rms_var_kernel)[(m,)](
+                inputs.contiguous(),
+                output,
+                d,
+                block_d,
+                num_warps=4,
+            )
+        return output
+
+    def _rms_var_setup_context(ctx, inputs, output):
+        (x,) = inputs
+        ctx.save_for_backward(x)
+
+    def _rms_var_backward(ctx, grad):
+        (x,) = ctx.saved_tensors
+        if x.shape[-1] == 0:
+            return (torch.zeros_like(x),)
+        scale = 2.0 / x.shape[-1]
+        return ((grad * scale * x.float()).to(x.dtype),)
+
+    _rms_var.register_autograd(_rms_var_backward, setup_context=_rms_var_setup_context)
+
 
 def batch_invariant_linear(
     inputs: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
@@ -202,11 +262,7 @@ def batch_invariant_linear(
         raise ValueError(
             "batch_invariant_linear requires inputs, weight, and bias on the same NVIDIA CUDA device."
         )
-    device_index = (
-        torch.cuda.current_device()
-        if inputs.device.index is None
-        else inputs.device.index
-    )
+    device_index = _resolve_cuda_device_index(inputs.device)
     if not _is_sm80_or_newer(device_index):
         raise ValueError(
             "batch_invariant_linear requires an NVIDIA Ampere (SM80+) or newer GPU."
@@ -217,10 +273,13 @@ def batch_invariant_linear(
         )
     if bias is not None and bias.shape != weight.shape[:1]:
         raise ValueError(f"Expected bias shape {weight.shape[:1]}, got {bias.shape}.")
-    supported_dtypes = (torch.float32, torch.bfloat16, torch.float16)
-    if inputs.dtype not in supported_dtypes or weight.dtype not in supported_dtypes:
+    if (
+        inputs.dtype not in _SUPPORTED_DTYPES
+        or weight.dtype not in _SUPPORTED_DTYPES
+        or (bias is not None and bias.dtype not in _SUPPORTED_DTYPES)
+    ):
         raise ValueError(
-            "batch_invariant_linear requires FP32, BF16, or FP16 inputs and weights."
+            "batch_invariant_linear requires FP32, BF16, or FP16 inputs, weights, and bias."
         )
     if torch.is_autocast_enabled("cuda"):
         dtype = torch.get_autocast_dtype("cuda")
@@ -238,13 +297,52 @@ def batch_invariant_linear(
     return _linear(inputs, weight, bias)
 
 
+def batch_invariant_rms_var(inputs: torch.Tensor) -> torch.Tensor:
+    """Compute last-dimension mean square with a fixed reduction order on NVIDIA GPUs."""
+    if inputs.ndim < 1:
+        raise ValueError(
+            f"batch_invariant_rms_var requires inputs with at least 1 dimension, got {inputs.ndim}D."
+        )
+    if torch.version.cuda is None or inputs.device.type != "cuda":
+        raise ValueError(
+            "batch_invariant_rms_var requires inputs on an NVIDIA CUDA device."
+        )
+    device_index = _resolve_cuda_device_index(inputs.device)
+    if not _is_sm80_or_newer(device_index):
+        raise ValueError(
+            "batch_invariant_rms_var requires an NVIDIA Ampere (SM80+) or newer GPU."
+        )
+    if inputs.dtype not in _SUPPORTED_DTYPES:
+        raise ValueError("batch_invariant_rms_var requires FP32, BF16, or FP16 inputs.")
+    if triton is None:
+        raise ImportError("batch_invariant_rms_var requires PyTorch 2.6+ and Triton.")
+    return _rms_var(inputs)
+
+
 def batch_invariant_patch_embedding(
     image: torch.Tensor,
     weight: torch.Tensor,
     bias: torch.Tensor | None,
 ) -> torch.Tensor:
     """Project non-overlapping NCHW image patches with no padding."""
+    if image.ndim != 4:
+        raise ValueError(
+            f"batch_invariant_patch_embedding requires a 4D NCHW image, got {image.ndim}D."
+        )
+    if weight.ndim != 4:
+        raise ValueError(
+            f"batch_invariant_patch_embedding requires a 4D weight tensor, got {weight.ndim}D."
+        )
     _, in_channels, patch_h, patch_w = weight.shape
+    if image.shape[1] != in_channels:
+        raise ValueError(
+            f"Expected {in_channels} input channels, got {image.shape[1]}."
+        )
+    if image.shape[2] < patch_h or image.shape[3] < patch_w:
+        raise ValueError(
+            f"Image spatial size {(image.shape[2], image.shape[3])} is smaller than "
+            f"patch size {(patch_h, patch_w)}."
+        )
     patches = image.unfold(2, patch_h, patch_h).unfold(3, patch_w, patch_w)
     batch, _, rows, cols, _, _ = patches.shape
     patches = patches.permute(0, 2, 3, 1, 4, 5).reshape(
@@ -257,6 +355,18 @@ def batch_invariant_patch_embedding(
 class BatchInvariantLinear(nn.Linear):
     """Linear layer with a batch-invariant forward pass on NVIDIA GPUs."""
 
+    @classmethod
+    def from_linear(cls, module: nn.Linear) -> "BatchInvariantLinear":
+        """Wrap an ``nn.Linear`` without copying parameters, preserving its slots."""
+        replaced = cls.__new__(cls)
+        nn.Module.__init__(replaced)
+        replaced.in_features = module.in_features
+        replaced.out_features = module.out_features
+        replaced.register_parameter("weight", module.weight)
+        replaced.register_parameter("bias", module.bias)
+        replaced.training = module.training
+        return replaced
+
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         """Project inputs while preserving the Linear parameter layout."""
         return batch_invariant_linear(inputs, self.weight, self.bias)
@@ -265,14 +375,7 @@ class BatchInvariantLinear(nn.Linear):
 def replace_linear_modules(module: nn.Module) -> nn.Module:
     """Replace exact ``nn.Linear`` modules in place, reusing their parameters."""
     if type(module) is nn.Linear:
-        replaced = BatchInvariantLinear.__new__(BatchInvariantLinear)
-        nn.Module.__init__(replaced)
-        replaced.in_features = module.in_features
-        replaced.out_features = module.out_features
-        replaced.weight = module.weight
-        replaced.bias = module.bias
-        replaced.training = module.training
-        return replaced
+        return BatchInvariantLinear.from_linear(module)
     for name, child in list(module._modules.items()):
         if child is not None:
             module._modules[name] = replace_linear_modules(child)
@@ -283,6 +386,7 @@ __all__ = [
     "BatchInvariantLinear",
     "batch_invariant_linear",
     "batch_invariant_patch_embedding",
+    "batch_invariant_rms_var",
     "replace_linear_modules",
     "validate_batch_invariant_support",
 ]

@@ -47,3 +47,5 @@ openpi:
   paligemma_variant: "gemma_2b"
   action_expert_variant: "gemma_300m"
   max_token_len: 200
+  batch_invariant_ops: False
+  siglip_mha_fast_path: null

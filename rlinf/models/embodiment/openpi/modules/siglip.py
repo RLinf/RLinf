@@ -25,11 +25,13 @@ from functools import partial
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from .short_memory import factorized_space_time_attention, fixed_relative_time_encoding
 from .utils import _str_to_dtype
 
 PatchEmbedFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
+LinearFn = Callable[[torch.Tensor, torch.Tensor, torch.Tensor | None], torch.Tensor]
 
 
 def posemb_sincos_2d(
@@ -122,9 +124,11 @@ class Encoder1DBlock(nn.Module):
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
         mha_fast_path: bool = True,
+        linear_fn: LinearFn | None = None,
     ):
         super().__init__()
         self.pytorch_numerics = pytorch_numerics
+        self.linear_fn = linear_fn
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         # Sequence-first MHA bypasses PyTorch's inference-only fast path.
@@ -158,6 +162,26 @@ class Encoder1DBlock(nn.Module):
             y = factorized_space_time_attention(
                 self.attn, y.reshape(shape), frame_mask
             ).reshape_as(x)
+        elif self.linear_fn is not None:
+            batch, length, width = y.shape
+            heads = self.attn.num_heads
+            qkv = self.linear_fn(
+                y, self.attn.in_proj_weight, self.attn.in_proj_bias
+            ).reshape(batch, length, 3, heads, width // heads)
+            q, k, v = (part.transpose(1, 2) for part in qkv.unbind(dim=2))
+            dropout_p = self.attn.dropout if self.training else 0.0
+            with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+                y = F.scaled_dot_product_attention(q, k, v, dropout_p=dropout_p)
+            y = y.transpose(1, 2).reshape(batch, length, width)
+            out_proj = self.attn.out_proj
+            if type(out_proj) in (
+                nn.Linear,
+                nn.modules.linear.NonDynamicallyQuantizableLinear,
+            ):
+                y = self.linear_fn(y, out_proj.weight, out_proj.bias)
+            else:
+                # Preserve wrappers such as PEFT LoRA adapters on out_proj.
+                y = out_proj(y)
         elif self.pytorch_numerics:
             batch, length, width = y.shape
             heads = self.attn.num_heads

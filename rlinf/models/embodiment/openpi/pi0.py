@@ -175,37 +175,7 @@ class Pi0(model.BaseModel):
 
         self._init_weights()
         if config.batch_invariant_ops:
-            from rlinf.models.embodiment.openpi.modules.batch_invariant import (
-                batch_invariant_linear,
-                batch_invariant_patch_embedding,
-                replace_linear_modules,
-            )
-
-            self.img.stem.patch_embed_fn = batch_invariant_patch_embedding
-            for layer in self.llm.layers:
-                for proj in (
-                    layer.attn.q_proj,
-                    layer.attn.k_proj,
-                    layer.attn.v_proj,
-                    layer.attn.o_proj,
-                ):
-                    if proj[1] is not None:
-                        proj[1] = replace_linear_modules(proj[1])
-                replace_linear_modules(layer.pre_attention_norms[1])
-                replace_linear_modules(layer.pre_ffw_norms[1])
-                if type(layer.mlps[1]) is gemma.FeedForward:
-                    layer.mlps[1].linear_fn = batch_invariant_linear
-            replace_linear_modules(self.llm.final_norms[1])
-            for attr in (
-                "action_in_proj",
-                "action_out_proj",
-                *(
-                    ("time_mlp_in", "time_mlp_out")
-                    if config.pi05
-                    else ("state_proj", "action_time_mlp_in", "action_time_mlp_out")
-                ),
-            ):
-                setattr(self, attr, replace_linear_modules(getattr(self, attr)))
+            self._enable_batch_invariant_ops()
         self._init_rlinf_runtime(
             num_steps=num_steps,
             action_env_dim=action_env_dim,
@@ -217,6 +187,34 @@ class Pi0(model.BaseModel):
         # PI0Pytorch.__init__ sets this globally so fp32 action/value heads
         # use TF32. OpenPI RL keeps this even though it un-compiles sample_actions.
         torch.set_float32_matmul_precision("high")
+
+    def _enable_batch_invariant_ops(self) -> None:
+        """Wire batch-invariant kernels across OpenPI linear, norm, stem, and attention layers."""
+        from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+            batch_invariant_linear,
+            batch_invariant_patch_embedding,
+            batch_invariant_rms_var,
+            replace_linear_modules,
+        )
+
+        replace_linear_modules(self)
+        self.img.stem.patch_embed_fn = batch_invariant_patch_embedding
+        if not self._config.siglip_mha_fast_path:
+            for block in self.img.encoder.layers:
+                block.linear_fn = batch_invariant_linear
+        for layer in self.llm.layers:
+            layer.attn.batch_invariant_attention = True
+            for norm in (*layer.pre_attention_norms, *layer.pre_ffw_norms):
+                norm.rms_var_fn = batch_invariant_rms_var
+            for expert_index, mlp in enumerate(layer.mlps):
+                if type(mlp) is not gemma.FeedForward:
+                    raise ValueError(
+                        "batch_invariant_ops requires standard Gemma FeedForward for "
+                        f"expert {expert_index}, got {type(mlp).__name__}."
+                    )
+                mlp.linear_fn = batch_invariant_linear
+        for norm in self.llm.final_norms:
+            norm.rms_var_fn = batch_invariant_rms_var
 
     def _init_weights(self):
         """Initialize projection weights."""

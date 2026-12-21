@@ -52,6 +52,10 @@ class Pi0Config:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:
             object.__setattr__(self, "discrete_state_input", self.pi05)
+        if self.batch_invariant_ops and self.pytorch_numerics:
+            raise ValueError(
+                "batch_invariant_ops=True cannot be combined with pytorch_numerics=True."
+            )
         if self.siglip_mha_fast_path is None:
             object.__setattr__(
                 self, "siglip_mha_fast_path", not self.batch_invariant_ops

@@ -72,7 +72,7 @@ def _gelu_glu_eager(
     return F.gelu(gate_input, approximate="tanh") * value_input
 
 
-_gelu_glu_compiled = torch.compile(_gelu_glu_eager)
+_gelu_glu_compiled = torch.compile(_gelu_glu_eager, dynamic=True)
 
 
 def gelu_glu(gate_input: torch.Tensor, value_input: torch.Tensor) -> torch.Tensor:
