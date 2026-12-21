@@ -1,7 +1,7 @@
 日志与结果
 ==========
 
-``evaluations/run_eval.sh`` 会为每次评测创建独立运行目录，保存终端日志、rollout 视频与可选实验记录。
+``rlinf eval``\ （或 ``evaluations/run_eval.sh``）会为每次评测创建独立运行目录，保存终端日志、rollout 视频与可选实验记录。
 
 输出路径
 --------
@@ -19,7 +19,7 @@
    * - ManiSkill OOD 批量日志
      - ``logs/eval/<EVAL_NAME>/<时间戳>-<env_id>-<obj_set>/run_ppo.log``
    * - Rollout 视频
-     - ``<log_path>/video/eval/``\ （开启 ``env.eval.video_cfg.save_video: True`` 时生成；``log_path`` 由 ``runner.logger.log_path`` 与 ``run_eval.sh`` 共同决定）
+     - ``<log_path>/video/eval/``\ （开启 ``env.eval.video_cfg.save_video: True`` 时生成；``log_path`` 由 ``runner.logger.log_path`` 或 ``rlinf eval --log-dir`` 决定）
    * - TensorBoard / 日志后端
      - ``<log_path>/``\ （在 ``runner.logger.logger_backends`` 中启用 ``tensorboard``、``wandb`` 或 ``swanlab`` 时写入）
 

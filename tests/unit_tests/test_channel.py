@@ -30,10 +30,15 @@ import ray
 import torch
 
 from rlinf.scheduler import (
+    AsyncChannelCommWork,
+    AsyncChannelWork,
+    AsyncFuncWork,
     Channel,
     Cluster,
+    Connection,
     NodePlacementStrategy,
     PackedPlacementStrategy,
+    PeerCommunicationError,
     Worker,
 )
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
@@ -61,12 +66,6 @@ from rlinf.scheduler.cluster import (
     resolve_group_sizes,
     resolve_worker_names,
 )
-from rlinf.scheduler.collective import AsyncChannelCommWork, AsyncChannelWork
-from rlinf.scheduler.collective.async_work import (
-    AsyncFuncWork,
-    PeerCommunicationError,
-)
-from rlinf.scheduler.collective.collective_group import CollectiveGroup
 from rlinf.scheduler.worker import WorkerAddress, WorkerGroup
 
 # --- Constants ---
@@ -459,8 +458,8 @@ class ConsumerWorker(Worker):
 # --- Pytest Fixtures ---
 @pytest.fixture(scope="module")
 def cluster():
-    c = Cluster(num_nodes=1)
-    yield c
+    cluster_instance = Cluster(num_nodes=1)
+    yield cluster_instance
 
 
 @pytest.fixture(scope="module")
@@ -486,7 +485,9 @@ def worker_groups(cluster):
     consumer = ConsumerWorker.create_group().launch(
         cluster, name=CONSUMER_GROUP_NAME, placement_strategy=placement
     )
-    return producer, consumer
+    yield producer, consumer
+    producer.shutdown()
+    consumer.shutdown()
 
 
 # Number of simulated nodes (channel workers) for distributed testing
@@ -576,15 +577,15 @@ class DistributedChannel(Channel):
         return channel
 
 
-@pytest.fixture(scope="module")
-def regular_channel():
-    """Create a regular (non-distributed) channel once per module."""
+@pytest.fixture(scope="class")
+def regular_channel(worker_groups):
+    """Create a regular (non-distributed) channel once per test class."""
     return Channel.create(f"{TEST_CHANNEL_NAME}_regular_{uuid.uuid4().hex[:8]}")
 
 
-@pytest.fixture(scope="module")
-def distributed_channel():
-    """Create a distributed channel once per module."""
+@pytest.fixture(scope="class")
+def distributed_channel(worker_groups):
+    """Create a distributed channel once per test class."""
     channel_name = f"distributed_test_channel_{uuid.uuid4().hex[:8]}"
     dist_channel = DistributedChannel.create(channel_name)
     # Verify it's actually distributed (has multiple channel workers)
@@ -910,12 +911,12 @@ class TestChannel:
         executor-wait behavior where future.wait() raises."""
         from torch.futures import Future
 
-        from rlinf.scheduler.collective.async_work import _await_torch_future
+        from rlinf.scheduler.connection.async_work import AsyncWork
 
         async def scenario():
             future = Future()
             error = RuntimeError("future failed")
-            waiter = asyncio.ensure_future(_await_torch_future(future))
+            waiter = asyncio.ensure_future(AsyncWork._await_torch_future(future))
             await asyncio.sleep(0.1)
             future.set_exception(error)
             await waiter
@@ -1415,6 +1416,35 @@ class TestChannel:
 
         item_str = str(channel)
         assert all(item in item_str for item in test_items)
+
+    @pytest.mark.parametrize("channel_type", ["regular", "distributed"], indirect=True)
+    def test_clear(self, channel: Channel, channel_type):
+        """Tests clearing a specific key's queue and the whole channel."""
+        # Start from a clean slate regardless of prior tests on this channel.
+        channel.clear()
+
+        # Populate two distinct keys.
+        for item in ["a1", "a2", "a3"]:
+            channel.put(item, key="clear_key_a")
+        for item in ["b1", "b2"]:
+            channel.put(item, key="clear_key_b")
+        assert channel.qsize(key="clear_key_a") == 3
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing one key leaves the other untouched.
+        channel.clear(key="clear_key_a")
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing an unknown key is a no-op.
+        channel.clear(key="clear_key_missing")
+        assert channel.qsize(key="clear_key_b") == 2
+
+        # Clearing with no key empties every queue.
+        channel.put("a4", key="clear_key_a")
+        channel.clear()
+        assert channel.qsize(key="clear_key_a") == 0
+        assert channel.qsize(key="clear_key_b") == 0
 
     def _assert_equal(self, received: Any, expected: Any):
         """Helper to compare various data types."""
@@ -2095,9 +2125,14 @@ class _FakeGroup:
         self.worker_group_name = name
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def stub_manager(monkeypatch):
-    """Report placements by group name, as the real worker manager does."""
+    """Report placements by group name, as the real worker manager does.
+
+    Only the placement-resolution tests may take this: a stubbed manager makes
+    every real worker look unregistered, which reads as a dead worker to the
+    channel's recovery thread.
+    """
 
     class _Proxy:
         def get_worker_info(self, address):
@@ -2113,7 +2148,7 @@ def stub_manager(monkeypatch):
 
 
 @pytest.fixture
-def group_type(monkeypatch):
+def group_type(monkeypatch, stub_manager):
     """Make the name resolver accept _FakeGroup in place of WorkerGroup."""
     import rlinf.scheduler.cluster.utils as utils_mod
     import rlinf.scheduler.worker as worker_mod
@@ -2175,12 +2210,13 @@ class TestPeerCommunicationFailure:
 
     @staticmethod
     def _group(name="direction_group"):
-        """A group with only the state the guard and the recorder read."""
-        group = CollectiveGroup.__new__(CollectiveGroup)
-        group._group_name = name
-        group._logger = logging.getLogger(f"test.{name}")
-        group._direction_failures = {"send": None, "recv": None}
-        return group
+        """A real Connection without background queues for direction-guard tests."""
+        return Connection(
+            spec=None,
+            name=name,
+            logger=logging.getLogger(f"test.{name}"),
+            start_work_queues=False,
+        )
 
     @staticmethod
     def _guarded_work(group, direction, calls, comm_id):
@@ -2227,8 +2263,8 @@ class TestPeerCommunicationFailure:
                 work.wait()
             assert isinstance(excinfo.value.__cause__, ValueError)
             assert str(excinfo.value) == (
-                "an earlier send in collective group direction_group failed "
-                "(ValueError('link down')); later sends in this group are not run"
+                "an earlier send in connection direction_group failed "
+                "(ValueError('link down')); later sends in this connection are not run"
             )
 
         assert calls == [("failed", 8)]
@@ -2254,22 +2290,26 @@ class TestPeerCommunicationFailure:
     def test_the_synchronous_path_raises_the_same_error(self):
         """The synchronous path runs the send in the caller's thread; the
         guard is inside the work, so ``send`` raises there too."""
-        group = self._group()
-        group._direction_failures["send"] = ValueError("link down")
-        group._send_comm_id_iter = iter(range(CollectiveGroup.POOL_SIZE))
-        group._send_work_queues = [
-            SimpleNamespace(done=True) for _ in range(CollectiveGroup.POOL_SIZE)
-        ]
-        sent = []
-        group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
-
-        with pytest.raises(PeerCommunicationError) as excinfo:
-            group.send("item", async_op=False)
-
-        assert sent == []
-        assert "an earlier send in collective group direction_group failed" in str(
-            excinfo.value
+        group = Connection(
+            spec=None,
+            name="direction_group",
+            logger=logging.getLogger("test.direction_group"),
+            start_work_queues=True,
         )
+        try:
+            group._direction_failures["send"] = ValueError("link down")
+            sent = []
+            group._atomic_send = lambda work, **kwargs: sent.append(kwargs["comm_id"])
+
+            with pytest.raises(PeerCommunicationError) as excinfo:
+                group.send("item", async_op=False)
+
+            assert sent == []
+            assert "an earlier send in connection direction_group failed" in str(
+                excinfo.value
+            )
+        finally:
+            group.close()
 
     def test_another_group_is_unaffected(self):
         """The failure state belongs to the group that failed."""
@@ -2314,8 +2354,8 @@ class TestPeerCommunicationFailure:
 
         assert isinstance(group._direction_failures["send"], ValueError)
         logged = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        assert any("send 3 failed in group direction_group" in m for m in logged)
-        assert any("send 4 failed in group direction_group" in m for m in logged)
+        assert any("send 3 failed in direction_group" in m for m in logged)
+        assert any("send 4 failed in direction_group" in m for m in logged)
 
     def test_a_refused_work_is_logged_at_debug_only(self, caplog):
         """A work refused because its direction failed was not itself a
@@ -2358,7 +2398,7 @@ class TestPeerCommunicationFailure:
 
         assert ran.wait() == "broadcast ran"
         assert any(
-            "collective broadcast 9 failed in group direction_group" in r.getMessage()
+            "connection broadcast 9 failed in direction_group" in r.getMessage()
             for r in caplog.records
         )
 
@@ -2709,8 +2749,8 @@ class TestPeerCommunicationFailure:
                     work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_empty_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_empty_recv()
             )
             with pytest.raises(asyncio.QueueEmpty):
                 channel.get_nowait()
@@ -2726,8 +2766,8 @@ class TestPeerCommunicationFailure:
                 work(None)
                 return work
 
-            channel._current_worker.recv = (
-                lambda name, rank, async_op=True: _make_value_recv()
+            channel._current_worker.recv = lambda name, rank, async_op=True: (
+                _make_value_recv()
             )
             assert channel.get_nowait() == "nowait_payload"
 
@@ -2832,6 +2872,7 @@ def _get_channel(channel_name, recv_factory, actor_handle):
     """A Channel stub whose recv and channel-actor handle are injectable."""
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = channel_name
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
@@ -2854,12 +2895,14 @@ def _put_channel(send_work):
     """
     channel = Channel.__new__(Channel)
     channel._local_channel = None
+    channel._auto_recovery = False
     channel._channel_name = "chan"
     # A send that has already finished when it returns, the way a fast remote
     # call does: the failure is there for the put to pick up.
     send_work(None)
     channel._current_worker = SimpleNamespace(
         worker_address=WorkerAddress("Worker", ranks=0),
+        generation=0,
         send=lambda *args, **kwargs: send_work,
     )
     channel._get_channel_rank_by_key = lambda key: 0
@@ -2873,3 +2916,66 @@ def _raise_peer_error():
 
 def _raise_zero_division():
     raise ZeroDivisionError("division by zero")
+
+
+def test_queued_summary_routes_through_call_channel_actor():
+    """queued_summary must use _call_channel_actor so it survives channel recovery."""
+    channel = Channel.__new__(Channel)
+    channel._local_channel = None
+    channel._actors_lock = threading.RLock()
+    channel._channel_actors_by_rank = {0: object(), 1: object()}
+    called_ranks: list[int] = []
+
+    def fake_call(rank, method_name, **kwargs):
+        called_ranks.append(rank)
+        assert method_name == "queued_summary"
+        return (2, 10) if rank == 0 else (3, 25)
+
+    channel._call_channel_actor = fake_call
+    assert channel.queued_summary() == (5, 35)
+    assert called_ranks == [0, 1]
+
+
+def test_channel_close_stops_recovery_thread_and_shuts_down_owner_group():
+    """Channel.close must stop owner monitoring and shut down the worker group idempotently."""
+    stop_event = threading.Event()
+    worker_group = Mock()
+
+    def fake_loop():
+        stop_event.wait(5.0)
+
+    thread = threading.Thread(target=fake_loop, daemon=True)
+    thread.start()
+
+    channel = Channel()
+    channel._initialize(
+        channel_name="test_close_owner",
+        channel_worker_group=worker_group,
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=True,
+        auto_recovery=False,
+    )
+    channel._recovery_stop_event = stop_event
+    channel._recovery_thread = thread
+
+    channel.close()
+    assert stop_event.is_set()
+    assert not thread.is_alive()
+    worker_group.shutdown.assert_called_once()
+    assert channel._channel_actors_by_rank == {}
+
+    # Non-owner connected handles must not shut down the shared worker group.
+    non_owner = Channel()
+    non_owner._initialize(
+        channel_name="test_close_non_owner",
+        channel_worker_group=Mock(),
+        channel_worker_actor=object(),
+        current_worker=None,
+        channel_actors={0: object()},
+        is_owner=False,
+        auto_recovery=False,
+    )
+    non_owner.close()
+    non_owner._channel_worker_group.shutdown.assert_not_called()

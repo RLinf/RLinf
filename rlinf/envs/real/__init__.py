@@ -42,6 +42,7 @@ _ROBOT_PACKAGES = (
     ".piper",
     ".r2",
     ".so101",
+    ".ur5e",
     ".xsquare",
     ".yam",
 )

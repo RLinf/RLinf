@@ -20,8 +20,10 @@ so the outer ``auto_reset`` can return the robot home.
 """
 
 import time
+from copy import deepcopy
 from typing import Any, Optional, SupportsFloat
 
+import gymnasium as gym
 from gymnasium.core import ActType, ObsType
 
 from .session import KeyboardSession
@@ -35,12 +37,30 @@ class KeyboardEvalControlWrapper(KeyboardSession):
     _running = False
     _last_obs: Any = None
 
+    def __init__(
+        self,
+        env: gym.Env,
+        *,
+        device: str | None = None,
+        wait_for_reset_after_outcome: bool = False,
+    ) -> None:
+        super().__init__(env, device=device)
+        self._wait_for_reset_after_outcome = wait_for_reset_after_outcome
+        self._holding_until_reset = False
+
+    def _refresh_observation(self) -> Any:
+        observe = getattr(self.env.unwrapped, "observe", None)
+        if callable(observe):
+            self._last_obs = observe()
+        return self._last_obs
+
     def reset(
         self, *, seed: Optional[int] = None, options: Optional[dict[str, Any]] = None
     ) -> tuple[Any, dict[str, Any]]:
         # Reset first, then wait for explicit operator confirmation.
-        self.drain()
         obs, info = self.env.reset(seed=seed, options=options)
+        self.drain()
+        self._holding_until_reset = False
         self._last_obs = obs
         # Emit a heartbeat while the homed robot waits for the start signal.
         if self._hold_fn() is not None:
@@ -68,11 +88,14 @@ class KeyboardEvalControlWrapper(KeyboardSession):
                     self._reset_inner_counters()
                     self._running = True
                     self.log("Key 'a' pressed; starting rollout.")
-                    return obs, info
+                    return self._refresh_observation(), info
 
     def step(
         self, action: ActType
     ) -> tuple[ObsType, SupportsFloat, bool, bool, dict[str, Any]]:
+        """Use the operator's success or failure key to score and end the rollout."""
+        if self._holding_until_reset:
+            return self._idle_response(event=None)
         if not self._running:
             # Same as the reset wait: keep Pico live until 'a'.
             self._idle_env_step(self._last_obs, {})
@@ -80,39 +103,35 @@ class KeyboardEvalControlWrapper(KeyboardSession):
                 if key == "a":
                     self._reset_inner_counters()
                     self._running = True
+                    self._refresh_observation()
                     return self._idle_response(event="start")
             return self._idle_response(event=None)
 
         # Forward policy actions until the operator reports an outcome.
-        obs, reward, terminated, truncated, info = self.env.step(action)
+        obs, _, _, _, info = self.env.step(action)
         self._last_obs = obs
 
-        terminated = False
-        truncated = False
-
-        result: str | None = None
+        result = None
         for key in self.presses():
-            if key == "c":
-                terminated = True
-                reward = 1.0
-                result = "success"
-                # CollectEpisode(only_success=True) keys off info["success"].
-                info["success"] = True
+            if key in {"b", "c"}:
+                result = "success" if key == "c" else "failure"
                 self._running = False
-                self.log("Key 'c': success.")
-                break
-            if key == "b":
-                terminated = True
-                reward = 0.0
-                result = "failure"
-                info["success"] = False
-                self._running = False
-                self.log("Key 'b': failure.")
+                self.log("Key '%s': %s.", key, result)
                 break
 
+        terminated = result is not None
+        if terminated:
+            hold = getattr(self.env.unwrapped, "hold_measured_pose", None)
+            if callable(hold):
+                hold()
+                obs = self._refresh_observation()
+            self._holding_until_reset = self._wait_for_reset_after_outcome
+            # Outer pose transforms may modify the returned state in place.
+            self._last_obs = deepcopy(obs)
         info["eval_phase"] = "rec" if self._running else "pre"
         info["eval_result"] = result
-        return obs, reward, terminated, truncated, info
+        info["success"] = result == "success"
+        return obs, float(info["success"]), terminated, False, info
 
     def _hold_fn(self) -> Any:
         env = self.env
@@ -160,4 +179,4 @@ class KeyboardEvalControlWrapper(KeyboardSession):
         self, event: str | None
     ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         info = {"eval_phase": "pre", "eval_event": event, "eval_result": None}
-        return self._last_obs, 0.0, False, False, info
+        return deepcopy(self._last_obs), 0.0, False, False, info
