@@ -64,6 +64,28 @@ class _CustomLeaf:
         )
 
 
+def _open_parent_tcp_store(*, timeout_s: float = 30.0) -> tuple[int, Any]:
+    """Bind a parent-owned master TCPStore atomically on port 0 for subprocess peers.
+
+    Subprocess peers connect as ``is_master=False, wait_for_workers=False`` so the
+    listening socket stays bound across child startup with zero TOCTOU port race
+    and zero rank-0 startup ordering race.
+    """
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    master = dist.TCPStore(
+        "127.0.0.1",
+        0,
+        None,
+        is_master=True,
+        timeout=timedelta(seconds=timeout_s),
+        wait_for_workers=False,
+    )
+    return master.port, master
+
+
 def _make_tcp_stores(
     world_size: int = 2, *, timeout_s: float = 20.0
 ) -> tuple[int, list[Any]]:
@@ -1444,7 +1466,7 @@ def test_async_recv_preserves_caller_cuda_device(tmp_path):
             "        PeerSpec(rank=1, name='r', ip='127.0.0.1', host_id=host_id, accelerator_type=AcceleratorType.NV_GPU),",
             "    ),",
             ")",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=None)",
             "try:",
             "    if rank == 0:",
@@ -1463,9 +1485,7 @@ def test_async_recv_preserves_caller_cuda_device(tmp_path):
         ]
     )
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port, _master_store = _open_parent_tcp_store(timeout_s=30)
 
     procs = [
         subprocess.Popen(
@@ -1481,6 +1501,7 @@ def test_async_recv_preserves_caller_cuda_device(tmp_path):
         out1, err1 = procs[1].communicate(timeout=45)
     finally:
         _cleanup_procs(procs)
+        del _master_store
     assert procs[0].returncode == 0, f"rank 0 failed:\n{err0}"
     assert procs[1].returncode == 0, f"rank 1 failed:\n{err1}"
     assert "ASYNC_RECV_CUDA1_OK" in out1
@@ -1871,7 +1892,7 @@ def test_bidirectional_uncertain_peer_p2p_channel_isolation():
             "    PeerSpec(rank=1, name='peer1', ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, device_uuid=None),",
             ")",
             "spec = ConnectionSpec(name=f'uncertain_bidir_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
-            "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', master_port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
             "try:",
             "    assert conn._check_same_device_with_peer() == 0",
@@ -1913,9 +1934,7 @@ def test_bidirectional_uncertain_peer_p2p_channel_isolation():
     )
 
     for mode in ("both_gpu", "gpu_vs_cpu"):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = int(s.getsockname()[1])
+        port, _master_store = _open_parent_tcp_store(timeout_s=30)
         p0 = subprocess.Popen(
             [sys.executable, "-c", worker_code, "0", str(port), mode],
             stdout=subprocess.PIPE,
@@ -1940,6 +1959,7 @@ def test_bidirectional_uncertain_peer_p2p_channel_isolation():
             assert f"BIDIR_OK_{mode}_1" in out1
         finally:
             _cleanup_procs([p0, p1])
+            del _master_store
 
 
 def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
@@ -1971,7 +1991,7 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=dev_ids, address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'p2p_bcast_{mode}_{master_port}', peers=peers, master_addr='127.0.0.1', master_port=master_port)",
-            "store = dist.TCPStore('127.0.0.1', master_port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', master_port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "local_dev = torch.device('cuda:0') if use_gpu else None",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=local_dev)",
             "try:",
@@ -1998,9 +2018,7 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
     if torch.cuda.is_available():
         modes.extend(["gpu_same", "gpu_uncertain"])
     for mode in modes:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = int(s.getsockname()[1])
+        port, _master_store = _open_parent_tcp_store(timeout_s=30)
         p0 = subprocess.Popen(
             [sys.executable, "-c", worker_code, "0", str(port), mode],
             stdout=subprocess.PIPE,
@@ -2022,6 +2040,7 @@ def test_2rank_concurrent_send_recv_and_broadcast_and_http_delete_fd_reuse():
             assert f"P2P_BCAST_OK_{mode}_1" in out1
         finally:
             _cleanup_procs([p0, p1])
+            del _master_store
 
     # F2 & F7: DELETE /__rlinf_connection__ detaches epoll reader before closing FD so
     # immediately reused FDs wake normally; ws-stream catches client cancel cleanly.
@@ -2199,7 +2218,7 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.NO_ACCEL, node_rank=0, global_accelerator_ids=(), address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'cpu_no_cuda_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=None)",
             "try:",
             "    src_payload = {'t': torch.arange(8, dtype=torch.float32)} if rank == 0 else None",
@@ -2211,9 +2230,7 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
             "    conn.close()",
         ]
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        bcast_port = int(s.getsockname()[1])
+    bcast_port, _master_store = _open_parent_tcp_store(timeout_s=30)
     p0 = subprocess.Popen(
         [sys.executable, "-c", bcast_cpu_code, "0", str(bcast_port)],
         stdout=subprocess.PIPE,
@@ -2235,6 +2252,7 @@ def test_cpu_only_payloads_keep_cuda_uninitialized_and_start_rollback_detaches_r
         assert "BCAST_CPU_NO_CUDA_OK_1" in out1
     finally:
         _cleanup_procs([p0, p1])
+        del _master_store
 
     # F6: HTTPServer.start() rollback detaches epoll readers before closing sockets.
     async def _check_start_rollback_detaches_reader() -> None:
@@ -2436,7 +2454,7 @@ def test_same_gpu_cuda_ipc_preserves_conj_and_neg_views():
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=accel_type, node_rank=0, global_accelerator_ids=(0,), address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'ipc_conj_neg_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
             "base_c = torch.complex(torch.tensor([1.0, 3.0], device='cuda:0'), torch.tensor([2.0, -4.0], device='cuda:0'))",
             "conj_t = base_c.conj()",
@@ -2472,9 +2490,7 @@ def test_same_gpu_cuda_ipc_preserves_conj_and_neg_views():
             "    conn.close()",
         ]
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = int(s.getsockname()[1])
+    port, _master_store = _open_parent_tcp_store(timeout_s=30)
     p0 = subprocess.Popen(
         [sys.executable, "-c", worker_code, "0", str(port)],
         stdout=subprocess.PIPE,
@@ -2496,6 +2512,7 @@ def test_same_gpu_cuda_ipc_preserves_conj_and_neg_views():
         assert "IPC_CONJ_NEG_OK_1" in out1
     finally:
         _cleanup_procs([p0, p1])
+        del _master_store
 
 
 def test_http_concurrent_handshakes_short_timeout_and_cached_accel_model(monkeypatch):
@@ -2970,7 +2987,7 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
             "rank = int(sys.argv[1])",
             "port = int(sys.argv[2])",
             "torch.cuda.set_device(rank)",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "ap = AccelPlane(rank=rank, world_size=2, num_channels=2, group_name=f'm3_{port}_', accel_type=AcceleratorType.NV_GPU, ccl_backend='nccl', store=store, timeout=timedelta(seconds=20), options=ConnectionOptions(accel_max_ctas=16, is_high_priority_stream=True))",
             "try:",
             "    ap.ensure_initialized()",
@@ -2990,9 +3007,7 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
             "    ap.shutdown()",
         ]
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        m3_port = int(s.getsockname()[1])
+    m3_port, _master_store = _open_parent_tcp_store(timeout_s=30)
     p0 = subprocess.Popen(
         [sys.executable, "-c", m3_code, "0", str(m3_port)],
         stdout=subprocess.PIPE,
@@ -3013,6 +3028,7 @@ def test_wave8_no_ccl_cross_stream_sync_nccl_options_and_server_device():
         assert "M3_OK_0" in out0 and "M3_OK_1" in out1
     finally:
         _cleanup_procs([p0, p1])
+        del _master_store
 
     # M5: Standalone HTTPServer(device=None) honors torch.cuda.set_device(1) and leaves cuda:0 untouched.
     m5_srv = "\n".join(
@@ -3917,7 +3933,7 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), accelerator_type=AcceleratorType.INTEL_GPU, device_uuid='shared-dev', address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'non_ipc_same_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=20))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=20), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=torch.device('cuda:0'))",
             "try:",
             "    assert conn._check_same_device_with_peer() == 1",
@@ -3943,9 +3959,7 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
             "    conn.close()",
         ]
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = int(s.getsockname()[1])
+    port, _master_store = _open_parent_tcp_store(timeout_s=30)
     p0 = subprocess.Popen(
         [sys.executable, "-c", worker_code, "0", str(port)],
         stdout=subprocess.PIPE,
@@ -3970,6 +3984,7 @@ def test_same_device_cpu_shm_fallback_for_non_ipc_accelerators(monkeypatch):
         assert "NON_IPC_SHM_OK_1" in out1
     finally:
         _cleanup_procs([p0, p1])
+        del _master_store
 
 
 def test_codec_decode_unaligned_uint8_tensor_ctypes_fallback_no_uaf(monkeypatch):
@@ -4887,7 +4902,7 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "    PeerSpec(rank=1, name=addr1.get_name(), ip='127.0.0.1', host_id=host_id, pid=other_pid if rank == 0 else os.getpid(), node_rank=0, global_accelerator_ids=(0,), accelerator_type=accel_type, device_uuid='shared-dev-0', address=addr1),",
             ")",
             "spec = ConnectionSpec(name=f'coal_{mode}_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
-            "store = dist.TCPStore('127.0.0.1', port, 2, is_master=(rank == 0), timeout=timedelta(seconds=30))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=30), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, require_contiguous=False, local_device=torch.device('cuda:0'))",
             "try:",
             "    g = torch.Generator(device='cuda:0').manual_seed(2026)",
@@ -4926,9 +4941,7 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
     )
 
     for mode in ("non_ipc", "cuda_ipc"):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            port = int(s.getsockname()[1])
+        port, _master_store = _open_parent_tcp_store(timeout_s=45)
         procs = [
             subprocess.Popen(
                 [sys.executable, "-c", worker_2rank, mode, str(r), str(port)],
@@ -4947,6 +4960,7 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
                 assert f"COAL_{mode}_OK_{r}" in out
         finally:
             _cleanup_procs(procs)
+            del _master_store
 
     # Subtest B: 3-rank concurrent same-GPU IPC + cross-GPU NCCL coalesced broadcast (requires >=2 GPUs).
     if torch.cuda.device_count() < 2:
@@ -4982,12 +4996,12 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "    sub_peers = tuple(PeerSpec(rank=i, name=peers[r].name, ip=peers[r].ip, host_id=peers[r].host_id, pid=peers[r].pid, node_rank=0, global_accelerator_ids=peers[r].global_accelerator_ids, accelerator_type=AcceleratorType.NV_GPU, device_uuid=peers[r].device_uuid, address=peers[r].address) for i, r in enumerate(sub_ranks))",
             "    use_port = sub_port_ipc if sub_ranks == [0, 1] else sub_port_ccl",
             "    sub_spec = ConnectionSpec(name=name, peers=sub_peers, master_addr='127.0.0.1', master_port=use_port)",
-            "    sub_store = dist.TCPStore('127.0.0.1', use_port, len(sub_ranks), is_master=(sub_rank == 0), timeout=timedelta(seconds=30))",
+            "    sub_store = dist.TCPStore('127.0.0.1', use_port, None, is_master=False, timeout=timedelta(seconds=30), wait_for_workers=False)",
             "    sub_c = Connection(sub_spec, rank=sub_rank, store=sub_store, start_work_queues=start_work_queues, local_device=dev)",
             "    created_subs.append(sub_c)",
             "    return sub_c",
             "spec = ConnectionSpec(name=f'fanout3_{port}', peers=peers, master_addr='127.0.0.1', master_port=port)",
-            "store = dist.TCPStore('127.0.0.1', port, 3, is_master=(rank == 0), timeout=timedelta(seconds=30))",
+            "store = dist.TCPStore('127.0.0.1', port, None, is_master=False, timeout=timedelta(seconds=30), wait_for_workers=False)",
             "conn = Connection(spec, rank=rank, store=store, start_work_queues=True, local_device=dev, sub_connection_factory=sub_factory)",
             "try:",
             "    g = torch.Generator(device=dev).manual_seed(777)",
@@ -5011,11 +5025,9 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             "    conn.close()",
         ]
     )
-    ports = []
-    for _ in range(3):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.bind(("127.0.0.1", 0))
-            ports.append(int(s.getsockname()[1]))
+    store_pairs = [_open_parent_tcp_store(timeout_s=45) for _ in range(3)]
+    ports = [p for p, _ in store_pairs]
+    _master_stores = [st for _, st in store_pairs]
     procs = [
         subprocess.Popen(
             [sys.executable, "-c", worker_3rank, str(r), *(str(p) for p in ports)],
@@ -5034,6 +5046,7 @@ def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
             assert f"FANOUT3_OK_{r}" in out
     finally:
         _cleanup_procs(procs)
+        del _master_stores, store_pairs
 
     # Subtest C: 3-rank non-CCL _broadcast_accel_coalesced(sync_after=False) must
     # report needs_sync=True on receivers (so diff_dev_repr schedules stream sync).
