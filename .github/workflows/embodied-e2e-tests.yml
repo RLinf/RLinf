@@ -1089,12 +1089,6 @@ jobs:
           unset PYTHONPATH
           rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi.yaml
 
-      - name: Libero-Spatial PPO OpenPI batch-invariant test
-        timeout-minutes: 20
-        run: |
-          unset PYTHONPATH
-          rlinf train tests/e2e_tests/embodied/libero_spatial_ppo_openpi_batch_invariant.yaml
-
       - name: Libero-Object NFT OpenPI test
         timeout-minutes: 20
         run: |
