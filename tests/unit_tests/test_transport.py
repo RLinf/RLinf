@@ -4518,6 +4518,23 @@ def test_local_connection_pair_shm_growth_accel_ipc_and_dead_peer_cleanup(tmp_pa
             b.recv(timeout=5.0)
         a._wait_ack(a._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0)
 
+        # Dual-ACK frame (_MODE_SHM + _FLAG_IPC_ACK) failing during SHM attach
+        # still delivers _ACK_SHM followed by _ACK_IPC in sender order.
+        dual_bad_pool = b"rlinf_missing_shm_pool_dual_ack_test"
+        dual_bad_hdr = LocalConnection._HEADER_STRUCT.pack(
+            LocalConnection._MODE_SHM,
+            LocalConnection._FLAG_ACCEL | LocalConnection._FLAG_IPC_ACK,
+            len(dual_bad_pool),
+            64,
+            0,
+        )
+        LocalConnection._send_chunks(a._sock, [dual_bad_hdr, dual_bad_pool])
+        with pytest.raises(FileNotFoundError):
+            b.recv(timeout=5.0)
+        a._wait_ack(a._sock, LocalConnection._ACK_SHM, deadline=time.monotonic() + 2.0)
+        a._wait_ack(a._sock, LocalConnection._ACK_IPC, deadline=time.monotonic() + 2.0)
+        assert b._sock.gettimeout() is None
+
         # BinaryFrameCodec.contains_accelerator_tensor allocates zero cyclic GC objects.
         import gc
 

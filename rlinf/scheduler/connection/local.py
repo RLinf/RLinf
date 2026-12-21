@@ -474,51 +474,54 @@ class LocalConnection:
                 f"{self._MAX_FRAME_BYTES}."
             )
 
-        # Phase 2: materialize an owned contiguous byte buffer from either
-        # POSIX shared memory (followed by framed SHM ACK) or inline socket bytes.
-        pool_name: str | None = None
-        if mode == self._MODE_SHM and pool_name_len > 0:
-            name_buf = bytearray(pool_name_len)
-            self._recv_exact_into(sock, memoryview(name_buf), deadline=deadline)
-            pool_name = name_buf.decode("utf-8")
-
-        with (
-            self._ack_on_exit(sock, self._ACK_SHM_FRAME)
-            if mode == self._MODE_SHM
-            else contextlib.nullcontext()
-        ):
-            dst = self._alloc_recv_buffer(nbytes)
-            if nbytes > 0:
-                mv = (
-                    memoryview(dst).cast("B")
-                    if isinstance(dst, bytearray)
-                    else dst.data.cast("B")
-                )
-                try:
-                    if mode == self._MODE_SHM:
-                        shm_pool = self._get_recv_shm(pool_name)
-                        ref = SHMTensorRef(
-                            pool_name=shm_pool.name,
-                            offset=shm_offset,
-                            nbytes=nbytes,
-                            dtype="u8",
-                            shape=(nbytes,),
-                        )
-                        shm_pool.copy_into(ref, mv)
-                    else:
-                        self._recv_exact_into(sock, mv, deadline=deadline)
-                finally:
-                    mv.release()
-        # Phase 3: decode payload and unpack accelerator tensors. When the
-        # header flags IPC ACK ownership, guard both outer decode and IPC
-        # unpack under _ack_on_exit so any failure still unblocks the sender.
-        if flags == self._FLAG_PLAIN:
-            return mode, self._codec.decode(dst)
+        # Phase 2 & 3: materialize an owned contiguous byte buffer (SHM or
+        # inline) and decode the payload. Nest the SHM ACK scope inside the IPC
+        # ACK scope so a dual-ACK frame (_MODE_SHM with _FLAG_IPC_ACK) always
+        # emits _ACK_SHM before _ACK_IPC on both normal and error exits.
         with (
             self._ack_on_exit(sock, self._ACK_IPC_FRAME)
             if (flags & self._FLAG_IPC_ACK)
             else contextlib.nullcontext()
         ):
+            # Phase 2: copy from POSIX shared memory (followed by framed SHM
+            # ACK) or read inline socket bytes into an owned contiguous buffer.
+            with (
+                self._ack_on_exit(sock, self._ACK_SHM_FRAME)
+                if mode == self._MODE_SHM
+                else contextlib.nullcontext()
+            ):
+                pool_name: str | None = None
+                if mode == self._MODE_SHM and pool_name_len > 0:
+                    name_buf = bytearray(pool_name_len)
+                    self._recv_exact_into(sock, memoryview(name_buf), deadline=deadline)
+                    pool_name = name_buf.decode("utf-8")
+
+                dst = self._alloc_recv_buffer(nbytes)
+                if nbytes > 0:
+                    mv = (
+                        memoryview(dst).cast("B")
+                        if isinstance(dst, bytearray)
+                        else dst.data.cast("B")
+                    )
+                    try:
+                        if mode == self._MODE_SHM:
+                            shm_pool = self._get_recv_shm(pool_name)
+                            ref = SHMTensorRef(
+                                pool_name=shm_pool.name,
+                                offset=shm_offset,
+                                nbytes=nbytes,
+                                dtype="u8",
+                                shape=(nbytes,),
+                            )
+                            shm_pool.copy_into(ref, mv)
+                        else:
+                            self._recv_exact_into(sock, mv, deadline=deadline)
+                    finally:
+                        mv.release()
+
+            # Phase 3: decode payload and unpack accelerator tensors.
+            if flags == self._FLAG_PLAIN:
+                return mode, self._codec.decode(dst)
             payload = self._codec.decode(dst)
             return mode, self._recv_with_accel(payload)
 
