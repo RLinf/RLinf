@@ -22,7 +22,7 @@ from torch.distributed.tensor import DTensor
 from rlinf.scheduler import Worker
 from rlinf.utils.utils import (
     dtype_size,
-    materialize_tensor,
+    materialize_tensors,
     normalize_device,
     normalize_dtype,
     tensors_record_stream,
@@ -94,14 +94,18 @@ def iter_named_tensor_buckets(
         ),
     }
     for bucket_items in bucket_plan:
-        for key, value, transport_dtype in bucket_items:
-            tensor = materialize_tensor(value)
-
-            bucket[key] = tensor.to(
-                device=bucket_device,
-                dtype=transport_dtype,
-                non_blocking=False,
-            )
+        gathered = materialize_tensors(
+            [value for _, value, _ in bucket_items],
+            dtypes=[transport_dtype for _, _, transport_dtype in bucket_items],
+        )
+        for (key, _, transport_dtype), tensor in zip(bucket_items, gathered):
+            if tensor.device != bucket_device or tensor.dtype != transport_dtype:
+                tensor = tensor.to(
+                    device=bucket_device,
+                    dtype=transport_dtype,
+                    non_blocking=False,
+                )
+            bucket[key] = tensor
         yield bucket
         bucket = {}
 

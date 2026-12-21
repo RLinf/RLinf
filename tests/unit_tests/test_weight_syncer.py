@@ -6603,5 +6603,192 @@ class TestSGLang0522Compatibility:
                 SGLangWorker.get_sampling_param_from_config(cfg_bad)
 
 
+def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str):
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Partial, Replicate, Shard, distribute_tensor
+
+    from rlinf.utils.utils import materialize_tensors
+
+    store = dist.FileStore(store_path, world_size)
+    dist.init_process_group("gloo", store=store, rank=rank, world_size=world_size)
+    try:
+        mesh_1d = init_device_mesh("cpu", (world_size,))
+        mesh_no_shard = init_device_mesh("cpu", (world_size, 1))
+
+        torch.manual_seed(42)
+        src_even_d0 = torch.randn(6, 4, dtype=torch.float32)
+        src_uneven_d0 = torch.randn(5, 3, dtype=torch.float32)
+        src_tiny_d0 = torch.randn(2, 5, dtype=torch.float32)  # N < world_size=3
+        src_even_d1 = torch.randn(4, 6, dtype=torch.float32)
+        src_uneven_d1 = torch.randn(2, 5, dtype=torch.float32)
+        src_int_d0 = torch.arange(15, dtype=torch.int64).reshape(5, 3)
+        src_repl = torch.randn(4, 4, dtype=torch.float32)
+        src_no_shard = torch.randn(4, 3, dtype=torch.float32)
+        src_zero = torch.empty(0, 4, dtype=torch.float32)
+        src_plain = torch.randn(3, 3, dtype=torch.float32)
+        src_partial_local = torch.full((3, 3), float(rank + 1), dtype=torch.float32)
+
+        dt_even_d0 = distribute_tensor(src_even_d0, mesh_1d, [Shard(0)])
+        dt_uneven_d0 = distribute_tensor(src_uneven_d0, mesh_1d, [Shard(0)])
+        dt_tiny_d0 = distribute_tensor(src_tiny_d0, mesh_1d, [Shard(0)])
+        dt_even_d1 = distribute_tensor(src_even_d1, mesh_1d, [Shard(1)])
+        dt_uneven_d1 = distribute_tensor(src_uneven_d1, mesh_1d, [Shard(1)])
+        dt_int_d0 = distribute_tensor(src_int_d0, mesh_1d, [Shard(0)])
+        dt_repl = distribute_tensor(src_repl, mesh_1d, [Replicate()])
+        dt_no_shard = distribute_tensor(
+            src_no_shard, mesh_no_shard, [Replicate(), Shard(0)]
+        )
+        dt_zero = distribute_tensor(src_zero, mesh_1d, [Shard(0)])
+        dt_partial = torch.distributed.tensor.DTensor.from_local(
+            src_partial_local, mesh_1d, [Partial()]
+        )
+
+        inputs = [
+            dt_even_d0,
+            dt_uneven_d0,
+            dt_tiny_d0,
+            dt_even_d1,
+            dt_uneven_d1,
+            dt_int_d0,
+            dt_repl,
+            dt_no_shard,
+            dt_zero,
+            src_plain,
+            dt_partial,
+        ]
+        target_dtypes = [torch.float16] * len(inputs)
+
+        # Count coalesced all_gather_into_tensor invocations: all 6 single-dim
+        # Shard tensors on mesh_1d must coalesce into one collective call.
+        orig_all_gather = dist.all_gather_into_tensor
+        gather_calls = 0
+
+        def _counting_all_gather(*args, **kwargs):
+            nonlocal gather_calls
+            gather_calls += 1
+            return orig_all_gather(*args, **kwargs)
+
+        dist.all_gather_into_tensor = _counting_all_gather
+        try:
+            outputs = materialize_tensors(inputs, dtypes=target_dtypes)
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+
+        assert gather_calls == 1, f"Expected 1 coalesced all_gather, got {gather_calls}"
+
+        expected = [
+            src_even_d0.to(torch.float16),
+            src_uneven_d0.to(torch.float16),
+            src_tiny_d0.to(torch.float16),
+            src_even_d1.to(torch.float16),
+            src_uneven_d1.to(torch.float16),
+            src_int_d0,  # non-floating keeps int64
+            src_repl.to(torch.float16),
+            src_no_shard.to(torch.float16),
+            src_zero.to(torch.float16),
+            src_plain.to(torch.float16),
+            torch.full(
+                (3, 3), float(sum(range(1, world_size + 1))), dtype=torch.float16
+            ),
+        ]
+        assert len(outputs) == len(expected)
+        for idx, (got, exp) in enumerate(zip(outputs, expected)):
+            assert got.dtype == exp.dtype, f"Index {idx}: {got.dtype} != {exp.dtype}"
+            assert got.shape == exp.shape, f"Index {idx}: {got.shape} != {exp.shape}"
+            assert torch.equal(got, exp), f"Index {idx}: values differ"
+
+        # Non-sender discard_output=True must still complete collectives and return None entries.
+        discarded = materialize_tensors(
+            inputs, dtypes=target_dtypes, discard_output=True
+        )
+        assert discarded == [None] * len(inputs)
+
+        # Verify divide_model_to_bucket uses global target-dtype bytes without world_size overcounting.
+        from rlinf.hybrid_engines.fsdp.fsdp_model_manager import FSDPModelManager
+
+        mgr = FSDPModelManager.__new__(FSDPModelManager)
+        # 2 tensors x (6*4 elems * 2 bytes fp16 = 48 B) = 96 B -> fits in one 100 B bucket
+        # (old buggy formula counted 6*4*4*3 = 288 B per tensor -> 2 buckets).
+        mgr.bucket_capacity = 100
+        sd = {"w0": dt_even_d0, "w1": dt_even_d0}
+        buckets = mgr.divide_model_to_bucket(sd, dtype=torch.float16)
+        assert len(buckets) == 1, (
+            f"Expected 1 bucket at 100B capacity, got {len(buckets)}"
+        )
+        assert set(buckets[0].keys()) == {"w0", "w1"}
+    finally:
+        dist.destroy_process_group()
+
+
+def test_materialize_tensors_coalesced_dtensor_and_bucket_sizing(tmp_path):
+    """Real 3-rank Gloo DTensor test for coalesced all-gather and bucket byte sizing."""
+    import multiprocessing as mp
+
+    store_path = str(tmp_path / "filestore")
+    ctx = mp.get_context("spawn")
+    world_size = 3
+    procs = [
+        ctx.Process(
+            target=_materialize_tensors_gloo_worker,
+            args=(rank, world_size, store_path),
+        )
+        for rank in range(world_size)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=60)
+        assert proc.exitcode == 0, f"Worker failed with exitcode={proc.exitcode}"
+
+
+def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
+    """Disaggregated non-offload and offload paths must skip redundant clear_memory."""
+    import inspect
+
+    import rlinf.workers.actor.fsdp_actor_worker as fsdp_actor_mod
+
+    clear_calls: list[bool] = []
+    offload_calls: list[int] = []
+    monkeypatch.setattr(
+        fsdp_actor_mod, "clear_memory", lambda sync=True: clear_calls.append(sync)
+    )
+    FSDPActor = fsdp_actor_mod.FSDPActor
+
+    def _make_worker(*, is_disaggregated: bool, enable_offload: bool):
+        worker = FSDPActor.__new__(FSDPActor)
+        worker._cfg = OmegaConf.create({})
+        worker._rollout_group_name = "RolloutGroup"
+        worker.enable_offload = enable_offload
+        worker.is_disaggregated = is_disaggregated
+        worker.is_optimizer_offloaded = True
+        worker.is_weight_offloaded = False
+        worker._weight_dst_rank_in_rollout = [(0, 0)] if is_disaggregated else (0, 0)
+        worker.get_model_state_dict = lambda **kwargs: {"w": torch.zeros(2)}
+        worker.send_hf_weights = lambda *args, **kwargs: None
+        worker.offload_param_and_grad = lambda: offload_calls.append(1)
+        return worker
+
+    # Disaggregated without offload: no clear_memory needed.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=True, enable_offload=False)
+    )
+    assert clear_calls == []
+    assert offload_calls == []
+
+    # Offload enabled: offload_param_and_grad owns cleanup; no duplicate clear_memory.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=False, enable_offload=True)
+    )
+    assert offload_calls == [1]
+    assert clear_calls == []
+
+    # Collocated without offload: still reclaims IPC handles and cached GPU blocks.
+    inspect.unwrap(FSDPActor.sync_model_to_rollout)(
+        _make_worker(is_disaggregated=False, enable_offload=False)
+    )
+    assert clear_calls == [False]
+
+
 if __name__ == "__main__":
     unittest.main()

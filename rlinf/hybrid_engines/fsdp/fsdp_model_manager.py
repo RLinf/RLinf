@@ -64,7 +64,7 @@ from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Worker
 from rlinf.utils.attention import resolve_attn_implementation
 from rlinf.utils.logging import get_logger
-from rlinf.utils.utils import collect_param_names_need_sync
+from rlinf.utils.utils import collect_param_names_need_sync, materialize_tensors
 
 warnings.filterwarnings(
     "ignore",
@@ -145,8 +145,8 @@ class FSDPModelManager:
         self.is_weight_offloaded = False
         self.is_optimizer_offloaded = False
 
-        # Bucket capacity for weight sync (in bytes), default 128MB
-        self.bucket_capacity = cfg.get("sync_bucket_capacity", 128 * 1024 * 1024)
+        # Bucket capacity for weight sync (in bytes), default 512 MiB
+        self.bucket_capacity = cfg.get("sync_bucket_capacity", 512 * 1024 * 1024)
 
         self.param_names_need_sync: list[str] = None
         self.ema: Optional[FSDPEMA] = None
@@ -965,26 +965,28 @@ class FSDPModelManager:
         The first bucket carries its count and an optional policy version.
         """
         has_visual = rename_vlm_keys and any("visual." in name for name in state_dict)
-        buckets = self.divide_model_to_bucket(state_dict, has_visual)
+        buckets = self.divide_model_to_bucket(state_dict, has_visual, dtype=dtype)
         if not buckets:
             raise ValueError("Server weight synchronization requires nonempty state")
         if use_cuda_ipc and cpu_offload:
             raise ValueError("CUDA IPC weight synchronization requires GPU tensors")
         handles = []
         for index, bucket in enumerate(buckets):
+            names = list(bucket.keys())
+            gathered = materialize_tensors(
+                list(bucket.values()),
+                dtypes=[dtype] * len(names) if dtype is not None else None,
+                discard_output=not dst_ranks,
+            )
+            if not dst_ranks:
+                continue
             buffer = {}
-            for name, tensor in bucket.items():
-                if isinstance(tensor, DTensor):
-                    tensor = tensor.full_tensor()
-                if not dst_ranks:
-                    continue
-                if dtype is not None and tensor.is_floating_point():
-                    tensor = tensor.to(dtype)
+            for name, tensor in zip(names, gathered):
+                assert tensor is not None
                 if cpu_offload:
                     tensor = tensor.cpu()
                 buffer[name] = reduce_tensor(tensor) if use_cuda_ipc else tensor
-            if not dst_ranks:
-                continue
+            del gathered
             if index == 0:
                 buffer["bucket_length"] = torch.tensor(
                     [len(buckets)], device="cpu" if cpu_offload else self.device
@@ -1000,7 +1002,12 @@ class FSDPModelManager:
         for handle in handles:
             handle.wait()
 
-    def divide_model_to_bucket(self, state_dict, agent_and_has_visual=False):
+    def divide_model_to_bucket(
+        self,
+        state_dict: dict[str, torch.Tensor | DTensor],
+        agent_and_has_visual: bool = False,
+        dtype: torch.dtype | None = None,
+    ) -> list[dict[str, torch.Tensor | DTensor]]:
         bucket_capacity = self.bucket_capacity
         model_bucket_list = []
         current_capacity = 0
@@ -1015,14 +1022,13 @@ class FSDPModelManager:
                     name = "model." + name[21:]
 
             model_bucket[name] = val
-            if isinstance(val, DTensor):
-                current_capacity += (
-                    val.numel()
-                    * val.element_size()
-                    * torch.distributed.get_world_size()
-                )
-            else:
-                current_capacity += val.numel() * val.element_size()
+            elem_size = (
+                dtype.itemsize
+                if dtype is not None and val.is_floating_point()
+                else val.element_size()
+            )
+            # DTensor.numel() already reports the global element count.
+            current_capacity += val.numel() * elem_size
 
             if current_capacity >= bucket_capacity:
                 model_bucket_list.append(model_bucket)

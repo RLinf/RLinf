@@ -17,9 +17,9 @@ import torch
 from packaging import version
 
 try:
-    from torch.distributed.tensor import DTensor, Replicate
+    from torch.distributed.tensor import DTensor, Replicate, Shard
 except ImportError:
-    from torch.distributed._tensor import DTensor, Replicate  # noqa: F401
+    from torch.distributed._tensor import DTensor, Replicate, Shard  # noqa: F401
 
 
 def to_local_if_dtensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:

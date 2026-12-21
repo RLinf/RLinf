@@ -369,14 +369,19 @@ class Scheduler(_Scheduler):
                 ResumeMemoryOccupationReqInput(tags=["weights"])
             )
 
-    def batch_load_hf_weight(self, state_dict: dict[str, Any]) -> Any:
+    def batch_load_hf_weight(
+        self,
+        state_dict: dict[str, Any],
+        rename: Optional[Callable[[str], str]] = None,
+    ) -> Any:
         assert self.weight_reload == "sync", (
             "only sglang with 'sync' can run 'batch_load_hf_weight'"
         )
         self._resume_weights_if_offloaded()
 
         model = self.tp_worker.worker.model_runner.model
-        rename = self._hf_to_sglang_name(model)
+        if rename is None:
+            rename = self._hf_to_sglang_name(model)
         rollout_sync_mode_collocated = (
             self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
         )
@@ -431,11 +436,12 @@ class Scheduler(_Scheduler):
         # wait for it before overwriting the weights.
         Worker.torch_platform.synchronize()
 
+        rename = self._hf_to_sglang_name(self.tp_worker.worker.model_runner.model)
         receive_hf_weights(
             self._rlinf_worker,
             self._actor_group_name,
             self.actor_weight_rank,
-            self.batch_load_hf_weight,
+            lambda bucket: self.batch_load_hf_weight(bucket, rename=rename),
             on_first_bucket=self._resume_weights_if_offloaded,
         )
         if self._sync_draft_model is not None:
