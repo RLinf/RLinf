@@ -20,7 +20,7 @@ import itertools
 import logging
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -31,7 +31,7 @@ from ..hardware import AcceleratorType, AcceleratorUtil
 from ..trace import emit_scheduler_trace
 from .accel_plane import AccelPlane
 from .codec import BinaryFrameCodec
-from .cpu_plane import CPUTensorGroup, SocketStreamIO
+from .cpu_plane import CPUTensorGroup, SocketStreamIO, _DecoderError
 from .errors import TransportError
 
 if TYPE_CHECKING:
@@ -352,6 +352,29 @@ class Transport:
                 f"Transport {self._group_name} was aborted during send_bytes: {self._abort_reason}"
             )
 
+    def send_bytes_chunks(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview],
+        channel_id: int = 0,
+        *,
+        sync_ack: bool = False,
+    ) -> None:
+        """Send multiple byte chunks as one variable-length frame on ``channel_id``."""
+        self._validate_channel(channel_id)
+        try:
+            self._cpu_plane.send_channels[channel_id].send_bytes_chunks(
+                chunks, dst_rank=self._peer_rank, sync_ack=sync_ack
+            )
+        except Exception as exc:
+            self.abort(reason=f"send_bytes_chunks failed: {exc}")
+            raise TransportError(
+                f"Transport send_bytes_chunks failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during send_bytes_chunks: {self._abort_reason}"
+            )
+
     def recv_bytes(self, channel_id: int = 0) -> bytearray:
         """Receive a variable-length byte frame from the peer on ``channel_id``."""
         self._validate_channel(channel_id)
@@ -367,6 +390,31 @@ class Transport:
         if self._aborted:
             raise TransportError(
                 f"Transport {self._group_name} was aborted during recv_bytes: {self._abort_reason}"
+            )
+        return result
+
+    def recv_bytes_decode(
+        self,
+        decoder: Callable[[memoryview], Any],
+        channel_id: int = 0,
+    ) -> Any:
+        """Receive a byte frame on ``channel_id`` and decode directly from its buffer."""
+        self._validate_channel(channel_id)
+        try:
+            result = self._cpu_plane.recv_channels[channel_id].recv_bytes_decode(
+                src_rank=self._peer_rank,
+                decoder=decoder,
+            )
+        except _DecoderError as exc:
+            raise exc.original from None
+        except Exception as exc:
+            self.abort(reason=f"recv_bytes_decode failed: {exc}")
+            raise TransportError(
+                f"Transport recv_bytes_decode failed on {self._group_name}: {exc}"
+            ) from exc
+        if self._aborted:
+            raise TransportError(
+                f"Transport {self._group_name} was aborted during recv_bytes_decode: {self._abort_reason}"
             )
         return result
 

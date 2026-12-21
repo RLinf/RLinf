@@ -25,6 +25,7 @@ import os
 import sys
 import threading
 import uuid
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing import shared_memory
 from typing import Any, ClassVar, Protocol
@@ -334,6 +335,102 @@ class SHMBufferPool:
             shape=shape_tuple,
         )
 
+    def put_chunks(
+        self,
+        chunks: Sequence[bytes | bytearray | memoryview],
+        *,
+        total_bytes: int,
+        dtype_name: str = "u8",
+    ) -> SHMTensorRef:
+        """Copy multiple byte chunks contiguously into one aligned shared-memory slot.
+
+        Args:
+            chunks: Ordered byte-like buffers whose byte lengths sum to ``total_bytes``.
+            total_bytes: Exact combined byte length of ``chunks``.
+            dtype_name: Wire dtype name for the resulting reference (defaults to ``"u8"``).
+
+        Returns:
+            :class:`SHMTensorRef` describing the stored byte buffer.
+
+        Raises:
+            RuntimeError: If called on an attached non-owner pool or closed pool.
+            ValueError: If ``total_bytes < 0`` or chunk lengths do not sum to ``total_bytes``.
+        """
+        if not self._is_owner:
+            raise RuntimeError(
+                f"Cannot allocate in attached non-owner SHMBufferPool {self._name!r}."
+            )
+        if total_bytes < 0:
+            raise ValueError(f"Expected total_bytes >= 0, got {total_bytes}.")
+        self._require_open()
+        shape_tuple = (total_bytes,)
+        if total_bytes == 0:
+            for chunk in chunks:
+                mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                try:
+                    if len(mv) != 0:
+                        raise ValueError(
+                            "Non-empty chunks provided to SHMBufferPool.put_chunks with total_bytes=0."
+                        )
+                finally:
+                    if owned:
+                        mv.release()
+            return SHMTensorRef(
+                pool_name=self._name,
+                offset=0,
+                nbytes=0,
+                dtype=dtype_name,
+                shape=shape_tuple,
+            )
+        aligned_size = self._align_up(total_bytes)
+        with self._lock:
+            shm = self._require_open()
+            offset = self._alloc(aligned_size)
+            try:
+                pos = offset
+                end_limit = offset + total_bytes
+                for chunk in chunks:
+                    if isinstance(chunk, (bytes, bytearray)):
+                        clen = len(chunk)
+                        if clen == 0:
+                            continue
+                        if pos + clen > end_limit:
+                            raise ValueError(
+                                f"SHMBufferPool.put_chunks chunk bytes exceed total_bytes={total_bytes}."
+                            )
+                        shm.buf[pos : pos + clen] = chunk
+                        pos += clen
+                        continue
+                    mv, owned = BinaryFrameCodec._as_byte_view(chunk)
+                    try:
+                        clen = len(mv)
+                        if clen == 0:
+                            continue
+                        if pos + clen > end_limit:
+                            raise ValueError(
+                                f"SHMBufferPool.put_chunks chunk bytes exceed total_bytes={total_bytes}."
+                            )
+                        shm.buf[pos : pos + clen] = mv
+                        pos += clen
+                    finally:
+                        if owned:
+                            mv.release()
+                if pos != end_limit:
+                    raise ValueError(
+                        f"SHMBufferPool.put_chunks received {pos - offset} bytes, "
+                        f"expected total_bytes={total_bytes}."
+                    )
+            except BaseException:
+                self._free_locked(offset)
+                raise
+        return SHMTensorRef(
+            pool_name=self._name,
+            offset=offset,
+            nbytes=total_bytes,
+            dtype=dtype_name,
+            shape=shape_tuple,
+        )
+
     def put_tensor(self, tensor: torch.Tensor) -> SHMTensorRef:
         """Copy ``tensor`` into an aligned shared-memory slot and return its ref.
 
@@ -408,6 +505,36 @@ class SHMBufferPool:
         with self._lock:
             shm = self._require_open()
             dst[: ref.nbytes] = shm.buf[ref.offset : ref.offset + ref.nbytes]
+
+    def read_with(
+        self,
+        ref: SHMTensorRef,
+        reader: Callable[[memoryview], Any],
+    ) -> Any:
+        """Invoke ``reader`` on a read-only ``memoryview`` over ``ref`` under ``_lock``.
+
+        The temporary view is released before ``_lock`` exits so concurrent
+        :meth:`close` never observes an exported pointer or raises ``BufferError``.
+        """
+        if ref.pool_name != self._name:
+            raise ValueError(
+                f"SHMTensorRef pool {ref.pool_name!r} does not match "
+                f"SHMBufferPool {self._name!r}."
+            )
+        if ref.offset < 0 or ref.nbytes < 0 or ref.offset + ref.nbytes > self._size:
+            raise ValueError(
+                f"SHMTensorRef slice [{ref.offset}:{ref.offset + ref.nbytes}] "
+                f"out of bounds for pool size {self._size}."
+            )
+        if ref.nbytes == 0:
+            return reader(memoryview(b""))
+        with self._lock:
+            shm = self._require_open()
+            view = shm.buf[ref.offset : ref.offset + ref.nbytes].toreadonly()
+            try:
+                return reader(view)
+            finally:
+                view.release()
 
     def release(self, ref: SHMTensorRef) -> None:
         """Release a previously allocated slot back to the pool and coalesce.
