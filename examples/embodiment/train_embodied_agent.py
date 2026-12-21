@@ -23,7 +23,7 @@ from rlinf.config import validate_cfg
 from rlinf.runners.embodied_runner import EmbodiedRunner
 from rlinf.scheduler import Cluster
 from rlinf.utils.placement import EmbodiedComponentPlacement
-from rlinf.workers.actor.utils import get_actor_worker
+from rlinf.workers.actor import get_actor_worker
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.reward import EmbodiedAPIRewardWorker, EmbodiedRewardWorker
 from rlinf.workers.rollout.utils import (

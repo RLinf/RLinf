@@ -5174,6 +5174,7 @@ def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
 
 
 def test_get_actor_worker_dispatch_and_validation():
+    from rlinf.workers.actor import get_actor_worker as reexported_get_actor_worker
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
     from rlinf.workers.actor.fsdp_actor_worker import FSDPActor
     from rlinf.workers.actor.fsdp_actor_worker_pipeline import (
@@ -5195,6 +5196,8 @@ def test_get_actor_worker_dispatch_and_validation():
         EmbodiedSuperMimicFSDPPolicy,
     )
     from rlinf.workers.actor.utils import get_actor_worker
+
+    assert reexported_get_actor_worker is get_actor_worker
 
     # Non-embodied synchronous FSDP tasks.
     for task_type in (None, "reasoning", "coding_online_rl"):

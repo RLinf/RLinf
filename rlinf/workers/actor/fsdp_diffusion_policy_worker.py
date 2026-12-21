@@ -26,6 +26,21 @@ from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
+_CONDITION_INPUT_EXCLUDED_KEYS = frozenset(
+    {
+        "chains",
+        "denoise_inds",
+        "action",
+        "model_action",
+        "nft_x0",
+        "nft_xcur",
+        "nft_v",
+        "nft_xnext",
+        "nft_step_index",
+        "nft_noise_level",
+    }
+)
+
 
 def index_nested_batch(value: Any, indices: torch.Tensor | slice) -> Any:
     """Select leading batch rows from a nested dict of tensors."""
@@ -60,14 +75,32 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         if self.is_optimizer_offloaded:
             self.load_optimizer(self.device)
 
+    def _filter_condition_inputs(
+        self,
+        forward_inputs: dict[str, Any],
+        indices: torch.Tensor | slice | None = None,
+    ) -> dict[str, Any]:
+        """Strip rollout and diffusion bookkeeping keys, keeping model condition inputs.
+
+        Preserves model-specific condition tensors such as Cosmos3's
+        ``nft_joint_x0`` and ``nft_joint_noise``. Subclasses may override this
+        method to narrow condition inputs further.
+        """
+        inputs = {
+            key: value
+            for key, value in forward_inputs.items()
+            if not key.startswith("art_") and key not in _CONDITION_INPUT_EXCLUDED_KEYS
+        }
+        return inputs if indices is None else index_nested_batch(inputs, indices)
+
     def _velocity_call_kwargs(
         self,
         forward_inputs: dict[str, Any],
         x_t: torch.Tensor,
         timesteps: torch.Tensor,
         *,
-        executed_only: bool = False,
         env_name: str | None = None,
+        **velocity_kwargs: Any,
     ) -> dict[str, Any]:
         call_kwargs: dict[str, Any] = {
             "forward_type": ForwardType.VELOCITY,
@@ -75,10 +108,9 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
             "velocity_inputs": {"x_t": x_t, "timesteps": timesteps},
             "compute_values": False,
         }
-        if executed_only:
-            call_kwargs["executed_only"] = True
         if env_name is not None:
             call_kwargs["env_name"] = env_name
+        call_kwargs.update(velocity_kwargs)
         return call_kwargs
 
     def forward_velocity(
@@ -87,16 +119,16 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         x_t: torch.Tensor,
         timesteps: torch.Tensor,
         *,
-        executed_only: bool = False,
         env_name: str | None = None,
+        **velocity_kwargs: Any,
     ) -> torch.Tensor:
         """Predict differentiable actor velocities at ``(x_t, timesteps)``."""
         call_kwargs = self._velocity_call_kwargs(
             forward_inputs,
             x_t,
             timesteps,
-            executed_only=executed_only,
             env_name=env_name,
+            **velocity_kwargs,
         )
         with self.amp_context:
             output = self.model(**call_kwargs)
@@ -110,8 +142,8 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         timesteps: torch.Tensor,
         *,
         reference_state_dict: dict[str, Any] | None = None,
-        executed_only: bool = False,
         env_name: str | None = None,
+        **velocity_kwargs: Any,
     ) -> torch.Tensor:
         """Evaluate frozen velocities in eval mode under ``self.amp_context``.
 
@@ -121,7 +153,13 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         restores model training mode and weight residency on exit.
 
         Supports both single-step inputs (``timesteps`` of shape ``[N]``) and
-        multi-timestep trajectories (``timesteps`` of shape ``[N, T]``).
+        multi-timestep trajectories (``timesteps`` of shape ``[N, T]``). Model-
+        specific options (such as OpenPI's ``executed_only`` or
+        ``compute_values``) pass through via ``**velocity_kwargs``.
+
+        When ``reference_state_dict`` is ``None`` under FSDP, every rank must
+        execute the same number of micro-batches and timesteps to keep FSDP
+        collectives aligned.
         """
         micro_bs = int(self.cfg.actor.micro_batch_size)
         row_count = states.shape[0]
@@ -129,6 +167,7 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
         use_reference = reference_state_dict is not None
         training_was_on_device = False
         was_training = self.model.training
+        filtered_inputs = self._filter_condition_inputs(condition_inputs)
 
         try:
             if use_reference:
@@ -166,7 +205,7 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
             for start in range(0, row_count, micro_bs):
                 rows = slice(start, min(start + micro_bs, row_count))
                 fi_slice = put_tensor_device(
-                    index_nested_batch(condition_inputs, rows), self.device
+                    index_nested_batch(filtered_inputs, rows), self.device
                 )
                 step_chunks: list[torch.Tensor] = []
                 for timestep_index in range(timestep_count):
@@ -174,8 +213,8 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
                         fi_slice,
                         states_seq[rows, timestep_index].to(self.device),
                         timesteps_seq[rows, timestep_index].to(self.device),
-                        executed_only=executed_only,
                         env_name=env_name,
+                        **velocity_kwargs,
                     )
                     with self.amp_context:
                         out = active_model(**call_kwargs)

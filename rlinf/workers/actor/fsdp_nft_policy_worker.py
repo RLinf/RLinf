@@ -215,8 +215,15 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         self._cached_ref_model = None
         if self._rollout_ema is None:
             return
-        src = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
-        self._rollout_ema.initialize(src, self.param_names_need_sync)
+        was_offloaded = self.is_weight_offloaded
+        if was_offloaded:
+            self.load_param_and_grad(self.device)
+        try:
+            src = self.get_model_state_dict(cpu_offload=False, full_state_dict=True)
+            self._rollout_ema.initialize(src, self.param_names_need_sync)
+        finally:
+            if was_offloaded:
+                self.offload_param_and_grad()
 
     def offload_param_and_grad(self, offload_grad: bool = False) -> None:
         """Offload FSDP parameters and any replicated rollout EMA cache to CPU."""
@@ -372,7 +379,7 @@ class EmbodiedNFTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
                         num_steps=num_steps,
                     )
                     v_theta = self.forward_velocity(
-                        forward_inputs,
+                        self._filter_condition_inputs(forward_inputs),
                         x_t,
                         timesteps,
                         executed_only=True,

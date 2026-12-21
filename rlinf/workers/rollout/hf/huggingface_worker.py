@@ -702,9 +702,18 @@ class MultiStepRolloutWorker(Worker):
                 )
                 expert_label_flag = True
             else:
+                model_rollout_kwargs = self.hf_model.rollout_policy_kwargs(
+                    mode=mode,
+                    policy_version=self.version,
+                )
+                predict_kwargs = (
+                    {**model_rollout_kwargs, **kwargs}
+                    if model_rollout_kwargs
+                    else kwargs
+                )
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
-                    **kwargs,
+                    **predict_kwargs,
                 )
 
             # Decide re-label or not

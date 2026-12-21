@@ -432,8 +432,10 @@ class _TinyDiffusionVelocityPolicy(torch.nn.Module):
         self.calls.append(
             {
                 "training": self.training,
+                "compute_values": compute_values,
                 "executed_only": executed_only,
                 "env_name": env_name,
+                "forward_input_keys": set(forward_inputs),
             }
         )
         x_t = velocity_inputs["x_t"]
@@ -608,17 +610,38 @@ def test_replay_velocities_multi_step_executed_only_reference_amp_and_rollback(
     actor.load_param_and_grad = _load
     actor.model_provider_func = lambda: _TinyDiffusionVelocityPolicy(scale=0.0)
 
-    cond = {"cond": torch.tensor([[0.5, 1.0, 1.5, 2.0]]).expand(3, -1).clone()}
+    cond = {
+        "cond": torch.tensor([[0.5, 1.0, 1.5, 2.0]]).expand(3, -1).clone(),
+        "nft_joint_x0": torch.zeros(3, 4),
+        "nft_joint_noise": torch.ones(3, 4),
+        "nft_x0": torch.zeros(3, 4, 3),
+        "nft_xcur": torch.zeros(3, 4, 3),
+        "nft_v": torch.zeros(3, 4, 3),
+        "nft_step_index": torch.zeros(3, dtype=torch.long),
+        "chains": torch.zeros(3, 2, 4, 3),
+        "action": torch.zeros(3, 2, 3),
+        "art_anchor": torch.zeros(3, 4, 3),
+    }
     states_multi = torch.arange(3 * 2 * 4 * 3, dtype=torch.float32).reshape(3, 2, 4, 3)
     timesteps_multi = torch.tensor([[0.8, 0.4], [0.6, 0.2], [0.9, 0.1]])
 
     online = actor.replay_velocities(
-        cond, states_multi, timesteps_multi, executed_only=True, env_name="env_a"
+        cond,
+        states_multi,
+        timesteps_multi,
+        executed_only=True,
+        compute_values=True,
+        env_name="env_a",
     )
     assert online.shape == (3, 2, 2, 3)
     assert actor.model.training is True
     assert all(not call["training"] for call in actor.model.calls)
     assert all(call["env_name"] == "env_a" for call in actor.model.calls)
+    assert all(call["compute_values"] is True for call in actor.model.calls)
+    assert all(
+        call["forward_input_keys"] == {"cond", "nft_joint_x0", "nft_joint_noise"}
+        for call in actor.model.calls
+    )
     assert amp_ctx.entries == 4
 
     # Reference replay uses eval() + amp_context and matches online replay for same weights.
@@ -774,3 +797,55 @@ def test_nft_worker_run_training_updates_ema_and_clears_rollout_batches(monkeypa
     )
     assert actor.rollout_batch is None
     assert actor.rollout_batches == []
+
+
+def test_init_rollout_ema_handles_offloaded_weights_and_rollback(monkeypatch):
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+    from rlinf.workers.actor.fsdp_nft_policy_worker import (
+        EmbodiedNFTFSDPPolicy,
+        _RolloutEMA,
+    )
+
+    events: list[str] = []
+
+    def _base_load(self, device_id, load_grad: bool = False) -> None:
+        self.is_weight_offloaded = False
+        events.append("load")
+
+    def _base_offload(self, offload_grad: bool = False) -> None:
+        self.is_weight_offloaded = True
+        events.append("offload")
+
+    monkeypatch.setattr(EmbodiedFSDPActor, "load_param_and_grad", _base_load)
+    monkeypatch.setattr(EmbodiedFSDPActor, "offload_param_and_grad", _base_offload)
+
+    actor = object.__new__(EmbodiedNFTFSDPPolicy)
+    actor.device = torch.device("cpu")
+    actor.is_weight_offloaded = True
+    actor.param_names_need_sync = ["w"]
+    actor._rollout_ema = _RolloutEMA(0.5, use_fp32=False)
+
+    def _get_state_dict(cpu_offload: bool, full_state_dict: bool):
+        assert not actor.is_weight_offloaded
+        events.append("get_state_dict")
+        return {"w": torch.tensor([1.0, 2.0])}
+
+    actor.get_model_state_dict = _get_state_dict
+
+    actor._init_rollout_ema()
+    assert events == ["load", "get_state_dict", "offload"]
+    assert actor.is_weight_offloaded is True
+    assert actor._rollout_ema.state_dict["w"].device.type == "cpu"
+
+    # Exception during state dict gather still restores offloaded state.
+    events.clear()
+
+    def _failing_state_dict(cpu_offload: bool, full_state_dict: bool):
+        assert not actor.is_weight_offloaded
+        raise RuntimeError("gather failed")
+
+    actor.get_model_state_dict = _failing_state_dict
+    with pytest.raises(RuntimeError, match="gather failed"):
+        actor._init_rollout_ema()
+    assert events == ["load", "offload"]
+    assert actor.is_weight_offloaded is True

@@ -58,6 +58,7 @@ class BasePolicy(ABC):
         - velocity_forward
         - prepare_for_inference
         - prepare_reference_model
+        - rollout_policy_kwargs
 
     Per-env I/O for heterogeneous runs:
         Models that configure per-env I/O under ``model.envs.<name>`` register a
@@ -140,6 +141,16 @@ class BasePolicy(ABC):
 
     def prepare_reference_model(self) -> None:
         """Release inference-only state on a cached frozen reference model."""
+
+    def rollout_policy_kwargs(
+        self,
+        *,
+        mode: str,
+        policy_version: int,
+    ) -> dict[str, Any]:
+        """Return model-owned kwargs for ``predict_action_batch`` during rollout."""
+        del mode, policy_version
+        return {}
 
     @abstractmethod
     def default_forward(self, **kwargs): ...

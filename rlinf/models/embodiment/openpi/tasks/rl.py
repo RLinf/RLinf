@@ -177,20 +177,34 @@ class Pi0RL(EnvIO, Pi0, BasePolicy):
                 return self.build_prefix_cache(observation)
         return self.build_prefix_cache(observation)
 
-    def _default_art_anchor_noise(self) -> torch.Tensor | None:
-        """Build and cache the shared per-step ODE anchor noise for ART training."""
+    def sample_art_anchor_noise(self, policy_version: int) -> torch.Tensor | None:
+        """Build and cache the shared per-version ODE anchor noise for ART training."""
         if self.rl_cfg.rl_mode != "art" or self.rl_cfg.seed is None:
             return None
-        step = int(self.global_step)
-        if self._art_anchor_cache is None or self._art_anchor_cache[0] != step:
-            anchor_seed = int(self.rl_cfg.seed) * 1_000_003 + step
+        version = int(policy_version)
+        if self._art_anchor_cache is None or self._art_anchor_cache[0] != version:
+            anchor_seed = int(self.rl_cfg.seed) * 1_000_003 + version
             noise = torch.randn(
                 self.action_horizon,
                 self.model_action_dim,
                 generator=torch.Generator().manual_seed(anchor_seed),
             )
-            self._art_anchor_cache = (step, noise)
+            self._art_anchor_cache = (version, noise)
         return self._art_anchor_cache[1]
+
+    def rollout_policy_kwargs(
+        self,
+        *,
+        mode: str,
+        policy_version: int,
+    ) -> dict[str, Any]:
+        """Attach shared per-version ART anchor noise during rollout training."""
+        if mode != "train":
+            return {}
+        anchor_noise = self.sample_art_anchor_noise(policy_version)
+        if anchor_noise is None:
+            return {}
+        return {"art_anchor_noise": anchor_noise}
 
     @torch.no_grad()
     def predict_action_batch(
@@ -221,8 +235,6 @@ class Pi0RL(EnvIO, Pi0, BasePolicy):
             return self._predict_eval(
                 observation, noise=noise, rng=rng, env_name=env_name
             )
-        if art_anchor_noise is None:
-            art_anchor_noise = self._default_art_anchor_noise()
         actions, result = self._predict_train(
             observation,
             noise=noise,

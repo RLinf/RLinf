@@ -27,7 +27,7 @@ from rlinf.scheduler import Cluster, NodePlacementStrategy
 from rlinf.scheduler.dynamic_scheduler.scheduler_worker import SchedulerWorker
 from rlinf.utils.placement import ModelParallelComponentPlacement, PlacementMode
 from rlinf.utils.utils import output_redirector
-from rlinf.workers.actor.utils import get_actor_worker
+from rlinf.workers.actor import get_actor_worker
 from rlinf.workers.critic import get_critic_worker
 from rlinf.workers.inference.utils import get_inference_backend_worker
 from rlinf.workers.reward.reward_worker import RewardWorker

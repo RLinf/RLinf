@@ -49,10 +49,6 @@ from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
     index_nested_batch,
 )
 
-_ROLLOUT_BOOKKEEPING_KEYS = frozenset(
-    {"chains", "denoise_inds", "action", "model_action"}
-)
-
 
 def _art_mask_count_metrics(counts: torch.Tensor, prefix: str) -> dict[str, float]:
     """Reduce ratios after pooling active, masked, and outward item counts."""
@@ -232,7 +228,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
             for idx, micro_batch in enumerate(micro_batches):
                 forward_inputs = micro_batch["forward_inputs"]
                 model_inputs = put_tensor_device(
-                    self._model_forward_inputs(forward_inputs), self.device
+                    self._filter_condition_inputs(forward_inputs), self.device
                 )
                 guidance_direction = forward_inputs["art_guidance_direction"].to(
                     self.device
@@ -340,7 +336,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         """Replay frozen pre-update velocities on the actor so numerics match."""
         forward_inputs = self.rollout_batch["forward_inputs"]
         forward_inputs["art_old_velocity"] = self.replay_velocities(
-            self._model_forward_inputs(forward_inputs),
+            forward_inputs,
             forward_inputs["art_states"],
             forward_inputs["art_sigmas"],
         )
@@ -571,16 +567,3 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
     @staticmethod
     def _index_nested(value: Any, indices: torch.Tensor | slice) -> Any:
         return index_nested_batch(value, indices)
-
-    @staticmethod
-    def _model_forward_inputs(
-        forward_inputs: dict[str, Any],
-        indices: torch.Tensor | slice | None = None,
-    ) -> dict[str, Any]:
-        """Strip ART and rollout bookkeeping tensors, keeping model condition inputs."""
-        inputs = {
-            key: value
-            for key, value in forward_inputs.items()
-            if not key.startswith("art_") and key not in _ROLLOUT_BOOKKEEPING_KEYS
-        }
-        return inputs if indices is None else index_nested_batch(inputs, indices)

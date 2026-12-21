@@ -353,7 +353,7 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     assert selected.shape == (rows, 2)
     for window in windows:
         batch = worker._index_nested(worker.rollout_batch, window)
-        replay = worker._model_forward_inputs(batch["forward_inputs"])
+        replay = worker._filter_condition_inputs(batch["forward_inputs"])
         # Flattened rows are decision-major, so the episode is the row modulo 4.
         assert replay["observation/state"][:, 0].tolist() == (window % 4).tolist()
         assert not any(key.startswith("art_") for key in replay)
@@ -1224,6 +1224,7 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged(
         "task_descriptions": ["pick", "pick"],
     }
 
+    worker.version = 2
     worker.set_global_step(2)
     assert model.global_step == 2
     torch.manual_seed(11)
@@ -1246,8 +1247,22 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged(
         policy_inputs["art_cluster_features"],
     )
 
+    # Advancing global_step without a weight sync (weight_sync_interval > 1)
+    # keeps the same per-version anchor.
     worker.set_global_step(3)
     assert model.global_step == 3
+    torch.manual_seed(13)
+    _, train_same_version = worker._predict_rollout_actions(
+        PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
+        mode="train",
+    )
+    torch.testing.assert_close(
+        train_a["forward_inputs"]["art_anchor"],
+        train_same_version["forward_inputs"]["art_anchor"],
+    )
+
+    # Updating the synced policy version draws a fresh shared anchor.
+    worker.version = 3
     torch.manual_seed(11)
     _, train_next = worker._predict_rollout_actions(
         PolicyInput(obs={**base_obs, "policy_inputs": policy_inputs}),
@@ -1257,6 +1272,12 @@ def test_art_rollout_shares_reference_and_keeps_eval_unchanged(
         train_a["forward_inputs"]["art_anchor"],
         train_next["forward_inputs"]["art_anchor"],
     )
+
+    # Direct predict_action_batch without art_anchor_noise does not run an
+    # implicit anchor ODE.
+    torch.manual_seed(11)
+    _, direct_train = model.predict_action_batch(base_obs, mode="train")
+    assert "art_anchor" not in direct_train["forward_inputs"]
 
     torch.manual_seed(21)
     eval_actions, eval_result = worker._predict_rollout_actions(
