@@ -42,7 +42,7 @@ def test_libero_camera_orientation(extract_image, is_libero_mem):
 
 @pytest.fixture(params=[torch.uint8, torch.float32])
 def libero_history_env(request):
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     env = LiberoEnv.__new__(LiberoEnv)
@@ -218,7 +218,7 @@ def test_libero_import_limits_fallbacks(monkeypatch, variant, packages):
 
 @pytest.fixture(scope="module")
 def libero_reset_env(tmp_path_factory):
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     # Only replace the external simulator and asset package. Physical modules
     # let spawned workers import the same fake; RLinf's vector path stays real.
     root = tmp_path_factory.mktemp("libero_vendor")
@@ -242,7 +242,7 @@ def libero_reset_env(tmp_path_factory):
     )
     (package / "envs.py").write_text(
         """
-import gym
+import gymnasium as gym
 import numpy as np
 
 class OffScreenRenderEnv(gym.Env):
@@ -403,7 +403,7 @@ def test_art_cluster_features_measure_full_eef_and_object_rotations():
 
 
 def test_art_cluster_observations_carry_policy_owned_inputs():
-    pytest.importorskip("gym")
+    pytest.importorskip("gymnasium")
     from rlinf.envs.sim.libero.art_state import ART_PHASES
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
@@ -440,7 +440,7 @@ def test_art_cluster_observations_carry_policy_owned_inputs():
 def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     monkeypatch, num_trials
 ):
-    gym = pytest.importorskip("gym")
+    gym = pytest.importorskip("gymnasium")
     from rlinf.envs import BatchVectorEnv
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
