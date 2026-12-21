@@ -7171,3 +7171,140 @@ def test_codec_and_connection_release_buffer_exports_without_cycles_or_async_rac
         assert tr1._aborted is False
     finally:
         tr1.close()
+
+
+def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
+    """Connection.try_send_inline uses select.poll() for FDs >= FD_SETSIZE and clears cache on close."""
+    import select as _select
+    import socket as _socket
+    import threading as _threading
+    from datetime import timedelta as _timedelta
+    from types import SimpleNamespace
+
+    import torch.distributed as _dist
+
+    from rlinf.scheduler.connection.connection import Connection
+    from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+    from rlinf.scheduler.hardware import AcceleratorType
+    from rlinf.scheduler.transport import SocketStreamIO
+
+    # 1. Real 2-rank Connection inline send/recv round-trip via select.poll() + cache cleanup.
+    with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    host_id = SocketStreamIO.get_host_id()
+    spec = ConnectionSpec(
+        name=f"test_inline_poll_{port}",
+        master_addr="127.0.0.1",
+        master_port=port,
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="r0",
+                ip="127.0.0.1",
+                host_id=host_id,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+            PeerSpec(
+                rank=1,
+                name="r1",
+                ip="127.0.0.1",
+                host_id=host_id,
+                accelerator_type=AcceleratorType.NO_ACCEL,
+            ),
+        ),
+    )
+    st0 = _dist.TCPStore(
+        "127.0.0.1",
+        port,
+        2,
+        is_master=True,
+        timeout=_timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    st1 = _dist.TCPStore(
+        "127.0.0.1",
+        port,
+        2,
+        is_master=False,
+        timeout=_timedelta(seconds=10),
+        wait_for_workers=False,
+    )
+    conns: list[Connection | None] = [None, None]
+    t0 = _threading.Thread(
+        target=lambda: conns.__setitem__(
+            0, Connection(spec, rank=0, store=st0, start_work_queues=False)
+        )
+    )
+    t1 = _threading.Thread(
+        target=lambda: conns.__setitem__(
+            1, Connection(spec, rank=1, store=st1, start_work_queues=False)
+        )
+    )
+    t0.start()
+    t1.start()
+    t0.join(timeout=15)
+    t1.join(timeout=15)
+    c0, c1 = conns
+    assert c0 is not None and c1 is not None
+    try:
+        assert c0.try_send_inline({"ping": 42}) is True
+        assert c1.recv(async_op=False) == {"ping": 42}
+        if hasattr(_select, "poll"):
+            assert len(c0._inline_pollers) == 1
+    finally:
+        c0.close()
+        c1.close()
+    assert c0._inline_pollers == {}
+
+    # 2. High-FD (>= 1024) avoids select.select() FD_SETSIZE failure and evicts error masks.
+    conn = Connection(spec=None, rank=0, start_work_queues=False)
+    sent: list[bytes] = []
+    poll_events = [(2048, _select.POLLOUT)]
+
+    class _FakePoller:
+        def __init__(self) -> None:
+            self.registered: list[tuple[int, int]] = []
+
+        def register(self, fd: int, mask: int) -> None:
+            self.registered.append((fd, mask))
+
+        def poll(self, timeout: int) -> list[tuple[int, int]]:
+            assert timeout == 0
+            return list(poll_events)
+
+    created_pollers: list[_FakePoller] = []
+
+    def _make_poller() -> _FakePoller:
+        p = _FakePoller()
+        created_pollers.append(p)
+        return p
+
+    conn._transport = SimpleNamespace(  # type: ignore[assignment]
+        get_ready_send_socket=lambda _ch: SimpleNamespace(fileno=lambda: 2048),
+        send_bytes_chunks=lambda chunks, **_kw: sent.append(b"".join(chunks)),
+    )
+    monkeypatch.setattr(_select, "poll", _make_poller, raising=False)
+    monkeypatch.setattr(
+        _select,
+        "select",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            ValueError("filedescriptor out of range in select()")
+        ),
+    )
+    assert conn.try_send_inline({"ok": True}) is True
+    assert len(sent) == 1
+    assert len(created_pollers) == 1
+    assert created_pollers[0].registered == [(2048, _select.POLLOUT)]
+
+    # Cached poller is reused on next call, then evicted on POLLNVAL.
+    assert conn.try_send_inline({"ok": 2}) is True
+    assert len(created_pollers) == 1
+    poll_events[:] = [(2048, _select.POLLNVAL)]
+    assert conn.try_send_inline({"ok": 3}) is False
+    assert 2048 not in conn._inline_pollers
+
+    # Fallback returns False gracefully when select.poll is unavailable and select raises ValueError.
+    monkeypatch.delattr(_select, "poll", raising=False)
+    assert conn.try_send_inline({"ok": 4}) is False
+    conn.close()

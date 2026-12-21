@@ -524,6 +524,7 @@ class Connection:
 
         self._send_comm_id_iter = itertools.count()
         self._next_send_comm_id: int = 0
+        self._inline_pollers: dict[int, Any] = {}
         self._recv_comm_id_iter = itertools.count()
         self._next_recv_comm_id: int = 0
         self._broadcast_comm_id_iter = itertools.count()
@@ -1795,6 +1796,7 @@ class Connection:
 
                 # Shut down remaining transport strictly outside self._lock so
                 # concurrent abort_for_dead_peer() can never deadlock behind it.
+                self._inline_pollers.clear()
                 if remaining_transport is not None:
                     try:
                         remaining_transport.shutdown(peer_dead=peer_dead)
@@ -2504,6 +2506,32 @@ class Connection:
                 self._wire_codec._release_chunks(presplit[0], presplit[3])
         return None
 
+    def _is_send_socket_writable(self, sock: socket.socket) -> bool:
+        """Return whether ``sock`` is immediately writable without hitting FD_SETSIZE."""
+        try:
+            fd = sock.fileno()
+            if fd < 0:
+                return False
+            if hasattr(select, "poll"):
+                poller = self._inline_pollers.get(fd)
+                if poller is None:
+                    if len(self._inline_pollers) >= Connection.POOL_SIZE:
+                        self._inline_pollers.clear()
+                    poller = select.poll()
+                    poller.register(fd, select.POLLOUT)
+                    self._inline_pollers[fd] = poller
+                events = poller.poll(0)
+                if not events:
+                    return False
+                mask = events[0][1]
+                if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    self._inline_pollers.pop(fd, None)
+                    return False
+                return bool(mask & select.POLLOUT)
+            return bool(select.select([], [sock], [], 0.0)[1])
+        except (OSError, ValueError):
+            return False
+
     def try_send_inline(self, obj: Any, *, max_bytes: int = 32768) -> bool:
         """Send a small tensor-free payload inline without blocking when the socket is ready.
 
@@ -2531,12 +2559,7 @@ class Connection:
                 return False
             channel_id = self._next_send_comm_id % Connection.POOL_SIZE
             sock = self._transport.get_ready_send_socket(channel_id)
-            if sock is None:
-                return False
-            try:
-                if not select.select([], [sock], [], 0.0)[1]:
-                    return False
-            except OSError:
+            if sock is None or not self._is_send_socket_writable(sock):
                 return False
             send_comm_id = next(self._send_comm_id_iter)
             self._next_send_comm_id = send_comm_id + 1
