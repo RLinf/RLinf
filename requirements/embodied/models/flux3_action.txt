@@ -2,6 +2,7 @@
 # 9dfd562a51a7d6f47be732bbbdd33260ae3fe786. The package is installed with
 # --no-deps so RLinf keeps its platform-specific torch and torchvision builds.
 numpy>=2.0,<2.3
+scipy
 einops==0.8.1
 safetensors>=0.4.3,<1
 transformers==5.16.1

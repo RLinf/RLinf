@@ -1,0 +1,176 @@
+# Flux Action NFT on Ascend NPU: short smoke run with hardware and operator traces.
+# Derivative of libero_spatial_nft_flux3_action_hf.yaml with smaller batches,
+# actor/rollout profiler windows, and per-worker NPU/CPU sampling enabled.
+defaults:
+  - env/libero_spatial@env.train
+  - env/libero_spatial@env.eval
+  - model/flux3_action@actor.model
+  - hybrid_engines/fsdp@actor.fsdp_config
+  - weight_syncer/patch_syncer@weight_syncer
+  - override hydra/job_logging: stdout
+  - _self_
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  node_groups: null
+  component_placement:
+    actor: 0-3
+    env: 0-3
+    rollout: 0-3
+  hardware_stats:
+    enable: true
+    interval: 1.0
+    worker_groups: all
+
+runner:
+  task_type: embodied
+  logger:
+    log_path: ../results
+    project_name: rlinf
+    experiment_name: libero_spatial_grpo_flux3_action_ascend
+    logger_backends: [tensorboard]
+  max_epochs: 1
+  max_steps: -1
+  only_eval: false
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+  ckpt_path: null
+  weight_sync_interval: 1
+  use_training_pipeline: false
+
+algorithm:
+  normalize_advantages: false
+  group_size: 4
+  reward_type: chunk_level
+  logprob_type: chunk_level
+  adv_type: grpo
+  loss_type: embodied_nft
+  loss_agg_func: token-mean
+  update_epoch: 1
+  kl_beta: 0.0
+  entropy_bonus: 0.0
+  reward_coef: 5.0
+  filter_rewards: false
+  rewards_lower_bound: 0.5
+  rewards_upper_bound: 4.5
+  nft_loss_form: mse
+  nft_beta: 1.0
+  adv_clip_max: 0.5
+  nft_weight_mode: adaptive
+  nft_weight_scale: 1.0
+  nft_target_space: x0
+  nft_xcur_source: resample
+  nft_tau: 1.0
+  nft_clip_ratio: 0.1
+  nft_gather_type: action_level
+  nft_energy_reduction: mean
+
+env:
+  group_name: EnvGroup
+  train:
+    rollout_epoch: 1
+    total_num_envs: 16
+    group_size: ${algorithm.group_size}
+    max_episode_steps: 64
+    max_steps_per_rollout_epoch: 64
+    reward_coef: ${algorithm.reward_coef}
+    video_cfg:
+      save_video: false
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 16
+    auto_reset: true
+    ignore_terminations: true
+    use_fixed_reset_state_ids: true
+    use_ordered_reset_state_ids: true
+    specific_reset_id: null
+    max_episode_steps: 128
+    max_steps_per_rollout_epoch: 128
+    group_size: 1
+    is_eval: true
+    video_cfg:
+      save_video: false
+
+rollout:
+  group_name: RolloutGroup
+  rollout_backend: huggingface
+  enable_offload: false
+  pipeline_stage_num: 1
+  model: ${actor.model}
+  collect_prev_infos: true
+  collect_final_values: false
+  use_profiler: true
+  # Step-window mode: capture one whole rollout call at global step 0.
+  profiler:
+    output_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/profiling/rollout
+    activities: ["cpu", "npu"]
+    steps: [0]
+    max_calls: 1
+    profiler_level: Level1
+    aic_metrics: PipeUtilization
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+    with_flops: false
+    with_modules: false
+    export_tensorboard: true
+    export_chrome_trace: true
+
+actor:
+  group_name: ActorGroup
+  training_backend: fsdp
+  model:
+    # Native, unquantized LIBERO SFT package (7-D axis-angle, chunk 32, two cameras).
+    model_path: /path/to/flux3-libero-sft-native
+    checkpoint_format: native
+  micro_batch_size: 1
+  global_batch_size: 16
+  seed: 42
+  enable_offload: false
+  use_profiler: true
+  # Step-window mode: capture one whole run_training call at global step 0.
+  profiler:
+    output_dir: ${runner.logger.log_path}/${runner.logger.experiment_name}/profiling/actor
+    activities: ["cpu", "npu"]
+    steps: [0]
+    max_calls: 1
+    profiler_level: Level1
+    aic_metrics: PipeUtilization
+    record_shapes: false
+    profile_memory: false
+    with_stack: false
+    with_flops: false
+    with_modules: false
+    export_tensorboard: true
+    export_chrome_trace: true
+  optim:
+    use_fp32_master_params: true
+    lr: 1.0e-06
+    adam_beta1: 0.9
+    adam_beta2: 0.99
+    adam_eps: 1.0e-08
+    weight_decay: 0.01
+    clip_grad: 1.0
+  fsdp_config:
+    strategy: fsdp2
+    gradient_checkpointing: true
+    reshard_after_forward: false
+    save_full_model_weights: true
+    mixed_precision:
+      param_dtype: bf16
+      reduce_dtype: fp32
+      buffer_dtype: null
+      cast_forward_inputs: false
+
+reward:
+  use_reward_model: false
+critic:
+  use_critic_model: false

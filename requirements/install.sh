@@ -3692,8 +3692,10 @@ install_flux3_action_deps() {
 }
 
 install_flux3_action_model() {
-    if [ "$PLATFORM" != "nvidia" ]; then
-        echo "Flux3 Action supports platform=nvidia only, got platform=${PLATFORM}." >&2
+    # Upstream falls back to generic PyTorch ops (SDPA, torch neighborhood
+    # attention) on non-CUDA devices, so Ascend runs without NATTEN or flash-attn.
+    if [ "$PLATFORM" != "nvidia" ] && [ "$PLATFORM" != "ascend" ]; then
+        echo "Flux3 Action supports platform=nvidia or platform=ascend, got platform=${PLATFORM}." >&2
         exit 1
     fi
     if [ "$USER_SET_PYTHON" -eq 0 ]; then
