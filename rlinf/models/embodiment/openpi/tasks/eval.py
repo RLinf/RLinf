@@ -51,7 +51,10 @@ class Pi0Eval(OpenPiPrefixMixin, EnvIO, Pi0):
         if rtc_enabled and (eval_batch_size is not None or eval_seed is not None):
             raise ValueError("eval_batch_size/eval_seed require RTC to be disabled")
         if sample_compile and config.attn_implementation != "eager":
-            raise ValueError("sample_compile=True requires attn_implementation='eager'")
+            raise ValueError(
+                "sample_compile=True requires attn_implementation='eager', "
+                f"got {config.attn_implementation!r}"
+            )
         super().__init__(
             config,
             num_steps=num_steps,

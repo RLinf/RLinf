@@ -1694,60 +1694,88 @@ def test_siglip_attention_matches_space_time_reference():
     torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize("mode", ["joint", "prefix", "prefix_valid", "cached_suffix"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "joint",
+        "joint_valid",
+        "joint_masked_prefix",
+        "prefix",
+        "prefix_valid",
+        "masked_prefix",
+        "cached_suffix",
+        "cached_suffix_valid",
+        "cached_suffix_masked",
+    ],
+)
 def test_openpi_flash_attention_preserves_visibility(mode):
     from rlinf.models.embodiment.openpi.modules.flash_attention import (
         prepare_flash_attention,
     )
     from rlinf.models.embodiment.openpi.pi0 import make_attn_mask
 
-    if mode == "prefix_valid":
-        valid = torch.ones(2, 4, dtype=torch.bool)
-        mask = make_attn_mask(valid, torch.zeros(4, dtype=torch.bool))
-        suffix_len = 0
+    if mode in ("prefix_valid", "joint_valid", "cached_suffix_valid"):
+        prefix = torch.ones(2, 4, dtype=torch.bool)
+    elif mode in ("masked_prefix", "joint_masked_prefix", "cached_suffix_masked"):
+        prefix = torch.zeros(2, 4, dtype=torch.bool)
     else:
-        valid = torch.tensor(
-            [[True, False, True, False, True, True], [False] * 4 + [True, True]]
-        )
-        mask = make_attn_mask(valid, torch.tensor([False] * 4 + [True, False]))
-        suffix_len = 2
-        if mode == "prefix":
-            mask, suffix_len = mask[:, :4, :4], 0
-        elif mode == "cached_suffix":
-            mask = mask[:, 4:]
+        prefix = torch.tensor([[True, False, True, False], [False] * 4])
+
+    use_prefix_cache = mode.startswith("cached_suffix")
+    suffix_len = 0 if mode in ("prefix", "prefix_valid", "masked_prefix") else 2
+    valid = (
+        torch.cat([prefix, torch.ones(2, suffix_len, dtype=torch.bool)], dim=1)
+        if suffix_len
+        else prefix
+    )
+    ar = torch.zeros(valid.shape[1], dtype=torch.bool)
+    if suffix_len:
+        ar[4] = True
+    mask = make_attn_mask(valid, ar, query_start=4 if use_prefix_cache else 0)
     plan = prepare_flash_attention(
-        valid[:, :4], suffix_len, use_prefix_cache=mode == "cached_suffix"
+        prefix, suffix_len, use_prefix_cache=use_prefix_cache
     )
 
     recovered = torch.zeros_like(mask)
     query_len, key_len = mask.shape[-2:]
     for s in plan.slices:
         for sample in range(mask.shape[0]):
-            if s.query_indices is None:
-                queries = torch.arange(query_len)[s.query_slice or slice(None)]
+            if s.query_index is None or isinstance(s.query_index, slice):
+                queries = torch.arange(query_len)[s.query_index or slice(None)]
             else:
-                flat_q = s.query_indices[
+                flat_q = s.query_index[
                     s.cu_seqlens_q[sample] : s.cu_seqlens_q[sample + 1]
                 ]
                 assert (flat_q // query_len == sample).all()
                 queries = flat_q % query_len
-            if s.key_indices is None:
-                keys = torch.arange(key_len)
+            if s.key_index is None or isinstance(s.key_index, slice):
+                keys = torch.arange(key_len)[s.key_index or slice(None)]
             else:
-                flat_k = s.key_indices[
+                flat_k = s.key_index[
                     s.cu_seqlens_k[sample] : s.cu_seqlens_k[sample + 1]
                 ]
                 assert (flat_k // key_len == sample).all()
                 keys = flat_k % key_len
             recovered[sample, queries[:, None], keys] = True
     torch.testing.assert_close(recovered, mask)
-    assert plan.has_invalid_queries == (mode in ("joint", "prefix"))
-    assert plan.queries_contiguous == (mode in ("cached_suffix", "prefix_valid"))
-    if mode in ("cached_suffix", "joint"):
-        assert plan.slices[-1].query_indices is None
-    if mode == "prefix_valid":
-        assert plan.slices[0].query_indices is None
-        assert plan.slices[0].key_indices is None
+    assert plan.has_invalid_queries == (
+        mode in ("joint", "joint_masked_prefix", "prefix", "masked_prefix")
+    )
+    if mode == "masked_prefix":
+        assert plan.slices == ()
+    if mode in ("prefix_valid", "cached_suffix_valid"):
+        assert len(plan.slices) == 1
+        assert plan.slices[0].query_index is None
+        assert plan.slices[0].key_index is None
+    if mode == "joint_valid":
+        assert all(
+            isinstance(s.query_index, slice)
+            and (s.key_index is None or isinstance(s.key_index, slice))
+            for s in plan.slices
+        )
+    if mode in ("joint_masked_prefix", "cached_suffix_masked"):
+        assert len(plan.slices) == 1
+        assert isinstance(plan.slices[0].key_index, slice)
 
 
 def test_openpi_reuses_prepared_attention(monkeypatch):
@@ -1759,7 +1787,13 @@ def test_openpi_reuses_prepared_attention(monkeypatch):
     )
 
     package = ModuleType("flash_attn")
-    package.flash_attn_varlen_func = lambda *args, **kwargs: args[0]
+    kernel_kwargs = []
+
+    def fake_varlen(*args, **kwargs):
+        kernel_kwargs.append(kwargs)
+        return args[0]
+
+    package.flash_attn_varlen_func = fake_varlen
     monkeypatch.setitem(sys.modules, "flash_attn", package)
 
     config = gemma.Config(
@@ -1780,6 +1814,7 @@ def test_openpi_reuses_prepared_attention(monkeypatch):
 
     def spy_flash_attention(q, k, v, attn_plan, *, kernel, softmax_scale=None):
         calls.append((attn_plan, kernel, softmax_scale))
+        kernel(q, k, v, None, None, 2, 2, softmax_scale=softmax_scale, causal=False)
         return q
 
     monkeypatch.setattr(gemma, "flash_attention", spy_flash_attention)
@@ -1791,19 +1826,26 @@ def test_openpi_reuses_prepared_attention(monkeypatch):
     operators = {event.key for event in profile.key_averages()}
     assert len(calls) == 4
     assert all(
-        attn_plan is plan
-        and kernel is module.layers[idx % 2].attn._flash_attention_varlen
-        and softmax_scale == config.head_dim**-0.5
-        for idx, (attn_plan, kernel, softmax_scale) in enumerate(calls)
+        attn_plan is plan and softmax_scale == config.head_dim**-0.5
+        for attn_plan, _, softmax_scale in calls
+    )
+    assert (
+        kernel_kwargs
+        == [{"dropout_p": 0.0, "softmax_scale": config.head_dim**-0.5, "causal": False}]
+        * 4
     )
     assert "aten::equal" not in operators
     assert "aten::nonzero" not in operators
     torch.testing.assert_close(first[1], second[1])
 
-    eager_attn = gemma.Attention([config, config])
-    with pytest.raises(ValueError, match="attn_mask"):
-        eager_attn(embedded, positions, None)
+    dense_mask = torch.ones(1, 1, 2, 2, dtype=torch.bool)
     with pytest.raises(ValueError, match="FlashAttentionPlan"):
+        module.layers[0].attn(embedded, positions, dense_mask)
+
+    eager_attn = gemma.Attention([config, config])
+    with pytest.raises(ValueError, match="visibility mask tensor"):
+        eager_attn(embedded, positions, None)
+    with pytest.raises(ValueError, match="visibility mask tensor"):
         eager_attn(embedded, positions, plan)
 
 
@@ -1894,6 +1936,7 @@ def test_openpi_prepares_attention_layout(pi05, attn_implementation, mode, actio
         ({"attn_implementation": "flash_attention_2", "pi05": True}, True),
         ({"attn_implementation": "flash_attention_3", "pi05": True}, True),
         ({"attn_implementation": "flash_attention_4", "pi05": True}, False),
+        ({"attn_implementation": None, "pi05": True}, False),
         ({"attn_implementation": "flash_attention_2", "pi05": False}, False),
         (
             {
@@ -1953,11 +1996,11 @@ def _require_flash_attention(attn_implementation: str):
         pytest.skip("FlashAttention numerical coverage requires a CUDA GPU")
     if (
         attn_implementation == "flash_attention_3"
-        and torch.cuda.get_device_capability()[0] < 9
+        and torch.cuda.get_device_capability()[0] != 9
     ):
         if required:
-            pytest.fail("FA3 coverage requires a Hopper GPU")
-        pytest.skip("FA3 coverage requires a Hopper GPU")
+            pytest.fail("FA3 coverage requires an NVIDIA Hopper GPU (SM90)")
+        pytest.skip("FA3 coverage requires an NVIDIA Hopper GPU (SM90)")
     module = (
         "flash_attn"
         if attn_implementation == "flash_attention_2"
@@ -1967,7 +2010,15 @@ def _require_flash_attention(attn_implementation: str):
 
 
 @pytest.mark.parametrize(
-    "mode", ["joint", "joint_valid", "prefix", "masked_prefix", "cached_suffix"]
+    "mode",
+    [
+        "joint",
+        "joint_valid",
+        "joint_masked_prefix",
+        "prefix",
+        "masked_prefix",
+        "cached_suffix",
+    ],
 )
 @pytest.mark.parametrize(
     "attn_implementation", ["flash_attention_2", "flash_attention_3"]
@@ -2007,7 +2058,7 @@ def test_openpi_flash_attention_outputs_and_gradients(mode, attn_implementation)
         valid[:, 848:prefix] = False
         valid[0, :256] = False
         valid[1, :prefix] = False
-    if mode == "masked_prefix":
+    if mode in ("masked_prefix", "joint_masked_prefix"):
         valid[:, :prefix] = False
     ar_mask = torch.zeros(prefix + suffix, dtype=torch.bool, device=device)
     ar_mask[prefix] = True
@@ -2023,7 +2074,7 @@ def test_openpi_flash_attention_outputs_and_gradients(mode, attn_implementation)
     actual_inputs = [x.detach().clone().requires_grad_() for x in expected_inputs]
 
     def forward(attention, inputs, use_flash):
-        if mode not in ("joint", "joint_valid"):
+        if mode not in ("joint", "joint_valid", "joint_masked_prefix"):
             prefix_attn = (
                 prepare_flash_attention(valid[:, :prefix], 0)
                 if use_flash

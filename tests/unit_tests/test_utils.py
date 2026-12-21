@@ -60,8 +60,8 @@ from rlinf.workers.actor.update_kl_probe import UpdateKLProbe
 @pytest.mark.parametrize(
     "attn_implementation", ["flash_attention_2", "flash_attention_3"]
 )
-def test_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
-    from rlinf.utils.attention import flash_attention_varlen
+def test_resolve_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
+    from rlinf.utils.attention import resolve_flash_attention_varlen
 
     query = torch.randn(3, 2, 4)
     key = torch.randn(5, 1, 4)
@@ -94,7 +94,8 @@ def test_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
         monkeypatch.setitem(sys.modules, "flash_attn_3.flash_attn_interface", interface)
         expected = {"return_attn_probs": False}
 
-    result = flash_attention_varlen(
+    fn = resolve_flash_attention_varlen(attn_implementation)
+    result = fn(
         query,
         key,
         value,
@@ -102,7 +103,6 @@ def test_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
         cu_seqlens_k,
         2,
         3,
-        attn_implementation=attn_implementation,
         softmax_scale=0.5,
         causal=True,
     )
@@ -113,7 +113,7 @@ def test_flash_attention_varlen_dispatch(monkeypatch, attn_implementation):
 def test_resolve_flash_attention_varlen_validation(monkeypatch):
     from rlinf.utils.attention import resolve_flash_attention_varlen
 
-    with pytest.raises(ValueError, match="Unsupported FlashAttention implementation"):
+    with pytest.raises(ValueError, match="Expected attn_implementation"):
         resolve_flash_attention_varlen("unknown")
 
     monkeypatch.setitem(sys.modules, "flash_attn", None)
@@ -121,10 +121,17 @@ def test_resolve_flash_attention_varlen_validation(monkeypatch):
         resolve_flash_attention_varlen("flash_attention_2")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.version, "hip", None)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (8, 0))
+    monkeypatch.setattr(torch.version, "hip", "6.2")
     with pytest.raises(RuntimeError, match="Hopper"):
         resolve_flash_attention_varlen("flash_attention_3")
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    for capability in ((8, 0), (10, 0)):
+        monkeypatch.setattr(
+            torch.cuda, "get_device_capability", lambda cap=capability: cap
+        )
+        with pytest.raises(RuntimeError, match="Hopper"):
+            resolve_flash_attention_varlen("flash_attention_3")
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (9, 0))
     monkeypatch.setitem(sys.modules, "flash_attn_3", None)

@@ -227,7 +227,7 @@ class Attention(nn.Module):
         self.expert_configs = configs
         self.pytorch_numerics = pytorch_numerics
         self.attn_implementation = attn_implementation
-        self._flash_attention_varlen = (
+        self._flash_attn = (
             None
             if attn_implementation == "eager"
             else resolve_flash_attention_varlen(attn_implementation)
@@ -319,9 +319,17 @@ class Attention(nn.Module):
         Returns:
             (outputs, new_kv_cache)
         """
-        if attn_mask is None:
+        if self._flash_attn is not None:
+            if not isinstance(attn_mask, FlashAttentionPlan):
+                raise ValueError(
+                    "attn_mask must be a FlashAttentionPlan for "
+                    f"attn_implementation={self.attn_implementation!r}, "
+                    f"got {type(attn_mask).__name__}"
+                )
+        elif not isinstance(attn_mask, torch.Tensor):
             raise ValueError(
-                "attn_mask must be a visibility mask tensor or FlashAttentionPlan"
+                "attn_mask must be a visibility mask tensor for "
+                f"attn_implementation='eager', got {type(attn_mask).__name__}"
             )
         dtype = next(x.dtype for x in xs if x is not None)
 
@@ -368,18 +376,13 @@ class Attention(nn.Module):
         K = self.num_kv_heads
         G = self.num_heads // K
 
-        if isinstance(attn_mask, FlashAttentionPlan):
-            if self._flash_attention_varlen is None:
-                raise ValueError(
-                    "FlashAttentionPlan requires attn_implementation="
-                    "'flash_attention_2' or 'flash_attention_3'"
-                )
+        if self._flash_attn is not None:
             encoded = flash_attention(
                 q,
                 k,
                 v,
                 attn_mask,
-                kernel=self._flash_attention_varlen,
+                kernel=self._flash_attn,
                 softmax_scale=self.head_dim**-0.5,
             )
         else:
@@ -699,9 +702,10 @@ class Module(nn.Module):
         if adarms_cond is None:
             adarms_cond = [None] * len(self.configs)
 
-        if attn_mask is None:
+        if not isinstance(attn_mask, (torch.Tensor, FlashAttentionPlan)):
             raise ValueError(
-                "attn_mask must be a visibility mask tensor or FlashAttentionPlan"
+                "attn_mask must be a visibility mask tensor or FlashAttentionPlan, "
+                f"got {type(attn_mask).__name__}"
             )
         if isinstance(attn_mask, torch.Tensor):
             attn_mask = attn_mask.unsqueeze(1)

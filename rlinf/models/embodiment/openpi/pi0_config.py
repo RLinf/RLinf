@@ -61,12 +61,14 @@ class Pi0Config:
             not self.pi05 or self.dtype not in ("bfloat16", "float16")
         ):
             raise ValueError(
-                f"{self.attn_implementation} requires pi05=True and FP16/BF16 embed_dtype"
+                f"{self.attn_implementation} requires pi05=True and FP16/BF16 "
+                f"embed_dtype, got pi05={self.pi05}, dtype={self.dtype!r}"
             )
         if self.pytorch_numerics and self.attn_implementation != "eager":
             raise ValueError(
                 "pytorch_numerics=True requires attn_implementation='eager' to "
-                "preserve native OpenPI Torch rounding and masked-query gradients"
+                "preserve native OpenPI Torch rounding and masked-query gradients, "
+                f"got {self.attn_implementation!r}"
             )
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)

@@ -482,16 +482,23 @@ class Pi0(model.BaseModel):
         use_prefix_cache: bool = False,
     ) -> AttentionInputs:
         """Define prefix/suffix visibility once for eager and fused attention."""
+        prefix_len = prefix_mask.shape[-1]
+        valid: torch.Tensor | None = None
         if use_prefix_cache:
             positions = prefix_mask.sum(dim=-1, keepdim=True) + torch.arange(
                 suffix_len, device=prefix_mask.device
             )
-        elif suffix_len == 0:
-            positions = prefix_mask.int().cumsum(dim=-1) - 1
         else:
-            valid = torch.cat(
-                [prefix_mask, prefix_mask.new_ones((prefix_mask.shape[0], suffix_len))],
-                dim=-1,
+            valid = (
+                prefix_mask
+                if suffix_len == 0
+                else torch.cat(
+                    [
+                        prefix_mask,
+                        prefix_mask.new_ones((prefix_mask.shape[0], suffix_len)),
+                    ],
+                    dim=-1,
+                )
             )
             positions = valid.int().cumsum(dim=-1) - 1
 
@@ -502,9 +509,7 @@ class Pi0(model.BaseModel):
                 use_prefix_cache=use_prefix_cache,
             )
         else:
-            if suffix_len == 0:
-                valid = prefix_mask
-            elif use_prefix_cache:
+            if valid is None:
                 valid = torch.cat(
                     [
                         prefix_mask,
@@ -514,12 +519,11 @@ class Pi0(model.BaseModel):
                 )
             ar_mask = prefix_mask.new_zeros(valid.shape[-1])
             if suffix_len:
-                start = prefix_mask.shape[-1]
-                ar_mask[start : start + (1 if self.pi05 else 2)] = True
+                ar_mask[prefix_len : prefix_len + (1 if self.pi05 else 2)] = True
             attn_mask = make_attn_mask(
                 valid,
                 ar_mask,
-                query_start=prefix_mask.shape[-1] if use_prefix_cache else 0,
+                query_start=prefix_len if use_prefix_cache else 0,
             )
         return AttentionInputs(attn_mask, positions)
 
