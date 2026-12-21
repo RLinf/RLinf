@@ -4747,6 +4747,161 @@ def test_flat_slab_chunk_planners_and_pipelined_cpu_shm_send(monkeypatch):
     for ch in (0, 1):
         assert torch.equal(conc_rx[ch], conc_src[ch])
 
+    # 8. MODE_SHM_STREAM receive honors receiver chunk_bytes when sender emits
+    #    larger SHM slices (512 KiB sender vs 256 KiB receiver buffers).
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        sub_port = int(s.getsockname()[1])
+
+    sub_payload = bytes(i % 251 for i in range(1024 * 1024))
+    sub_rx = bytearray(len(sub_payload))
+    sub_seen_takes: list[int] = []
+    sub_errs: list[BaseException] = []
+
+    def _run_subchunk_case(rank: int) -> None:
+        store = dist.TCPStore(
+            "127.0.0.1",
+            sub_port,
+            2,
+            is_master=(rank == 0),
+            timeout=timedelta(seconds=20),
+        )
+        grp = CPUTensorGroup(
+            store=store,
+            rank=rank,
+            world_size=2,
+            num_channels=1,
+            group_name=f"stream_subchunk_{sub_port}",
+            timeout=timedelta(seconds=20),
+            shm_pool_bytes=2 * 1024 * 1024,
+            shm_stream_chunk_bytes=(512 * 1024 if rank == 0 else 256 * 1024),
+        )
+        try:
+            if rank == 0:
+                mv = memoryview(sub_payload)
+                grp.send_channels[0].send_stream(
+                    len(sub_payload),
+                    (
+                        mv[o : o + 512 * 1024]
+                        for o in range(0, len(sub_payload), 512 * 1024)
+                    ),
+                    dst_rank=1,
+                    chunk_bytes=512 * 1024,
+                )
+            else:
+                slot_buf = bytearray(256 * 1024)
+                slot_mv = memoryview(slot_buf)
+
+                def _get_buf(_idx: int, take: int) -> memoryview:
+                    assert take <= 256 * 1024
+                    sub_seen_takes.append(take)
+                    return slot_mv[:take]
+
+                def _on_ready(_idx: int, off: int, take: int) -> None:
+                    sub_rx[off : off + take] = slot_mv[:take]
+
+                grp.recv_channels[0].recv_stream(
+                    len(sub_payload),
+                    src_rank=0,
+                    chunk_bytes=256 * 1024,
+                    get_chunk_buf=_get_buf,
+                    on_chunk_ready=_on_ready,
+                )
+        except BaseException as exc:
+            sub_errs.append(exc)
+        finally:
+            grp.close()
+
+    st0 = threading.Thread(target=_run_subchunk_case, args=(0,))
+    st1 = threading.Thread(target=_run_subchunk_case, args=(1,))
+    st0.start()
+    st1.start()
+    st0.join(timeout=20)
+    st1.join(timeout=20)
+    assert not sub_errs, f"Mismatched SHM stream sub-chunking failed: {sub_errs!r}"
+    assert bytes(sub_rx) == sub_payload
+    assert sub_seen_takes == [256 * 1024] * 4
+
+    # 9. Stream senders reject excess chunks before writing past total_nbytes
+    #    on both SHM stream and inline paths, leaving no trailing bytes on wire.
+    for total_nbytes, chunks_sizes, chunk_bytes in (
+        (300 * 1024, (256 * 1024, 94 * 1024), 256 * 1024),
+        (1024, (512, 512, 256), 512),
+    ):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            ovf_port = int(s.getsockname()[1])
+
+        ovf_tx_err: list[BaseException] = []
+        ovf_rx_trailing: list[bytes] = []
+
+        def _run_overflow_case(
+            rank: int,
+            *,
+            _port: int = ovf_port,
+            _total: int = total_nbytes,
+            _sizes: tuple[int, ...] = chunks_sizes,
+            _chunk: int = chunk_bytes,
+            _tx_err: list[BaseException] = ovf_tx_err,
+            _trailing: list[bytes] = ovf_rx_trailing,
+        ) -> None:
+            store = dist.TCPStore(
+                "127.0.0.1",
+                _port,
+                2,
+                is_master=(rank == 0),
+                timeout=timedelta(seconds=20),
+            )
+            grp = CPUTensorGroup(
+                store=store,
+                rank=rank,
+                world_size=2,
+                num_channels=1,
+                group_name=f"stream_ovf_{_port}",
+                timeout=timedelta(seconds=20),
+                shm_pool_bytes=2 * 1024 * 1024,
+            )
+            try:
+                if rank == 0:
+                    try:
+                        grp.send_channels[0].send_stream(
+                            _total,
+                            (memoryview(bytearray(sz)) for sz in _sizes),
+                            dst_rank=1,
+                            chunk_bytes=_chunk,
+                        )
+                    except BaseException as exc:
+                        _tx_err.append(exc)
+                else:
+                    buf = bytearray(_chunk)
+                    mv = memoryview(buf)
+                    try:
+                        grp.recv_channels[0].recv_stream(
+                            _total,
+                            src_rank=0,
+                            chunk_bytes=_chunk,
+                            get_chunk_buf=lambda _i, take: mv[:take],
+                            on_chunk_ready=lambda _i, _o, _t: None,
+                        )
+                        sock = grp._incoming_conns.get((0, 0, 0))
+                        if sock is not None:
+                            sock.settimeout(0.5)
+                            _trailing.append(sock.recv(64))
+                    except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
+                        _trailing.append(b"")
+            finally:
+                grp.close()
+
+        ot0 = threading.Thread(target=_run_overflow_case, args=(0,))
+        ot1 = threading.Thread(target=_run_overflow_case, args=(1,))
+        ot0.start()
+        ot1.start()
+        ot0.join(timeout=20)
+        ot1.join(timeout=20)
+        assert len(ovf_tx_err) == 1 and isinstance(ovf_tx_err[0], RuntimeError)
+        assert "byte count mismatch" in str(ovf_tx_err[0])
+        assert ovf_rx_trailing == [b""]
+
 
 def test_coalesced_accel_ipc_ccl_and_pipelined_shm_multi_tensor_roundtrip():
     """Multi-tensor >32 MB payloads round-trip bit-exact over pipelined CPU-SHM, coalesced CUDA IPC, and concurrent 3-rank broadcast."""
@@ -5068,11 +5223,13 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             fail_import: bool = False,
             fail_set_pid: bool = False,
             reject_import_flags: set[int] | None = None,
+            max_allocs: int | None = None,
             on_import: Callable[[], None] | None = None,
         ):
             self.fail_import = fail_import
             self.fail_set_pid = fail_set_pid
             self.reject_import_flags = set(reject_import_flags or ())
+            self.max_allocs = max_allocs
             self.on_import = on_import
             self.allocs: dict[int, ctypes.Array] = {}
             self.exported: dict[bytes, tuple[int, int]] = {}
@@ -5093,6 +5250,8 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             if not self._has_ctx():
                 return self.ACL_ERROR_RT_CONTEXT_NULL
             with self._lock:
+                if self.max_allocs is not None and len(self.allocs) >= self.max_allocs:
+                    return 207001
                 buf = (ctypes.c_ubyte * int(size))()
                 addr = ctypes.addressof(buf)
                 self.allocs[addr] = buf
@@ -5441,6 +5600,148 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
     _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+
+    # 2a. Per-lane fallback isolation: OOM on a second lane (rank 1 -> rank 0)
+    #     must fall back only that lane to CPU-SHM while the established lane
+    #     (rank 0 -> rank 1) keeps reusing its 2 HBM slabs instead of orphaning them.
+    oom_lib = _FakeAscendCLLib(max_allocs=2)
+    oom_rt = AscendIpcRuntime(
+        oom_lib,
+        stream_provider=lambda _d: 1,
+        device_setter=oom_lib.set_device,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(Transport, "DEVICE_IPC_SLAB_BYTES", 4096)
+        mp.setattr(
+            AcceleratorUtil, "get_device_ipc_runtime", staticmethod(lambda _t: oom_rt)
+        )
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: False)
+        )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            oom_port = int(s.getsockname()[1])
+
+        host_id = SocketStreamIO.get_host_id()
+        oa0 = WorkerAddress("AscendOom", 0)
+        oa1 = WorkerAddress("AscendOom", 1)
+        oom_spec = ConnectionSpec(
+            name=f"ascend_oom_{oom_port}",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name=oa0.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=5111,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=oa0,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name=oa1.get_name(),
+                    ip="127.0.0.1",
+                    host_id=host_id,
+                    pid=5222,
+                    accelerator_type=AcceleratorType.NPU,
+                    device_uuid="npu-0",
+                    address=oa1,
+                ),
+            ),
+            master_addr="127.0.0.1",
+            master_port=oom_port,
+        )
+        oom_fwd1 = [torch.arange(2048, dtype=torch.float32)]
+        oom_rev = [torch.arange(2048, dtype=torch.float32) + 7.0]
+        oom_fwd2 = [torch.arange(2048, dtype=torch.float32) + 19.0]
+        oom_conns: dict[int, Connection] = {}
+        oom_rx: dict[str, list[torch.Tensor]] = {}
+        oom_errs: list[BaseException] = []
+
+        def _oom_worker(rank: int) -> None:
+            store = dist.TCPStore(
+                "127.0.0.1",
+                oom_port,
+                2,
+                is_master=(rank == 0),
+                timeout=timedelta(seconds=20),
+            )
+            c = Connection(
+                oom_spec,
+                rank=rank,
+                store=store,
+                start_work_queues=False,
+                local_device=torch.device("cpu"),
+            )
+            oom_conns[rank] = c
+            try:
+                spec_one = [((2048,), torch.float32)]
+                if rank == 0:
+                    c._send_accel_list(
+                        oom_fwd1, comm_id=0, same_device_ipc=True, slab_bytes=4096
+                    )
+                    out_rev, _ = c._recv_accel_list(
+                        spec_one,
+                        torch.device("cpu"),
+                        comm_id=0,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                    oom_rx["rev"] = out_rev
+                    c._send_accel_list(
+                        oom_fwd2, comm_id=0, same_device_ipc=True, slab_bytes=4096
+                    )
+                else:
+                    out_fwd1, _ = c._recv_accel_list(
+                        spec_one,
+                        torch.device("cpu"),
+                        comm_id=0,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                    oom_rx["fwd1"] = out_fwd1
+                    c._send_accel_list(
+                        oom_rev, comm_id=0, same_device_ipc=True, slab_bytes=4096
+                    )
+                    out_fwd2, _ = c._recv_accel_list(
+                        spec_one,
+                        torch.device("cpu"),
+                        comm_id=0,
+                        same_device_ipc=True,
+                        slab_bytes=4096,
+                    )
+                    oom_rx["fwd2"] = out_fwd2
+            except BaseException as exc:
+                oom_errs.append(exc)
+
+        ot0 = threading.Thread(target=_oom_worker, args=(0,))
+        ot1 = threading.Thread(target=_oom_worker, args=(1,))
+        ot0.start()
+        ot1.start()
+        ot0.join(timeout=20)
+        ot1.join(timeout=20)
+        try:
+            assert not oom_errs, f"Per-lane OOM fallback failed: {oom_errs!r}"
+            assert torch.equal(oom_rx["fwd1"][0], oom_fwd1[0])
+            assert torch.equal(oom_rx["rev"][0], oom_rev[0])
+            assert torch.equal(oom_rx["fwd2"][0], oom_fwd2[0])
+            tr0 = oom_conns[0]._get_ready_transport()
+            tr1 = oom_conns[1]._get_ready_transport()
+            # Forward lane stayed active (reusing its 2 slabs) while reverse lane cached None.
+            assert tr0._device_ipc_sessions[("p2p_tx", 0, 0)] is not None
+            assert tr0._device_ipc_sessions[("p2p_rx", 0, 0)] is None
+            assert tr1._device_ipc_sessions[("p2p_rx", 0, 0)] is not None
+            assert tr1._device_ipc_sessions[("p2p_tx", 0, 0)] is None
+            assert not tr0.device_ipc_slab_disabled
+            assert not tr1.device_ipc_slab_disabled
+            assert sum(1 for ev, _ in oom_lib.events if ev == "malloc") == 2
+        finally:
+            for close_rank in (1, 0):
+                if close_rank in oom_conns:
+                    oom_conns[close_rank].close()
+        assert len(oom_lib.allocs) == 0
+        assert len(oom_lib.imported) == 0
 
     # 2b. Peer disconnect mid-handshake (after tx exported both slabs) must release both
     #     exported slabs immediately instead of leaking device HBM.

@@ -469,7 +469,7 @@ class BucketWeightSyncer(WeightSyncer):
                                 new_events.append(ev)
                             else:
                                 Worker.torch_platform.current_stream(dev).synchronize()
-                        if len(new_events) == len(pinned_devs):
+                        if new_events:
                             prev_pinned = cur_pinned
                             prev_pinned_events = new_events
                         cur_pinned = []

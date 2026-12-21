@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import torch
 import torch.distributed as dist
 
-from ..hardware import AcceleratorType, AcceleratorUtil, DeviceIpcRuntime
+from ..hardware import AcceleratorType, AcceleratorUtil
 from ..trace import emit_scheduler_trace
 from .accel_plane import AccelPlane
 from .codec import BinaryFrameCodec
@@ -132,8 +132,9 @@ class Transport:
         self._abort_lock = threading.Lock()
         self._abort_event = threading.Event()
         self._ipc_state_lock = threading.Lock()
-        self._device_ipc_sessions: dict[tuple[str, int, int], DeviceIpcSlabSession] = {}
-        self._device_ipc_slab_disabled = False
+        self._device_ipc_sessions: dict[
+            tuple[str, int, int], DeviceIpcSlabSession | None
+        ] = {}
         self._pinned_bounce_buffers: dict[tuple[str, int, str], list[torch.Tensor]] = {}
         self._transport_id = (
             f"{self._group_name}#p{os.getpid()}-r{rank}"
@@ -194,8 +195,11 @@ class Transport:
 
     @property
     def device_ipc_slab_disabled(self) -> bool:
-        """Return whether raw device-IPC slabs fell back to CPU-SHM on this transport."""
-        return self._device_ipc_slab_disabled
+        """Return whether all negotiated device-IPC lanes fell back to CPU-SHM."""
+        with self._ipc_state_lock:
+            return bool(self._device_ipc_sessions) and all(
+                session is None for session in self._device_ipc_sessions.values()
+            )
 
     @staticmethod
     def _clamp_pow2(value: int, min_bytes: int, max_bytes: int) -> int:
@@ -746,10 +750,11 @@ class Transport:
             return work, tensor
         return work, broadcast_tensor
 
-    def _get_device_ipc_runtime(self) -> DeviceIpcRuntime | None:
-        if self._device_ipc_slab_disabled:
-            return None
-        return AcceleratorUtil.get_device_ipc_runtime(self._accel_type)
+    def _disable_device_ipc_session(self, session_key: tuple[str, int, int]) -> None:
+        """Mark ``session_key`` as fallen back to CPU-SHM without disturbing other lanes."""
+        with self._ipc_state_lock:
+            if not self._closed and self._device_ipc_sessions.get(session_key) is None:
+                self._device_ipc_sessions[session_key] = None
 
     def _resolve_accel_channel(
         self,
@@ -1052,21 +1057,33 @@ class Transport:
     ) -> None:
         """Send one same-device tensor via raw device-IPC slabs or CPU-SHM bounce fallback."""
         src_u8 = SlabCodec.as_contiguous_u8(tensor)
-        runtime = self._get_device_ipc_runtime() if src_u8.numel() > 0 else None
-        if runtime is not None:
-            dev = src_u8.device
-            sid = dev.index if dev.index is not None else 0
-            session_key = (lane, channel_id, sid)
-            with self._ipc_state_lock:
-                session = self._device_ipc_sessions.get(session_key)
-            if session is not None:
-                chan.send_bytes(
-                    self._IPC_HDR_STRUCT.pack(self._IPC_TAG_DEV_IPC, sid),
-                    dst_rank=dst_rank,
-                )
-                session.stream_send(src_u8, chan, dst_rank)
-                return
+        if src_u8.numel() == 0:
+            chan.send_bytes(
+                self._IPC_HDR_STRUCT.pack(self._IPC_TAG_SHM, 0), dst_rank=dst_rank
+            )
+            self._send_accel_via_cpu_bounce(
+                src_u8, chan, dst_rank, lane, channel_id, sync_ack=sync_ack
+            )
+            return
 
+        dev = src_u8.device
+        sid = dev.index if dev.index is not None else 0
+        session_key = (lane, channel_id, sid)
+        with self._ipc_state_lock:
+            known = session_key in self._device_ipc_sessions
+            session = self._device_ipc_sessions.get(session_key)
+        if session is not None:
+            chan.send_bytes(
+                self._IPC_HDR_STRUCT.pack(self._IPC_TAG_DEV_IPC, sid),
+                dst_rank=dst_rank,
+            )
+            session.stream_send(src_u8, chan, dst_rank)
+            return
+
+        runtime = (
+            None if known else AcceleratorUtil.get_device_ipc_runtime(self._accel_type)
+        )
+        if runtime is not None:
             # One-time handshake establishing persistent 2 x DEVICE_IPC_SLAB_BYTES slabs.
             slab_bytes = int(self.DEVICE_IPC_SLAB_BYTES)
             chan.send_bytes(
@@ -1120,12 +1137,14 @@ class Transport:
                     finally:
                         if owned_session is not None:
                             owned_session.close()
-            self._device_ipc_slab_disabled = True
+            self._disable_device_ipc_session(session_key)
             self._send_accel_via_cpu_bounce(
                 src_u8, chan, dst_rank, lane, channel_id, sync_ack=sync_ack
             )
             return
 
+        if not known:
+            self._disable_device_ipc_session(session_key)
         chan.send_bytes(
             self._IPC_HDR_STRUCT.pack(self._IPC_TAG_SHM, 0), dst_rank=dst_rank
         )
@@ -1148,17 +1167,19 @@ class Transport:
             _, sid = self._IPC_HDR_STRUCT.unpack_from(hdr_raw, 0)
             with self._ipc_state_lock:
                 session = self._device_ipc_sessions[(lane, channel_id, sid)]
+            assert session is not None
             session.stream_recv(dst, chan, src_rank)
             return
 
         if tag == self._IPC_TAG_DEV_IPC_INIT:
             _, sid, slab_bytes = self._IPC_INIT_STRUCT.unpack_from(hdr_raw, 0)
-            runtime = self._get_device_ipc_runtime()
+            session_key = (lane, channel_id, sid)
+            runtime = AcceleratorUtil.get_device_ipc_runtime(self._accel_type)
             if runtime is None:
                 chan.send_reply_bytes(
                     self._meta_codec.encode_meta({"ok": False}), src_rank=src_rank
                 )
-                self._device_ipc_slab_disabled = True
+                self._disable_device_ipc_session(session_key)
                 self._recv_accel_via_cpu_bounce(dst, chan, src_rank, lane, channel_id)
                 return
 
@@ -1189,15 +1210,13 @@ class Transport:
                         src_rank=src_rank,
                     )
                 if new_session is not None:
-                    self._register_device_ipc_session(
-                        (lane, channel_id, sid), new_session
-                    )
+                    self._register_device_ipc_session(session_key, new_session)
                     chan.send_reply_bytes(
                         self._meta_codec.encode_meta({"ok": True}), src_rank=src_rank
                     )
                     new_session.stream_recv(dst, chan, src_rank)
                     return
-            self._device_ipc_slab_disabled = True
+            self._disable_device_ipc_session(session_key)
             self._recv_accel_via_cpu_bounce(dst, chan, src_rank, lane, channel_id)
             return
 
@@ -1409,7 +1428,11 @@ class Transport:
             self._accel_plane = None
             self._store = None
             with self._ipc_state_lock:
-                stale_ipc_sessions = list(self._device_ipc_sessions.values())
+                stale_ipc_sessions = [
+                    session
+                    for session in self._device_ipc_sessions.values()
+                    if session is not None
+                ]
                 self._device_ipc_sessions.clear()
                 self._pinned_bounce_buffers.clear()
             if not already_closed:
