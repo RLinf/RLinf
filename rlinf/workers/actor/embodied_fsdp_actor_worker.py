@@ -27,8 +27,8 @@ from torch import nn
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.kl_clip import (
-    BEHAVIOR_TRANSITION_MEAN,
-    BEHAVIOR_TRANSITION_STD,
+    KL_CLIP_TRANSITION_MEAN,
+    KL_CLIP_TRANSITION_STD,
     finalize_kl_clip_metrics,
     pop_kl_clip_stats,
     require_transition_stats,
@@ -1254,13 +1254,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             kwargs["env_name"] = env_name
         if self._kl_clip_target is not None:
             behavior_stats = {
-                "mean": forward_inputs[BEHAVIOR_TRANSITION_MEAN],
-                "std": forward_inputs[BEHAVIOR_TRANSITION_STD],
+                "mean": forward_inputs[KL_CLIP_TRANSITION_MEAN],
+                "std": forward_inputs[KL_CLIP_TRANSITION_STD],
             }
             forward_inputs = {
                 key: value
                 for key, value in forward_inputs.items()
-                if key not in (BEHAVIOR_TRANSITION_MEAN, BEHAVIOR_TRANSITION_STD)
+                if key not in (KL_CLIP_TRANSITION_MEAN, KL_CLIP_TRANSITION_STD)
             }
             kwargs["return_transition_stats"] = True
         if SupportedModel(self.cfg.actor.model.model_type) in [

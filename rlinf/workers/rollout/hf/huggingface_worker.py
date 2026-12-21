@@ -25,8 +25,8 @@ from omegaconf import DictConfig, OmegaConf
 
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.kl_clip import (
-    BEHAVIOR_TRANSITION_MEAN,
-    BEHAVIOR_TRANSITION_STD,
+    KL_CLIP_TRANSITION_MEAN,
+    KL_CLIP_TRANSITION_STD,
     require_transition_stats,
 )
 from rlinf.algorithms.prefix_off_policy.config import is_prefix_off_policy_loss
@@ -760,8 +760,8 @@ class MultiStepRolloutWorker(Worker):
 
         if collect_stats:
             stats = result.pop("transition_stats")
-            result["forward_inputs"][BEHAVIOR_TRANSITION_MEAN] = stats["mean"]
-            result["forward_inputs"][BEHAVIOR_TRANSITION_STD] = stats["std"]
+            result["forward_inputs"][KL_CLIP_TRANSITION_MEAN] = stats["mean"]
+            result["forward_inputs"][KL_CLIP_TRANSITION_STD] = stats["std"]
         result["expert_label_flag"] = bool(expert_label_flag)
         return actions, result
 

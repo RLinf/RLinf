@@ -16,8 +16,8 @@ from typing import Any, Protocol, runtime_checkable
 
 import torch
 
-BEHAVIOR_TRANSITION_MEAN = "behavior_transition_mean"
-BEHAVIOR_TRANSITION_STD = "behavior_transition_std"
+KL_CLIP_TRANSITION_MEAN = "kl_clip_transition_mean"
+KL_CLIP_TRANSITION_STD = "kl_clip_transition_std"
 MIN_CLIP_SCALE = 0.25
 
 _KL_CLIP_STAT_KEYS = (

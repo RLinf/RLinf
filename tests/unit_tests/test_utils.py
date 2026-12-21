@@ -36,8 +36,8 @@ import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.kl_clip import (
-    BEHAVIOR_TRANSITION_MEAN,
-    BEHAVIOR_TRANSITION_STD,
+    KL_CLIP_TRANSITION_MEAN,
+    KL_CLIP_TRANSITION_STD,
     compute_kl_clip_ratio,
     finalize_kl_clip_metrics,
     pop_kl_clip_stats,
@@ -1428,16 +1428,16 @@ def test_kl_clip_worker_rollout_and_actor_multi_epoch_flow():
     _, train_res = rollout_worker.predict({}, mode="train")
     assert seen_rollout_kwargs[-1]["return_transition_stats"] is True
     assert "transition_stats" not in train_res
-    assert BEHAVIOR_TRANSITION_MEAN in train_res["forward_inputs"]
-    assert BEHAVIOR_TRANSITION_STD in train_res["forward_inputs"]
+    assert KL_CLIP_TRANSITION_MEAN in train_res["forward_inputs"]
+    assert KL_CLIP_TRANSITION_STD in train_res["forward_inputs"]
 
     _, eval_res = rollout_worker.predict({}, mode="eval")
     assert "return_transition_stats" not in seen_rollout_kwargs[-1]
-    assert BEHAVIOR_TRANSITION_MEAN not in eval_res["forward_inputs"]
+    assert KL_CLIP_TRANSITION_MEAN not in eval_res["forward_inputs"]
 
     bootstrap_res = rollout_worker._predict_bootstrap({})
     assert "return_transition_stats" not in seen_rollout_kwargs[-1]
-    assert BEHAVIOR_TRANSITION_MEAN not in bootstrap_res["forward_inputs"]
+    assert KL_CLIP_TRANSITION_MEAN not in bootstrap_res["forward_inputs"]
 
     # 2. Actor train_micro_batch works across repeated epochs without mutating forward_inputs.
     seen_actor_inputs: list[dict] = []
@@ -1510,15 +1510,15 @@ def test_kl_clip_worker_rollout_and_actor_multi_epoch_flow():
             micro_batch=micro_batch, metrics=metrics, is_last=True
         )
 
-    # Caller's forward_inputs still has behavior transition keys for subsequent epochs,
+    # Caller's forward_inputs still has KL-clip transition keys for subsequent epochs,
     # while the model itself never received them.
-    assert BEHAVIOR_TRANSITION_MEAN in micro_batch["forward_inputs"]
-    assert BEHAVIOR_TRANSITION_STD in micro_batch["forward_inputs"]
+    assert KL_CLIP_TRANSITION_MEAN in micro_batch["forward_inputs"]
+    assert KL_CLIP_TRANSITION_STD in micro_batch["forward_inputs"]
     assert len(seen_actor_inputs) == 2
     assert all(call["return_transition_stats"] for call in seen_actor_inputs)
     assert all(
-        BEHAVIOR_TRANSITION_MEAN not in call["keys"]
-        and BEHAVIOR_TRANSITION_STD not in call["keys"]
+        KL_CLIP_TRANSITION_MEAN not in call["keys"]
+        and KL_CLIP_TRANSITION_STD not in call["keys"]
         for call in seen_actor_inputs
     )
 
