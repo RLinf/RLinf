@@ -1710,9 +1710,9 @@ def test_env_packages_live_under_sim_or_real():
         not in {
             "sim",
             "real",
-            "venv",
             "wrappers",
             "install",
+            "process",
             "sandbox",
             "serving",
             "__pycache__",
