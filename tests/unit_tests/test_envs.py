@@ -666,6 +666,61 @@ def test_go2_bootstrap_observation_mixes_terminal_and_continuing_rows():
         torch.testing.assert_close(info["final_observation"][key], expected)
 
 
+def test_go2_last_step_fall_clears_truncation_and_skips_bootstrap():
+    from types import SimpleNamespace
+
+    from rlinf.data.schema.embodied_types import EnvTransition
+    from rlinf.envs.sim.isaaclab.tasks.go2 import STAIRS, _Go2Task
+
+    terminal = torch.arange(4 * 235, dtype=torch.float32).reshape(4, 235)
+    next_states = terminal + 1000
+    sim_terminated = torch.tensor([False, False, True, True])
+    sim_truncated = torch.tensor([False, True, False, True])
+
+    class Simulator:
+        device = "cpu"
+        observation_manager = SimpleNamespace(group_obs_dim={"policy": (235,)})
+        action_manager = SimpleNamespace(total_action_dim=12)
+
+        def step(self, actions):
+            self.terminal_observation = terminal
+            return (
+                {"policy": next_states},
+                torch.tensor([1.0, 2.0, -5.0, -5.0]),
+                sim_terminated,
+                sim_truncated,
+                {},
+            )
+
+    task = _Go2Task(Simulator(), SimpleNamespace(id=STAIRS), 4)
+    _, rewards, terminated, truncated, info = task.step(torch.zeros(4, 12))
+
+    assert sim_truncated.tolist() == [False, True, False, True]
+    assert terminated.tolist() == [False, False, True, True]
+    assert truncated.tolist() == [False, True, False, False]
+    assert info["_final_observation"].tolist() == [False, True, True, True]
+
+    transition = EnvTransition(
+        rewards=rewards.unsqueeze(1),
+        terminations=terminated.unsqueeze(1),
+        truncations=truncated.unsqueeze(1),
+        dones=(terminated | truncated).unsqueeze(1),
+    )
+    bootstrapped = transition.compute_rewards(
+        bootstrap_values=torch.tensor([10.0, 20.0, 30.0, 40.0]),
+        env_reward_weight=1.0,
+        reward_weight=0.0,
+        reward_scale=1.0,
+        auto_reset=True,
+        bootstrap_type="standard",
+        gamma=0.99,
+    )
+    torch.testing.assert_close(
+        bootstrapped.squeeze(1),
+        torch.tensor([1.0, 2.0 + 0.99 * 20.0, -5.0, -5.0]),
+    )
+
+
 def _hetero_mode(**envs: dict):
     return OmegaConf.create({"envs": envs})
 

@@ -209,6 +209,7 @@ class _Go2Task:
         finally:
             self.task.capture_terminal = False
         terminated, truncated = terminated.clone(), truncated.clone()
+        truncated &= ~terminated
         done = terminated | truncated
         self.returns += rewards
         self.lengths += 1

@@ -18,8 +18,8 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env go2_abc
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env go2_abc && source .venv/bin/activate
 
       Run ``python -c "import isaacsim"`` in the activated environment to answer the `NVIDIA license prompt <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/install_python.html#running-isaac-sim>`_. For a batch job, you can set ``OMNI_KIT_ACCEPT_EULA=YES`` in the job environment after accepting the terms.
 
@@ -41,20 +41,19 @@ Setup and Run
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_go2_c_ppo
+         rlinf train isaaclab_go2_c_ppo
 
       Choose ``isaaclab_go2_a_ppo`` for flat ground or ``isaaclab_go2_b_ppo`` for rough terrain. By default A and B use 2,048 environments and C uses 1,024. The runner saves actor checkpoints every 50 updates for 1,000 updates. The launch log and run directory are under ``logs/``.
 
       The Go2 actor and critic share one optimizer parameter group from the first update. Set ``actor.optim.lr`` and ``actor.optim.value_lr`` to the same learning rate and leave critic warmup disabled. The default training seed is 0. Append ``actor.seed=2`` to the launch command to set the actor, rollout, and training environments to seed 2.
 
-      For a local Isaac Sim 5.1 asset mirror, launch the same configuration with Hydra. Replace the asset path with the directory on your machine.
+      For a local Isaac Sim 5.1 asset mirror, pass the asset directory override and an explicit log directory to ``rlinf train``. Replace the asset path with the directory on your machine.
 
       .. code-block:: bash
 
          export GO2_ASSET_ROOT=/absolute/path/to/isaac_sim_5.1
-         python -m examples.embodiment.train_embodied_agent \
-           --config-path "$PWD/examples/embodiment/config" --config-name isaaclab_go2_c_ppo \
-           "env.train.init_params.asset_root=$GO2_ASSET_ROOT" "runner.logger.log_path=$PWD/logs/go2-stairs"
+         rlinf train --log-dir logs/go2-stairs isaaclab_go2_c_ppo \
+           "env.train.init_params.asset_root=$GO2_ASSET_ROOT"
 
 Run the RSL-RL PPO Comparison
 -----------------------------
@@ -80,7 +79,7 @@ On an NVIDIA GPU, evaluate a saved RLinf policy from the repository root. Set th
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 
-The Hydra asset-mirror example above writes to ``logs/go2-stairs``. Use a new output directory for each checkpoint. For local Isaac Sim assets, add ``--asset-root "$GO2_ASSET_ROOT"``. Set ``--train-seed`` to the checkpoint's training seed or omit it if unknown.
+The asset-mirror example above writes to ``logs/go2-stairs``. Use a new output directory for each checkpoint. For local Isaac Sim assets, add ``--asset-root "$GO2_ASSET_ROOT"``. Set ``--train-seed`` to the checkpoint's training seed or omit it if unknown.
 
 To score a frozen baseline or an RSL-RL 3.1.2 PPO checkpoint with a single ``model_state_dict``, add ``--checkpoint-format rsl-rl`` and pass that file as the checkpoint. For the C comparison above, use ``logs/go2-c-rsl-s0/model_960.pt``. The final RSL-RL checkpoints for A and B are named ``model_999.pt``. View the results in ``summary.json``.
 

@@ -4595,6 +4595,7 @@ def test_embodied_kl_rejects_invalid_configuration(override, value, error):
     cfg = OmegaConf.create(
         {
             "runner": {"task_type": "embodied"},
+            "rollout": {},
             "actor": {
                 "model": {"model_type": "mlp_policy"},
                 "training_backend": "fsdp",

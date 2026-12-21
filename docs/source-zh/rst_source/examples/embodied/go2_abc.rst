@@ -18,8 +18,8 @@
 
       .. code-block:: bash
 
-         bash requirements/install.sh embodied --env go2_abc
-         source .venv/bin/activate
+         pip install rlinf-cli
+         rlinf install embodied --env go2_abc && source .venv/bin/activate
 
       在已激活的环境中运行 ``python -c "import isaacsim"``，按终端提示确认 `NVIDIA 许可条款 <https://docs.isaacsim.omniverse.nvidia.com/5.1.0/installation/install_python.html#running-isaac-sim>`_。提交批处理作业时，同意条款后可在作业环境中设置 ``OMNI_KIT_ACCEPT_EULA=YES``。
 
@@ -41,20 +41,19 @@
 
       .. code-block:: bash
 
-         bash examples/embodiment/run_embodiment.sh isaaclab_go2_c_ppo
+         rlinf train isaaclab_go2_c_ppo
 
       平地任务使用 ``isaaclab_go2_a_ppo``，越野任务使用 ``isaaclab_go2_b_ppo``。A 和 B 默认使用 2,048 个并行环境，C 使用 1,024 个。训练共更新 1,000 次，每 50 次保存一份 actor 权重。启动日志和运行目录位于 ``logs/`` 下。
 
       Go2 的 actor 和 critic 从第一次更新起就共用一个优化器参数组。将 ``actor.optim.lr`` 和 ``actor.optim.value_lr`` 设为相同的学习率，并保持 critic 预热关闭。默认训练种子为 0，在启动命令末尾添加 ``actor.seed=2``，即可将 actor、rollout 和训练环境的种子一并设为 2。
 
-      如果使用本地 Isaac Sim 5.1 资产镜像，可直接用 Hydra 启动同一份训练配置。将下面的资产目录换成本机路径。
+      如果使用本地 Isaac Sim 5.1 资产镜像，可在 ``rlinf train`` 中传入资产目录覆盖项并指定输出目录。将下面的资产目录换成本机路径。
 
       .. code-block:: bash
 
          export GO2_ASSET_ROOT=/absolute/path/to/isaac_sim_5.1
-         python -m examples.embodiment.train_embodied_agent \
-           --config-path "$PWD/examples/embodiment/config" --config-name isaaclab_go2_c_ppo \
-           "env.train.init_params.asset_root=$GO2_ASSET_ROOT" "runner.logger.log_path=$PWD/logs/go2-stairs"
+         rlinf train --log-dir logs/go2-stairs isaaclab_go2_c_ppo \
+           "env.train.init_params.asset_root=$GO2_ASSET_ROOT"
 
 训练 RSL-RL PPO 对照组
 ----------------------
@@ -80,7 +79,7 @@
    CHECKPOINT="$RUN_DIR/${TASK}_rlinf/checkpoints/global_step_1000/actor/model_state_dict/full_weights.pt"
    python -m examples.embodiment.go2_abc.evaluate --task "$TASK" --train-seed 0 "$CHECKPOINT" "$RUN_DIR/eval"
 
-使用上面的 Hydra 资产镜像示例时，运行目录为 ``logs/go2-stairs``。每份权重使用新的输出目录。若使用本地 Isaac Sim 资产，添加 ``--asset-root "$GO2_ASSET_ROOT"``。将 ``--train-seed`` 设为训练该权重时的种子。种子未知时可省略此参数。
+使用上面的资产镜像示例时，运行目录为 ``logs/go2-stairs``。每份权重使用新的输出目录。若使用本地 Isaac Sim 资产，添加 ``--asset-root "$GO2_ASSET_ROOT"``。将 ``--train-seed`` 设为训练该权重时的种子。种子未知时可省略此参数。
 
 评测冻结基线或 RSL-RL 3.1.2 保存为单个 ``model_state_dict`` 的 PPO 权重时，添加 ``--checkpoint-format rsl-rl`` 并替换权重路径。上面的楼梯对照组使用 ``logs/go2-c-rsl-s0/model_960.pt``。A 和 B 对照组的最终权重文件为 ``model_999.pt``。评测结果见 ``summary.json``。
 

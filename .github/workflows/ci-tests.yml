@@ -301,6 +301,7 @@ jobs:
               - 'examples/embodiment/config/isaaclab_go2_*_ppo.yaml'
               - 'examples/embodiment/config/model/*go2*'
               - 'tests/e2e_tests/embodied/*isaaclab*'
+              - 'tests/e2e_tests/embodied/*go2*'
             embodied_metaworld: &embodied_metaworld
               - 'rlinf/envs/sim/metaworld/**'
               - 'examples/embodiment/config/env/metaworld*.yaml'
@@ -998,6 +999,7 @@ jobs:
               - 'cli/**'
               - 'toolkits/openwam/**'
               - 'tests/unit_tests/**'
+              - 'tests/fixtures/go2_control_reference.json'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'
               - 'docker/README.md'

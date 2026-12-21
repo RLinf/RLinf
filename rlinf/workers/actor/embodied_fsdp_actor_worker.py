@@ -1148,7 +1148,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if kl_probe is not None:
             kl_probe.begin_round(self.cfg.actor.global_batch_size // self._world_size)
 
-        desired_kl = self.cfg.algorithm.get("desired_kl")
+        desired_kl = OmegaConf.select(self.cfg, "algorithm.desired_kl")
         try:
             updates_used = 0
             self.optimizer.zero_grad()
@@ -1274,7 +1274,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
         if kl_probe is not None:
             kl_probe.capture_reference(output_dict.pop("denoise_probe"), loss_mask)
-        if self.cfg.algorithm.get("desired_kl", None) is not None:
+        if OmegaConf.select(self.cfg, "algorithm.desired_kl") is not None:
             if "kl_divergence" not in output_dict:
                 raise ValueError(
                     "algorithm.desired_kl requires the policy to return a "
@@ -1391,7 +1391,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
     ) -> None:
         """Apply the optimizer step and optionally check the updated policy."""
         self.torch_platform.empty_cache()
-        desired_kl = self.cfg.algorithm.get("desired_kl")
+        desired_kl = OmegaConf.select(self.cfg, "algorithm.desired_kl")
         if desired_kl is not None:
             torch.distributed.all_reduce(self._ppo_kl_sum)
             kl = (self._ppo_kl_sum[0] / self._ppo_kl_sum[1].clamp_min(1)).item()

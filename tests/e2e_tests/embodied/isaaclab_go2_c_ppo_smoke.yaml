@@ -7,6 +7,7 @@ hydra:
     - file://${oc.env:REPO_PATH}/examples/embodiment/config
 
 runner:
+  type: embodied
   logger:
     log_path: ../results/go2_stairs_smoke
     experiment_name: go2_stairs_smoke
