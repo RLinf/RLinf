@@ -72,8 +72,42 @@ LAUNCH_SCRIPT = re.compile(
     r"\bexamples/embodiment/train_embodied_agent\.py\b"
 )
 INSTALL_CMD = re.compile(r"\brlinf\s+install\b|requirements/install\.sh")
-BARE_TRAIN_EMBODIED = re.compile(
-    r"\bpython3?\s+(?:\S*/)?examples/embodiment/train_embodied_agent\.py\b"
+BARE_EXAMPLE_ENTRY = re.compile(
+    r"\bpython3?\s+(?:\S*/)?examples/[A-Za-z0-9_/-]+/"
+    r"(?:train_[A-Za-z0-9_]+|eval_[A-Za-z0-9_]+|main_[A-Za-z0-9_]+|collect_[A-Za-z0-9_]+|train|eval|main)\.py\b"
+)
+LEGACY_INSTALL_SH = re.compile(
+    r"(?:^|[;&|]\s*)(?:bash\s+|\./)?requirements/install\.sh\b"
+)
+LEGACY_CLI_MODULE = re.compile(r"\bpython3?\s+-m\s+rlinf\.cli\b")
+LEGACY_E2E_RUN_SH = re.compile(r"\btests/e2e_tests/[A-Za-z0-9_/-]+\.sh\b")
+ALLOWED_NON_CLI_E2E_SH = frozenset(
+    {
+        "tests/e2e_tests/auto_placement/run.sh",
+        "tests/e2e_tests/elastic_scaling/run.sh",
+        "tests/e2e_tests/offline_rl/run_steam_compute_advantages.sh",
+    }
+)
+LEGACY_EXAMPLE_RUN_SH = re.compile(
+    r"\b(?:bash\s+|\./)?(examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_-]+\.sh|evaluations/run_eval\.sh)\b"
+)
+ALLOWED_NON_CLI_DOC_SH = (
+    "examples/agent/tools/",
+    "examples/offline_rl/advantage_labeling/recap/process/run_compute_",
+    "examples/offline_rl/advantage_labeling/steam/process/run_compute_",
+    "examples/reasoning/run_placement_autotune.sh",
+)
+CLI_BYPASS_EXEMPT_PAGES = (
+    "start/installation.rst",
+    "reference/cli.rst",
+    "evaluations/reference/cli.rst",
+    "extending/new_accelerator.rst",
+)
+DOC_VENV_ACTIVATE = re.compile(
+    r"(?:^|[;&|]\s*)(?:source|\.)\s+\S*\.venv[^\s/]*/bin/activate\b"
+)
+DOC_NEEDS_ACTIVATED_VENV = re.compile(
+    r"\b(?:python3?|pytest|hf|uv|ray|tensorboard|vllm|sglang|uvicorn|torchrun)\b"
 )
 PLACEHOLDER_PATH = re.compile(r"(?:^|[\s=\"'])/path/to/[^\s\"']*")
 ROOT_DATA_PATH = re.compile(r"(?:^|[\s=\"'])/data/(?:[^\s\"']*|$)")
@@ -94,12 +128,12 @@ CLI_PATH_OVERRIDE = re.compile(
 )
 EVAL_RUN_CMD = re.compile(
     r"(?:evaluations/run_eval\.sh\s+(?:[a-z0-9_-]+\s+)?|"
-    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
+    r"\brlinf\s+eval\s+(?:--(?:venv|log-dir|benchmark|runner|placement)\s+\S+\s+|"
     r"--(?:dry-run|check)\s+)*(?:[a-z0-9_-]+/)?)"
     r"([A-Za-z0-9_.-]+)"
 )
 ANY_RUN_CMD = re.compile(
-    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|family|subgroup|placement)\s+\S+\s+|"
+    r"(?:\brlinf\s+(?:train|eval|collect)\s+(?:--(?:venv|log-dir|benchmark|runner|placement)\s+\S+\s+|"
     r"--(?:async|dry-run|check)\s+)*(?:[a-z0-9_-]+/)?|"
     r"examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_]+\.sh\s+|"
     r"examples/embodiment/train_embodied_agent\.py[^\n]*--config-name(?:=|\s+))"
@@ -565,7 +599,69 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                             )
 
             if not is_recipe:
+                # Still enforce CLI-first launch rules on guides/ pages.
+                if is_cmd_page and not rel.endswith(CLI_BYPASS_EXEMPT_PAGES):
+                    for lineno, raw in body:
+                        stripped = raw.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        if LEGACY_INSTALL_SH.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf install ...`` (with ``pip install rlinf-cli``) "
+                                "instead of invoking ``requirements/install.sh`` directly",
+                            )
+                        if LEGACY_CLI_MODULE.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf ...`` instead of ``python -m rlinf.cli``",
+                            )
+                        e2e_sh = LEGACY_E2E_RUN_SH.search(stripped)
+                        if e2e_sh and e2e_sh.group(0) not in ALLOWED_NON_CLI_E2E_SH:
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                f"use ``rlinf train/eval/collect <config.yaml>`` instead of "
+                                f"``{e2e_sh.group(0)}``",
+                            )
+                        if BARE_EXAMPLE_ENTRY.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf train/eval/collect <recipe>`` "
+                                "instead of invoking example entry scripts directly",
+                            )
+                        ex_sh = LEGACY_EXAMPLE_RUN_SH.search(stripped)
+                        if ex_sh:
+                            script_ref = ex_sh.group(1)
+                            if (
+                                not script_ref.startswith(ALLOWED_NON_CLI_DOC_SH)
+                                and "evaluations/run_eval.sh mani-ood" not in stripped
+                            ):
+                                add(
+                                    "major",
+                                    lineno,
+                                    "docs/command-launcher",
+                                    f"use ``rlinf train/eval/collect <recipe>`` instead of "
+                                    f"``{script_ref}``",
+                                )
                 continue
+
+            block_has_rlinf_launch = any(
+                re.search(r"\brlinf\s+(?:train|eval|collect|doctor)\b", c)
+                for _, c in cmd_lines
+            )
+            block_needs_venv = any(
+                DOC_NEEDS_ACTIVATED_VENV.search(c)
+                for _, c in cmd_lines
+                if not re.search(r"\b(?:pip3?|uv\s+tool)\s+install\b", c)
+            )
 
             for lineno, raw in body:
                 stripped = raw.strip()
@@ -586,14 +682,66 @@ def check_page(path: Path, rel: str) -> list[route.Finding]:
                         add("major", lineno, "docs/command-legacy", msg)
 
                 if not stripped.startswith("#"):
-                    if BARE_TRAIN_EMBODIED.search(stripped):
-                        add(
-                            "major",
-                            lineno,
-                            "docs/command-launcher",
-                            "use ``rlinf train <recipe>`` "
-                            "instead of invoking ``train_embodied_agent.py`` directly",
-                        )
+                    if not rel.endswith(CLI_BYPASS_EXEMPT_PAGES):
+                        if LEGACY_INSTALL_SH.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf install ...`` (with ``pip install rlinf-cli``) "
+                                "instead of invoking ``requirements/install.sh`` directly",
+                            )
+                        if LEGACY_CLI_MODULE.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf ...`` instead of ``python -m rlinf.cli``",
+                            )
+                        e2e_sh = LEGACY_E2E_RUN_SH.search(stripped)
+                        if e2e_sh and e2e_sh.group(0) not in ALLOWED_NON_CLI_E2E_SH:
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                f"use ``rlinf train/eval/collect <config.yaml>`` instead of "
+                                f"``{e2e_sh.group(0)}``",
+                            )
+                        if BARE_EXAMPLE_ENTRY.search(stripped):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "use ``rlinf train/eval/collect <recipe>`` "
+                                "instead of invoking example entry scripts directly",
+                            )
+                        ex_sh = LEGACY_EXAMPLE_RUN_SH.search(stripped)
+                        if ex_sh:
+                            script_ref = ex_sh.group(1)
+                            if (
+                                not script_ref.startswith(ALLOWED_NON_CLI_DOC_SH)
+                                and "evaluations/run_eval.sh mani-ood" not in stripped
+                            ):
+                                add(
+                                    "major",
+                                    lineno,
+                                    "docs/command-launcher",
+                                    f"use ``rlinf train/eval/collect <recipe>`` instead of "
+                                    f"``{script_ref}``",
+                                )
+                        if (
+                            block_has_rlinf_launch
+                            and not block_needs_venv
+                            and DOC_VENV_ACTIVATE.search(stripped)
+                        ):
+                            add(
+                                "major",
+                                lineno,
+                                "docs/command-launcher",
+                                "omit manual ``source .venv/bin/activate`` before ``rlinf``; "
+                                "``rlinf`` resolves ``.venv`` automatically (pass ``--venv <dir>`` "
+                                "for another venv)",
+                            )
                     if PLACEHOLDER_PATH.search(stripped) and not re.search(
                         r"--local-dir\s+/path/to/", stripped
                     ):

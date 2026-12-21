@@ -101,13 +101,16 @@ class ReturnResetSampler:
         failed: torch.Tensor,
         clip_end: torch.Tensor,
         timed_out: torch.Tensor,
-    ) -> None:
+    ) -> bool:
         """Buffer one vector step and refresh the distribution every 20 steps.
 
         ``frames`` are the frames each env was scored against. An episode ends
         by a fall (``failed``), by reaching its clip's last frame or by its
         time limit; one end kind per env. Every rank of ``group`` records in
         lockstep.
+
+        Returns:
+            ``True`` when the bin distribution refreshed on this step.
         """
         col = self._column
         self._frames[:, col] = frames
@@ -119,6 +122,8 @@ class ReturnResetSampler:
         if self._column == 0:
             self._fold()
             self._refresh()
+            return True
+        return False
 
     def _returns(self) -> torch.Tensor:
         """Discounted return of every buffered step.

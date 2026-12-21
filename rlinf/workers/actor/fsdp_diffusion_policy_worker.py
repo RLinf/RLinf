@@ -19,12 +19,34 @@ from __future__ import annotations
 from typing import Any
 
 import torch
+from omegaconf import OmegaConf
 
+from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
 from rlinf.utils.nested_dict_process import put_tensor_device
 from rlinf.utils.pinned_offload import pinned_offload_context
+from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _should_apply_ref_mixed_precision(actor_cfg: Any) -> bool:
+    """Return whether the unsharded reference model should mirror FSDP1 mixed precision."""
+    fsdp_cfg = actor_cfg.get("fsdp_config")
+    if not fsdp_cfg:
+        return False
+    if fsdp_mp.normalize_fsdp_strategy(fsdp_cfg) != "fsdp":
+        return False
+    if OmegaConf.select(fsdp_cfg, "amp_autocast.enabled", default=False):
+        return False
+    mp_cfg = fsdp_cfg.get("mixed_precision") or {}
+    if fsdp_mp.has_root_forward_input_cast(mp_cfg):
+        return False
+    has_rules = bool(fsdp_cfg.get("mixed_precision_rules") or {})
+    root_param_dtype = torch_dtype_from_precision(mp_cfg.get("param_dtype", None))
+    root_buffer_dtype = torch_dtype_from_precision(mp_cfg.get("buffer_dtype", None))
+    return has_rules or root_param_dtype is not None or root_buffer_dtype is not None
+
 
 _CONDITION_INPUT_EXCLUDED_KEYS = frozenset(
     {
@@ -177,8 +199,10 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
                     clear_memory()
                 if self._cached_ref_model is None:
                     ref_model = self.model_provider_func()
-                    ref_model.eval()
+                    if _should_apply_ref_mixed_precision(self.cfg.actor):
+                        fsdp_mp.apply_mixed_precision(ref_model, self.cfg.actor)
                     ref_model.requires_grad_(False)
+                    ref_model.eval()
                     ref_model.prepare_reference_model()
                     self._cached_ref_model = ref_model
                 self._cached_ref_model.load_state_dict(

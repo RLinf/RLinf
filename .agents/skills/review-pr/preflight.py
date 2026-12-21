@@ -72,6 +72,51 @@ FEATURE_SWITCH_RE = re.compile(
 )
 UTILITY_PATH_RE = re.compile(r"(?:^|/)(?:utils?|helpers?|common)(?:/|_|\.py$)")
 
+ALLOWED_NON_CLI_E2E_SH = frozenset(
+    {
+        "tests/e2e_tests/auto_placement/run.sh",
+        "tests/e2e_tests/elastic_scaling/run.sh",
+        "tests/e2e_tests/offline_rl/run_steam_compute_advantages.sh",
+    }
+)
+ALLOWED_NON_CLI_DOC_SH = (
+    "examples/agent/tools/",
+    "examples/offline_rl/advantage_labeling/recap/process/run_compute_",
+    "examples/offline_rl/advantage_labeling/steam/process/run_compute_",
+    "examples/reasoning/run_placement_autotune.sh",
+)
+CLI_BYPASS_EXEMPT_DOCS = (
+    "start/installation.rst",
+    "reference/cli.rst",
+    "evaluations/reference/cli.rst",
+    "extending/new_accelerator.rst",
+    "resources/release_",
+)
+CLI_BYPASS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "install-sh-bypass",
+        re.compile(r"(?:^|[;&|]\s*)(?:bash\s+|\./)?requirements/install\.sh\b"),
+    ),
+    ("python-m-rlinf-cli", re.compile(r"\bpython3?\s+-m\s+rlinf\.cli\b")),
+    (
+        "e2e-run-sh-bypass",
+        re.compile(r"\b(tests/e2e_tests/[A-Za-z0-9_/-]+\.sh)\b"),
+    ),
+    (
+        "example-run-sh-bypass",
+        re.compile(
+            r"\b(?:bash\s+|\./)?(examples/[A-Za-z0-9_/-]+/run_[A-Za-z0-9_-]+\.sh|evaluations/run_eval\.sh)\b"
+        ),
+    ),
+    (
+        "bare-example-python",
+        re.compile(
+            r"\bpython3?\s+(?:\S*/)?examples/[A-Za-z0-9_/-]+/"
+            r"(?:train_[A-Za-z0-9_]+|eval_[A-Za-z0-9_]+|main_[A-Za-z0-9_]+|collect_[A-Za-z0-9_]+|train|eval|main)\.py\b"
+        ),
+    ),
+)
+
 
 def _elif_chain_len(node: ast.If) -> int:
     depth = 1
@@ -136,6 +181,24 @@ def _scan_design_structure(
         max_elif = 0
         feature_switches = 0
         defensive_guards = 0
+        bypass_kwargs = 0
+        daemon_threads = 0
+        max_class_locks = 0
+
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ClassDef):
+                class_locks = 0
+                for item in stmt.body:
+                    if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                        for sub in ast.walk(item):
+                            if (
+                                isinstance(sub, ast.Call)
+                                and isinstance(sub.func, ast.Attribute)
+                                and sub.func.attr in ("Lock", "RLock", "Condition")
+                            ):
+                                class_locks += 1
+                if class_locks > max_class_locks:
+                    max_class_locks = class_locks
 
         for node in ast.walk(tree):
             if isinstance(node, ast.If):
@@ -148,11 +211,31 @@ def _scan_design_structure(
                 test_src = ast.get_source_segment(source, node.test) or ""
                 if FEATURE_SWITCH_RE.search(test_src):
                     feature_switches += 1
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-                if node.func.id == "hasattr" or (
-                    node.func.id == "getattr" and len(node.args) >= 3
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                all_args = [
+                    *node.args.args,
+                    *node.args.kwonlyargs,
+                ]
+                for arg in all_args:
+                    if arg.arg.startswith(("ignore_", "skip_", "allow_")):
+                        bypass_kwargs += 1
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and (
+                    node.func.id == "hasattr"
+                    or (node.func.id == "getattr" and len(node.args) >= 3)
                 ):
                     defensive_guards += 1
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "Thread"
+                    and any(
+                        kw.arg == "daemon"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is True
+                        for kw in node.keywords
+                    )
+                ):
+                    daemon_threads += 1
             elif isinstance(node, ast.ExceptHandler):
                 if node.type is None or (
                     isinstance(node.type, ast.Name) and node.type.id == "Exception"
@@ -173,6 +256,12 @@ def _scan_design_structure(
             flags.append("feature-switch")
         if defensive_guards >= 3:
             flags.append("defensive-guards")
+        if max_class_locks >= 4:
+            flags.append("lock-sprawl")
+        if bypass_kwargs >= 3:
+            flags.append("bypass-kwargs")
+        if daemon_threads >= 3:
+            flags.append("daemon-thread-sprawl")
 
         if flags:
             signals.append(
@@ -187,10 +276,62 @@ def _scan_design_structure(
                     "max_elif": max_elif,
                     "feature_switches": feature_switches,
                     "defensive_guards": defensive_guards,
+                    "max_class_locks": max_class_locks,
+                    "bypass_kwargs": bypass_kwargs,
+                    "daemon_threads": daemon_threads,
                     "flags": flags,
                 }
             )
     return signals
+
+
+HUNK_HEADER_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
+
+
+def _scan_added_attr_probes(
+    repo_root: Path, diff_start: str, head: str, py_files: list[str]
+) -> list[dict[str, object]]:
+    """List every added hasattr() or 3-arg getattr() call in product rlinf/ code."""
+    probes: list[dict[str, object]] = []
+    for path in sorted(py_files):
+        if not path.startswith("rlinf/") or not path.endswith(".py"):
+            continue
+        source = _git(repo_root, "show", f"{head}:{path}", check=False)
+        if not source.strip():
+            continue
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        diff = _git(
+            repo_root, "diff", "-U0", f"{diff_start}..{head}", "--", path, check=False
+        )
+        added_lines: set[int] = set()
+        for hunk in HUNK_HEADER_RE.finditer(diff):
+            start, count = int(hunk[1]), int(hunk[2] or 1)
+            added_lines.update(range(start, start + count))
+        if not added_lines:
+            continue
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)):
+                continue
+            is_hasattr = node.func.id == "hasattr" and len(node.args) >= 2
+            is_getattr_default = node.func.id == "getattr" and len(node.args) >= 3
+            if not (is_hasattr or is_getattr_default):
+                continue
+            if node.lineno not in added_lines:
+                continue
+            target = node.args[0]
+            snippet = " ".join((ast.get_source_segment(source, node) or "").split())
+            probes.append(
+                {
+                    "path": path,
+                    "line": node.lineno,
+                    "self_probe": isinstance(target, ast.Name) and target.id == "self",
+                    "snippet": snippet,
+                }
+            )
+    return probes
 
 
 def _scan_tooling_signals(
@@ -313,6 +454,68 @@ def _scan_docs_signals(
         "index_or_partial_touched": index_docs[:8],
         "dense_pages": dense_pages[:8],
     }
+
+
+def _scan_cli_bypass_signals(
+    repo_root: Path, merge_base: str, head: str, changed_files: set[str]
+) -> list[dict[str, object]]:
+    """Flag added lines in CI test workflows, e2e tests, or docs that bypass rlinf-cli."""
+    targets = sorted(
+        f
+        for f in changed_files
+        if (
+            (
+                f.startswith(".github/workflows/")
+                and f.endswith("-tests.yml")
+                and f != ".github/workflows/ci-tests.yml"
+            )
+            or f.startswith(("docs/", "tests/e2e_tests/"))
+            or f in ("README.md", "README.zh-CN.md", "AGENTS.md")
+        )
+        and not any(ex in f for ex in CLI_BYPASS_EXEMPT_DOCS)
+    )
+    if not targets:
+        return []
+
+    hits: list[dict[str, object]] = []
+    for path in targets:
+        diff = _git(
+            repo_root, "diff", "-U0", f"{merge_base}..{head}", "--", path, check=False
+        )
+        cur_line = 0
+        for raw in diff.splitlines():
+            if raw.startswith("@@"):
+                m = re.search(r"\+(\d+)", raw)
+                cur_line = int(m.group(1)) if m else 0
+                continue
+            if not raw.startswith("+") or raw.startswith("+++"):
+                continue
+            text = raw[1:].strip()
+            lineno = cur_line
+            cur_line += 1
+            if not text or text.startswith("#"):
+                continue
+            for kind, pat in CLI_BYPASS_PATTERNS:
+                m = pat.search(text)
+                if not m:
+                    continue
+                if kind == "e2e-run-sh-bypass" and m.group(1) in ALLOWED_NON_CLI_E2E_SH:
+                    continue
+                if kind == "example-run-sh-bypass" and (
+                    m.group(1).startswith(ALLOWED_NON_CLI_DOC_SH)
+                    or "evaluations/run_eval.sh mani-ood" in text
+                ):
+                    continue
+                hits.append(
+                    {
+                        "path": path,
+                        "line": lineno,
+                        "kind": kind,
+                        "snippet": text[:120],
+                    }
+                )
+                break
+    return hits[:20]
 
 
 def _git(repo_root: Path, *args: str, check: bool = True) -> str:
@@ -517,8 +720,12 @@ def build_brief(
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
     design_signals = _scan_design_structure(repo_root, head, changed_py)
+    added_attr_probes = _scan_added_attr_probes(repo_root, diff_start, head, changed_py)
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
+    cli_bypass_signals = _scan_cli_bypass_signals(
+        repo_root, diff_start, head, changed_files
+    )
 
     total_changed_lines = total_added + total_deleted
     needs_blind_pass = bool(
@@ -538,8 +745,10 @@ def build_brief(
         "needs_blind_pass": needs_blind_pass,
         "partitions": {k: sorted(v) for k, v in partitions.items() if v},
         "design_signals": design_signals,
+        "added_attr_probes": added_attr_probes,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
+        "cli_bypass_signals": cli_bypass_signals,
         "untouched_consumers": untouched,
         "recent_main_history": history,
     }
@@ -573,8 +782,23 @@ def _render_text(brief: dict[str, object]) -> str:
                 f"globals={sig['globals']} (mutable={sig['mutable_globals']}), "
                 f"elif>=3={sig['long_elifs']} (max={sig['max_elif']}), "
                 f"feature_switches={sig['feature_switches']}, "
-                f"defensive_guards={sig['defensive_guards']} -> [{flags}]"
+                f"defensive_guards={sig['defensive_guards']}, "
+                f"locks={sig['max_class_locks']}, "
+                f"bypass_kwargs={sig['bypass_kwargs']}, "
+                f"daemon_threads={sig['daemon_threads']} -> [{flags}]"
             )
+
+    added_attr_probes: list[dict[str, object]] = brief.get("added_attr_probes", [])  # type: ignore[assignment]
+    if added_attr_probes:
+        lines.append("")
+        lines.append(
+            f"Added hasattr/getattr probes in rlinf/ ({len(added_attr_probes)} — audit against mock-appeasing guards):"
+        )
+        for item in added_attr_probes[:20]:
+            tag = " [self-probe]" if item["self_probe"] else ""
+            lines.append(f"  - {item['path']}:{item['line']}{tag}: `{item['snippet']}`")
+        if len(added_attr_probes) > 20:
+            lines.append(f"  - ... (+{len(added_attr_probes) - 20} more)")
 
     tooling_signals: dict[str, object] = brief["tooling_signals"]  # type: ignore[assignment]
     if tooling_signals:
@@ -603,6 +827,17 @@ def _render_text(brief: dict[str, object]) -> str:
                 for d in docs_signals["dense_pages"]  # type: ignore[attr-defined]
             )
             lines.append(f"  - dense paragraphs: {top_dense}")
+
+    cli_bypass: list[dict[str, object]] = brief["cli_bypass_signals"]  # type: ignore[assignment]
+    if cli_bypass:
+        lines.append("")
+        lines.append(
+            f"CLI-first bypass signals ({len(cli_bypass)} added line(s) bypassing rlinf-cli):"
+        )
+        for item in cli_bypass:
+            lines.append(
+                f"  - {item['path']}:{item['line']} [{item['kind']}] `{item['snippet']}`"
+            )
 
     untouched: list[dict[str, object]] = brief["untouched_consumers"]  # type: ignore[assignment]
     lines.append("")
