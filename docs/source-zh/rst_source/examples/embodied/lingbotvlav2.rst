@@ -14,7 +14,7 @@ LingbotVLA 2.0 强化学习
 概览
 ----------------------------------------
 
-用 PPO 或 GRPO 训练 LingbotVLA 2.0，完成 RoboTwin 2.0 的 ``click_bell`` 任务。
+在 RoboTwin 2.0 上训练 LingbotVLA 2.0 时，``click_bell`` 任务可选 PPO 或 GRPO，``hanging_mug`` 任务使用 GRPO。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -32,7 +32,7 @@ LingbotVLA 2.0 强化学习
    .. grid-item-card:: 任务
       :text-align: center
 
-      Click Bell
+      Click Bell · Hanging Mug
 
    .. grid-item-card:: 硬件
       :text-align: center
@@ -61,6 +61,10 @@ LingbotVLA 2.0 强化学习
      - Click Bell
      - ``robotwin_click_bell_grpo_lingbotvlav2``
      - 每组采样 8 条轨迹，使用 GRPO 训练动作专家，无需价值头。
+   * - RoboTwin
+     - Hanging Mug
+     - ``robotwin_hanging_mug_grpo_lingbotvlav2``
+     - GRPO 训练使用随机种子，每条轨迹最多 900 步。
 
 观测与动作
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -126,6 +130,8 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
            - ``examples/embodiment/config/robotwin_click_bell_ppo_lingbotvlav2.yaml``
          * - GRPO（Click Bell）
            - ``examples/embodiment/config/robotwin_click_bell_grpo_lingbotvlav2.yaml``
+         * - GRPO（Hanging Mug）
+           - ``examples/embodiment/config/robotwin_hanging_mug_grpo_lingbotvlav2.yaml``
          * - 模型默认配置（与评测共用）
            - ``examples/embodiment/config/model/lingbotvlav2.yaml``
 
@@ -161,6 +167,14 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 
          rlinf train robotwin_click_bell_grpo_lingbotvlav2
 
+      在 Hanging Mug 的 GRPO 配置中填入相同的路径。每条轨迹最多 900 步（``max_episode_steps: 900``），每批采样 4 轮（``rollout_epoch: 4``），共收集 256 条轨迹（``global_batch_size: 256``）。
+
+      RLinf 为 22 个 RoboTwin 任务提供了种子列表，其中不含 ``hanging_mug``。保留 ``seeds_path: null`` 即可自动使用随机种子。
+
+      .. code-block:: bash
+
+         rlinf train robotwin_hanging_mug_grpo_lingbotvlav2
+
       .. dropdown:: 进阶配置（可选）
 
          - **断点续训**：在训练配置中将 ``runner.resume_dir`` 设为已保存的 checkpoint 目录。
@@ -169,37 +183,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
          - **混合精度**：actor 以 ``fp32`` 保存可训练的动作专家权重以避免小学习率更新被舍入，FSDP2 仍以 ``bf16`` 计算，rollout 保留 ``bf16`` 权重副本。
          - **梯度检查点**：配置默认开启 ``actor.fsdp_config.gradient_checkpointing``\ ，以降低 fp32 6B actor 的激活显存占用；显存充足时可设为 ``false``\ ，以显存换吞吐。
          - **log-prob 漂移保护**：每次更新前 actor 重新计算每个采样 SDE 步的概率。若样本在 rollout 与 actor 间的总 log-probability 差值超过 ``algorithm.max_recompute_logprob_gap: 1.0e-3``，训练停止；最大差值记录在 ``actor/rollout_train_joint_logprob_gap_max``。
-         - **独立评测**：按 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 的 LingbotVLA 2.0 标签页操作。在 ``evaluations/robotwin/robotwin_click_bell_lingbotvlav2_eval.yaml`` 中填写 RoboTwin 资产目录、模型路径和 checkpoint 路径：
-
-           .. code-block:: yaml
-
-              cluster:
-                component_placement:
-                  rollout: 0-3  # 8 卡主机使用 0-7
-                  env: 0-3
-
-              env:
-                eval:
-                  assets_path: ./RoboTwin
-
-              runner:
-                ckpt_path: ./logs/<timestamp>-robotwin_click_bell_ppo_lingbotvlav2/robotwin_ppo_lingbotvlav2/checkpoints/global_step_100/actor/model_state_dict/full_weights.pt
-
-              rollout:
-                model:
-                  model_path: ./lingbot-vla-v2-6b-robotwin/checkpoints/global_step_50000/hf_ckpt
-                  tokenizer_path: ./Qwen3-VL-4B-Instruct
-                  lingbotvlav2:
-                    training_config_path: ./lingbot-vla-v2-6b-robotwin/lingbotvla_cli.yaml
-                    robot_config_path: ./.venv/lingbot-vla-v2/configs/robot_configs/robotwin.yaml
-                    stats_path: ./.venv/lingbot-vla-v2/assets/norm_stats/robotwin.json
-
-           评测 GRPO checkpoint 时使用 GRPO checkpoint 路径，并在同一 YAML 中设置 ``rollout.model.add_value_head: false``\ 。然后运行：
-
-           .. code-block:: bash
-
-              export ROBOTWIN_PATH=$PWD/RoboTwin
-              rlinf eval robotwin_click_bell_lingbotvlav2_eval
+         - **独立评测 Click Bell**：评测 PPO 或 GRPO checkpoint 时，请参阅 :doc:`RoboTwin 评测指南 <../../evaluations/guides/robotwin>` 中的 LingbotVLA 2.0 标签页。
 
 可视化与结果
 ----------------------------------------
@@ -219,7 +203,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 Checkpoint 评测
 ~~~~~~~~~~~~~~~~~~
 
-所有 checkpoint 使用相同的 64 个固定环境种子评测，每条轨迹最多 400 步，``rollout.model.eval_seed=0``：
+下表是 Click Bell 的评测结果。各 checkpoint 均使用相同的 64 个固定环境种子，每条轨迹最多 400 步，``rollout.model.eval_seed=0``。
 
 .. list-table:: LingbotVLA 2.0 在 RoboTwin 任务上的评测结果（n=64）
    :header-rows: 1
@@ -233,6 +217,6 @@ Checkpoint 评测
      - **100.00%**
      - **100.00%**
 
-在当前版本下，官方权重在默认的 0.01 m 相机近裁剪面下达到 100.00%（64/64）。将 ``env.eval.camera_near`` 设为 0.1 时，同一权重的成功率为 78.13%（50/64）：腕部视角看不到夹爪手指，分数差异来自相机设置。
+官方权重在默认的 0.01 m 相机近裁剪面下达到 100.00%（64/64）。将 ``env.eval.camera_near`` 设为 0.1 时，同一权重的成功率为 78.13%（50/64）：腕部视角看不到夹爪手指，分数差异来自相机设置。
 
 比较 checkpoint 时，保持环境种子、worker placement、batch size 和 ``rollout.model.eval_seed`` 一致。评测的初始噪声由 ``eval_seed`` 决定，不受模型初始化影响。

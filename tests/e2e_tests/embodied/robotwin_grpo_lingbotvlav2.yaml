@@ -19,9 +19,10 @@ runner:
   max_epochs: 2
   max_steps: 2
   val_check_interval: -1
-  save_interval: 2
+  save_interval: -1
   logger:
     experiment_name: robotwin_vla2_grpo_smoke
+    logger_backends: null
 
 env:
   train:

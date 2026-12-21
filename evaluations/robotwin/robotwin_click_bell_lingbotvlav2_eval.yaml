@@ -14,9 +14,9 @@ hydra:
 cluster:
   num_nodes: 1
   # Eight rollout workers and eight env workers, one GPU each: 8 envs per
-  # worker, the smallest per-process load for 64 scenes on 8 cards. Use
-  # rollout=0-3 and env=0-3 for the four-GPU 80 GB layout behind the reported
-  # 64-seed results (16 envs per worker).
+  # worker, the smallest per-process load for 64 scenes on 8 cards. Adjust
+  # rollout and env to the GPUs you want to use, keeping 64 envs evenly
+  # divisible across workers (for example 0-3 on four GPUs, 16 envs per worker).
   component_placement:
     rollout: 0-7
     env: 0-7
