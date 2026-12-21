@@ -14,9 +14,26 @@
 
 """Unified environment serving, clients, process launchers, and protocol adapters."""
 
-from .client import EnvClient, EnvEndpointInfo, SyncEnvClient
-from .openenv import OpenEnvAdapter, OpenEnvState, ToolResult, ToolSchema
-from .server import EnvServer
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .client import EnvClient, EnvEndpointInfo, SyncEnvClient
+    from .openenv import OpenEnvAdapter, OpenEnvState, ToolResult, ToolSchema
+    from .server import EnvServer
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "EnvClient": ".client",
+    "EnvEndpointInfo": ".client",
+    "EnvServer": ".server",
+    "OpenEnvAdapter": ".openenv",
+    "OpenEnvState": ".openenv",
+    "SyncEnvClient": ".client",
+    "ToolResult": ".openenv",
+    "ToolSchema": ".openenv",
+}
 
 __all__ = [
     "EnvClient",
@@ -28,3 +45,14 @@ __all__ = [
     "ToolResult",
     "ToolSchema",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve serving exports lazily so child subprocesses avoid importing aiohttp/torch."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

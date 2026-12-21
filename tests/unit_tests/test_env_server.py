@@ -7001,3 +7001,25 @@ def test_cancel_during_env_build_restart_closed_poisoned_send_fault_and_spec_dir
         assert all(not p.is_alive() for p in bve._pool._procs)
     finally:
         bve.close()
+
+    # 6. Importing rlinf.envs.serving.inspector (used by spawned ProcessEnv children)
+    #    must not eagerly pull aiohttp or torch via rlinf/envs/serving/__init__.py.
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; "
+                "from rlinf.envs.serving.inspector import _EnvInspector; "
+                "assert _EnvInspector is not None; "
+                "assert 'aiohttp' not in sys.modules, 'aiohttp eagerly imported'; "
+                "assert 'torch' not in sys.modules, 'torch eagerly imported'; "
+                "print('LAZY_SERVING_OK')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "LAZY_SERVING_OK" in res.stdout

@@ -986,41 +986,48 @@ class LocalConnection:
                 child process so abnormal crashes (e.g. ``SIGKILL``) never leak
                 ``/dev/shm`` entries.
         """
+        peer_pool_to_unlink: str | None = None
+        sock: socket.socket | None = None
+        send_shm: SHMBufferPool | None = None
+        recv_shm: SHMBufferPool | None = None
+        ipc_devs: tuple[str, ...] = ()
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            sock = self._sock
-            self._sock = None
-            send_shm = self._send_shm_box[0]
-            self._send_shm_box[0] = None
-            recv_shm = self._recv_shm_box[0]
-            self._recv_shm_box[0] = None
-            self._recv_buf_cache.clear()
-            peer_pool_name = self._peer_pool_name
-            self._peer_pool_name = None
-            ipc_devs = tuple(self._used_accel_ipc_devs)
-            self._used_accel_ipc_devs.clear()
-            self._pending_recv.clear()
-        self._finalizer.detach()
-        self._cleanup_handles(
-            sock,
-            [send_shm],
-            [recv_shm],
-            {},
-        )
-        if peer_dead and self._is_owner_end and peer_pool_name is not None:
+            if peer_dead and self._is_owner_end and self._peer_pool_name is not None:
+                peer_pool_to_unlink = self._peer_pool_name
+                self._peer_pool_name = None
+            already_closed = self._closed
+            if not already_closed:
+                self._closed = True
+                sock = self._sock
+                self._sock = None
+                send_shm = self._send_shm_box[0]
+                self._send_shm_box[0] = None
+                recv_shm = self._recv_shm_box[0]
+                self._recv_shm_box[0] = None
+                self._recv_buf_cache.clear()
+                ipc_devs = tuple(self._used_accel_ipc_devs)
+                self._used_accel_ipc_devs.clear()
+                self._pending_recv.clear()
+        if not already_closed:
+            self._finalizer.detach()
+            self._cleanup_handles(
+                sock,
+                [send_shm],
+                [recv_shm],
+                {},
+            )
+            if ipc_devs and sys.modules.get("torch") is not None:
+                import gc
+
+                from ..transport.accel_plane import AccelPlane
+
+                gc.collect()
+                for dev_str in ipc_devs:
+                    with contextlib.suppress(Exception):
+                        AccelPlane.ipc_collect(dev_str)
+        if peer_pool_to_unlink is not None:
             with contextlib.suppress(OSError):
-                SHMBufferPool.unlink_name(peer_pool_name)
-        if ipc_devs and sys.modules.get("torch") is not None:
-            import gc
-
-            from ..transport.accel_plane import AccelPlane
-
-            gc.collect()
-            for dev_str in ipc_devs:
-                with contextlib.suppress(Exception):
-                    AccelPlane.ipc_collect(dev_str)
+                SHMBufferPool.unlink_name(peer_pool_to_unlink)
 
     def __enter__(self) -> LocalConnection:
         """Return self on context manager entry."""

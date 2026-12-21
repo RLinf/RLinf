@@ -5851,3 +5851,41 @@ def test_local_connection_protocol_error_poisoning_and_phase1_accel_encode_safet
     finally:
         a.close()
         b.close()
+
+    # 3. close(peer_dead=True) still unlinks the dead peer's POSIX SHM segment even
+    #    after an earlier error-path close(peer_dead=False) marked the connection closed.
+    from pathlib import Path
+
+    parent, child = LocalConnection.pair()
+    try:
+        big = np.arange(100_000, dtype=np.uint8)
+        send_err: list[BaseException] = []
+
+        def _child_send() -> None:
+            try:
+                child.send({"img": big}, timeout=5.0)
+            except BaseException as exc:
+                send_err.append(exc)
+
+        sender = threading.Thread(target=_child_send)
+        sender.start()
+        got = parent.recv(timeout=5.0)
+        sender.join(timeout=5.0)
+        assert not send_err, f"Child SHM send failed: {send_err}"
+        assert np.array_equal(got["img"], big)
+        peer_pool_name = parent._peer_pool_name
+        assert peer_pool_name is not None
+        shm_path = Path("/dev/shm") / peer_pool_name.lstrip("/")
+        # Simulate error-path self.close() before supervisor kills/reaps dead child.
+        parent.close(peer_dead=False)
+        assert parent.closed
+        if shm_path.parent.is_dir():
+            assert shm_path.exists()
+        # Supervisor close(peer_dead=True) must still unlink peer_pool_name idempotently.
+        parent.close(peer_dead=True)
+        if shm_path.parent.is_dir():
+            assert not shm_path.exists()
+        parent.close(peer_dead=True)
+    finally:
+        parent.close(peer_dead=True)
+        child.close()
