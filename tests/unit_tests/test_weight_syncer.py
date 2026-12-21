@@ -4511,6 +4511,7 @@ def weight_sync_receiver(monkeypatch):
         scheduler._actor_group_name = "actor"
         scheduler.actor_weight_rank = 0
         scheduler.cfg = SimpleNamespace(rollout=SimpleNamespace(enforce_eager=False))
+        scheduler.server_args = SimpleNamespace(speculative_algorithm=None)
         scheduler.model_config = SimpleNamespace(is_multimodal=multimodal)
         scheduler.rollout_sync_mode = RolloutSyncMode.DISAGGREGATED
         scheduler.weight_reload = "sync"
@@ -5261,8 +5262,6 @@ class TestMegatronSGLangWeightSync:
     def test_sglang_weight_sync_frozen_draft_embed_head_guard(
         self, weight_sync_receiver, algorithm
     ):
-        from omegaconf import OmegaConf
-
         from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
 
         expected = {
@@ -5273,14 +5272,7 @@ class TestMegatronSGLangWeightSync:
             expected,
             [{name: value.clone() for name, value in expected.items()}],
         )
-        scheduler.cfg = OmegaConf.create(
-            {
-                "rollout": {
-                    "enforce_eager": False,
-                    "sglang": {"speculative_algorithm": algorithm},
-                }
-            }
-        )
+        scheduler.server_args = SimpleNamespace(speculative_algorithm=algorithm)
         draft = torch.nn.Module()
         for name, value in expected.items():
             draft.register_parameter(
