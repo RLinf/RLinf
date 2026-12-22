@@ -4730,8 +4730,9 @@ def test_embodied_session_server_pure_adapter_dispatch_and_metrics():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("with_session_server", [True, False])
 @pytest.mark.parametrize("bad_reply", [[4, 4], [4, 5], [5], [5, None], []])
-def test_embodied_runner_publishes_once_per_sync(bad_reply):
+def test_embodied_runner_publishes_once_per_sync(with_session_server, bad_reply):
     from rlinf.runners.embodied_runner import EmbodiedRunner
 
     sent = []
@@ -4744,30 +4745,40 @@ def test_embodied_runner_publishes_once_per_sync(bad_reply):
             return SimpleNamespace(wait=lambda: None)
 
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
-    runner._publication_version = 0
+    runner.publication_version = 0
     runner.actor = _Actor()
     runner.rollout = SimpleNamespace(
         worker_info_list=[0, 1],
         sync_model_from_actor=lambda: SimpleNamespace(wait=lambda: next(replies)),
     )
-    runner.session_server = SimpleNamespace(
-        set_loaded_versions=lambda versions: SimpleNamespace(
-            wait=lambda: loaded.append(versions)
+    runner.session_server = (
+        SimpleNamespace(
+            set_loaded_versions=lambda versions: SimpleNamespace(
+                wait=lambda: loaded.append(versions)
+            )
         )
+        if with_session_server
+        else None
     )
     for step in (0, 1, 1, 8):
         runner.global_step = step
         runner.update_rollout_weights()
     assert sent == [1, 2, 3, 4]
-    assert loaded == [{0: v, 1: v} for v in sent]
+    if with_session_server:
+        assert loaded == [{0: v, 1: v} for v in sent]
+    else:
+        assert loaded == []
 
     # A peer may have committed even if another reply is stale or missing.
     with pytest.raises(RuntimeError, match="Expected weight version 5"):
         runner.update_rollout_weights()
-    assert len(loaded) == 4
+    assert len(loaded) == (4 if with_session_server else 0)
     runner.update_rollout_weights()
     assert sent[-2:] == [5, 6]
-    assert loaded[-1] == {0: 6, 1: 6}
+    if with_session_server:
+        assert loaded[-1] == {0: 6, 1: 6}
+    else:
+        assert loaded == []
 
 
 def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
@@ -4866,7 +4877,7 @@ def test_embodied_runner_coordinates_session_offload_metrics_and_liveness():
     runner.actor = _Actor()
     runner.actor.worker_group_name = "ActorGroup"
     runner.rollout = _Rollout()
-    runner._publication_version = 0
+    runner.publication_version = 0
     runner.session_server = _SessionServer()
     runner.session_server.worker_group_name = "SessionServer"
     runner.session_router = _SessionRouter()

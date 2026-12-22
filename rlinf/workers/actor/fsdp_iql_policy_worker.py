@@ -750,7 +750,7 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
             state_dict = self.model.state_dict()
         return state_dict
 
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(self, publication_version: int) -> None:
         """Sync policy weights to rollout workers using the configured weight syncer."""
         if self.enable_offload:
             if not self.is_optimizer_offloaded:
@@ -796,7 +796,12 @@ class EmbodiedIQLFSDPPolicy(EmbodiedFSDPActor):
                 is_sender=self._is_weight_sender,
             )
 
-        await self.weight_syncer.sync(state_dict, send_func, version=self.version)
+        await self.weight_syncer.sync(
+            state_dict,
+            send_func,
+            policy_step=int(self.version),
+            version=publication_version,
+        )
 
         if self.enable_offload:
             assert not self.is_weight_offloaded, (

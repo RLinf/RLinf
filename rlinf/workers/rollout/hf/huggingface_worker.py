@@ -172,6 +172,7 @@ class MultiStepRolloutWorker(Worker):
         self.collect_final_values = self.cfg.rollout.get("collect_final_values", True)
         self.gc_after_weight_sync = self.cfg.rollout.get("gc_after_weight_sync", True)
         self.version = 0
+        self.policy_step = 0
         self.global_step = 0
         self.finished_episodes = None
 
@@ -768,7 +769,7 @@ class MultiStepRolloutWorker(Worker):
                         offset += source.size
                     request = replace(request, dones=reset_mask)
             return self.prefix_runtime.predict(
-                request, mode=mode, version=self.version, stage_id=stage_id
+                request, mode=mode, version=self.policy_step, stage_id=stage_id
             )
         if self.rlt_feature_model is not None:
             return predict_rlt_actions(
@@ -778,7 +779,7 @@ class MultiStepRolloutWorker(Worker):
                 env_obs=request.obs,
                 final_obs=request.final_obs,
                 mode=mode,
-                version=self.version,
+                version=self.policy_step,
                 rlt_switch_flags=request.rlt_switch_flags,
                 intervene_requested=request.intervene_flags,
                 expert_model=self.expert_model,
@@ -812,15 +813,19 @@ class MultiStepRolloutWorker(Worker):
             forward_inputs=result["forward_inputs"],
             trajectory_infos=result.get("trajectory_infos", {}),
             versions=torch.full_like(
-                result["prev_logprobs"], float(self.version), dtype=torch.float32
+                result["prev_logprobs"], float(self.policy_step), dtype=torch.float32
             )
             if self.collect_prev_infos
             else None,
         )
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self):
-        """Sync model parameters from the actor worker."""
+    async def sync_model_from_actor(self) -> int:
+        """Sync model parameters from the actor worker.
+
+        Returns:
+            The applied weight version.
+        """
 
         async def recv_func() -> Any:
             return await self.broadcast(
@@ -854,16 +859,18 @@ class MultiStepRolloutWorker(Worker):
                 send=send_func,
             )
 
-        applied_version = await self.weight_syncer.apply(self.hf_model, recv_func)
-        self.version = applied_version
+        self.version = await self.weight_syncer.apply(self.hf_model, recv_func)
+        self.policy_step = self.weight_syncer.last_policy_step
         if self.finished_episodes is None:
-            self.finished_episodes = self.version * self.train_trajectories_per_step
+            self.finished_episodes = self.policy_step * self.train_trajectories_per_step
         if hasattr(self.hf_model, "set_global_step"):
-            self.hf_model.set_global_step(applied_version)
+            if self.prefix_runtime is None and self.rlt_feature_model is None:
+                self.hf_model.set_global_step(self.policy_step)
 
         if self.gc_after_weight_sync:
             gc.collect()
             self.torch_platform.empty_cache()
+        return int(self.version)
 
     @classmethod
     def _infer_policy_input_batch_size(cls, policy_input: PolicyInput) -> int:

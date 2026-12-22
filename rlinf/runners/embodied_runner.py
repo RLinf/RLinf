@@ -80,7 +80,6 @@ class EmbodiedRunner:
         self.actor = actor
         self.rollout = rollout
         self.session_server = session_server
-        self._publication_version = 0
         self.session_router = session_router
         self._rollout_data_worker = (
             self.session_server if self.session_server is not None else self.rollout
@@ -151,6 +150,7 @@ class EmbodiedRunner:
         self.consumed_samples = 0
         # the step here is GRPO step
         self.global_step = 0
+        self.publication_version = 0
 
         # compute `max_steps`
         self.set_max_steps()
@@ -267,17 +267,15 @@ class EmbodiedRunner:
             raise
 
     def update_rollout_weights(self) -> None:
-        """Publish actor weights and record the version confirmed by all servers."""
-        sync_kwargs = {}
-        if self.session_server is not None:
-            # Training and evaluation can publish different weights at the same step.
-            # Reserve the version before sending in case only some servers commit.
-            self._publication_version += 1
-            sync_kwargs["publication_version"] = self._publication_version
-            num_workers = len(self.rollout.worker_info_list)
+        """Publish actor weights and verify the version confirmed by all rollout workers."""
+        # Training and evaluation can publish different weights at the same step.
+        # Reserve the version before sending in case only some workers commit.
+        self.publication_version += 1
 
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
-        actor_handle: Handle = self.actor.sync_model_to_rollout(**sync_kwargs)
+        actor_handle: Handle = self.actor.sync_model_to_rollout(
+            publication_version=self.publication_version
+        )
         # Surface errors from either side without waiting on a blocked peer.
         if isinstance(actor_handle, Handle) and isinstance(rollout_handle, Handle):
             while not actor_handle.done() and not rollout_handle.done():
@@ -288,20 +286,23 @@ class EmbodiedRunner:
         else:
             actor_handle.wait()
             versions = rollout_handle.wait()
+
+        num_workers = len(self.rollout.worker_info_list)
+        if (
+            not versions
+            or len(versions) != num_workers
+            or any(
+                type(version) is not int or version != self.publication_version
+                for version in versions
+            )
+        ):
+            raise RuntimeError(
+                f"Expected weight version {self.publication_version} from all "
+                f"{num_workers} rollout workers, got {versions}"
+            )
         if self.session_server is not None:
-            expected = self._publication_version
-            if (
-                not versions
-                or len(versions) != num_workers
-                or any(
-                    type(version) is not int or version != expected
-                    for version in versions
-                )
-            ):
-                raise RuntimeError(
-                    f"Expected weight version {expected} from all {num_workers} rollout "
-                    f"workers, got {versions}"
-                )
+            # SessionServer does not receive weights directly; forward the
+            # confirmed serving versions so it can gate and stamp train rollouts.
             self.session_server.set_loaded_versions(dict(enumerate(versions))).wait()
 
     def _wait_with_session_server(self, handle: Handle):

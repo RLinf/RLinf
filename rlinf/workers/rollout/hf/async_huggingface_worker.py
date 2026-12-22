@@ -89,7 +89,7 @@ class AsyncMultiStepRolloutWorker(MultiStepRolloutWorker):
         )
         while True:
             capacity = (
-                self.staleness_threshold + self.version + 1
+                self.staleness_threshold + self.policy_step + 1
             ) * self.train_trajectories_per_step
             if self.finished_episodes + self.train_trajectories_per_step <= capacity:
                 break

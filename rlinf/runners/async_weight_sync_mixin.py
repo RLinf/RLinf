@@ -99,8 +99,11 @@ class AsyncWeightSyncMixin:
             )
             return
 
+        self.publication_version += 1
         rollout_apply_handle: Handle = self.rollout.request_actor_sync_model()
-        actor_handle: Handle = self.actor.sync_model_to_rollout()
+        actor_handle: Handle = self.actor.sync_model_to_rollout(
+            publication_version=self.publication_version
+        )
         self._pending_rollout_weight_sync = (rollout_apply_handle, actor_handle)
 
     def drain_pending_rollout_weight_sync(self) -> None:

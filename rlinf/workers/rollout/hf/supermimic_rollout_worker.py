@@ -74,7 +74,7 @@ class SuperMimicRolloutWorker(MultiStepRolloutWorker):
             )
 
     @Worker.timer("sync_model_from_actor")
-    async def sync_model_from_actor(self):
+    async def sync_model_from_actor(self) -> int:
         if not self._use_direct_weight_sync:
             return await super().sync_model_from_actor()
         self.recv_tensor(
@@ -84,6 +84,7 @@ class SuperMimicRolloutWorker(MultiStepRolloutWorker):
         )
         self._sync_packer.unpack()
         self.version += 1
+        return int(self.version)
 
     @Worker.timer("serve")
     def serve(self, num_steps: int) -> None:

@@ -102,9 +102,11 @@ class EmptyWeightPatch:
     Patch payload used when no synchronized tensor values changed.
 
     Attributes:
+        policy_step: Learner step associated with this weight update.
         version: Weight version represented by this empty patch.
     """
 
+    policy_step: torch.Tensor
     version: torch.Tensor
 
     def to(
@@ -114,7 +116,7 @@ class EmptyWeightPatch:
         Move the empty patch metadata to a device.
 
         Args:
-            device: Target device for the version tensor.
+            device: Target device for the metadata tensors.
             non_blocking: Whether to request non-blocking tensor movement.
 
         Returns:
@@ -122,6 +124,7 @@ class EmptyWeightPatch:
         """
         device = normalize_device(device)
         return EmptyWeightPatch(
+            policy_step=self.policy_step.to(device=device, non_blocking=non_blocking),
             version=self.version.to(device=device, non_blocking=non_blocking),
         )
 
@@ -133,7 +136,7 @@ class EmptyWeightPatch:
             A list of all tensor fields in the order they are defined in the
             dataclass.
         """
-        return [self.version]
+        return [self.policy_step, self.version]
 
 
 @dataclass
@@ -147,6 +150,7 @@ class WeightPatch:
     the changed values.
 
     Attributes:
+        policy_step: Learner step associated with this weight update.
         version: Weight version represented by this patch.
         ordinals: State dict key ordinals for tensors with at least one changed
             value.
@@ -157,6 +161,7 @@ class WeightPatch:
             tensors.
     """
 
+    policy_step: torch.Tensor
     version: torch.Tensor
     ordinals: torch.Tensor
     nnz_per_tensor: torch.Tensor
@@ -178,6 +183,7 @@ class WeightPatch:
         """
         device = normalize_device(device)
         return WeightPatch(
+            policy_step=self.policy_step.to(device=device, non_blocking=non_blocking),
             version=self.version.to(device=device, non_blocking=non_blocking),
             ordinals=self.ordinals.to(device=device, non_blocking=non_blocking),
             nnz_per_tensor=self.nnz_per_tensor.to(
@@ -196,6 +202,7 @@ class WeightPatch:
             dataclass.
         """
         return [
+            self.policy_step,
             self.version,
             self.ordinals,
             self.nnz_per_tensor,
@@ -215,6 +222,7 @@ class CompressedWeightPatch:
     each compressed field.
 
     Attributes:
+        policy_step: Learner step associated with this weight update.
         version: Weight version represented by this patch.
         ordinals: State dict key ordinals for tensors with changed values.
         nnz_per_tensor: Number of changed values for each ordinal.
@@ -226,6 +234,7 @@ class CompressedWeightPatch:
         values_dtype_code: Encoded dtype metadata for decompressed values.
     """
 
+    policy_step: torch.Tensor
     version: torch.Tensor
     ordinals: torch.Tensor
     nnz_per_tensor: torch.Tensor
@@ -244,6 +253,7 @@ class CompressedWeightPatch:
             dataclass.
         """
         return [
+            self.policy_step,
             self.version,
             self.ordinals,
             self.nnz_per_tensor,
@@ -405,6 +415,7 @@ class PatchBuilder(ABC):
     def create_patch(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
+        policy_step: torch.Tensor | int,
         version: torch.Tensor | int,
     ) -> EmptyWeightPatch | WeightPatch: ...
 
@@ -443,6 +454,7 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
     def create_patch(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
+        policy_step: torch.Tensor | int,
         version: torch.Tensor | int,
     ) -> EmptyWeightPatch | WeightPatch:
         # in case for DTensor but the snapshot is None, it still
@@ -455,11 +467,16 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
             for key in self.param_names_need_sync:
                 _ = materialize_tensor(state_dict[key])
             return EmptyWeightPatch(
+                policy_step=torch.as_tensor(
+                    policy_step,
+                    dtype=torch.int64,
+                    device=self.transport_device,
+                ),
                 version=torch.as_tensor(
                     version,
                     dtype=torch.int64,
                     device=self.transport_device,
-                )
+                ),
             )
 
         if set(state_dict.keys()) != set(self.ordered_keys):
@@ -556,6 +573,11 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
             rows_tensor = downscale_nonnegative_indices(torch.cat(row_chunks, dim=0))
             cols_tensor = downscale_nonnegative_indices(torch.cat(col_chunks, dim=0))
             patch = WeightPatch(
+                policy_step=torch.as_tensor(
+                    policy_step,
+                    dtype=torch.int64,
+                    device=row_chunks[0].device,
+                ),
                 version=torch.tensor(
                     version,
                     dtype=torch.int64,
@@ -572,9 +594,12 @@ class CPUSnapshotPatchBuilder(PatchBuilder):
         if patch_device is None:
             raise RuntimeError("Snapshot contains no tensors")
         patch = EmptyWeightPatch(
+            policy_step=torch.as_tensor(
+                policy_step, dtype=torch.int64, device=self.transport_device
+            ),
             version=torch.tensor(
                 version, dtype=torch.int64, device=self.transport_device
-            )
+            ),
         )
         return patch
 
@@ -651,6 +676,7 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
     def create_patch(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
+        policy_step: torch.Tensor | int,
         version: torch.Tensor | int,
     ) -> EmptyWeightPatch | WeightPatch:
         # in case for DTensor but the snapshot is None, it still
@@ -663,11 +689,16 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
             for param_name in self.param_names_need_sync:
                 _ = materialize_tensor(state_dict[param_name])
             return EmptyWeightPatch(
+                policy_step=torch.as_tensor(
+                    policy_step,
+                    dtype=torch.int64,
+                    device=self.transport_device,
+                ),
                 version=torch.as_tensor(
                     version,
                     dtype=torch.int64,
                     device=self.transport_device,
-                )
+                ),
             )
 
         if set(state_dict.keys()) != set(self.ordered_keys):
@@ -755,6 +786,11 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
             rows_tensor = downscale_nonnegative_indices(torch.cat(row_chunks, dim=0))
             cols_tensor = downscale_nonnegative_indices(torch.cat(col_chunks, dim=0))
             return WeightPatch(
+                policy_step=torch.as_tensor(
+                    policy_step,
+                    dtype=torch.int64,
+                    device=row_chunks[0].device,
+                ),
                 version=torch.tensor(
                     version,
                     dtype=torch.int64,
@@ -770,9 +806,12 @@ class GPUSnapshotPatchBuilder(PatchBuilder):
         if patch_device is None:
             raise RuntimeError("Snapshot contains no tensors")
         return EmptyWeightPatch(
+            policy_step=torch.as_tensor(
+                policy_step, dtype=torch.int64, device=self.transport_device
+            ),
             version=torch.tensor(
                 version, dtype=torch.int64, device=self.transport_device
-            )
+            ),
         )
 
 
@@ -904,6 +943,7 @@ class PatchWeightSyncer(WeightSyncer):
         for bucket in iter_named_tensor_buckets(
             selected_weights,
             0,
+            0,
             bucket_size=self.init_sync_bucket_size,
             bucket_device=self.transport_device,
             dtype_resolver=lambda key, _dtype: receiver_dtypes[key],
@@ -956,6 +996,7 @@ class PatchWeightSyncer(WeightSyncer):
             )
 
         total_buckets = int(bucket.pop(BucketWeightSyncer._TOTAL_BUCKETS_KEY).item())
+        bucket.pop(BucketWeightSyncer._SYNCER_POLICY_STEP_KEY)
         bucket.pop(BucketWeightSyncer._SYNCER_VERSION_KEY)
         fallback_keepalive: list[torch.Tensor] = []
         fallback_keepalive.extend(self._apply_init_weight_bucket(state_dict, bucket))
@@ -1083,19 +1124,21 @@ class PatchWeightSyncer(WeightSyncer):
     def create_patch(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
+        policy_step: torch.Tensor | int,
         version: torch.Tensor | int,
     ) -> EmptyWeightPatch | WeightPatch:
         if self.patch_builder is None:
             raise RuntimeError("Sender not initialized")
-        return self.patch_builder.create_patch(state_dict, version)
+        return self.patch_builder.create_patch(state_dict, policy_step, version)
 
     async def sync(
         self,
         state_dict: dict[str, torch.Tensor | DTensor],
         send: SendFn,
+        policy_step: int | torch.Tensor,
         version: int | torch.Tensor,
     ) -> None:
-        patch = self.create_patch(state_dict, version)
+        patch = self.create_patch(state_dict, policy_step, version)
         transport_patch = patch.to(
             device=self.transport_device,
             non_blocking=self.transport_device.type != "cpu",
@@ -1116,6 +1159,8 @@ class PatchWeightSyncer(WeightSyncer):
         fallback_keepalive: list[torch.Tensor] = []
         if self.transport_device.type == Worker.torch_device_type:
             fallback_keepalive = tensors_record_stream(payload.tensors())
+
+        self._last_policy_step = int(payload.policy_step.item())
 
         if isinstance(payload, EmptyWeightPatch):
             if fallback_keepalive:

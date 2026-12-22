@@ -387,7 +387,10 @@ def test_patch_weight_syncer_roundtrip_delta_enabled():
             sender_model.vector_buf[1] = 123.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=11
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=11,
+            version=11,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -439,14 +442,18 @@ def test_patch_weight_syncer_inactive_sender_returns_empty_patch():
         assert sender_syncer.patch_builder is not None
         assert sender_syncer.patch_builder.snapshot is None
 
-        patch = sender_syncer.create_patch(sender_model.state_dict(), version=11)
+        patch = sender_syncer.create_patch(
+            sender_model.state_dict(), policy_step=11, version=11
+        )
         assert isinstance(patch, EmptyWeightPatch)
         assert int(patch.version.item()) == 11
 
         async def _unused_send(_data):
             return None
 
-        await sender_syncer.sync(sender_model.state_dict(), _unused_send, version=12)
+        await sender_syncer.sync(
+            sender_model.state_dict(), _unused_send, policy_step=12, version=12
+        )
 
     asyncio.run(_run())
 
@@ -485,7 +492,7 @@ def test_patch_weight_syncer_roundtrip_delta_disabled():
             sender_model.vector_buf[0] = -5.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=3
+            sender_model.state_dict(), transport.sender_send, policy_step=3, version=3
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -533,7 +540,10 @@ def test_patch_weight_syncer_roundtrip_cuda_delta_enabled():
             sender_model.vector_buf[2] = -11.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=23
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=23,
+            version=23,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -579,7 +589,10 @@ def test_patch_weight_syncer_roundtrip_cuda_delta_disabled():
             sender_model.vector_buf[0] += 10.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=29
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=29,
+            version=29,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -627,14 +640,20 @@ def test_patch_weight_syncer_cpu_snapshot_cuda_state_roundtrip():
             sender_model.vector_buf[1] = -42.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=37
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=37,
+            version=37,
         )
         first_applied_version = await receiver_syncer.apply(
             receiver_model, transport.receiver_recv
         )
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=38
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=38,
+            version=38,
         )
         second_applied_version = await receiver_syncer.apply(
             receiver_model, transport.receiver_recv
@@ -699,10 +718,10 @@ def test_cpu_snapshot_patch_builder_matches_gpu_snapshot_under_allocator_pressur
                     col2 = (col + 3) % value_2dview.shape[1]
                     value_2dview[row2, col2] -= (step % 3 + 1) * 0.25
 
-        cpu_patch = cpu_builder.create_patch(state_dict, version=step)
+        cpu_patch = cpu_builder.create_patch(state_dict, policy_step=step, version=step)
         assert all(tensor.device.type == "cpu" for tensor in cpu_patch.tensors())
         _stress_cuda_allocator(device)
-        gpu_patch = gpu_builder.create_patch(state_dict, version=step)
+        gpu_patch = gpu_builder.create_patch(state_dict, policy_step=step, version=step)
         assert all(tensor.device.type == "cpu" for tensor in gpu_patch.tensors())
 
         _assert_patch_equal(cpu_patch, gpu_patch)
@@ -752,7 +771,10 @@ def test_patch_weight_syncer_uses_receiver_dtypes_for_snapshot():
             )
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=41
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=41,
+            version=41,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -800,7 +822,7 @@ def test_patch_weight_syncer_init_sync_bootstraps_selected_prefixes():
             transport,
         )
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=5
+            sender_model.state_dict(), transport.sender_send, policy_step=5, version=5
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -1116,7 +1138,7 @@ def test_patch_weight_syncer_init_sync_bootstraps_full_state_dict():
             transport,
         )
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=7
+            sender_model.state_dict(), transport.sender_send, policy_step=7, version=7
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -1165,7 +1187,10 @@ def test_patch_weight_syncer_preserves_nonfloating_buffers():
             sender_model.bool_buf.logical_not_()
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=43
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=43,
+            version=43,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -1217,7 +1242,10 @@ def test_patch_weight_syncer_roundtrip_cuda_nvcomp():
             sender_model.vector_buf[1] = 88.0
 
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=31
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=31,
+            version=31,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -1257,7 +1285,10 @@ def test_patch_weight_syncer_empty_patch_still_applies_version():
             transport,
         )
         await sender_syncer.sync(
-            sender_model.state_dict(), transport.sender_send, version=19
+            sender_model.state_dict(),
+            transport.sender_send,
+            policy_step=19,
+            version=19,
         )
         return await receiver_syncer.apply(receiver_model, transport.receiver_recv)
 
@@ -1299,12 +1330,12 @@ def test_patch_weight_syncer_uses_receiver_key_order():
     asyncio.run(_init())
 
     reversed_state_dict = OrderedDict(reversed(list(_clone_state_dict(model).items())))
-    syncer.create_patch(reversed_state_dict, version=1)
+    syncer.create_patch(reversed_state_dict, policy_step=1, version=1)
 
     mismatched_state_dict = _clone_state_dict(model)
     mismatched_state_dict.pop(next(iter(mismatched_state_dict)))
     with pytest.raises(ValueError, match="State dict keys do not match snapshot keys"):
-        syncer.create_patch(mismatched_state_dict, version=1)
+        syncer.create_patch(mismatched_state_dict, policy_step=1, version=1)
 
 
 def test_bucket_weight_syncer_roundtrip_load_instant_true():
@@ -1325,7 +1356,9 @@ def test_bucket_weight_syncer_roundtrip_load_instant_true():
 
     async def _run() -> int:
         await _init_bucket_syncer(syncer, sender_model)
-        await syncer.sync(sender_model.state_dict(), transport.send, version=5)
+        await syncer.sync(
+            sender_model.state_dict(), transport.send, policy_step=5, version=5
+        )
         return await syncer.apply(receiver_model, transport.recv)
 
     applied_version = asyncio.run(_run())
@@ -1354,7 +1387,9 @@ def test_bucket_weight_syncer_roundtrip_load_instant_false():
 
     async def _run() -> int:
         await _init_bucket_syncer(syncer, sender_model)
-        await syncer.sync(sender_model.state_dict(), transport.send, version=9)
+        await syncer.sync(
+            sender_model.state_dict(), transport.send, policy_step=9, version=9
+        )
         return await syncer.apply(receiver_model, transport.recv)
 
     applied_version = asyncio.run(_run())
@@ -1383,12 +1418,14 @@ def test_bucket_weight_syncer_preserves_original_dtypes_when_bucket_dtype_none()
         sender_model.bool_buf.logical_not_()
 
     asyncio.run(_init_bucket_syncer(syncer, sender_model))
-    buckets = list(syncer.iter_buckets(sender_model.state_dict(), version=11))
+    buckets = list(
+        syncer.iter_buckets(sender_model.state_dict(), policy_step=11, version=11)
+    )
     payload = {
         key: value
         for bucket in buckets
         for key, value in bucket.items()
-        if key not in {"total_buckets", "syncer_version"}
+        if key not in {"total_buckets", "syncer_policy_step", "syncer_version"}
     }
     assert payload["fp32_param"].dtype == torch.float32
     assert payload["bf16_param"].dtype == torch.bfloat16
@@ -1397,7 +1434,9 @@ def test_bucket_weight_syncer_preserves_original_dtypes_when_bucket_dtype_none()
 
     async def _run() -> int:
         await _init_bucket_syncer(syncer, sender_model)
-        await syncer.sync(sender_model.state_dict(), transport.send, version=11)
+        await syncer.sync(
+            sender_model.state_dict(), transport.send, policy_step=11, version=11
+        )
         return await syncer.apply(receiver_model, transport.recv)
 
     applied_version = asyncio.run(_run())
@@ -1413,6 +1452,7 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
     buckets = list(
         iter_named_tensor_buckets(
             model.state_dict().items(),
+            policy_step=17,
             version=17,
             bucket_size=32,
             bucket_device="cpu",
@@ -1425,7 +1465,7 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
         key: value
         for bucket in buckets
         for key, value in bucket.items()
-        if key not in {"total_buckets", "syncer_version"}
+        if key not in {"total_buckets", "syncer_policy_step", "syncer_version"}
     }
 
     assert payload["fp32_param"].dtype == torch.float16
@@ -1433,6 +1473,7 @@ def test_iter_named_tensor_buckets_supports_custom_dtype_resolver():
     assert payload["int64_buf"].dtype == torch.int64
     assert payload["bool_buf"].dtype == torch.bool
     assert buckets[0]["total_buckets"].dtype == torch.int32
+    assert buckets[0]["syncer_policy_step"].dtype == torch.int32
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
@@ -1446,12 +1487,12 @@ def test_bucket_weight_syncer_preserves_nonfloating_dtypes_when_bucket_dtype_set
     )
 
     asyncio.run(_init_bucket_syncer(syncer, model))
-    buckets = list(syncer.iter_buckets(model.state_dict(), version=12))
+    buckets = list(syncer.iter_buckets(model.state_dict(), policy_step=12, version=12))
     payload = {
         key: value
         for bucket in buckets
         for key, value in bucket.items()
-        if key not in {"total_buckets", "syncer_version"}
+        if key not in {"total_buckets", "syncer_policy_step", "syncer_version"}
     }
 
     assert payload["fp32_param"].dtype == torch.bfloat16
@@ -1487,7 +1528,12 @@ def test_bucket_weight_syncer_loads_across_model_and_bucket_devices():
             sender_model.bool_buf[1] = True
 
         await _init_bucket_syncer(syncer, sender_model)
-        await syncer.sync(sender_model.state_dict(), transport.send, version=version)
+        await syncer.sync(
+            sender_model.state_dict(),
+            transport.send,
+            policy_step=version,
+            version=version,
+        )
         applied_version = await syncer.apply(receiver_model, transport.recv)
         return applied_version, sender_model, receiver_model
 
@@ -1527,7 +1573,7 @@ def test_bucket_weight_syncer_rejects_metadata_key_collision():
     )
 
     with pytest.raises(ValueError, match="conflicts with metadata key"):
-        list(syncer.iter_buckets(state_dict, version=1))
+        list(syncer.iter_buckets(state_dict, policy_step=1, version=1))
 
 
 def test_bucket_weight_syncer_metadata_dtypes_are_nccl_safe():
@@ -1540,10 +1586,11 @@ def test_bucket_weight_syncer_metadata_dtypes_are_nccl_safe():
     )
 
     asyncio.run(_init_bucket_syncer(syncer, model))
-    buckets = list(syncer.iter_buckets(model.state_dict(), version=13))
+    buckets = list(syncer.iter_buckets(model.state_dict(), policy_step=13, version=13))
 
     assert buckets
     assert buckets[0]["total_buckets"].dtype == torch.int32
+    assert buckets[0]["syncer_policy_step"].dtype == torch.int32
     assert buckets[0]["syncer_version"].dtype == torch.int32
 
 
@@ -1568,7 +1615,9 @@ def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers()
             sender_model.linear.bias.add_(5.0)
             sender_model.scalar_buf.mul_(3.0)
 
-        await syncer.sync(sender_model.state_dict(), transport.send, version=15)
+        await syncer.sync(
+            sender_model.state_dict(), transport.send, policy_step=15, version=15
+        )
         return await syncer.apply(receiver_model, transport.recv)
 
     applied_version = asyncio.run(_run())
@@ -1648,8 +1697,12 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
         await _init_bucket_syncer(syncer, sender_model)
         t_fast = _InMemoryTransport()
         t_custom = _InMemoryTransport()
-        await syncer.sync(sender_model.state_dict(), t_fast.send, version=31)
-        await syncer.sync(sender_model.state_dict(), t_custom.send, version=32)
+        await syncer.sync(
+            sender_model.state_dict(), t_fast.send, policy_step=31, version=31
+        )
+        await syncer.sync(
+            sender_model.state_dict(), t_custom.send, policy_step=32, version=32
+        )
         v1 = await syncer.apply(fast_receiver, t_fast.recv)
         v2 = await syncer.apply(custom_receiver, t_custom.recv)
         return v1, v2
@@ -1669,6 +1722,7 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
     tied_dst.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
     tied_bucket = {
         BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(1, dtype=torch.int32),
+        BucketWeightSyncer._SYNCER_POLICY_STEP_KEY: torch.tensor(34, dtype=torch.int32),
         BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(34, dtype=torch.int32),
         "embed": torch.full_like(tied_dst.embed, 2.0),
         "lm_head": torch.full_like(tied_dst.lm_head, 5.5),
@@ -1695,7 +1749,9 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
 
         async def _run_pinned_h2d() -> int:
             t_pin = _InMemoryTransport()
-            for b in syncer.iter_buckets(sender_model.state_dict(), version=33):
+            for b in syncer.iter_buckets(
+                sender_model.state_dict(), policy_step=33, version=33
+            ):
                 pinned_b = {
                     k: (v.pin_memory() if v.device.type == "cpu" else v)
                     for k, v in b.items()
@@ -1714,6 +1770,9 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
         tied_gpu_bucket = {
             BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
                 1, dtype=torch.int32, device=dev
+            ),
+            BucketWeightSyncer._SYNCER_POLICY_STEP_KEY: torch.tensor(
+                35, dtype=torch.int32, device=dev
             ),
             BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(
                 35, dtype=torch.int32, device=dev
@@ -1735,7 +1794,9 @@ def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
         failing_receiver.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
         buckets = [
             {k: (v.pin_memory() if v.device.type == "cpu" else v) for k, v in b.items()}
-            for b in syncer.iter_buckets(sender_model.state_dict(), version=36)
+            for b in syncer.iter_buckets(
+                sender_model.state_dict(), policy_step=36, version=36
+            )
         ]
         assert len(buckets) >= 2
         call_idx = 0
@@ -1841,26 +1902,30 @@ RUNNER_CLASSES = (AsyncEmbodiedRunner, AsyncPPOEmbodiedRunner)
 
 
 class _Handle:
-    def __init__(self, done: bool = False) -> None:
+    def __init__(self, done: bool = False, result: object = None) -> None:
         self.is_done = done
         self.wait_calls = 0
+        self.result = result
 
     def done(self) -> bool:
         return self.is_done
 
-    def wait(self) -> None:
+    def wait(self) -> object:
         self.wait_calls += 1
         self.is_done = True
+        return self.result
 
 
 class _Actor:
     def __init__(self, handles: list[_Handle]) -> None:
         self.handles = handles
         self.sync_calls = 0
+        self.published_versions: list[int] = []
 
-    def sync_model_to_rollout(self) -> _Handle:
+    def sync_model_to_rollout(self, publication_version: int) -> _Handle:
         handle = self.handles[self.sync_calls]
         self.sync_calls += 1
+        self.published_versions.append(publication_version)
         return handle
 
 
@@ -1874,10 +1939,14 @@ class _Rollout:
         self.background_handles = background_handles
         self.blocking_calls = 0
         self.background_calls = 0
+        self.worker_info_list = [0]
+        self._runner = None
 
     def sync_model_from_actor(self) -> _Handle:
         handle = self.blocking_handles[self.blocking_calls]
         self.blocking_calls += 1
+        if handle.result is None and self._runner is not None:
+            handle.result = [self._runner.publication_version]
         return handle
 
     def request_actor_sync_model(self) -> _Handle:
@@ -1891,9 +1960,11 @@ def _make_runner(runner_cls, actor: _Actor, rollout: _Rollout, no_wait: bool = F
     runner = object.__new__(runner_cls)
     runner.actor = actor
     runner.rollout = rollout
+    rollout._runner = runner
     runner.logger = logging.getLogger("test_async_weight_sync")
     runner.sync_weight_no_wait = no_wait
     runner.session_server = None
+    runner.publication_version = 0
     runner._session_rollout_offload = False
     runner._pending_rollout_weight_sync = None
     runner._weight_sync_request_total = 0
@@ -2096,6 +2167,7 @@ def test_blocking_weight_sync_waits_for_both_sides(runner_cls) -> None:
     runner.update_rollout_weights()
 
     assert actor.sync_calls == 1
+    assert actor.published_versions == [1]
     assert rollout.blocking_calls == 1
     assert rollout.background_calls == 0
     assert actor_handle.wait_calls == 1
@@ -2115,6 +2187,7 @@ def test_nonblocking_weight_sync_does_not_wait(runner_cls) -> None:
 
     assert rollout.background_calls == 1
     assert actor.sync_calls == 1
+    assert actor.published_versions == [1]
     assert actor_handle.wait_calls == 0
     assert rollout_handle.wait_calls == 0
     assert runner._pending_rollout_weight_sync == (rollout_handle, actor_handle)
@@ -2137,6 +2210,7 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
 
     # The second request is dropped, not queued: still one sync in flight.
     assert actor.sync_calls == 1
+    assert actor.published_versions == [1]
     assert rollout.background_calls == 1
     assert first_actor_handle.wait_calls == 0
     assert first_rollout_handle.wait_calls == 0
@@ -2149,6 +2223,7 @@ def test_nonblocking_weight_sync_coalesces_until_previous_sync_finishes(
     assert first_actor_handle.wait_calls == 1
     assert first_rollout_handle.wait_calls == 1
     assert actor.sync_calls == 2
+    assert actor.published_versions == [1, 2]
     assert rollout.background_calls == 2
     assert runner._weight_sync_coalesced_total == 1
     assert runner._weight_sync_request_total == 3
@@ -3308,8 +3383,7 @@ def test_sglang_weight_target_bind_patch_model_edge_cases(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("backend", ["sglang", "huggingface"])
-@pytest.mark.parametrize("publication_version", [None, 3])
-def test_embodied_actor_sync_version(backend, publication_version):
+def test_embodied_actor_sync_version(backend):
     from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
 
     actor = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
@@ -3321,7 +3395,9 @@ def test_embodied_actor_sync_version(backend, publication_version):
     actor.version = 18
     actor.get_rollout_state_dict = lambda: {"omni.net.weight": torch.ones(2, 2)}
     sync = inspect.unwrap(EmbodiedFSDPActor.sync_model_to_rollout)
-    expected = 18 if publication_version is None else publication_version
+
+    with pytest.raises(TypeError):
+        asyncio.run(sync(actor))
 
     if backend == "sglang":
         transport = _WeightBucketTransport()
@@ -3329,9 +3405,9 @@ def test_embodied_actor_sync_version(backend, publication_version):
         actor._sglang_weight_targets = [(0, 0)]
         actor.send_hf_weights = transport.send_hf_weights
         actor.weight_syncer = None
-        asyncio.run(sync(actor, publication_version=publication_version))
+        asyncio.run(sync(actor, publication_version=3))
         loaded = {}
-        assert receive_hf_weights(transport, "ActorGroup", 0, loaded.update) == expected
+        assert receive_hf_weights(transport, "ActorGroup", 0, loaded.update) == 3
         torch.testing.assert_close(loaded["omni.net.weight"], torch.ones(2, 2))
         actor._sglang_patch_keys = ["weight"]
         actor._sglang_patch_shapes = {"weight": (2, 2)}
@@ -3339,9 +3415,192 @@ def test_embodied_actor_sync_version(backend, publication_version):
     actor.weight_syncer = SimpleNamespace(
         sender_initialized=lambda: True, sync=AsyncMock()
     )
-    asyncio.run(sync(actor, publication_version=publication_version))
-    assert actor.weight_syncer.sync.await_args.kwargs["version"] == expected
+    asyncio.run(sync(actor, publication_version=3))
+    assert actor.weight_syncer.sync.await_args.kwargs["policy_step"] == 18
+    assert actor.weight_syncer.sync.await_args.kwargs["version"] == 3
     assert actor.version == 18
+
+
+def test_weight_syncer_transports_version_and_policy_step_independently():
+    sender_model = _make_model("cpu")
+    receiver_model = _make_model("cpu")
+    transport = _InMemoryTransport()
+
+    bucket_sender = BucketWeightSyncer(
+        bucket_size=1024, bucket_dtype=None, bucket_device="cpu"
+    )
+    bucket_receiver = BucketWeightSyncer(
+        bucket_size=1024, bucket_dtype=None, bucket_device="cpu"
+    )
+
+    async def _run_bucket() -> None:
+        await bucket_sender.init_sender(
+            sender_model.state_dict(),
+            _get_param_names_need_sync(sender_model),
+            transport.send,
+        )
+        await bucket_receiver.init_receiver(receiver_model.state_dict(), transport.recv)
+        with pytest.raises(RuntimeError, match="unavailable before apply"):
+            _ = bucket_receiver.last_policy_step
+        await bucket_sender.sync(
+            sender_model.state_dict(), transport.send, policy_step=103, version=2
+        )
+        assert await bucket_receiver.apply(receiver_model, transport.recv) == 2
+        assert bucket_receiver.last_policy_step == 103
+
+    asyncio.run(_run_bucket())
+
+    patch_receiver = PatchWeightSyncer(
+        snapshot_device="cpu",
+        transport_device="cpu",
+        delta_encoding=False,
+        compression_algorithm="none",
+    )
+    duplex = _InMemoryDuplexTransport()
+    patch_model = _make_model("cpu")
+
+    async def _run_patch() -> None:
+        await patch_receiver.init_receiver(
+            patch_model.state_dict(),
+            duplex.receiver_recv,
+            duplex.receiver_send,
+        )
+        _ = await duplex.sender_recv()
+
+        empty_patch = EmptyWeightPatch(
+            policy_step=torch.tensor(42, dtype=torch.int64),
+            version=torch.tensor(5, dtype=torch.int64),
+        )
+        assert len(empty_patch.tensors()) == 2
+        await duplex.sender_send(empty_patch.to("cpu"))
+        assert await patch_receiver.apply(patch_model, duplex.receiver_recv) == 5
+        assert patch_receiver.last_policy_step == 42
+
+        weight_patch = WeightPatch(
+            policy_step=torch.tensor(55, dtype=torch.int64),
+            version=torch.tensor(6, dtype=torch.int64),
+            ordinals=torch.tensor(
+                [patch_receiver.ordered_keys.index("linear.weight")], dtype=torch.int32
+            ),
+            nnz_per_tensor=torch.tensor([1], dtype=torch.int32),
+            rows=torch.tensor([0], dtype=torch.int64),
+            cols=torch.tensor([0], dtype=torch.int64),
+            values=torch.tensor([9.5], dtype=torch.float32).view(torch.uint8),
+        )
+        assert len(weight_patch.tensors()) == 7
+        await duplex.sender_send(weight_patch.to("cpu"))
+        assert await patch_receiver.apply(patch_model, duplex.receiver_recv) == 6
+        assert patch_receiver.last_policy_step == 55
+        assert float(patch_model.linear.weight[0, 0].item()) == pytest.approx(9.5)
+
+    asyncio.run(_run_patch())
+
+
+def test_rollout_decouples_publication_version_from_policy_step_and_staleness():
+    from rlinf.workers.actor.fsdp_prefix_off_policy_worker import (
+        PrefixOffPolicyRuntime,
+    )
+    from rlinf.workers.actor.fsdp_rlt_ac_policy_worker import RLTACLossMixin
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    # Off-policy schedules expose update_step via policy_step without polluting version.
+    prefix_actor = object.__new__(PrefixOffPolicyRuntime)
+    prefix_actor.version = 4
+    prefix_actor.update_step = 37
+    prefix_actor.update_schedule = SimpleNamespace(
+        rollout_version=lambda *, model_version, update_step: update_step
+    )
+    assert prefix_actor.get_rollout_policy_step() == 37
+
+    rlt_actor = object.__new__(RLTACLossMixin)
+    rlt_actor.version = 4
+    rlt_actor.update_step = 29
+    rlt_actor.use_rlt_schedule = True
+    assert rlt_actor.get_rollout_policy_step() == 29
+
+    # Async rollout worker tracks publication version (1, 2) independently of
+    # resumed/coalesced policy_step (100 -> 103) for capacity and PolicyOutput.
+    steps_seen: list[int] = []
+    worker = object.__new__(AsyncMultiStepRolloutWorker)
+    worker.actor_group_name = "ActorGroup"
+    worker.actor_weight_src_rank = 0
+    worker._group_name = "RolloutGroup"
+    worker._weight_sync_rollout_ranks = [0]
+    worker._weight_sync_is_sender = False
+    worker._sync_weight_comm_options = None
+    worker.gc_after_weight_sync = False
+    worker.prefix_runtime = None
+    worker.rlt_feature_model = None
+    worker.collect_prev_infos = True
+    worker.enable_dagger = False
+    worker.model_cfg = SimpleNamespace(num_action_chunks=1)
+    worker.global_step = 100
+    worker.finished_episodes = None
+    worker.train_trajectories_per_step = 4
+    worker.staleness_threshold = 1
+    worker.hf_model = SimpleNamespace(
+        set_global_step=lambda step: steps_seen.append(step)
+    )
+
+    syncs = iter([(1, 100), (2, 103)])
+
+    class _FakeSyncer:
+        last_policy_step: int | None = None
+
+        def receiver_initialized(self) -> bool:
+            return True
+
+        async def apply(self, model, recv) -> int:
+            del model, recv
+            version, policy_step = next(syncs)
+            self.last_policy_step = policy_step
+            return version
+
+    worker.weight_syncer = _FakeSyncer()
+    sync_fn = inspect.unwrap(MultiStepRolloutWorker.sync_model_from_actor)
+
+    async def _run() -> None:
+        assert await sync_fn(worker) == 1
+        assert worker.version == 1
+        assert worker.policy_step == 100
+        assert worker.finished_episodes == 400
+        assert steps_seen == [100]
+
+        policy_result = {
+            "prev_logprobs": torch.zeros(1, 1),
+            "prev_values": torch.zeros(1, 1),
+            "forward_inputs": {},
+        }
+
+        # At resumed policy_step=100, staleness_threshold=1 gives capacity for 2 steps.
+        worker.finished_episodes = 404
+        await asyncio.wait_for(worker.wait_if_stale(), timeout=1.0)
+        assert (
+            float(
+                worker._build_policy_output(
+                    torch.zeros(1, 1), policy_result
+                ).versions.item()
+            )
+            == 100.0
+        )
+
+        # A coalesced sync publishes version=2 carrying policy_step=103.
+        assert await sync_fn(worker) == 2
+        assert worker.version == 2
+        assert worker.policy_step == 103
+        assert steps_seen == [100, 103]
+        worker.finished_episodes = 416
+        await asyncio.wait_for(worker.wait_if_stale(), timeout=1.0)
+        assert (
+            float(
+                worker._build_policy_output(
+                    torch.zeros(1, 1), policy_result
+                ).versions.item()
+            )
+            == 103.0
+        )
+
+    asyncio.run(_run())
 
 
 def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
@@ -4222,7 +4481,7 @@ def test_embodied_sglang_requires_fresh_integer_version(reply):
     sync = inspect.unwrap(SGLangWorker.sync_model_from_actor)
 
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
-    runner._publication_version = 0
+    runner.publication_version = 0
     runner.actor = MagicMock()
     runner.session_server = MagicMock()
     runner.rollout = SimpleNamespace(
@@ -5652,9 +5911,11 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
                 raise self._err
 
     runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner.publication_version = 0
     runner._session_rollout_offload = True
     runner.session_server = None
     runner.rollout = SimpleNamespace(
+        worker_info_list=[0],
         reload_model=lambda: (_ for _ in ()).throw(
             AssertionError("update_rollout_weights must not call reload_model eagerly")
         ),
@@ -5663,7 +5924,7 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
         ),
     )
     runner.actor = SimpleNamespace(
-        sync_model_to_rollout=lambda: _DoneHandle(
+        sync_model_to_rollout=lambda publication_version: _DoneHandle(
             done=False,
             err=AssertionError("actor.wait must not block before rollout error"),
         )
@@ -5672,13 +5933,14 @@ def test_embodied_weight_sync_drains_buckets_on_resume_failure_and_polls_handles
         runner.update_rollout_weights()
 
     runner.rollout = SimpleNamespace(
+        worker_info_list=[0],
         sync_model_from_actor=lambda: _DoneHandle(
             done=False,
             err=AssertionError("rollout.wait must not block before actor error"),
         ),
     )
     runner.actor = SimpleNamespace(
-        sync_model_to_rollout=lambda: _DoneHandle(
+        sync_model_to_rollout=lambda publication_version: _DoneHandle(
             done=True, err=RuntimeError("actor sync boom")
         )
     )

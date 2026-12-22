@@ -3529,7 +3529,9 @@ def test_apply_mixed_precision_bucket_weight_sync_roundtrip():
             load_instant=True,
         )
         await bucket_syncer.init_sender(actor.state_dict(), param_names, _noop_send)
-        await bucket_syncer.sync(actor.state_dict(), b_queue.put, version=1)
+        await bucket_syncer.sync(
+            actor.state_dict(), b_queue.put, policy_step=0, version=1
+        )
         await bucket_syncer.apply(rollout_bucket, b_queue.get)
 
     asyncio.run(_run_bucket_sync())
@@ -3571,7 +3573,7 @@ def test_apply_mixed_precision_patch_weight_sync_roundtrip():
             actor.backbone.weight.add_(0.25)
             actor.head.weight.add_(-0.125)
         await asyncio.gather(
-            sender_patch.sync(actor.state_dict(), s2r.put, version=1),
+            sender_patch.sync(actor.state_dict(), s2r.put, policy_step=0, version=1),
             receiver_patch.apply(rollout_patch, s2r.get),
         )
 

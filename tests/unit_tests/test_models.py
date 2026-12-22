@@ -4096,9 +4096,10 @@ def _broadcast_buckets(monkeypatch, worker, buckets):
     )
 
 
-def _bucket_header(total_buckets, version):
+def _bucket_header(total_buckets, policy_step, version):
     return {
         "total_buckets": torch.tensor(total_buckets),
+        "syncer_policy_step": torch.tensor(policy_step),
         "syncer_version": torch.tensor(version),
     }
 
@@ -4120,7 +4121,7 @@ def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
         worker,
         [
             {
-                **_bucket_header(total_buckets=2, version=7),
+                **_bucket_header(total_buckets=2, policy_step=3, version=7),
                 "model.img.encoder.layers.0.attn.in_proj_weight": qkv,
             },
             {
@@ -4136,6 +4137,7 @@ def test_phyai_weight_sync_loads_every_bucket_in_phyai_layout(
     assert [event[0] for event in engine.events[1:3]] == ["update", "update"]
     assert engine.events[3] == ("finish", 7)
     assert worker.version == 7
+    assert worker.policy_step == 3
     weights = {**engine.events[1][1], **engine.events[2][1]}
     vision_prefix = (
         "paligemma_with_expert.paligemma.model.vision_tower.vision_model."
@@ -4163,7 +4165,7 @@ def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(
         worker,
         [
             {
-                **_bucket_header(total_buckets=2, version=7),
+                **_bucket_header(total_buckets=2, policy_step=3, version=7),
                 "value_head.mlp.0.bias": torch.ones(4),
             },
             ConnectionError("actor rank 0 went away"),
@@ -4181,6 +4183,7 @@ def test_phyai_weight_sync_aborts_and_keeps_the_version_when_a_bucket_fails(
         "abort",
     ]
     assert worker.version == 0
+    assert worker.policy_step == 0
 
 
 @_requires_phyai
@@ -10050,6 +10053,7 @@ def test_prefix_rollout_preserves_steam_sources_and_epoch_resets():
     gate = SteamRoutingGate(_FakeSteamCritic(), _steam_gate_cfg())
     rollout = object.__new__(MultiStepRolloutWorker)
     rollout.version = 0
+    rollout.policy_step = 0
     rollout.prefix_runtime = PrefixRolloutRuntime(
         OmegaConf.create(
             {

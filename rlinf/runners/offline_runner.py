@@ -53,6 +53,7 @@ class OfflineRunner:
         self.rollout_channel = Channel.create("Rollout")
 
         self.global_step = 0
+        self.publication_version = 0
 
         self.set_max_steps()
 
@@ -141,8 +142,11 @@ class OfflineRunner:
     def update_rollout_weights(self):
         if self.rollout is None:
             raise RuntimeError("Rollout worker group is not initialized.")
+        self.publication_version += 1
         rollout_handle: Handle = self.rollout.sync_model_from_actor()
-        actor_handle: Handle = self.actor.sync_model_to_rollout()
+        actor_handle: Handle = self.actor.sync_model_to_rollout(
+            publication_version=self.publication_version
+        )
         actor_handle.wait()
         rollout_handle.wait()
 

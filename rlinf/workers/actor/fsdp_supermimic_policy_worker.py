@@ -678,11 +678,13 @@ class EmbodiedSuperMimicFSDPPolicy(EmbodiedFSDPActor):
         return super().get_rollout_state_dict()
 
     @Worker.timer("actor/sync_model_to_rollout")
-    async def sync_model_to_rollout(self) -> None:
+    async def sync_model_to_rollout(self, publication_version: int) -> None:
         if not use_direct_weight_sync(
             self.cfg, self._actor_world_size, len(self._rollout_all_ranks)
         ):
-            return await super().sync_model_to_rollout()
+            return await super().sync_model_to_rollout(
+                publication_version=publication_version
+            )
         self._reshard()
         if self._sync_packer is None:
             self._sync_packer = FlatTensorPacker(self.model, self.param_names_need_sync)
