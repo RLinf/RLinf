@@ -24,11 +24,12 @@ from collections.abc import Collection
 from typing import TYPE_CHECKING, Callable, Optional
 
 import aiohttp
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+from rlinf.workers.rollout.sglang.server_args import resolve_extra_env
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
 if TYPE_CHECKING:
@@ -175,6 +176,7 @@ class SGLangServerBackend(RolloutBackend):
         acquire_free_port: Callable[[Optional[int]], int],
         log_info: Callable[[str], None],
         log_error: Callable[[str], None],
+        extra_env: Optional[dict[str, str]] = None,
         nnodes: int = 1,
         node_rank: int = 0,
         dist_init_addr: Optional[str] = None,
@@ -187,6 +189,9 @@ class SGLangServerBackend(RolloutBackend):
         self._acquire_free_port = acquire_free_port
         self._log_info = log_info or (lambda msg: None)
         self._log_error = log_error or (lambda msg: None)
+        self._extra_env: Optional[dict[str, str]] = (
+            dict(extra_env) if extra_env is not None else None
+        )
         self._nnodes = nnodes
         self._node_rank = node_rank
         self._dist_init_addr = dist_init_addr
@@ -245,14 +250,6 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
-            )
         # With the session server, the router's forwarding client holds
         # idle connections to the engines for 50 s (sgl-model-gateway
         # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
@@ -262,38 +259,27 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        raw_env = OmegaConf.select(
-            self._rlinf_ctx.cfg, "rollout.sglang.env", default=None
-        )
-        extra_env: dict[str, str] = {}
-        if raw_env is not None:
-            env_map = (
-                OmegaConf.to_container(raw_env, resolve=True)
-                if isinstance(raw_env, DictConfig)
-                else dict(raw_env)
+        if self._extra_env is not None:
+            extra_env_arg = dict(self._extra_env) or None
+        else:
+            extra_env_arg = resolve_extra_env(
+                OmegaConf.select(self._rlinf_ctx.cfg, "rollout.sglang", default=None),
+                backend_type="server",
+                server_type=self._server_type,
+                session_server_enabled=session_server_enabled,
+                engine_keep_alive_s=(
+                    self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+                    if session_server_enabled
+                    else None
+                ),
+                use_media_urls=bool(
+                    OmegaConf.select(
+                        self._rlinf_ctx.cfg,
+                        "session_server.use_media_urls",
+                        default=True,
+                    )
+                ),
             )
-            extra_env.update({str(k): str(v) for k, v in env_map.items()})
-        if session_server_enabled:
-            extra_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = str(
-                self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-            )
-            use_media_urls = bool(
-                OmegaConf.select(
-                    self._rlinf_ctx.cfg,
-                    "session_server.use_media_urls",
-                    default=True,
-                )
-            )
-            if self._server_type == "srt":
-                # Preserve caller-supplied token IDs (TITO multimodal mode)
-                # even when SGLang's uncached multimodal preprocessing fallback
-                # executes instead of the cached compose_image_artifacts path.
-                extra_env.setdefault("SGLANG_MM_AVOID_RETOKENIZE", "1")
-                if use_media_urls:
-                    # SGLang's get_image_bytes() defaults REQUEST_TIMEOUT to 3 s,
-                    # which can time out on a rare /media/<sha256> fallback fetch.
-                    extra_env.setdefault("REQUEST_TIMEOUT", "30")
-        extra_env_arg = extra_env or None
         expose_to_router = (
             session_server_enabled and self._server_type == "srt"
         ) or self._expose_to_router
@@ -487,6 +473,7 @@ def make_backend(
     acquire_free_port: Optional[Callable[[Optional[int]], int]] = None,
     log_info: Optional[Callable[[str], None]] = None,
     log_error: Optional[Callable[[str], None]] = None,
+    extra_env: Optional[dict[str, str]] = None,
     nnodes: int = 1,
     node_rank: int = 0,
     dist_init_addr: Optional[str] = None,
@@ -507,6 +494,8 @@ def make_backend(
             port lock); required by the server backend.
         log_info: Worker-bound info logger (server backend only).
         log_error: Worker-bound error logger (server backend only).
+        extra_env: Environment variable overrides for the spawned server
+            subprocess (server backend only).
         nnodes: Nodes spanned by one model instance (server backend only,
             multi-node; the engine backend is always single-node).
         node_rank: This process's node rank within its model instance
@@ -538,6 +527,7 @@ def make_backend(
             acquire_free_port=acquire_free_port,
             log_info=log_info,
             log_error=log_error,
+            extra_env=extra_env,
             nnodes=nnodes,
             node_rank=node_rank,
             dist_init_addr=dist_init_addr,
