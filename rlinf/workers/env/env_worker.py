@@ -18,6 +18,7 @@ import copy
 import inspect
 import time
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 import numpy as np
@@ -348,7 +349,7 @@ class EnvWorker(Worker):
             return
         from rlinf.envs import EnvRegistry
 
-        env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
+        env_dir = str(self._env_option(env_cfg, "dir", ".rlinf"))
         if not EnvRegistry.get(env_cfg.env_type, env_dir=env_dir).physical:
             return
 
@@ -406,6 +407,174 @@ class EnvWorker(Worker):
             rank=self._rank,
         )
 
+    def _env_option(self, env_cfg: DictConfig, key: str, default: Any = None) -> Any:
+        """Read an env-level option, falling back to top-level ``cfg.env``."""
+        val = env_cfg.get(key, None)
+        if val not in (None, ""):
+            return val
+        top = self.cfg.env.get(key, None)
+        return top if top not in (None, "") else default
+
+    def _worker_device(self) -> torch.device | None:
+        if self.torch_platform is not None and self.torch_platform.is_available():
+            return torch.device(
+                f"{self.torch_device_type}:{int(self.torch_platform.current_device())}"
+            )
+        return None
+
+    def _select_remote_stage_indices(
+        self,
+        discovered_envs: Sequence[Mapping[str, Any]],
+        *,
+        endpoint: str,
+        assignment: EnvAssignment,
+    ) -> list[int]:
+        expected_total_stages = assignment.world_size * self.stage_num
+        base_seed_offset = assignment.rank * self.stage_num
+        if len(discovered_envs) >= expected_total_stages:
+            env_indices = [base_seed_offset + s for s in range(self.stage_num)]
+        elif len(discovered_envs) >= self.stage_num and assignment.rank == 0:
+            env_indices = list(range(self.stage_num))
+        else:
+            raise ValueError(
+                f"Resident EnvServer at {endpoint!r} exposes {len(discovered_envs)} "
+                f"hosted env instance(s), but rank {assignment.rank} needs indices "
+                f"[{base_seed_offset}, {base_seed_offset + self.stage_num})."
+            )
+
+        for stage_id, global_idx in enumerate(env_indices):
+            env_meta = discovered_envs[global_idx]
+            expected_seed = base_seed_offset + stage_id
+            if (
+                "seed_offset" in env_meta
+                and int(env_meta["seed_offset"]) != expected_seed
+            ):
+                raise ValueError(
+                    f"Shard seed_offset mismatch on env index {global_idx} at {endpoint!r}: "
+                    f"expected {expected_seed}, got {env_meta['seed_offset']}."
+                )
+            if (
+                "total_num_processes" in env_meta
+                and int(env_meta["total_num_processes"]) != expected_total_stages
+            ):
+                raise ValueError(
+                    f"Shard total_num_processes mismatch on env index {global_idx} at {endpoint!r}: "
+                    f"expected {expected_total_stages}, got {env_meta['total_num_processes']}."
+                )
+        return env_indices
+
+    def _connect_remote_endpoints(
+        self,
+        endpoint: Any,
+        *,
+        env_cfg: DictConfig,
+        assignment: EnvAssignment,
+        compression: Literal["none", "lz4", "zstd"],
+        worker_device: torch.device | None,
+        cleanup_stack: contextlib.ExitStack,
+    ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
+        if isinstance(endpoint, str):
+            root = EnvClient(
+                endpoint,
+                compression=compression,
+                device=worker_device,
+            ).sync()
+            cleanup_stack.callback(self._close_env_safely, root)
+            root.connect(expected_env_name=str(env_cfg.env_type))
+            env_indices = self._select_remote_stage_indices(
+                root.envs, endpoint=endpoint, assignment=assignment
+            )
+            return [root[idx] for idx in env_indices], [root]
+
+        if not isinstance(endpoint, (list, tuple, ListConfig)):
+            raise ValueError(
+                f"Expected HTTP URL string or list for endpoint, got {endpoint!r}."
+            )
+
+        expected_total_stages = assignment.world_size * self.stage_num
+        base_seed_offset = assignment.rank * self.stage_num
+        ep_list = [str(u) for u in endpoint]
+        if len(ep_list) == expected_total_stages:
+            rank_eps = ep_list[base_seed_offset : base_seed_offset + self.stage_num]
+        elif len(ep_list) == self.stage_num:
+            rank_eps = ep_list
+        else:
+            raise ValueError(
+                f"Expected {expected_total_stages} or {self.stage_num} endpoint URLs "
+                f"for {env_cfg.env_type!r}, got {len(ep_list)}."
+            )
+
+        stage_clients: list[SyncEnvClient] = []
+        for stage_id, ep_url in enumerate(rank_eps):
+            stage_client = EnvClient(
+                ep_url,
+                env_index=0,
+                compression=compression,
+                device=worker_device,
+            ).sync()
+            cleanup_stack.callback(self._close_env_safely, stage_client)
+            stage_client.connect(
+                expected_env_name=str(env_cfg.env_type),
+                expected_seed_offset=base_seed_offset + stage_id,
+                expected_total_num_processes=expected_total_stages,
+            )
+            stage_clients.append(stage_client)
+        return stage_clients, stage_clients
+
+    def _launch_local_env(
+        self,
+        *,
+        assignment: EnvAssignment,
+        num_envs_per_stage: int,
+        insert_delay: bool,
+        split: Literal["train", "eval"],
+        compression: Literal["none", "lz4", "zstd"],
+        worker_device: torch.device | None,
+        cleanup_stack: contextlib.ExitStack,
+    ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
+        from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
+
+        env_cfg = assignment.cfg
+        top_process = self.cfg.env.get("process", None)
+        if top_process is not None and env_cfg.get("process", None) is None:
+            env_cfg = copy.deepcopy(env_cfg)
+            env_cfg["process"] = copy.deepcopy(top_process)
+
+        env_path = (
+            f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
+            if assignment.name is not None
+            else f"env.{split}"
+        )
+        sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
+        sandbox_override = resolve_env_sandbox(
+            self._env_option(env_cfg, "sandbox"), sandboxes, path=env_path
+        )
+        stage_num_envs: int | list[int] = (
+            [num_envs_per_stage] * self.stage_num
+            if self.stage_num > 1
+            else num_envs_per_stage
+        )
+        root = EnvClient.launch(
+            str(env_cfg.env_type),
+            num_envs=stage_num_envs,
+            dir=str(self._env_option(env_cfg, "dir", ".rlinf")),
+            python=self._env_option(env_cfg, "python"),
+            sandbox=sandbox_override,
+            env_cfg=env_cfg,
+            warm_size=int(self._env_option(env_cfg, "warm_size", 0)),
+            compression=compression,
+            device=worker_device,
+            shard=ShardConfig(
+                seed_offset=assignment.rank * self.stage_num,
+                total_num_processes=assignment.world_size * self.stage_num,
+                worker_info=self.worker_info,
+                wrapper_cfg=self._build_server_wrapper_cfg(assignment, insert_delay),
+            ),
+        ).sync()
+        cleanup_stack.callback(self._close_env_safely, root)
+        root.connect()
+        return [root[s] for s in range(self.stage_num)], [root]
+
     def _setup_env_and_wrappers(
         self,
         assignment: EnvAssignment,
@@ -414,156 +583,43 @@ class EnvWorker(Worker):
         *,
         split: Literal["train", "eval"] = "train",
     ) -> list[SyncEnvClient]:
-        from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
-
         env_cfg = assignment.cfg
-        top_process = self.cfg.env.get("process", None)
-        if top_process is not None and env_cfg.get("process", None) is None:
-            env_cfg = copy.deepcopy(env_cfg)
-            env_cfg["process"] = copy.deepcopy(top_process)
-        env_path = (
-            f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"
-            if assignment.name is not None
-            else f"env.{split}"
+        raw_compression = str(
+            self._env_option(env_cfg, "transport_compression", "none")
         )
-        env_dir = env_cfg.get("dir", None) or self.cfg.env.get("dir", None) or ".rlinf"
-        python_exec = env_cfg.get("python", None) or self.cfg.env.get("python", None)
-        sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
-        sandbox_ref = env_cfg.get("sandbox", None) or self.cfg.env.get("sandbox", None)
-        sandbox_override = resolve_env_sandbox(sandbox_ref, sandboxes, path=env_path)
-        compression = str(
-            env_cfg.get("transport_compression", None)
-            or self.cfg.env.get("transport_compression", None)
-            or "none"
-        )
-        warm_size = int(
-            env_cfg.get("warm_size", None) or self.cfg.env.get("warm_size", None) or 0
-        )
-        endpoint = env_cfg.get("endpoint", None) or self.cfg.env.get("endpoint", None)
-        worker_device = None
-        if self.torch_platform is not None and self.torch_platform.is_available():
-            worker_device = torch.device(
-                f"{self.torch_device_type}:{int(self.torch_platform.current_device())}"
+        if raw_compression not in ("none", "lz4", "zstd"):
+            raise ValueError(
+                f"Expected transport_compression in ('none', 'lz4', 'zstd'), "
+                f"got {raw_compression!r}."
             )
-
-        expected_total_stages = assignment.world_size * self.stage_num
-        base_seed_offset = assignment.rank * self.stage_num
+        compression: Literal["none", "lz4", "zstd"] = raw_compression
+        endpoint = self._env_option(env_cfg, "endpoint")
+        worker_device = self._worker_device()
         if self._root_env_clients is None:
             self._root_env_clients = []
 
         with contextlib.ExitStack() as cleanup_stack:
             if endpoint is not None:
-                if isinstance(endpoint, str):
-                    root = EnvClient(
-                        endpoint,
-                        compression=compression,
-                        device=worker_device,
-                        timeout_s=None,
-                    ).sync()
-                    cleanup_stack.callback(self._close_env_safely, root)
-                    root.connect(expected_env_name=str(env_cfg.env_type))
-                    discovered_envs = root.envs
-                    if len(discovered_envs) >= expected_total_stages:
-                        env_indices = [
-                            base_seed_offset + s for s in range(self.stage_num)
-                        ]
-                    elif (
-                        len(discovered_envs) >= self.stage_num and assignment.rank == 0
-                    ):
-                        env_indices = list(range(self.stage_num))
-                    else:
-                        raise ValueError(
-                            f"Resident EnvServer at {endpoint!r} exposes {len(discovered_envs)} "
-                            f"hosted env instance(s), but rank {assignment.rank} needs indices "
-                            f"[{base_seed_offset}, {base_seed_offset + self.stage_num})."
-                        )
-                    for stage_id, global_idx in enumerate(env_indices):
-                        env_meta = discovered_envs[global_idx]
-                        expected_seed = base_seed_offset + stage_id
-                        if (
-                            "seed_offset" in env_meta
-                            and int(env_meta["seed_offset"]) != expected_seed
-                        ):
-                            raise ValueError(
-                                f"Shard seed_offset mismatch on env index {global_idx} at {endpoint!r}: "
-                                f"expected {expected_seed}, got {env_meta['seed_offset']}."
-                            )
-                        if (
-                            "total_num_processes" in env_meta
-                            and int(env_meta["total_num_processes"])
-                            != expected_total_stages
-                        ):
-                            raise ValueError(
-                                f"Shard total_num_processes mismatch on env index {global_idx} at {endpoint!r}: "
-                                f"expected {expected_total_stages}, got {env_meta['total_num_processes']}."
-                            )
-                    env_list = [root[idx] for idx in env_indices]
-                    self._root_env_clients.append(root)
-                elif isinstance(endpoint, (list, tuple, ListConfig)):
-                    ep_list = [str(u) for u in endpoint]
-                    if len(ep_list) == expected_total_stages:
-                        rank_eps = ep_list[
-                            base_seed_offset : base_seed_offset + self.stage_num
-                        ]
-                    elif len(ep_list) == self.stage_num:
-                        rank_eps = ep_list
-                    else:
-                        raise ValueError(
-                            f"Expected {expected_total_stages} or {self.stage_num} endpoint URLs "
-                            f"for {env_cfg.env_type!r}, got {len(ep_list)}."
-                        )
-                    env_list = []
-                    for stage_id, ep_url in enumerate(rank_eps):
-                        stage_client = EnvClient(
-                            ep_url,
-                            env_index=0,
-                            compression=compression,
-                            device=worker_device,
-                            timeout_s=None,
-                        ).sync()
-                        cleanup_stack.callback(self._close_env_safely, stage_client)
-                        stage_client.connect(
-                            expected_env_name=str(env_cfg.env_type),
-                            expected_seed_offset=base_seed_offset + stage_id,
-                            expected_total_num_processes=expected_total_stages,
-                        )
-                        self._root_env_clients.append(stage_client)
-                        env_list.append(stage_client)
-                else:
-                    raise ValueError(
-                        f"Expected HTTP URL string or list for endpoint, got {endpoint!r}."
-                    )
-            else:
-                wrapper_cfg = self._build_server_wrapper_cfg(assignment, insert_delay)
-                stage_num_envs: int | list[int] = (
-                    [num_envs_per_stage] * self.stage_num
-                    if self.stage_num > 1
-                    else num_envs_per_stage
-                )
-                root = EnvClient.launch(
-                    str(env_cfg.env_type),
-                    num_envs=stage_num_envs,
-                    dir=env_dir,
-                    python=python_exec,
-                    sandbox=sandbox_override,
+                env_list, roots = self._connect_remote_endpoints(
+                    endpoint,
                     env_cfg=env_cfg,
-                    warm_size=warm_size,
+                    assignment=assignment,
                     compression=compression,
-                    device=worker_device,
-                    # Match direct-call semantics: real-robot resets and heavy simulators can exceed 120s.
-                    timeout_s=None,
-                    shard=ShardConfig(
-                        seed_offset=base_seed_offset,
-                        total_num_processes=expected_total_stages,
-                        worker_info=self.worker_info,
-                        wrapper_cfg=wrapper_cfg,
-                    ),
-                ).sync()
-                cleanup_stack.callback(self._close_env_safely, root)
-                root.connect()
-                env_list = [root[s] for s in range(self.stage_num)]
-                self._root_env_clients.append(root)
+                    worker_device=worker_device,
+                    cleanup_stack=cleanup_stack,
+                )
+            else:
+                env_list, roots = self._launch_local_env(
+                    assignment=assignment,
+                    num_envs_per_stage=num_envs_per_stage,
+                    insert_delay=insert_delay,
+                    split=split,
+                    compression=compression,
+                    worker_device=worker_device,
+                    cleanup_stack=cleanup_stack,
+                )
             cleanup_stack.pop_all()
+        self._root_env_clients.extend(roots)
         return env_list
 
     def _init_env(self):
