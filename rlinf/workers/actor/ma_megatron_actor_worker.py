@@ -92,6 +92,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor: Any = None
+        self._mm_image_cache: dict[Any, Any] = {}
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
         if self.cfg.algorithm.get("importance_sampling_fix", False):
@@ -176,6 +177,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
+            image_cache=self._mm_image_cache,
         )
         if (
             isinstance(result, DynamicRolloutResult)
