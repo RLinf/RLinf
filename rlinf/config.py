@@ -18,7 +18,6 @@ import logging
 import math
 import os
 from collections.abc import Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import asdict
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional
@@ -1853,157 +1852,6 @@ def validate_refl_cfg(cfg: DictConfig) -> None:
         )
 
 
-_KL_CLIP_MODELS = (SupportedModel.OPENPI,)
-
-
-def _resolve_openpi_kl_clip_fields(
-    model_cfg: Any, role: str
-) -> tuple[str, Any, Any, bool, bool, Any]:
-    openpi_cfg = model_cfg.get("openpi")
-    if openpi_cfg is not None and not isinstance(openpi_cfg, Mapping):
-        raise ValueError(
-            f"Expected mapping for {role}.model.openpi, got {openpi_cfg!r}."
-        )
-    openpi_cfg = openpi_cfg or {}
-    raw_task = openpi_cfg.get("task")
-    task = str(raw_task).lower() if raw_task is not None else "sft"
-    noise_method = openpi_cfg.get("noise_method", "flow_ode")
-    noise_level = openpi_cfg.get("noise_level", 0.0)
-    joint_logprob = bool(openpi_cfg.get("joint_logprob", False))
-    is_nft = bool(openpi_cfg.get("is_nft", False))
-    num_steps = openpi_cfg.get("num_steps", None)
-    if num_steps is None:
-        num_steps = model_cfg.get("num_steps", None)
-    return task, noise_method, noise_level, joint_logprob, is_nft, num_steps
-
-
-def _validate_kl_clip_cfg(
-    cfg: DictConfig, model_type: Optional[SupportedModel | str], only_eval: bool
-) -> None:
-    algorithm = cfg.get("algorithm") or {}
-    target_kl = algorithm.get("kl_clip_target")
-    if only_eval or target_kl is None:
-        return
-    from rlinf.algorithms.kl_clip import validate_kl_clip_target
-
-    validate_kl_clip_target(target_kl)
-
-    actor = cfg.get("actor") or {}
-    rollout = cfg.get("rollout") or {}
-    for field, actual, expected in (
-        (
-            "runner.use_training_pipeline",
-            bool(cfg.runner.get("use_training_pipeline", False)),
-            False,
-        ),
-        ("actor.training_backend", actor.get("training_backend"), "fsdp"),
-        (
-            "rollout.rollout_backend",
-            rollout.get("rollout_backend", "huggingface"),
-            "huggingface",
-        ),
-        ("algorithm.logprob_type", algorithm.get("logprob_type"), "chunk_level"),
-        ("algorithm.reward_type", algorithm.get("reward_type"), "chunk_level"),
-        (
-            "algorithm.recompute_logprobs",
-            bool(algorithm.get("recompute_logprobs", False)),
-            False,
-        ),
-    ):
-        if actual != expected:
-            raise ValueError(
-                f"algorithm.kl_clip_target requires {field}={expected!r}, got {actual!r}."
-            )
-
-    loss_type = algorithm.get("loss_type")
-    loss_spec = _get_policy_loss_spec(loss_type)
-    if loss_spec is None or not loss_spec.supports_kl_clip:
-        raise ValueError(
-            "algorithm.kl_clip_target requires a policy loss with supports_kl_clip=True, "
-            f"got algorithm.loss_type={loss_type!r}."
-        )
-    if model_type not in _KL_CLIP_MODELS:
-        supported = ", ".join(m.value for m in _KL_CLIP_MODELS)
-        got = model_type.value if isinstance(model_type, SupportedModel) else model_type
-        raise ValueError(
-            f"algorithm.kl_clip_target currently only supports {supported}, "
-            f"got model_type={got!r}."
-        )
-
-    def _to_cfg(value: Any) -> DictConfig:
-        if value is None:
-            return OmegaConf.create({})
-        return value if OmegaConf.is_config(value) else OmegaConf.create(value)
-
-    actor_model_cfg = _to_cfg(actor.get("model"))
-    rollout_model_override = _to_cfg(rollout.get("model"))
-    for role, model_cfg in (
-        ("actor", actor_model_cfg),
-        ("rollout", rollout_model_override),
-    ):
-        raw_openpi = model_cfg.get("openpi")
-        if raw_openpi is not None and not isinstance(raw_openpi, Mapping):
-            raise ValueError(
-                f"Expected mapping for {role}.model.openpi, got {raw_openpi!r}."
-            )
-    with ExitStack() as stack:
-        for node in (cfg, actor_model_cfg, actor_model_cfg.get("openpi")):
-            if isinstance(node, DictConfig):
-                stack.enter_context(open_dict(node))
-        merged_rollout_model_cfg = OmegaConf.merge(
-            actor_model_cfg, rollout_model_override
-        )
-    resolved: dict[str, tuple[str, Any, Any, bool, bool, Any]] = {}
-    for role, model_cfg in (
-        ("actor", actor_model_cfg),
-        ("rollout", merged_rollout_model_cfg),
-    ):
-        fields = _resolve_openpi_kl_clip_fields(model_cfg, role)
-        task, noise_method, noise_level, joint_logprob, is_nft, num_steps = fields
-        if task != "rl":
-            raise ValueError(
-                f"algorithm.kl_clip_target requires {role}.model.openpi.task='rl', "
-                f"got {task!r}."
-            )
-        if noise_method != "flow_sde":
-            raise ValueError(
-                f"algorithm.kl_clip_target requires {role}.model.openpi.noise_method='flow_sde', "
-                f"got {noise_method!r}."
-            )
-        if type(noise_level) not in (int, float) or not 0 < noise_level < float("inf"):
-            raise ValueError(
-                f"algorithm.kl_clip_target requires a finite positive "
-                f"{role}.model.openpi.noise_level, got {noise_level!r}."
-            )
-        if joint_logprob:
-            raise ValueError(
-                f"algorithm.kl_clip_target requires {role}.model.openpi.joint_logprob=False."
-            )
-        if is_nft:
-            raise ValueError(
-                f"algorithm.kl_clip_target requires {role}.model.openpi.is_nft=False."
-            )
-        if num_steps is not None and (type(num_steps) is not int or num_steps < 1):
-            raise ValueError(
-                f"algorithm.kl_clip_target requires integer {role} num_steps >= 1, "
-                f"got {num_steps!r}."
-            )
-        resolved[role] = fields
-
-    if float(resolved["actor"][2]) != float(resolved["rollout"][2]):
-        raise ValueError(
-            "algorithm.kl_clip_target requires matching actor and rollout "
-            f"openpi.noise_level, got actor={resolved['actor'][2]!r} and "
-            f"rollout={resolved['rollout'][2]!r}."
-        )
-    if resolved["actor"][5] != resolved["rollout"][5]:
-        raise ValueError(
-            "algorithm.kl_clip_target requires matching actor and rollout "
-            f"denoise num_steps, got actor={resolved['actor'][5]!r} and "
-            f"rollout={resolved['rollout'][5]!r}."
-        )
-
-
 _ROLLOUT_MATCH_ACTOR_PRECISION_MODELS = (SupportedModel.OPENPI,)
 
 
@@ -2223,7 +2071,13 @@ def validate_embodied_cfg(cfg):
         validate_openwam_eval_cfg(cfg)
 
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
-    _validate_kl_clip_cfg(cfg, model_type, only_eval)
+    if not only_eval and (
+        algorithm_cfg.get("kl_clip_target") is not None
+        or algorithm_cfg.get("kl_stop") is not None
+    ):
+        from rlinf.models import validate_model_kl_cfg
+
+        validate_model_kl_cfg(cfg, model_type, only_eval=only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -2326,97 +2180,6 @@ def validate_embodied_cfg(cfg):
                 "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
                 "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
             )
-
-    if not only_eval:
-        raw_kl_stop = algorithm_cfg.get("kl_stop")
-        if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
-            raise ValueError(
-                f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
-            )
-        kl_stop = raw_kl_stop or {}
-        unknown_keys = sorted(
-            set(kl_stop.keys()) - {"enabled", "target_kl", "cache_prefix"}
-        )
-        if unknown_keys:
-            raise ValueError(
-                "Unexpected keys in algorithm.kl_stop: "
-                f"{unknown_keys}; expected only "
-                "['cache_prefix', 'enabled', 'target_kl']."
-            )
-        kl_stop_enabled = kl_stop.get("enabled", False)
-        if not isinstance(kl_stop_enabled, bool):
-            raise ValueError(
-                f"Expected boolean algorithm.kl_stop.enabled, got {kl_stop_enabled!r}."
-            )
-        if kl_stop_enabled:
-            cache_prefix = kl_stop.get("cache_prefix", False)
-            if not isinstance(cache_prefix, bool):
-                raise ValueError(
-                    "Expected boolean algorithm.kl_stop.cache_prefix, "
-                    f"got {cache_prefix!r}."
-                )
-            target_kl = kl_stop.get("target_kl")
-            if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
-                raise ValueError(
-                    "Expected a finite positive algorithm.kl_stop.target_kl, "
-                    f"got {target_kl!r}."
-                )
-            raw_algorithm_envs = algorithm_cfg.get("envs")
-            if raw_algorithm_envs is not None and not isinstance(
-                raw_algorithm_envs, Mapping
-            ):
-                raise ValueError(
-                    f"Expected mapping for algorithm.envs, got {raw_algorithm_envs!r}."
-                )
-            env_algo_cfgs = [algorithm_cfg]
-            for env_name, env_overrides in (raw_algorithm_envs or {}).items():
-                if not isinstance(env_overrides, Mapping):
-                    raise ValueError(
-                        f"Expected mapping for algorithm.envs.{env_name}, "
-                        f"got {env_overrides!r}."
-                    )
-                env_algo_cfgs.append(env_overrides)
-            openpi_cfg = model_cfg.get("openpi")
-            has_openpi_cfg = isinstance(openpi_cfg, Mapping)
-            noise_level = openpi_cfg.get("noise_level", 0) if has_openpi_cfg else None
-            update_epoch = algorithm_cfg.get("update_epoch", 1)
-            task = openpi_cfg.get("task") if has_openpi_cfg else None
-            algo_modes_valid = all(
-                env_cfg.get("loss_type", algorithm_cfg.get("loss_type"))
-                in ("actor", "actor_critic")
-                and env_cfg.get("logprob_type", algorithm_cfg.get("logprob_type"))
-                == "chunk_level"
-                and env_cfg.get("reward_type", algorithm_cfg.get("reward_type"))
-                == "chunk_level"
-                for env_cfg in env_algo_cfgs
-            )
-            if not (
-                model_type == SupportedModel.OPENPI
-                and has_openpi_cfg
-                and isinstance(task, str)
-                and task.lower() == "rl"
-                and not openpi_cfg.get("is_nft", False)
-                and openpi_cfg.get("noise_method") == "flow_sde"
-                and type(noise_level) in (int, float)
-                and 0 < noise_level < float("inf")
-                and not openpi_cfg.get("joint_logprob", False)
-                and algo_modes_valid
-                and type(update_epoch) is int
-                and update_epoch >= 1
-                and not cfg.runner.get("use_training_pipeline", False)
-                and cfg.actor.training_backend == "fsdp"
-            ):
-                raise ValueError(
-                    "algorithm.kl_stop requires synchronous FSDP OpenPI "
-                    "PPO or GRPO (is_nft=False) with chunk-level rewards and "
-                    "logprobs, at least one update epoch, and single-step "
-                    "flow_sde with positive noise."
-                )
-            if cache_prefix and not openpi_cfg.get("train_expert_only", False):
-                raise ValueError(
-                    "algorithm.kl_stop.cache_prefix requires "
-                    "actor.model.openpi.train_expert_only=True."
-                )
 
     if not only_eval and algorithm_cfg.get("recompute_logprobs", False):
         # The actor-side recompute reshapes flat logprobs by ``action_dim`` for
@@ -5130,15 +4893,18 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         "reasoning_eval",
     }
     algorithm_cfg = cfg.get("algorithm", None) or {}
-    if (
-        not only_eval
-        and cfg.runner.task_type != "embodied"
-        and algorithm_cfg.get("kl_clip_target") is not None
-    ):
-        raise ValueError(
-            "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
-            f"got {cfg.runner.task_type!r}."
-        )
+    if not only_eval and cfg.runner.task_type != "embodied":
+        if algorithm_cfg.get("kl_clip_target") is not None:
+            raise ValueError(
+                "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if isinstance(raw_kl_stop, Mapping) and raw_kl_stop.get("enabled", False):
+            raise ValueError(
+                "algorithm.kl_stop is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
     _validate_lm_head_chunk_size(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):

@@ -126,14 +126,11 @@ class PolicyLossSpec:
         supports_importance_sampling_fix: Whether the loss consumes
             ``rollout_logprobs`` and ``importance_sampling_clip`` when
             ``algorithm.importance_sampling_fix=True``.
-        supports_kl_clip: Whether the loss consumes ``kl_clip_target`` and
-            ``conditional_kl`` for KL-adaptive ratio clipping.
     """
 
     fn: Callable
     requires_value_head: bool = False
     supports_importance_sampling_fix: bool = False
-    supports_kl_clip: bool = False
 
 
 LOSS_REGISTRY: dict[str, Callable] = {}
@@ -144,7 +141,6 @@ def register_policy_loss(
     *,
     requires_value_head: bool = False,
     supports_importance_sampling_fix: bool = False,
-    supports_kl_clip: bool = False,
 ) -> Callable[[Callable], Callable]:
     """Decorator to register a policy loss function with metadata.
 
@@ -153,7 +149,6 @@ def register_policy_loss(
         requires_value_head: Whether the loss requires ``actor.model.add_value_head=True``.
         supports_importance_sampling_fix: Whether the loss handles
             ``importance_sampling_fix`` inputs inside ``policy_loss()``.
-        supports_kl_clip: Whether the loss supports ``algorithm.kl_clip_target``.
     """
 
     def decorator(fn):
@@ -165,7 +160,6 @@ def register_policy_loss(
             fn=wrapper,
             requires_value_head=requires_value_head,
             supports_importance_sampling_fix=supports_importance_sampling_fix,
-            supports_kl_clip=supports_kl_clip,
         )
         LOSS_REGISTRY[name.lower()] = wrapper
         return wrapper

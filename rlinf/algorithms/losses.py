@@ -16,7 +16,6 @@ from typing import Callable, Optional
 
 import torch
 
-from rlinf.algorithms.kl_clip import compute_kl_clip_ratio, compute_kl_clip_stats
 from rlinf.algorithms.registry import register_policy_loss
 from rlinf.algorithms.utils import (
     apply_importance_sampling_correction,
@@ -192,8 +191,8 @@ def compute_decoupled_ppo_actor_loss(
 def compute_ppo_actor_loss(
     logprobs: torch.Tensor,
     old_logprobs: torch.Tensor,
-    clip_ratio_low: float,
-    clip_ratio_high: float,
+    clip_ratio_low: float | torch.Tensor,
+    clip_ratio_high: float | torch.Tensor,
     advantages: torch.Tensor,
     loss_mask: Optional[torch.Tensor] = None,
     clip_ratio_c: Optional[float] = None,
@@ -207,8 +206,6 @@ def compute_ppo_actor_loss(
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
-    conditional_kl: Optional[torch.Tensor] = None,
-    kl_clip_target: Optional[float] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -217,8 +214,10 @@ def compute_ppo_actor_loss(
     Args:
         logprobs (torch.FloatTensor): Log probabilities of actions.
         old_logprobs (torch.FloatTensor): Old log probabilities of actions.
-        clip_ratio_low (float): Lower bound of clipping ratio.
-        clip_ratio_high (float): Upper bound of clipping ratio.
+        clip_ratio_low (float | torch.Tensor): Lower bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
+        clip_ratio_high (float | torch.Tensor): Upper bound of clipping ratio
+            (scalar or per-entry tensor matching ``logprobs``).
         advantages (torch.FloatTensor): GAE (normalized) advantages.
         loss_mask (Optional[torch.BoolTensor], optional): Mask for valid entries. Defaults to None.
         clip_ratio_c (Optional[float], optional): Optional clipping coefficient. Defaults to None.
@@ -233,8 +232,6 @@ def compute_ppo_actor_loss(
         importance_sampling_fix (Optional[bool], optional): Whether to apply
             rollout-to-actor importance-sampling correction. When omitted (``None``),
             enabled whenever ``rollout_logprobs`` is provided.
-        conditional_kl: Conditional KL for each ratio entry, when available.
-        kl_clip_target: Target KL threshold for adaptive ratio clipping.
 
     Returns:
         Tuple[torch.Tensor, Dict]: (actor_loss, metrics_dict)
@@ -250,7 +247,6 @@ def compute_ppo_actor_loss(
         fast_path_zero_loss_mask
         and not log_logprob_diagnostics
         and not apply_importance_sampling
-        and kl_clip_target is None
         and loss_mask is not None
         and not loss_mask.any()
     ):
@@ -353,22 +349,7 @@ def compute_ppo_actor_loss(
         log_ratio = torch.clamp(log_ratio, max=clip_log_ratio_max)
     ratio = torch.where(loss_mask, torch.exp(log_ratio), 0)
 
-    clip_min = 1.0 - clip_ratio_low
-    clip_max = 1.0 + clip_ratio_high
-    kl_clip_stats: dict[str, torch.Tensor] = {}
-    if kl_clip_target is None:
-        clipped_ratio = ratio.clamp(clip_min, clip_max)
-    else:
-        if conditional_kl is None:
-            raise ValueError("conditional_kl is required when kl_clip_target is set.")
-        clipped_ratio, sample_kl, kl_scale, kl_valid_mask = compute_kl_clip_ratio(
-            ratio,
-            clip_ratio_low,
-            clip_ratio_high,
-            conditional_kl,
-            loss_mask,
-            kl_clip_target,
-        )
+    clipped_ratio = torch.clamp(ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
     policy_loss1 = -advantages * ratio
     policy_loss2 = -advantages * clipped_ratio
 
@@ -389,15 +370,8 @@ def compute_ppo_actor_loss(
         policy_loss, loss_mask, loss_agg_func, loss_mask_ratio
     )
 
+    clip_mask = policy_loss1.detach() < policy_loss2.detach()
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()
-    if kl_clip_target is not None:
-        with torch.no_grad():
-            standard_ratio = ratio.clamp(clip_min, clip_max)
-            standard_clip = policy_loss1 < -advantages * standard_ratio
-            extra_clipped = clip_mask & ~standard_clip & kl_valid_mask
-            kl_clip_stats = compute_kl_clip_stats(
-                sample_kl, kl_scale, kl_valid_mask, extra_clipped
-            )
 
     dual_cliped_ratio = torch.where(dual_clip_mask, ratio, 0)
 
@@ -488,7 +462,6 @@ def compute_ppo_actor_loss(
                 }
             )
     metrics_data.update(importance_sampling_metrics)
-    metrics_data.update(kl_clip_stats)
     return policy_loss, metrics_data
 
 
@@ -585,10 +558,7 @@ def compute_decoupled_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dic
 
 
 @register_policy_loss(
-    "actor_critic",
-    requires_value_head=True,
-    supports_importance_sampling_fix=True,
-    supports_kl_clip=True,
+    "actor_critic", requires_value_head=True, supports_importance_sampling_fix=True
 )
 def compute_ppo_actor_critic_loss(**kwargs) -> tuple[torch.Tensor, dict]:
     """
@@ -697,9 +667,7 @@ def compute_opd_actor_loss(
     return policy_loss, metrics_data
 
 
-@register_policy_loss(
-    "actor", supports_importance_sampling_fix=True, supports_kl_clip=True
-)
+@register_policy_loss("actor", supports_importance_sampling_fix=True)
 def compute_grpo_actor_loss_fn(**kwargs) -> tuple[torch.Tensor, dict]:
     """
     Compute actor loss for Group Relative Policy Optimization (GRPO).
