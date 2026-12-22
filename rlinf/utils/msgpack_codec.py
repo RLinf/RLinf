@@ -12,21 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NumPy-aware MessagePack codec for the HTTP rollout workers.
+"""MessagePack codec for external SGLang action and PhyAI Gateway HTTP APIs.
 
-The wire format matches the one the SGLang action protocol defines and the
-PhyAI Gateway decodes: arrays travel as ``__ndarray__`` mappings carrying raw
-bytes, the dtype string, and the shape, while NumPy scalars travel as
-``__npgeneric__`` mappings. Keeping a local implementation lets
-:class:`~rlinf.utils.http_client.InferenceHTTPClient` encode requests without
-installing SGLang.
+External embodied servers (SGLang's action protocol and PhyAI Gateway) exchange
+``application/msgpack`` payloads where NumPy arrays travel as ``__ndarray__``
+mappings (raw bytes, dtype string, shape) and NumPy scalars travel as
+``__npgeneric__`` mappings. Internal RLinf worker traffic uses
+:class:`~rlinf.scheduler.BinaryFrameCodec` instead.
 """
 
 from __future__ import annotations
 
 from typing import Any
-
-import numpy as np
 
 # Structured, object, and complex dtypes have no portable byte representation.
 _UNSUPPORTED_DTYPE_KINDS = ("V", "O", "c")
@@ -36,7 +33,7 @@ def pack_numpy_payload(obj: Any) -> Any:
     """Encode a NumPy array or scalar into its wire-format mapping.
 
     Args:
-        obj: Value returned by the caller's ``default`` hook.
+        obj: Value passed to ``msgpack.packb``'s ``default`` hook.
 
     Returns:
         A bytes-keyed mapping for NumPy values, or ``obj`` unchanged.
@@ -44,6 +41,8 @@ def pack_numpy_payload(obj: Any) -> Any:
     Raises:
         ValueError: If the dtype has no portable byte representation.
     """
+    import numpy as np
+
     if isinstance(obj, (np.ndarray, np.generic)) and (
         obj.dtype.kind in _UNSUPPORTED_DTYPE_KINDS
     ):
@@ -71,22 +70,28 @@ def unpack_numpy_payload(obj: Any) -> Any:
     the wire decode identically.
 
     Args:
-        obj: Mapping supplied by ``msgpack``'s ``object_hook``.
+        obj: Mapping supplied by ``msgpack.unpackb``'s ``object_hook``.
 
     Returns:
         The reconstructed NumPy value, or ``obj`` when it carries no marker.
     """
     if not isinstance(obj, dict):
         return obj
-    data = obj.get("data", obj.get(b"data"))
-    dtype = obj.get("dtype", obj.get(b"dtype"))
     if obj.get("__ndarray__") or obj.get(b"__ndarray__"):
+        import numpy as np
+
+        data = obj.get("data", obj.get(b"data"))
+        dtype = obj.get("dtype", obj.get(b"dtype"))
         return (
             np.frombuffer(data, dtype=np.dtype(dtype))
             .reshape(obj.get("shape", obj.get(b"shape")))
             .copy()
         )
     if obj.get("__npgeneric__") or obj.get(b"__npgeneric__"):
+        import numpy as np
+
+        data = obj.get("data", obj.get(b"data"))
+        dtype = obj.get("dtype", obj.get(b"dtype"))
         return np.dtype(dtype).type(data)
     return obj
 
@@ -98,8 +103,21 @@ def pack_msgpack(payload: Any) -> bytes:
     return msgpack.packb(payload, default=pack_numpy_payload, use_bin_type=True)
 
 
-def unpack_msgpack(payload: bytes) -> Any:
-    """Deserialize MessagePack bytes, rebuilding NumPy arrays and scalars."""
+def unpack_msgpack(payload: bytes, *, decode_numpy: bool = True) -> Any:
+    """Deserialize MessagePack bytes, optionally rebuilding NumPy values.
+
+    Args:
+        payload: Raw ``application/msgpack`` bytes.
+        decode_numpy: When ``True``, rebuild ``__ndarray__`` and
+            ``__npgeneric__`` markers into NumPy arrays and scalars.
+    """
     import msgpack
 
-    return msgpack.unpackb(payload, object_hook=unpack_numpy_payload, raw=False)
+    if decode_numpy:
+        return msgpack.unpackb(
+            payload,
+            object_hook=unpack_numpy_payload,
+            raw=False,
+            strict_map_key=False,
+        )
+    return msgpack.unpackb(payload, raw=False, strict_map_key=False)

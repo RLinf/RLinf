@@ -7384,3 +7384,152 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     monkeypatch.delattr(_select, "poll", raising=False)
     assert conn.try_send_inline({"ok": 4}) is False
     conn.close()
+
+
+def test_transport_error_and_rpc_error_pickle_roundtrip():
+    """TransportError and RPCError preserve HTTP status and body across pickle."""
+    import pickle
+
+    from rlinf.scheduler.connection.http import RPCError
+    from rlinf.scheduler.transport.errors import TransportError
+
+    err = TransportError("request failed", status=503, body="overloaded")
+    restored = pickle.loads(pickle.dumps(err))
+    assert type(restored) is TransportError
+    assert str(restored) == "request failed"
+    assert restored.status == 503
+    assert restored.body == "overloaded"
+
+    plain = TransportError("plain error")
+    restored_plain = pickle.loads(pickle.dumps(plain))
+    assert restored_plain.status is None
+    assert restored_plain.body == ""
+
+    rpc = RPCError(422, "bad field")
+    restored_rpc = pickle.loads(pickle.dumps(rpc))
+    assert type(restored_rpc) is RPCError
+    assert restored_rpc.status == 422
+    assert restored_rpc.message == "bad field"
+
+
+def test_http_client_raw_request_and_per_request_headers(monkeypatch):
+    """HTTPClient.request skips transport probing, bypasses proxies, and forwards headers."""
+    import pickle
+    import threading
+    from http.server import BaseHTTPRequestHandler
+    from http.server import HTTPServer as StdHTTPServer
+
+    from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
+    from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+
+    seen_paths: list[str] = []
+    codec = BinaryFrameCodec()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_paths.append(f"GET {self.path}")
+            if self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("X-Echo-Header", self.headers.get("X-Custom", ""))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "9")
+            self.end_headers()
+            self.wfile.write(b"not found")
+
+        def do_POST(self):
+            seen_paths.append(f"POST {self.path}")
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/frame":
+                payload = codec.decode(raw)
+                reply = bytes(
+                    codec.encode(
+                        {"payload": payload, "hdr": self.headers.get("X-Trace")}
+                    )
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", BinaryFrameCodec.CONTENT_TYPE)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+                return
+            if self.path == "/err":
+                self.send_response(418)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                self.wfile.write(b"teapot")
+                return
+            body = json.dumps(
+                {"raw": raw.decode("utf-8"), "hdr": self.headers.get("X-Key")}
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = StdHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with SyncHTTPClient(
+            base_url,
+            transport="http-frame",
+            timeout_s=None,
+            connect_timeout_s=5.0,
+            keepalive_timeout_s=4.0,
+            max_connections=16,
+        ) as sync_client:
+            resp = sync_client.request("GET", "/health", headers={"X-Custom": "yes"})
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+            assert resp.headers.get("x-echo-header") == "yes"
+            assert resp.headers.get("X-Echo-Header") == "yes"
+
+            err_resp = sync_client.request("POST", "/err", data=b"x")
+            assert err_resp.status == 418
+            with pytest.raises(TransportError) as exc_info:
+                err_resp.raise_for_status(f"{base_url}/err")
+            restored = pickle.loads(pickle.dumps(exc_info.value))
+            assert restored.status == 418
+            assert restored.body == "teapot"
+
+            frame_reply = sync_client.post(
+                "/frame", {"n": 3}, headers={"X-Trace": "t-1"}
+            )
+            assert frame_reply == {"payload": {"n": 3}, "hdr": "t-1"}
+
+        async def _run_async() -> None:
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                timeout_s=None,
+                connect_timeout_s=5.0,
+                keepalive_timeout_s=4.0,
+                max_connections=16,
+            ) as async_client:
+                resp = await async_client.request(
+                    "POST", "/echo", data=b"hello", headers={"X-Key": "k-9"}
+                )
+                assert resp.status == 200
+                assert resp.json() == {"raw": "hello", "hdr": "k-9"}
+
+        asyncio.run(_run_async())
+        assert not any("__rlinf_transport_info__" in p for p in seen_paths)
+    finally:
+        server.shutdown()
+        server.server_close()

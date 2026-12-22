@@ -5854,61 +5854,72 @@ def test_launch_sglang_session_server_agentic_enables_router_by_default(monkeypa
         assert closed_http is True
         assert worker._http_server is None
 
-        # Retryable 503 releases the response context before sleeping.
-        ctx_events: list[str] = []
+        # Retryable 503 releases the single pooled connection before sleeping.
+        from aiohttp import web
 
-        class _Resp:
-            def __init__(self, status: int, body: dict):
-                self.status = status
-                self._body = body
+        attempts = 0
+        events: list[str] = []
+        sleeping = asyncio.Event()
+        resume_retry = asyncio.Event()
 
-            async def __aenter__(self):
-                ctx_events.append(f"enter:{self.status}")
-                return self
+        async def handle_flaky(request):
+            nonlocal attempts
+            del request
+            attempts += 1
+            if attempts == 1:
+                events.append("server:503")
+                return web.Response(status=503, text="busy")
+            events.append("server:200")
+            return web.json_response({"ok": True})
 
-            async def __aexit__(self, exc_type, exc, tb):
-                ctx_events.append(f"exit:{self.status}")
-                return False
+        async def handle_probe(request):
+            del request
+            events.append("server:probe")
+            return web.json_response({"probe": True})
 
-            async def read(self):
-                return b"busy"
-
-            async def json(self):
-                return self._body
-
-        responses = [_Resp(503, {}), _Resp(200, {"ok": True})]
-
-        class _FakeSession:
-            closed = False
-
-            def post(self, url, **kwargs):
-                del url, kwargs
-                return responses.pop(0)
-
-            async def close(self):
-                self.closed = True
+        app = web.Application()
+        app.router.add_post("/test", handle_flaky)
+        app.router.add_post("/probe", handle_probe)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
 
         orig_sleep = asyncio.sleep
 
-        async def _record_sleep(delay):
-            ctx_events.append(f"sleep:{delay}")
+        async def _pause_retry(delay):
+            events.append(f"sleep:{delay}")
+            sleeping.set()
+            await resume_retry.wait()
             await orig_sleep(0)
 
-        client = InferenceHTTPClient("http://127.0.0.1:1")
-        client._session = _FakeSession()
-        monkeypatch.setattr(asyncio, "sleep", _record_sleep)
-        result = await client.async_post(
-            "/test", {}, max_retries=1, retry_backoff_s=0.1
-        )
-        assert result == {"ok": True}
-        assert ctx_events == [
-            "enter:503",
-            "exit:503",
-            "sleep:0.1",
-            "enter:200",
-            "exit:200",
-        ]
-        await client.aclose()
+        monkeypatch.setattr(asyncio, "sleep", _pause_retry)
+        try:
+            async with InferenceHTTPClient(
+                f"http://127.0.0.1:{port}", max_connections=1
+            ) as client:
+                retry_task = asyncio.create_task(
+                    client.async_post("/test", {}, max_retries=1, retry_backoff_s=0.1)
+                )
+                await asyncio.wait_for(sleeping.wait(), timeout=5.0)
+                # With max_connections=1, /probe only succeeds if the 503
+                # response released its connection before retry backoff sleep.
+                probe_result = await asyncio.wait_for(
+                    client.async_post("/probe", {}), timeout=5.0
+                )
+                assert probe_result == {"probe": True}
+                resume_retry.set()
+                result = await asyncio.wait_for(retry_task, timeout=5.0)
+                assert result == {"ok": True}
+                assert events == [
+                    "server:503",
+                    "sleep:0.1",
+                    "server:probe",
+                    "server:200",
+                ]
+        finally:
+            monkeypatch.setattr(asyncio, "sleep", orig_sleep)
+            await runner.cleanup()
 
     asyncio.run(_check_worker_lifecycle_and_http_retry())
 

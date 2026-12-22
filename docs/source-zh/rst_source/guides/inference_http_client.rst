@@ -1,8 +1,7 @@
 异步 HTTP 推理客户端
 ====================
 
-:class:`rlinf.utils.http_client.InferenceHTTPClient` 是对 ``requests`` 与
-``aiohttp`` 的轻薄封装，面向单个 sglang **router 或 server** 的 base URL。同步和异步接口都有；异步接口共享一个懒加载的 ``aiohttp.ClientSession``，请使用 ``async with``\ （或主动调用 ``aclose()``\ ）来释放 socket。
+:class:`rlinf.utils.http_client.InferenceHTTPClient` 向单个 SGLang router 或 server 发送同步或异步 HTTP 请求。同步和异步调用均使用连接池并绕过系统 HTTP 代理。为及时释放连接，同步调用请用 ``with``\ （或 ``close()``），异步调用请用 ``async with``\ （或 ``aclose()``）。
 
 本文假定你已经有了 ``router_url`` ——如何启动一个，参见
 :doc:`SGLang Server 与 Router <sglang_server>`。
@@ -30,29 +29,31 @@
 同步调用
 --------
 
+使用 ``with`` 在退出时关闭连接池：
+
 .. code-block:: python
 
    from rlinf.utils.http_client import InferenceHTTPClient
 
-   client = InferenceHTTPClient(router_url)         # 此时未建 session——同步方法用 requests
-   assert client.health()
+   with InferenceHTTPClient(router_url) as client:
+       assert client.health()
 
-   out = client.generate(
-       prompt="The capital of France is",
-       sampling_params={"temperature": 0.0, "max_new_tokens": 32},
-   )
+       out = client.generate(
+           prompt="The capital of France is",
+           sampling_params={"temperature": 0.0, "max_new_tokens": 32},
+       )
 
-   reply = client.chat_completion(
-       messages=[{"role": "user", "content": "Hello"}],
-       model=cfg.router_server_args.model_path,     # router 接受任意字符串
-       temperature=0.0,
-       max_tokens=32,
-   )
+       reply = client.chat_completion(
+           messages=[{"role": "user", "content": "Hello"}],
+           model=cfg.router_server_args.model_path,  # router 接受任意字符串
+           temperature=0.0,
+           max_tokens=32,
+       )
 
 异步调用
 --------
 
-使用 ``async with`` 让 aiohttp session 在退出时自动关闭：
+使用 ``async with`` 在退出时关闭连接池：
 
 .. code-block:: python
 
@@ -113,6 +114,7 @@ OpenAI 风格 chat 同理：
    from rlinf.utils.http_client import InferenceHTTPClient
 
    server_urls = server_group.get_server_url().wait()
-   direct = InferenceHTTPClient(server_urls[0])
+   with InferenceHTTPClient(server_urls[0]) as direct:
+       assert direct.health()
 
 这在排查问题时很有用——直连引擎可以确认问题是出在 router 路由还是后端本身。

@@ -41,12 +41,12 @@ from rlinf.agents.wideseek_r1.utils.reward import (
     extract_final_answer,
     get_final_reward_score,
 )
-from rlinf.agents.wideseek_r1.utils.sglang_client import SGLangClient
 from rlinf.agents.wideseek_r1.utils.tool_description import (
     tools_description_en,
     tools_description_zh,
 )
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
@@ -100,18 +100,24 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         self.is_hybrid = self.cfg.data.get("is_hybrid", False)
 
         if self.use_llm_judge:
-            llm_ip = self.cfg.agentloop.get("llm_ip", "")
-            llm_port = self.cfg.agentloop.get("llm_port", "")
-            llm_type = self.cfg.agentloop.get("llm_type", "")
-            self.sgl_client = SGLangClient(llm_ip, llm_port, llm_type)
             self.use_local_judge = self.cfg.agentloop.get("use_local_judge", False)
             if self.use_local_judge:
+                self.sgl_client: Optional[InferenceHTTPClient] = None
+                self.llm_type = ""
                 self.llm_generator = self.local_judge_llm_generator
             else:
-                self.llm_generator = self.sgl_client.call_sglang_api
-
+                llm_ip = self.cfg.agentloop.get("llm_ip", "")
+                llm_port = self.cfg.agentloop.get("llm_port", "")
+                self.llm_type = str(self.cfg.agentloop.get("llm_type", ""))
+                self.sgl_client = InferenceHTTPClient(
+                    f"http://{llm_ip}:{llm_port}",
+                    connect_timeout=500.0,
+                    max_connections=2000,
+                )
+                self.llm_generator = self._call_judge_api
         else:
             self.sgl_client = None
+            self.llm_type = ""
             self.llm_generator = None
 
         assert self.return_logprobs if not self.is_eval else True
@@ -143,6 +149,28 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
             "access": access_count,
             "role": role,
         }
+
+    async def _call_judge_api(self, messages: list[dict]) -> Optional[str]:
+        """Query the external SGLang judge endpoint with fixed-interval retries."""
+        assert self.sgl_client is not None
+        max_retries = 10
+        last_error: Optional[Exception] = None
+        for attempt in range(max_retries):
+            try:
+                result = await self.sgl_client.async_post(
+                    "/v1/chat/completions",
+                    {"model": self.llm_type, "messages": messages},
+                    timeout_s=500.0,
+                )
+                return result["choices"][0]["message"]["content"]
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < max_retries:
+                    await asyncio.sleep(10)
+        self.log_error(
+            f"External judge request failed after {max_retries} attempts: {last_error}"
+        )
+        return None
 
     async def local_judge_llm_generator(self, messages: list) -> str:
         # return_dict=False so this stays a list[int]; transformers 5 otherwise

@@ -37,7 +37,8 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Generator
+import weakref
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import (
@@ -109,6 +110,37 @@ class RPCError(RuntimeError):
         super().__init__(message)
         self.status = int(status)
         self.message = str(message)
+
+    def __reduce__(self) -> tuple[type[RPCError], tuple[int, str]]:
+        """Preserve ``status`` and ``message`` when pickled across Ray workers."""
+        return (type(self), (self.status, self.message))
+
+
+class HTTPResponse(NamedTuple):
+    """Raw HTTP response returned by :meth:`HTTPClient.request`."""
+
+    status: int
+    headers: Mapping[str, str]
+    body: bytes
+
+    def text(self, encoding: str = "utf-8", errors: str = "replace") -> str:
+        """Decode ``body`` as text."""
+        return self.body.decode(encoding, errors=errors)
+
+    def json(self) -> Any:
+        """Decode ``body`` as JSON."""
+        return json.loads(self.body)
+
+    def raise_for_status(self, url: str = "") -> None:
+        """Raise :class:`TransportError` when ``status`` is 400 or above."""
+        if self.status >= 400:
+            target = f" for {url}" if url else ""
+            body_text = self.text()
+            raise TransportError(
+                f"HTTP {self.status}{target}: {body_text[:500]}",
+                status=self.status,
+                body=body_text,
+            )
 
 
 class WebSocketStream:
@@ -2039,7 +2071,10 @@ class SyncHTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = 60.0,
+        connect_timeout_s: float | None = None,
+        keepalive_timeout_s: float | None = None,
+        max_connections: int | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Create a synchronous HTTP client for ``url``.
@@ -2051,7 +2086,11 @@ class SyncHTTPClient:
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device for 2-rank accelerator transfers.
-            timeout_s: Default request and handshake timeout in seconds.
+            timeout_s: Default request and handshake timeout in seconds, or
+                ``None`` to leave the read timeout uncapped.
+            connect_timeout_s: Optional TCP connect timeout in seconds.
+            keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
+            max_connections: Optional connection pool size limit.
             headers: Optional default HTTP headers.
         """
         self._client = HTTPClient(
@@ -2060,6 +2099,9 @@ class SyncHTTPClient:
             compression=compression,
             device=device,
             timeout_s=timeout_s,
+            connect_timeout_s=connect_timeout_s,
+            keepalive_timeout_s=keepalive_timeout_s,
+            max_connections=max_connections,
             headers=headers,
         )
 
@@ -2084,16 +2126,46 @@ class SyncHTTPClient:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._client.connection
 
+    @property
+    def closed(self) -> bool:
+        """Return whether the underlying client has been closed."""
+        return self._client.closed
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | bytearray | memoryview | None = None,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> HTTPResponse:
+        """Send a synchronous raw HTTP request without RLinf transport probing."""
+        return self._client._run_sync(
+            self._client.request(
+                method,
+                path,
+                data=data,
+                json=json,
+                params=params,
+                headers=headers,
+                timeout_s=timeout_s,
+            )
+        )
+
     def get(
         self,
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a synchronous ``GET`` request and return the decoded response."""
         return self._client._run_sync(
-            self._client.get(path, params=params, timeout_s=timeout_s)
+            self._client.get(path, params=params, headers=headers, timeout_s=timeout_s)
         )
 
     def post(
@@ -2102,11 +2174,14 @@ class SyncHTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a synchronous ``POST`` request and return the decoded response."""
         return self._client._run_sync(
-            self._client.post(path, data, params=params, timeout_s=timeout_s)
+            self._client.post(
+                path, data, params=params, headers=headers, timeout_s=timeout_s
+            )
         )
 
     def delete(
@@ -2114,11 +2189,14 @@ class SyncHTTPClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a synchronous ``DELETE`` request and return the decoded response."""
         return self._client._run_sync(
-            self._client.delete(path, params=params, timeout_s=timeout_s)
+            self._client.delete(
+                path, params=params, headers=headers, timeout_s=timeout_s
+            )
         )
 
     def close(self) -> None:
@@ -2154,7 +2232,10 @@ class HTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = 60.0,
+        connect_timeout_s: float | None = None,
+        keepalive_timeout_s: float | None = None,
+        max_connections: int | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Initialize the client for ``url`` without opening sockets yet.
@@ -2167,7 +2248,11 @@ class HTTPClient:
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
-            timeout_s: Default request and handshake timeout in seconds.
+            timeout_s: Default request and handshake timeout in seconds, or
+                ``None`` to leave the read timeout uncapped.
+            connect_timeout_s: Optional TCP connect timeout in seconds.
+            keepalive_timeout_s: Optional idle keep-alive timeout in seconds.
+            max_connections: Optional connection pool size limit (defaults to 64).
             headers: Optional default HTTP headers.
         """
         if transport not in (
@@ -2198,7 +2283,16 @@ class HTTPClient:
         )
         self._json_tagged: bool | None = None
         self._codec = BinaryFrameCodec(compression=compression)
-        self._timeout_s = float(timeout_s)
+        self._timeout_s = None if timeout_s is None else float(timeout_s)
+        self._connect_timeout_s = (
+            None if connect_timeout_s is None else float(connect_timeout_s)
+        )
+        self._keepalive_timeout_s = (
+            None if keepalive_timeout_s is None else float(keepalive_timeout_s)
+        )
+        self._max_connections = (
+            None if max_connections is None else int(max_connections)
+        )
         self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
@@ -2241,6 +2335,7 @@ class HTTPClient:
 
         self._sync_loop: asyncio.AbstractEventLoop | None = None
         self._sync_thread: threading.Thread | None = None
+        self._sync_finalizer: weakref.finalize | None = None
         self._sync_lock = threading.Lock()
 
     @property
@@ -2257,6 +2352,11 @@ class HTTPClient:
     def connection(self) -> Connection | None:
         """Return the underlying 2-rank :class:`Connection`, if active."""
         return self._conn
+
+    @property
+    def closed(self) -> bool:
+        """Return whether this client has been closed."""
+        return self._closed
 
     def sync(self) -> SyncHTTPClient:
         """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
@@ -2275,6 +2375,18 @@ class HTTPClient:
             self._negotiate_lock = asyncio.Lock()
         return self._negotiate_lock, self._conn_lock, self._ws_lock
 
+    def _effective_timeout_s(self, default: float = 60.0) -> float:
+        return default if self._timeout_s is None else self._timeout_s
+
+    def _build_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout:
+        if self._connect_timeout_s is not None:
+            return aiohttp.ClientTimeout(
+                total=timeout_s,
+                sock_connect=self._connect_timeout_s,
+                sock_read=timeout_s,
+            )
+        return aiohttp.ClientTimeout(total=timeout_s)
+
     async def _ensure_session(self) -> aiohttp.ClientSession:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
@@ -2283,12 +2395,19 @@ class HTTPClient:
             self._loop = None
             raise RuntimeError("HTTPClient has been closed.")
         if self._session is None or self._session.closed:
-            connector = aiohttp.TCPConnector(
-                limit=64,
-                enable_cleanup_closed=True,
-                force_close=False,
-            )
-            timeout = aiohttp.ClientTimeout(total=self._timeout_s)
+            connector_kwargs: dict[str, Any] = {
+                "limit": (
+                    self._max_connections if self._max_connections is not None else 64
+                ),
+                "enable_cleanup_closed": True,
+                "force_close": False,
+            }
+            if self._max_connections is not None:
+                connector_kwargs["limit_per_host"] = 0
+            if self._keepalive_timeout_s is not None:
+                connector_kwargs["keepalive_timeout"] = self._keepalive_timeout_s
+            connector = aiohttp.TCPConnector(**connector_kwargs)
+            timeout = self._build_timeout(self._timeout_s)
             self._session = aiohttp.ClientSession(
                 connector=connector,
                 timeout=timeout,
@@ -2405,7 +2524,8 @@ class HTTPClient:
         spec = ConnectionSpec.from_wire_dict(data["spec"])
         parsed = urlsplit(self._base_url)
         connect_host = parsed.hostname or spec.master_addr
-        timeout = timedelta(seconds=min(self._timeout_s, 15.0))
+        effective_timeout = self._effective_timeout_s()
+        timeout = timedelta(seconds=min(effective_timeout, 15.0))
         hs_cancel = threading.Event()
         conn_box: list[Connection | None] = [None]
 
@@ -2422,7 +2542,7 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_timeout = min(1.0, max(0.2, self._timeout_s))
+            probe_timeout = min(1.0, max(0.2, effective_timeout))
             with socket.create_connection(
                 (connect_host, store_port), timeout=probe_timeout
             ):
@@ -2441,7 +2561,7 @@ class HTTPClient:
                 spec,
                 rank=1,
                 store=store,
-                timeout=timedelta(seconds=self._timeout_s),
+                timeout=timedelta(seconds=effective_timeout),
                 handshake_timeout=timeout,
                 local_device=effective_device,
                 small_accel_inline_bytes=self._direct_threshold_bytes,
@@ -2476,7 +2596,7 @@ class HTTPClient:
                         async with session.delete(
                             f"{self._base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=min(self._timeout_s, 1.0)
+                                total=min(self._effective_timeout_s(1.0), 1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
@@ -2633,7 +2753,7 @@ class HTTPClient:
                 ) from exc
 
     def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout | None:
-        return aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
+        return self._build_timeout(timeout_s) if timeout_s is not None else None
 
     def _fail_pending(
         self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
@@ -2744,7 +2864,7 @@ class HTTPClient:
                         async with self._session.delete(
                             f"{self._base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=min(self._timeout_s, 1.0)
+                                total=min(self._effective_timeout_s(1.0), 1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
@@ -2834,7 +2954,9 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 async with self._session.delete(
                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
-                    timeout=aiohttp.ClientTimeout(total=min(self._timeout_s, 1.0)),
+                    timeout=aiohttp.ClientTimeout(
+                        total=min(self._effective_timeout_s(1.0), 1.0)
+                    ),
                 ) as _resp:
                     await _resp.release()
 
@@ -2857,6 +2979,45 @@ class HTTPClient:
                 return reply["__ok__"]
         return reply
 
+    async def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        data: bytes | bytearray | memoryview | None = None,
+        json: Any = None,
+        params: Mapping[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> HTTPResponse:
+        """Send a raw HTTP request over the pooled session without transport probing.
+
+        Releases the underlying response context before returning so callers can
+        inspect status codes or retry without pinning a pooled connection.
+        """
+        verb = method.upper()
+        explicit_params = (
+            {str(k): str(v) for k, v in params.items()} if params is not None else None
+        )
+        clean_path, merged_params = HTTPServer._split_path_and_query(
+            path, explicit_params
+        )
+        str_params = merged_params if merged_params else None
+        session = await self._ensure_session()
+        url = f"{self._base_url}{clean_path}"
+        req_kwargs: dict[str, Any] = {
+            "params": str_params,
+            "headers": dict(headers) if headers is not None else None,
+            "timeout": self._call_timeout(timeout_s),
+        }
+        if data is not None:
+            req_kwargs["data"] = data
+        if json is not None:
+            req_kwargs["json"] = json
+        async with session.request(verb, url, **req_kwargs) as resp:
+            body = await resp.read()
+            return HTTPResponse(status=resp.status, headers=resp.headers, body=body)
+
     async def _request(
         self,
         method: str,
@@ -2864,6 +3025,7 @@ class HTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         verb = method.upper()
@@ -2984,10 +3146,12 @@ class HTTPClient:
 
         if mode == "http-json":
             tagged = bool(self._json_tagged)
-            headers = {HTTPServer.JSON_TAGGED_HEADER: "1"} if tagged else None
+            req_headers = dict(headers) if headers else {}
+            if tagged:
+                req_headers[HTTPServer.JSON_TAGGED_HEADER] = "1"
             req_kwargs: dict[str, Any] = {
                 "params": str_params,
-                "headers": headers,
+                "headers": req_headers or None,
                 "timeout": self._call_timeout(timeout_s),
             }
             if verb == "POST" and data is not None:
@@ -3021,10 +3185,11 @@ class HTTPClient:
                 return await resp.read()
 
         # http-frame
-        headers = {"Accept": BinaryFrameCodec.CONTENT_TYPE}
+        frame_headers = dict(headers) if headers else {}
+        frame_headers.setdefault("Accept", BinaryFrameCodec.CONTENT_TYPE)
         body: bytes | None = None
         if verb == "POST":
-            headers["Content-Type"] = BinaryFrameCodec.CONTENT_TYPE
+            frame_headers["Content-Type"] = BinaryFrameCodec.CONTENT_TYPE
             with self._codec.encode_frame(
                 data,
                 ring=self._send_ring,
@@ -3040,7 +3205,7 @@ class HTTPClient:
             url,
             data=body,
             params=str_params,
-            headers=headers,
+            headers=frame_headers,
             timeout=self._call_timeout(timeout_s),
         ) as resp:
             if resp.status >= 400:
@@ -3059,7 +3224,7 @@ class HTTPClient:
             ct = (resp.content_type or "").lower()
             if ct == BinaryFrameCodec.CONTENT_TYPE:
                 raw = await resp.read()
-                return self._codec.decode(raw)
+                return None if not raw else self._codec.decode(raw)
             if resp.status == 204:
                 return None
             if ct == "application/json" or ct.endswith("+json"):
@@ -3071,10 +3236,13 @@ class HTTPClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a ``GET`` request over the negotiated transport."""
-        return await self._request("GET", path, params=params, timeout_s=timeout_s)
+        return await self._request(
+            "GET", path, params=params, headers=headers, timeout_s=timeout_s
+        )
 
     async def post(
         self,
@@ -3082,11 +3250,12 @@ class HTTPClient:
         data: Any = None,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a ``POST`` request with arbitrary Python/NumPy/Tensor ``data``."""
         return await self._request(
-            "POST", path, data, params=params, timeout_s=timeout_s
+            "POST", path, data, params=params, headers=headers, timeout_s=timeout_s
         )
 
     async def delete(
@@ -3094,10 +3263,13 @@ class HTTPClient:
         path: str,
         *,
         params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
         timeout_s: float | None = None,
     ) -> Any:
         """Send a ``DELETE`` request over the negotiated transport."""
-        return await self._request("DELETE", path, params=params, timeout_s=timeout_s)
+        return await self._request(
+            "DELETE", path, params=params, headers=headers, timeout_s=timeout_s
+        )
 
     def websocket(self, path: str) -> _WebSocketConnectContext:
         """Open a bidirectional WebSocket binary stream at ``path``.
@@ -3125,6 +3297,24 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 session.detach()
 
+    @staticmethod
+    def _stop_sync_loop_handle(
+        loop: asyncio.AbstractEventLoop,
+        thread: threading.Thread | None,
+    ) -> None:
+        if not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(loop.stop)
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=2.0)
+        if (thread is None or not thread.is_alive()) and not loop.is_closed():
+            with contextlib.suppress(Exception):
+                loop.close()
+
     async def _shutdown_sync_loop(
         self, running_loop: asyncio.AbstractEventLoop
     ) -> None:
@@ -3133,8 +3323,12 @@ class HTTPClient:
                 return
             loop = self._sync_loop
             thread = self._sync_thread
+            finalizer = self._sync_finalizer
             self._sync_loop = None
             self._sync_thread = None
+            self._sync_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         if not loop.is_closed():
             with contextlib.suppress(Exception):
                 loop.call_soon_threadsafe(loop.stop)
@@ -3225,7 +3419,7 @@ class HTTPClient:
                                 async with self._session.delete(
                                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
                                     timeout=aiohttp.ClientTimeout(
-                                        total=min(self._timeout_s, 1.0)
+                                        total=min(self._effective_timeout_s(1.0), 1.0)
                                     ),
                                 ) as _resp:
                                     await _resp.release()
@@ -3306,6 +3500,9 @@ class HTTPClient:
             ready.wait()
             self._sync_loop = loop
             self._sync_thread = thread
+            self._sync_finalizer = weakref.finalize(
+                self, self._stop_sync_loop_handle, loop, thread
+            )
         return self._sync_loop
 
     def _run_sync(self, coro: Coroutine[Any, Any, _T]) -> _T:
@@ -3360,8 +3557,12 @@ class HTTPClient:
         with self._sync_lock:
             loop = self._sync_loop
             thread = self._sync_thread
+            finalizer = self._sync_finalizer
             self._sync_loop = None
             self._sync_thread = None
+            self._sync_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
         if loop is not None and not loop.is_closed():
             closed_ok = False
             try:

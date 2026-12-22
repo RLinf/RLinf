@@ -16,45 +16,55 @@
 import asyncio
 from typing import Any
 
-import aiohttp
 from omegaconf import DictConfig
 
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, HTTPClient
+from rlinf.utils.logging import get_logger
 from rlinf.workers.agent.tool_worker import ToolWorker
+
+logger = get_logger()
 
 
 class AsyncSearchClient:
     def __init__(self, cfg: DictConfig):
         self.cfg = cfg
-        self.session = None
         self.server_addr = self.cfg.tools.search.server_addr
-        print(self.server_addr)
+        self._http = HTTPClient(
+            f"http://{self.server_addr}",
+            transport="http-json",
+            timeout_s=120.0,
+            connect_timeout_s=120.0,
+        )
+        logger.info("Search RAG server address: %s", self.server_addr)
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP client asynchronously."""
+        await self._http.close()
+
+    def close(self) -> None:
+        """Close the underlying HTTP client synchronously."""
+        self._http._close_sync()
 
     async def query_async(self, req_meta: dict[str, Any]) -> list[dict]:
         cnt = 0
         last_exception = None
         while cnt < 10:
             try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        f"http://{self.server_addr}/retrieve",
-                        json=req_meta,
-                        timeout=aiohttp.ClientTimeout(total=120, sock_connect=120),
-                    ) as response:
-                        response.raise_for_status()
-                        res = await response.json()
-                        return [
-                            {
-                                "documents": [r["contents"] for r in result],
-                                "urls": [r["url"] for r in result],
-                                "server_type": "async-search-browser",
-                            }
-                            for result in res["result"]
-                        ]
+                response = await self._http.request("POST", "/retrieve", json=req_meta)
+                response.raise_for_status(f"http://{self.server_addr}/retrieve")
+                res = response.json()
+                return [
+                    {
+                        "documents": [r["contents"] for r in result],
+                        "urls": [r["url"] for r in result],
+                        "server_type": "async-search-browser",
+                    }
+                    for result in res["result"]
+                ]
             except Exception as e:
                 last_exception = e
-                print(f"Search Engine error {e}. Retry for {cnt} times.")
+                logger.warning("Search Engine error %s. Retry for %d times.", e, cnt)
                 cnt += 1
                 await asyncio.sleep(10)
 
@@ -84,6 +94,7 @@ class SearchToolWorker(ToolWorker):
         # Cancel request processor task
         if self.request_processor_task and not self.request_processor_task.done():
             self.request_processor_task.cancel()
+        self.search_client.close()
 
     async def _process_requests(self):
         def process_tool_result(response):

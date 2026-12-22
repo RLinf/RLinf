@@ -1226,64 +1226,143 @@ def test_msgpack_codec_matches_the_gateway_wire_format():
 
 
 def test_msgpack_codec_rejects_unsupported_dtypes():
+    import msgpack
     import numpy as np
 
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
     with pytest.raises(ValueError, match="Unsupported dtype"):
         pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
 
+    # Plain msgpack decoding supports non-string map keys without requiring msgspec.
+    raw = msgpack.packb([{1: b"blob", "ok": True}], use_bin_type=True)
+    assert unpack_msgpack(raw, decode_numpy=False) == [{1: b"blob", "ok": True}]
+
 
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import asyncio
+    import json
     import sys
-    import types
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    import msgpack
     import numpy as np
 
     from rlinf.utils import http_client as http_client_module
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
-    class BlockSglang:
+    class BlockOptionalModules:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname == "sglang" or fullname.startswith("sglang."):
-                raise ImportError(f"blocked sglang import: {fullname}")
+            if fullname in ("sglang", "msgspec") or fullname.startswith(
+                ("sglang.", "msgspec.")
+            ):
+                raise ImportError(f"blocked optional import: {fullname}")
             return None
 
-    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+    for name in [
+        m
+        for m in sys.modules
+        if m in ("sglang", "msgspec") or m.startswith(("sglang.", "msgspec."))
+    ]:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+    monkeypatch.setattr(sys, "meta_path", [BlockOptionalModules(), *sys.meta_path])
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
-    captured = {}
+    seen_requests: list[tuple[str, str, bytes]] = []
     response_actions = np.zeros((2, 5, 7), dtype=np.float32)
 
-    def fake_post(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        body = pack_msgpack({"actions": response_actions})
-        return types.SimpleNamespace(
-            ok=True,
-            status_code=200,
-            content=body,
-            headers={"content-type": "application/msgpack"},
-        )
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
 
-    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
-    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
-    request_actions = np.zeros((2, 8), dtype=np.float32)
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_requests.append((self.path, self.headers.get("Content-Type", ""), raw))
+            if self.path == "/v1/actions/generations":
+                req = unpack_msgpack(raw)
+                assert req["observation"]["states"].shape == (2, 8)
+                body = pack_msgpack({"actions": response_actions})
+            elif self.path == "/rollout/generate":
+                req = json.loads(raw.decode("utf-8"))
+                assert req == {"prompt": "pick cube"}
+                body = msgpack.packb(
+                    [{"step": 1, 0: b"raw-tensor-bytes"}], use_bin_type=True
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/msgpack")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    decoded = client.post(
-        "/v1/actions/generations",
-        {"observation": {"states": request_actions}},
-        msgpack=True,
-        timeout_s=5.0,
-        max_retries=0,
-    )
+        def log_message(self, format, *args):
+            return
 
-    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
-    assert isinstance(captured["kwargs"]["data"], bytes)
-    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
-    assert captured["kwargs"]["timeout"] == 5.0
-    assert np.array_equal(decoded["actions"], response_actions)
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        request_actions = np.zeros((2, 8), dtype=np.float32)
+
+        with http_client_module.InferenceHTTPClient(base_url) as client:
+            assert client.health() is True
+            decoded = client.post(
+                "/v1/actions/generations",
+                {"observation": {"states": request_actions}},
+                msgpack=True,
+                timeout_s=5.0,
+                max_retries=0,
+            )
+            assert np.array_equal(decoded["actions"], response_actions)
+
+            rollout_decoded = client.post(
+                "/rollout/generate",
+                {"prompt": "pick cube"},
+                response_msgpack=True,
+                timeout_s=5.0,
+            )
+            assert rollout_decoded == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        async def _run_async():
+            async with http_client_module.InferenceHTTPClient(base_url) as client:
+                assert await client.async_health() is True
+                async_decoded = await client.async_post(
+                    "/v1/actions/generations",
+                    {"observation": {"states": request_actions}},
+                    msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert np.array_equal(async_decoded["actions"], response_actions)
+                async_rollout = await client.async_post(
+                    "/rollout/generate",
+                    {"prompt": "pick cube"},
+                    response_msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert async_rollout == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        asyncio.run(_run_async())
+
+        action_reqs = [r for r in seen_requests if r[0] == "/v1/actions/generations"]
+        assert len(action_reqs) == 2
+        assert all(ct == "application/msgpack" for _, ct, _ in action_reqs)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
