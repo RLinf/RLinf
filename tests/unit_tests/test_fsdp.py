@@ -7678,9 +7678,11 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
 
     with _cpu_gloo_pg(tmp_path, "ma_rt_pg", monkeypatch):
 
-        def _run(pack_traj: bool, loss_scales: list[str]):
+        def _run(
+            pack_traj: bool, loss_scales: list[str], *, longest_first: bool = False
+        ):
             actor, grads = _make_ma_fsdp_actor(
-                True,
+                not longest_first,
                 base_state,
                 use_valid_token_scale=True,
                 loss_scales=loss_scales,
@@ -7690,6 +7692,7 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
             )
             actor.cfg.data = OmegaConf.create({"rollout_batch_size": 1})
             actor.cfg.actor.update({"micro_batch_size": 1, "seed": 0})
+            actor.cfg.actor.longest_first = longest_first
             actor.cfg.algorithm.update(
                 {
                     "group_size": 2,
@@ -7719,6 +7722,11 @@ def test_ma_fsdp_run_training_pack_traj_valid_token_scale_reset(tmp_path, monkey
             return metrics_list[0], grads, seen_scales
 
         unpacked_m, unpacked_g, _ = _run(False, [])
+        ordered_m, ordered_g, ordered_scales = _run(False, [], longest_first=True)
+        assert [len(row) for row in ordered_scales] == [12, 4, 4]
+        _assert_fsdp_parity(
+            ordered_m, unpacked_m, ordered_g, unpacked_g, ("actor/final_loss",)
+        )
         packed_m, packed_g, packed_scales = _run(True, [])
 
         # Post-pack reset makes pack_traj=True match pack_traj=False under VTS.

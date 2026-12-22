@@ -49,6 +49,7 @@ from rlinf.hybrid_engines.fsdp.utils import (
 )
 from rlinf.scheduler import Channel
 from rlinf.utils.actor_batch_ops import (
+    balance_ragged_samples,
     prepare_actor_step_batch,
     receive_step_groups,
     restore_ragged_order,
@@ -120,6 +121,18 @@ class MAFSDPActor(FSDPActor):
         loss_scales = self.cfg.algorithm.get("loss_scales", [])
         self.loss_scale_fns = get_loss_scales(loss_scales)
         self.pack_traj = self.cfg.actor.get("pack_traj", True)
+        if self.cfg.actor.get("longest_first", False) and (
+            self.enable_dp_load_balance
+            or self.enable_dynamic_batch_size
+            or self.pack_traj
+            or self.cfg.algorithm.get("shuffle_rollout", True)
+            or self.micro_batch_size != 1
+            or self.n_mini_batches != 1
+        ):
+            raise ValueError(
+                "actor.longest_first requires one minibatch, one row per microbatch, "
+                "and disabled shuffle_rollout, pack_traj, dynamic batching and group DP balancing."
+            )
         self._score_centering = bool(self.cfg.algorithm.get("score_centering", False))
 
     def _use_streaming_pipeline(self) -> bool:
@@ -880,6 +893,11 @@ class MAFSDPActor(FSDPActor):
             timer_ctx=self.worker_timer,
         )
         del rollout_results
+
+        if self.cfg.actor.get("longest_first", False):
+            global_batch = balance_ragged_samples(
+                global_batch, torch.distributed.group.WORLD, longest_first=True
+            )
 
         self._load_weight_and_optimizer()
 
