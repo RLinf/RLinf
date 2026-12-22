@@ -53,6 +53,7 @@ from typing import (
 from urllib.parse import parse_qsl, urlsplit
 
 import aiohttp
+import msgpack
 from aiohttp import web
 
 from ..trace import emit_scheduler_trace
@@ -85,7 +86,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-TransportMode = Literal["auto", "connection", "ws-stream", "http-frame", "http-json"]
+TransportMode = Literal[
+    "auto", "connection", "ws-stream", "http-frame", "http-msgpack", "http-json"
+]
+
+
+def _is_msgpack_content_type(content_type: str) -> bool:
+    """Return whether ``content_type`` denotes a standard MessagePack media type."""
+    ct = content_type.split(";", 1)[0].strip().lower()
+    return ct in ("application/msgpack", "application/x-msgpack") or ct.endswith(
+        "+msgpack"
+    )
+
+
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
 _T = TypeVar("_T")
 _HandlerT = TypeVar("_HandlerT", bound=Callable[..., Any])
@@ -130,6 +143,15 @@ class HTTPResponse(NamedTuple):
     def json(self) -> Any:
         """Decode ``body`` as JSON."""
         return json.loads(self.body)
+
+    def msgpack(self, *, object_hook: Callable[[Any], Any] | None = None) -> Any:
+        """Decode ``body`` as MessagePack."""
+        return msgpack.unpackb(
+            self.body,
+            object_hook=object_hook,
+            raw=False,
+            strict_map_key=False,
+        )
 
     def raise_for_status(self, url: str = "") -> None:
         """Raise :class:`TransportError` when ``status`` is 400 or above."""
@@ -237,6 +259,7 @@ class HTTPServer:
     TUPLE_TAG: ClassVar[str] = "__rlinf_tuple__"
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
+    MSGPACK_CONTENT_TYPE: ClassVar[str] = "application/msgpack"
 
     _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 256 * 1024 * 1024
     _DEFAULT_STAGING_RING_BYTES: ClassVar[int] = 4 * 1024 * 1024
@@ -774,9 +797,9 @@ class HTTPServer:
     def transport_capabilities(self) -> dict[str, Any]:
         """Return server transport capability metadata for discovery and diagnostics."""
         protocols = (
-            ["connection", "ws-stream", "http-frame", "http-json"]
+            ["connection", "ws-stream", "http-frame", "http-msgpack", "http-json"]
             if self._has_torch()
-            else ["ws-stream", "http-frame", "http-json"]
+            else ["ws-stream", "http-frame", "http-msgpack", "http-json"]
         )
         return {
             "version": 2,
@@ -1464,8 +1487,15 @@ class HTTPServer:
             accept = (request.headers.get("Accept") or "").lower()
             is_frame_req = content_type == BinaryFrameCodec.CONTENT_TYPE
             wants_frame = is_frame_req or (BinaryFrameCodec.CONTENT_TYPE in accept)
+            is_msgpack_req = _is_msgpack_content_type(content_type)
+            wants_msgpack = not wants_frame and (
+                is_msgpack_req
+                or any(_is_msgpack_content_type(part) for part in accept.split(","))
+            )
             tagged_json = (
-                not wants_frame and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
+                not wants_frame
+                and not wants_msgpack
+                and request.headers.get(self.JSON_TAGGED_HEADER) == "1"
             )
             payload: Any = None
             try:
@@ -1473,13 +1503,27 @@ class HTTPServer:
                     if is_frame_req:
                         raw = await request.read()
                         payload = self._codec.decode(raw)
+                    elif is_msgpack_req:
+                        raw = await request.read()
+                        if raw:
+                            payload = msgpack.unpackb(
+                                raw, raw=False, strict_map_key=False
+                            )
                     elif request.can_read_body:
                         raw = await request.read()
                         if raw:
                             payload = self._from_json_compatible(
                                 json.loads(raw.decode("utf-8"))
                             )
-            except (ValueError, KeyError, TypeError, ImportError) as exc:
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                ImportError,
+                msgpack.ExtraData,
+                msgpack.FormatError,
+                msgpack.StackError,
+            ) as exc:
                 return web.json_response(
                     {"error": str(exc)},
                     status=400,
@@ -1510,6 +1554,19 @@ class HTTPServer:
                 if result.status >= 400:
                     result.headers[self.RPC_ERROR_HEADER] = "1"
                 return result
+
+            if wants_msgpack:
+                try:
+                    return web.Response(
+                        body=msgpack.packb(result, use_bin_type=True),
+                        content_type=self.MSGPACK_CONTENT_TYPE,
+                    )
+                except Exception as exc:
+                    return web.json_response(
+                        {"error": f"Failed to encode msgpack reply: {exc}"},
+                        status=500,
+                        headers={self.RPC_ERROR_HEADER: "1"},
+                    )
 
             if not wants_frame:
                 try:
@@ -2082,7 +2139,8 @@ class SyncHTTPClient:
         Args:
             url: Target server base URL.
             transport: Transport mode (``"auto"``, ``"connection"``,
-                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+                ``"ws-stream"``, ``"http-frame"``, ``"http-msgpack"``, or
+                ``"http-json"``).
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device for 2-rank accelerator transfers.
@@ -2243,7 +2301,8 @@ class HTTPClient:
         Args:
             url: Target server base URL.
             transport: Transport mode (``"auto"``, ``"connection"``,
-                ``"ws-stream"``, ``"http-frame"``, or ``"http-json"``).
+                ``"ws-stream"``, ``"http-frame"``, ``"http-msgpack"``, or
+                ``"http-json"``).
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
@@ -2260,17 +2319,20 @@ class HTTPClient:
             "connection",
             "ws-stream",
             "http-frame",
+            "http-msgpack",
             "http-json",
         ):
             raise ValueError(
                 f"Unsupported transport mode {transport!r}; expected one of "
-                "'auto', 'connection', 'ws-stream', 'http-frame', 'http-json'."
+                "'auto', 'connection', 'ws-stream', 'http-frame', "
+                "'http-msgpack', 'http-json'."
             )
         torch_mod = _torch
         if transport == "connection" and torch_mod is None:
             raise ImportError(
                 "transport='connection' requires PyTorch ('torch'); use "
-                "transport='auto', 'ws-stream', 'http-frame', or 'http-json'."
+                "transport='auto', 'ws-stream', 'http-frame', 'http-msgpack', "
+                "or 'http-json'."
             )
         if device is not None and torch_mod is None:
             raise ImportError(
@@ -3018,6 +3080,54 @@ class HTTPClient:
             body = await resp.read()
             return HTTPResponse(status=resp.status, headers=resp.headers, body=body)
 
+    @staticmethod
+    async def _raise_http_error(
+        resp: aiohttp.ClientResponse,
+        *,
+        label: str,
+        verb: str,
+        url: str,
+    ) -> None:
+        text = await resp.text()
+        if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
+            try:
+                err_msg = str(json.loads(text).get("error", text))
+            except (json.JSONDecodeError, AttributeError, TypeError):
+                err_msg = text
+            raise RPCError(resp.status, err_msg)
+        raise TransportError(
+            f"{label} {verb} {url} failed ({resp.status}): {text}",
+            status=resp.status,
+            body=text,
+        )
+
+    async def _decode_http_response(
+        self,
+        resp: aiohttp.ClientResponse,
+        *,
+        tagged_json: bool = False,
+        allow_frame: bool = False,
+    ) -> Any:
+        ct = (resp.content_type or "").lower()
+        if allow_frame and ct == BinaryFrameCodec.CONTENT_TYPE:
+            raw = await resp.read()
+            return None if not raw else self._codec.decode(raw)
+        if resp.status == 204:
+            return None
+        if _is_msgpack_content_type(ct):
+            raw = await resp.read()
+            return (
+                None
+                if not raw
+                else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            )
+        if ct == "application/json" or ct.endswith("+json"):
+            raw_json = await resp.json()
+            return (
+                HTTPServer._from_json_compatible(raw_json) if tagged_json else raw_json
+            )
+        return await resp.read()
+
     async def _request(
         self,
         method: str,
@@ -3160,29 +3270,31 @@ class HTTPClient:
                 )
             async with session.request(verb, url, **req_kwargs) as resp:
                 if resp.status >= 400:
-                    text = await resp.text()
-                    if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-                        try:
-                            err_msg = str(json.loads(text).get("error", text))
-                        except (json.JSONDecodeError, AttributeError, TypeError):
-                            err_msg = text
-                        raise RPCError(resp.status, err_msg)
-                    raise TransportError(
-                        f"HTTP JSON {verb} {url} failed ({resp.status}): {text}",
-                        status=resp.status,
-                        body=text,
+                    await self._raise_http_error(
+                        resp, label="HTTP JSON", verb=verb, url=url
                     )
-                if resp.status == 204:
-                    return None
-                ct = (resp.content_type or "").lower()
-                if ct == "application/json" or ct.endswith("+json"):
-                    raw_json = await resp.json()
-                    return (
-                        HTTPServer._from_json_compatible(raw_json)
-                        if tagged
-                        else raw_json
+                return await self._decode_http_response(resp, tagged_json=tagged)
+
+        if mode == "http-msgpack":
+            mp_headers = dict(headers) if headers else {}
+            mp_headers.setdefault("Accept", HTTPServer.MSGPACK_CONTENT_TYPE)
+            mp_body: bytes | None = None
+            if verb == "POST" and data is not None:
+                mp_headers.setdefault("Content-Type", HTTPServer.MSGPACK_CONTENT_TYPE)
+                mp_body = msgpack.packb(data, use_bin_type=True)
+            async with session.request(
+                verb,
+                url,
+                data=mp_body,
+                params=str_params,
+                headers=mp_headers,
+                timeout=self._call_timeout(timeout_s),
+            ) as resp:
+                if resp.status >= 400:
+                    await self._raise_http_error(
+                        resp, label="HTTP msgpack", verb=verb, url=url
                     )
-                return await resp.read()
+                return await self._decode_http_response(resp)
 
         # http-frame
         frame_headers = dict(headers) if headers else {}
@@ -3209,27 +3321,10 @@ class HTTPClient:
             timeout=self._call_timeout(timeout_s),
         ) as resp:
             if resp.status >= 400:
-                text = await resp.text()
-                if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-                    try:
-                        err_msg = str(json.loads(text).get("error", text))
-                    except (json.JSONDecodeError, AttributeError, TypeError):
-                        err_msg = text
-                    raise RPCError(resp.status, err_msg)
-                raise TransportError(
-                    f"HTTP frame {verb} {url} failed ({resp.status}): {text}",
-                    status=resp.status,
-                    body=text,
+                await self._raise_http_error(
+                    resp, label="HTTP frame", verb=verb, url=url
                 )
-            ct = (resp.content_type or "").lower()
-            if ct == BinaryFrameCodec.CONTENT_TYPE:
-                raw = await resp.read()
-                return None if not raw else self._codec.decode(raw)
-            if resp.status == 204:
-                return None
-            if ct == "application/json" or ct.endswith("+json"):
-                return await resp.json()
-            return await resp.read()
+            return await self._decode_http_response(resp, allow_frame=True)
 
     async def get(
         self,

@@ -7533,3 +7533,76 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_client_and_server_standard_msgpack():
+    """HTTPServer and HTTPClient support standard application/msgpack requests and responses."""
+    from aiohttp import web
+
+    from rlinf.scheduler import HTTPClient, HTTPServer, RPCError, SyncHTTPClient
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/echo")
+        def echo(data):
+            return {"echo": data, "raw": b"\x01\x02", 7: "int-key"}
+
+        @server.post("/fail")
+        def fail(data):
+            del data
+            raise RPCError(422, "bad msgpack input")
+
+        @server.post("/json_to_msgpack")
+        def json_to_msgpack(data):
+            return web.Response(
+                body=msgpack.packb(
+                    [{"prompt": data["prompt"], 0: b"blob"}], use_bin_type=True
+                ),
+                content_type="application/msgpack",
+            )
+
+        async with server:
+            assert "http-msgpack" in server.transport_capabilities()["protocols"]
+
+            # Explicit http-msgpack async round-trip (no transport probe)
+            async with HTTPClient(server.url, transport="http-msgpack") as client:
+                reply = await client.post("/echo", {"k": [1, 2], "b": b"xyz", 3: True})
+                assert reply == {
+                    "echo": {"k": [1, 2], "b": b"xyz", 3: True},
+                    "raw": b"\x01\x02",
+                    7: "int-key",
+                }
+                with pytest.raises(RPCError) as err:
+                    await client.post("/fail", {"bad": 1})
+                assert err.value.status == 422
+                assert "bad msgpack input" in err.value.message
+
+            # JSON request -> automatic application/msgpack response decoding
+            async with HTTPClient(server.url, transport="http-json") as json_client:
+                out = await json_client.post(
+                    "/json_to_msgpack", {"prompt": "pick cube"}
+                )
+                assert out == [{"prompt": "pick cube", 0: b"blob"}]
+
+            # SyncHTTPClient with http-msgpack and raw HTTPResponse.msgpack()
+            def _sync_calls() -> None:
+                with SyncHTTPClient(server.url, transport="http-msgpack") as sc:
+                    sync_reply = sc.post("/echo", {"sync": b"ok"})
+                    assert sync_reply["echo"] == {"sync": b"ok"}
+                    assert sync_reply["raw"] == b"\x01\x02"
+                    raw_resp = sc.request(
+                        "POST",
+                        "/echo",
+                        data=msgpack.packb({"via": "raw"}, use_bin_type=True),
+                        headers={
+                            "Content-Type": "application/msgpack",
+                            "Accept": "application/msgpack",
+                        },
+                    )
+                    assert raw_resp.status == 200
+                    assert raw_resp.msgpack()["echo"] == {"via": "raw"}
+
+            await asyncio.to_thread(_sync_calls)
+
+    asyncio.run(_run())

@@ -20,17 +20,18 @@ control operations (``run_task_method``, ``sync_hf_weight``, and
 encoded by :class:`BinaryFrameCodec` behind ``PeerWhitelistMiddleware``.
 """
 
-from __future__ import annotations
-
 from collections.abc import Collection
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.scheduler.transport.codec import BinaryFrameCodec
 from rlinf.utils.logging import get_logger
 
-if TYPE_CHECKING:
+try:
     from fastapi import Request, Response
+except ImportError:  # pragma: no cover - optional dependency
+    Request = Any  # type: ignore[assignment,misc]
+    Response = Any  # type: ignore[assignment,misc]
 
 _CONTROL_CODEC = BinaryFrameCodec()
 
@@ -58,8 +59,6 @@ def _manager(request: Request):
 
 async def rlinf_run_task_method(request: Request) -> Response:
     """Run a scheduler method through the runtime's control manager."""
-    from fastapi import Response
-
     obj = decode_control_frame(await request.body())
     result = await _manager(request).run_task_method(obj, request)
     return Response(

@@ -370,16 +370,14 @@ class InferenceHTTPClient:
                     "expected a msgpack response, got content-type="
                     f"{resp.headers.get('content-type')!r}"
                 )
-            from rlinf.utils.msgpack_codec import unpack_msgpack
+            from rlinf.utils.msgpack_codec import unpack_numpy_payload
 
-            return unpack_msgpack(resp.body)
+            return resp.msgpack(object_hook=unpack_numpy_payload)
         if response_msgpack:
             content_type = resp.headers.get("content-type", "").lower()
             if "msgpack" not in content_type:
                 raise RuntimeError("Expected a msgpack rollout response")
-            from rlinf.utils.msgpack_codec import unpack_msgpack
-
-            return unpack_msgpack(resp.body, decode_numpy=False)
+            return resp.msgpack()
         if not resp.body.strip():
             # Some SGLang control endpoints return an empty 200 body.
             return {}
