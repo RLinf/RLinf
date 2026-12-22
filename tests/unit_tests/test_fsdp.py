@@ -2402,7 +2402,7 @@ def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
 )
 @pytest.mark.parametrize("auxiliary_losses", [False, True])
 def test_multi_turn_fsdp_actor_backward_matches_real_rows(
-    dynamic, aggregation, auxiliary_losses
+    dynamic, aggregation, auxiliary_losses, monkeypatch
 ):
     import copy
 
@@ -2482,7 +2482,14 @@ def test_multi_turn_fsdp_actor_backward_matches_real_rows(
     ]
     assert any(gradient.count_nonzero() for gradient in expected_grads)
     baseline_model.zero_grad()
+    if not auxiliary_losses:
+        monkeypatch.setattr(
+            "rlinf.workers.actor.ma_fsdp_actor_worker.compute_entropy_from_logits",
+            lambda logits: pytest.fail("Entropy was disabled for this training step"),
+        )
     actual_metrics = actor.forward_backward_batch(0, batch, 1)
+    if not auxiliary_losses:
+        assert actual_metrics["actor/entropy_loss"].item() == 0
     torch.testing.assert_close(actual_metrics["actor/final_loss"], loss.detach())
     for parameter, gradient in zip(
         actor.model.parameters(), expected_grads, strict=True

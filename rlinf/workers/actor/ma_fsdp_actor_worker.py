@@ -740,21 +740,26 @@ class MAFSDPActor(FSDPActor):
         # batch for forward
         device = self.torch_platform.current_device()
         train_head_rows: Optional[list[torch.Tensor]] = None
-        if self._score_centering:
-            logprobs, entropy, train_head_rows = self.forward_batch(
-                m_batch, True, collect_heads=True
-            )
+        if self.calculate_entropy:
+            if self._score_centering:
+                logprobs, entropy, train_head_rows = self.forward_batch(
+                    m_batch, True, collect_heads=True
+                )
+            else:
+                logprobs, entropy = self.forward_batch(m_batch, True)
+            rows = {"logprobs": logprobs, "entropy": entropy}
         else:
-            logprobs, entropy = self.forward_batch(m_batch, True)
+            if self._score_centering:
+                logprobs, train_head_rows = self.forward_batch(
+                    m_batch, collect_heads=True
+                )
+            else:
+                logprobs = self.forward_batch(m_batch)
+            rows = {"logprobs": logprobs}
 
         width = self.cfg.actor.model.encoder_seq_length
-        outputs = DynamicRolloutResult.materialize_actor_batch(
-            {"logprobs": logprobs, "entropy": entropy},
-            width,
-            0,
-            device,
-        )
-        logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        outputs = DynamicRolloutResult.materialize_actor_batch(rows, width, 0, device)
+        logprobs = outputs["logprobs"]
         raw_topk_logprobs = m_batch.get("rollout_topk_logprobs")
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {
@@ -821,7 +826,7 @@ class MAFSDPActor(FSDPActor):
 
         entropy_loss = torch.tensor(0.0, device=loss.device)
         if self.calculate_entropy:
-            entropy_loss = loss_agg_func(entropy, loss_mask)
+            entropy_loss = loss_agg_func(outputs["entropy"], loss_mask)
             if self.calculate_entropy_loss:
                 loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
 
