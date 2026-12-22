@@ -4969,6 +4969,8 @@ class TestMegatronSGLangWeightSync:
         monkeypatch,
         legacy_fields,
     ):
+        import re
+
         from sglang.srt.server_args import ServerArgs
 
         from rlinf.workers.rollout.sglang import sglang_worker
@@ -4980,17 +4982,7 @@ class TestMegatronSGLangWeightSync:
             if "mamba_radix_cache_strategy" in all_fields
             else "mamba_scheduler_strategy"
         )
-        if legacy_fields:
-            reduced_fields = set(all_fields)
-            for name in ("mm_enable_dp_encoder", mamba_strategy_key):
-                reduced_fields.discard(name)
-            monkeypatch.setattr(
-                sglang_worker,
-                "get_server_args_fields",
-                lambda _cls: reduced_fields,
-            )
-
-        options = {
+        candidate_options = {
             "mm_enable_dp_encoder": True,
             "disable_radix_cache": False,
             mamba_strategy_key: "extra_buffer",
@@ -5003,21 +4995,47 @@ class TestMegatronSGLangWeightSync:
             "speculative_eagle_topk": 2,
         }
         if model_type == "qwen3_5" and training_backend == "megatron":
-            options["speculative_draft_model_path"] = "/unused/checkpoint"
+            candidate_options["speculative_draft_model_path"] = "/unused/checkpoint"
+        options = {
+            name: value
+            for name, value in candidate_options.items()
+            if name in all_fields
+        }
+        assert options
+
+        dropped_fields: list[str] = []
+        if legacy_fields:
+            dropped_fields = [
+                name
+                for name in ("mm_enable_dp_encoder", mamba_strategy_key)
+                if name in options
+            ]
+            for fallback in ("disable_radix_cache", "speculative_num_steps"):
+                if len(dropped_fields) >= 2:
+                    break
+                if fallback in options and fallback not in dropped_fields:
+                    dropped_fields.append(fallback)
+            dropped_fields.sort()
+            reduced_fields = set(all_fields) - set(dropped_fields)
+            monkeypatch.setattr(
+                sglang_worker,
+                "get_server_args_fields",
+                lambda _cls: reduced_fields,
+            )
+
         worker = sglang_args_worker(
             model_type,
             training_backend,
             sglang_options=options,
             weight_reload=weight_reload,
+            is_collocated="enable_draft_weights_cpu_backup" in all_fields,
         )
         if legacy_fields:
-            with pytest.raises(
-                ValueError,
-                match=(
-                    rf"Unknown SGLang ServerArgs field\(s\).*{mamba_strategy_key}"
-                    r".*mm_enable_dp_encoder"
-                ),
-            ):
+            assert dropped_fields
+            expected_pattern = r"Unknown SGLang ServerArgs field\(s\).*" + r".*".join(
+                re.escape(name) for name in dropped_fields
+            )
+            with pytest.raises(ValueError, match=expected_pattern):
                 worker._build_server_args()
             return
         args = worker._build_server_args()
