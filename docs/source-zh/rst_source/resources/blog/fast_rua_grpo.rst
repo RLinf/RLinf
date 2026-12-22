@@ -14,6 +14,18 @@
 
 “打开中间的抽屉”对机器人来说是一串相互依赖的决策。它需要从相机画面中找到正确的把手，选择接近的角度，闭合夹爪，再判断抽屉有没有随手臂移动。如果第一次抓空，下一步应当重新定位还是继续拉动，取决于刚刚发生了什么。
 
+.. raw:: html
+
+   <div style="text-align: center;">
+     <video controls loop muted playsinline preload="metadata" width="100%"
+            poster="https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-rl-demo.en.jpg">
+       <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-rl-demo.en.mp4" type="video/mp4">
+       Your browser does not support the video tag.
+     </video>
+   </div>
+
+*Fast-RUA-4B-RL 在 9 轮交互中完成任务。画面选自 LIBERO-Goal 终评，按工具调用展示关键帧，播放时长不代表实际操作耗时。*
+
 面对同一个抽屉，许多视觉—语言—动作模型（VLA）会根据指令和图像直接预测机械臂接下来的一段动作。\ `Fast-RUA <https://github.com/roboterax/Fast-RUA>`__ 把决策接口放在工具调用这一层：视觉语言规划器生成 Python 代码，调用定位把手、移动机械臂、闭合夹爪等工具，执行环境负责具体控制，并返回新的相机画面和执行结果。
 
 这种 Robot-Use Agent（RUA）架构让机器人操作可以沿用智能体强化学习的训练方式。一次工具调用把模型决策与环境反馈联系起来，多轮交互串成一条轨迹。即使底层控制器保持不变，规划器也可以通过试错学习何时观察、如何组合工具，以及失败后怎样调整计划。
@@ -26,6 +38,13 @@
 机器人强化学习对显存的需求有两个来源。采样端要同时维持多个独立的多模态会话，训练端则需要回看整条交互轨迹。一次尝试最多包含 30 轮模型回复，上下文上限为 65,536 个 token。随着图像和工具返回值不断累积，最难放进显存的往往是少数长轨迹。
 
 我们选择 `AMD Instinct MI325X <https://www.amd.com/en/products/accelerators/instinct/mi300/mi325x.html>`__\ ，看重的是\ **每张卡配备的 256 GB HBM3E 显存**\ 。FSDP2 可以把模型参数等状态分散到多张卡上，而单条轨迹在前向计算中产生的临时张量仍可能集中在一张卡上。单卡容量直接影响每个训练进程能处理多长的交互历史。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-architecture.en.png
+   :alt: Fast-RUA-4B 单节点架构：4 卡训练、2 卡采样、1 卡视觉分割、1 卡独立评测
+   :align: center
+   :width: 100%
+
+   *图 1｜Fast-RUA-4B 的 4+2+1 训练配置。第八张卡独立评测，不参与策略更新。*
 
 这套配比来自对采样和训练速度的实测。在早期小批量测试中，两个 SGLang 副本每分钟生成的轨迹组数，接近四张训练卡每分钟能处理的组数。SAM3 单独用一张卡处理视觉分割，避免与规划器争用采样资源。第八张卡在训练期间评测刚保存的模型。
 
@@ -44,6 +63,13 @@ RLinf 如何把多轮交互变成一次策略更新
 我们以基于 Qwen3.5-4B 的 Fast-RUA-4B-SFT 为起点，使用组相对策略优化（GRPO）。每次更新选取 32 个初始状态，每个状态独立尝试 8 次，共 256 条轨迹。任务完成记 1 分，失败记 0 分。通过比较同一起点下的不同尝试，模型可以从成功和失败的差异中学习。训练使用 BF16 计算，学习率为 1×10⁻⁶，策略裁剪系数为 0.2。
 
 我们将每个任务的 50 个初始状态分成三组：35 个用于训练，5 个用于选择模型，10 个留作最终评测。两个模型在终评中面对完全相同的起始场景，每个场景各尝试一次。这个设计衡量的是模型应对\ **已知任务中新场景布局**\ 的能力。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-results.en.png
+   :alt: Fast-RUA-4B 的训练成功率、验证集选模曲线和四个 LIBERO 套件的终评结果
+   :align: center
+   :width: 100%
+
+   *图 2｜左：25 次更新中每批轨迹的成功率及过去 5 步均值。中：SFT 基线与每 5 步保存的模型在独立验证集上的首试成功率。右：SFT 与入选 RL 模型在留出集上的表现，每个套件 100 个初态，Long 对应 LIBERO-10。*
 
 **训练收益在独立评测中得到验证。** 前 5 步的训练轨迹平均成功率为 16.5%，最后 5 步达到 36.3%。验证集首试成功率从 SFT 的 39.5% 升至第 20 步的 52.5%，第 25 步回落至 48.0%。因此，我们用第 20 步的模型做终评。到这一刻，训练端已消费 5,120 条交互轨迹。
 
@@ -72,6 +98,18 @@ RLinf 如何把多轮交互变成一次策略更新
 
 回到开头的抽屉任务。在同一初始场景下，SFT 规划器在 11 轮交互后未能打开中间抽屉，RL 规划器则在夹住把手后连续向外拉动，第 9 轮完成任务。
 
+.. raw:: html
+
+   <div style="text-align: center;">
+     <video controls loop muted playsinline preload="metadata" width="100%"
+            poster="https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-sft-vs-rl.en.jpg">
+       <source src="https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-4b-sft-vs-rl.en.mp4" type="video/mp4">
+       Your browser does not support the video tag.
+     </video>
+   </div>
+
+*左为 SFT，右为 RL。LIBERO-Goal 任务 0，初态 41。左右按关键帧并排展示，未按实际耗时同步。*
+
 *¹ 版本说明：终评模型来自按固定顺序放行轨迹组的训练版本。另一次* `RLinf 原生调度测试 <https://github.com/RLinf/RLinf/commit/806a80a57902ef9cd1a00e63d84a02912c6a96b3>`__ *连续完成三次权重更新与采样。面向 RLinf-Hub 的配方草稿改用了公开启动入口，尚未用该入口复现上述终评结果。*
 
 4. 扩展到 27B：用大显存容纳长轨迹，用调度控制峰值
@@ -84,6 +122,13 @@ RLinf 如何把多轮交互变成一次策略更新
 **每张卡分到的轨迹一样多，显存负载却相差很大。** 这批数据有 6 组，每组 4 条轨迹。按组分配时，超过 31,000 个 token 的四条轨迹全落在 GPU 5（rank 3）上。第一条轨迹反向计算后，梯度仍然驻留在显存中。GPU 5 在处理第二条轨迹（34,061 个 token）时，计算策略熵所需的显存超过了剩余容量。
 
 **按轨迹长度做负载均衡。** 先在原始组内计算 GRPO 优势，保留每条轨迹的训练权重，再按长度从大到小分配给六张卡。四条最长的轨迹由四张不同的卡在首轮处理，此时还没有上一轮累积的梯度。后续各轮交替改变分配方向，让较短的轨迹与已经驻留的梯度共存。
+
+.. figure:: https://raw.githubusercontent.com/RLinf/misc/main/pic/fast_rua/fast-rua-27b-balance.en.png
+   :alt: 重排前 GPU 5 集中处理四条长轨迹；重排后 GPU 2–5 各在首轮处理一条长轨迹
+   :align: center
+   :width: 100%
+
+   *图 3｜同一批轨迹的两种排布。每行对应一张训练卡，每列对应一轮微批。左图的最后两轮为原计划、未实际运行，右图为实际完成的回放。*
 
 **仅调整排布就解决了这批轨迹的 OOM。** 在保留策略熵计算和梯度累积的条件下，六张卡完成了全部 24 条轨迹、471,749 个 token 的前反向计算。
 
