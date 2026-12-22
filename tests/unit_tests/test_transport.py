@@ -7874,12 +7874,11 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
         sock.close()
 
     # 2. Simulate Python 3.10 where asyncio.TimeoutError is not a subclass of TimeoutError.
+    #    Scope the monkeypatch so section 3 runs with the real asyncio.TimeoutError on Python 3.10.
     class _Py310AsyncioTimeout(Exception):
         pass
 
-    monkeypatch.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeout)
-
-    async def _run_py310_sim() -> None:
+    async def _run_py310_sim(mp: pytest.MonkeyPatch) -> None:
         async with HTTPClient(base_url, transport="http-json") as client:
             session = await client._ensure_session()
 
@@ -7887,7 +7886,7 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 del args, kwargs
                 raise _Py310AsyncioTimeout("stalled")
 
-            monkeypatch.setattr(session, "request", _raise_timeout)
+            mp.setattr(session, "request", _raise_timeout)
             with pytest.raises(TimeoutError):
                 await client.request("GET", "/health", timeout_s=0.1)
             client._json_tagged = False
@@ -7900,13 +7899,13 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 del session, timeout_s
                 raise _Py310AsyncioTimeout("probe stalled")
 
-            monkeypatch.setattr(
-                auto_client, "_probe_rlinf_transport_info", _probe_timeout
-            )
+            mp.setattr(auto_client, "_probe_rlinf_transport_info", _probe_timeout)
             with pytest.raises(TransportError):
                 await auto_client.get("/health", timeout_s=0.1)
 
-    asyncio.run(_run_py310_sim())
+    with monkeypatch.context() as mp:
+        mp.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeout)
+        asyncio.run(_run_py310_sim(mp))
 
     # 3. Upgraded RPC honors client-level timeout_s and rejects expired requests waiting on locks
     #    before sending them to the server.
