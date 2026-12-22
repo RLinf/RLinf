@@ -558,9 +558,12 @@ Step 4：CFG Training
 
 **评测 CFG Checkpoint**
 
-标准 OpenPI 评测 YAML 默认采用无引导采样（``task: eval``），且未预声明 CFG 字段。若要直接加载 Step 4 保存的 ``full_weights.pt`` 并启用 CFG 引导，可复制一份评测配置（如 ``evaluations/libero/libero_10_openpi_pi05_eval.yaml``），在 ``rollout.model`` 中填写带时间戳的训练输出 checkpoint 路径、引导参数与归一化统计路径：
+标准 OpenPI 评测 YAML 默认采用无引导采样（``task: eval``），且未预声明 CFG 字段。若要直接加载 Step 4 保存的 ``full_weights.pt`` 并启用 CFG 引导，可复制一份评测配置（如 ``evaluations/libero/libero_10_openpi_pi05_eval.yaml``），设置 ``runner.type`` 并在 ``rollout.model`` 中填写带时间戳的训练输出 checkpoint 路径、引导参数与归一化统计路径：
 
 .. code-block:: yaml
+
+   runner:
+     type: embodied
 
    rollout:
      model:

@@ -562,9 +562,12 @@ Set ``data.advantage_tag``, dataset paths, and ``actor.model.model_path`` in ``e
 
 **Evaluating CFG Checkpoints**
 
-Standard OpenPI evaluation YAMLs default to unguided sampling (``task: eval``) and omit CFG keys. To evaluate a Step 4 checkpoint directly from ``full_weights.pt`` with CFG guidance, copy an evaluation config such as ``evaluations/libero/libero_10_openpi_pi05_eval.yaml`` and set the checkpoint (under the timestamped ``./logs/<YYYYMMDD-HH:MM:SS>-cfg_rl_openpi/`` output directory), guidance parameters, and normalization stats in ``rollout.model``:
+Standard OpenPI evaluation YAMLs default to unguided sampling (``task: eval``) and omit CFG keys. To evaluate a Step 4 checkpoint directly from ``full_weights.pt`` with CFG guidance, copy ``evaluations/libero/libero_10_openpi_pi05_eval.yaml`` and configure the runner type, timestamped checkpoint path, guidance parameters, and normalization stats:
 
 .. code-block:: yaml
+
+   runner:
+     type: embodied
 
    rollout:
      model:

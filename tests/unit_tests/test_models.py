@@ -12861,6 +12861,33 @@ def test_openpi_cfg_factory_checkpoint_and_offline_rl_configs(
     with pytest.raises(AssertionError, match="rollout_backend='phyai'"):
         validate_embodied_cfg(phyai_cfg)
 
+    # ApxInf rollout adapter rejects openpi.task="cfg" before loading the engine
+    # or accepting an injected processor.
+    from rlinf.models.embodiment.openpi.apxinf_adapter import OpenPIApxInfAdapter
+
+    apxinf_cfg = OmegaConf.create(
+        {
+            "model_type": "openpi",
+            "model_path": str(tmp_path / "does_not_exist"),
+            "action_dim": 7,
+            "num_action_chunks": 5,
+            "openpi": {
+                "task": "cfg",
+                "config_name": "pi05_libero",
+                "num_steps": 5,
+                "noise_method": "flow_ode",
+            },
+            "apxinf": {
+                "action_horizon": 10,
+                "num_flow_steps": 5,
+            },
+        }
+    )
+    with pytest.raises(ValueError, match="ApxInf rollout does not support OpenPI CFG"):
+        OpenPIApxInfAdapter(apxinf_cfg, "cpu")
+    with pytest.raises(ValueError, match="ApxInf rollout does not support OpenPI CFG"):
+        OpenPIApxInfAdapter(apxinf_cfg, "cpu", model=object(), processor=object())
+
     # Offline RL YAML configs compose and pass validate_cfg with openpi + task="cfg"
     # and OpenPI FSDP mixed precision (FP32 master weights + BF16 compute).
     def _assert_cfg_yaml(validated_cfg) -> None:
