@@ -413,3 +413,143 @@ def test_truncated_turn_continues_to_the_whole_render(
         if incremental[: len(whole)] != whole
         else f"{tokenizer_type}: incremental build is longer than the whole render"
     )
+
+
+def test_render_incremental_sentinel_preserves_tito_when_template_rewrites_history():
+    """Templates that strip earlier <think> blocks on new user turns (such as
+    Qwen3/Qwen3.5) still render incremental suffixes dynamically without
+    hardcoding model-specific markers."""
+    import re
+
+    from rlinf.agents.tokenization.agentic_tokenizer import Qwen35AgenticTokenizer
+
+    class _RewritingTemplateTokenizer:
+        """Simulates a template with last_query_index thinking-strip semantics."""
+
+        def __init__(self, closer: str = "<|im_end|>\n") -> None:
+            self._closer = closer
+            self._s2i: dict[str, int] = {
+                "<|im_start|>": 1,
+                "<|im_end|>": 2,
+                "<end_of_turn>": 3,
+                "<|vision_start|>": 10,
+                "<|image_pad|>": 11,
+                "<|vision_end|>": 12,
+                "<think>": 13,
+                "</think>": 14,
+                "\n": 15,
+            }
+            self._i2s = {v: k for k, v in self._s2i.items()}
+            self._next = 100
+            self.unk_token_id = 0
+            self.eos_token_id = 2
+            self._re = re.compile("(" + "|".join(re.escape(k) for k in self._s2i) + ")")
+
+        def convert_tokens_to_ids(self, token):
+            return self._s2i.get(token, self.unk_token_id)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            ids: list[int] = []
+            for seg in self._re.split(text):
+                if not seg:
+                    continue
+                if seg in self._s2i:
+                    ids.append(self._s2i[seg])
+                else:
+                    for piece in re.findall(r"\S+| +", seg):
+                        if piece not in self._s2i:
+                            self._s2i[piece] = self._next
+                            self._i2s[self._next] = piece
+                            self._next += 1
+                        ids.append(self._s2i[piece])
+            return ids
+
+        def decode(self, ids: list[int], skip_special_tokens: bool = False) -> str:
+            del skip_special_tokens
+            return "".join(self._i2s.get(tid, "") for tid in ids)
+
+        def apply_chat_template(
+            self,
+            messages: list[dict],
+            *,
+            add_generation_prompt: bool = False,
+            tokenize: bool = True,
+            return_dict: bool = False,
+            **_kwargs,
+        ):
+            del return_dict
+            # Find last non-tool user index (exact Qwen3.5 last_query_index rule).
+            last_query_idx = len(messages) - 1
+            for idx in range(len(messages) - 1, -1, -1):
+                if messages[idx]["role"] == "user":
+                    last_query_idx = idx
+                    break
+            parts: list[str] = []
+            for idx, msg in enumerate(messages):
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    body = "".join(
+                        "<|vision_start|><|image_pad|><|vision_end|>"
+                        if item.get("type") == "image"
+                        else str(item.get("text", ""))
+                        for item in content
+                    )
+                else:
+                    body = str(content)
+                if msg["role"] == "assistant":
+                    if idx > last_query_idx:
+                        parts.append(
+                            f"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                            f"{body}{self._closer}"
+                        )
+                    else:
+                        parts.append(f"<|im_start|>assistant\n{body}{self._closer}")
+                else:
+                    parts.append(f"<|im_start|>{msg['role']}\n{body}{self._closer}")
+            if add_generation_prompt:
+                parts.append("<|im_start|>assistant\n<think>\n")
+            text = "".join(parts)
+            return self.encode(text) if tokenize else text
+
+    # 1. Qwen3.5-style closer (<|im_end|>\n): appending a multimodal user turn
+    #    rewrites the dummy assistant in base, yet sentinel slicing succeeds.
+    qwen_tok = _RewritingTemplateTokenizer(closer="<|im_end|>\n")
+    agentic = Qwen35AgenticTokenizer.__new__(Qwen35AgenticTokenizer)
+    agentic.tokenizer = qwen_tok
+    agentic.chat_template_kwargs = {}
+    agentic.reasoning_start_token_id = 13
+    agentic.reasoning_end_token_id = 14
+
+    user_turn = [
+        {
+            "role": "user",
+            "content": [{"type": "image"}, {"type": "text", "text": "next step"}],
+        }
+    ]
+    inc = agentic.render_incremental(user_turn)
+    assert qwen_tok.decode(inc) == (
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "next step<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+    prefix = qwen_tok.encode(
+        "<|im_start|>assistant\n<think>\nplan\n</think>\nact<|im_end|>"
+    )
+    merged = agentic.build_native_tool_response(prefix, user_turn)
+    assert merged[: len(prefix)] == prefix
+    assert qwen_tok.decode(merged) == (
+        "<|im_start|>assistant\n<think>\nplan\n</think>\nact<|im_end|>\n"
+        "<|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>"
+        "next step<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    )
+
+    # 2. Non-Qwen closer (<end_of_turn>\n) on base AgenticTokenizer: closer is
+    #    discovered dynamically without any hardcoded marker string.
+    gemma_like_tok = _RewritingTemplateTokenizer(closer="<end_of_turn>\n")
+    base_agentic = AgenticTokenizer(gemma_like_tok)
+    inc_gemma = base_agentic.render_incremental(
+        [{"role": "user", "content": "follow up"}]
+    )
+    assert gemma_like_tok.decode(inc_gemma) == (
+        "<|im_start|>user\nfollow up<end_of_turn>\n<|im_start|>assistant\n<think>\n"
+    )
