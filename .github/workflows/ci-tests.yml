@@ -779,7 +779,6 @@ jobs:
               - 'rlinf/models/embodiment/base_policy.py'
               - 'rlinf/models/embodiment/modules/**'
               - 'rlinf/models/embodiment/openpi/**'
-              - 'rlinf/models/embodiment/openpi_cfg/**'
               - 'rlinf/models/embodiment/value_model/**'
               - 'requirements/embodied/models/openpi.txt'
               - 'examples/offline_rl/config/**'
@@ -789,6 +788,7 @@ jobs:
               - 'examples/offline_rl/advantage_labeling/steam/**'
               - 'examples/sft/**'
               - 'tests/e2e_tests/offline_rl/**'
+              - 'tests/e2e_tests/evaluations/libero_spatial_openpi_cfg_eval.yaml'
               - '.github/workflows/offline_rl-e2e-tests.yml'
 
             # -------------------- Unit Test Sub-filters --------------------
