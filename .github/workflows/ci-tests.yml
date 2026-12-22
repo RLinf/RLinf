@@ -888,6 +888,8 @@ jobs:
               - 'toolkits/cosmos3/convert_checkpoint.py'
               - 'toolkits/openwam/**'
               - 'examples/reward/preprocess_reward_dataset.py'
+              - 'rlinf/workers/rollout/vllm/**'
+              - 'rlinf/workers/rollout/*wte*.py'
               - 'tests/unit_tests/**'
             unit_openvla: &unit_openvla
               - 'rlinf/models/embodiment/__init__.py'
