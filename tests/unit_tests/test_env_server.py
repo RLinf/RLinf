@@ -5407,7 +5407,7 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
                 assert res.exit_code == 0 and res.stdout == "venv+injected"
 
         # Mode A (hosted in ProcessSandbox): each hosted instance gets its own child process,
-        # preserves static_spec, filters reset kwargs, runs hold() -> on_release(),
+        # preserves static_spec, filters reset kwargs, retires physical envs via close(),
         # and shuts down promptly even if a child call is hung.
         async with EnvServer(
             _SubprocessLifecycleEnv,
@@ -5519,7 +5519,7 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
     asyncio.run(_run())
 
 
-def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context():
+def test_env_lifecycle_physical_close_static_spec_inflight_guard_and_session_context():
     """Verify static_spec, async Env, physical active-cancel/drain ordering, and session context."""
     events: list[str] = []
     step_started = asyncio.Event()
@@ -7512,7 +7512,7 @@ def test_plain_python_wrapper_chain_discovery_process_offload_and_rollback() -> 
     asyncio.run(_run())
 
 
-def test_physical_vector_env_and_manifest_physical_trigger_hold_on_release() -> None:
+def test_physical_vector_env_and_manifest_physical_retire_on_release() -> None:
     """Verify VectorEnv(physical=True) and manifest physical=True retire via close() on release."""
     vec_closes: list[str] = []
     gym_closes: list[str] = []
@@ -8950,7 +8950,7 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
 
 
 class _PhysicalProcessHookEnv(Env):
-    """Simulated physical env inside ProcessSandbox logging hold/on_release to a file."""
+    """Simulated physical env inside ProcessSandbox logging lifecycle hooks to a file."""
 
     physical = True
 
@@ -10152,5 +10152,358 @@ def test_review_r7_concurrency_sandbox_kill_daemon_fork_cwd_health_and_point_rea
                 o_a, _ = await probe_c[0].reset(seed=2)
                 o_b, _ = await probe_c[1].reset(seed=3)
                 assert o_a == {"val": 2} and o_b == {"val": 3}
+
+    asyncio.run(_run_async())
+
+
+class _BlockingProcessRpcEnv(Env):
+    """Child env with a blocking RPC used to verify close() does not mark faulted."""
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        return {"ok": True}, {}
+
+    def step(self, action: Any):
+        del action
+        return {"ok": True}, 0.0, False, False, {}
+
+    def slow(self) -> str:
+        time.sleep(10.0)
+        return "done"
+
+
+def test_review_r8_fork_preclaim_double_cancel_pause_race_deferred_close_and_fault_flag(
+    tmp_path: Path,
+) -> None:
+    """Verify F1 (pre-claim fork release, double-cancel rollback, pause/fork races), F2 (deferred teardown), and F4 (ProcessEnv close fault flag)."""
+
+    # F4: ProcessEnv.close() interrupting a blocked RPC leaves is_closed=True, is_faulted=False.
+    pe = ProcessEnv(_BlockingProcessRpcEnv)
+    assert pe.reset()[0] == {"ok": True}
+    rpc_errors: list[BaseException] = []
+
+    def _run_slow() -> None:
+        try:
+            pe.slow()
+        except BaseException as exc:
+            rpc_errors.append(exc)
+
+    rpc_thread = threading.Thread(target=_run_slow, daemon=True)
+    rpc_thread.start()
+    time.sleep(0.15)
+    pe.close()
+    rpc_thread.join(timeout=5.0)
+    assert not rpc_thread.is_alive()
+    assert rpc_errors, "Expected interrupted RPC to fail when closed"
+    assert pe.is_closed is True
+    assert pe.is_faulted is False
+    assert pe.is_healthy is False
+
+    async def _run_async() -> None:
+        # F1.1: Pre-claim /release while /fork is queued on parent_entry.op_lock must
+        # prevent committing the branch lease across both http-frame and ws-stream.
+        step_entered = asyncio.Event()
+        step_release = asyncio.Event()
+
+        class _QueuedForkEnv(Env):
+            def __init__(self) -> None:
+                self.val = 0
+
+            def reset(self, *, seed=None, options=None):
+                del options
+                self.val = int(seed or 0)
+                return {"val": self.val}, {}
+
+            async def step(self, action):
+                step_entered.set()
+                await step_release.wait()
+                self.val += int(action)
+                return {"val": self.val}, 0.0, False, False, {}
+
+            def get_state(self) -> dict[str, int]:
+                return {"val": self.val}
+
+            def load_state(self, state: dict[str, int]) -> None:
+                self.val = int(state["val"])
+
+        for transport_mode in ("http-frame", "ws-stream"):
+            step_entered = asyncio.Event()
+            step_release = asyncio.Event()
+            async with EnvServer(_QueuedForkEnv, num_envs=2) as srv:
+                async with EnvClient(
+                    srv.url, transport=transport_mode, timeout_s=5.0
+                ) as parent_c:
+                    await parent_c.reset(seed=7)
+                    step_task = asyncio.create_task(parent_c.step(1))
+                    await asyncio.wait_for(step_entered.wait(), timeout=5.0)
+                    # Queue fork() behind op_lock, then cancel it before it can claim slot 1.
+                    fork_task = asyncio.create_task(parent_c.fork(1))
+                    for _ in range(100):
+                        if srv._pending_forks:
+                            break
+                        await asyncio.sleep(0.01)
+                    assert srv._pending_forks, (
+                        "Expected /fork to register pending branch"
+                    )
+                    fork_task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await fork_task
+                    step_release.set()
+                    await step_task
+                await asyncio.sleep(0.05)
+                assert srv._leases == {}
+                assert srv._pending_forks == {}
+                assert all(e.is_free for e in srv._envs)
+
+        # F1.2: Double-cancel during fork(3) rollback (releasing b0 then b1 while
+        # b0 rollback closes a slow sandbox) must not leak sandboxes or leave b2 LEASED.
+        load_entered = asyncio.Event()
+        close_entered = asyncio.Event()
+        close_release = asyncio.Event()
+        created_sbs: list[LocalSandbox] = []
+
+        class _SlowCloseLocalSandbox(LocalSandbox):
+            async def start(self, manifest=None, lease=None):
+                res = await super().start(manifest=manifest, lease=lease)
+                created_sbs.append(self)
+                return res
+
+            async def close(self) -> None:
+                if load_entered.is_set() and not close_entered.is_set():
+                    close_entered.set()
+                    await close_release.wait()
+                await super().close()
+
+        class _DoubleCancelForkEnv(Env):
+            def __init__(self, sandbox: Any) -> None:
+                self.sandbox = sandbox
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                del action
+                return {"ok": True}, 0.0, False, False, {}
+
+            def get_state(self) -> dict[str, int]:
+                return {"s": 1}
+
+            async def load_state(self, state: dict[str, int]) -> None:
+                del state
+                load_entered.set()
+                await asyncio.sleep(10.0)
+
+        async with EnvServer(
+            _DoubleCancelForkEnv,
+            num_envs=4,
+            dir=tmp_path / "dbl_cancel",
+            sandbox=_SlowCloseLocalSandbox(),
+        ) as dbl_srv:
+            try:
+                async with dbl_srv.client() as parent_c, dbl_srv.client() as admin_c:
+                    await parent_c.reset()
+                    fork_call = asyncio.create_task(
+                        parent_c._post_lease_op(
+                            "/fork",
+                            {"n": 3, "branch_lease_ids": ["b0", "b1", "b2"]},
+                        )
+                    )
+                    await asyncio.wait_for(load_entered.wait(), timeout=5.0)
+                    rel0 = asyncio.create_task(
+                        admin_c._get_http_client(dbl_srv.url).post(
+                            "/release", {"lease_id": "b0"}
+                        )
+                    )
+                    await asyncio.wait_for(close_entered.wait(), timeout=5.0)
+                    # Second branch release arrives right in the middle of rollback cleanup.
+                    rel1 = asyncio.create_task(
+                        admin_c._get_http_client(dbl_srv.url).post(
+                            "/release", {"lease_id": "b1"}
+                        )
+                    )
+                    await asyncio.sleep(0.05)
+                    close_release.set()
+                    await asyncio.gather(rel0, rel1)
+                    with pytest.raises(RPCError) as fork_err:
+                        await fork_call
+                    assert fork_err.value.status == 409
+                    # Wait for shielded rollback task to complete.
+                    for _ in range(100):
+                        if not dbl_srv._pending_teardowns:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert all(e.is_free for e in dbl_srv._envs[1:])
+                    for sb in created_sbs[1:]:
+                        assert not await sb.health()
+                        assert sb.workdir is not None and not sb.workdir.exists()
+            finally:
+                close_release.set()
+
+        # F1.3a & F1.3b: _set_paused and _handle_fork serialize cleanly in both directions.
+        offload_entered = asyncio.Event()
+        offload_release = asyncio.Event()
+        hydrate_entered = asyncio.Event()
+        hydrate_release = asyncio.Event()
+        race_events: list[str] = []
+
+        class _PauseForkRaceEnv(Env):
+            def __init__(self) -> None:
+                self.closed = False
+                self.hydrating = False
+                self.offloading = False
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                del action
+                return {"ok": True}, 0.0, False, False, {}
+
+            def get_state(self) -> dict[str, int]:
+                return {"ok": 1}
+
+            async def load_state(self, state: dict[str, int]) -> None:
+                del state
+                self.hydrating = True
+                hydrate_entered.set()
+                await hydrate_release.wait()
+                self.hydrating = False
+
+            async def offload(self) -> None:
+                if self.hydrating:
+                    race_events.append("offload_during_hydrate")
+                self.offloading = True
+                offload_entered.set()
+                await offload_release.wait()
+                if self.closed:
+                    race_events.append("closed_during_offload")
+                self.offloading = False
+
+            def close(self) -> None:
+                self.closed = True
+                if self.offloading:
+                    race_events.append("close_during_offload")
+
+        # Direction A: pause() running offload() on FREE warm slot 1 while fork(1) runs.
+        hydrate_release.set()
+        async with EnvServer(_PauseForkRaceEnv, num_envs=2) as race_a_srv:
+            async with race_a_srv.client() as c0, race_a_srv.client() as c1:
+                await c0[0].reset()
+                await c1[1].reset()
+            # Slot 0 and slot 1 are now FREE warm envs; re-lease slot 0.
+            try:
+                async with (
+                    race_a_srv.client() as parent_c,
+                    race_a_srv.client() as admin_c,
+                ):
+                    await parent_c[0].reset()
+                    pause_task = asyncio.create_task(admin_c[1].pause())
+                    await asyncio.wait_for(offload_entered.wait(), timeout=5.0)
+                    # While slot 1 is running offload(), it is NOT free so fork(1) must not steal it.
+                    with pytest.raises(RPCError) as busy_err:
+                        await parent_c[0].fork(1)
+                    assert busy_err.value.status == 409
+                    offload_release.set()
+                    await pause_task
+                    assert race_a_srv._envs[1].paused is True
+                    # Once pause completes, fork(1) succeeds cleanly and branch is NOT paused.
+                    (branch_c,) = await parent_c[0].fork(1)
+                    assert race_a_srv._envs[1].paused is False
+                    await branch_c.close()
+            finally:
+                offload_release.set()
+        assert race_events == []
+
+        # Direction B: server-wide pause() (lease_id="") starts on slot 0 while fork(1)
+        # claims and hydrates slot 2; pause() must skip uncommitted slot 2.
+        offload_entered = asyncio.Event()
+        offload_release = asyncio.Event()
+        hydrate_entered = asyncio.Event()
+        hydrate_release = asyncio.Event()
+        async with EnvServer(_PauseForkRaceEnv, num_envs=3) as race_b_srv:
+            async with race_b_srv.client() as warm_c:
+                await warm_c[0].reset()
+                await warm_c[2].reset()
+            try:
+                async with (
+                    race_b_srv.client() as parent_c,
+                    race_b_srv.client() as admin_c,
+                ):
+                    await parent_c[1].reset()
+                    # Server-wide pause() enters offload() on slot 0 first.
+                    srv_pause = asyncio.create_task(admin_c.pause())
+                    await asyncio.wait_for(offload_entered.wait(), timeout=5.0)
+                    # Fork from slot 1 claims slot 2 and blocks in load_state().
+                    fork_task = asyncio.create_task(parent_c[1].fork(1))
+                    await asyncio.wait_for(hydrate_entered.wait(), timeout=5.0)
+                    # Release slot 0 offload so server-wide pause proceeds to slot 1 & slot 2.
+                    offload_release.set()
+                    await asyncio.sleep(0.1)
+                    hydrate_release.set()
+                    (b_c,) = await fork_task
+                    await srv_pause
+                    await b_c.close()
+            finally:
+                offload_release.set()
+                hydrate_release.set()
+        assert race_events == []
+
+        # F2: Stuck worker thread exceeding 5s drain timeout keeps injected sandbox workdir
+        # alive until thread exits, and EnvServer.close() waits for deferred env/sandbox close.
+        step_started = threading.Event()
+        workdir_when_resumed: list[bool] = []
+        env_closed: list[bool] = []
+
+        class _StuckThreadSandboxEnv(Env):
+            def __init__(self, sandbox: Any) -> None:
+                self.sandbox = sandbox
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                del action
+                step_started.set()
+                time.sleep(5.4)
+                assert self.sandbox.workdir is not None
+                workdir_when_resumed.append(self.sandbox.workdir.exists())
+                return {"ok": True}, 0.0, False, False, {}
+
+            def close(self) -> None:
+                env_closed.append(True)
+
+        deferred_srv = EnvServer(
+            _StuckThreadSandboxEnv,
+            num_envs=1,
+            dir=tmp_path / "deferred_sb",
+            sandbox=LocalSandbox(),
+        )
+        await deferred_srv.start()
+        try:
+            async with deferred_srv.client() as c_def:
+                await c_def.reset()
+                sb_ref = deferred_srv._envs[0].sandbox
+                assert sb_ref is not None and sb_ref.workdir is not None
+                sb_workdir = sb_ref.workdir
+                step_task = asyncio.create_task(c_def.step(1))
+                await asyncio.to_thread(step_started.wait, 5.0)
+                # Release triggers 5.0s drain timeout -> deferred release scheduled.
+                await c_def.release()
+                assert deferred_srv._envs[0].is_releasing is True
+                assert sb_workdir.exists(), (
+                    "Sandbox workdir must stay intact while thread runs"
+                )
+                # Closing the server now must wait for the thread and run deferred close().
+                await deferred_srv.close()
+                with pytest.raises(Exception):
+                    await step_task
+                assert workdir_when_resumed == [True]
+                assert env_closed == [True]
+                assert not sb_workdir.exists()
+        finally:
+            await deferred_srv.close()
 
     asyncio.run(_run_async())

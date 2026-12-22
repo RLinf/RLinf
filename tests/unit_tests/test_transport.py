@@ -8263,3 +8263,37 @@ def test_local_connection_and_process_env_support_large_payloads_above_256mib():
     finally:
         parent.close()
         child.close()
+
+
+def test_http_server_and_client_support_compressed_payloads_above_256mib():
+    """Verify HTTPServer and HTTPClient decode >256 MiB compressed frames on http-frame and ws-stream."""
+    import asyncio
+
+    payload_bytes = 270_000_000
+    arr = np.zeros(payload_bytes, dtype=np.uint8)
+    arr[0] = 17
+    arr[-1] = 63
+
+    async def _run() -> None:
+        for codec_name in ("lz4", "zstd"):
+            srv = HTTPServer(host="127.0.0.1", port=0, compression=codec_name)
+
+            async def _echo(payload: Any) -> Any:
+                return payload
+
+            srv.post("/echo", _echo)
+            async with srv:
+                for transport_mode in ("http-frame", "ws-stream"):
+                    async with HTTPClient(
+                        srv.url,
+                        transport=transport_mode,
+                        compression=codec_name,
+                        timeout_s=30.0,
+                    ) as cli:
+                        reply = await cli.post("/echo", {"buf": arr})
+                        got = reply["buf"]
+                        assert isinstance(got, np.ndarray)
+                        assert got.nbytes == payload_bytes
+                        assert int(got[0]) == 17 and int(got[-1]) == 63
+
+    asyncio.run(_run())

@@ -187,8 +187,12 @@ class _HostedEnv:
 
     @property
     def is_free(self) -> bool:
-        """Return whether this instance can be claimed by a new lease."""
-        return self.state is _EnvState.FREE
+        """Return whether this instance is idle and available to claim."""
+        return (
+            self.state is _EnvState.FREE
+            and not self.is_busy
+            and not self.op_lock.locked()
+        )
 
     @property
     def is_active(self) -> bool:
@@ -207,7 +211,7 @@ class _HostedEnv:
 
     def claim(self, lease_id: str) -> None:
         """Transition this hosted environment from ``FREE`` to ``LEASED``."""
-        if self.state is not _EnvState.FREE:
+        if not self.is_free:
             raise RuntimeError(
                 f"Cannot claim env[{self.env_index}] in state {self.state.value!r}."
             )
@@ -381,6 +385,14 @@ class _LeaseRecord:
     generation: int = 0
     group_id: str | None = None
     last_heartbeat: float = field(default_factory=time.monotonic)
+
+
+@dataclass
+class _PendingFork:
+    """In-flight fork request whose branch lease IDs may be released before claim."""
+
+    branch_ids: tuple[str, ...]
+    cancelled: bool = False
 
 
 class EnvServer(Generic[EnvT]):
@@ -618,6 +630,7 @@ class EnvServer(Generic[EnvT]):
 
         self._envs: list[_HostedEnv] = []
         self._leases: dict[str, _LeaseRecord] = {}
+        self._pending_forks: dict[str, _PendingFork] = {}
         self._lease_gen: int = 0
         self._warm_sandboxes: list[Sandbox] = []
         self._allowed_methods: set[str] = set()
@@ -1605,11 +1618,15 @@ class EnvServer(Generic[EnvT]):
 
     def _detach_lease_locked(self, lease_id: str) -> tuple[int, list[_EnvTeardown]]:
         """Detach ``lease_id`` (active lease or pending fork claim) under ``_lease_lock``."""
+        pending_fork = self._pending_forks.pop(lease_id, None)
+        if pending_fork is not None:
+            pending_fork.cancelled = True
+
         record = self._leases.pop(lease_id, None)
         if record is not None:
             entry = self._envs[record.env_index]
             if entry.owner_lease_id != lease_id:
-                return 0, []
+                return (1 if pending_fork is not None else 0), []
         else:
             matched = next(
                 (
@@ -1620,7 +1637,7 @@ class EnvServer(Generic[EnvT]):
                 None,
             )
             if matched is None:
-                return 0, []
+                return (1 if pending_fork is not None else 0), []
             entry = matched
 
         proc_env = (
@@ -1653,9 +1670,10 @@ class EnvServer(Generic[EnvT]):
         *,
         env_to_close: Any | None,
         env_layers: tuple[Any, ...],
-        host_sb: Sandbox | None,
+        sandboxes: Sequence[Sandbox] = (),
     ) -> None:
         """Keep ``entry`` in ``RELEASING`` until a stuck worker thread exits, then close."""
+        sbs_to_close = tuple(sandboxes)
 
         async def _finish_when_idle() -> None:
             try:
@@ -1665,9 +1683,9 @@ class EnvServer(Generic[EnvT]):
                         await self._invoke_env_hook(
                             entry, env_to_close, "close", layers=env_layers
                         )
-                if host_sb is not None:
+                for sb in sbs_to_close:
                     with contextlib.suppress(Exception):
-                        await host_sb.close()
+                        await sb.close()
             finally:
                 async with self._lease_lock:
                     if entry.state is _EnvState.RELEASING and not entry.is_busy:
@@ -1764,6 +1782,7 @@ class EnvServer(Generic[EnvT]):
                         drained = await td.entry.wait_idle(timeout_s=2.0)
 
             # Phase 3: close retired/detached env and recycle or destroy sandbox.
+            deferred_env: Any | None = None
             if env_to_close is not None:
                 if proc_env is not None and env_to_close is proc_env:
                     if not proc_env_closed:
@@ -1774,15 +1793,6 @@ class EnvServer(Generic[EnvT]):
                         except BaseException as exc:
                             if collect_errors is not None:
                                 collect_errors.append(exc)
-                    if not drained:
-                        keep_releasing_until_idle = True
-                        self._schedule_deferred_release(
-                            td.entry,
-                            env_to_close=None,
-                            env_layers=(),
-                            host_sb=retired_host_sb,
-                        )
-                        retired_host_sb = None
                 elif drained:
                     try:
                         await self._invoke_env_hook(
@@ -1793,24 +1803,29 @@ class EnvServer(Generic[EnvT]):
                             collect_errors.append(exc)
                 else:
                     # OS worker thread is still running an uninterruptible call; keep
-                    # RELEASING and close once the thread exits.
-                    keep_releasing_until_idle = True
-                    self._schedule_deferred_release(
-                        td.entry,
-                        env_to_close=env_to_close,
-                        env_layers=env_layers,
-                        host_sb=retired_host_sb,
-                    )
-                    retired_host_sb = None
-            elif not drained:
+                    # RELEASING and close detached env/sandboxes once the thread exits.
+                    deferred_env = env_to_close
+
+            if not drained:
                 keep_releasing_until_idle = True
+                deferred_sbs = tuple(
+                    sb for sb in (retired_host_sb, td.sandbox) if sb is not None
+                )
                 self._schedule_deferred_release(
                     td.entry,
-                    env_to_close=None,
-                    env_layers=(),
-                    host_sb=retired_host_sb,
+                    env_to_close=deferred_env,
+                    env_layers=env_layers if deferred_env is not None else (),
+                    sandboxes=deferred_sbs,
                 )
                 retired_host_sb = None
+                if (
+                    td.sandbox is not None
+                    and td.can_recycle
+                    and not self._closed
+                    and self._warm_size > 0
+                ):
+                    self._schedule_warm_refill()
+                return
 
             if retired_host_sb is not None:
                 with contextlib.suppress(Exception):
@@ -1819,8 +1834,7 @@ class EnvServer(Generic[EnvT]):
             if td.sandbox is not None:
                 recycled = False
                 if (
-                    drained
-                    and td.can_recycle
+                    td.can_recycle
                     and td.sandbox.is_recyclable()
                     and not self._closed
                     and len(self._warm_sandboxes) < self._warm_size
@@ -2606,6 +2620,28 @@ class EnvServer(Generic[EnvT]):
                     f"Expected {n} unique non-empty branch_lease_ids, got {raw_branch_ids!r}.",
                 )
 
+        pending_fork: _PendingFork | None = None
+        if requested_branch_ids is not None:
+            pending_fork = _PendingFork(branch_ids=tuple(requested_branch_ids))
+            async with self._lease_lock:
+                if self._closed:
+                    raise RPCError(503, f"EnvServer({self.name}) is closing.")
+                active_owners = {
+                    e.owner_lease_id for e in self._envs if e.owner_lease_id is not None
+                }
+                for b_lid in requested_branch_ids:
+                    if (
+                        b_lid in self._leases
+                        or b_lid in self._pending_forks
+                        or b_lid in active_owners
+                    ):
+                        raise RPCError(
+                            409,
+                            f"Branch lease_id {b_lid!r} is already in use.",
+                        )
+                for b_lid in requested_branch_ids:
+                    self._pending_forks[b_lid] = pending_fork
+
         async def _op(parent_snap: _EnvOpSnapshot) -> dict[str, Any]:
             parent_entry = parent_snap.entry
             parent_gen = parent_snap.generation
@@ -2614,6 +2650,9 @@ class EnvServer(Generic[EnvT]):
 
             branch_specs: list[tuple[str, int, _HostedEnv]] = []
             prepared_branches: list[tuple[str, int, _HostedEnv, _PreparedRuntime]] = []
+            uncommitted_cleanup: list[
+                tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
+            ] = []
             swapped_branches: list[tuple[str, _HostedEnv]] = []
 
             try:
@@ -2626,6 +2665,7 @@ class EnvServer(Generic[EnvT]):
                         or cur_parent.generation != parent_gen
                         or parent_entry.state is not _EnvState.LEASED
                         or parent_entry.owner_lease_id != lease_id
+                        or (pending_fork is not None and pending_fork.cancelled)
                     ):
                         raise RPCError(
                             409,
@@ -2761,12 +2801,10 @@ class EnvServer(Generic[EnvT]):
                                 copy.deepcopy, (parent_env, parent_env_layers)
                             )
                     except BaseException:
-                        await self._close_uncommitted_runtime(
-                            b_entry,
-                            env_obj=b_env,
-                            env_layers=b_env_layers,
-                            sandbox=b_sb,
-                        )
+                        if b_env is not None or b_sb is not None:
+                            uncommitted_cleanup.append(
+                                (b_entry, b_env, b_env_layers, b_sb)
+                            )
                         raise
                     prepared_branches.append(
                         (
@@ -2799,6 +2837,7 @@ class EnvServer(Generic[EnvT]):
                         and cur_parent.generation == parent_gen
                         and parent_entry.state is _EnvState.LEASED
                         and parent_entry.owner_lease_id == lease_id
+                        and not (pending_fork is not None and pending_fork.cancelled)
                         and all(
                             b_entry.state is _EnvState.LEASED
                             and b_entry.owner_lease_id == b_lease_id
@@ -2875,6 +2914,7 @@ class EnvServer(Generic[EnvT]):
                         and cur_parent.generation == parent_gen
                         and parent_entry.state is _EnvState.LEASED
                         and parent_entry.owner_lease_id == lease_id
+                        and not (pending_fork is not None and pending_fork.cancelled)
                         and all(
                             b_entry.state is _EnvState.LEASED
                             and b_entry.owner_lease_id == b_lease_id
@@ -2886,6 +2926,11 @@ class EnvServer(Generic[EnvT]):
                         commit_ts = time.monotonic()
                         cur_parent.last_heartbeat = commit_ts
                         for b_lease_id, b_gen, b_entry in branch_specs:
+                            if (
+                                pending_fork is not None
+                                and self._pending_forks.get(b_lease_id) is pending_fork
+                            ):
+                                self._pending_forks.pop(b_lease_id, None)
                             self._leases[b_lease_id] = _LeaseRecord(
                                 lease_id=b_lease_id,
                                 env_index=b_entry.env_index,
@@ -2907,46 +2952,73 @@ class EnvServer(Generic[EnvT]):
                     )
                 return {"branches": branches_out}
             except BaseException:
-                for _, _, b_entry, b_rt in prepared_branches:
-                    await self._close_uncommitted_runtime(
-                        b_entry,
-                        env_obj=b_rt.env,
-                        env_layers=b_rt.env_layers,
-                        sandbox=b_rt.sandbox,
-                    )
+                # Unregister cur_task synchronously before any await so concurrent
+                # branch releases cannot cancel rollback a second time.
+                for _, _, b_entry in branch_specs:
+                    b_entry.unregister_task(cur_task)
+                cleanup_items = list(uncommitted_cleanup) + [
+                    (b_entry, b_rt.env, b_rt.env_layers, b_rt.sandbox)
+                    for _, _, b_entry, b_rt in prepared_branches
+                ]
+                uncommitted_cleanup.clear()
                 prepared_branches.clear()
-                rb_work: list[_EnvTeardown] = []
-                async with self._lease_lock:
-                    for b_lid, b_entry in swapped_branches:
-                        b_entry.unregister_task(cur_task)
-                        if (
-                            b_entry.state is _EnvState.LEASED
-                            and b_entry.owner_lease_id == b_lid
-                        ):
-                            td = self._detach_env_locked(
-                                b_entry, close_env=True, allow_recycle=False
-                            )
-                            if td is not None:
-                                rb_work.append(td)
-                    swapped_set = {b_lid for b_lid, _ in swapped_branches}
-                    for b_lid, _, b_entry in branch_specs:
-                        if b_lid in swapped_set:
-                            continue
-                        b_entry.unregister_task(cur_task)
-                        if (
-                            b_entry.state is _EnvState.LEASED
-                            and b_entry.owner_lease_id == b_lid
-                        ):
-                            b_entry.owner_lease_id = None
-                            b_entry.state = _EnvState.FREE
-                if rb_work:
-                    await asyncio.shield(self._finalize_detached_envs(rb_work))
+                swapped_snapshot = list(swapped_branches)
+                specs_snapshot = list(branch_specs)
+
+                async def _rollback_fork() -> None:
+                    for u_entry, u_env, u_layers, u_sb in cleanup_items:
+                        await self._close_uncommitted_runtime(
+                            u_entry,
+                            env_obj=u_env,
+                            env_layers=u_layers,
+                            sandbox=u_sb,
+                        )
+                    rb_work: list[_EnvTeardown] = []
+                    swapped_set = {b_lid for b_lid, _ in swapped_snapshot}
+                    async with self._lease_lock:
+                        for b_lid, b_entry in swapped_snapshot:
+                            if (
+                                b_entry.state is _EnvState.LEASED
+                                and b_entry.owner_lease_id == b_lid
+                            ):
+                                td = self._detach_env_locked(
+                                    b_entry, close_env=True, allow_recycle=False
+                                )
+                                if td is not None:
+                                    rb_work.append(td)
+                        for b_lid, _, b_entry in specs_snapshot:
+                            if b_lid in swapped_set:
+                                continue
+                            if (
+                                b_entry.state is _EnvState.LEASED
+                                and b_entry.owner_lease_id == b_lid
+                            ):
+                                td = self._detach_env_locked(
+                                    b_entry, close_env=False, allow_recycle=False
+                                )
+                                if td is not None:
+                                    rb_work.append(td)
+                    if rb_work:
+                        await self._finalize_detached_envs(rb_work)
+
+                rb_task: asyncio.Task[None] = asyncio.create_task(_rollback_fork())
+                self._pending_teardowns.add(rb_task)
+                rb_task.add_done_callback(self._pending_teardowns.discard)
+                await asyncio.shield(rb_task)
                 raise
             finally:
                 for _, _, b_entry in branch_specs:
                     b_entry.unregister_task(cur_task)
 
-        return await self._run_env_op(lease_id, env_index, _op, require_env_ready=True)
+        try:
+            return await self._run_env_op(
+                lease_id, env_index, _op, require_env_ready=True
+            )
+        finally:
+            if pending_fork is not None:
+                for b_lid in pending_fork.branch_ids:
+                    if self._pending_forks.get(b_lid) is pending_fork:
+                        self._pending_forks.pop(b_lid, None)
 
     async def _handle_rpc(self, payload: Any) -> dict[str, Any]:
         body, lease_id, env_index = self._parse_lease_request(payload)
@@ -3113,12 +3185,11 @@ class EnvServer(Generic[EnvT]):
                 async with self._lease_lock:
                     if entry.is_releasing:
                         continue
-                    if (
-                        lease_id
-                        and entry.owner_lease_id is not None
-                        and entry.owner_lease_id != lease_id
-                    ):
-                        continue
+                    if entry.owner_lease_id is not None:
+                        if lease_id and entry.owner_lease_id != lease_id:
+                            continue
+                        if entry.owner_lease_id not in self._leases:
+                            continue
                     env_obj = entry.env
                     env_layers = entry.env_layers
                     sb = entry.sandbox
@@ -3180,8 +3251,11 @@ class EnvServer(Generic[EnvT]):
                 )
                 if toggled:
                     async with self._lease_lock:
-                        if not entry.is_releasing and (
-                            entry.env is not None or entry.sandbox is not None
+                        if (
+                            not entry.is_releasing
+                            and entry.env is env_obj
+                            and entry.sandbox is sb
+                            and (entry.env is not None or entry.sandbox is not None)
                         ):
                             entry.paused = paused
                     count += 1
@@ -3531,6 +3605,9 @@ class EnvServer(Generic[EnvT]):
 
         close_work: list[_EnvTeardown] = []
         async with self._lease_lock:
+            for pf in self._pending_forks.values():
+                pf.cancelled = True
+            self._pending_forks.clear()
             for entry in self._envs:
                 td = self._detach_env_locked(
                     entry,
@@ -3543,12 +3620,10 @@ class EnvServer(Generic[EnvT]):
             await self._finalize_detached_envs(close_work)
         while self._pending_teardowns:
             await asyncio.gather(*list(self._pending_teardowns), return_exceptions=True)
-        for deferred_task in list(self._deferred_releases):
-            if not deferred_task.done():
-                deferred_task.cancel()
-        if self._deferred_releases:
+        # Wait for deferred cleanup (stuck worker threads finishing before env/sandbox close)
+        # instead of cancelling it, then shut down executors.
+        while self._deferred_releases:
             await asyncio.gather(*list(self._deferred_releases), return_exceptions=True)
-            self._deferred_releases.clear()
         for entry in self._envs:
             await asyncio.to_thread(entry.shutdown_executor)
         self._envs.clear()

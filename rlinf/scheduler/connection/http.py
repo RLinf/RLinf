@@ -499,7 +499,10 @@ class HTTPServer:
         self._server_id = f"http-srv-{next(HTTPServer._server_counter)}"
         self._host = host
         self._port = port
-        self._codec = BinaryFrameCodec(compression=compression)
+        self._codec = BinaryFrameCodec(
+            compression=compression,
+            max_decompressed_bytes=self._DEFAULT_CLIENT_MAX_SIZE,
+        )
         self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
@@ -2211,7 +2214,10 @@ class HTTPClient:
             None if transport == "auto" else transport
         )
         self._json_tagged: bool | None = None
-        self._codec = BinaryFrameCodec(compression=compression)
+        self._codec = BinaryFrameCodec(
+            compression=compression,
+            max_decompressed_bytes=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+        )
         self._timeout_s: float | None = (
             float(timeout_s) if timeout_s is not None else None
         )

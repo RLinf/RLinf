@@ -667,7 +667,8 @@ class ProcessEnv(Generic[EnvT]):
 
     def _fault(self, reason: str) -> None:
         with self._state_lock:
-            self._faulted_reason = reason
+            if not self._closed:
+                self._faulted_reason = reason
         self._terminate(graceful=False, from_rpc_thread=True)
 
     def _terminate(self, *, graceful: bool, from_rpc_thread: bool = False) -> None:
