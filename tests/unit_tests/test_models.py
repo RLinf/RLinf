@@ -1694,6 +1694,553 @@ def test_siglip_attention_matches_space_time_reference():
     torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "joint",
+        "joint_valid",
+        "joint_masked_prefix",
+        "prefix",
+        "prefix_valid",
+        "masked_prefix",
+        "cached_suffix",
+        "cached_suffix_valid",
+        "cached_suffix_masked",
+    ],
+)
+def test_openpi_flash_attention_preserves_visibility(mode):
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        prepare_flash_attention,
+    )
+    from rlinf.models.embodiment.openpi.pi0 import make_attn_mask
+
+    if mode in ("prefix_valid", "joint_valid", "cached_suffix_valid"):
+        prefix = torch.ones(2, 4, dtype=torch.bool)
+    elif mode in ("masked_prefix", "joint_masked_prefix", "cached_suffix_masked"):
+        prefix = torch.zeros(2, 4, dtype=torch.bool)
+    else:
+        prefix = torch.tensor([[True, False, True, False], [False] * 4])
+
+    use_prefix_cache = mode.startswith("cached_suffix")
+    suffix_len = 0 if mode in ("prefix", "prefix_valid", "masked_prefix") else 2
+    valid = (
+        torch.cat([prefix, torch.ones(2, suffix_len, dtype=torch.bool)], dim=1)
+        if suffix_len
+        else prefix
+    )
+    ar = torch.zeros(valid.shape[1], dtype=torch.bool)
+    if suffix_len:
+        ar[4] = True
+    mask = make_attn_mask(valid, ar, query_start=4 if use_prefix_cache else 0)
+    plan = prepare_flash_attention(
+        prefix, suffix_len, use_prefix_cache=use_prefix_cache
+    )
+
+    recovered = torch.zeros_like(mask)
+    query_len, key_len = mask.shape[-2:]
+    for s in plan.slices:
+        for sample in range(mask.shape[0]):
+            if s.query_index is None or isinstance(s.query_index, slice):
+                queries = torch.arange(query_len)[s.query_index or slice(None)]
+            else:
+                flat_q = s.query_index[
+                    s.cu_seqlens_q[sample] : s.cu_seqlens_q[sample + 1]
+                ]
+                assert (flat_q // query_len == sample).all()
+                queries = flat_q % query_len
+            if s.key_index is None or isinstance(s.key_index, slice):
+                keys = torch.arange(key_len)[s.key_index or slice(None)]
+            else:
+                flat_k = s.key_index[
+                    s.cu_seqlens_k[sample] : s.cu_seqlens_k[sample + 1]
+                ]
+                assert (flat_k // key_len == sample).all()
+                keys = flat_k % key_len
+            recovered[sample, queries[:, None], keys] = True
+    torch.testing.assert_close(recovered, mask)
+    assert plan.has_invalid_queries == (
+        mode in ("joint", "joint_masked_prefix", "prefix", "masked_prefix")
+    )
+    if mode == "masked_prefix":
+        assert plan.slices == ()
+    if mode in ("prefix_valid", "cached_suffix_valid"):
+        assert len(plan.slices) == 1
+        assert plan.slices[0].query_index is None
+        assert plan.slices[0].key_index is None
+    if mode == "joint_valid":
+        assert all(
+            isinstance(s.query_index, slice)
+            and (s.key_index is None or isinstance(s.key_index, slice))
+            for s in plan.slices
+        )
+    if mode in ("joint_masked_prefix", "cached_suffix_masked"):
+        assert len(plan.slices) == 1
+        assert isinstance(plan.slices[0].key_index, slice)
+
+
+def test_openpi_reuses_prepared_attention(monkeypatch):
+    from types import ModuleType
+
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        prepare_flash_attention,
+    )
+
+    package = ModuleType("flash_attn")
+    kernel_kwargs = []
+
+    def fake_varlen(*args, **kwargs):
+        kernel_kwargs.append(kwargs)
+        return args[0]
+
+    package.flash_attn_varlen_func = fake_varlen
+    monkeypatch.setitem(sys.modules, "flash_attn", package)
+
+    config = gemma.Config(
+        width=4, depth=2, mlp_dim=8, num_heads=1, num_kv_heads=1, head_dim=4
+    )
+    module = gemma.Module(
+        [config, config],
+        embed_dtype="float32",
+        attn_implementation="flash_attention_2",
+        use_gradient_checkpointing=False,
+    )
+    prefix_mask = torch.ones(1, 0, dtype=torch.bool)
+    plan = prepare_flash_attention(prefix_mask, 2, use_prefix_cache=True)
+    embedded = [None, torch.randn(1, 2, 4)]
+    positions = torch.arange(2)[None]
+
+    calls = []
+
+    def spy_flash_attention(q, k, v, attn_plan, *, kernel, softmax_scale=None):
+        calls.append((attn_plan, kernel, softmax_scale))
+        kernel(q, k, v, None, None, 2, 2, softmax_scale=softmax_scale, causal=False)
+        return q
+
+    monkeypatch.setattr(gemma, "flash_attention", spy_flash_attention)
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as profile:
+        first, _ = module(embedded, positions, plan)
+        second, _ = module(embedded, positions, plan)
+    operators = {event.key for event in profile.key_averages()}
+    assert len(calls) == 4
+    assert all(
+        attn_plan is plan and softmax_scale == config.head_dim**-0.5
+        for attn_plan, _, softmax_scale in calls
+    )
+    assert (
+        kernel_kwargs
+        == [{"dropout_p": 0.0, "softmax_scale": config.head_dim**-0.5, "causal": False}]
+        * 4
+    )
+    assert "aten::equal" not in operators
+    assert "aten::nonzero" not in operators
+    torch.testing.assert_close(first[1], second[1])
+
+    dense_mask = torch.ones(1, 1, 2, 2, dtype=torch.bool)
+    with pytest.raises(ValueError, match="FlashAttentionPlan"):
+        module.layers[0].attn(embedded, positions, dense_mask)
+
+    eager_attn = gemma.Attention([config, config])
+    with pytest.raises(ValueError, match="visibility mask tensor"):
+        eager_attn(embedded, positions, None)
+    with pytest.raises(ValueError, match="visibility mask tensor"):
+        eager_attn(embedded, positions, plan)
+
+
+@pytest.mark.parametrize("mode", ["joint", "prefix", "cached_suffix"])
+@pytest.mark.parametrize(
+    "pi05,attn_implementation,action_len",
+    [
+        (False, "eager", 3),
+        (True, "eager", 3),
+        (True, "eager", 2),
+        (True, "flash_attention_2", 3),
+        (True, "flash_attention_2", 2),
+    ],
+)
+def test_openpi_prepares_attention_layout(pi05, attn_implementation, mode, action_len):
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        FlashAttentionPlan,
+    )
+    from rlinf.models.embodiment.openpi.pi0 import Pi0, make_attn_mask
+
+    policy = Pi0.__new__(Pi0)
+    torch.nn.Module.__init__(policy)
+    policy.pi05 = pi05
+    policy.action_horizon = 3
+    policy._config = SimpleNamespace(
+        attn_implementation=attn_implementation, pytorch_numerics=False
+    )
+    policy.action_in_proj = torch.nn.Linear(4, 8)
+    if pi05:
+        policy.time_mlp_in = torch.nn.Linear(8, 8)
+        policy.time_mlp_out = torch.nn.Linear(8, 8)
+    else:
+        policy.state_proj = torch.nn.Linear(4, 8)
+        policy.action_time_mlp_in = torch.nn.Linear(16, 8)
+        policy.action_time_mlp_out = torch.nn.Linear(8, 8)
+    observation = Observation(images={}, image_masks={}, state=torch.randn(2, 4))
+    suffix_tokens, _ = policy.embed_suffix(
+        observation, torch.randn(2, action_len, 4), torch.tensor([0.2, 0.7])
+    )
+    suffix_len = action_len + int(not pi05)
+    assert suffix_tokens.shape == (2, suffix_len, 8)
+    prefix_mask = torch.tensor([[True, False, True], [False, False, False]])
+    prefix_len = prefix_mask.shape[1]
+    if mode == "prefix":
+        valid = prefix_mask
+        ar = torch.zeros(prefix_len, dtype=torch.bool)
+    else:
+        valid = torch.cat(
+            [prefix_mask, torch.ones(2, suffix_len, dtype=torch.bool)], dim=1
+        )
+        ar = torch.zeros(valid.shape[1], dtype=torch.bool)
+        ar[prefix_len : prefix_len + (1 if pi05 else 2)] = True
+    expected_mask = make_attn_mask(valid, ar)
+    expected_positions = valid.int().cumsum(-1) - 1
+    if mode == "cached_suffix":
+        expected_mask = expected_mask[:, prefix_len:]
+        expected_positions = expected_positions[:, prefix_len:]
+
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU], record_shapes=True
+    ) as profile:
+        if mode == "cached_suffix":
+            attention = policy.prepare_suffix_attention(prefix_mask, action_len)
+        else:
+            attention = policy.prepare_attention(
+                prefix_mask, suffix_len=suffix_len if mode == "joint" else 0
+            )
+    assert attention.positions.is_contiguous()
+    torch.testing.assert_close(attention.positions, expected_positions)
+    if attn_implementation == "eager":
+        torch.testing.assert_close(attention.attn_mask, expected_mask)
+        if mode == "cached_suffix":
+            assert attention.attn_mask.untyped_storage().nbytes() == (
+                attention.attn_mask.numel() * attention.attn_mask.element_size()
+            )
+    else:
+        assert isinstance(attention.attn_mask, FlashAttentionPlan)
+        assert attention.attn_mask.has_invalid_queries == (mode != "cached_suffix")
+        dense_shape = list(expected_mask.shape)
+        assert all(dense_shape not in event.input_shapes for event in profile.events())
+        assert "aten::equal" not in {event.key for event in profile.key_averages()}
+
+
+@pytest.mark.parametrize(
+    "kwargs,valid",
+    [
+        ({"attn_implementation": "eager", "pi05": True}, True),
+        ({"attn_implementation": "flash_attention_2", "pi05": True}, True),
+        ({"attn_implementation": "flash_attention_3", "pi05": True}, True),
+        ({"attn_implementation": "flash_attention_4", "pi05": True}, False),
+        ({"attn_implementation": None, "pi05": True}, False),
+        ({"attn_implementation": "flash_attention_2", "pi05": False}, False),
+        (
+            {
+                "attn_implementation": "flash_attention_2",
+                "pi05": True,
+                "dtype": "float32",
+            },
+            False,
+        ),
+        ({"attn_implementation": "flash_attention_3", "pi05": False}, False),
+        (
+            {
+                "attn_implementation": "flash_attention_3",
+                "pi05": True,
+                "dtype": "float32",
+            },
+            False,
+        ),
+        (
+            {
+                "attn_implementation": "flash_attention_2",
+                "pi05": True,
+                "pytorch_numerics": True,
+            },
+            False,
+        ),
+        (
+            {
+                "attn_implementation": "flash_attention_3",
+                "pi05": True,
+                "pytorch_numerics": True,
+            },
+            False,
+        ),
+    ],
+)
+def test_openpi_attn_implementation_validates_configuration(kwargs, valid):
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
+
+    if valid:
+        config = Pi0Config(**kwargs)
+        assert config.attn_implementation == kwargs["attn_implementation"]
+        if config.attn_implementation != "eager":
+            with pytest.raises(ValueError, match="sample_compile"):
+                Pi0Eval(config, sample_compile=True)
+    else:
+        with pytest.raises(ValueError):
+            Pi0Config(**kwargs)
+
+
+def _require_flash_attention(attn_implementation: str):
+    required = os.environ.get("RLINF_REQUIRED_FLASH_ATTENTION") == attn_implementation
+    if not torch.cuda.is_available() or torch.version.hip is not None:
+        if required:
+            pytest.fail(f"{attn_implementation} coverage requires a CUDA GPU")
+        pytest.skip("FlashAttention numerical coverage requires a CUDA GPU")
+    if (
+        attn_implementation == "flash_attention_3"
+        and torch.cuda.get_device_capability()[0] != 9
+    ):
+        if required:
+            pytest.fail("FA3 coverage requires an NVIDIA Hopper GPU (SM90)")
+        pytest.skip("FA3 coverage requires an NVIDIA Hopper GPU (SM90)")
+    module = (
+        "flash_attn"
+        if attn_implementation == "flash_attention_2"
+        else "flash_attn_3.flash_attn_interface"
+    )
+    return importlib.import_module(module) if required else pytest.importorskip(module)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "joint",
+        "joint_valid",
+        "joint_masked_prefix",
+        "prefix",
+        "masked_prefix",
+        "cached_suffix",
+    ],
+)
+@pytest.mark.parametrize(
+    "attn_implementation", ["flash_attention_2", "flash_attention_3"]
+)
+def test_openpi_flash_attention_outputs_and_gradients(mode, attn_implementation):
+    flash_attn = _require_flash_attention(attn_implementation)
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        prepare_flash_attention,
+    )
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
+    from rlinf.models.embodiment.openpi.pi0 import make_attn_mask
+
+    torch.manual_seed(0)
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    if mode == "joint":
+        logging.getLogger(__name__).info(
+            "Pi0.5 %s numerical device=%s torch=%s cuda=%s module=%s",
+            attn_implementation,
+            torch.cuda.get_device_name(),
+            torch.__version__,
+            torch.version.cuda,
+            flash_attn.__name__,
+        )
+    configs = [gemma.get_config("gemma_2b"), gemma.get_config("gemma_300m")]
+    reference = gemma.Attention(configs).to(device=device, dtype=dtype)
+    actual = gemma.Attention(configs, attn_implementation=attn_implementation).to(
+        device=device, dtype=dtype
+    )
+    actual.load_state_dict(reference.state_dict())
+    batch, prefix, suffix = 10, 968, 16
+    valid = torch.ones(batch, prefix + suffix, dtype=torch.bool, device=device)
+    if mode != "joint_valid":
+        valid[:, 848:prefix] = False
+        valid[0, :256] = False
+        valid[1, :prefix] = False
+    if mode in ("masked_prefix", "joint_masked_prefix"):
+        valid[:, :prefix] = False
+    ar_mask = torch.zeros(prefix + suffix, dtype=torch.bool, device=device)
+    ar_mask[prefix] = True
+    mask = make_attn_mask(valid, ar_mask)
+    positions = valid.int().cumsum(-1) - 1
+    prefix_input = torch.randn(
+        batch, prefix, configs[0].width, device=device, dtype=dtype
+    )
+    suffix_input = torch.randn(
+        batch, suffix, configs[1].width, device=device, dtype=dtype
+    )
+    expected_inputs = [prefix_input.requires_grad_(), suffix_input.requires_grad_()]
+    actual_inputs = [x.detach().clone().requires_grad_() for x in expected_inputs]
+
+    def forward(attention, inputs, use_flash):
+        if mode not in ("joint", "joint_valid", "joint_masked_prefix"):
+            prefix_attn = (
+                prepare_flash_attention(valid[:, :prefix], 0)
+                if use_flash
+                else mask[:, None, :prefix, :prefix]
+            )
+            outputs, cache = attention(
+                [inputs[0], None],
+                positions[:, :prefix],
+                prefix_attn,
+            )
+            if mode in ("prefix", "masked_prefix"):
+                return outputs
+            suffix_attn = (
+                prepare_flash_attention(
+                    valid[:, :prefix], suffix, use_prefix_cache=True
+                )
+                if use_flash
+                else mask[:, None, prefix:]
+            )
+            suffix_outputs, _ = attention(
+                [None, inputs[1]],
+                positions[:, prefix:],
+                suffix_attn,
+                kv_cache=cache,
+            )
+            return [outputs[0], suffix_outputs[1]]
+        joint_attn = (
+            prepare_flash_attention(valid[:, :prefix], suffix)
+            if use_flash
+            else mask[:, None]
+        )
+        return attention(inputs, positions, joint_attn)[0]
+
+    was_compiled = torch_compile_enabled()
+    set_torch_compile(False)
+    try:
+        expected = forward(reference, expected_inputs, False)
+        result = forward(actual, actual_inputs, True)
+        weights = [torch.randn_like(x) if x is not None else None for x in expected]
+        for outputs in (expected, result):
+            sum(
+                (output.float() * weight.float()).mean()
+                for output, weight in zip(outputs, weights)
+                if output is not None
+            ).backward()
+    finally:
+        set_torch_compile(was_compiled)
+
+    def relative_error(left, right):
+        return (left.float() - right.float()).norm() / left.float().norm().clamp(
+            min=1e-12
+        )
+
+    output_errors = [
+        float(relative_error(left, right))
+        for left, right in zip(expected, result)
+        if left is not None
+    ]
+    input_errors = []
+    for expected_input, actual_input in zip(expected_inputs, actual_inputs):
+        assert (expected_input.grad is None) == (actual_input.grad is None)
+        if expected_input.grad is not None:
+            input_errors.append(
+                float(relative_error(expected_input.grad, actual_input.grad))
+            )
+    parameter_errors = []
+    for expected_param, actual_param in zip(
+        reference.parameters(), actual.parameters()
+    ):
+        assert (expected_param.grad is None) == (actual_param.grad is None)
+        if expected_param.grad is not None:
+            parameter_errors.append(
+                float(relative_error(expected_param.grad, actual_param.grad))
+            )
+    logging.getLogger(__name__).info(
+        "Pi0.5 %s %s relative L2: outputs=%s inputs=%s max_parameter_gradient=%s",
+        attn_implementation,
+        mode,
+        output_errors,
+        input_errors,
+        max(parameter_errors),
+    )
+    assert max(output_errors) < 0.02
+    assert max(input_errors) < 0.03
+    assert max(parameter_errors) < 0.03
+
+
+@pytest.mark.parametrize("checkpointing", [False, True])
+@pytest.mark.parametrize(
+    "attn_implementation", ["flash_attention_2", "flash_attention_3"]
+)
+def test_openpi_flash_attention_outputs_and_gradients_module(
+    attn_implementation, checkpointing
+):
+    _require_flash_attention(attn_implementation)
+
+    from rlinf.models.embodiment.openpi.modules import gemma
+    from rlinf.models.embodiment.openpi.modules.flash_attention import (
+        prepare_flash_attention,
+    )
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
+    from rlinf.models.embodiment.openpi.pi0 import make_attn_mask
+
+    torch.manual_seed(0)
+    config = gemma.Config(
+        width=64, depth=1, mlp_dim=128, num_heads=2, num_kv_heads=1, head_dim=32
+    )
+    reference = gemma.Module(
+        [config, config], use_gradient_checkpointing=checkpointing
+    ).to(device="cuda", dtype=torch.bfloat16)
+    actual = gemma.Module(
+        [config, config],
+        use_gradient_checkpointing=checkpointing,
+        attn_implementation=attn_implementation,
+    ).to(device="cuda", dtype=torch.bfloat16)
+    actual.load_state_dict(reference.state_dict())
+    prefix_mask = torch.tensor(
+        [[True, False, True, True, False], [False] * 5], device="cuda"
+    )
+    valid = torch.cat([prefix_mask, prefix_mask.new_ones((2, 3))], dim=-1)
+    ar = torch.tensor([False] * 5 + [True, False, False], device="cuda")
+    positions = valid.int().cumsum(-1) - 1
+    dense_mask = make_attn_mask(valid, ar)
+    plan = prepare_flash_attention(prefix_mask, 3)
+    expected_inputs = [
+        torch.randn(2, length, 64, device="cuda", dtype=torch.bfloat16).requires_grad_()
+        for length in (5, 3)
+    ]
+    actual_inputs = [
+        value.detach().clone().requires_grad_() for value in expected_inputs
+    ]
+    weights = [torch.randn_like(value) for value in expected_inputs]
+
+    was_compiled = torch_compile_enabled()
+    set_torch_compile(False)
+    try:
+        expected, _ = reference(expected_inputs, positions, dense_mask)
+        result, _ = actual(actual_inputs, positions, plan)
+        for outputs in (expected, result):
+            sum(
+                (output.float() * weight.float()).mean()
+                for output, weight in zip(outputs, weights)
+            ).backward()
+    finally:
+        set_torch_compile(was_compiled)
+
+    pairs = list(zip(expected, result))
+    pairs.extend(
+        (left.grad, right.grad)
+        for left, right in zip(
+            expected_inputs + list(reference.parameters()),
+            actual_inputs + list(actual.parameters()),
+        )
+    )
+    for left, right in pairs:
+        assert (left is None) == (right is None)
+        if left is not None:
+            relative_error = (
+                left.float() - right.float()
+            ).norm() / left.float().norm().clamp_min(1e-12)
+            assert relative_error < 0.03
+
+
 def test_siglip_time_encoding_preserves_timestamp_precision():
     from rlinf.models.embodiment.openpi.modules.short_memory import (
         fixed_relative_time_encoding,
@@ -1757,7 +2304,7 @@ def test_openpi_prefix_preserves_camera_inputs(siglip_with_history):
         handle.remove()
         observation.images = {}
         observation.image_masks = {}
-        actual, input_mask, _ = Pi0.embed_prefix(
+        actual, input_mask = Pi0.embed_prefix(
             policy, observation, image_features=features
         )
 

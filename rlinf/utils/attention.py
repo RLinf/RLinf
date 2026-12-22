@@ -12,13 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Picking the HuggingFace attention implementation a venv can actually run."""
+"""Attention backend selection and FlashAttention varlen kernel lookup."""
 
 from __future__ import annotations
+
+import functools
+from typing import TYPE_CHECKING, Callable
 
 import transformers.utils as transformers_utils
 
 from rlinf.utils.logging import get_logger
+
+if TYPE_CHECKING:
+    import torch
 
 logger = get_logger()
 
@@ -66,3 +72,40 @@ def resolve_attn_implementation(preferred: str = "flash_attention_2") -> str:
         f"{preferred} is unavailable and no flash-attn is installed; using sdpa."
     )
     return "sdpa"
+
+
+def resolve_flash_attention_varlen(
+    attn_implementation: str,
+) -> Callable[..., torch.Tensor]:
+    """Resolve and validate the packed varlen FlashAttention kernel."""
+    if attn_implementation == "flash_attention_2":
+        try:
+            from flash_attn import flash_attn_varlen_func
+        except ImportError as exc:
+            raise ImportError(
+                "attn_implementation='flash_attention_2' requires the "
+                "`flash-attn` package."
+            ) from exc
+        return functools.partial(flash_attn_varlen_func, dropout_p=0.0)
+    if attn_implementation == "flash_attention_3":
+        import torch
+
+        if torch.cuda.is_available() and (
+            torch.version.hip is not None or torch.cuda.get_device_capability()[0] != 9
+        ):
+            raise RuntimeError(
+                "attn_implementation='flash_attention_3' requires an NVIDIA "
+                "Hopper GPU (SM90)."
+            )
+        try:
+            from flash_attn_3.flash_attn_interface import flash_attn_varlen_func
+        except ImportError as exc:
+            raise ImportError(
+                "attn_implementation='flash_attention_3' requires the "
+                "`flash_attn_3` package."
+            ) from exc
+        return functools.partial(flash_attn_varlen_func, return_attn_probs=False)
+    raise ValueError(
+        "Expected attn_implementation to be 'flash_attention_2' or "
+        f"'flash_attention_3', got {attn_implementation!r}."
+    )

@@ -26,6 +26,7 @@ from rlinf.models.embodiment.openpi.modules import gemma, model, pointnet
 @dataclasses.dataclass
 class Pi0Config:
     dtype: str = "bfloat16"
+    attn_implementation: str = "eager"
     # Match native OpenPI Torch rounding and attention kernels when enabled.
     pytorch_numerics: bool = False
     paligemma_variant: gemma.Variant = "gemma_2b"
@@ -46,6 +47,29 @@ class Pi0Config:
     short_memory_drop_history_layer: int = 15
 
     def __post_init__(self):
+        if self.attn_implementation not in (
+            "eager",
+            "flash_attention_2",
+            "flash_attention_3",
+        ):
+            raise ValueError(
+                "attn_implementation must be 'eager', 'flash_attention_2', or "
+                "'flash_attention_3', "
+                f"got {self.attn_implementation!r}"
+            )
+        if self.attn_implementation != "eager" and (
+            not self.pi05 or self.dtype not in ("bfloat16", "float16")
+        ):
+            raise ValueError(
+                f"{self.attn_implementation} requires pi05=True and FP16/BF16 "
+                f"embed_dtype, got pi05={self.pi05}, dtype={self.dtype!r}"
+            )
+        if self.pytorch_numerics and self.attn_implementation != "eager":
+            raise ValueError(
+                "pytorch_numerics=True requires attn_implementation='eager' to "
+                "preserve native OpenPI Torch rounding and masked-query gradients, "
+                f"got {self.attn_implementation!r}"
+            )
         if self.pi05 and self.max_token_len == 48:
             object.__setattr__(self, "max_token_len", 200)
         if self.discrete_state_input is None:
