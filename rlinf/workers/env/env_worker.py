@@ -19,7 +19,7 @@ import inspect
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, cast, get_args
 
 import numpy as np
 import torch
@@ -43,6 +43,7 @@ from rlinf.envs.layout import EnvAssignment, EnvLayout
 from rlinf.envs.policy_obs import PolicyObsSpec
 from rlinf.envs.utils import get_env_attr, get_rollout_info_receiver
 from rlinf.scheduler import Channel, Cluster, Worker, merge_batches
+from rlinf.scheduler.transport.codec import CompressionCodec
 from rlinf.utils.env_helpers import HistoryManager, SmoothInterveneController
 from rlinf.utils.nested_dict_process import (
     clone_nested_to_cpu,
@@ -379,6 +380,14 @@ class EnvWorker(Worker):
         setattr(env_cfg, "override_cfg", OmegaConf.create(override_cfg))
 
     @staticmethod
+    def _reset_env_start(env: Any) -> tuple[Any, Any]:
+        """Reset ``env`` at episode start, forwarding ``is_start=True`` to clients."""
+        if isinstance(env, SyncEnvClient):
+            return env.reset(is_start=True)
+        env.is_start = True
+        return env.reset()
+
+    @staticmethod
     def _close_env_safely(env: Any) -> None:
         if isinstance(env, SyncEnvClient):
             with contextlib.suppress(Exception):
@@ -451,7 +460,7 @@ class EnvWorker(Worker):
         *,
         env_cfg: DictConfig,
         assignment: EnvAssignment,
-        compression: Literal["none", "lz4", "zstd"],
+        compression: CompressionCodec,
         worker_device: torch.device | None,
         cleanup_stack: contextlib.ExitStack,
     ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
@@ -510,11 +519,11 @@ class EnvWorker(Worker):
         num_envs_per_stage: int,
         insert_delay: bool,
         split: Literal["train", "eval"],
-        compression: Literal["none", "lz4", "zstd"],
+        compression: CompressionCodec,
         worker_device: torch.device | None,
         cleanup_stack: contextlib.ExitStack,
     ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
-        from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
+        from rlinf.envs.sandbox import SandboxRegistry
         from rlinf.envs.wrappers import build_wrappers_from_cfg
 
         env_cfg = assignment.cfg
@@ -528,8 +537,8 @@ class EnvWorker(Worker):
             if assignment.name is not None
             else f"env.{split}"
         )
-        sandboxes = parse_sandboxes_cfg(self.cfg.get("sandboxes", None))
-        sandbox_override = resolve_env_sandbox(
+        sandboxes = SandboxRegistry.parse_named_configs(self.cfg.get("sandboxes", None))
+        sandbox_override = SandboxRegistry.resolve_named_ref(
             self._env_option(env_cfg, "sandbox"), sandboxes, path=env_path
         )
         stage_num_envs: int | list[int] = (
@@ -581,12 +590,13 @@ class EnvWorker(Worker):
         raw_compression = str(
             self._env_option(env_cfg, "transport_compression", "none")
         )
-        if raw_compression not in ("none", "lz4", "zstd"):
+        valid_codecs = get_args(CompressionCodec)
+        if raw_compression not in valid_codecs:
             raise ValueError(
-                f"Expected transport_compression in ('none', 'lz4', 'zstd'), "
+                f"Expected transport_compression in {valid_codecs}, "
                 f"got {raw_compression!r}."
             )
-        compression: Literal["none", "lz4", "zstd"] = raw_compression
+        compression = cast(CompressionCodec, raw_compression)
         endpoint = self._env_option(env_cfg, "endpoint")
         worker_device = self._worker_device()
         if self._root_env_clients is None:
@@ -660,7 +670,6 @@ class EnvWorker(Worker):
             num_action_chunks=int(self.model_cfg.num_action_chunks),
             action_dim=self._env_action_dim(assignment.name),
             policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=assignment.cfg.get("wm_env_type", None),
             env_cfg=assignment.cfg,
         )
 
@@ -1078,8 +1087,7 @@ class EnvWorker(Worker):
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
             for stage_id in range(self.stage_num):
-                self.env_list[stage_id].is_start = True
-                extracted_obs, infos = self.env_list[stage_id].reset()
+                extracted_obs, infos = self._reset_env_start(self.env_list[stage_id])
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -1669,14 +1677,15 @@ class EnvWorker(Worker):
                             chunk_step_idx,
                             stage_id,
                         )
+                        stage_env = self.env_list[stage_id]
                         if (
-                            get_env_attr(
-                                self.env_list[stage_id], "insert_delay_metrics"
-                            )
+                            "insert_delay_metrics" in stage_env.methods
+                            if isinstance(stage_env, SyncEnvClient)
+                            else get_env_attr(stage_env, "insert_delay_metrics")
                             is not None
                         ):
                             env_metrics["time/interact_delay"].append(
-                                self.env_list[stage_id].insert_delay_metrics()
+                                stage_env.insert_delay_metrics()
                             )
                         env_outputs[stage_id] = env_output
                         should_record = (
@@ -1878,16 +1887,17 @@ class EnvWorker(Worker):
                     or not pending_eval
                 ):
                     for stage_id in range(self.stage_num):
-                        self.eval_env_list[stage_id].is_start = True
                         self.eval_prev_done[stage_id] = torch.zeros(
                             self.eval_num_envs_per_stage, dtype=torch.bool
                         )
                         if cooperative:
                             extracted_obs, infos = await asyncio.to_thread(
-                                self.eval_env_list[stage_id].reset
+                                self._reset_env_start, self.eval_env_list[stage_id]
                             )
                         else:
-                            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                            extracted_obs, infos = self._reset_env_start(
+                                self.eval_env_list[stage_id]
+                            )
                         if self.should_stop:
                             eval_stopped = True
                             break
@@ -2037,11 +2047,12 @@ class EnvWorker(Worker):
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
             if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
                 for stage_id in range(self.stage_num):
-                    self.eval_env_list[stage_id].is_start = True
                     self.eval_prev_done[stage_id] = torch.zeros(
                         self.eval_num_envs_per_stage, dtype=torch.bool
                     )
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
+                    extracted_obs, infos = self._reset_env_start(
+                        self.eval_env_list[stage_id]
+                    )
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(

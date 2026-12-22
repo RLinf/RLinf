@@ -20,7 +20,7 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
     IsolationLevel,
@@ -49,11 +49,7 @@ class LocalSandbox(LocalWorkspaceSandbox):
     def probe(cls) -> SandboxCapabilities:
         return SandboxCapabilities(
             isolation=IsolationLevel.NONE,
-            supports_snapshot=False,
-            supports_fork=True,
             supports_pause=False,
-            supports_gpu=True,
-            supports_vectorized=True,
             available=True,
         )
 

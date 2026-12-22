@@ -71,7 +71,7 @@ class EnvCLI:
         )
         p_install.add_argument(
             "--sandbox",
-            help="Explicit sandbox type override (process, local, nono, bwrap, container).",
+            help="Explicit registered sandbox name override.",
         )
         p_install.add_argument(
             "--use-mirror",
@@ -172,7 +172,6 @@ class EnvCLI:
         )
         p_serve.add_argument(
             "--split",
-            "--mode",
             dest="split",
             default="train",
             choices=("train", "eval"),
@@ -415,7 +414,7 @@ class EnvCLI:
             if report is not None:
                 status = "PASS" if report.passed else "FAIL"
                 stream.write(
-                    f"Verify [{status}] ({report.sandbox}, {report.duration_s:.2f}s): "
+                    f"Verify [{status}] ({report.sandbox or 'none'}, {report.duration_s:.2f}s): "
                     f"{report.detail}\n"
                 )
                 if not report.passed:
@@ -516,16 +515,7 @@ class EnvCLI:
                     except NotImplementedError:
                         pass
                 async with server:
-                    wrappers_part = (
-                        f", wrappers=[{', '.join(server.wrappers)}]"
-                        if server.wrappers
-                        else ""
-                    )
-                    stream.write(
-                        f"Serving env={server.name} (num_envs={server.num_envs}, "
-                        f"instances={len(server)}, warm={server.warm_count}"
-                        f"{wrappers_part}) at {server.url}\n"
-                    )
+                    stream.write(f"{server.format_banner()}\n")
                     stream.flush()
                     await stop_event.wait()
                 return 0

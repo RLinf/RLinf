@@ -31,7 +31,7 @@ from rlinf.scheduler import NodePlacementStrategy, Worker
 from rlinf.scheduler.connection.http import HTTPServer
 from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
 
@@ -213,7 +213,6 @@ class ClusterShardManager:
         host: str,
         port: int,
         compression: Any,
-        default_phase: str,
     ) -> HTTPServer:
         """Launch Ray shard workers and bind the single-URL head discovery endpoint."""
         resolved_placement = placement or NodePlacementStrategy(
@@ -263,37 +262,29 @@ class ClusterShardManager:
 
                 active_total = 0
                 warm_total = 0
-                shard_phases: set[str] = set()
+                paused_total = 0
                 timeout = aiohttp.ClientTimeout(total=10.0)
                 async with aiohttp.ClientSession(timeout=timeout) as session:
 
-                    async def _query(url: str) -> tuple[int, int, str | None]:
+                    async def _query(url: str) -> tuple[int, int, int]:
                         try:
                             async with session.get(f"{url}/health") as resp:
                                 if resp.status == 200:
                                     data = await resp.json()
-                                    raw_phase = data.get("phase")
                                     return (
                                         int(data.get("active_envs", 0)),
                                         int(data.get("warm_count", 0)),
-                                        str(raw_phase) if raw_phase else None,
+                                        int(data.get("paused_envs", 0)),
                                     )
                         except Exception:
                             pass
-                        return 0, 0, None
+                        return 0, 0, 0
 
                     results = await asyncio.gather(*(_query(u) for u in shard_urls))
-                    for active_n, warm_n, phase_val in results:
+                    for active_n, warm_n, paused_n in results:
                         active_total += active_n
                         warm_total += warm_n
-                        if phase_val is not None:
-                            shard_phases.add(phase_val)
-                if not shard_phases:
-                    reported_phase = default_phase
-                elif len(shard_phases) == 1:
-                    reported_phase = next(iter(shard_phases))
-                else:
-                    reported_phase = "mixed"
+                        paused_total += paused_n
                 return {
                     "status": "ok",
                     "env_name": env_name,
@@ -303,11 +294,11 @@ class ClusterShardManager:
                     "capacity": len(all_envs),
                     "active_envs": active_total,
                     "warm_count": warm_total,
+                    "paused_envs": paused_total,
                     "envs": list(all_envs),
                     "methods": sorted(methods_union),
                     "wrappers": list(wrappers),
                     "meta": dict(merged_meta),
-                    "phase": reported_phase,
                     "lease_ttl_s": shard_spec.get("lease_ttl_s"),
                 }
 

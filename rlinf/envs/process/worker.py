@@ -315,7 +315,6 @@ class _ProcessWorker:
         found_rce, rce_val = _EnvInspector._own_attr(self._env, "rewards_at_chunk_end")
         if found_rce and isinstance(rce_val, bool):
             attrs["rewards_at_chunk_end"] = rce_val
-        found_is_start, is_start_val = _EnvInspector._own_attr(self._env, "is_start")
         found_md, md_val = _EnvInspector._own_attr(self._env, "metadata")
         metadata_attr: dict[str, Any] | None = (
             dict(md_val) if found_md and isinstance(md_val, dict) else None
@@ -327,41 +326,33 @@ class _ProcessWorker:
             default_num_envs=self._default_num_envs,
             env_cfg=cfg_val,
         )
-        has_get_state = callable(_EnvInspector.resolve_method(self._env, "get_state"))
-        has_load_state = callable(_EnvInspector.resolve_method(self._env, "load_state"))
+        hook_names = (
+            "chunk_step",
+            "evaluate",
+            "prepare_actions",
+            "get_state",
+            "load_state",
+            "offload",
+            "onload",
+            "spec",
+        )
+        hooks = [
+            name
+            for name in hook_names
+            if callable(_EnvInspector.resolve_method(self._env, name))
+        ]
 
         return {
             "methods": sorted(_EnvInspector.collect_methods(self._env)),
             "meta": meta,
             "has_cooperative_stop": bool(meta.get("supports_cooperative_stop", False))
             or callable(_EnvInspector.resolve_method(self._env, "request_stop")),
-            "physical": _EnvInspector.is_physical(self._env),
             "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
-            "has_chunk_step": callable(
-                _EnvInspector.resolve_method(self._env, "chunk_step")
-            ),
-            "has_evaluate": callable(
-                _EnvInspector.resolve_method(self._env, "evaluate")
-            ),
-            "has_prepare_actions": callable(
-                _EnvInspector.resolve_method(self._env, "prepare_actions")
-            ),
-            "has_get_state": has_get_state,
-            "has_load_state": has_load_state,
-            "has_state_api": has_get_state and has_load_state,
-            "has_native_offload": callable(
-                _EnvInspector.resolve_method(self._env, "offload")
-            ),
-            "has_native_onload": callable(
-                _EnvInspector.resolve_method(self._env, "onload")
-            ),
-            "has_instance_spec": callable(
-                _EnvInspector.resolve_method(self._env, "spec")
-            ),
+            "physical": _EnvInspector.is_physical(self._env),
+            "hooks": hooks,
             "reset_has_var_kw": reset_has_var_kw,
             "reset_params": reset_params,
             "attrs": attrs,
-            "is_start": bool(is_start_val) if found_is_start else False,
             "metadata": metadata_attr,
         }
 
@@ -400,21 +391,6 @@ class _ProcessWorker:
                 if op == "close":
                     self._handle_close()
                     break
-
-                if op == "setattr":
-                    attr_name, attr_val = payload
-                    try:
-                        setattr(self._env, attr_name, attr_val)
-                    except Exception as exc:
-                        self._conn.send(
-                            (
-                                "error",
-                                (type(exc).__name__, str(exc), traceback.format_exc()),
-                            )
-                        )
-                    else:
-                        self._conn.send(("ok", None))
-                    continue
 
                 if op != "call":
                     self._conn.send(
@@ -461,12 +437,17 @@ class _ProcessWorker:
     ) -> None:
         method_name, args, kwargs = payload
         try:
+            call_kwargs = dict(kwargs)
+            if method_name == "reset" and "is_start" in call_kwargs:
+                is_start_val = call_kwargs.pop("is_start")
+                if is_start_val is not None:
+                    self._env.is_start = bool(is_start_val)
             target = getattr(self._env, method_name)
             if not callable(target):
                 raise TypeError(
                     f"Attribute {method_name!r} on {type(self._env).__name__} is not callable."
                 )
-            result = target(*args, **kwargs)
+            result = target(*args, **call_kwargs)
             if inspect.isawaitable(result):
                 result = self._async_runner.run(result)
         except Exception as exc:

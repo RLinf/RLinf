@@ -47,14 +47,14 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, overload
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
-from ..install.manifest import EnvManifest
+from ..env import ActionContext, EvalResult, ShardConfig
+from ..manifest import EnvManifest
 from ..process import OffloadMode, ProcessConfig
 from ..registry import EnvRegistry
 from ..sandbox import (
@@ -70,7 +70,6 @@ from ..wrappers.spec import (
     WrapperContext,
     WrapperLike,
     WrapperSpec,
-    apply_wrappers,
     build_wrappers_from_cfg,
     normalize_wrappers,
 )
@@ -128,6 +127,7 @@ class _HostedEnv:
     total_num_processes: int
     device: Any = None
     env: Any = None
+    env_layers: tuple[Any, ...] = ()
     sandbox: Sandbox | None = None
     sandbox_mode: SandboxMode = SandboxMode.NONE
     sandbox_caps: SandboxCapabilities | None = None
@@ -136,12 +136,29 @@ class _HostedEnv:
     releasing: bool = False
     inflight_ops: int = 0
     step_count: int = 0
-    phase: EnvPhase = EnvPhase.ROLLOUT
+    _paused: bool = field(default=False, repr=False)
     last_options: dict[str, Any] | None = None
     sandbox_task: dict[str, Any] | None = None
     is_forked: bool = False
     init_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _idle_event: asyncio.Event | None = None
+
+    @property
+    def paused(self) -> bool:
+        """Return whether this hosted environment is currently paused or offloaded."""
+        if self.env is None and self.sandbox is None:
+            return False
+        proc_env = _EnvInspector.find_process_env(self.env, layers=self.env_layers)
+        if (
+            proc_env is not None
+            and proc_env.offload_mode is OffloadMode.PROCESS_RESPAWN
+        ):
+            return proc_env.is_offloaded
+        return self._paused
+
+    @paused.setter
+    def paused(self, value: bool) -> None:
+        self._paused = bool(value)
 
     @property
     def exec_sandbox(self) -> Sandbox | None:
@@ -239,33 +256,45 @@ class _EnvTeardown:
     env_to_hold: Any | None = None
     env_to_release: Any | None = None
     env_to_close: Any | None = None
+    env_layers: tuple[Any, ...] = ()
     sandbox: Sandbox | None = None
     sandbox_mode: SandboxMode = SandboxMode.NONE
     can_recycle: bool = False
 
 
+@dataclass(frozen=True)
+class _PreparedRuntime:
+    """Prepared env/sandbox runtime returned by :meth:`EnvServer._prepare_env_runtime`."""
+
+    env: Any | None
+    env_layers: tuple[Any, ...]
+    sandbox: Sandbox | None
+    sandbox_mode: SandboxMode
+    sandbox_caps: SandboxCapabilities | None
+    created_env: bool
+    created_sandbox: bool
+
+
 @dataclass
 class _LeaseRecord:
-    """Active client lease owning one or more hosted env instances under one ``lease_id``."""
+    """Active client lease owning one hosted env instance under one ``lease_id``."""
 
     lease_id: str
-    env_indices: list[int]
+    env_index: int
     generation: int = 0
     group_id: str | None = None
-    is_batch: bool = False
     last_heartbeat: float = field(default_factory=time.monotonic)
 
 
 class EnvServer(Generic[EnvT]):
     """Unified environment server hosting embodied simulators, Python envs, and sandboxes."""
 
-    _OPENENV_DEFAULT_LEASE: ClassVar[str] = "__openenv_default__"
-
     @overload
     def __init__(
         self,
         env_cls_or_factory: type[EnvT],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -289,6 +318,7 @@ class EnvServer(Generic[EnvT]):
         self,
         env_cls_or_factory: Callable[..., EnvT],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -311,6 +341,7 @@ class EnvServer(Generic[EnvT]):
         self,
         env_cls_or_factory: type[EnvT] | Callable[..., EnvT],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -330,11 +361,12 @@ class EnvServer(Generic[EnvT]):
     ) -> None:
         """Create an :class:`EnvServer` hosting a Python environment class or factory.
 
-        Pass an integer ``num_envs`` for a single batched ``VectorEnv`` or ``num_envs``
-        independent single-instance ``Env``s, or a sequence of positive integers (e.g.
-        ``num_envs=[32, 32]``) to host multiple batched instances in one server
-        process. Total parallel environments is always ``num_envs`` (or
-        ``sum(num_envs)``).
+        Pass ``batched=True`` for a legacy batched simulator that does not subclass
+        :class:`VectorEnv` (when omitted, ``batched`` is inferred via
+        ``issubclass(..., VectorEnv)``). Pass an integer ``num_envs`` for a single
+        batched instance or ``num_envs`` independent single-instance ``Env``
+        handles, or a sequence of positive integers (e.g. ``num_envs=[32, 32]``)
+        to host multiple batched instances in one server process.
 
         To serve a registered or installed environment by name or YAML config,
         use :meth:`from_name`, :meth:`from_yaml`, or :meth:`from_manifest`.
@@ -349,15 +381,26 @@ class EnvServer(Generic[EnvT]):
             raise TypeError(
                 f"Expected callable Env class or factory, got {env_cls_or_factory!r}."
             )
-        is_batched = isinstance(env_cls_or_factory, type) and issubclass(
-            env_cls_or_factory, VectorEnv
+        target_cls = _EnvInspector.unwrap_factory(env_cls_or_factory)
+        if batched is None:
+            is_batched = isinstance(target_cls, type) and issubclass(
+                target_cls, VectorEnv
+            )
+        elif isinstance(batched, bool):
+            is_batched = batched
+        else:
+            raise TypeError(
+                f"Expected bool or None for batched, got "
+                f"{type(batched).__name__} ({batched!r})."
+            )
+        is_physical = bool(
+            isinstance(target_cls, type) and getattr(target_cls, "physical", False)
         )
         manifest = EnvManifest(
             name=name
-            or _EnvInspector.sanitize_env_name(
-                getattr(env_cls_or_factory, "__name__", None)
-            ),
+            or _EnvInspector.sanitize_env_name(getattr(target_cls, "__name__", None)),
             batched=is_batched,
+            physical=is_physical,
             sandbox=sandbox.sandbox_name if sandbox is not None else None,
             loader=env_cls_or_factory,
         )
@@ -480,7 +523,6 @@ class EnvServer(Generic[EnvT]):
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        self._phase: EnvPhase = EnvPhase.ROLLOUT
         self._lease_lock: asyncio.Lock | None = None
         self._reaper_task: asyncio.Task[None] | None = None
         self._warm_refill_task: asyncio.Task[int] | None = None
@@ -791,6 +833,17 @@ class EnvServer(Generic[EnvT]):
         """Number of hosted environment instances on this server."""
         return self._capacity
 
+    def format_banner(self) -> str:
+        """Format the one-line startup banner printed by CLI and subprocess runners."""
+        wrappers_part = (
+            f", wrappers=[{', '.join(self.wrappers)}]" if self.wrappers else ""
+        )
+        return (
+            f"Serving env={self.name} (num_envs={self.num_envs}, "
+            f"instances={len(self)}, warm={self.warm_count}"
+            f"{wrappers_part}) at {self.url}"
+        )
+
     @property
     def warm_count(self) -> int:
         """Current number of warm standby sandboxes."""
@@ -1002,10 +1055,11 @@ class EnvServer(Generic[EnvT]):
         method_name: str,
         *args: Any,
         out_of_band: bool = False,
+        layers: Sequence[Any] | None = None,
         **kwargs: Any,
     ) -> Any:
         """Invoke a sync or async lifecycle hook on ``env_obj``."""
-        fn = _EnvInspector.resolve_method(env_obj, method_name)
+        fn = _EnvInspector.resolve_method(env_obj, method_name, layers=layers)
         if not callable(fn):
             return None
         if inspect.iscoroutinefunction(fn):
@@ -1022,12 +1076,15 @@ class EnvServer(Generic[EnvT]):
         entry: _HostedEnv,
         *,
         env_obj: Any | None,
+        env_layers: Sequence[Any] = (),
         sandbox: Sandbox | None,
     ) -> None:
         """Close newly constructed env/sandbox objects not committed to ``entry``."""
         if env_obj is not None:
             with contextlib.suppress(Exception):
-                await self._invoke_env_hook(entry, env_obj, "close")
+                await self._invoke_env_hook(
+                    entry, env_obj, "close", layers=env_layers or None
+                )
         if sandbox is not None:
             with contextlib.suppress(Exception):
                 await sandbox.close()
@@ -1091,29 +1148,21 @@ class EnvServer(Generic[EnvT]):
         *,
         task: dict[str, Any] | None = None,
         existing_env: Any | None = None,
+        existing_env_layers: tuple[Any, ...] = (),
         existing_sandbox: Sandbox | None = None,
         existing_sandbox_mode: SandboxMode = SandboxMode.NONE,
         existing_sandbox_caps: SandboxCapabilities | None = None,
-    ) -> tuple[
-        Any | None,
-        Sandbox | None,
-        SandboxMode,
-        SandboxCapabilities | None,
-        bool,
-        bool,
-    ]:
-        """Construct missing env/sandbox into local values without mutating ``entry``.
-
-        Returns ``(env_obj, sandbox_obj, sandbox_mode, sandbox_caps, created_env, created_sandbox)``.
-        """
+    ) -> _PreparedRuntime:
+        """Construct missing env/sandbox into local values without mutating ``entry``."""
         if existing_env is not None:
-            return (
-                existing_env,
-                existing_sandbox,
-                existing_sandbox_mode,
-                existing_sandbox_caps,
-                False,
-                False,
+            return _PreparedRuntime(
+                env=existing_env,
+                env_layers=existing_env_layers or (existing_env,),
+                sandbox=existing_sandbox,
+                sandbox_mode=existing_sandbox_mode,
+                sandbox_caps=existing_sandbox_caps,
+                created_env=False,
+                created_sandbox=False,
             )
 
         factory = self._resolve_factory()
@@ -1129,6 +1178,7 @@ class EnvServer(Generic[EnvT]):
             created_sb = True
 
         raw_env: Any = None
+        built_layers: list[Any] = []
         build_fut: asyncio.Future[Any] | None = None
         wrap_fut: asyncio.Future[Any] | None = None
         try:
@@ -1166,9 +1216,12 @@ class EnvServer(Generic[EnvT]):
                 build_fut = entry.submit_sync(raw_build_fn)
 
             raw_env = await asyncio.shield(build_fut)
+            built_layers.append(raw_env)
 
             # Server-side wrappers stay outside hosted child processes so
-            # stateful wrappers survive offload/respawn cycles.
+            # stateful wrappers survive offload/respawn cycles. Recording every
+            # layer avoids relying on gym.Wrapper inheritance and guarantees
+            # inner wrappers close cleanly if an outer wrapper fails to init.
             if self._wrappers:
                 wrapper_ctx = WrapperContext(
                     num_envs=entry.num_envs,
@@ -1176,44 +1229,65 @@ class EnvServer(Generic[EnvT]):
                     rank=self._rank,
                     seed_offset=entry.seed_offset,
                 )
-                wrap_fut = entry.submit_sync(
-                    apply_wrappers,
-                    raw_env,
-                    self._wrappers,
-                    wrapper_ctx,
-                )
-                env_obj = await asyncio.shield(wrap_fut)
+
+                def _wrap_layers() -> tuple[Any, tuple[Any, ...]]:
+                    cur = raw_env
+                    for spec in self._wrappers:
+                        cur = spec.apply(cur, ctx=wrapper_ctx)
+                        built_layers.append(cur)
+                    return cur, tuple(reversed(built_layers))
+
+                wrap_fut = entry.submit_sync(_wrap_layers)
+                env_obj, env_layers = await asyncio.shield(wrap_fut)
             else:
                 env_obj = raw_env
+                env_layers = (raw_env,)
         except BaseException:
             # Wait for any in-flight constructor thread to settle before closing
-            # so constructed envs and hosted ProcessSandboxes are never leaked.
+            # so constructed envs, partial wrappers, and hosted sandboxes never leak.
             if build_fut is not None and raw_env is None:
                 with contextlib.suppress(BaseException):
                     raw_env = await asyncio.shield(build_fut)
-            wrapped_env: Any = None
+                    if raw_env is not None and not built_layers:
+                        built_layers.append(raw_env)
             if wrap_fut is not None:
                 with contextlib.suppress(BaseException):
-                    wrapped_env = await asyncio.shield(wrap_fut)
-            to_close = (
-                wrapped_env
-                if wrapped_env is not None
-                else (raw_env if mode is not SandboxMode.HOST else None)
-            )
+                    await asyncio.shield(wrap_fut)
+            if len(built_layers) > 1:
+                to_close = built_layers[-1]
+                close_layers = tuple(
+                    reversed(
+                        built_layers[1:] if mode is SandboxMode.HOST else built_layers
+                    )
+                )
+            else:
+                to_close = raw_env if mode is not SandboxMode.HOST else None
+                close_layers = (to_close,) if to_close is not None else ()
             if to_close is not None:
                 with contextlib.suppress(Exception):
-                    await self._invoke_env_hook(entry, to_close, "close")
+                    await self._invoke_env_hook(
+                        entry, to_close, "close", layers=close_layers
+                    )
             if created_sb and sb is not None:
                 with contextlib.suppress(Exception):
                     await sb.close()
             raise
-        return env_obj, sb, mode, effective_caps, True, created_sb
+        return _PreparedRuntime(
+            env=env_obj,
+            env_layers=env_layers,
+            sandbox=sb,
+            sandbox_mode=mode,
+            sandbox_caps=effective_caps,
+            created_env=True,
+            created_sandbox=created_sb,
+        )
 
     def _commit_env_runtime_locked(
         self,
         entry: _HostedEnv,
         *,
         env_obj: Any | None = None,
+        env_layers: tuple[Any, ...] = (),
         set_env: bool = False,
         sandbox: Sandbox | None = None,
         sandbox_mode: SandboxMode = SandboxMode.NONE,
@@ -1221,22 +1295,34 @@ class EnvServer(Generic[EnvT]):
         set_sandbox: bool = False,
         sandbox_task: dict[str, Any] | None = None,
         update_meta: bool = True,
-    ) -> tuple[Any | None, Sandbox | None]:
+    ) -> tuple[Any | None, tuple[Any, ...], Sandbox | None]:
         """Atomically swap ``entry``'s env/sandbox under ``_lease_lock`` and return displaced objects."""
         displaced_env: Any | None = None
+        displaced_layers: tuple[Any, ...] = ()
         displaced_sb: Sandbox | None = None
         if set_env:
             if entry.env is not None and entry.env is not env_obj:
                 displaced_env = entry.env
+                displaced_layers = entry.env_layers
+            resolved_layers = (
+                env_layers
+                if env_layers
+                else ((env_obj,) if env_obj is not None else ())
+            )
             entry.env = env_obj
+            entry.env_layers = resolved_layers
+            entry.paused = False
             if env_obj is not None:
-                self._allowed_methods.update(_EnvInspector.collect_methods(env_obj))
+                self._allowed_methods.update(
+                    _EnvInspector.collect_methods(env_obj, layers=resolved_layers)
+                )
                 if update_meta:
                     entry_meta = _EnvInspector.extract_static_meta(
                         env_obj,
                         default_num_envs=entry.num_envs,
                         env_cfg=self._env_cfg,
                         factory=self._resolve_factory(),
+                        layers=resolved_layers,
                     )
                     entry.num_envs = int(entry_meta["num_envs"])
                     self._env_sizes = tuple(e.num_envs for e in self._envs)
@@ -1258,7 +1344,8 @@ class EnvServer(Generic[EnvT]):
             entry.sandbox_task = (
                 dict(sandbox_task) if (sandbox is not None and sandbox_task) else None
             )
-        return displaced_env, displaced_sb
+            entry.paused = False
+        return displaced_env, displaced_layers, displaced_sb
 
     async def _ensure_env_instance(
         self,
@@ -1267,29 +1354,24 @@ class EnvServer(Generic[EnvT]):
         task: dict[str, Any] | None = None,
     ) -> None:
         """Create and attach the Python env or sandbox backing ``entry`` (startup path)."""
-        (
-            env_obj,
-            sb,
-            sb_mode,
-            sb_caps,
-            created_env,
-            created_sb,
-        ) = await self._prepare_env_runtime(
+        prep = await self._prepare_env_runtime(
             entry,
             task=task,
             existing_env=entry.env,
+            existing_env_layers=entry.env_layers,
             existing_sandbox=entry.sandbox,
             existing_sandbox_mode=entry.sandbox_mode,
             existing_sandbox_caps=entry.sandbox_caps,
         )
         self._commit_env_runtime_locked(
             entry,
-            env_obj=env_obj,
-            set_env=created_env and env_obj is not None,
-            sandbox=sb,
-            sandbox_mode=sb_mode,
-            sandbox_caps=sb_caps,
-            set_sandbox=created_sb and sb is not None,
+            env_obj=prep.env,
+            env_layers=prep.env_layers,
+            set_env=prep.created_env and prep.env is not None,
+            sandbox=prep.sandbox,
+            sandbox_mode=prep.sandbox_mode,
+            sandbox_caps=prep.sandbox_caps,
+            set_sandbox=prep.created_sandbox and prep.sandbox is not None,
             sandbox_task=task,
         )
 
@@ -1314,12 +1396,16 @@ class EnvServer(Generic[EnvT]):
         entry.sandbox_task = None
         entry.is_forked = False
 
+        env_layers = entry.env_layers
         env_to_hold = (
             entry.env
             if (
                 hold_physical
                 and entry.env is not None
-                and _EnvInspector.is_physical(entry.env)
+                and (
+                    self._manifest.physical
+                    or _EnvInspector.is_physical(entry.env, layers=env_layers)
+                )
             )
             else None
         )
@@ -1329,13 +1415,14 @@ class EnvServer(Generic[EnvT]):
                 release_env
                 and not close_env
                 and entry.env is not None
-                and _EnvInspector.has_custom_on_release(entry.env)
+                and _EnvInspector.has_custom_on_release(entry.env, layers=env_layers)
             )
             else None
         )
         env_to_close = entry.env if close_env else None
         if close_env:
             entry.env = None
+            entry.env_layers = ()
         # Hosting sandboxes share entry.env's lifetime; keep them attached while
         # the hosted instance stays warm across leases and detach only on close.
         detach_sb = entry.sandbox is not None and (
@@ -1347,6 +1434,8 @@ class EnvServer(Generic[EnvT]):
             entry.sandbox = None
             entry.sandbox_mode = SandboxMode.NONE
             entry.sandbox_caps = None
+        if close_env or detach_sb:
+            entry.paused = False
         can_recycle = (
             allow_recycle
             and sb_mode is SandboxMode.INJECT
@@ -1366,34 +1455,29 @@ class EnvServer(Generic[EnvT]):
             env_to_hold=env_to_hold,
             env_to_release=env_to_release,
             env_to_close=env_to_close,
+            env_layers=env_layers,
             sandbox=sb,
             sandbox_mode=sb_mode,
             can_recycle=can_recycle,
         )
 
     def _detach_lease_locked(self, lease_id: str) -> tuple[int, list[_EnvTeardown]]:
-        """Detach ``lease_id`` and its hosted env resources synchronously under ``_lease_lock``."""
+        """Detach ``lease_id`` and its hosted env resource synchronously under ``_lease_lock``."""
         record = self._leases.pop(lease_id, None)
         if record is None:
             return 0, []
-        released = 0
-        work: list[_EnvTeardown] = []
-        for idx in record.env_indices:
-            entry = self._envs[idx]
-            if entry.owner_lease_id != lease_id:
-                continue
-            released += 1
-            should_close_env = entry.exec_sandbox is not None or entry.is_forked
-            td = self._detach_env_locked(
-                entry,
-                close_env=should_close_env,
-                hold_physical=True,
-                allow_recycle=True,
-                release_env=not should_close_env,
-            )
-            if td is not None:
-                work.append(td)
-        return released, work
+        entry = self._envs[record.env_index]
+        if entry.owner_lease_id != lease_id:
+            return 0, []
+        should_close_env = entry.exec_sandbox is not None or entry.is_forked
+        td = self._detach_env_locked(
+            entry,
+            close_env=should_close_env,
+            hold_physical=True,
+            allow_recycle=True,
+            release_env=not should_close_env,
+        )
+        return 1, ([td] if td is not None else [])
 
     async def _run_env_teardown(
         self,
@@ -1408,7 +1492,11 @@ class EnvServer(Generic[EnvT]):
                 # never blocks physical hold() or unrelated instances.
                 with contextlib.suppress(Exception):
                     await self._invoke_env_hook(
-                        td.entry, td.env_to_hold, "hold", out_of_band=True
+                        td.entry,
+                        td.env_to_hold,
+                        "hold",
+                        out_of_band=True,
+                        layers=td.env_layers,
                     )
             if td.env_to_release is not None:
                 # Drain any active RPC on this slot before running warm-slot cleanup.
@@ -1416,7 +1504,10 @@ class EnvServer(Generic[EnvT]):
                 if drained and not self._closed:
                     try:
                         await self._invoke_env_hook(
-                            td.entry, td.env_to_release, "on_release"
+                            td.entry,
+                            td.env_to_release,
+                            "on_release",
+                            layers=td.env_layers,
                         )
                     except Exception:
                         logger.warning(
@@ -1426,11 +1517,18 @@ class EnvServer(Generic[EnvT]):
                             exc_info=True,
                         )
             if td.env_to_close is not None:
-                proc_env = _EnvInspector.find_process_env(td.env_to_close)
+                proc_env = _EnvInspector.find_process_env(
+                    td.env_to_close, layers=td.env_layers
+                )
                 if proc_env is None:
                     await td.entry.wait_inflight_idle(timeout_s=5.0)
                     try:
-                        await self._invoke_env_hook(td.entry, td.env_to_close, "close")
+                        await self._invoke_env_hook(
+                            td.entry,
+                            td.env_to_close,
+                            "close",
+                            layers=td.env_layers,
+                        )
                     except BaseException as exc:
                         if collect_errors is not None:
                             collect_errors.append(exc)
@@ -1455,7 +1553,12 @@ class EnvServer(Generic[EnvT]):
                             collect_errors.append(exc)
                     await td.entry.wait_inflight_idle(timeout_s=5.0)
                     try:
-                        await self._invoke_env_hook(td.entry, td.env_to_close, "close")
+                        await self._invoke_env_hook(
+                            td.entry,
+                            td.env_to_close,
+                            "close",
+                            layers=td.env_layers,
+                        )
                     except BaseException as exc:
                         if collect_errors is not None:
                             collect_errors.append(exc)
@@ -1553,9 +1656,12 @@ class EnvServer(Generic[EnvT]):
                 for td in reap_work:
                     self._spawn_teardown_task(td)
 
-    def _resolve_owned_lease_locked(
+    def _resolve_owned_env_locked(
         self, lease_id: str, env_index: int | None
-    ) -> tuple[_LeaseRecord, list[_HostedEnv]]:
+    ) -> tuple[_LeaseRecord, _HostedEnv]:
+        """Validate ``lease_id`` ownership and return its bound ``_HostedEnv``."""
+        if not lease_id:
+            raise RPCError(400, "Missing 'lease_id' in request.")
         rec = self._leases.get(lease_id)
         if rec is None:
             if env_index is not None and 0 <= env_index < len(self._envs):
@@ -1570,7 +1676,7 @@ class EnvServer(Generic[EnvT]):
                     entry.owner_lease_id = lease_id
                     rec = _LeaseRecord(
                         lease_id=lease_id,
-                        env_indices=[env_index],
+                        env_index=env_index,
                         generation=self._lease_gen,
                     )
                     self._leases[lease_id] = rec
@@ -1585,46 +1691,18 @@ class EnvServer(Generic[EnvT]):
                     f"Lease {lease_id!r} is not active; call reset() first.",
                 )
         rec.last_heartbeat = time.monotonic()
-        if env_index is not None:
-            if env_index not in rec.env_indices:
-                raise RPCError(
-                    409,
-                    f"Lease {lease_id!r} does not own environment index {env_index}.",
-                )
-            return rec, [self._envs[env_index]]
-        return rec, [self._envs[idx] for idx in rec.env_indices]
-
-    def _resolve_owned_envs_locked(
-        self, lease_id: str, env_index: int | None
-    ) -> list[_HostedEnv]:
-        _, entries = self._resolve_owned_lease_locked(lease_id, env_index)
-        return entries
-
-    def _resolve_and_begin_inflight_locked(
-        self, lease_id: str, env_index: int | None
-    ) -> tuple[_LeaseRecord, list[_HostedEnv]]:
-        """Validate lease ownership and mark all resolved entries in-flight atomically."""
-        rec, entries = self._resolve_owned_lease_locked(lease_id, env_index)
-        for entry in entries:
-            entry.begin_inflight()
-        return rec, entries
-
-    def _resolve_single_env_locked(
-        self,
-        lease_id: str,
-        env_index: int | None,
-        *,
-        operation: str,
-    ) -> tuple[_LeaseRecord, _HostedEnv]:
-        """Validate lease ownership for a single-slot route and mark the slot in-flight."""
-        rec, entries = self._resolve_owned_lease_locked(lease_id, env_index)
-        if len(entries) != 1:
+        if env_index is not None and env_index != rec.env_index:
             raise RPCError(
-                400,
-                f"{operation} targets a single environment instance; lease {lease_id!r} "
-                f"owns {len(entries)} instances, so pass an explicit env_index.",
+                409,
+                f"Lease {lease_id!r} does not own environment index {env_index}.",
             )
-        entry = entries[0]
+        return rec, self._envs[rec.env_index]
+
+    def _resolve_env_locked(
+        self, lease_id: str, env_index: int | None
+    ) -> tuple[_LeaseRecord, _HostedEnv]:
+        """Validate lease ownership and mark the hosted env in-flight atomically."""
+        rec, entry = self._resolve_owned_env_locked(lease_id, env_index)
         entry.begin_inflight()
         return rec, entry
 
@@ -1646,19 +1724,39 @@ class EnvServer(Generic[EnvT]):
                 options=options,
                 env_ids=env_ids,
                 extra_kwargs=extra_kwargs,
+                layers=entry.env_layers,
             )
-            if inspect.iscoroutinefunction(reset_fn):
-                if is_start is not None:
-                    entry.env.is_start = bool(is_start)
-                res = await self._await_or_interrupt(reset_fn(**call_kw))
-            else:
+            proc_env = (
+                _EnvInspector.find_process_env(entry.env, layers=entry.env_layers)
+                if is_start is not None
+                else None
+            )
 
-                def _do_reset() -> Any:
-                    if is_start is not None:
-                        entry.env.is_start = bool(is_start)
-                    return reset_fn(**call_kw)
+            def _apply_is_start() -> None:
+                if is_start is None:
+                    return
+                if proc_env is not None:
+                    proc_env.set_pending_is_start(bool(is_start))
+                else:
+                    chain = list(
+                        _EnvInspector.walk_chain(entry.env, layers=entry.env_layers)
+                    )
+                    chain[-1].is_start = bool(is_start)
 
-                res = await entry.run_sync(_do_reset)
+            try:
+                if inspect.iscoroutinefunction(reset_fn):
+                    _apply_is_start()
+                    res = await self._await_or_interrupt(reset_fn(**call_kw))
+                else:
+
+                    def _do_reset() -> Any:
+                        _apply_is_start()
+                        return reset_fn(**call_kw)
+
+                    res = await entry.run_sync(_do_reset)
+            finally:
+                if proc_env is not None:
+                    proc_env.set_pending_is_start(None)
             entry.step_count = 0
             entry.last_options = dict(options) if isinstance(options, Mapping) else None
             if isinstance(res, tuple) and len(res) == 2:
@@ -1683,10 +1781,12 @@ class EnvServer(Generic[EnvT]):
         entry.step_count += 1
         return res
 
-    def _effective_env_cfg(self, env_obj: Any) -> Any:
+    def _effective_env_cfg(
+        self, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> Any:
         if self._env_cfg is not None:
             return self._env_cfg
-        for target in _EnvInspector.walk_chain(env_obj):
+        for target in _EnvInspector.walk_chain(env_obj, layers=layers):
             found, cfg_val = _EnvInspector._own_attr(target, "cfg")
             if found and cfg_val is not None:
                 return cfg_val
@@ -1708,14 +1808,17 @@ class EnvServer(Generic[EnvT]):
             raw_context
             if isinstance(raw_context, ActionContext)
             else ActionContext.from_dict(
-                raw_context, env_cfg=self._effective_env_cfg(entry.env)
+                raw_context,
+                env_cfg=self._effective_env_cfg(entry.env, layers=entry.env_layers),
             )
         )
         if ctx.env_cfg is None:
-            effective_cfg = self._effective_env_cfg(entry.env)
+            effective_cfg = self._effective_env_cfg(entry.env, layers=entry.env_layers)
             if effective_cfg is not None:
                 ctx = replace(ctx, env_cfg=effective_cfg)
-        prepare_fn = _EnvInspector.resolve_method(entry.env, "prepare_actions")
+        prepare_fn = _EnvInspector.resolve_method(
+            entry.env, "prepare_actions", layers=entry.env_layers
+        )
         if callable(prepare_fn):
             if inspect.iscoroutinefunction(prepare_fn):
                 return await self._await_or_interrupt(prepare_fn(raw_actions, ctx))
@@ -1724,13 +1827,6 @@ class EnvServer(Generic[EnvT]):
                 return await self._await_or_interrupt(result)
             return result
         return ActionContext.to_numpy(raw_actions)
-
-    @property
-    def _effective_phase(self) -> str:
-        if not self._envs:
-            return self._phase.value
-        phases = {e.phase.value for e in self._envs}
-        return next(iter(phases)) if len(phases) == 1 else "mixed"
 
     async def _handle_health(self) -> dict[str, Any]:
         return {
@@ -1742,31 +1838,19 @@ class EnvServer(Generic[EnvT]):
             "capacity": self._capacity,
             "active_envs": sum(1 for e in self._envs if e.is_active),
             "warm_count": len(self._warm_sandboxes),
+            "paused_envs": sum(1 for e in self._envs if e.paused),
             "envs": self.env_descriptors(),
             "methods": sorted(self._allowed_methods),
             "wrappers": list(self.wrappers),
             "meta": dict(self._meta),
-            "phase": self._effective_phase,
             "lease_ttl_s": self._lease_ttl_s,
-        }
-
-    async def _handle_state(self) -> dict[str, Any]:
-        active = next(
-            (e for e in self._envs if e.is_active),
-            self._envs[0] if self._envs else None,
-        )
-        return {
-            "episode_id": (active.owner_lease_id or "") if active else "",
-            "env_name": self._manifest.name,
-            "step_count": active.step_count if active else 0,
-            "active_envs": sum(1 for e in self._envs if e.is_active),
         }
 
     async def _handle_reset(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        # OpenEnv JSON clients omit lease_id; bind them to the default OpenEnv lease.
-        is_openenv = "lease_id" not in body
-        lease_id = str(body.get("lease_id") or self._OPENENV_DEFAULT_LEASE)
+        lease_id = str(body.get("lease_id") or "")
+        if not lease_id:
+            raise RPCError(400, "Missing 'lease_id' in /reset request.")
         env_index = body.get("env_index")
         if env_index is not None:
             env_index = int(env_index)
@@ -1774,19 +1858,6 @@ class EnvServer(Generic[EnvT]):
                 raise RPCError(
                     400,
                     f"env_index {env_index} out of range [0, {len(self._envs)}).",
-                )
-        batch_size = body.get("batch_size")
-        if batch_size is not None:
-            batch_size = int(batch_size)
-            if batch_size <= 0 or batch_size > len(self._envs):
-                raise RPCError(
-                    400,
-                    f"Requested batch_size={batch_size} exceeds server capacity {len(self._envs)}.",
-                )
-            if env_index is not None and batch_size != 1:
-                raise RPCError(
-                    400,
-                    "Cannot combine explicit env_index with batch_size > 1.",
                 )
         group_id = body.get("group_id")
         seed = body.get("seed")
@@ -1797,239 +1868,175 @@ class EnvServer(Generic[EnvT]):
         task_dict = dict(options) if isinstance(options, Mapping) else None
 
         assert self._lease_lock is not None
-        newly_claimed: list[int] = []
         created_lease = False
-        while True:
-            resize_work: list[_EnvTeardown] = []
-            async with self._lease_lock:
-                existing = self._leases.get(lease_id)
-                if existing is not None:
-                    if env_index is not None and existing.env_indices != [env_index]:
+        async with self._lease_lock:
+            existing = self._leases.get(lease_id)
+            if existing is not None:
+                if env_index is not None and existing.env_index != env_index:
+                    raise RPCError(
+                        409,
+                        f"Lease {lease_id!r} already owns environment "
+                        f"{existing.env_index}, cannot switch to {env_index}.",
+                    )
+                existing.last_heartbeat = time.monotonic()
+                if group_id is not None:
+                    existing.group_id = str(group_id)
+            else:
+                if env_index is not None:
+                    candidate = self._envs[env_index]
+                    if not candidate.is_free and candidate.owner_lease_id != lease_id:
                         raise RPCError(
                             409,
-                            f"Lease {lease_id!r} already owns environments "
-                            f"{existing.env_indices}, cannot switch to {env_index}.",
+                            f"Environment index {env_index} is already leased by another client.",
                         )
-                    if (
-                        batch_size is not None
-                        and len(existing.env_indices) != batch_size
-                    ):
-                        free_ids_now = [e.env_index for e in self._envs if e.is_free]
-                        if len(free_ids_now) + len(existing.env_indices) < batch_size:
-                            raise RPCError(
-                                409,
-                                f"Cannot resize lease to {batch_size} env(s): only "
-                                f"{len(free_ids_now) + len(existing.env_indices)} of "
-                                f"{len(self._envs)} would be available.",
-                            )
-                        _, resize_work = self._detach_lease_locked(lease_id)
-                        existing = None
-                if not resize_work:
-                    if existing is None:
-                        if env_index is not None:
-                            target_entry = self._envs[env_index]
-                            if (
-                                not target_entry.is_free
-                                and target_entry.owner_lease_id != lease_id
-                            ):
-                                raise RPCError(
-                                    409,
-                                    f"Environment index {env_index} is already leased by another client.",
-                                )
-                            chosen_ids = [env_index]
-                        else:
-                            needed = batch_size if batch_size is not None else 1
-                            free_ids = [e.env_index for e in self._envs if e.is_free]
-                            if len(free_ids) < needed:
-                                raise RPCError(
-                                    409,
-                                    f"Requested {needed} env(s) but only {len(free_ids)} of "
-                                    f"{len(self._envs)} are free.",
-                                )
-                            chosen_ids = free_ids[:needed]
-
-                        for idx in chosen_ids:
-                            self._envs[idx].owner_lease_id = lease_id
-                        newly_claimed = list(chosen_ids)
-                        created_lease = True
-                        self._lease_gen += 1
-                        existing = _LeaseRecord(
-                            lease_id=lease_id,
-                            env_indices=chosen_ids,
-                            generation=self._lease_gen,
-                            group_id=str(group_id) if group_id is not None else None,
-                            is_batch=(batch_size is not None),
+                    chosen_idx = env_index
+                else:
+                    free_ids = [e.env_index for e in self._envs if e.is_free]
+                    if not free_ids:
+                        raise RPCError(
+                            409,
+                            f"Requested 1 env but 0 of {len(self._envs)} are free.",
                         )
-                        self._leases[lease_id] = existing
-                    else:
-                        existing.last_heartbeat = time.monotonic()
-                        if group_id is not None:
-                            existing.group_id = str(group_id)
-                        if batch_size is not None:
-                            existing.is_batch = True
-                        elif len(existing.env_indices) == 1:
-                            existing.is_batch = False
-                    lease_gen = existing.generation
-                    target_envs = [self._envs[idx] for idx in existing.env_indices]
-                    is_batch_lease = existing.is_batch
-                    for entry in target_envs:
-                        entry.begin_inflight()
-                    break
-            await self._finalize_detached_envs(resize_work)
+                    chosen_idx = free_ids[0]
 
-        inflight_entries = list(target_envs)
+                self._envs[chosen_idx].owner_lease_id = lease_id
+                created_lease = True
+                self._lease_gen += 1
+                existing = _LeaseRecord(
+                    lease_id=lease_id,
+                    env_index=chosen_idx,
+                    generation=self._lease_gen,
+                    group_id=str(group_id) if group_id is not None else None,
+                )
+                self._leases[lease_id] = existing
+            lease_gen = existing.generation
+            entry = self._envs[existing.env_index]
+            entry.begin_inflight()
+
+        inflight_active = True
 
         def _release_inflight() -> None:
-            while inflight_entries:
-                inflight_entries.pop().end_inflight()
+            nonlocal inflight_active
+            if inflight_active:
+                inflight_active = False
+                entry.end_inflight()
 
         try:
             # Serialize runtime preparation per env instance outside _lease_lock so
             # concurrent reset() calls on the same lease never double-instantiate or
             # leak an env/sandbox, and replace sandboxes when task options change.
             req_task = task_dict or {}
-            for entry in target_envs:
-                async with entry.init_lock:
+            async with entry.init_lock:
+                async with self._lease_lock:
+                    cur = self._leases.get(lease_id)
+                    if (
+                        cur is None
+                        or cur.generation != lease_gen
+                        or entry.owner_lease_id != lease_id
+                    ):
+                        raise RPCError(
+                            409,
+                            f"Lease {lease_id!r} was cancelled or expired during reset.",
+                        )
+                    existing_env = entry.env
+                    existing_env_layers = entry.env_layers
+                    existing_sb = entry.sandbox
+                    existing_sb_mode = entry.sandbox_mode
+                    existing_sb_caps = entry.sandbox_caps
+                    existing_sb_task = entry.sandbox_task
+
+                replace_sb = existing_sb is not None and (
+                    (
+                        self._sandbox_requires_task_start
+                        and (existing_sb_task or {}) != req_task
+                    )
+                    or (
+                        existing_sb_mode is SandboxMode.INJECT
+                        and not existing_sb.is_recyclable()
+                    )
+                )
+                prep = await self._prepare_env_runtime(
+                    entry,
+                    task=task_dict,
+                    existing_env=None if replace_sb else existing_env,
+                    existing_env_layers=() if replace_sb else existing_env_layers,
+                    existing_sandbox=None if replace_sb else existing_sb,
+                    existing_sandbox_mode=(
+                        SandboxMode.NONE if replace_sb else existing_sb_mode
+                    ),
+                    existing_sandbox_caps=(None if replace_sb else existing_sb_caps),
+                )
+                if prep.created_env or prep.created_sandbox:
+                    displaced_env: Any | None = None
+                    displaced_layers: tuple[Any, ...] = ()
+                    displaced_sb: Sandbox | None = None
                     async with self._lease_lock:
                         cur = self._leases.get(lease_id)
+                        still_valid = (
+                            cur is not None
+                            and cur.generation == lease_gen
+                            and entry.owner_lease_id == lease_id
+                        )
+                        if still_valid:
+                            (
+                                displaced_env,
+                                displaced_layers,
+                                displaced_sb,
+                            ) = self._commit_env_runtime_locked(
+                                entry,
+                                env_obj=prep.env,
+                                env_layers=prep.env_layers,
+                                set_env=prep.created_env and prep.env is not None,
+                                sandbox=prep.sandbox,
+                                sandbox_mode=prep.sandbox_mode,
+                                sandbox_caps=prep.sandbox_caps,
+                                set_sandbox=(
+                                    prep.created_sandbox and prep.sandbox is not None
+                                ),
+                                sandbox_task=task_dict,
+                            )
+                    if displaced_env is not None or displaced_sb is not None:
+                        await self._close_uncommitted_runtime(
+                            entry,
+                            env_obj=displaced_env,
+                            env_layers=displaced_layers,
+                            sandbox=displaced_sb,
+                        )
                         if (
-                            cur is None
-                            or cur.generation != lease_gen
-                            or entry.owner_lease_id != lease_id
+                            displaced_sb is not None
+                            and not self._closed
+                            and self._warm_size > 0
                         ):
-                            raise RPCError(
-                                409,
-                                f"Lease {lease_id!r} was cancelled or expired during reset.",
-                            )
-                        existing_env = entry.env
-                        existing_sb = entry.sandbox
-                        existing_sb_mode = entry.sandbox_mode
-                        existing_sb_caps = entry.sandbox_caps
-                        existing_sb_task = entry.sandbox_task
-
-                    replace_sb = existing_sb is not None and (
-                        (
-                            self._sandbox_requires_task_start
-                            and (existing_sb_task or {}) != req_task
+                            self._schedule_warm_refill()
+                    if not still_valid:
+                        await self._close_uncommitted_runtime(
+                            entry,
+                            env_obj=prep.env if prep.created_env else None,
+                            env_layers=prep.env_layers if prep.created_env else (),
+                            sandbox=prep.sandbox if prep.created_sandbox else None,
                         )
-                        or (
-                            existing_sb_mode is SandboxMode.INJECT
-                            and not existing_sb.is_recyclable()
+                        raise RPCError(
+                            409,
+                            f"Lease {lease_id!r} was cancelled or expired during reset.",
                         )
-                    )
-                    (
-                        env_obj,
-                        sb_obj,
-                        sb_mode,
-                        sb_caps,
-                        created_env,
-                        created_sb,
-                    ) = await self._prepare_env_runtime(
-                        entry,
-                        task=task_dict,
-                        existing_env=None if replace_sb else existing_env,
-                        existing_sandbox=None if replace_sb else existing_sb,
-                        existing_sandbox_mode=(
-                            SandboxMode.NONE if replace_sb else existing_sb_mode
-                        ),
-                        existing_sandbox_caps=(
-                            None if replace_sb else existing_sb_caps
-                        ),
-                    )
-                    if created_env or created_sb:
-                        displaced_env: Any | None = None
-                        displaced_sb: Sandbox | None = None
-                        async with self._lease_lock:
-                            cur = self._leases.get(lease_id)
-                            still_valid = (
-                                cur is not None
-                                and cur.generation == lease_gen
-                                and entry.owner_lease_id == lease_id
-                            )
-                            if still_valid:
-                                displaced_env, displaced_sb = (
-                                    self._commit_env_runtime_locked(
-                                        entry,
-                                        env_obj=env_obj,
-                                        set_env=created_env and env_obj is not None,
-                                        sandbox=sb_obj,
-                                        sandbox_mode=sb_mode,
-                                        sandbox_caps=sb_caps,
-                                        set_sandbox=created_sb and sb_obj is not None,
-                                        sandbox_task=task_dict,
-                                    )
-                                )
-                        if displaced_env is not None or displaced_sb is not None:
-                            await self._close_uncommitted_runtime(
-                                entry,
-                                env_obj=displaced_env,
-                                sandbox=displaced_sb,
-                            )
-                            if (
-                                displaced_sb is not None
-                                and not self._closed
-                                and self._warm_size > 0
-                            ):
-                                self._schedule_warm_refill()
-                        if not still_valid:
-                            await self._close_uncommitted_runtime(
-                                entry,
-                                env_obj=env_obj if created_env else None,
-                                sandbox=sb_obj if created_sb else None,
-                            )
-                            raise RPCError(
-                                409,
-                                f"Lease {lease_id!r} was cancelled or expired during reset.",
-                            )
 
-            if is_batch_lease or len(target_envs) > 1:
-                reset_tasks = [
-                    asyncio.create_task(
-                        self._call_env_reset(
-                            e,
-                            seed=(seed + idx if isinstance(seed, int) else seed),
-                            options=options,
-                            env_ids=env_ids,
-                            is_start=is_start,
-                            extra_kwargs=extra_kwargs,
-                        )
-                    )
-                    for idx, e in enumerate(target_envs)
-                ]
-                try:
-                    results = await asyncio.gather(*reset_tasks)
-                except BaseException:
-                    for task in reset_tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*reset_tasks, return_exceptions=True)
-                    raise
-                obs = [r[0] for r in results]
-                info = [r[1] for r in results]
-                endpoints: dict[str, str] = {}
-            else:
-                obs, info = await self._call_env_reset(
-                    target_envs[0],
-                    seed=seed,
-                    options=options,
-                    env_ids=env_ids,
-                    is_start=is_start,
-                    extra_kwargs=extra_kwargs,
-                )
-                endpoints = (
-                    dict(target_envs[0].sandbox.endpoints)
-                    if target_envs[0].sandbox is not None
-                    else {}
-                )
+            obs, info = await self._call_env_reset(
+                entry,
+                seed=seed,
+                options=options,
+                env_ids=env_ids,
+                is_start=is_start,
+                extra_kwargs=extra_kwargs,
+            )
 
-            # Re-verify lease ownership while still holding inflight references so
+            # Re-verify lease ownership while still holding the inflight reference so
             # any concurrent revocation teardown waits until this reset unwinds.
             async with self._lease_lock:
                 current = self._leases.get(lease_id)
                 if (
                     current is None
                     or current.generation != lease_gen
-                    or any(e.owner_lease_id != lease_id for e in target_envs)
+                    or entry.owner_lease_id != lease_id
                 ):
                     raise RPCError(
                         409,
@@ -2037,9 +2044,9 @@ class EnvServer(Generic[EnvT]):
                     )
                 current.last_heartbeat = time.monotonic()
         except BaseException:
-            # Release inflight counts before rollback teardown awaits wait_inflight_idle().
+            # Release inflight count before rollback teardown awaits wait_inflight_idle().
             _release_inflight()
-            if created_lease and newly_claimed:
+            if created_lease:
                 rb_work: list[_EnvTeardown] = []
                 async with self._lease_lock:
                     cur = self._leases.get(lease_id)
@@ -2053,91 +2060,41 @@ class EnvServer(Generic[EnvT]):
 
         reply_meta = {
             **self._meta,
-            "num_envs": sum(e.num_envs for e in target_envs),
+            "num_envs": entry.num_envs,
         }
-        reply: dict[str, Any] = {
+        return {
             "obs": obs,
             "info": info,
             "lease_id": lease_id,
-            "env_index": target_envs[0].env_index,
-            "env_indices": [e.env_index for e in target_envs],
-            "endpoints": endpoints,
+            "env_index": entry.env_index,
             "methods": sorted(self._allowed_methods),
             "meta": reply_meta,
         }
-        if is_openenv:
-            reply["observation"] = obs
-        return reply
 
     async def _handle_step(self, payload: Any) -> dict[str, Any]:
-        body = dict(payload) if isinstance(payload, Mapping) else {"action": payload}
-        is_openenv = "lease_id" not in body
-        lease_id = str(body.get("lease_id") or self._OPENENV_DEFAULT_LEASE)
+        body = dict(payload) if isinstance(payload, Mapping) else {}
+        lease_id = str(body.get("lease_id") or "")
         env_index = body.get("env_index")
         if env_index is not None:
             env_index = int(env_index)
-        action = body["action"] if "action" in body else body
+        if "action" not in body:
+            raise RPCError(400, "Missing 'action' in /step request.")
+        action = body["action"]
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            rec, entries = self._resolve_and_begin_inflight_locked(lease_id, env_index)
-            is_batch = rec.is_batch or len(entries) > 1
+            _, entry = self._resolve_env_locked(lease_id, env_index)
 
         try:
-            if not is_batch:
-                result = await self._call_env_step(entries[0], action)
-            else:
-                if (
-                    not isinstance(action, Sequence)
-                    or isinstance(action, (str, bytes, bytearray))
-                    or len(action) != len(entries)
-                ):
-                    raise RPCError(
-                        400,
-                        f"Expected sequence of {len(entries)} actions for batched lease, "
-                        f"got {type(action).__name__}.",
-                    )
-                step_tasks = [
-                    asyncio.create_task(self._call_env_step(e, act))
-                    for e, act in zip(entries, action)
-                ]
-                try:
-                    per_env = await asyncio.gather(*step_tasks)
-                except BaseException:
-                    for task in step_tasks:
-                        if not task.done():
-                            task.cancel()
-                    await asyncio.gather(*step_tasks, return_exceptions=True)
-                    raise
-                if all(isinstance(r, tuple) and len(r) == 5 for r in per_env):
-                    result = (
-                        [r[0] for r in per_env],
-                        [r[1] for r in per_env],
-                        [r[2] for r in per_env],
-                        [r[3] for r in per_env],
-                        [r[4] for r in per_env],
-                    )
-                else:
-                    result = list(per_env)
+            result = await self._call_env_step(entry, action)
         finally:
-            for entry in entries:
-                entry.end_inflight()
+            entry.end_inflight()
 
-        if is_openenv and isinstance(result, tuple) and len(result) == 5:
-            return {
-                "observation": result[0],
-                "reward": result[1],
-                "done": result[2],
-                "terminated": result[2],
-                "truncated": result[3],
-                "info": result[4],
-                "result": result,
-            }
         return {"result": result}
 
     async def _handle_prepare_actions(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        lease_id = str(body.get("lease_id") or self._OPENENV_DEFAULT_LEASE)
+        lease_id = str(body.get("lease_id") or "")
         env_index = body.get("env_index")
         if env_index is not None:
             env_index = int(env_index)
@@ -2148,9 +2105,7 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/prepare_actions"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             prepared = await self._prepare_entry_actions(
                 entry, raw_actions, raw_context
@@ -2161,7 +2116,7 @@ class EnvServer(Generic[EnvT]):
 
     async def _handle_chunk_step(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        lease_id = str(body.get("lease_id") or self._OPENENV_DEFAULT_LEASE)
+        lease_id = str(body.get("lease_id") or "")
         env_index = body.get("env_index")
         if env_index is not None:
             env_index = int(env_index)
@@ -2170,9 +2125,7 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/chunk_step"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             if entry.env is None:
                 raise RPCError(
@@ -2189,7 +2142,9 @@ class EnvServer(Generic[EnvT]):
                     actions = await self._prepare_entry_actions(
                         entry, actions, raw_context
                     )
-            chunk_fn = _EnvInspector.resolve_method(entry.env, "chunk_step")
+            chunk_fn = _EnvInspector.resolve_method(
+                entry.env, "chunk_step", layers=entry.env_layers
+            )
             if not callable(chunk_fn):
                 raise RPCError(
                     400,
@@ -2220,9 +2175,7 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/exec"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
@@ -2255,9 +2208,7 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/put_file"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
@@ -2283,9 +2234,7 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/get_file"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             exec_sb = entry.exec_sandbox
             if exec_sb is None:
@@ -2313,12 +2262,12 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/evaluate"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             eval_fn = (
-                _EnvInspector.resolve_method(entry.env, "evaluate")
+                _EnvInspector.resolve_method(
+                    entry.env, "evaluate", layers=entry.env_layers
+                )
                 if entry.env is not None
                 else None
             )
@@ -2363,18 +2312,12 @@ class EnvServer(Generic[EnvT]):
         assert self._lease_lock is not None
         branch_specs: list[tuple[str, int, _HostedEnv]] = []
         async with self._lease_lock:
-            parent_rec, parent_entries = self._resolve_owned_lease_locked(
+            parent_rec, parent_entry = self._resolve_owned_env_locked(
                 lease_id, env_index
             )
-            if len(parent_entries) != 1:
-                raise RPCError(
-                    400,
-                    f"/fork targets a single environment instance; lease {lease_id!r} "
-                    f"owns {len(parent_entries)} instances, so pass an explicit env_index.",
-                )
-            parent_entry = parent_entries[0]
             parent_gen = parent_rec.generation
             parent_env = parent_entry.env
+            parent_env_layers = parent_entry.env_layers
             parent_sb = parent_entry.sandbox
             parent_exec_sb = parent_entry.exec_sandbox
             parent_sb_caps = parent_entry.sandbox_caps
@@ -2387,12 +2330,19 @@ class EnvServer(Generic[EnvT]):
             has_state_api = False
             get_state_fn: Callable[..., Any] | None = None
             if parent_env is not None:
-                get_state_fn = _EnvInspector.resolve_method(parent_env, "get_state")
-                load_state_fn = _EnvInspector.resolve_method(parent_env, "load_state")
+                get_state_fn = _EnvInspector.resolve_method(
+                    parent_env, "get_state", layers=parent_env_layers
+                )
+                load_state_fn = _EnvInspector.resolve_method(
+                    parent_env, "load_state", layers=parent_env_layers
+                )
                 has_state_api = callable(get_state_fn) and callable(load_state_fn)
                 if (
                     parent_sb is not None
-                    or _EnvInspector.find_process_env(parent_env) is not None
+                    or _EnvInspector.find_process_env(
+                        parent_env, layers=parent_env_layers
+                    )
+                    is not None
                 ) and not has_state_api:
                     raise RPCError(
                         400,
@@ -2420,7 +2370,7 @@ class EnvServer(Generic[EnvT]):
                 b_entry.is_forked = True
                 self._leases[b_lease_id] = _LeaseRecord(
                     lease_id=b_lease_id,
-                    env_indices=[idx],
+                    env_index=idx,
                     generation=b_gen,
                     group_id=parent_rec.group_id,
                 )
@@ -2432,7 +2382,7 @@ class EnvServer(Generic[EnvT]):
             parent_state: Any = None
             if has_state_api and parent_env is not None:
                 parent_state = await self._invoke_env_hook(
-                    parent_entry, parent_env, "get_state"
+                    parent_entry, parent_env, "get_state", layers=parent_env_layers
                 )
 
             for b_lease_id, b_gen, b_entry in branch_specs:
@@ -2440,7 +2390,7 @@ class EnvServer(Generic[EnvT]):
                 b_sb_mode: SandboxMode = SandboxMode.NONE
                 b_sb_caps: SandboxCapabilities | None = None
                 b_env: Any | None = None
-                b_endpoints: dict[str, str] = {}
+                b_env_layers: tuple[Any, ...] = ()
                 try:
                     if parent_exec_sb is not None:
                         b_sb = await self._create_sandbox_instance(
@@ -2450,44 +2400,44 @@ class EnvServer(Generic[EnvT]):
                         )
                         b_sb_mode = SandboxMode.INJECT
                         b_sb_caps = parent_sb_caps
-                        b_endpoints = dict(b_sb.endpoints)
 
                     if parent_env is not None:
                         if has_state_api:
-                            (
-                                b_env,
-                                b_sb,
-                                b_sb_mode,
-                                b_sb_caps,
-                                _,
-                                _,
-                            ) = await self._prepare_env_runtime(
+                            b_prep = await self._prepare_env_runtime(
                                 b_entry,
                                 task=parent_options,
                                 existing_sandbox=b_sb,
                                 existing_sandbox_mode=b_sb_mode,
                                 existing_sandbox_caps=b_sb_caps,
                             )
-                            if b_sb is not None and not b_endpoints:
-                                b_endpoints = dict(b_sb.endpoints)
+                            b_env = b_prep.env
+                            b_env_layers = b_prep.env_layers
+                            b_sb = b_prep.sandbox
+                            b_sb_mode = b_prep.sandbox_mode
+                            b_sb_caps = b_prep.sandbox_caps
                             await self._invoke_env_hook(
                                 b_entry,
                                 b_env,
                                 "load_state",
                                 copy.deepcopy(parent_state),
+                                layers=b_env_layers,
                             )
                         else:
-                            b_env = await parent_entry.run_sync(
-                                copy.deepcopy, parent_env
+                            b_env, b_env_layers = await parent_entry.run_sync(
+                                copy.deepcopy, (parent_env, parent_env_layers)
                             )
                 except BaseException:
                     await self._close_uncommitted_runtime(
-                        b_entry, env_obj=b_env, sandbox=b_sb
+                        b_entry,
+                        env_obj=b_env,
+                        env_layers=b_env_layers,
+                        sandbox=b_sb,
                     )
                     raise
 
                 # Atomically verify both branch and parent leases before committing.
                 displaced_env: Any | None = None
+                displaced_layers: tuple[Any, ...] = ()
                 displaced_sb: Sandbox | None = None
                 async with self._lease_lock:
                     cur_branch = self._leases.get(b_lease_id)
@@ -2500,9 +2450,14 @@ class EnvServer(Generic[EnvT]):
                         and cur_parent.generation == parent_gen
                     )
                     if still_valid:
-                        displaced_env, displaced_sb = self._commit_env_runtime_locked(
+                        (
+                            displaced_env,
+                            displaced_layers,
+                            displaced_sb,
+                        ) = self._commit_env_runtime_locked(
                             b_entry,
                             env_obj=b_env,
+                            env_layers=b_env_layers,
                             set_env=True,
                             sandbox=b_sb,
                             sandbox_mode=b_sb_mode,
@@ -2517,11 +2472,17 @@ class EnvServer(Generic[EnvT]):
                         )
                 if displaced_env is not None or displaced_sb is not None:
                     await self._close_uncommitted_runtime(
-                        b_entry, env_obj=displaced_env, sandbox=displaced_sb
+                        b_entry,
+                        env_obj=displaced_env,
+                        env_layers=displaced_layers,
+                        sandbox=displaced_sb,
                     )
                 if not still_valid:
                     await self._close_uncommitted_runtime(
-                        b_entry, env_obj=b_env, sandbox=b_sb
+                        b_entry,
+                        env_obj=b_env,
+                        env_layers=b_env_layers,
+                        sandbox=b_sb,
                     )
                     raise RPCError(
                         409,
@@ -2534,7 +2495,6 @@ class EnvServer(Generic[EnvT]):
                         "lease_id": b_lease_id,
                         "env_index": b_entry.env_index,
                         "num_envs": b_entry.num_envs,
-                        "endpoints": b_endpoints,
                     }
                 )
         except BaseException:
@@ -2580,16 +2540,16 @@ class EnvServer(Generic[EnvT]):
 
         assert self._lease_lock is not None
         async with self._lease_lock:
-            _, entry = self._resolve_single_env_locked(
-                lease_id, env_index, operation="/rpc"
-            )
+            _, entry = self._resolve_env_locked(lease_id, env_index)
         try:
             if entry.env is None:
                 raise RPCError(
                     400,
                     f"Environment index {entry.env_index} has no Python env instance.",
                 )
-            fn = _EnvInspector.resolve_method(entry.env, method_name)
+            fn = _EnvInspector.resolve_method(
+                entry.env, method_name, layers=entry.env_layers
+            )
             if not callable(fn):
                 raise RPCError(
                     404,
@@ -2601,6 +2561,10 @@ class EnvServer(Generic[EnvT]):
                 result = await entry.run_sync(fn, *args, **kwargs)
                 if inspect.isawaitable(result):
                     result = await self._await_or_interrupt(result)
+            if method_name == "offload":
+                entry.paused = True
+            elif method_name == "onload":
+                entry.paused = False
             return {"result": result}
         finally:
             entry.end_inflight()
@@ -2632,7 +2596,7 @@ class EnvServer(Generic[EnvT]):
         rec = self._leases.get(lease_id)
         if rec is None:
             return []
-        return [self._envs[idx] for idx in rec.env_indices]
+        return [self._envs[rec.env_index]]
 
     async def _handle_stop(self, payload: Any) -> dict[str, Any]:
         """Invoke cooperative ``request_stop()`` out-of-band outside the env executor."""
@@ -2645,12 +2609,16 @@ class EnvServer(Generic[EnvT]):
                 lease_id, env_index, allow_releasing=True
             )
             env_snapshots = [
-                entry.env for entry in target_envs if entry.env is not None
+                (entry.env, entry.env_layers)
+                for entry in target_envs
+                if entry.env is not None
             ]
 
         stopped = 0
-        for env_obj in env_snapshots:
-            stop_fn = _EnvInspector.resolve_method(env_obj, "request_stop")
+        for env_obj, env_layers in env_snapshots:
+            stop_fn = _EnvInspector.resolve_method(
+                env_obj, "request_stop", layers=env_layers
+            )
             if callable(stop_fn):
                 if inspect.iscoroutinefunction(stop_fn):
                     await stop_fn()
@@ -2670,13 +2638,8 @@ class EnvServer(Generic[EnvT]):
         async with self._lease_lock:
             target_envs = self._select_controlled_envs_locked(lease_id, env_index)
             rec = self._leases.get(lease_id)
-            if rec is not None:
-                closed_ids = {e.env_index for e in target_envs}
-                remaining = [idx for idx in rec.env_indices if idx not in closed_ids]
-                if remaining:
-                    rec.env_indices = remaining
-                else:
-                    self._leases.pop(lease_id, None)
+            if rec is not None and rec.env_index in {e.env_index for e in target_envs}:
+                self._leases.pop(lease_id, None)
             detached: list[_EnvTeardown] = []
             for entry in target_envs:
                 td = self._detach_env_locked(
@@ -2717,69 +2680,75 @@ class EnvServer(Generic[EnvT]):
             rec.last_heartbeat = time.monotonic()
         return {"ok": True}
 
-    async def _handle_phase(self, payload: Any) -> dict[str, Any]:
+    async def _set_paused(self, payload: Any, *, paused: bool) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
-        try:
-            phase = EnvPhase(str(body.get("phase") or ""))
-        except ValueError as exc:
-            raise RPCError(
-                400,
-                f"Unsupported phase {body.get('phase')!r}; expected one of "
-                f"{[p.value for p in EnvPhase]}.",
-            ) from exc
         env_index = body.get("env_index")
         lease_id = str(body.get("lease_id") or "")
         assert self._lease_lock is not None
         async with self._lease_lock:
             if env_index is not None or lease_id:
-                target_envs = self._select_controlled_envs_locked(lease_id, env_index)
+                candidates = self._select_controlled_envs_locked(lease_id, env_index)
             else:
-                target_envs = [e for e in self._envs if not e.releasing]
-                if not target_envs:
-                    self._phase = phase
+                candidates = [e for e in self._envs if not e.releasing]
+            target_envs = [
+                e
+                for e in candidates
+                if e.env is not None
+                or e.sandbox is not None
+                or (not paused and e.paused)
+            ]
             for entry in target_envs:
                 entry.begin_inflight()
             snapshots = [
-                (e, e.env, e.sandbox, e.sandbox_mode, e.sandbox_caps)
+                (e, e.env, e.env_layers, e.sandbox, e.sandbox_mode, e.sandbox_caps)
                 for e in target_envs
             ]
-        offloading = phase in (EnvPhase.ACTOR_UPDATE, EnvPhase.IDLE)
         succeeded: list[_HostedEnv] = []
         try:
-            for entry, env_obj, sb, sb_mode, sb_caps in snapshots:
+            for entry, env_obj, env_layers, sb, sb_mode, sb_caps in snapshots:
                 if sb is not None and sb_mode is SandboxMode.HOST:
                     if sb_caps is not None and sb_caps.supports_pause:
-                        if offloading:
+                        if paused:
                             await sb.pause()
                         else:
                             await sb.resume()
                     elif env_obj is not None:
                         await self._invoke_env_hook(
-                            entry, env_obj, "offload" if offloading else "onload"
+                            entry,
+                            env_obj,
+                            "offload" if paused else "onload",
+                            layers=env_layers,
                         )
                 else:
                     if env_obj is not None:
                         await self._invoke_env_hook(
-                            entry, env_obj, "offload" if offloading else "onload"
+                            entry,
+                            env_obj,
+                            "offload" if paused else "onload",
+                            layers=env_layers,
                         )
                     if (
                         sb is not None
                         and sb_caps is not None
                         and sb_caps.supports_pause
                     ):
-                        if offloading:
+                        if paused:
                             await sb.pause()
                         else:
                             await sb.resume()
                 succeeded.append(entry)
         finally:
             for entry in succeeded:
-                entry.phase = phase
-            if self._envs and all(e.phase == phase for e in self._envs):
-                self._phase = phase
+                entry.paused = paused
             for entry in target_envs:
                 entry.end_inflight()
-        return {"phase": phase.value}
+        return {"paused": paused, "count": len(succeeded)}
+
+    async def _handle_pause(self, payload: Any) -> dict[str, Any]:
+        return await self._set_paused(payload, paused=True)
+
+    async def _handle_resume(self, payload: Any) -> dict[str, Any]:
+        return await self._set_paused(payload, paused=False)
 
     async def _handle_prefetch(self, payload: Any) -> dict[str, Any]:
         body = dict(payload) if isinstance(payload, Mapping) else {}
@@ -2809,7 +2778,6 @@ class EnvServer(Generic[EnvT]):
 
     def _register_routes(self, http: HTTPServer) -> None:
         http.get("/health", self._handle_health)
-        http.get("/state", self._handle_state)
         http.post("/reset", self._handle_reset)
         http.post("/step", self._handle_step)
         http.post("/prepare_actions", self._handle_prepare_actions)
@@ -2824,7 +2792,8 @@ class EnvServer(Generic[EnvT]):
         http.post("/close_env", self._handle_close_env)
         http.post("/release", self._handle_release)
         http.post("/heartbeat", self._handle_heartbeat)
-        http.post("/phase", self._handle_phase)
+        http.post("/pause", self._handle_pause)
+        http.post("/resume", self._handle_resume)
         http.post("/prefetch", self._handle_prefetch)
         http.post("/cancel_group", self._handle_cancel_group)
 
@@ -2939,7 +2908,6 @@ class EnvServer(Generic[EnvT]):
             host=self._host,
             port=self._port,
             compression=self._compression,
-            default_phase=self._phase.value,
         )
         self._cluster_envs = manager.envs
         self._allowed_methods = set(manager.methods)
@@ -2986,10 +2954,17 @@ class EnvServer(Generic[EnvT]):
         else:
             factory = self._resolve_factory()
             effective_sb, sb_mode, _ = self._resolve_sandbox_mode(factory)
-            if isinstance(factory, type):
+            target_cls = _EnvInspector.unwrap_factory(factory)
+            if isinstance(target_cls, type):
                 self._allowed_methods.update(
-                    _EnvInspector.collect_class_methods(factory)
+                    _EnvInspector.collect_class_methods(target_cls)
                 )
+            for spec in self._wrappers:
+                wrapper_cls = spec.resolve_wrapper_class()
+                if wrapper_cls is not None:
+                    self._allowed_methods.update(
+                        _EnvInspector.collect_class_methods(wrapper_cls)
+                    )
             if (
                 sb_mode is SandboxMode.HOST
                 and isinstance(effective_sb, ProcessSandbox)

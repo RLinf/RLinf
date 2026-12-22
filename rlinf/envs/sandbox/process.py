@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, ClassVar, TypeVar
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from ..process.config import OffloadMode, ProcessConfig, StartMethod
 from .base import IsolationLevel, LeaseSpec, Sandbox, SandboxCapabilities
 from .registry import SandboxRegistry
@@ -112,14 +112,15 @@ class ProcessSandbox(Sandbox):
         offload: OffloadMode | str = OffloadMode.PROCESS_RESPAWN,
         *,
         rpc_timeout_s: float | None = None,
-        daemon: bool = False,
+        daemon: bool | None = None,
     ) -> ProcessSandbox:
         """Return an unstarted copy with ``offload`` enabled for respawn GPU release."""
         cfg = self.to_config()
         cfg["offload"] = OffloadMode.parse(offload).value
         if rpc_timeout_s is not None:
             cfg["rpc_timeout_s"] = rpc_timeout_s
-        cfg["daemon"] = daemon
+        if daemon is not None:
+            cfg["daemon"] = daemon
         return type(self).from_config(cfg)
 
     def to_config(self) -> dict[str, Any]:
@@ -147,11 +148,7 @@ class ProcessSandbox(Sandbox):
     def probe(cls) -> SandboxCapabilities:
         return SandboxCapabilities(
             isolation=IsolationLevel.OS,
-            supports_snapshot=False,
-            supports_fork=False,
             supports_pause=True,
-            supports_gpu=True,
-            supports_vectorized=True,
             supports_env_host=True,
             supports_exec=False,
             available=True,

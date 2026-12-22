@@ -29,6 +29,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -40,19 +41,20 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..manifest import EnvManifest
 from ..registry import EnvRegistry
 from ..sandbox import (
     ArtifactRef,
     LeaseSpec,
-    LocalSandbox,
+    LocalWorkspaceSandbox,
     Sandbox,
     SandboxCapabilities,
     SandboxRegistry,
 )
-from .manifest import EnvManifest
 
 logger = logging.getLogger(__name__)
 _UNSET: Any = object()
+_PEP508_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 @dataclass(frozen=True)
@@ -100,7 +102,7 @@ class VerifyReport:
     """Quick verification result produced in Stage 4 (Verify)."""
 
     name: str
-    sandbox: str
+    sandbox: str | None
     passed: bool
     detail: str
     duration_s: float = 0.0
@@ -286,19 +288,11 @@ class EnvInstaller:
             ]
             if plan.use_mirror:
                 pip_cmd.extend(["--default-index", self.CN_PYPI_MIRROR])
-            declared_pkgs = {
-                dep.split("==", 1)[0]
-                .split(">=", 1)[0]
-                .split("<=", 1)[0]
-                .split("~=", 1)[0]
-                .split("!=", 1)[0]
-                .split("<", 1)[0]
-                .split(">", 1)[0]
-                .split("[", 1)[0]
-                .strip()
-                .lower()
-                for dep in plan.manifest.deps
-            }
+            declared_pkgs: set[str] = set()
+            for dep in plan.manifest.deps:
+                match = _PEP508_NAME_RE.match(dep.strip())
+                if match is not None:
+                    declared_pkgs.add(re.sub(r"[-_.]+", "-", match.group(0)).lower())
             runtime_deps = [
                 pkg for pkg in self.SERVER_RUNTIME_DEPS if pkg not in declared_pkgs
             ]
@@ -425,16 +419,6 @@ class EnvInstaller:
             self.install, plan, dry_run=dry_run, verify=verify
         )
 
-    def execute(
-        self,
-        plan: EnvInstallPlan,
-        *,
-        dry_run: bool = False,
-    ) -> InstalledEnvRecord:
-        """Stage 3 (Execute): install isolated env slot and update ``registry.json``."""
-        record, _ = self.install(plan, dry_run=dry_run, verify=False)
-        return record
-
     def remove(self, name: str) -> bool:
         """Remove an installed environment slot and its ``registry.json`` entry."""
         EnvManifest.validate_safe_name(name, field_name="name")
@@ -509,7 +493,7 @@ class EnvInstaller:
                 detail = "python environment ready"
             return VerifyReport(
                 name=name,
-                sandbox=inst.name if inst is not None else "none",
+                sandbox=inst.name if inst is not None else None,
                 passed=passed,
                 detail=detail,
                 duration_s=time.monotonic() - start,
@@ -546,7 +530,8 @@ class EnvInstaller:
                 )
                 python_cmd = (
                     str(py_candidate)
-                    if isinstance(inst, LocalSandbox) and py_candidate.is_file()
+                    if isinstance(inst, LocalWorkspaceSandbox)
+                    and py_candidate.is_file()
                     else "python3"
                 )
                 res = await inst.exec(

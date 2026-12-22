@@ -30,21 +30,11 @@ if TYPE_CHECKING:
         ActionContext,
         Env,
         EnvConfigPolicy,
-        EnvPhase,
         EvalResult,
         ShardConfig,
     )
-    from .install import (
-        EnvInstaller,
-        EnvInstallPlan,
-        EnvManifest,
-        EnvRegistryStore,
-        HostFacts,
-        InstalledEnvRecord,
-        LazyEnvLoader,
-        ResourceSpec,
-        VerifyReport,
-    )
+    from .install import EnvInstaller
+    from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
     from .process import (
         OffloadMode,
         ProcessConfig,
@@ -53,7 +43,6 @@ if TYPE_CHECKING:
     )
     from .registry import EnvRegistry, register_env
     from .sandbox import (
-        ArtifactRef,
         BwrapSandbox,
         ContainerSandbox,
         ExecResult,
@@ -70,19 +59,14 @@ if TYPE_CHECKING:
     )
     from .serving import (
         EnvClient,
-        EnvEndpointInfo,
         EnvServer,
         OpenEnvAdapter,
-        OpenEnvState,
         SyncEnvClient,
-        ToolResult,
-        ToolSchema,
     )
     from .shell_env import ShellEnv
     from .vector_env import BatchVectorEnv, VectorEnv
     from .wrappers import (
         WrapperContext,
-        WrapperLike,
         WrapperSpec,
         build_wrappers_from_cfg,
     )
@@ -94,41 +78,29 @@ _LAZY_EXPORTS: dict[str, str] = {
     "BatchVectorEnv": ".vector_env",
     "Env": ".env",
     "EnvConfigPolicy": ".env",
-    "EnvPhase": ".env",
     "EvalResult": ".env",
     "ShardConfig": ".env",
     "ShellEnv": ".shell_env",
     "VectorEnv": ".vector_env",
-    # server & client
-    "EnvClient": ".serving.client",
-    "EnvEndpointInfo": ".serving.client",
-    "EnvServer": ".serving.server",
-    "SyncEnvClient": ".serving.client",
-    # openenv
-    "OpenEnvAdapter": ".serving.openenv",
-    "OpenEnvState": ".serving.openenv",
-    "ToolResult": ".serving.openenv",
-    "ToolSchema": ".serving.openenv",
-    # registry
+    # manifest & registry
+    "EnvManifest": ".manifest",
     "EnvRegistry": ".registry",
+    "LazyEnvLoader": ".manifest",
+    "ResourceSpec": ".manifest",
     "register_env": ".registry",
-    # install
-    "EnvInstallPlan": ".install",
+    # installer
     "EnvInstaller": ".install",
-    "EnvManifest": ".install",
-    "EnvRegistryStore": ".install",
-    "HostFacts": ".install",
-    "InstalledEnvRecord": ".install",
-    "LazyEnvLoader": ".install",
-    "ResourceSpec": ".install",
-    "VerifyReport": ".install",
-    # process config & scatter helpers (shared by BatchVectorEnv & ProcessSandbox)
+    # server, client & openenv
+    "EnvClient": ".serving.client",
+    "EnvServer": ".serving.server",
+    "OpenEnvAdapter": ".serving.openenv",
+    "SyncEnvClient": ".serving.client",
+    # process config & scatter helpers
     "OffloadMode": ".process",
     "ProcessConfig": ".process",
     "StartMethod": ".process",
     "per_env": ".process",
     # sandboxes
-    "ArtifactRef": ".sandbox",
     "BwrapSandbox": ".sandbox",
     "ContainerSandbox": ".sandbox",
     "ExecResult": ".sandbox",
@@ -144,32 +116,24 @@ _LAZY_EXPORTS: dict[str, str] = {
     "SandboxRegistry": ".sandbox",
     # wrappers
     "WrapperContext": ".wrappers",
-    "WrapperLike": ".wrappers",
     "WrapperSpec": ".wrappers",
     "build_wrappers_from_cfg": ".wrappers",
 }
 
 __all__ = [
     "ActionContext",
-    "ArtifactRef",
     "BatchVectorEnv",
     "BwrapSandbox",
     "ContainerSandbox",
     "Env",
     "EnvClient",
     "EnvConfigPolicy",
-    "EnvEndpointInfo",
-    "EnvInstallPlan",
     "EnvInstaller",
     "EnvManifest",
-    "EnvPhase",
     "EnvRegistry",
-    "EnvRegistryStore",
     "EnvServer",
     "EvalResult",
     "ExecResult",
-    "HostFacts",
-    "InstalledEnvRecord",
     "IsolationLevel",
     "LazyEnvLoader",
     "LeaseSpec",
@@ -178,7 +142,6 @@ __all__ = [
     "NonoSandbox",
     "OffloadMode",
     "OpenEnvAdapter",
-    "OpenEnvState",
     "ProcessConfig",
     "ProcessSandbox",
     "ResourceSpec",
@@ -190,12 +153,8 @@ __all__ = [
     "ShellEnv",
     "StartMethod",
     "SyncEnvClient",
-    "ToolResult",
-    "ToolSchema",
     "VectorEnv",
-    "VerifyReport",
     "WrapperContext",
-    "WrapperLike",
     "WrapperSpec",
     "build_wrappers_from_cfg",
     "per_env",

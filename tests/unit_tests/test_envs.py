@@ -264,7 +264,7 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             model_type="openvla",
             num_action_chunks=1,
             action_dim=7,
-            wm_env_type="libero",
+            env_cfg={"wm_env_type": "libero"},
         ),
     )
     assert wm_act[0, 0, -1] == pytest.approx(-1.0)

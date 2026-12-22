@@ -24,7 +24,7 @@ from typing import Any, ClassVar, TypeVar, overload
 
 from rlinf.utils.ext_module import load_user_extension_module
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import Sandbox, SandboxCapabilities
 
 logger = logging.getLogger(__name__)

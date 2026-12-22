@@ -36,14 +36,14 @@ from typing import Any
 from rlinf.cli.launcher import VenvResolver
 
 from ..env import ShardConfig
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from ..sandbox import SandboxRegistry
 from ..wrappers.spec import WrapperSpec
 from .inspector import _EnvInspector
 
 
 class IsolatedVenvProcess:
-    """Lifecycle owner and subprocess entry point for isolated-venv :class:`EnvServer`s."""
+    """Lifecycle owner and subprocess entry point for isolated-venv :class:`EnvServer` instances."""
 
     def __init__(self) -> None:
         self.proc: subprocess.Popen[bytes] | None = None
@@ -304,16 +304,7 @@ class IsolatedVenvProcess:
                     },
                 )
             if spec.get("announce_banner"):
-                wrappers_part = (
-                    f", wrappers=[{', '.join(server.wrappers)}]"
-                    if server.wrappers
-                    else ""
-                )
-                sys.stdout.write(
-                    f"Serving env={server.name} (num_envs={server.num_envs}, "
-                    f"instances={len(server)}, warm={server.warm_count}"
-                    f"{wrappers_part}) at {server.url}\n"
-                )
+                sys.stdout.write(f"{server.format_banner()}\n")
                 sys.stdout.flush()
             try:
                 await stop_event.wait()

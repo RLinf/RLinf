@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import functools
 import importlib
 import importlib.metadata
 import json
@@ -31,21 +32,11 @@ from typing import Any, ClassVar, TypeVar
 from rlinf.utils.ext_module import load_user_extension_module
 
 from .env import EnvConfigPolicy
-from .install.manifest import EnvManifest, LazyEnvLoader, ResourceSpec
+from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 logger = logging.getLogger(__name__)
 
 EnvClsT = TypeVar("EnvClsT", bound=Callable[..., Any])
-
-
-class _DiscoveryState(threading.local):
-    """Per-thread flag marking active in-tree package discovery."""
-
-    def __init__(self) -> None:
-        self.active: bool = False
-
-
-_DISCOVERY_STATE = _DiscoveryState()
 
 
 class EnvRegistry:
@@ -56,9 +47,6 @@ class EnvRegistry:
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _CONFIG_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = {}
-    _EARLY_REGISTRATIONS: ClassVar[
-        dict[str, list[tuple[EnvManifest, EnvConfigPolicy | None]]]
-    ] = {}
     _DISCOVERED: ClassVar[dict[str, EnvManifest]] = {}
     _DISCOVERED_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = {}
     _BUILTINS_LOADED: ClassVar[bool] = False
@@ -66,10 +54,13 @@ class EnvRegistry:
     _DEFAULT_CONFIG_POLICY: ClassVar[EnvConfigPolicy] = EnvConfigPolicy()
 
     @staticmethod
-    def _loader_module(manifest: EnvManifest) -> str | None:
-        loader = manifest.loader
-        target = loader.resolve if isinstance(loader, LazyEnvLoader) else loader
-        return target.__module__ if callable(target) else None
+    def _is_builtin_module(mod_name: str | None) -> bool:
+        if not mod_name:
+            return False
+        return mod_name in (
+            "rlinf.envs.shell_env",
+            "rlinf.envs.real",
+        ) or mod_name.startswith("rlinf.envs.sim.")
 
     @classmethod
     def register(
@@ -85,7 +76,12 @@ class EnvRegistry:
                 f"Expected EnvManifest in EnvRegistry.register(), got {type(manifest).__name__}; "
                 "use @register_env(...) to register an environment class or factory."
             )
-        cls._register_manifest(manifest, config_policy=config_policy, override=override)
+        cls._register_manifest(
+            manifest,
+            config_policy=config_policy,
+            override=override,
+            builtin=False,
+        )
         return manifest
 
     @classmethod
@@ -95,12 +91,20 @@ class EnvRegistry:
         *,
         config_policy: EnvConfigPolicy | None,
         override: bool,
+        builtin: bool,
     ) -> None:
         with cls._LOCK:
-            if _DISCOVERY_STATE.active:
+            if builtin:
+                if not override and manifest.name in cls._DISCOVERED:
+                    raise ValueError(
+                        f"Built-in environment {manifest.name!r} is already registered; "
+                        "pass override=True to replace it."
+                    )
                 cls._DISCOVERED[manifest.name] = manifest
                 if config_policy is not None:
                     cls._DISCOVERED_POLICIES[manifest.name] = config_policy
+                elif override:
+                    cls._DISCOVERED_POLICIES.pop(manifest.name, None)
                 return
 
             if not override and manifest.name in cls._MANIFESTS:
@@ -109,12 +113,6 @@ class EnvRegistry:
                     "pass override=True to replace it."
                 )
             cls._MANIFESTS[manifest.name] = manifest
-            if not cls._BUILTINS_LOADED and not override:
-                src_mod = cls._loader_module(manifest)
-                if src_mod is not None:
-                    cls._EARLY_REGISTRATIONS.setdefault(src_mod, []).append(
-                        (manifest, config_policy)
-                    )
             if config_policy is not None:
                 cls._CONFIG_POLICIES[manifest.name] = config_policy
             elif override:
@@ -133,7 +131,7 @@ class EnvRegistry:
         if cls._BUILTINS_LOADED:
             return
         with cls._LOCK:
-            if cls._BUILTINS_LOADED or _DISCOVERY_STATE.active:
+            if cls._BUILTINS_LOADED:
                 return
             import rlinf.envs.sim as sim_pkg
 
@@ -148,31 +146,9 @@ class EnvRegistry:
                     if info.ispkg and not info.name.rsplit(".", 1)[-1].startswith("_")
                 ),
             ]
-            _DISCOVERY_STATE.active = True
-            try:
-                for mod_name in builtin_modules:
-                    already_loaded = mod_name in sys.modules
-                    importlib.import_module(mod_name)
-                    if already_loaded:
-                        # If a built-in package was imported directly before
-                        # discovery ran, populate _DISCOVERED from its original
-                        # registrations and demote any un-overridden entry so
-                        # lookup precedence stays order-invariant.
-                        for orig_manifest, orig_policy in cls._EARLY_REGISTRATIONS.pop(
-                            mod_name, ()
-                        ):
-                            env_name = orig_manifest.name
-                            cls._DISCOVERED[env_name] = orig_manifest
-                            if orig_policy is not None:
-                                cls._DISCOVERED_POLICIES[env_name] = orig_policy
-                            if cls._MANIFESTS.get(env_name) is orig_manifest:
-                                cls._MANIFESTS.pop(env_name, None)
-                                if cls._CONFIG_POLICIES.get(env_name) is orig_policy:
-                                    cls._CONFIG_POLICIES.pop(env_name, None)
-                cls._EARLY_REGISTRATIONS.clear()
-                cls._BUILTINS_LOADED = True
-            finally:
-                _DISCOVERY_STATE.active = False
+            for mod_name in builtin_modules:
+                importlib.import_module(mod_name)
+            cls._BUILTINS_LOADED = True
 
     @classmethod
     def load_external(cls) -> None:
@@ -335,7 +311,6 @@ def register_env(
     physical: bool = False,
     config_policy: EnvConfigPolicy | None = None,
     image: str | None = None,
-    command: tuple[str, ...] = (),
     deps: tuple[str, ...] = (),
     env_vars: dict[str, str] | None = None,
     network: bool = False,
@@ -357,25 +332,43 @@ def register_env(
             f"{type(batched).__name__} ({batched!r})."
         )
 
+    try:
+        caller_module = sys._getframe(1).f_globals.get("__name__")
+    except (AttributeError, ValueError):
+        caller_module = None
+    is_builtin = EnvRegistry._is_builtin_module(
+        caller_module if isinstance(caller_module, str) else None
+    )
+
     def _decorator(target: EnvClsT) -> EnvClsT:
         target_obj: Any = target
+        target_cls: Any = target
+        while isinstance(target_cls, functools.partial):
+            target_cls = target_cls.func
         if batched is not None:
             resolved_batched = batched
-        elif not lazy and isinstance(target_obj, type):
+        elif not lazy and isinstance(target_cls, type):
             from .vector_env import VectorEnv
 
-            resolved_batched = issubclass(target_obj, VectorEnv)
+            resolved_batched = issubclass(target_cls, VectorEnv)
         else:
             resolved_batched = False
         loader: Any = LazyEnvLoader(target_obj) if lazy else target_obj
+        resolved_physical = bool(
+            physical
+            or (
+                not lazy
+                and isinstance(target_cls, type)
+                and getattr(target_cls, "physical", False)
+            )
+        )
         manifest = EnvManifest(
             name=name,
             batched=resolved_batched,
             sandbox=sandbox,
             loader=loader,
-            physical=physical,
+            physical=resolved_physical,
             image=image,
-            command=tuple(command),
             deps=tuple(deps),
             env_vars=dict(env_vars or {}),
             network=network,
@@ -383,7 +376,12 @@ def register_env(
             python=python,
             verify_import=verify_import,
         )
-        EnvRegistry.register(manifest, config_policy=config_policy, override=override)
+        EnvRegistry._register_manifest(
+            manifest,
+            config_policy=config_policy,
+            override=override,
+            builtin=is_builtin,
+        )
         return target
 
     return _decorator

@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import functools
 import inspect
 import json
 import os
@@ -31,6 +32,8 @@ from typing import Any, ClassVar
 import yaml
 
 from ..env import Env
+from ..manifest import cfg_get as _spec_cfg_get
+from ..manifest import to_plain_data as _spec_to_plain_data
 from ..sandbox import Sandbox, SandboxCapabilities, SandboxMode
 from ..vector_env import BatchVectorEnv, VectorEnv
 
@@ -48,7 +51,6 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
         "close_env",
         "connect",
         "device",
-        "endpoints",
         "env_index",
         "envs",
         "evaluate",
@@ -56,7 +58,6 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
         "fork",
         "get_file",
         "health",
-        "is_start",
         "launch",
         "lease_id",
         "methods",
@@ -137,10 +138,24 @@ class _EnvInspector:
         return False
 
     @classmethod
-    def walk_chain(cls, obj: Any):
-        """Yield ``obj`` followed by each wrapped ``.env`` layer across wrapper objects."""
+    def walk_chain(cls, obj: Any, layers: Sequence[Any] | None = None):
+        """Yield ``obj`` followed by each wrapped layer across explicit and gym wrappers."""
         seen: set[int] = set()
-        cur = obj
+        if layers:
+            last: Any = None
+            for layer in layers:
+                if layer is None or id(layer) in seen:
+                    continue
+                seen.add(id(layer))
+                last = layer
+                yield layer
+            if last is not None and cls._is_wrapper(last):
+                found, inner = cls._own_attr(last, "env")
+                cur = inner if found else None
+            else:
+                cur = None
+        else:
+            cur = obj
         while cur is not None and id(cur) not in seen:
             seen.add(id(cur))
             yield cur
@@ -210,9 +225,11 @@ class _EnvInspector:
         return isinstance(obj, ProcessEnv)
 
     @classmethod
-    def find_process_env(cls, env_obj: Any) -> Any | None:
+    def find_process_env(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> Any | None:
         """Return the :class:`ProcessEnv` inside ``env_obj``'s wrapper chain, if any."""
-        for target in cls.walk_chain(env_obj):
+        for target in cls.walk_chain(env_obj, layers=layers):
             if cls._is_process_env(target):
                 return target
         return None
@@ -274,23 +291,34 @@ class _EnvInspector:
         return SandboxMode.HOST
 
     @staticmethod
-    def supports_state_offload(factory: Any) -> bool:
+    def unwrap_factory(factory: Any) -> Any:
+        """Unwrap nested :func:`functools.partial` layers to the underlying target."""
+        target = factory
+        while isinstance(target, functools.partial):
+            target = target.func
+        return target
+
+    @classmethod
+    def supports_state_offload(cls, factory: Any) -> bool:
         """Return whether ``factory`` is a class with ``get_state``/``load_state`` and no custom ``offload``."""
-        if not isinstance(factory, type):
+        target = cls.unwrap_factory(factory)
+        if not isinstance(target, type):
             return False
-        if getattr(factory, "supports_state_offload", True) is False:
+        if getattr(target, "supports_state_offload", True) is False:
             return False
         return (
-            callable(getattr(factory, "get_state", None))
-            and callable(getattr(factory, "load_state", None))
-            and not callable(getattr(factory, "offload", None))
+            callable(getattr(target, "get_state", None))
+            and callable(getattr(target, "load_state", None))
+            and not callable(getattr(target, "offload", None))
         )
 
     @classmethod
-    def collect_methods(cls, env_obj: Any) -> set[str]:
+    def collect_methods(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> set[str]:
         """Collect public callable method names along ``env_obj`` and its wrapper chain."""
         methods: set[str] = set()
-        for target in cls.walk_chain(env_obj):
+        for target in cls.walk_chain(env_obj, layers=layers):
             if cls._is_process_env(target):
                 methods.update(target.remote_methods)
                 break
@@ -313,22 +341,18 @@ class _EnvInspector:
 
     @classmethod
     def resolve_method(
-        cls, env_obj: Any, method_name: str
+        cls,
+        env_obj: Any,
+        method_name: str,
+        *,
+        layers: Sequence[Any] | None = None,
     ) -> Callable[..., Any] | None:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
-        for target in cls.walk_chain(env_obj):
+        for target in cls.walk_chain(env_obj, layers=layers):
             if cls._is_process_env(target):
                 if method_name in ("reset", "step", "on_release", "hold", "close"):
                     return getattr(target, method_name)
-                if method_name in (
-                    "chunk_step",
-                    "evaluate",
-                    "prepare_actions",
-                    "offload",
-                    "onload",
-                    "get_state",
-                    "load_state",
-                ):
+                if method_name in target._SERVER_HOOKS:
                     return (
                         getattr(target, method_name)
                         if target.supports_hook(method_name)
@@ -363,9 +387,11 @@ class _EnvInspector:
         return None
 
     @classmethod
-    def has_custom_on_release(cls, env_obj: Any) -> bool:
+    def has_custom_on_release(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> bool:
         """Return True iff ``env_obj`` overrides the default no-op ``on_release`` hook."""
-        release_fn = cls.resolve_method(env_obj, "on_release")
+        release_fn = cls.resolve_method(env_obj, "on_release", layers=layers)
         if not callable(release_fn):
             return False
         owner = getattr(release_fn, "__self__", None)
@@ -375,9 +401,23 @@ class _EnvInspector:
         return raw_fn not in (Env.on_release, VectorEnv.on_release)
 
     @classmethod
+    def is_physical(cls, env_obj: Any, *, layers: Sequence[Any] | None = None) -> bool:
+        """Return whether ``env_obj`` or any wrapped layer controls physical hardware."""
+        for target in cls.walk_chain(env_obj, layers=layers):
+            if cls._is_process_env(target):
+                return bool(target.physical)
+            if isinstance(target, (Env, VectorEnv)) and target.physical:
+                return True
+            found, val = cls._own_attr(target, "physical")
+            if found and bool(val):
+                return True
+        return False
+
+    @classmethod
     def extract_factory_spec(cls, factory: Any, env_cfg: Any = None) -> dict[str, Any]:
         """Extract pre-instantiation spec metadata from an environment class or factory."""
-        static_spec_fn = getattr(factory, "static_spec", None)
+        target = cls.unwrap_factory(factory)
+        static_spec_fn = getattr(target, "static_spec", None)
         if callable(static_spec_fn):
             raw_fn = getattr(static_spec_fn, "__func__", static_spec_fn)
             if raw_fn not in (
@@ -397,9 +437,10 @@ class _EnvInspector:
         default_num_envs: int,
         env_cfg: Any = None,
         factory: Any = None,
+        layers: Sequence[Any] | None = None,
     ) -> dict[str, Any]:
         """Extract read-only metadata cached once on ``GET /health``."""
-        proc_env = cls.find_process_env(env_obj)
+        proc_env = cls.find_process_env(env_obj, layers=layers)
         if proc_env is not None:
             meta = dict(proc_env.remote_meta)
             meta.setdefault("num_envs", default_num_envs)
@@ -414,7 +455,7 @@ class _EnvInspector:
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        chain = list(cls.walk_chain(env_obj))
+        chain = list(cls.walk_chain(env_obj, layers=layers))
         for target in chain:
             found, num_envs_val = cls._own_attr(target, "num_envs")
             if (
@@ -434,13 +475,14 @@ class _EnvInspector:
             if found and isinstance(coop_val, bool):
                 meta["supports_cooperative_stop"] = coop_val
                 break
-        spec_fn = cls.resolve_method(env_obj, "spec")
+        spec_fn = cls.resolve_method(env_obj, "spec", layers=layers)
         if callable(spec_fn):
             raw_spec = spec_fn()
             if isinstance(raw_spec, Mapping):
                 meta["spec"] = copy.deepcopy(dict(raw_spec))
-        if not meta["spec"]:
-            meta["spec"] = cls.extract_factory_spec(type(env_obj), env_cfg)
+        if not meta["spec"] and chain:
+            spec_owner = factory if factory is not None else type(chain[-1])
+            meta["spec"] = cls.extract_factory_spec(spec_owner, env_cfg)
         return meta
 
     @classmethod
@@ -452,6 +494,7 @@ class _EnvInspector:
         options: Any,
         env_ids: Any,
         extra_kwargs: Mapping[str, Any],
+        layers: Sequence[Any] | None = None,
     ) -> dict[str, Any]:
         """Filter reset kwargs against ``reset_fn``'s signature (shared by sync/async)."""
         owner = getattr(reset_fn, "__self__", None)
@@ -469,7 +512,7 @@ class _EnvInspector:
                 has_var_kw = True
                 accepted = frozenset()
             if has_var_kw and owner is not None and accepted <= {"args", "kwargs"}:
-                proc_env = cls.find_process_env(owner)
+                proc_env = cls.find_process_env(owner, layers=layers)
                 if proc_env is not None:
                     has_var_kw, accepted = proc_env.reset_signature_info
         call_kw: dict[str, Any] = {}
@@ -531,20 +574,7 @@ class _EnvInspector:
                 kwargs[key] = val
         return factory(**kwargs)
 
-    @classmethod
-    def is_physical(cls, env_obj: Any) -> bool:
-        for target in cls.walk_chain(env_obj):
-            if cls._is_process_env(target):
-                return bool(target.physical)
-            if isinstance(target, Env) and target.physical:
-                return True
-        return False
-
-    @staticmethod
-    def cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-        if isinstance(cfg, Mapping):
-            return cfg.get(key, default)
-        return getattr(cfg, key, default)
+    cfg_get = staticmethod(_spec_cfg_get)
 
     @staticmethod
     def to_cfg_obj(value: Any) -> Any:
@@ -560,25 +590,7 @@ class _EnvInspector:
         except ImportError:
             return dict(value)
 
-    @classmethod
-    def to_plain_data(cls, value: Any) -> Any:
-        """Convert OmegaConf containers and Paths into JSON-serializable structures."""
-        if value is None or isinstance(value, (bool, int, float, str)):
-            return value
-        try:
-            from omegaconf import OmegaConf
-
-            if OmegaConf.is_config(value):
-                return OmegaConf.to_container(value, resolve=True)
-        except ImportError:
-            pass
-        if isinstance(value, Mapping):
-            return {str(k): cls.to_plain_data(v) for k, v in value.items()}
-        if isinstance(value, (list, tuple)):
-            return [cls.to_plain_data(v) for v in value]
-        if isinstance(value, Path):
-            return str(value)
-        return value
+    to_plain_data = staticmethod(_spec_to_plain_data)
 
     @staticmethod
     def serialize_worker_info(worker_info: Any) -> dict[str, Any] | None:

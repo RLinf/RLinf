@@ -21,7 +21,7 @@ import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
@@ -106,11 +106,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
         available = nono_bin is not None and kernel_ok
         return SandboxCapabilities(
             isolation=IsolationLevel.OS,
-            supports_snapshot=False,
-            supports_fork=True,
             supports_pause=False,
-            supports_gpu=False,
-            supports_vectorized=False,
             available=available,
             reason=None if available else "; ".join(reasons),
         )

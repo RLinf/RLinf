@@ -19,18 +19,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from enum import Enum
 from typing import Any, ClassVar
-
-
-class EnvPhase(str, Enum):
-    """RL lifecycle phase signaled to :class:`EnvServer`."""
-
-    ROLLOUT = "rollout"
-    ACTOR_UPDATE = "actor_update"
-    EVAL = "eval"
-    IDLE = "idle"
-
 
 EnvConfigValidator = Callable[..., None]
 
@@ -57,7 +46,6 @@ class ActionContext:
     action_dim: int
     action_scale: float = 1.0
     policy: str | None = None
-    wm_env_type: str | None = None
     env_cfg: Any = None
 
     @property
@@ -98,7 +86,6 @@ class ActionContext:
             "action_dim": int(self.action_dim),
             "action_scale": float(self.action_scale),
             "policy": self.policy,
-            "wm_env_type": self.wm_env_type,
         }
 
     @classmethod
@@ -115,14 +102,13 @@ class ActionContext:
             action_dim=int(data["action_dim"]),
             action_scale=float(data.get("action_scale", 1.0)),
             policy=data.get("policy"),
-            wm_env_type=data.get("wm_env_type"),
             env_cfg=env_cfg,
         )
 
 
 @dataclass(frozen=True)
 class ShardConfig:
-    """Shard placement metadata for distributed :class:`EnvServer`s."""
+    """Shard placement metadata for distributed :class:`EnvServer` instances."""
 
     seed_offset: int = 0
     total_num_processes: int = 1

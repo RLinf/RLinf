@@ -85,11 +85,11 @@ Environment Registry
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.install.manifest.EnvManifest
+.. autoclass:: rlinf.envs.manifest.EnvManifest
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.install.manifest.LazyEnvLoader
+.. autoclass:: rlinf.envs.manifest.LazyEnvLoader
    :members:
    :member-order: bysource
 

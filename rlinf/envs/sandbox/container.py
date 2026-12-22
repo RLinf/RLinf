@@ -31,7 +31,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     ArtifactRef,
     CoWWorkspaceMixin,
@@ -124,11 +124,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         cli, reason = cls._detect_cli()
         return SandboxCapabilities(
             isolation=IsolationLevel.CONTAINER,
-            supports_snapshot=False,
-            supports_fork=True,
             supports_pause=True,
-            supports_gpu=False,
-            supports_vectorized=False,
             available=cli is not None,
             reason=reason,
         )

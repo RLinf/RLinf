@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Declarative environment manifest shared across embodied and agentic tasks."""
+"""Declarative environment manifest and shared pure-Python config helpers."""
 
 from __future__ import annotations
 
@@ -24,6 +24,44 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import yaml
+
+
+def cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    """Read ``key`` from a mapping or attribute-based config object."""
+    if isinstance(cfg, Mapping):
+        return cfg.get(key, default)
+    return getattr(cfg, key, default)
+
+
+def to_plain_data(value: Any) -> Any:
+    """Convert OmegaConf containers and Paths into JSON-serializable plain structures."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    try:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(value):
+            return OmegaConf.to_container(value, resolve=True)
+    except ImportError:
+        pass
+    if isinstance(value, Mapping):
+        return {str(k): to_plain_data(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_plain_data(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def import_target(ref: str, *, field_name: str = "target") -> Any:
+    """Import ``'module.path:attr'`` (supporting dotted attributes like ``Cls.from_cfg``)."""
+    if ":" not in ref:
+        raise ValueError(f"Expected {field_name} as 'module.path:attr', got {ref!r}.")
+    module_name, attr_path = ref.split(":", 1)
+    obj: Any = importlib.import_module(module_name)
+    for part in attr_path.split("."):
+        obj = getattr(obj, part)
+    return obj
 
 
 @dataclass(frozen=True)
@@ -43,22 +81,16 @@ EnvLoaderRef = type[Any] | LazyEnvLoader | Callable[..., Any] | str
 
 @dataclass(frozen=True)
 class ResourceSpec:
-    """Resource requirements for a single environment instance.
+    """Enforced per-instance sandbox resource quotas.
 
     Attributes:
         cpu: CPU core quota.
         memory_mb: Memory limit in MiB.
-        gpu: Fractional or whole GPU requirement.
-        kvm: Whether hardware virtualization (``/dev/kvm``) is required.
-        disk_mb: Ephemeral workspace disk quota in MiB (``0`` means unlimited).
         pids_limit: Maximum process count inside the sandbox.
     """
 
     cpu: float = 1.0
     memory_mb: int = 1024
-    gpu: float = 0.0
-    kvm: bool = False
-    disk_mb: int = 0
     pids_limit: int = 256
 
     def __post_init__(self) -> None:
@@ -66,10 +98,6 @@ class ResourceSpec:
             raise ValueError(f"Expected resources.cpu > 0, got {self.cpu}.")
         if self.memory_mb <= 0:
             raise ValueError(f"Expected resources.memory_mb > 0, got {self.memory_mb}.")
-        if self.gpu < 0:
-            raise ValueError(f"Expected resources.gpu >= 0, got {self.gpu}.")
-        if self.disk_mb < 0:
-            raise ValueError(f"Expected resources.disk_mb >= 0, got {self.disk_mb}.")
         if self.pids_limit <= 0:
             raise ValueError(
                 f"Expected resources.pids_limit > 0, got {self.pids_limit}."
@@ -80,9 +108,6 @@ class ResourceSpec:
         return {
             "cpu": self.cpu,
             "memory_mb": self.memory_mb,
-            "gpu": self.gpu,
-            "kvm": self.kvm,
-            "disk_mb": self.disk_mb,
             "pids_limit": self.pids_limit,
         }
 
@@ -94,9 +119,6 @@ class ResourceSpec:
         return cls(
             cpu=float(data.get("cpu", 1.0)),
             memory_mb=int(data.get("memory_mb", 1024)),
-            gpu=float(data.get("gpu", 0.0)),
-            kvm=bool(data.get("kvm", False)),
-            disk_mb=int(data.get("disk_mb", 0)),
             pids_limit=int(data.get("pids_limit", 256)),
         )
 
@@ -115,8 +137,7 @@ class EnvManifest:
         loader: Python class, :class:`LazyEnvLoader`, callable factory, or
             ``"module.path:Attr"`` import string (when loaded from YAML/JSON on disk).
         physical: Whether this environment controls physical hardware (real robots).
-        image: OCI container image or VM artifact reference.
-        command: Optional default command executed inside a sandbox.
+        image: OCI container image reference for container sandboxes.
         deps: Python dependency specifiers installed into an isolated venv.
         env_vars: Environment variables injected when launching the env.
         network: Whether outbound network access is permitted inside sandboxes.
@@ -135,7 +156,6 @@ class EnvManifest:
     loader: EnvLoaderRef | None = None
     physical: bool = False
     image: str | None = None
-    command: tuple[str, ...] = ()
     deps: tuple[str, ...] = ()
     env_vars: dict[str, str] = field(default_factory=dict)
     network: bool = False
@@ -172,24 +192,12 @@ class EnvManifest:
                 f"{type(self.network).__name__} ({self.network!r})."
             )
 
-    @staticmethod
-    def _import_target(ref: str, *, field_name: str) -> Any:
-        if ":" not in ref:
-            raise ValueError(
-                f"Expected {field_name} as 'module.path:attr', got {ref!r}."
-            )
-        module_name, attr_path = ref.split(":", 1)
-        obj: Any = importlib.import_module(module_name)
-        for part in attr_path.split("."):
-            obj = getattr(obj, part)
-        return obj
-
     def resolve_loader(self) -> Any:
         """Return the raw Python class, factory, or :class:`LazyEnvLoader`."""
         if self.loader is None:
             return None
         if isinstance(self.loader, str):
-            return self._import_target(self.loader, field_name="EnvManifest.loader")
+            return import_target(self.loader, field_name="EnvManifest.loader")
         return self.loader
 
     def resolve_env_cls(self, env_cfg: Any = None) -> type[Any] | Callable[..., Any]:
@@ -201,7 +209,7 @@ class EnvManifest:
             )
         if isinstance(loaded, LazyEnvLoader):
             resolver = (
-                self._import_target(
+                import_target(
                     loaded.resolve, field_name="EnvManifest.loader.lazy_resolver"
                 )
                 if isinstance(loaded.resolve, str)
@@ -275,7 +283,6 @@ class EnvManifest:
             "batched": self.batched,
             "sandbox": self.sandbox,
             "image": self.image,
-            "command": list(self.command),
             "deps": list(self.deps),
             "env_vars": dict(self.env_vars),
             "network": self.network,
@@ -327,7 +334,6 @@ class EnvManifest:
             loader=loader,
             physical=bool(data.get("physical", False)),
             image=data.get("image"),
-            command=tuple(data.get("command", ())),
             deps=tuple(data.get("deps", ())),
             env_vars={str(k): str(v) for k, v in (data.get("env_vars") or {}).items()},
             network=bool(data.get("network", False)),

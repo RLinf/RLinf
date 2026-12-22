@@ -171,6 +171,9 @@ class ManiskillRLTEnv(ManiskillEnv):
             env_args,
             wrap_obs_mode=getattr(cfg, "wrap_obs_mode", "default"),
         )
+        from rlinf.envs.sim.maniskill import import_all_tasks
+
+        import_all_tasks()
         allow_pci_render_backend()
         self.env: BaseEnv = gym.make(**env_args)
         self.prev_step_reward = torch.zeros(self.num_envs, dtype=torch.float32).to(

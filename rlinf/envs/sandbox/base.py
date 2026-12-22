@@ -32,7 +32,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, TypeVar
 
-from ..install.manifest import EnvManifest, ResourceSpec
+from ..manifest import EnvManifest, ResourceSpec
 
 
 class IsolationLevel(str, Enum):
@@ -67,11 +67,7 @@ class SandboxCapabilities:
     """Host capability report produced by :meth:`Sandbox.probe`."""
 
     isolation: IsolationLevel
-    supports_snapshot: bool = False
-    supports_fork: bool = False
     supports_pause: bool = False
-    supports_gpu: bool = False
-    supports_vectorized: bool = False
     supports_env_host: bool = False
     supports_exec: bool = True
     available: bool = True
@@ -362,8 +358,6 @@ class Sandbox(ABC):
         *,
         cpu: float | None = None,
         memory_mb: int | None = None,
-        gpu: float | None = None,
-        disk_mb: int | None = None,
         pids_limit: int | None = None,
         network: bool | None = None,
         env_vars: Mapping[str, str] | None = None,
@@ -379,12 +373,6 @@ class Sandbox(ABC):
                 or memory_mb <= 0
             ):
                 raise ValueError(f"Expected integer memory_mb > 0, got {memory_mb!r}.")
-        if gpu is not None:
-            if isinstance(gpu, bool) or not isinstance(gpu, (int, float)) or gpu < 0:
-                raise ValueError(f"Expected gpu >= 0, got {gpu!r}.")
-        if disk_mb is not None:
-            if isinstance(disk_mb, bool) or not isinstance(disk_mb, int) or disk_mb < 0:
-                raise ValueError(f"Expected integer disk_mb >= 0, got {disk_mb!r}.")
         if pids_limit is not None:
             if (
                 isinstance(pids_limit, bool)
@@ -408,8 +396,6 @@ class Sandbox(ABC):
 
         self.cpu: float | None = float(cpu) if cpu is not None else None
         self.memory_mb: int | None = int(memory_mb) if memory_mb is not None else None
-        self.gpu: float | None = float(gpu) if gpu is not None else None
-        self.disk_mb: int | None = int(disk_mb) if disk_mb is not None else None
         self.pids_limit: int | None = (
             int(pids_limit) if pids_limit is not None else None
         )
@@ -421,7 +407,6 @@ class Sandbox(ABC):
 
         self.instance_id: str | None = None
         self.workdir: Path | None = None
-        self.endpoints: dict[str, str] = {}
         self._started: bool = False
         self._alive: bool = False
 
@@ -456,9 +441,6 @@ class Sandbox(ABC):
         return ResourceSpec(
             cpu=self.cpu if self.cpu is not None else base.cpu,
             memory_mb=self.memory_mb if self.memory_mb is not None else base.memory_mb,
-            gpu=self.gpu if self.gpu is not None else base.gpu,
-            kvm=base.kvm,
-            disk_mb=self.disk_mb if self.disk_mb is not None else base.disk_mb,
             pids_limit=(
                 self.pids_limit if self.pids_limit is not None else base.pids_limit
             ),
@@ -506,10 +488,6 @@ class Sandbox(ABC):
             data["cpu"] = self.cpu
         if self.memory_mb is not None:
             data["memory_mb"] = self.memory_mb
-        if self.gpu is not None:
-            data["gpu"] = self.gpu
-        if self.disk_mb is not None:
-            data["disk_mb"] = self.disk_mb
         if self.pids_limit is not None:
             data["pids_limit"] = self.pids_limit
         if self.network is not None:

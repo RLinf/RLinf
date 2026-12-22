@@ -22,7 +22,6 @@ import pickle
 import re
 import shutil
 import tempfile
-from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
@@ -34,7 +33,7 @@ import torch
 
 from rlinf.data.schema.embodied_types import LeRobotFrame
 from rlinf.envs.utils import get_env_attr
-from rlinf.envs.wrappers.spec import WrapperContext
+from rlinf.envs.wrappers.spec import WrapperContext, cfg_get
 from rlinf.utils.logging import get_logger
 
 #: Per-episode stores CollectEpisode writes, each into its own subdirectory.
@@ -299,12 +298,6 @@ class CollectEpisode(gym.Wrapper):
         wrapper_ctx: WrapperContext | None = None,
     ) -> "CollectEpisode":
         """Construct :class:`CollectEpisode` from a ``data_collection`` config block."""
-
-        def _get(key: str, default: Any = None) -> Any:
-            if isinstance(data_collection, Mapping):
-                return data_collection.get(key, default)
-            return getattr(data_collection, key, default)
-
         resolved_rank = (
             int(rank)
             if rank is not None
@@ -317,16 +310,16 @@ class CollectEpisode(gym.Wrapper):
         )
         return cls(
             env,
-            save_dir=_get("save_dir"),
+            save_dir=cfg_get(data_collection, "save_dir"),
             rank=resolved_rank,
             num_envs=resolved_num_envs,
-            export_format=_get("export_format", "pickle_episode"),
-            robot_type=_get("robot_type", "panda"),
-            fps=_get("fps", 10),
-            only_success=_get("only_success", False),
-            finalize_interval=_get("finalize_interval", 100),
-            resume=bool(_get("resume", False)),
-            streaming=bool(_get("streaming", False)),
+            export_format=cfg_get(data_collection, "export_format", "pickle_episode"),
+            robot_type=cfg_get(data_collection, "robot_type", "panda"),
+            fps=cfg_get(data_collection, "fps", 10),
+            only_success=cfg_get(data_collection, "only_success", False),
+            finalize_interval=cfg_get(data_collection, "finalize_interval", 100),
+            resume=bool(cfg_get(data_collection, "resume", False)),
+            streaming=bool(cfg_get(data_collection, "streaming", False)),
         )
 
     @property

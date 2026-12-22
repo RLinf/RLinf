@@ -248,9 +248,7 @@ class RTCEnvWorker(EnvWorker):
         )
 
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
-            self.eval_env_list[stage_id].is_start = True
-
-            extracted_obs, infos = self.eval_env_list[stage_id].reset()
+            extracted_obs, infos = self._reset_env_start(self.eval_env_list[stage_id])
             env_output = EnvOutput(
                 obs=extracted_obs,
                 final_obs=(

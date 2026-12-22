@@ -36,6 +36,7 @@ class VectorEnv(ABC):
     """Batched environment contract for GPU-parallel simulators and multi-env tasks."""
 
     num_envs: int
+    physical: ClassVar[bool] = False
     supports_state_offload: ClassVar[bool] = True
 
     @abstractmethod
@@ -65,6 +66,10 @@ class VectorEnv(ABC):
         """Return pre-instantiation metadata advertised on ``GET /health``."""
         del cfg
         return {}
+
+    def hold(self) -> None | Awaitable[None]:
+        """Put physical hardware in a safe idle state when a lease expires or shuts down."""
+        return None
 
     def on_release(self) -> None | Awaitable[None]:
         """Clean up active episode state when a lease ends while keeping the instance warm."""

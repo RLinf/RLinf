@@ -72,7 +72,7 @@ If your backend runs command and file tasks on the local host, subclass ``LocalW
        @classmethod
        def probe(cls) -> SandboxCapabilities:
            return SandboxCapabilities(
-               isolation=IsolationLevel.NONE, supports_fork=True, available=True
+               isolation=IsolationLevel.NONE, available=True
            )
 
        async def exec(self, command, *, timeout_s=None, cwd=None, env=None) -> ExecResult:
@@ -131,7 +131,7 @@ Run this standalone Python command on CPU (no GPU, PyTorch, or Ray required) to 
        name = "echo_sandbox"
        @classmethod
        def probe(cls) -> SandboxCapabilities:
-           return SandboxCapabilities(isolation=IsolationLevel.NONE, supports_fork=True, available=True)
+           return SandboxCapabilities(isolation=IsolationLevel.NONE, available=True)
        async def exec(self, command, *, timeout_s=None, cwd=None, env=None) -> ExecResult:
            if not self.is_alive:
                raise RuntimeError("EchoSandbox is not running.")

@@ -10,7 +10,7 @@ Unified Client-Server Runtime
 
 Every environment in RLinf implements one of two core interfaces: a single-instance environment (one object per episode) or a batched environment (one object stepping multiple parallel scenes). Both run behind the same HTTP environment server, alongside physical robots and external OpenEnv services. Callers drive the server through an async or blocking client API, either from an RLinf training worker or from a standalone Python script.
 
-The server builds on :doc:`http_transport`. When both sides have PyTorch installed, the first call upgrades automatically to the fastest path: shared memory for local CPU tensors, CUDA IPC on the same GPU, CCL across GPUs or nodes, and TCP for remote CPU data. When either side runs without PyTorch, the client falls back to binary WebSocket frames, while standard HTTP tools and OpenEnv clients use plain JSON at the same URL.
+The server builds on :doc:`http_transport`. When both sides have PyTorch installed, the first call upgrades automatically to the fastest path: shared memory for local CPU tensors, CUDA IPC on the same GPU, CCL across GPUs or nodes, and TCP for remote CPU data. When either side runs without PyTorch, the client falls back to binary WebSocket frames, while standard HTTP tools use plain JSON at the same URL. External OpenEnv services connect through RLinf's OpenEnv adapter, which wraps a remote OpenEnv server as an RLinf environment.
 
 Once connected, the client caches read-only metadata (parallel count, device, and static schemas) locally. It also forwards every public method on the hosted environment—such as loading reset states or updating sampling weights—directly to the server.
 

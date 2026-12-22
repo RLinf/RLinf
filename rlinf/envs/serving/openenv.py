@@ -24,7 +24,7 @@ import yaml
 
 from rlinf.scheduler.connection.http import HTTPClient
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from ..shell_env import ShellEnv
 
 

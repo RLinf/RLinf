@@ -45,6 +45,9 @@ class ProcessEnv(Generic[EnvT]):
     _CAPABILITY_HOOKS: ClassVar[frozenset[str]] = frozenset(
         {"chunk_step", "evaluate", "prepare_actions", "get_state", "load_state"}
     )
+    _SERVER_HOOKS: ClassVar[frozenset[str]] = _CAPABILITY_HOOKS | frozenset(
+        {"offload", "onload"}
+    )
 
     def __init__(
         self,
@@ -101,14 +104,14 @@ class ProcessEnv(Generic[EnvT]):
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        self._remote_physical: bool = False
         self._remote_has_custom_on_release: bool = False
-        self._remote_capabilities: dict[str, bool] = {}
+        self._remote_physical: bool = False
+        self._remote_hooks: frozenset[str] = frozenset()
         self._reset_has_var_kw: bool = True
         self._reset_params: frozenset[str] = frozenset()
         self._remote_attrs: dict[str, Any] = {}
         self._metadata: dict[str, Any] = {}
-        self._is_start_value: bool = False
+        self._pending_is_start: bool | None = None
 
         self._spawn()
 
@@ -165,26 +168,29 @@ class ProcessEnv(Generic[EnvT]):
         return dict(self._remote_meta)
 
     @property
-    def physical(self) -> bool:
-        """Whether the child environment controls physical hardware."""
-        return self._remote_physical
-
-    @property
     def has_custom_on_release(self) -> bool:
         """Whether the child environment overrides :meth:`Env.on_release`."""
         return self._remote_has_custom_on_release
 
+    @property
+    def physical(self) -> bool:
+        """Whether the child environment controls physical hardware."""
+        return self._remote_physical
+
     def supports_hook(self, name: str) -> bool:
         """Return whether the child environment defines an optional server hook."""
-        if name == "offload":
-            return self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN or bool(
-                self._remote_capabilities.get("native_offload", False)
+        if name in ("offload", "onload"):
+            return (
+                self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN
+                or name in self._remote_hooks
             )
-        if name == "onload":
-            return self._process_cfg.offload == OffloadMode.PROCESS_RESPAWN or bool(
-                self._remote_capabilities.get("native_onload", False)
+        if name == "state_api":
+            return (
+                "get_state" in self._remote_hooks and "load_state" in self._remote_hooks
             )
-        return bool(self._remote_capabilities.get(name, False))
+        if name == "instance_spec":
+            return "spec" in self._remote_hooks
+        return name in self._remote_hooks
 
     @property
     def reset_signature_info(self) -> tuple[bool, frozenset[str]]:
@@ -211,17 +217,9 @@ class ProcessEnv(Generic[EnvT]):
         """Static ``metadata`` dict reported by the child environment (e.g. ``render_fps``)."""
         return dict(self._metadata)
 
-    @property
-    def is_start(self) -> bool:
-        """Last ``is_start`` flag value written to the child environment."""
-        return self._is_start_value
-
-    @is_start.setter
-    def is_start(self, value: bool) -> None:
-        self._is_start_value = bool(value)
-        self._send_op(
-            "setattr", ("is_start", self._is_start_value), method_name="setattr"
-        )
+    def set_pending_is_start(self, value: bool | None) -> None:
+        """Queue ``is_start`` to be applied inside the child process on the next :meth:`reset`."""
+        self._pending_is_start = bool(value) if value is not None else None
 
     def _spawn(self) -> None:
         ctx: Any = multiprocessing.get_context(self._process_cfg.start_method.value)
@@ -291,25 +289,14 @@ class ProcessEnv(Generic[EnvT]):
                         "and cannot deliver out-of-band request_stop() calls."
                     )
                 self._remote_methods = frozenset(payload.get("methods") or ())
-                self._remote_physical = bool(payload.get("physical", False))
                 self._remote_has_custom_on_release = bool(
                     payload.get("has_custom_on_release", False)
                 )
-                self._remote_capabilities = {
-                    "chunk_step": bool(payload.get("has_chunk_step", False)),
-                    "evaluate": bool(payload.get("has_evaluate", False)),
-                    "prepare_actions": bool(payload.get("has_prepare_actions", False)),
-                    "get_state": bool(payload.get("has_get_state", False)),
-                    "load_state": bool(payload.get("has_load_state", False)),
-                    "state_api": bool(payload.get("has_state_api", False)),
-                    "native_offload": bool(payload.get("has_native_offload", False)),
-                    "native_onload": bool(payload.get("has_native_onload", False)),
-                    "instance_spec": bool(payload.get("has_instance_spec", False)),
-                }
+                self._remote_physical = bool(payload.get("physical", False))
+                self._remote_hooks = frozenset(payload.get("hooks") or ())
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())
                 self._remote_attrs = dict(payload.get("attrs") or {})
-                self._is_start_value = bool(payload.get("is_start", False))
                 if isinstance(payload.get("metadata"), dict):
                     self._metadata = dict(payload["metadata"])
         except BaseException:
@@ -499,6 +486,10 @@ class ProcessEnv(Generic[EnvT]):
 
     def reset(self, *args: Any, **kwargs: Any) -> Any:
         """Forward ``reset()`` to the child environment."""
+        pending = self._pending_is_start
+        self._pending_is_start = None
+        if pending is not None and "is_start" not in kwargs:
+            kwargs = {**kwargs, "is_start": pending}
         return self.call("reset", *args, **kwargs)
 
     def step(self, *args: Any, **kwargs: Any) -> Any:
@@ -522,7 +513,7 @@ class ProcessEnv(Generic[EnvT]):
         ``offload()`` method, forwards all arguments to the child instead.
         """
         if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
-            if self._remote_capabilities.get("native_offload", False):
+            if "offload" in self._remote_hooks:
                 if keep_state is not None:
                     kwargs["keep_state"] = keep_state
                 return self.call("offload", *args, **kwargs)
@@ -587,7 +578,7 @@ class ProcessEnv(Generic[EnvT]):
         ``reset()`` explicitly before stepping.
         """
         if self._process_cfg.offload != OffloadMode.PROCESS_RESPAWN:
-            if self._remote_capabilities.get("native_onload", False):
+            if "onload" in self._remote_hooks:
                 if force is not None:
                     kwargs["force"] = force
                 return self.call("onload", *args, **kwargs)
@@ -607,9 +598,7 @@ class ProcessEnv(Generic[EnvT]):
         if name in self._remote_attrs:
             return self._remote_attrs[name]
         if name in self._remote_methods or name in self._CAPABILITY_HOOKS:
-            if name in self._CAPABILITY_HOOKS and not self._remote_capabilities.get(
-                name, False
-            ):
+            if name in self._CAPABILITY_HOOKS and name not in self._remote_hooks:
                 raise AttributeError(
                     f"'{type(self).__name__}' object has no attribute '{name}'"
                 )

@@ -2905,33 +2905,15 @@ def validate_embodied_cfg(cfg):
     return cfg
 
 
-def parse_sandboxes_cfg(sandboxes_cfg: Any) -> dict[str, Any]:
-    """Validate top-level ``sandboxes:`` mapping and build typed :class:`Sandbox` blueprints."""
-    from rlinf.envs.sandbox import SandboxRegistry
-
-    return SandboxRegistry.parse_named_configs(sandboxes_cfg)
-
-
-def resolve_env_sandbox(
-    sandbox_ref: Any,
-    sandboxes: Mapping[str, Any],
-    *,
-    path: str = "env",
-) -> Any:
-    """Resolve an ``env.<split>.sandbox`` name against top-level ``sandboxes:``."""
-    from rlinf.envs.sandbox import SandboxRegistry
-
-    return SandboxRegistry.resolve_named_ref(sandbox_ref, sandboxes, path=path)
-
-
 def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
     """Validate top-level ``sandboxes:`` plus env sandbox, endpoint, and compression settings."""
     from typing import get_args
 
     from rlinf.envs.process.config import ProcessConfig
+    from rlinf.envs.sandbox import SandboxRegistry
     from rlinf.scheduler.transport.codec import CompressionCodec
 
-    sandboxes = parse_sandboxes_cfg(cfg.get("sandboxes", None))
+    sandboxes = SandboxRegistry.parse_named_configs(cfg.get("sandboxes", None))
     env_root = cfg.get("env", None)
     if env_root is None:
         return
@@ -2978,7 +2960,9 @@ def validate_env_sandbox_cfg(cfg: DictConfig) -> None:
                 ProcessConfig.parse(raw_process, path=f"{path}.process")
             except TypeError as exc:
                 raise ValueError(str(exc)) from exc
-        resolve_env_sandbox(block.get("sandbox", None), sandboxes, path=path)
+        SandboxRegistry.resolve_named_ref(
+            block.get("sandbox", None), sandboxes, path=path
+        )
         comp = block.get("transport_compression", None)
         if comp is not None and str(comp) not in valid_compressions:
             raise ValueError(

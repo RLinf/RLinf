@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overlo
 from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
+from ..env import ActionContext, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
 from ..wrappers.spec import WrapperLike
 from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
@@ -168,7 +168,6 @@ class EnvClient(Generic[EnvT]):
             local_env_index=None,
             bound_env_num_envs=None,
             lease_active=False,
-            endpoints=None,
         )
 
     def _init_state(
@@ -193,7 +192,6 @@ class EnvClient(Generic[EnvT]):
         local_env_index: int | None,
         bound_env_num_envs: int | None,
         lease_active: bool,
-        endpoints: dict[str, str] | None,
         server_lease_ttl_s: float | None = None,
         wrappers: Sequence[str] | None = None,
     ) -> None:
@@ -239,8 +237,6 @@ class EnvClient(Generic[EnvT]):
         self._assigned_env_index: int | None = local_env_index
         self._bound_env_num_envs: int | None = bound_env_num_envs
         self._lease_active: bool = lease_active
-        self._endpoints: dict[str, str] = dict(endpoints) if endpoints else {}
-        self._pending_is_start: bool | None = None
         self._discovered: bool = env_table is not None and methods is not None
         self._closed: bool = False
         self._connect_lock: asyncio.Lock | None = None
@@ -278,7 +274,6 @@ class EnvClient(Generic[EnvT]):
             local_env_index=None,
             bound_env_num_envs=None,
             lease_active=False,
-            endpoints=None,
         )
         return inst
 
@@ -293,7 +288,6 @@ class EnvClient(Generic[EnvT]):
         parent: EnvClient[_LaunchEnvT],
         env_table: list[EnvEndpointInfo],
         lease_active: bool,
-        endpoints: dict[str, str] | None = None,
     ) -> EnvClient[_LaunchEnvT]:
         child_meta = dict(parent._meta)
         child_meta["num_envs"] = bound_env_num_envs
@@ -318,7 +312,6 @@ class EnvClient(Generic[EnvT]):
             local_env_index=local_env_index,
             bound_env_num_envs=bound_env_num_envs,
             lease_active=lease_active,
-            endpoints=endpoints,
             server_lease_ttl_s=parent._server_lease_ttl_s,
             wrappers=parent._wrappers,
         )
@@ -330,6 +323,7 @@ class EnvClient(Generic[EnvT]):
         cls,
         target: type[_LaunchEnvT],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
@@ -355,6 +349,7 @@ class EnvClient(Generic[EnvT]):
         cls,
         target: Callable[..., _LaunchEnvT],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
@@ -404,6 +399,7 @@ class EnvClient(Generic[EnvT]):
         cls,
         target: str | type[Any] | Callable[..., Any],
         *,
+        batched: bool | None = None,
         num_envs: int | Sequence[int] = 1,
         dir: str | Path = ".rlinf",
         python: str | Path | None = None,
@@ -428,6 +424,11 @@ class EnvClient(Generic[EnvT]):
         entry or first call, and shuts down cleanly when this client closes.
         """
         if isinstance(target, str):
+            if batched is not None:
+                raise ValueError(
+                    f"Cannot pass batched={batched!r} when launching registered "
+                    f"environment {target!r} by name; batched comes from its manifest."
+                )
             server: EnvServer[Any] = EnvServer.from_name(
                 target,
                 num_envs=num_envs,
@@ -449,6 +450,7 @@ class EnvClient(Generic[EnvT]):
         else:
             server = EnvServer(
                 target,
+                batched=batched,
                 num_envs=num_envs,
                 host=host,
                 port=port,
@@ -523,11 +525,6 @@ class EnvClient(Generic[EnvT]):
         raise RuntimeError("EnvClient is not connected yet.")
 
     @property
-    def endpoints(self) -> dict[str, str]:
-        """Protocol endpoints exposed by the bound sandbox (e.g. ``adb``, ``vnc``, ``ssh``)."""
-        return self._endpoints
-
-    @property
     def methods(self) -> frozenset[str]:
         """Whitelisted public methods advertised by the target :class:`EnvServer`."""
         return self._methods
@@ -574,15 +571,6 @@ class EnvClient(Generic[EnvT]):
     def supports_cooperative_stop(self) -> bool:
         """Cached cooperative-stop capability flag (zero network RPC)."""
         return bool(self._meta.get("supports_cooperative_stop", False))
-
-    @property
-    def is_start(self) -> bool:
-        """Pending ``is_start`` flag forwarded on the next :meth:`reset`."""
-        return bool(self._pending_is_start)
-
-    @is_start.setter
-    def is_start(self, value: bool) -> None:
-        self._pending_is_start = bool(value)
 
     def _bounded_timeout(self, cap_s: float) -> float:
         return cap_s if self._timeout_s is None else min(cap_s, self._timeout_s)
@@ -910,17 +898,12 @@ class EnvClient(Generic[EnvT]):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
         env_ids: Any = None,
-        batch_size: int | None = None,
         group_id: str | None = None,
         is_start: bool | None = None,
         **kwargs: Any,
     ) -> tuple[Any, Any]:
         """Reset this client's bound environment (claiming an instance on first reset)."""
         await self.connect()
-        effective_is_start = (
-            is_start if is_start is not None else self._pending_is_start
-        )
-        self._pending_is_start = None
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
@@ -930,12 +913,10 @@ class EnvClient(Generic[EnvT]):
             payload["options"] = options
         if env_ids is not None:
             payload["env_ids"] = env_ids
-        if batch_size is not None:
-            payload["batch_size"] = int(batch_size)
         if group_id is not None:
             payload["group_id"] = group_id
-        if effective_is_start is not None:
-            payload["is_start"] = bool(effective_is_start)
+        if is_start is not None:
+            payload["is_start"] = bool(is_start)
         if kwargs:
             payload["kwargs"] = kwargs
 
@@ -962,15 +943,8 @@ class EnvClient(Generic[EnvT]):
 
         self._bound_url = chosen_url
         self._lease_active = True
-        env_indices = reply.get("env_indices")
-        if isinstance(env_indices, list) and len(env_indices) == 1:
-            self._assigned_env_index = int(env_indices[0])
-        elif isinstance(env_indices, list) and len(env_indices) > 1:
-            self._assigned_env_index = None
-        elif "env_index" in reply:
+        if "env_index" in reply:
             self._assigned_env_index = int(reply["env_index"])
-        if isinstance(reply.get("endpoints"), Mapping):
-            self._endpoints = dict(reply["endpoints"])
         if isinstance(reply.get("methods"), list):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
@@ -1179,41 +1153,40 @@ class EnvClient(Generic[EnvT]):
                 parent=self,
                 env_table=[branch_entry],
                 lease_active=True,
-                endpoints=dict(item.get("endpoints") or {}),
             )
             branch._ensure_heartbeat_running()
             self._root_client._child_views.add(branch)
             branches.append(branch)
         return branches
 
-    async def _set_phase(self, phase: EnvPhase) -> None:
+    async def _post_pause_resume(self, route: str) -> None:
         await self.connect()
-        payload: dict[str, Any] = {"phase": phase.value}
+        payload: dict[str, Any] = {}
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
             payload["lease_id"] = self._lease_id
             await self._require_target_http().post(
-                "/phase", payload, timeout_s=self._timeout_s
+                route, payload, timeout_s=self._timeout_s
             )
             return
         if self._lease_active and self._bound_url is not None:
             payload["lease_id"] = self._lease_id
             await self._get_http_client(self._bound_url).post(
-                "/phase", payload, timeout_s=self._timeout_s
+                route, payload, timeout_s=self._timeout_s
             )
             return
         for url in self._unique_shard_urls():
             await self._get_http_client(url).post(
-                "/phase", payload, timeout_s=self._timeout_s
+                route, payload, timeout_s=self._timeout_s
             )
 
     async def pause(self) -> None:
-        """Signal ``actor_update`` phase to offload GPUs or pause sandboxes."""
-        await self._set_phase(EnvPhase.ACTOR_UPDATE)
+        """Pause hosted sandboxes or offload hosted GPU environments."""
+        await self._post_pause_resume("/pause")
 
     async def resume(self) -> None:
-        """Signal ``rollout`` phase to onload GPUs or resume sandboxes."""
-        await self._set_phase(EnvPhase.ROLLOUT)
+        """Resume paused sandboxes or onload offloaded GPU environments."""
+        await self._post_pause_resume("/resume")
 
     async def prefetch(
         self,
@@ -1598,10 +1571,6 @@ class SyncEnvClient(Generic[EnvT]):
         return self._client.url
 
     @property
-    def endpoints(self) -> dict[str, str]:
-        return self._client.endpoints
-
-    @property
     def methods(self) -> frozenset[str]:
         return self._client.methods
 
@@ -1624,14 +1593,6 @@ class SyncEnvClient(Generic[EnvT]):
     @property
     def supports_cooperative_stop(self) -> bool:
         return self._client.supports_cooperative_stop
-
-    @property
-    def is_start(self) -> bool:
-        return self._client.is_start
-
-    @is_start.setter
-    def is_start(self, value: bool) -> None:
-        self._client.is_start = bool(value)
 
     def connect(
         self,
@@ -1659,7 +1620,6 @@ class SyncEnvClient(Generic[EnvT]):
         seed: int | None = None,
         options: dict[str, Any] | None = None,
         env_ids: Any = None,
-        batch_size: int | None = None,
         group_id: str | None = None,
         is_start: bool | None = None,
         **kwargs: Any,
@@ -1669,7 +1629,6 @@ class SyncEnvClient(Generic[EnvT]):
                 seed=seed,
                 options=options,
                 env_ids=env_ids,
-                batch_size=batch_size,
                 group_id=group_id,
                 is_start=is_start,
                 **kwargs,

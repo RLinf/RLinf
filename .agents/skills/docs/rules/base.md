@@ -46,7 +46,7 @@ When completeness and readability pull in opposite directions, cut from the main
 
 ## Be accurate
 
-- Check every name, command, config key, path, and value against the code before you write it. Model and env names are the string values of `SupportedModel` in `rlinf/config.py` and the keys of `BUILTIN_ENV_MANIFESTS` in `rlinf/envs/builtins.py`.
+- Check every name, command, config key, path, and value against the code before you write it. Model and env names are the string values of `SupportedModel` in `rlinf/config.py` and the registered names returned by `EnvRegistry.list_envs()` (`@register_env` in `rlinf/envs/sim/<name>/__init__.py`, `rlinf/envs/real/__init__.py`, and `rlinf/envs/shell_env.py`).
 - Read the code instead of guessing behavior from a name, and describe what the code does today, not what a design intends.
 - When a change alters a public name, a type relationship, or a lifecycle, update every page that describes it in the same change.
 - Use one term per concept across the docs ([glossary.md](glossary.md)).

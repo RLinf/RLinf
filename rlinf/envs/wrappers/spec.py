@@ -16,40 +16,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-from ..install.manifest import EnvManifest
-
-
-def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
-    if isinstance(cfg, Mapping):
-        return cfg.get(key, default)
-    return getattr(cfg, key, default)
-
-
-def _to_plain_data(value: Any) -> Any:
-    """Convert OmegaConf containers and Paths into plain JSON-serializable data."""
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    try:
-        from omegaconf import OmegaConf
-
-        if OmegaConf.is_config(value):
-            return OmegaConf.to_container(value, resolve=True)
-    except ImportError:
-        pass
-    if isinstance(value, Mapping):
-        return {str(k): _to_plain_data(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_plain_data(v) for v in value]
-    if isinstance(value, Path):
-        return str(value)
-    return value
+from ..manifest import EnvManifest, cfg_get, import_target, to_plain_data
 
 
 @dataclass(frozen=True)
@@ -111,7 +85,8 @@ class WrapperSpec:
         if self.name is not None:
             return self.name
         if isinstance(self.target, str):
-            return self.target.rsplit(":", 1)[-1]
+            attr = self.target.rsplit(":", 1)[-1]
+            return attr.split(".", 1)[0]
         bound_self = getattr(self.target, "__self__", None)
         if isinstance(bound_self, type):
             return bound_self.__name__
@@ -120,10 +95,18 @@ class WrapperSpec:
     def resolve_target(self) -> Callable[..., Any]:
         """Resolve ``target`` to a Python callable."""
         if isinstance(self.target, str):
-            return EnvManifest._import_target(
-                self.target, field_name="WrapperSpec.target"
-            )
+            return import_target(self.target, field_name="WrapperSpec.target")
         return self.target
+
+    def resolve_wrapper_class(self) -> type[Any] | None:
+        """Return the underlying wrapper class when ``target`` is a class or classmethod."""
+        fn = self.resolve_target()
+        if isinstance(fn, type):
+            return fn
+        bound_self = getattr(fn, "__self__", None)
+        if isinstance(bound_self, type):
+            return bound_self
+        return None
 
     @staticmethod
     def _accepts_wrapper_ctx(fn: Callable[..., Any]) -> bool:
@@ -152,9 +135,9 @@ class WrapperSpec:
         )
         data: dict[str, Any] = {"target": target_ref}
         if self.args:
-            data["args"] = [_to_plain_data(a) for a in self.args]
+            data["args"] = [to_plain_data(a) for a in self.args]
         if self.kwargs:
-            data["kwargs"] = {str(k): _to_plain_data(v) for k, v in self.kwargs.items()}
+            data["kwargs"] = {str(k): to_plain_data(v) for k, v in self.kwargs.items()}
         if self.name is not None:
             data["name"] = self.name
         return data
@@ -235,8 +218,19 @@ def apply_wrappers(
 ) -> Any:
     """Wrap ``env`` through ``wrappers`` in order (innermost first, outermost last)."""
     wrapped = env
-    for spec in wrappers:
-        wrapped = spec.apply(wrapped, ctx=ctx)
+    built: list[Any] = []
+    try:
+        for spec in wrappers:
+            wrapped = spec.apply(wrapped, ctx=ctx)
+            built.append(wrapped)
+    except BaseException:
+        for layer in reversed(built):
+            close_fn = getattr(layer, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+                break
+        raise
     return wrapped
 
 
@@ -247,7 +241,7 @@ def build_wrappers_from_cfg(
     video_sub_dir: str | None = None,
     rank: int | None = None,
 ) -> list[WrapperSpec]:
-    """Assemble ordered server-side :class:`WrapperSpec`s from an env YAML config.
+    """Assemble ordered server-side :class:`WrapperSpec` entries from an env YAML config.
 
     Supports both standard embodied config blocks (``delay_sampler``,
     ``video_cfg``, ``data_collection``) and generic declarative ``wrappers:``
@@ -259,14 +253,14 @@ def build_wrappers_from_cfg(
         specs.append(
             WrapperSpec(
                 target="rlinf.envs.wrappers.insert_delay:InsertDelay.from_cfg",
-                kwargs={"delay_cfg": _to_plain_data(delay_sampler)},
+                kwargs={"delay_cfg": to_plain_data(delay_sampler)},
                 name="InsertDelay",
             )
         )
 
-    video_cfg = _cfg_get(env_cfg, "video_cfg", None)
-    if video_cfg is not None and _cfg_get(video_cfg, "save_video", False):
-        video_kwargs: dict[str, Any] = {"video_cfg": _to_plain_data(video_cfg)}
+    video_cfg = cfg_get(env_cfg, "video_cfg", None)
+    if video_cfg is not None and cfg_get(video_cfg, "save_video", False):
+        video_kwargs: dict[str, Any] = {"video_cfg": to_plain_data(video_cfg)}
         if video_sub_dir is not None:
             video_kwargs["video_sub_dir"] = video_sub_dir
         specs.append(
@@ -277,9 +271,9 @@ def build_wrappers_from_cfg(
             )
         )
 
-    data_collection = _cfg_get(env_cfg, "data_collection", None)
-    if data_collection is not None and _cfg_get(data_collection, "enabled", False):
-        dc_kwargs: dict[str, Any] = {"data_collection": _to_plain_data(data_collection)}
+    data_collection = cfg_get(env_cfg, "data_collection", None)
+    if data_collection is not None and cfg_get(data_collection, "enabled", False):
+        dc_kwargs: dict[str, Any] = {"data_collection": to_plain_data(data_collection)}
         if rank is not None:
             dc_kwargs["rank"] = int(rank)
         specs.append(
@@ -290,9 +284,9 @@ def build_wrappers_from_cfg(
             )
         )
 
-    raw_wrappers = _cfg_get(env_cfg, "wrappers", None)
+    raw_wrappers = cfg_get(env_cfg, "wrappers", None)
     if raw_wrappers is not None:
-        plain_wrappers = _to_plain_data(raw_wrappers)
+        plain_wrappers = to_plain_data(raw_wrappers)
         if isinstance(plain_wrappers, (str, bytes, Mapping)) or not isinstance(
             plain_wrappers, Sequence
         ):

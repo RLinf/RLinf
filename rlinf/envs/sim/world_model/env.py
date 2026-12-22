@@ -783,9 +783,11 @@ class WorldModelEnv:
         """Adapt actions according to the wrapped world-model task type."""
         from collections.abc import Mapping
 
-        wm_env_type = context.wm_env_type
-        if wm_env_type is None and isinstance(context.env_cfg, Mapping):
-            wm_env_type = context.env_cfg.get("wm_env_type")
+        wm_env_type = (
+            context.env_cfg.get("wm_env_type")
+            if isinstance(context.env_cfg, Mapping)
+            else None
+        )
         if wm_env_type == "libero":
             from rlinf.envs.sim.libero.libero_env import LiberoEnv
 

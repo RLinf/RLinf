@@ -23,7 +23,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from ..install.manifest import EnvManifest
+from ..manifest import EnvManifest
 from .base import (
     CoWWorkspaceMixin,
     ExecResult,
@@ -101,7 +101,6 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         if bwrap_bin is None:
             return SandboxCapabilities(
                 isolation=IsolationLevel.OS,
-                supports_fork=True,
                 available=False,
                 reason="`bwrap` binary not found in PATH",
             )
@@ -123,13 +122,11 @@ class BwrapSandbox(LocalWorkspaceSandbox):
             err = (proc.stderr or proc.stdout).strip()
             return SandboxCapabilities(
                 isolation=IsolationLevel.OS,
-                supports_fork=True,
                 available=False,
                 reason=f"bwrap namespace check failed: {err}",
             )
         return SandboxCapabilities(
             isolation=IsolationLevel.OS,
-            supports_fork=True,
             available=True,
         )
 
