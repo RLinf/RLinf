@@ -51,6 +51,7 @@ __all__ = [
     "decode_and_hash_images",
     "decode_base64_image",
     "extract_content_hash_from_url",
+    "sniff_media_type",
 ]
 
 CONTENT_HASH_PREFIX = "sha256:"
@@ -64,7 +65,7 @@ class MediaStoreCapacityError(RuntimeError):
     """Raised when storing new images would exceed ``max_media_store_bytes``."""
 
 
-def _sniff_media_type(raw: bytes) -> str:
+def sniff_media_type(raw: bytes) -> str:
     """Infer an image MIME type from magic bytes."""
     if raw.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -115,7 +116,7 @@ def decode_base64_image(encoded: str) -> tuple[bytes, str]:
         raise ValueError(f"invalid base64 image payload: {exc}") from exc
     if not raw:
         raise ValueError("decoded image payload is empty")
-    media_type = declared_mime or _sniff_media_type(raw)
+    media_type = declared_mime or sniff_media_type(raw)
     return raw, media_type
 
 

@@ -76,6 +76,15 @@ class RolloutBuffer:
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason: dict[str, int] = {}
+        self._step_finished_groups = 0
+        self._step_scored_groups = 0
+        self._step_finished_trajectories = 0
+        self._step_raw_reward_sum = 0.0
+        self._step_raw_reward_count = 0
+        self._step_equal_reward_groups = 0
+        self._step_mixed_groups = 0
+        self._step_raw_gen_tokens = 0
+        self._step_raw_generate_calls = 0
         self._step_admission_wait: dict[str, float] = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
@@ -264,6 +273,28 @@ class RolloutBuffer:
             task["issue_versions"][group_id] = issue_version
         return group_id, issue_version
 
+    def record_completed_group(self, metadata: GroupMetadata) -> None:
+        """Record pre-filter rollout metrics for one completed query group."""
+        self._step_finished_groups += 1
+        self._step_raw_gen_tokens += int(metadata.num_gen_tokens)
+        self._step_raw_generate_calls += int(metadata.num_generate_calls)
+        rewards = metadata.rewards
+        if not rewards:
+            return
+        self._step_finished_trajectories += len(rewards)
+        scored = [reward for reward in rewards if reward is not None]
+        if not scored:
+            return
+        self._step_raw_reward_sum += float(sum(scored))
+        self._step_raw_reward_count += len(scored)
+        if len(scored) != len(rewards):
+            return
+        self._step_scored_groups += 1
+        if rewards_all_equal(scored):
+            self._step_equal_reward_groups += 1
+        else:
+            self._step_mixed_groups += 1
+
     def record_result(self, result: Any, metadata: GroupMetadata) -> int:
         """Buffer one finished group and return its group id.
 
@@ -426,6 +457,18 @@ class RolloutBuffer:
             "size": self._buffered_groups(),
             "issued_groups": self._step_issued_groups,
             "dropped_groups": self._step_dropped_groups,
+            "finished_groups": self._step_finished_groups,
+            "finished_trajectories": self._step_finished_trajectories,
+            "finished_trajectories_per_hour": (
+                self._step_finished_trajectories * 3600.0 / window
+                if window > 0
+                else 0.0
+            ),
+            "raw_gen_tokens": self._step_raw_gen_tokens,
+            "raw_gen_tokens_per_s": (
+                self._step_raw_gen_tokens / window if window > 0 else 0.0
+            ),
+            "raw_generate_calls": self._step_raw_generate_calls,
             "inflight_groups": self.inflight_groups(),
             "inflight_group_limit": self._inflight_group_limit(),
             "batch_issue_versions": self._step_batch_issue_versions,
@@ -442,11 +485,31 @@ class RolloutBuffer:
                 len(task["repeatedly_dropped_samples"]) for task in self.tasks.values()
             ),
         }
+        if self._step_raw_reward_count > 0:
+            metrics["raw_rollout_reward_mean"] = (
+                self._step_raw_reward_sum / self._step_raw_reward_count
+            )
+        if self._step_scored_groups > 0:
+            metrics["group_equal_reward_rate"] = (
+                self._step_equal_reward_groups / self._step_scored_groups
+            )
+            metrics["group_mixed_rate"] = (
+                self._step_mixed_groups / self._step_scored_groups
+            )
         for reason, count in self._step_dropped_by_reason.items():
             metrics[f"dropped_{reason}"] = count
         self._step_issued_groups = 0
         self._step_dropped_groups = 0
         self._step_dropped_by_reason = {}
+        self._step_finished_groups = 0
+        self._step_scored_groups = 0
+        self._step_finished_trajectories = 0
+        self._step_raw_reward_sum = 0.0
+        self._step_raw_reward_count = 0
+        self._step_equal_reward_groups = 0
+        self._step_mixed_groups = 0
+        self._step_raw_gen_tokens = 0
+        self._step_raw_generate_calls = 0
         self._step_admission_wait = {
             "buffer_full": 0.0,
             "inflight_limit": 0.0,
@@ -617,6 +680,7 @@ class RolloutBufferWorker(Worker):
                 result = None
             else:
                 metadata = result.group_metadata()
+            self.buffer.record_completed_group(metadata)
             if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
                 await self._release_payload(metadata)
                 self.buffer.drop_group(

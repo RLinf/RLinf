@@ -319,6 +319,7 @@ def test_get_step_batch_assembles_delivered_groups(monkeypatch):
     actor.enable_dp_load_balance = False
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
+    actor._mm_image_cache = {}
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -351,6 +352,7 @@ def test_ma_fsdp_actor_get_step_batch_assembles_delivered_groups(monkeypatch):
     actor.enable_dp_load_balance = False
     payload_channel = _StubPayloadChannel("Payload", {7: _sample_group_payload(7)})
     actor._payload_channels = [payload_channel]
+    actor._mm_image_cache = {}
     delivery = GroupDelivery(
         group_id=7,
         task_name="searchr1",
@@ -4487,21 +4489,20 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
 
     mm_payload = GroupPayload(
         group_id=9,
+        image_blobs={"h0": b"img"},
         parts=[
             PayloadPart(
                 group_id=9,
                 traj_index=0,
                 turn_index=0,
-                input_ids=[],
+                input_ids=[99, 2],
                 output_ids=[3],
                 logprobs=[-0.1],
                 version_start=1,
                 weight_version=1,
                 finish_reason={"type": "stop"},
-                delta_text="hello",
-                image_data=None,
-                output_text="ok",
-                prompt_tokens=1,
+                image_hashes=["h0"],
+                prompt_tokens=2,
             ),
             PayloadPart(
                 group_id=9,
@@ -4552,6 +4553,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
         actor.mbridge = mbridge_flag
         actor.model = model_list
         actor._mm_processor = None
+        actor._mm_image_cache = {}
         actor._payload_channels = [_StubPayloadChannel("Payload", {9: mm_payload})]
         with pytest.raises(NotImplementedError, match="Megatron-Bridge Qwen3VLModel"):
             actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
@@ -4621,7 +4623,7 @@ def test_ma_megatron_actor_rejects_multimodal_payloads_and_forwards_inputs(
 def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeypatch):
     """Bridge VLM actor assembles multimodal deliveries and runs real ragged packing."""
     pytest.importorskip("megatron.bridge")
-    import base64
+    import hashlib
     import io
 
     from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
@@ -4641,22 +4643,21 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
 
     fake_vlm = _FakeBridgeVLM.__new__(_FakeBridgeVLM)
 
-    class _FakeProcessor:
-        def __call__(
-            self, *, text, images=None, return_tensors="pt", padding=True, **kwargs
-        ):
-            del return_tensors, padding, kwargs
-            toks = [ord(ch) for ch in text[0]]
-            out = {"input_ids": torch.tensor([toks], dtype=torch.long)}
-            if images:
-                out["pixel_values"] = torch.ones((len(images), 3), dtype=torch.float32)
-                out["image_grid_thw"] = torch.tensor(
+    class _FakeImageProcessor:
+        merge_size = 2
+
+        def __call__(self, *, images, return_tensors="pt", device=None):
+            del return_tensors, device
+            return {
+                "pixel_values": torch.ones((len(images), 3), dtype=torch.float32),
+                "image_grid_thw": torch.tensor(
                     [[1, 2, 2]] * len(images), dtype=torch.long
-                )
-                out["mm_token_type_ids"] = torch.tensor(
-                    [[1] + [0] * (len(toks) - 1)], dtype=torch.long
-                )
-            return out
+                ),
+            }
+
+    class _FakeProcessor:
+        image_token_id = 65
+        image_processor = _FakeImageProcessor()
 
     load_calls: list[tuple[str, bool]] = []
     fake_processor = _FakeProcessor()
@@ -4669,24 +4670,24 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
 
     buf = io.BytesIO()
     Image.new("RGB", (2, 2), color=(10, 20, 30)).save(buf, format="PNG")
-    img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    img_bytes = buf.getvalue()
+    img_hash = hashlib.sha256(img_bytes).hexdigest()
 
     mm_payload = GroupPayload(
         group_id=9,
+        image_blobs={img_hash: img_bytes},
         parts=[
             PayloadPart(
                 group_id=9,
                 traj_index=0,
                 turn_index=0,
-                input_ids=[],
+                input_ids=[65, 66],
                 output_ids=[201, 202],
                 logprobs=[-0.5, -0.25],
                 version_start=1,
                 weight_version=1,
                 finish_reason={"type": "stop"},
-                delta_text="AB",
-                image_data=[img_b64],
-                output_text="ok",
+                image_hashes=[img_hash],
                 prompt_tokens=2,
             ),
             PayloadPart(
@@ -4737,6 +4738,7 @@ def test_ma_megatron_actor_bridge_multimodal_receive_and_ragged_dispatch(monkeyp
     actor.model = [fake_vlm]
     actor._payload_channels = [payload_channel]
     actor._mm_processor = None
+    actor._mm_image_cache = {}
 
     assembled = actor._receive_rollout_result(_LocalDeliveryChannel(delivery))
     assert isinstance(assembled, DynamicRolloutResult)
