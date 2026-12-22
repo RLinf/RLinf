@@ -5335,6 +5335,7 @@ def test_world_model_env_must_match_the_policy_action_shape(monkeypatch, path, v
         validate_embodied_cfg(cfg)
 
 
+@pytest.mark.cpu_only
 def test_phyai_example_config_validates_and_shares_the_actor_checkpoint(
     phyai_example_cfg,
 ):
