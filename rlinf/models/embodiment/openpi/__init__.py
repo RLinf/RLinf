@@ -242,6 +242,9 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             ),
             is_nft=bool(OmegaConf.select(model_cfg, "is_nft", default=False)),
             rl_mode=str(OmegaConf.select(model_cfg, "rl_mode", default="default")),
+            collect_kl_stats=bool(
+                OmegaConf.select(model_cfg, "_collect_kl_stats", default=False)
+            ),
             config_name=config_name,
         )
         model = Pi0RL(
