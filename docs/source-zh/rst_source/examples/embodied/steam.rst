@@ -226,7 +226,7 @@ Step 3：CFG 训练
    rlinf train cfg_rl_openpi \
        data.advantage_tag=steam_k32_ensemble3_q30
 
-使用 :doc:`RLT <rlt>` 中的 ManiSkill 关节控制数据时，设置 ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` 与 ``actor.model.action_dim: 8``。完整 CFG 参数见 :doc:`RECAP <recap>`，策略评测见 :doc:`评测 </rst_source/evaluations/index>`。
+使用 :doc:`RLT <rlt>` 中的 ManiSkill 关节控制数据时，设置 ``actor.model.openpi.config_name: pi05_rlt_maniskill_joint`` 与 ``actor.model.action_dim: 8``。完整 CFG 参数见 :doc:`RECAP <recap>`，使用 ``openpi.task=cfg`` 评测 checkpoint 见 :ref:`评测 CFG Checkpoint <recap-cfg-eval>` 与 :doc:`评测 </rst_source/evaluations/index>`。
 
 .. dropdown:: 进阶用法（合并、重标注与可视化）
 
