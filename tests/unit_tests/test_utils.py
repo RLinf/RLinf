@@ -6765,8 +6765,9 @@ class TestSGLangServerArgsConfig:
             assert "moe_a2a_backend" not in eagle_map
             assert eagle_map["dtype"] == "bfloat16"
 
-        # NGRAM and blank algorithm have no draft weights and skip draft guards.
-        for alg in ("NGRAM", "", "  ", "NONE"):
+        # NGRAM has no draft weights; blank/"NONE" disables speculative decoding
+        # and strips the field so SGLang does not see a non-None sentinel string.
+        for alg in ("NGRAM", "", "  ", "NONE", "none"):
             res = build_server_args(
                 derived_args=base,
                 sglang_cfg={"speculative_algorithm": alg},
@@ -6777,6 +6778,10 @@ class TestSGLangServerArgsConfig:
                 log_info=logs.append,
             )
             assert res["load_format"] == "dummy"
+            if alg == "NGRAM":
+                assert res["speculative_algorithm"] == "NGRAM"
+            else:
+                assert "speculative_algorithm" not in res
             assert "speculative_draft_load_format" not in res
             assert "enable_draft_weights_cpu_backup" not in res
 

@@ -5657,6 +5657,19 @@ class TestMegatronSGLangWeightSync:
             auto_worker._build_server_args()["enable_draft_weights_cpu_backup"] is True
         )
 
+        # Blank or "NONE" speculative_algorithm strips the key so SGLang keeps
+        # its native None default instead of failing at startup.
+        for disabled_alg in ("", "  ", "NONE", "none"):
+            disabled_worker = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                sglang_options={"speculative_algorithm": disabled_alg},
+            )
+            disabled_args = disabled_worker._build_server_args()
+            assert "speculative_algorithm" not in disabled_args
+            assert ServerArgs(**disabled_args).speculative_algorithm is None
+
         # Missing enable_draft_weights_cpu_backup fails only when offloading.
         reduced_fields = set(extended_fields)
         reduced_fields.discard("enable_draft_weights_cpu_backup")

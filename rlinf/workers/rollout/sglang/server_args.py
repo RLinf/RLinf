@@ -212,6 +212,7 @@ def _apply_rl_speculative_guards(
         merged_args.get("speculative_algorithm")
     )
     if algorithm is None:
+        merged_args.pop("speculative_algorithm", None)
         return
 
     if is_rl_weight_sync:
