@@ -450,7 +450,7 @@ class AsyncSearchClient:
 
     def close(self) -> None:
         """Close the underlying HTTP client synchronously."""
-        self._http._close_sync()
+        self._http.close_sync()
 
     async def query_async(self, req_meta: dict[str, Any]) -> list[dict]:
         """Query local search server."""

@@ -99,6 +99,19 @@ def _is_msgpack_content_type(content_type: str) -> bool:
     )
 
 
+def _set_header_ci(
+    headers: dict[str, str], name: str, value: str, *, overwrite: bool = False
+) -> None:
+    """Set HTTP header ``name`` case-insensitively without duplicate keys."""
+    lower = name.lower()
+    existing = [k for k in headers if k.lower() == lower]
+    if existing and not overwrite:
+        return
+    for key in existing:
+        del headers[key]
+    headers[name] = value
+
+
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
 _T = TypeVar("_T")
 _HandlerT = TypeVar("_HandlerT", bound=Callable[..., Any])
@@ -859,7 +872,16 @@ class HTTPServer:
                     except (json.JSONDecodeError, TypeError):
                         pass
                 return {"__err__": err_msg, "__status__": int(result.status)}
-            if raw and (result.content_type or "").lower() == "application/json":
+            ct = (result.content_type or "").lower()
+            if _is_msgpack_content_type(ct):
+                return {
+                    "__ok__": (
+                        None
+                        if not raw
+                        else msgpack.unpackb(raw, raw=False, strict_map_key=False)
+                    )
+                }
+            if raw and (ct == "application/json" or ct.endswith("+json")):
                 return {"__ok__": json.loads(raw.decode("utf-8"))}
             return {"__ok__": raw}
         return {"__ok__": result}
@@ -2259,7 +2281,7 @@ class SyncHTTPClient:
 
     def close(self) -> None:
         """Synchronously close the underlying client and its background loop."""
-        self._client._close_sync()
+        self._client.close_sync()
 
     def __enter__(self) -> SyncHTTPClient:
         """Return self on sync context entry."""
@@ -2274,6 +2296,18 @@ class SyncHTTPClient:
         """Close the client on sync context exit."""
         del exc_type, exc, tb
         self.close()
+
+
+class _ClientHandles:
+    """Mutable transport handles owned by an HTTPClient without back-references."""
+
+    __slots__ = ("session", "conn", "ws_stream", "conn_detach_reader")
+
+    def __init__(self) -> None:
+        self.session: aiohttp.ClientSession | None = None
+        self.conn: Connection | None = None
+        self.ws_stream: WebSocketStream | None = None
+        self.conn_detach_reader: Callable[[], None] | None = None
 
 
 class HTTPClient:
@@ -2372,15 +2406,12 @@ class HTTPClient:
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
         self._headers = dict(headers) if headers else {}
 
-        self._session: aiohttp.ClientSession | None = None
-        self._conn: Connection | None = None
+        self._handles = _ClientHandles()
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
         self._conn_req_counter = itertools.count(1)
         self._conn_pending: dict[int, asyncio.Future[Any]] = {}
         self._conn_reader_task: asyncio.Task[None] | None = None
-        self._conn_detach_reader: Callable[[], None] | None = None
-        self._ws_stream: WebSocketStream | None = None
         self._ws_lock: asyncio.Lock | None = None
         self._ws_req_counter = itertools.count(1)
         self._ws_pending: dict[int, asyncio.Future[Any]] = {}
@@ -2419,6 +2450,38 @@ class HTTPClient:
     def closed(self) -> bool:
         """Return whether this client has been closed."""
         return self._closed
+
+    @property
+    def _session(self) -> aiohttp.ClientSession | None:
+        return self._handles.session
+
+    @_session.setter
+    def _session(self, value: aiohttp.ClientSession | None) -> None:
+        self._handles.session = value
+
+    @property
+    def _conn(self) -> Connection | None:
+        return self._handles.conn
+
+    @_conn.setter
+    def _conn(self, value: Connection | None) -> None:
+        self._handles.conn = value
+
+    @property
+    def _ws_stream(self) -> WebSocketStream | None:
+        return self._handles.ws_stream
+
+    @_ws_stream.setter
+    def _ws_stream(self, value: WebSocketStream | None) -> None:
+        self._handles.ws_stream = value
+
+    @property
+    def _conn_detach_reader(self) -> Callable[[], None] | None:
+        return self._handles.conn_detach_reader
+
+    @_conn_detach_reader.setter
+    def _conn_detach_reader(self, value: Callable[[], None] | None) -> None:
+        self._handles.conn_detach_reader = value
 
     def sync(self) -> SyncHTTPClient:
         """Return a synchronous :class:`SyncHTTPClient` sharing this client."""
@@ -2673,7 +2736,17 @@ class HTTPClient:
         self._conn = conn
         self._conn_id = conn_id
         loop = asyncio.get_running_loop()
-        self._conn_reader_task = loop.create_task(self._run_conn_reader(conn))
+        self._conn_reader_task = loop.create_task(
+            self._run_conn_reader(
+                weakref.ref(self),
+                conn,
+                self._conn_pending,
+                self._handles,
+                self._abort_event,
+                self._base_url,
+                self._effective_timeout_s(1.0),
+            )
+        )
         return conn
 
     async def _open_ws_stream(self) -> WebSocketStream:
@@ -2691,7 +2764,11 @@ class HTTPClient:
             raise RuntimeError("HTTPClient was closed during WebSocket connect.")
         self._ws_stream = stream
         loop = asyncio.get_running_loop()
-        self._ws_reader_task = loop.create_task(self._run_ws_reader(stream))
+        self._ws_reader_task = loop.create_task(
+            self._run_ws_reader(
+                weakref.ref(self), stream, self._ws_pending, self._handles
+            )
+        )
         return stream
 
     async def _open_custom_ws(self, path: str) -> WebSocketStream:
@@ -2817,8 +2894,9 @@ class HTTPClient:
     def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout | None:
         return self._build_timeout(timeout_s) if timeout_s is not None else None
 
+    @staticmethod
     def _fail_pending(
-        self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
+        pending: dict[int, asyncio.Future[Any]], exc: BaseException
     ) -> None:
         items = list(pending.values())
         pending.clear()
@@ -2826,7 +2904,12 @@ class HTTPClient:
             if not fut.done():
                 fut.set_exception(exc)
 
-    async def _wait_conn_readable(self, conn: Connection) -> None:
+    @staticmethod
+    async def _wait_conn_readable(
+        conn: Connection,
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+    ) -> None:
         loop = asyncio.get_running_loop()
         sock_fut: asyncio.Future[socket.socket | None] = loop.create_future()
 
@@ -2848,7 +2931,7 @@ class HTTPClient:
                 conn.unregister_recv_socket_callback(ch_id, _on_socket_ready)
             if sock is None:
                 raise EOFError("Connection transport closed.")
-        if self._closed:
+        if abort_event.is_set():
             raise EOFError("HTTPClient closed.")
         fd = sock.fileno()
         if fd < 0:
@@ -2860,8 +2943,8 @@ class HTTPClient:
             nonlocal reader_installed
             if reader_installed:
                 reader_installed = False
-                if self._conn_detach_reader is _remove_reader_once:
-                    self._conn_detach_reader = None
+                if handles.conn_detach_reader is _remove_reader_once:
+                    handles.conn_detach_reader = None
                 with contextlib.suppress(Exception):
                     loop.remove_reader(fd)
 
@@ -2872,13 +2955,24 @@ class HTTPClient:
 
         loop.add_reader(fd, _on_readable)
         reader_installed = True
-        self._conn_detach_reader = _remove_reader_once
+        handles.conn_detach_reader = _remove_reader_once
         try:
             await ready_fut
         finally:
             _remove_reader_once()
 
-    async def _run_conn_reader(self, conn: Connection) -> None:
+    @staticmethod
+    async def _run_conn_reader(
+        client_ref: weakref.ref[HTTPClient],
+        conn: Connection,
+        pending: dict[int, asyncio.Future[Any]],
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+        base_url: str,
+        delete_timeout_s: float,
+    ) -> None:
+        # Hold only a weakref to HTTPClient so unclosed sync clients can be
+        # garbage-collected even while the background loop runs this reader.
         try:
             inline_streak = 0
             while True:
@@ -2890,77 +2984,88 @@ class HTTPClient:
                         await asyncio.sleep(0)
                 else:
                     inline_streak = 0
-                    await self._wait_conn_readable(conn)
+                    await HTTPClient._wait_conn_readable(conn, handles, abort_event)
                     if conn.peek_next_recv_inline_ready():
                         reply = conn.recv()
                     else:
                         reply = await asyncio.to_thread(conn.recv)
                 req_id = reply.get("__id__") if isinstance(reply, dict) else None
                 if req_id is not None:
-                    fut = self._conn_pending.pop(int(req_id), None)
-                elif len(self._conn_pending) == 1:
-                    _, fut = self._conn_pending.popitem()
+                    fut = pending.pop(int(req_id), None)
+                elif len(pending) == 1:
+                    _, fut = pending.popitem()
                 else:
                     fut = None
                 if fut is not None and not fut.done():
                     fut.set_result(reply)
         except asyncio.CancelledError:
-            self._fail_pending(
-                self._conn_pending, RuntimeError("HTTPClient connection closed.")
+            HTTPClient._fail_pending(
+                pending, RuntimeError("HTTPClient connection closed.")
             )
             raise
         except Exception as exc:
-            self._fail_pending(self._conn_pending, exc)
-            if self._conn is conn:
-                conn_id = self._conn_id
-                self._conn = None
-                self._conn_id = None
+            HTTPClient._fail_pending(pending, exc)
+            if handles.conn is conn:
+                client = client_ref()
+                conn_id = client._conn_id if client is not None else None
+                handles.conn = None
+                if client is not None:
+                    client._conn_id = None
+                session = handles.session
+                client = None
                 with contextlib.suppress(Exception):
                     await asyncio.to_thread(conn.close, peer_dead=True)
-                if (
-                    conn_id is not None
-                    and self._session is not None
-                    and not self._session.closed
-                ):
+                if conn_id is not None and session is not None and not session.closed:
                     with contextlib.suppress(Exception):
-                        async with self._session.delete(
-                            f"{self._base_url}/__rlinf_connection__/{conn_id}",
+                        async with session.delete(
+                            f"{base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=min(self._effective_timeout_s(1.0), 1.0)
+                                total=min(delete_timeout_s, 1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
         finally:
-            if self._conn_reader_task is asyncio.current_task():
-                self._conn_reader_task = None
+            client = client_ref()
+            if (
+                client is not None
+                and client._conn_reader_task is asyncio.current_task()
+            ):
+                client._conn_reader_task = None
 
-    async def _run_ws_reader(self, ws_stream: WebSocketStream) -> None:
+    @staticmethod
+    async def _run_ws_reader(
+        client_ref: weakref.ref[HTTPClient],
+        ws_stream: WebSocketStream,
+        pending: dict[int, asyncio.Future[Any]],
+        handles: _ClientHandles,
+    ) -> None:
         try:
             while True:
                 reply = await ws_stream.recv()
                 req_id = reply.get("__id__") if isinstance(reply, dict) else None
                 if req_id is not None:
-                    fut = self._ws_pending.pop(int(req_id), None)
-                elif len(self._ws_pending) == 1:
-                    _, fut = self._ws_pending.popitem()
+                    fut = pending.pop(int(req_id), None)
+                elif len(pending) == 1:
+                    _, fut = pending.popitem()
                 else:
                     fut = None
                 if fut is not None and not fut.done():
                     fut.set_result(reply)
         except asyncio.CancelledError:
-            self._fail_pending(
-                self._ws_pending, RuntimeError("HTTPClient WebSocket closed.")
+            HTTPClient._fail_pending(
+                pending, RuntimeError("HTTPClient WebSocket closed.")
             )
             raise
         except Exception as exc:
-            self._fail_pending(self._ws_pending, exc)
-            if self._ws_stream is ws_stream:
-                self._ws_stream = None
+            HTTPClient._fail_pending(pending, exc)
+            if handles.ws_stream is ws_stream:
+                handles.ws_stream = None
                 with contextlib.suppress(Exception):
                     await ws_stream.close()
         finally:
-            if self._ws_reader_task is asyncio.current_task():
-                self._ws_reader_task = None
+            client = client_ref()
+            if client is not None and client._ws_reader_task is asyncio.current_task():
+                client._ws_reader_task = None
 
     async def _stop_conn_reader(self, *, abort_conn: bool = False) -> None:
         detach = self._conn_detach_reader
@@ -3258,7 +3363,9 @@ class HTTPClient:
             tagged = bool(self._json_tagged)
             req_headers = dict(headers) if headers else {}
             if tagged:
-                req_headers[HTTPServer.JSON_TAGGED_HEADER] = "1"
+                _set_header_ci(
+                    req_headers, HTTPServer.JSON_TAGGED_HEADER, "1", overwrite=True
+                )
             req_kwargs: dict[str, Any] = {
                 "params": str_params,
                 "headers": req_headers or None,
@@ -3277,10 +3384,12 @@ class HTTPClient:
 
         if mode == "http-msgpack":
             mp_headers = dict(headers) if headers else {}
-            mp_headers.setdefault("Accept", HTTPServer.MSGPACK_CONTENT_TYPE)
+            _set_header_ci(mp_headers, "Accept", HTTPServer.MSGPACK_CONTENT_TYPE)
             mp_body: bytes | None = None
             if verb == "POST" and data is not None:
-                mp_headers.setdefault("Content-Type", HTTPServer.MSGPACK_CONTENT_TYPE)
+                _set_header_ci(
+                    mp_headers, "Content-Type", HTTPServer.MSGPACK_CONTENT_TYPE
+                )
                 mp_body = msgpack.packb(data, use_bin_type=True)
             async with session.request(
                 verb,
@@ -3298,10 +3407,15 @@ class HTTPClient:
 
         # http-frame
         frame_headers = dict(headers) if headers else {}
-        frame_headers.setdefault("Accept", BinaryFrameCodec.CONTENT_TYPE)
+        _set_header_ci(frame_headers, "Accept", BinaryFrameCodec.CONTENT_TYPE)
         body: bytes | None = None
         if verb == "POST":
-            frame_headers["Content-Type"] = BinaryFrameCodec.CONTENT_TYPE
+            _set_header_ci(
+                frame_headers,
+                "Content-Type",
+                BinaryFrameCodec.CONTENT_TYPE,
+                overwrite=True,
+            )
             with self._codec.encode_frame(
                 data,
                 ring=self._send_ring,
@@ -3405,10 +3519,63 @@ class HTTPClient:
             and thread.is_alive()
             and thread is not threading.current_thread()
         ):
-            thread.join(timeout=2.0)
+            thread.join(timeout=5.0)
         if (thread is None or not thread.is_alive()) and not loop.is_closed():
             with contextlib.suppress(Exception):
                 loop.close()
+
+    @staticmethod
+    def _run_sync_loop_thread(
+        loop: asyncio.AbstractEventLoop,
+        ready: threading.Event,
+        handles: _ClientHandles,
+        abort_event: threading.Event,
+    ) -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            # Tear down any handles left open when GC stops an unclosed sync client.
+            abort_event.set()
+            detach = handles.conn_detach_reader
+            handles.conn_detach_reader = None
+            if detach is not None:
+                with contextlib.suppress(Exception):
+                    detach()
+            if handles.conn is not None:
+                with contextlib.suppress(Exception):
+                    handles.conn.abort_local("HTTPClient loop stopping")
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(
+                        asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=1.5,
+                        )
+                    )
+            ws = handles.ws_stream
+            handles.ws_stream = None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(asyncio.wait_for(ws.close(), timeout=1.0))
+            conn = handles.conn
+            handles.conn = None
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close(peer_dead=True)
+            session = handles.session
+            handles.session = None
+            if session is not None and not session.closed:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(
+                        asyncio.wait_for(session.close(), timeout=1.5)
+                    )
+            with contextlib.suppress(Exception):
+                loop.run_until_complete(loop.shutdown_asyncgens())
 
     async def _shutdown_sync_loop(
         self, running_loop: asyncio.AbstractEventLoop
@@ -3567,29 +3734,11 @@ class HTTPClient:
         if self._sync_loop is None or self._sync_loop.is_closed():
             loop = asyncio.new_event_loop()
             ready = threading.Event()
-
-            def _run() -> None:
-                asyncio.set_event_loop(loop)
-                ready.set()
-                try:
-                    loop.run_forever()
-                finally:
-                    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        with contextlib.suppress(Exception):
-                            loop.run_until_complete(
-                                asyncio.wait_for(
-                                    asyncio.gather(*pending, return_exceptions=True),
-                                    timeout=1.5,
-                                )
-                            )
-                    with contextlib.suppress(Exception):
-                        loop.run_until_complete(loop.shutdown_asyncgens())
-
             thread = threading.Thread(
-                target=_run, name="rlinf-http-client-loop", daemon=True
+                target=self._run_sync_loop_thread,
+                args=(loop, ready, self._handles, self._abort_event),
+                name="rlinf-http-client-loop",
+                daemon=True,
             )
             thread.start()
             ready.wait()
@@ -3643,7 +3792,7 @@ class HTTPClient:
         self._loop = None
         self._finalize_client_close_trace()
 
-    def _close_sync(self) -> None:
+    def close_sync(self) -> None:
         """Synchronously close the client and stop any background event loop."""
         self._closed = True
         self._abort_event.set()

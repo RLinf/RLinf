@@ -278,7 +278,7 @@ class InferenceHTTPClient:
         if self._async_http is not None:
             async_http = self._async_http
             self._async_http = None
-            async_http._close_sync()
+            async_http.close_sync()
 
     async def aclose(self) -> None:
         """Close any underlying HTTP clients asynchronously."""
@@ -351,8 +351,11 @@ class InferenceHTTPClient:
             from rlinf.utils.msgpack_codec import pack_msgpack
 
             ct = "application/msgpack"
-            request_headers.setdefault("Content-Type", ct)
-            request_headers.setdefault("Accept", ct)
+            lower_keys = {k.lower() for k in request_headers}
+            if "content-type" not in lower_keys:
+                request_headers["Content-Type"] = ct
+            if "accept" not in lower_keys:
+                request_headers["Accept"] = ct
             return request_headers, pack_msgpack(cls._to_msgpackable(body)), None
         return request_headers, None, body
 
@@ -370,9 +373,9 @@ class InferenceHTTPClient:
                     "expected a msgpack response, got content-type="
                     f"{resp.headers.get('content-type')!r}"
                 )
-            from rlinf.utils.msgpack_codec import unpack_numpy_payload
+            from rlinf.utils.msgpack_codec import unpack_msgpack
 
-            return resp.msgpack(object_hook=unpack_numpy_payload)
+            return unpack_msgpack(resp.body)
         if response_msgpack:
             content_type = resp.headers.get("content-type", "").lower()
             if "msgpack" not in content_type:

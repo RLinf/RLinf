@@ -1234,9 +1234,25 @@ def test_msgpack_codec_rejects_unsupported_dtypes():
     with pytest.raises(ValueError, match="Unsupported dtype"):
         pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
 
-    # Plain msgpack decoding supports non-string map keys without requiring msgspec.
+    # Non-string map keys decode cleanly without requiring msgspec.
     raw = msgpack.packb([{1: b"blob", "ok": True}], use_bin_type=True)
-    assert unpack_msgpack(raw, decode_numpy=False) == [{1: b"blob", "ok": True}]
+    assert unpack_msgpack(raw) == [{1: b"blob", "ok": True}]
+
+    # Case-insensitive header defaults do not overwrite lowercase caller headers.
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    req_headers, _, _ = InferenceHTTPClient._prepare_post_request(
+        {"a": 1},
+        headers={
+            "accept": "application/x-msgpack",
+            "content-type": "application/x-msgpack",
+        },
+        msgpack=True,
+    )
+    assert req_headers == {
+        "accept": "application/x-msgpack",
+        "content-type": "application/x-msgpack",
+    }
 
 
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):

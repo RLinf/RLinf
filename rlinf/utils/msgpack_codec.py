@@ -103,21 +103,13 @@ def pack_msgpack(payload: Any) -> bytes:
     return msgpack.packb(payload, default=pack_numpy_payload, use_bin_type=True)
 
 
-def unpack_msgpack(payload: bytes, *, decode_numpy: bool = True) -> Any:
-    """Deserialize MessagePack bytes, optionally rebuilding NumPy values.
-
-    Args:
-        payload: Raw ``application/msgpack`` bytes.
-        decode_numpy: When ``True``, rebuild ``__ndarray__`` and
-            ``__npgeneric__`` markers into NumPy arrays and scalars.
-    """
+def unpack_msgpack(payload: bytes) -> Any:
+    """Deserialize MessagePack bytes with NumPy support."""
     import msgpack
 
-    if decode_numpy:
-        return msgpack.unpackb(
-            payload,
-            object_hook=unpack_numpy_payload,
-            raw=False,
-            strict_map_key=False,
-        )
-    return msgpack.unpackb(payload, raw=False, strict_map_key=False)
+    return msgpack.unpackb(
+        payload,
+        object_hook=unpack_numpy_payload,
+        raw=False,
+        strict_map_key=False,
+    )

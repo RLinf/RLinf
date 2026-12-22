@@ -7419,7 +7419,7 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
     from http.server import BaseHTTPRequestHandler
     from http.server import HTTPServer as StdHTTPServer
 
-    from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
+    from rlinf.scheduler import HTTPClient, HTTPServer, SyncHTTPClient, TransportError
     from rlinf.scheduler.transport.codec import BinaryFrameCodec
 
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
@@ -7469,6 +7469,16 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 self.end_headers()
                 self.wfile.write(b"teapot")
                 return
+            if self.path == "/inspect_accept":
+                body = json.dumps({"accept": self.headers.get("Accept", "")}).encode(
+                    "utf-8"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             body = json.dumps(
                 {"raw": raw.decode("utf-8"), "hdr": self.headers.get("X-Key")}
             ).encode("utf-8")
@@ -7513,6 +7523,11 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
             )
             assert frame_reply == {"payload": {"n": 3}, "hdr": "t-1"}
 
+        with SyncHTTPClient(base_url, transport="auto") as auto_sync:
+            resp = auto_sync.request("GET", "/health")
+            assert resp.status == 200
+            assert resp.json() == {"status": "ok"}
+
         async def _run_async() -> None:
             async with HTTPClient(
                 base_url,
@@ -7528,8 +7543,32 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 assert resp.status == 200
                 assert resp.json() == {"raw": "hello", "hdr": "k-9"}
 
+            # Lowercase caller Accept/Content-Type headers must not be overwritten.
+            for mode in ("http-msgpack", "http-frame"):
+                async with HTTPClient(base_url, transport=mode) as client:
+                    res = await client.post(
+                        "/inspect_accept",
+                        {"x": 1},
+                        headers={"accept": "application/json"},
+                    )
+                    assert res == {"accept": "application/json"}
+
+            auto_async = HTTPClient(base_url, transport="auto")
+            try:
+                resp = await auto_async.request("GET", "/health")
+                assert resp.status == 200
+            finally:
+                await auto_async.close()
+
         asyncio.run(_run_async())
-        assert not any("__rlinf_transport_info__" in p for p in seen_paths)
+        assert not any(HTTPServer.TRANSPORT_INFO_PATH in p for p in seen_paths)
+        assert set(seen_paths) == {
+            "GET /health",
+            "POST /err",
+            "POST /frame",
+            "POST /echo",
+            "POST /inspect_accept",
+        }
     finally:
         server.shutdown()
         server.server_close()
@@ -7579,13 +7618,15 @@ def test_http_client_and_server_standard_msgpack():
                 assert "bad msgpack input" in err.value.message
 
             # JSON request -> automatic application/msgpack response decoding
-            async with HTTPClient(server.url, transport="http-json") as json_client:
-                out = await json_client.post(
-                    "/json_to_msgpack", {"prompt": "pick cube"}
-                )
-                assert out == [{"prompt": "pick cube", 0: b"blob"}]
+            # must be consistent across HTTP and upgraded transports (auto/ws-stream).
+            for mode in ("http-json", "ws-stream", "auto"):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    out = await client.post(
+                        "/json_to_msgpack", {"prompt": f"pick-{mode}"}
+                    )
+                    assert out == [{"prompt": f"pick-{mode}", 0: b"blob"}]
 
-            # SyncHTTPClient with http-msgpack and raw HTTPResponse.msgpack()
+            # SyncHTTPClient with http-msgpack, raw HTTPResponse.msgpack(), and close_sync()
             def _sync_calls() -> None:
                 with SyncHTTPClient(server.url, transport="http-msgpack") as sc:
                     sync_reply = sc.post("/echo", {"sync": b"ok"})
@@ -7603,6 +7644,75 @@ def test_http_client_and_server_standard_msgpack():
                     assert raw_resp.status == 200
                     assert raw_resp.msgpack()["echo"] == {"via": "raw"}
 
+                direct_client = HTTPClient(server.url, transport="http-msgpack")
+                direct_client.sync().post("/echo", {"direct": True})
+                direct_client.close_sync()
+                assert direct_client.closed
+
             await asyncio.to_thread(_sync_calls)
+
+    asyncio.run(_run())
+
+
+def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
+    """Unclosed SyncHTTPClient instances GC cleanly across HTTP and upgraded modes."""
+    import gc
+    import logging
+    import warnings
+    import weakref
+
+    from rlinf.scheduler import HTTPServer, SyncHTTPClient
+
+    async def _run() -> None:
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/ping")
+        def ping(data):
+            return {"pong": data["v"]}
+
+        async with server:
+
+            def _exercise_gc(mode: str) -> None:
+                client = SyncHTTPClient(server.url, transport=mode)
+                assert client.post("/ping", {"v": mode}) == {"pong": mode}
+                inner = client._client
+                client_ref = weakref.ref(inner)
+                loop = inner._sync_loop
+                thread = inner._sync_thread
+                session = inner._session
+                assert loop is not None and thread is not None and session is not None
+                del inner
+                del client
+                gc.collect()
+                assert client_ref() is None, (
+                    f"SyncHTTPClient(transport={mode!r}) leaked strong reference on GC"
+                )
+                assert not thread.is_alive(), (
+                    f"Background loop thread stayed alive after GC in mode={mode!r}"
+                )
+                assert loop.is_closed()
+                assert session.closed
+
+            with (
+                caplog.at_level(logging.ERROR, logger="asyncio"),
+                warnings.catch_warnings(record=True) as caught,
+            ):
+                warnings.simplefilter("always", ResourceWarning)
+                for mode in ("http-json", "ws-stream", "auto"):
+                    await asyncio.to_thread(_exercise_gc, mode)
+                gc.collect()
+
+            unclosed_warnings = [
+                str(w.message)
+                for w in caught
+                if "Unclosed client session" in str(w.message)
+                or "Unclosed connector" in str(w.message)
+            ]
+            assert not unclosed_warnings, (
+                f"Leaked session warnings: {unclosed_warnings}"
+            )
+            assert not any(
+                "Unclosed client session" in rec.getMessage() for rec in caplog.records
+            )
 
     asyncio.run(_run())

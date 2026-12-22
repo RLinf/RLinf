@@ -90,7 +90,7 @@ class HttpToolWorker(ToolWorker):
         clients = list(self._http_clients.values())
         self._http_clients.clear()
         for client in clients:
-            client._close_sync()
+            client.close_sync()
 
     async def _process_requests(self):
         async def send_request(session_id: str, request: ToolChannelRequest):
