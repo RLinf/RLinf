@@ -91,6 +91,7 @@ Each extension point is a registry or an enum. Register the component, select it
 | Policy loss | `@register_policy_loss(name)` in `rlinf/algorithms/registry.py` | `algorithm.loss_type` | `rlinf/algorithms/losses.py` |
 | Rule-based reward | `register_reward(name, cls)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | existing rewards in `rlinf/algorithms/rewards/` |
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
+| Visual token estimator | `@register_image_token_estimator(*processor_types)` in `rlinf/utils/multimodal.py` | `preprocessor_config.json` `image_processor_type` / `processor_class` | `extending/openai_agent.rst` |
 | Simulator | a `SupportedEnvType` member and a lazy-import branch in `get_env_cls()`; code in `rlinf/envs/sim/<name>/`; action formatting in `prepare_actions()` in `rlinf/envs/action_utils.py` | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
 | Robot or real-world task | `rlinf/robotics/` and `rlinf/envs/real/`, with fakes in `tests/robot_mocks/` | `env_type: real` | `extending/new_robot.rst`, `extending/new_task.rst` |
 | Task family | a runner in `rlinf/runners/` and an entry script in `examples/` | entry script | `concepts/execution_flow.rst` |

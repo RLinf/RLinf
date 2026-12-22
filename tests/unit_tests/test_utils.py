@@ -41,7 +41,17 @@ from rlinf.algorithms.utils import (
     compute_entropy_loss,
     safe_normalize,
 )
+from rlinf.config import SupportedModel, validate_cfg
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+from rlinf.models import validate_model_kl_cfg
+from rlinf.models.embodiment.openpi.kl import (
+    KL_CLIP_TRANSITION_MEAN,
+    KL_CLIP_TRANSITION_STD,
+    OpenPIKLController,
+    OpenPIUpdateKLProbe,
+    compute_kl_clip_scale,
+    gaussian_transition_kl,
+)
 from rlinf.runners.reasoning_runner import ReasoningRunner
 from rlinf.utils.distributed import balance_rollout_groups
 from rlinf.utils.metric_utils import (
@@ -54,7 +64,6 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
-from rlinf.workers.actor.update_kl_probe import UpdateKLProbe
 
 
 @pytest.mark.parametrize("left_pad", [False, True])
@@ -860,6 +869,528 @@ def test_embodied_loss_is_unchanged_without_importance_sampling():
     assert loss.item() == pytest.approx(-expected_ratio.mean().item())
     assert metrics["actor/ratio"] == pytest.approx(expected_ratio.mean().item())
     assert "actor/importance_sampling_weight" not in metrics
+
+
+def _kl_ctrl_cfg(**overrides):
+    cfg = OmegaConf.create(
+        {
+            "runner": {
+                "task_type": "embodied",
+                "use_training_pipeline": False,
+                "only_eval": False,
+                "per_worker_log": False,
+                "logger": {"log_path": "/tmp", "experiment_name": "test"},
+            },
+            "cluster": {"num_nodes": 1},
+            "actor": {
+                "training_backend": "fsdp",
+                "model": {
+                    "model_type": "openpi",
+                    "num_steps": 5,
+                    "openpi": {
+                        "task": "rl",
+                        "noise_method": "flow_sde",
+                        "noise_level": 0.5,
+                        "joint_logprob": False,
+                        "is_nft": False,
+                        "num_steps": 5,
+                        "train_expert_only": True,
+                    },
+                },
+            },
+            "rollout": {"rollout_backend": "huggingface", "model": {}},
+            "algorithm": {
+                "kl_clip_target": 0.05,
+                "loss_type": "actor_critic",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "recompute_logprobs": False,
+                "update_epoch": 2,
+            },
+        }
+    )
+    for key, value in overrides.items():
+        OmegaConf.update(cfg, key, value, merge=False, force_add=True)
+    return cfg
+
+
+def test_validate_openpi_kl_cfg_accepts_valid_and_derives_flag():
+    # Default actor_critic + omitted rollout_backend + case-insensitive task + kl_stop.
+    cfg = _kl_ctrl_cfg(
+        **{
+            "algorithm.loss_type": "actor",
+            "actor.model.openpi.task": "RL",
+            "algorithm.kl_stop": {
+                "enabled": True,
+                "target_kl": 0.05,
+                "cache_prefix": True,
+            },
+        }
+    )
+    del cfg.rollout["rollout_backend"]
+    validate_model_kl_cfg(cfg, SupportedModel.OPENPI, only_eval=False)
+    assert cfg.actor.model.openpi._collect_kl_stats is True
+
+    # Struct configs with new rollout.model.openpi keys keep struct=True and reject bad overrides.
+    struct_cfg = _kl_ctrl_cfg()
+    del struct_cfg.actor.model.openpi["joint_logprob"]
+    del struct_cfg.actor.model.openpi["is_nft"]
+    OmegaConf.update(struct_cfg, "rollout.model", {"openpi": {"ignore_last": True}})
+    OmegaConf.set_struct(struct_cfg, True)
+    OmegaConf.set_struct(struct_cfg.actor.model.openpi, True)
+    validate_model_kl_cfg(struct_cfg, SupportedModel.OPENPI, only_eval=False)
+    assert OmegaConf.is_struct(struct_cfg) is True
+    assert OmegaConf.is_struct(struct_cfg.actor.model.openpi) is True
+    assert struct_cfg.actor.model.openpi._collect_kl_stats is True
+
+    bad_struct_cfg = _kl_ctrl_cfg()
+    del bad_struct_cfg.actor.model.openpi["joint_logprob"]
+    OmegaConf.update(
+        bad_struct_cfg, "rollout.model", {"openpi": {"joint_logprob": True}}
+    )
+    OmegaConf.set_struct(bad_struct_cfg, True)
+    OmegaConf.set_struct(bad_struct_cfg.actor.model.openpi, True)
+    with pytest.raises(ValueError, match="rollout.model.openpi.joint_logprob=False"):
+        validate_model_kl_cfg(bad_struct_cfg, SupportedModel.OPENPI, only_eval=False)
+
+    # Disabled kl_stop is allowed on non-OpenPI models; only_eval skips checks entirely.
+    non_openpi_disabled = _kl_ctrl_cfg(
+        **{"algorithm.kl_clip_target": None, "algorithm.kl_stop": {"enabled": False}}
+    )
+    validate_model_kl_cfg(non_openpi_disabled, SupportedModel.OPENVLA, only_eval=False)
+    eval_cfg = _kl_ctrl_cfg(
+        **{"algorithm.kl_clip_target": 0.0, "algorithm.kl_stop": True}
+    )
+    validate_model_kl_cfg(eval_cfg, SupportedModel.OPENPI, only_eval=True)
+
+
+def test_validate_openpi_kl_cfg_rejects_invalid():
+    stop = {"enabled": True, "target_kl": 0.05}
+    cases = [
+        (
+            {"algorithm.kl_clip_target": True},
+            "finite positive algorithm.kl_clip_target",
+        ),
+        (
+            {"algorithm.kl_clip_target": float("nan")},
+            "finite positive algorithm.kl_clip_target",
+        ),
+        ({"algorithm.kl_stop": True}, "Expected mapping for algorithm.kl_stop"),
+        ({"algorithm.kl_stop": {**stop, "extra": 1}}, "Unexpected keys"),
+        (
+            {"algorithm.kl_stop": {"enabled": "yes"}},
+            "boolean algorithm.kl_stop.enabled",
+        ),
+        (
+            {"algorithm.kl_stop": {**stop, "cache_prefix": 1}},
+            "boolean algorithm.kl_stop.cache_prefix",
+        ),
+        (
+            {"algorithm.kl_stop": {**stop, "target_kl": 0.0}},
+            "finite positive algorithm.kl_stop.target_kl",
+        ),
+        (
+            {
+                "algorithm.kl_stop": {**stop, "cache_prefix": True},
+                "actor.model.openpi.train_expert_only": False,
+            },
+            "cache_prefix requires",
+        ),
+        ({"algorithm.kl_stop": stop, "algorithm.update_epoch": 0}, "update_epoch >= 1"),
+        ({"runner.use_training_pipeline": True}, "use_training_pipeline"),
+        ({"actor.training_backend": "megatron"}, "training_backend"),
+        ({"algorithm.loss_type": "embodied_refl"}, "loss_type"),
+        ({"algorithm.logprob_type": "token_level"}, "logprob_type"),
+        ({"algorithm.reward_type": "action_level"}, "reward_type"),
+        ({"algorithm.envs": "bad"}, "Expected mapping for algorithm.envs"),
+        (
+            {"algorithm.envs": {"libero": "bad"}},
+            "Expected mapping for algorithm.envs.libero",
+        ),
+        (
+            {"algorithm.envs": {"libero": {"reward_type": "action_level"}}},
+            "reward_type",
+        ),
+        ({"rollout.rollout_backend": "sglang"}, "rollout_backend"),
+        ({"algorithm.recompute_logprobs": True}, "recompute_logprobs"),
+        ({"actor.model.openpi": True}, "Expected mapping for actor.model.openpi"),
+        (
+            {"rollout.model": {"openpi": "bad"}},
+            "Expected mapping for rollout.model.openpi",
+        ),
+        ({"actor.model.openpi.task": "eval"}, "actor.model.openpi.task='rl'"),
+        (
+            {"rollout.model": {"openpi": {"task": "eval"}}},
+            "rollout.model.openpi.task='rl'",
+        ),
+        ({"actor.model.openpi.noise_method": "flow_ode"}, "noise_method"),
+        ({"actor.model.openpi.noise_level": 0.0}, "noise_level"),
+        ({"actor.model.openpi.joint_logprob": True}, "joint_logprob"),
+        ({"actor.model.openpi.is_nft": True}, "is_nft"),
+        ({"actor.model.openpi.num_steps": 0}, "num_steps"),
+        ({"actor.model.openpi.num_steps": True}, "integer actor num_steps"),
+        (
+            {"rollout.model": {"openpi": {"noise_level": 0.2}}},
+            "matching actor and rollout openpi.noise_level",
+        ),
+        (
+            {
+                "actor.model.openpi.num_steps": "${..num_steps}",
+                "rollout.model": {"num_steps": 10},
+            },
+            "matching actor and rollout denoise num_steps",
+        ),
+        (
+            {
+                "actor.model.num_action_chunks": 5,
+                "rollout.model": {"num_action_chunks": 10},
+            },
+            "matching actor and rollout action_chunk",
+        ),
+        (
+            {"actor.model.action_dim": 7, "rollout.model": {"action_dim": 14}},
+            "matching actor and rollout action_env_dim",
+        ),
+    ]
+    for overrides, pattern in cases:
+        with pytest.raises(ValueError, match=pattern):
+            validate_model_kl_cfg(
+                _kl_ctrl_cfg(**overrides), SupportedModel.OPENPI, only_eval=False
+            )
+
+    with pytest.raises(
+        ValueError, match="algorithm.kl_clip_target currently only supports openpi"
+    ):
+        validate_model_kl_cfg(_kl_ctrl_cfg(), SupportedModel.OPENVLA, only_eval=False)
+    with pytest.raises(
+        ValueError, match="algorithm.kl_stop currently only supports openpi"
+    ):
+        validate_model_kl_cfg(
+            _kl_ctrl_cfg(
+                **{"algorithm.kl_clip_target": None, "algorithm.kl_stop": stop}
+            ),
+            SupportedModel.OPENVLA,
+            only_eval=False,
+        )
+
+
+@pytest.mark.parametrize("task_type", ["reasoning", "sft"])
+def test_validate_cfg_kl_controls_reject_non_embodied_tasks(monkeypatch, task_type):
+    monkeypatch.setattr("rlinf.config.Cluster", lambda *args, **kwargs: None)
+    for extra in (
+        {},
+        {
+            "algorithm.kl_clip_target": None,
+            "algorithm.kl_stop": {"enabled": True, "target_kl": 0.05},
+        },
+    ):
+        with pytest.raises(ValueError, match="runner.task_type='embodied'"):
+            validate_cfg(_kl_ctrl_cfg(**{"runner.task_type": task_type, **extra}))
+
+
+def test_openpi_kl_math_and_clip_scaling():
+    # Differing std: 0.5 * ((1/1)^2 + (2/1)^2 - 1 - 2*ln(2)) = 2 - ln(2) per dim
+    old_mean = torch.tensor(
+        [[1.0, 1.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    )
+    old_std = torch.tensor(
+        [[2.0, 2.0], [0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [-1.0, 1.0]]
+    )
+    new_mean = torch.tensor(
+        [[0.0, 0.0], [1.0, 2.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]
+    )
+    new_std = torch.tensor([[1.0, 1.0], [0.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.0, 1.0]])
+
+    kl = gaussian_transition_kl(old_mean, old_std, new_mean, new_std)
+    assert kl[0].item() == pytest.approx(2 * (2.0 - math.log(2.0)))
+    assert kl[1].item() == 0.0
+    assert torch.isinf(kl[2]) and torch.isinf(kl[3]) and torch.isnan(kl[4])
+
+    kl_bf16 = gaussian_transition_kl(
+        old_mean[:1].bfloat16(),
+        old_std[:1].bfloat16(),
+        new_mean[:1].bfloat16(),
+        new_std[:1].bfloat16(),
+    )
+    assert kl_bf16.dtype == torch.float32
+    assert kl_bf16[0].item() == pytest.approx(kl[0].item(), rel=1e-3)
+
+    for bad_args in (
+        (torch.zeros(2, 3), torch.ones(2, 3), torch.zeros(2, 4), torch.ones(2, 4)),
+        (torch.zeros(2), torch.ones(2), torch.zeros(2), torch.ones(2)),
+    ):
+        with pytest.raises(
+            ValueError, match="matching >=2D Gaussian transition shapes"
+        ):
+            gaussian_transition_kl(*bad_args)
+
+    # kl <= target keeps full bounds; kl > 16*target hits MIN_CLIP_SCALE=0.25; NaN -> 1.0; +inf -> 0.25.
+    sample_kls = torch.tensor([0.02, 0.05, 0.2, 1.0, float("nan"), float("inf")])
+    scale, detached_kl, _ = compute_kl_clip_scale(
+        sample_kls, torch.ones(6, dtype=torch.bool), target_kl=0.05
+    )
+    torch.testing.assert_close(detached_kl[:4], sample_kls[:4])
+    torch.testing.assert_close(scale, torch.tensor([1.0, 1.0, 0.5, 0.25, 1.0, 0.25]))
+    torch.testing.assert_close(
+        torch.tensor([1.5, 0.5, 1.5]).clamp(
+            min=1.0 - 0.2 * scale[:3], max=1.0 + 0.4 * scale[:3]
+        ),
+        torch.tensor([1.4, 0.8, 1.2]),
+    )
+
+    for args, pattern in (
+        ((torch.ones(2, 1), torch.ones(2, 1, dtype=torch.bool), 0.05), "1D per-chunk"),
+        ((torch.ones(2), torch.ones(3, dtype=torch.bool), 0.05), "loss_mask with 2"),
+        ((torch.ones(2), torch.ones(2, dtype=torch.bool), 0.0), "finite positive"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            compute_kl_clip_scale(*args)
+
+
+def test_openpi_kl_clip_policy_loss_and_weighted_reduction():
+    def _run_loss(
+        controller: OpenPIKLController,
+        kl_vals: list[float],
+        logprobs: torch.Tensor,
+        *,
+        advantages: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
+        loss_type: str = "actor",
+        **extra,
+    ):
+        n = len(kl_vals)
+        kl = torch.tensor(kl_vals, dtype=torch.float32)
+        is_inf = torch.isinf(kl)
+        loss_kwargs = {
+            "task_type": "embodied",
+            "loss_type": loss_type,
+            "logprob_type": "chunk_level",
+            "reward_type": "chunk_level",
+            "single_action_dim": 1,
+            "logprobs": logprobs,
+            "old_logprobs": torch.zeros_like(logprobs),
+            "advantages": torch.ones(n, 1) if advantages is None else advantages,
+            "loss_mask": (
+                torch.ones(n, 1, dtype=torch.bool) if loss_mask is None else loss_mask
+            ),
+            "loss_mask_ratio": torch.ones(n, 1),
+            "clip_ratio_low": 0.2,
+            "clip_ratio_high": 0.2,
+            **extra,
+        }
+        _, _, state = controller.before_forward(
+            {
+                KL_CLIP_TRANSITION_MEAN: torch.zeros(n, 1),
+                KL_CLIP_TRANSITION_STD: torch.where(is_inf, 0.0, 1.0).unsqueeze(1),
+            }
+        )
+        controller.after_forward(
+            {
+                "transition_stats": {
+                    "mean": torch.where(is_inf, 0.0, (2.0 * kl).sqrt()).unsqueeze(1),
+                    "std": torch.ones(n, 1),
+                }
+            },
+            loss_kwargs,
+            state,
+        )
+        return policy_loss(**loss_kwargs)
+
+    # 1. Tightened clipping, exact gradients, masked rows, and valid NaN/+inf KL rows.
+    ratios = torch.tensor([1.15, 1.05, 1.14, 1.15, 0.85, 1.25, 1.15, 1.15])
+    logprobs = ratios.log().reshape(-1, 1, 1).requires_grad_()
+    controller = OpenPIKLController(kl_clip_target=0.05)
+    loss, metrics = _run_loss(
+        controller,
+        [0.2, 0.2, float("nan"), 0.2, 0.2, 0.2, float("nan"), float("inf")],
+        logprobs,
+        advantages=torch.tensor(
+            [[1], [1], [1], [-1], [-1], [1], [1], [1]], dtype=torch.float32
+        ),
+        loss_mask=torch.tensor(
+            [[True], [True], [False], [True], [True], [True], [True], [True]]
+        ),
+    )
+    loss.backward()
+    metrics.update(controller.reduce_round_metrics(lambda d, op: d))
+    assert loss.item() == pytest.approx(
+        (-1.1 - 1.05 + 1.15 + 0.9 - 1.1 - 1.15 - 1.05) / 8
+    )
+    torch.testing.assert_close(
+        logprobs.grad.flatten(),
+        torch.tensor([0.0, -1.05, 0.0, 1.15, 0.0, 0.0, -1.15, 0.0]) / 8,
+    )
+    assert metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert metrics["actor/kl_clip_tightened_fraction"] == pytest.approx(6 / 7)
+    assert metrics["actor/kl_clip_extra_fraction"] == pytest.approx(3 / 7)
+
+    # 2. Dual-clip coexistence on negative-advantage rows.
+    dual_controller = OpenPIKLController(kl_clip_target=0.05)
+    _, dual_metrics = _run_loss(
+        dual_controller,
+        [0.2, 0.2],
+        torch.tensor([4.0, 0.85]).log().reshape(-1, 1, 1),
+        advantages=torch.tensor([[-1.0], [-1.0]]),
+        clip_ratio_c=3.0,
+    )
+    dual_metrics.update(dual_controller.reduce_round_metrics(lambda d, op: d))
+    assert dual_metrics["actor/dual_clip_fraction"] == pytest.approx(0.5)
+    assert dual_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 3. actor_critic with critic_warmup still emits KL-clip metrics without actor grads.
+    ac_lp = torch.tensor([1.15, 1.05]).log().reshape(-1, 1, 1).requires_grad_()
+    ac_vals = torch.tensor([[0.5], [0.2]], requires_grad=True)
+    ac_controller = OpenPIKLController(kl_clip_target=0.05)
+    ac_loss, ac_metrics = _run_loss(
+        ac_controller,
+        [0.2, 0.2],
+        ac_lp,
+        loss_type="actor_critic",
+        values=ac_vals,
+        prev_values=torch.zeros(2, 1),
+        returns=torch.ones(2, 1),
+        value_clip=0.2,
+        huber_delta=10.0,
+        critic_warmup=True,
+    )
+    ac_loss.backward()
+    assert torch.isfinite(ac_loss)
+    assert ac_lp.grad is None or torch.all(ac_lp.grad == 0)
+    assert ac_vals.grad is not None and torch.isfinite(ac_vals.grad).all()
+    ac_metrics.update(ac_controller.reduce_round_metrics(lambda d, op: d))
+    assert ac_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert ac_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
+
+    # 4. Empty mask zeroes loss/metrics; unequal valid counts use sample-weighted SUM reduction.
+    empty_controller = OpenPIKLController(kl_clip_target=0.05)
+    empty_loss, _ = _run_loss(
+        empty_controller,
+        [0.2, 0.2],
+        torch.zeros(2, 1, 1, requires_grad=True),
+        loss_mask=torch.zeros(2, 1, dtype=torch.bool),
+    )
+    assert empty_loss.item() == 0.0
+    assert empty_controller.reduce_round_metrics(lambda d, op: d) == {
+        "actor/conditional_kl_mean": 0.0,
+        "actor/kl_clip_tightened_fraction": 0.0,
+        "actor/kl_clip_extra_fraction": 0.0,
+    }
+
+    agg_controller = OpenPIKLController(kl_clip_target=0.2)
+    for kl_vals, mask_vals in (
+        ([0.5, 9.0], [[True], [False]]),
+        ([0.1, 0.1, 0.1], [[True], [True], [True]]),
+        ([0.8], [[False]]),
+    ):
+        _run_loss(
+            agg_controller,
+            kl_vals,
+            torch.full((len(kl_vals), 1, 1), math.log(1.15)),
+            loss_mask=torch.tensor(mask_vals, dtype=torch.bool),
+        )
+    stats = agg_controller.reduce_round_metrics(lambda d, op: d)
+    # Weighted mean: (0.5 + 0.1*3) / 4 = 0.2 (unweighted microbatch mean would be 0.3).
+    assert stats["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert stats["actor/kl_clip_tightened_fraction"] == pytest.approx(1 / 4)
+    assert stats["actor/kl_clip_extra_fraction"] == pytest.approx(1 / 4)
+
+    with pytest.raises(ValueError, match="requires rollout transition stats"):
+        controller.before_forward({"chains": torch.zeros(2, 2, 1)})
+
+
+def test_kl_clip_actor_multi_epoch_flow():
+    seen_actor_inputs: list[dict] = []
+
+    class _FakeActorModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, forward_inputs, return_transition_stats=False, **kwargs):
+            seen_actor_inputs.append(
+                {
+                    "keys": set(forward_inputs.keys()),
+                    "return_transition_stats": return_transition_stats,
+                }
+            )
+            ratios = torch.tensor([1.15, 1.05]).reshape(2, 1, 1)
+            logprobs = ratios.log() * self.scale
+            out = {"logprobs": logprobs}
+            if return_transition_stats:
+                out["transition_stats"] = {
+                    "mean": torch.full((2, 1, 1), 0.25 + 0.4**0.5),
+                    "std": torch.ones(2, 1, 1),
+                }
+            return out
+
+    class _NoopScaler:
+        def scale(self, loss):
+            return loss
+
+    actor_worker = EmbodiedFSDPActor.__new__(EmbodiedFSDPActor)
+    actor_worker.model = _FakeActorModel()
+    actor_worker.device = torch.device("cpu")
+    actor_worker.gradient_accumulation = 1
+    actor_worker.amp_context = nullcontext()
+    actor_worker.grad_scaler = _NoopScaler()
+    actor_worker.enable_sft_co_train = False
+    actor_worker.optimizer_steps = 0
+    actor_worker.critic_warmup_steps = 0
+    actor_worker._kl_controller = OpenPIKLController(kl_clip_target=0.05)
+    actor_worker.before_micro_batch = lambda model, is_last_micro_batch: nullcontext()
+    actor_worker.cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "embodied"},
+            "actor": {"model": {"model_type": "openpi", "action_dim": 1}},
+            "algorithm": {
+                "adv_type": "grpo",
+                "loss_type": "actor",
+                "logprob_type": "chunk_level",
+                "reward_type": "chunk_level",
+                "clip_ratio_low": 0.2,
+                "clip_ratio_high": 0.2,
+                "entropy_bonus": 0.0,
+                "importance_sampling_fix": False,
+                "kl_clip_target": 0.05,
+            },
+        }
+    )
+
+    micro_batch = {
+        "advantages": torch.ones(2, 1),
+        "prev_logprobs": torch.zeros(2, 1, 1),
+        "loss_mask": torch.ones(2, 1, dtype=torch.bool),
+        "loss_mask_ratio": torch.ones(2, 1),
+        "forward_inputs": {
+            "chains": torch.zeros(2, 2, 1),
+            KL_CLIP_TRANSITION_MEAN: torch.full((2, 1, 1), 0.25),
+            KL_CLIP_TRANSITION_STD: torch.ones(2, 1, 1),
+        },
+    }
+    metrics: dict[str, list[float]] = {}
+    for _ in range(2):
+        actor_worker.train_micro_batch(
+            micro_batch=micro_batch, metrics=metrics, is_last=True
+        )
+
+    # Caller's forward_inputs retains KL-clip stats for later epochs while the model never sees them.
+    assert KL_CLIP_TRANSITION_MEAN in micro_batch["forward_inputs"]
+    assert KL_CLIP_TRANSITION_STD in micro_batch["forward_inputs"]
+    assert len(seen_actor_inputs) == 2
+    assert all(call["return_transition_stats"] for call in seen_actor_inputs)
+    assert all(
+        KL_CLIP_TRANSITION_MEAN not in call["keys"]
+        and KL_CLIP_TRANSITION_STD not in call["keys"]
+        for call in seen_actor_inputs
+    )
+
+    mean_metrics = {key: sum(val) / len(val) for key, val in metrics.items()}
+    mean_metrics.update(
+        actor_worker._kl_controller.reduce_round_metrics(lambda d, op: d)
+    )
+    assert mean_metrics["actor/conditional_kl_mean"] == pytest.approx(0.2)
+    assert mean_metrics["actor/kl_clip_tightened_fraction"] == 1.0
+    assert mean_metrics["actor/kl_clip_extra_fraction"] == pytest.approx(0.5)
 
 
 def _load_checkpoint_utils():
@@ -3444,8 +3975,8 @@ def _run_kl_probe(rank, init_file):
 
         def score(inputs):
             return {
-                "denoise_mean": inputs["delta"] * shift,
-                "denoise_std": inputs["std"],
+                "mean": inputs["delta"] * shift,
+                "std": inputs["std"],
                 "probe_inputs": inputs,
             }
 
@@ -3463,7 +3994,7 @@ def _run_kl_probe(rank, init_file):
             torch.tensor([[rank == 1], [False]]),
             torch.ones(2, 1, dtype=torch.bool),
         ]
-        probe = UpdateKLProbe(
+        probe = OpenPIUpdateKLProbe(
             score, target_kl=0.5, group=dist.group.WORLD, cache_prefix=True
         )
         probe.configure_capture(
@@ -3578,10 +4109,7 @@ def test_update_kl_probe_dp(tmp_path):
 
 
 def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
-    from contextlib import nullcontext
-    from types import SimpleNamespace
-
-    import rlinf.workers.actor.update_kl_probe as kl_probe_mod
+    import rlinf.models.embodiment.openpi.kl as kl_mod
 
     class _NoOpWork:
         def wait(self) -> None:
@@ -3590,7 +4118,7 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
     def _local_all_reduce(tensor, group=None, async_op=False):
         return _NoOpWork() if async_op else None
 
-    monkeypatch.setattr(kl_probe_mod.dist, "all_reduce", _local_all_reduce)
+    monkeypatch.setattr(kl_mod.dist, "all_reduce", _local_all_reduce)
 
     step = 0
     seen_probes: list[tuple[int, bool]] = []
@@ -3599,18 +4127,19 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
 
     def _score(inputs):
         return {
-            "denoise_mean": inputs["delta"] * float(step),
-            "denoise_std": inputs["std"],
+            "mean": inputs["delta"] * float(step),
+            "std": inputs["std"],
             "probe_inputs": inputs,
         }
 
-    probe = UpdateKLProbe(_score, target_kl=1.5, group=None)
+    probe = OpenPIUpdateKLProbe(_score, target_kl=1.5, group=None)
+    controller = OpenPIKLController(probe=probe)
 
     worker = object.__new__(EmbodiedFSDPActor)
     worker.cfg = OmegaConf.create({"actor": {"global_batch_size": 4}})
     worker._world_size = 1
     worker.update_epoch = 2
-    worker._update_kl_probe = probe
+    worker._kl_controller = controller
     worker._global_batch_plan = [[0], [1]]
     worker.torch_platform = SimpleNamespace(empty_cache=lambda: None)
     worker.worker_timer = lambda _name: nullcontext()
@@ -3649,7 +4178,7 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
 
     def _global_batch_entries():
         # First global batch has 3 microbatches (2 + 2 + 1 rows); the 3rd must
-        # receive kl_probe=None once the 4-sample probe quota is met.
+        # skip probe capture once the 4-sample probe quota is met.
         yield [
             (None, _make_micro_batch(2, 7)),
             (None, _make_micro_batch(2, 14)),
@@ -3666,14 +4195,16 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
         is_last,
         global_batch_rows=None,
         env_name=None,
-        kl_probe=None,
     ):
+        _, _, kl_state = controller.before_forward(None)
         seen_probes.append(
-            (micro_batch["prev_logprobs"].shape[0], kl_probe is not None)
+            (micro_batch["prev_logprobs"].shape[0], kl_state.captured_probe)
         )
-        if kl_probe is not None:
-            kl_probe.capture_reference(
-                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+        if kl_state.captured_probe:
+            controller.after_forward(
+                {"denoise_probe": _score(micro_batch["probe_inputs"])},
+                {"loss_mask": micro_batch["loss_mask"]},
+                kl_state,
             )
 
     worker.train_micro_batch = _train_micro_batch
@@ -3708,11 +4239,13 @@ def test_embodied_fsdp_actor_run_policy_updates_kl_stop(monkeypatch):
         is_last,
         global_batch_rows=None,
         env_name=None,
-        kl_probe=None,
     ):
-        if kl_probe is not None:
-            kl_probe.capture_reference(
-                _score(micro_batch["probe_inputs"]), micro_batch["loss_mask"]
+        _, _, kl_state = controller.before_forward(None)
+        if kl_state.captured_probe:
+            controller.after_forward(
+                {"denoise_probe": _score(micro_batch["probe_inputs"])},
+                {"loss_mask": micro_batch["loss_mask"]},
+                kl_state,
             )
         raise RuntimeError("boom")
 
