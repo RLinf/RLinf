@@ -706,9 +706,13 @@ class MultiStepRolloutWorker(Worker):
                 )
                 expert_label_flag = True
             else:
-                model_rollout_kwargs = self.hf_model.rollout_policy_kwargs(
-                    mode=mode,
-                    policy_version=self.version,
+                model_rollout_kwargs = (
+                    self.hf_model.rollout_policy_kwargs(
+                        mode=mode,
+                        policy_version=self.version,
+                    )
+                    if isinstance(self.hf_model, BasePolicy)
+                    else {}
                 )
                 predict_kwargs = (
                     {**model_rollout_kwargs, **kwargs}

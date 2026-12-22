@@ -11085,3 +11085,135 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+def test_openpi_non_rl_tasks_predict_via_rollout_worker():
+    from rlinf.models.embodiment.base_policy import BasePolicy
+    from rlinf.models.embodiment.openpi.modules.siglip import SigLIPViT
+    from rlinf.models.embodiment.openpi.modules.utils import (
+        set_torch_compile,
+        torch_compile_enabled,
+    )
+    from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
+    from rlinf.models.embodiment.openpi.tasks.dagger import Pi0DAgger
+    from rlinf.models.embodiment.openpi.tasks.dsrl import Pi0DSRL, Pi0DSRLConfig
+    from rlinf.models.embodiment.openpi.tasks.eval import Pi0Eval
+    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
+    from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+    compiled = torch_compile_enabled()
+    set_torch_compile(False)
+    try:
+        config = Pi0Config(
+            dtype="float32",
+            paligemma_variant="dummy",
+            action_expert_variant="dummy",
+            action_dim=4,
+            action_horizon=4,
+            max_token_len=4,
+        )
+        fake = config.fake_obs(batch_size=1)
+
+        def _transform_sample(sample):
+            return {
+                "image": {k: v[0].numpy() for k, v in fake.images.items()},
+                "image_mask": {k: v[0].numpy() for k, v in fake.image_masks.items()},
+                "state": sample["observation/state"],
+                "tokenized_prompt": fake.tokenized_prompt[0].numpy(),
+                "tokenized_prompt_mask": fake.tokenized_prompt_mask[0].numpy(),
+            }
+
+        def _init_tiny_model(cls, **extra_kwargs):
+            with torch.device("meta"):
+                model = cls(
+                    config,
+                    num_steps=2,
+                    action_chunk=2,
+                    action_env_dim=2,
+                    **extra_kwargs,
+                )
+            model.img = SigLIPViT(variant="mu/14", num_classes=64)
+            model.to_empty(device="cpu")
+            with torch.no_grad():
+                generator = torch.Generator().manual_seed(7)
+                for parameter in model.parameters():
+                    parameter.normal_(std=0.02, generator=generator)
+                for name, buf in model.named_buffers():
+                    if name.endswith("running_var"):
+                        buf.fill_(1)
+                    else:
+                        buf.zero_()
+            model._input_transform_fn = _transform_sample
+            model._output_transform_fn = lambda data: {
+                "actions": data["actions"][..., :2]
+            }
+            model.eval()
+            return model
+
+        def _make_worker(model):
+            worker = object.__new__(MultiStepRolloutWorker)
+            worker.cfg = OmegaConf.create({})
+            worker.version = 0
+            worker.global_step = 0
+            worker._decoupled_step = 0
+            worker.hf_model = model
+            worker.model_cfg = OmegaConf.create({"model_type": "openpi"})
+            worker.algorithm_cfg = OmegaConf.create({})
+            worker.enable_dagger = False
+            worker.expert_model = None
+            worker.rlt_feature_model = None
+            worker.prefix_runtime = None
+            worker._train_sampling_params = {}
+            worker._eval_sampling_params = {}
+            worker._timer_metrics = {}
+            worker._accelerator_type = AcceleratorType.NO_ACCEL
+            return worker
+
+        obs = {
+            "main_images": torch.zeros(2, 16, 16, 3, dtype=torch.uint8),
+            "states": torch.zeros(2, 4, dtype=torch.float32),
+            "task_descriptions": ["pick", "pick"],
+        }
+
+        cases = [
+            (Pi0Eval, {}, ("eval",)),
+            (Pi0DAgger, {}, ("eval", "train")),
+            (
+                Pi0DSRL,
+                {
+                    "dsrl_cfg": Pi0DSRLConfig(
+                        state_dim=4,
+                        action_noise_dim=4,
+                        num_q_heads=2,
+                        image_latent_dim=8,
+                        state_latent_dim=8,
+                        hidden_dims=(16,),
+                    )
+                },
+                ("eval", "train"),
+            ),
+        ]
+        for cls, extra_kwargs, modes in cases:
+            model = _init_tiny_model(cls, **extra_kwargs)
+            assert isinstance(model, BasePolicy)
+            with pytest.raises(NotImplementedError):
+                model.default_forward()
+            worker = _make_worker(model)
+            for mode in modes:
+                actions, result = worker.predict(obs, mode=mode)
+                assert actions.shape == (2, 2, 2)
+                assert "forward_inputs" in result
+
+        # Non-BasePolicy custom models or lightweight stubs are also tolerated.
+        class _CustomPolicyStub:
+            def predict_action_batch(self, env_obs, mode="eval"):
+                del env_obs, mode
+                return torch.zeros(2, 2, 2), {"forward_inputs": {}}
+
+        stub_actions, stub_result = _make_worker(_CustomPolicyStub()).predict(
+            obs, mode="eval"
+        )
+        assert stub_actions.shape == (2, 2, 2)
+        assert "forward_inputs" in stub_result
+    finally:
+        set_torch_compile(compiled)

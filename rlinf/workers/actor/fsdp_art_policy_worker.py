@@ -41,12 +41,12 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.nested_dict_process import (
     process_nested_dict_for_train,
     put_tensor_device,
+    select_nested_rows,
     split_dict_to_chunk,
 )
 from rlinf.utils.utils import clear_memory
 from rlinf.workers.actor.fsdp_diffusion_policy_worker import (
     EmbodiedDiffusionFSDPPolicy,
-    index_nested_batch,
 )
 
 
@@ -200,7 +200,7 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         ), "global_batch_size is not divisible by micro_batch_size * world_size"
 
         for update_index, window_rows in enumerate(windows, start=1):
-            window_batch = self._index_nested(self.rollout_batch, window_rows)
+            window_batch = select_nested_rows(self.rollout_batch, window_rows)
             window_size = window_rows.numel()
             assert window_size == expected_window_size, (
                 f"ART window has {window_size} rows on this rank; expected "
@@ -563,7 +563,3 @@ class EmbodiedARTFSDPPolicy(EmbodiedDiffusionFSDPPolicy):
         parts = [torch.empty_like(local) for _ in range(self._world_size)]
         torch.distributed.all_gather(parts, local)
         return torch.cat(parts, dim=1).to(device=value.device, dtype=value.dtype)
-
-    @staticmethod
-    def _index_nested(value: Any, indices: torch.Tensor | slice) -> Any:
-        return index_nested_batch(value, indices)

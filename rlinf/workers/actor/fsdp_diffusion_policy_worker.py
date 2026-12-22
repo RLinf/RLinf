@@ -23,7 +23,7 @@ from omegaconf import OmegaConf
 
 from rlinf.hybrid_engines.fsdp import mixed_precision as fsdp_mp
 from rlinf.models.embodiment.base_policy import ForwardType
-from rlinf.utils.nested_dict_process import put_tensor_device
+from rlinf.utils.nested_dict_process import put_tensor_device, select_nested_rows
 from rlinf.utils.pinned_offload import pinned_offload_context
 from rlinf.utils.precision import torch_dtype_from_precision
 from rlinf.utils.utils import clear_memory
@@ -64,20 +64,6 @@ _CONDITION_INPUT_EXCLUDED_KEYS = frozenset(
 )
 
 
-def index_nested_batch(value: Any, indices: torch.Tensor | slice) -> Any:
-    """Select leading batch rows from a nested dict of tensors."""
-    if isinstance(value, torch.Tensor):
-        if isinstance(indices, slice):
-            return value[indices]
-        return value.index_select(0, indices.to(value.device))
-    if isinstance(value, dict):
-        return {
-            key: index_nested_batch(nested_value, indices)
-            for key, nested_value in value.items()
-        }
-    return value
-
-
 class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
     """Shared FSDP primitives for diffusion/flow velocity RL policies."""
 
@@ -113,7 +99,7 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
             for key, value in forward_inputs.items()
             if not key.startswith("art_") and key not in _CONDITION_INPUT_EXCLUDED_KEYS
         }
-        return inputs if indices is None else index_nested_batch(inputs, indices)
+        return inputs if indices is None else select_nested_rows(inputs, indices)
 
     def _velocity_call_kwargs(
         self,
@@ -229,7 +215,7 @@ class EmbodiedDiffusionFSDPPolicy(EmbodiedFSDPActor):
             for start in range(0, row_count, micro_bs):
                 rows = slice(start, min(start + micro_bs, row_count))
                 fi_slice = put_tensor_device(
-                    index_nested_batch(filtered_inputs, rows), self.device
+                    select_nested_rows(filtered_inputs, rows), self.device
                 )
                 step_chunks: list[torch.Tensor] = []
                 for timestep_index in range(timestep_count):

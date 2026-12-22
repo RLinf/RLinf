@@ -45,6 +45,7 @@ from rlinf.scheduler.cluster.node import NodeGroupInfo, NodeInfo
 from rlinf.scheduler.hardware import Accelerator, HardwareInfo, HardwareResource
 from rlinf.scheduler.worker.worker import Worker
 from rlinf.utils.metric_utils import compute_loss_mask
+from rlinf.utils.nested_dict_process import select_nested_rows
 from rlinf.workers.actor.fsdp_art_policy_worker import (
     EmbodiedARTFSDPPolicy,
     _art_mask_count_metrics,
@@ -352,7 +353,7 @@ def test_art_trajectory_preparation_preserves_episode_windows_and_timesteps():
     torch.testing.assert_close(inputs["art_sigmas_next"], 0.75 - selected / 4)
     assert selected.shape == (rows, 2)
     for window in windows:
-        batch = worker._index_nested(worker.rollout_batch, window)
+        batch = select_nested_rows(worker.rollout_batch, window)
         replay = worker._filter_condition_inputs(batch["forward_inputs"])
         # Flattened rows are decision-major, so the episode is the row modulo 4.
         assert replay["observation/state"][:, 0].tolist() == (window % 4).tolist()
