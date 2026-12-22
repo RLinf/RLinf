@@ -329,6 +329,7 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "aggregation", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
 )
@@ -1667,6 +1668,7 @@ def _run_redirected_entrypoint(tmp_path, outcome):
     )
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     result = _run_redirected_entrypoint(tmp_path, "return")
 
@@ -1674,6 +1676,7 @@ def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     assert "entrypoint ran" in (tmp_path / "exp" / "log" / "main.log").read_text()
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_failure_is_not_reported_as_success(tmp_path):
     # Hydra catches the exception and calls sys.exit(1) itself, so the failure
     # never reaches sys.excepthook.
@@ -1807,64 +1810,236 @@ def test_msgpack_codec_matches_the_gateway_wire_format():
 
 
 def test_msgpack_codec_rejects_unsupported_dtypes():
+    import msgpack
     import numpy as np
 
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
     with pytest.raises(ValueError, match="Unsupported dtype"):
         pack_msgpack({"x": np.array([1 + 2j], dtype=np.complex64)})
 
+    # Non-string map keys decode cleanly without requiring msgspec.
+    raw = msgpack.packb([{1: b"blob", "ok": True}], use_bin_type=True)
+    assert unpack_msgpack(raw) == [{1: b"blob", "ok": True}]
+
+    # Case-insensitive header defaults do not overwrite lowercase caller headers.
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    req_headers, _, _ = InferenceHTTPClient._prepare_post_request(
+        {"a": 1},
+        headers={
+            "accept": "application/x-msgpack",
+            "content-type": "application/x-msgpack",
+        },
+        msgpack=True,
+    )
+    assert req_headers == {
+        "accept": "application/x-msgpack",
+        "content-type": "application/x-msgpack",
+    }
+
+
+def test_inference_http_client_concurrent_sync_init_shares_single_client():
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    before_loop_threads = {
+        t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+    }
+    try:
+        client = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        created: list[object] = []
+        orig_build = client._build_http_client
+
+        def _counting_build():
+            inst = orig_build()
+            created.append(inst)
+            return inst
+
+        client._build_http_client = _counting_build
+        barrier = threading.Barrier(8)
+
+        def _worker(idx: int) -> dict:
+            barrier.wait()
+            return client.post("/generate", {"idx": idx})
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(_worker, range(8)))
+            assert results == [{"ok": True}] * 8
+            assert len(created) == 1
+        finally:
+            client.close()
+
+        after_loop_threads = {
+            t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+        }
+        assert after_loop_threads - before_loop_threads == set()
+
+        # Closing still tears down the second client if the first close raises.
+        client2 = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        assert client2.post("/generate", {"idx": 0}) == {"ok": True}
+        async_client = client2._get_async_client()
+        orig_sync_close = client2._sync_http.close
+
+        def _failing_sync_close():
+            orig_sync_close()
+            raise RuntimeError("boom")
+
+        client2._sync_http.close = _failing_sync_close
+        with pytest.raises(RuntimeError, match="boom"):
+            client2.close()
+        assert async_client.closed
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
+    import asyncio
+    import json
     import sys
-    import types
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
 
+    import msgpack
     import numpy as np
 
     from rlinf.utils import http_client as http_client_module
-    from rlinf.utils.msgpack_codec import pack_msgpack
+    from rlinf.utils.msgpack_codec import pack_msgpack, unpack_msgpack
 
-    class BlockSglang:
+    class BlockOptionalModules:
         def find_spec(self, fullname, path=None, target=None):
-            if fullname == "sglang" or fullname.startswith("sglang."):
-                raise ImportError(f"blocked sglang import: {fullname}")
+            if fullname in ("sglang", "msgspec") or fullname.startswith(
+                ("sglang.", "msgspec.")
+            ):
+                raise ImportError(f"blocked optional import: {fullname}")
             return None
 
-    for name in [m for m in sys.modules if m == "sglang" or m.startswith("sglang.")]:
+    for name in [
+        m
+        for m in sys.modules
+        if m in ("sglang", "msgspec") or m.startswith(("sglang.", "msgspec."))
+    ]:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(sys, "meta_path", [BlockSglang(), *sys.meta_path])
+    monkeypatch.setattr(sys, "meta_path", [BlockOptionalModules(), *sys.meta_path])
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
 
-    captured = {}
+    seen_requests: list[tuple[str, str, bytes]] = []
     response_actions = np.zeros((2, 5, 7), dtype=np.float32)
 
-    def fake_post(url, **kwargs):
-        captured["url"] = url
-        captured["kwargs"] = kwargs
-        body = pack_msgpack({"actions": response_actions})
-        return types.SimpleNamespace(
-            ok=True,
-            status_code=200,
-            content=body,
-            headers={"content-type": "application/msgpack"},
-        )
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/health":
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
 
-    monkeypatch.setattr(http_client_module.requests, "post", fake_post)
-    client = http_client_module.InferenceHTTPClient("http://localhost:30000")
-    request_actions = np.zeros((2, 8), dtype=np.float32)
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            seen_requests.append((self.path, self.headers.get("Content-Type", ""), raw))
+            if self.path == "/v1/actions/generations":
+                req = unpack_msgpack(raw)
+                assert req["observation"]["states"].shape == (2, 8)
+                body = pack_msgpack({"actions": response_actions})
+            elif self.path == "/rollout/generate":
+                req = json.loads(raw.decode("utf-8"))
+                assert req == {"prompt": "pick cube"}
+                body = msgpack.packb(
+                    [{"step": 1, 0: b"raw-tensor-bytes"}], use_bin_type=True
+                )
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/msgpack")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    decoded = client.post(
-        "/v1/actions/generations",
-        {"observation": {"states": request_actions}},
-        msgpack=True,
-        timeout_s=5.0,
-        max_retries=0,
-    )
+        def log_message(self, format, *args):
+            return
 
-    assert captured["url"] == "http://localhost:30000/v1/actions/generations"
-    assert isinstance(captured["kwargs"]["data"], bytes)
-    assert captured["kwargs"]["headers"]["Content-Type"] == "application/msgpack"
-    assert captured["kwargs"]["timeout"] == 5.0
-    assert np.array_equal(decoded["actions"], response_actions)
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        request_actions = np.zeros((2, 8), dtype=np.float32)
+
+        with http_client_module.InferenceHTTPClient(base_url) as client:
+            assert client.health() is True
+            decoded = client.post(
+                "/v1/actions/generations",
+                {"observation": {"states": request_actions}},
+                msgpack=True,
+                timeout_s=5.0,
+                max_retries=0,
+            )
+            assert np.array_equal(decoded["actions"], response_actions)
+
+            rollout_decoded = client.post(
+                "/rollout/generate",
+                {"prompt": "pick cube"},
+                response_msgpack=True,
+                timeout_s=5.0,
+            )
+            assert rollout_decoded == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        async def _run_async():
+            async with http_client_module.InferenceHTTPClient(base_url) as client:
+                assert await client.async_health() is True
+                async_decoded = await client.async_post(
+                    "/v1/actions/generations",
+                    {"observation": {"states": request_actions}},
+                    msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert np.array_equal(async_decoded["actions"], response_actions)
+                async_rollout = await client.async_post(
+                    "/rollout/generate",
+                    {"prompt": "pick cube"},
+                    response_msgpack=True,
+                    timeout_s=5.0,
+                )
+                assert async_rollout == [{"step": 1, 0: b"raw-tensor-bytes"}]
+
+        asyncio.run(_run_async())
+
+        action_reqs = [r for r in seen_requests if r[0] == "/v1/actions/generations"]
+        assert len(action_reqs) == 2
+        assert all(ct == "application/msgpack" for _, ct, _ in action_reqs)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_no_proxy_env_strips_http_and_grpc_proxies_and_restores_them(monkeypatch):
@@ -2715,6 +2890,7 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2803,6 +2979,7 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2957,6 +3134,7 @@ def _source_weights_process(rank, redistribute, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("redistribute", [False, True])
 def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistribute):
     _spawn_with_timeout(
@@ -3150,6 +3328,7 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     _spawn_with_timeout(
@@ -3252,6 +3431,7 @@ def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     _spawn_with_timeout(
@@ -3403,6 +3583,7 @@ class TestMegatronModelConfig:
                 validate_megatron_cfg(actor)
                 validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("backend", ["sglang", "vllm"])
     @pytest.mark.parametrize("actor_present", [False, True])
@@ -3458,6 +3639,7 @@ class TestMegatronModelConfig:
         if actor_present:
             assert OmegaConf.to_container(result.actor) == original_actor
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("task", ["sft", "reasoning"])
     @pytest.mark.parametrize("explicit_null", [False, True])
@@ -3601,6 +3783,7 @@ class TestMegatronModelConfig:
             assert result.model.model_type == model_type
             assert result.megatron.get("mbridge", False) is bool(mbridge)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("explicit_type", [False, True])
     @pytest.mark.parametrize(
@@ -3973,6 +4156,7 @@ def _run_kl_probe(rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_update_kl_probe_dp(tmp_path):
     _spawn_with_timeout(
         _run_kl_probe,
@@ -6220,6 +6404,7 @@ def _all_reduce_dict_gloo_avg_process(rank: int, init_file: str):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     # 2-rank Gloo: AVG is emulated via SUM / world_size without touching Worker.torch_platform.
     _spawn_with_timeout(

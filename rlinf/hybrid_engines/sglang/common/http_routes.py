@@ -21,13 +21,31 @@ encoded by :class:`BinaryFrameCodec` behind ``PeerWhitelistMiddleware``.
 """
 
 from collections.abc import Collection
-
-from fastapi import Request, Response
+from typing import Any
 
 from rlinf.hybrid_engines.sglang.common.peer_whitelist import PeerWhitelistMiddleware
 from rlinf.scheduler.transport.codec import BinaryFrameCodec
-from rlinf.utils.http_client import decode_control_frame, encode_control_frame
 from rlinf.utils.logging import get_logger
+
+try:
+    from fastapi import Request, Response
+except ImportError:  # pragma: no cover - optional dependency
+    Request = Any  # type: ignore[assignment,misc]
+    Response = Any  # type: ignore[assignment,misc]
+
+_CONTROL_CODEC = BinaryFrameCodec()
+
+
+def encode_control_frame(obj: Any) -> bytes:
+    """Encode an ``/rlinf/*`` control payload into a binary ``RLF1`` frame."""
+    return bytes(_CONTROL_CODEC.encode(obj))
+
+
+def decode_control_frame(raw: bytes) -> Any:
+    """Decode a binary ``RLF1`` control payload."""
+    if not raw:
+        return None
+    return _CONTROL_CODEC.decode(raw)
 
 
 def _manager(request: Request):
