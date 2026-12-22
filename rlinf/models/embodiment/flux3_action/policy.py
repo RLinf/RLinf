@@ -80,6 +80,7 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
         self.codec = Flux3ActionCodec(self.flux.config, self.model_cfg)
         self.config = SimpleNamespace(num_steps=int(nft_num_steps))
         self.noise_level = float(noise_level)
+        self._text_encoder_offloaded = False
 
     @property
     def device(self) -> torch.device:
@@ -101,7 +102,29 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
 
     def prepare_for_inference(self, device: Any) -> None:
         """Place the rollout replica without replacing its trainable DiT modules."""
+        if not self._text_encoder_offloaded:
+            self.flux.set_text_encoder_offload(True)
+            self._text_encoder_offloaded = True
         self.flux.to(device)
+
+    def _place_frozen(self, offload_text_encoder: bool = False) -> None:
+        """Move the eval-only VAE and text encoder onto the trainable DiT device.
+
+        FSDP2 shards and places only the DiT, so ``frozen`` starts on the CPU it
+        was loaded on; encoding frames and captions there costs minutes per step.
+        Offloading the text encoder keeps its 8.9 GB off the device; upstream
+        visits the device only for a caption that is not cached yet.
+        """
+        device = self.device
+        for module in self.flux.frozen.modules():
+            if offload_text_encoder and module is self.flux.frozen.text_encoder:
+                continue
+            parameter = next(module.parameters(), None)
+            if parameter is None or parameter.device != device:
+                module.to(device)
+        if offload_text_encoder and not self._text_encoder_offloaded:
+            self.flux.set_text_encoder_offload(True)
+            self._text_encoder_offloaded = True
 
     def gradient_checkpointing_enable(self, **kwargs: Any) -> None:
         del kwargs
@@ -302,6 +325,9 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
 
     def sft_forward(self, data: dict[str, Any]) -> dict[str, Any]:
         """Run the upstream prepare/forward pair and expose its detached sub-losses."""
+        # Captions repeat across windows, so the cache keeps the encoder's 8.9 GB
+        # off the device after the first encode while the VAE stays resident.
+        self._place_frozen(offload_text_encoder=True)
         host_keys = {"task", "window_seed", "episode_index", "start"}
         batch = {
             key: (
@@ -362,7 +388,10 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
         batch_size = actions.shape[0]
         return actions, {
             "prev_logprobs": torch.zeros_like(actions),
-            "prev_values": torch.zeros(batch_size, 1, dtype=torch.float32),
+            # Flux3 has no value head and GRPO is critic-free, so the batch
+            # carries no prev_values. A tensor here would be time-truncated
+            # independently of prev_logprobs and desync the trainer's row count.
+            "prev_values": None,
             "forward_inputs": {"action": actions.reshape(batch_size, -1)},
         }
 
@@ -436,7 +465,10 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
         )
         return actions, {
             "prev_logprobs": torch.zeros_like(actions),
-            "prev_values": torch.zeros(batch_size, 1, dtype=torch.float32),
+            # Flux3 has no value head and GRPO is critic-free, so the batch
+            # carries no prev_values. A tensor here would be time-truncated
+            # independently of prev_logprobs and desync the trainer's row count.
+            "prev_values": None,
             "forward_inputs": forward_inputs,
         }
 
@@ -504,6 +536,7 @@ class Flux3ActionPolicy(nn.Module, BasePolicy):
         batch = self._prepare_native(
             self.codec.native_batch(forward_inputs, action.device)
         )
+        self._place_frozen(offload_text_encoder=True)
         conditioning, contexts = self._conditioning(batch)
         video_ids, action_ids = self._stream_ids(batch_size, action.device)
         _, velocity = self._joint_velocity(

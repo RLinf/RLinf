@@ -11237,10 +11237,23 @@ class _Flux3NativeDiT(torch.nn.Module):
         }
 
 
+class _Flux3Frozen:
+    """Mirror the upstream eval-only VAE/text-encoder holder that ``modules()`` yields."""
+
+    def __init__(self):
+        self.video_vae = torch.nn.Identity()
+        self.text_encoder = torch.nn.Identity()
+
+    def modules(self):
+        yield self.video_vae
+        yield self.text_encoder
+
+
 class _Flux3NativePolicy(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.dit = _Flux3NativeDiT()
+        self.frozen = _Flux3Frozen()
         self.config = SimpleNamespace(
             action_dim=3,
             action_scale=2.0,
@@ -11272,6 +11285,10 @@ class _Flux3NativePolicy(torch.nn.Module):
 
     def set_compute_dtype(self, dtype):
         self.compute_dtype = dtype
+
+    def set_text_encoder_offload(self, enabled):
+        self.offload_text_encoder = enabled
+        self.frozen.text_encoder.to("cpu" if enabled else self.device)
 
     def prepare(self, batch):
         return {"batch": batch}
@@ -11470,7 +11487,7 @@ def test_flux3_action_sft_eval_and_mode_contracts():
     assert actions.shape == (2, 2, 3)
     assert native.training
     assert info["prev_logprobs"].shape == (2, 2, 3)
-    assert info["prev_values"].shape == (2, 1)
+    assert info["prev_values"] is None
     assert info["forward_inputs"]["action"].shape == (2, 6)
     assert "nft_x0" not in info["forward_inputs"]
     torch.testing.assert_close(actions.reshape(2, -1), info["forward_inputs"]["action"])
