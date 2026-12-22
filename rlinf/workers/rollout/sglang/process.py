@@ -27,8 +27,9 @@ from collections.abc import Collection
 from contextlib import contextmanager
 from typing import Callable, Iterator, Optional
 
-import requests
+import aiohttp
 
+from rlinf.scheduler import SyncHTTPClient
 from rlinf.utils.http_client import no_proxy_env
 from rlinf.utils.logging import get_logger
 
@@ -273,21 +274,22 @@ def _wait_for_http_health(
 ) -> None:
     """Block until ``GET http://host:port/health`` returns 200, or raise."""
     deadline = time.perf_counter() + timeout
-    url = f"http://{host}:{port}/health"
+    base_url = f"http://{host}:{port}"
+    url = f"{base_url}/health"
     last_err: Optional[BaseException] = None
-    while time.perf_counter() < deadline:
-        if is_alive is not None and not is_alive():
-            raise RuntimeError(
-                f"sglang server subprocess exited before /health went 200 "
-                f"({url}); see the worker log for the child's error."
-            )
-        try:
-            resp = requests.get(url, timeout=5, proxies={"http": None, "https": None})
-            if resp.status_code == 200:
-                return
-        except requests.exceptions.RequestException as e:
-            last_err = e
-        time.sleep(1.0)
+    with SyncHTTPClient(base_url, transport="http-json", timeout_s=5.0) as client:
+        while time.perf_counter() < deadline:
+            if is_alive is not None and not is_alive():
+                raise RuntimeError(
+                    f"sglang server subprocess exited before /health went 200 "
+                    f"({url}); see the worker log for the child's error."
+                )
+            try:
+                if client.request("GET", "/health", timeout_s=5.0).status == 200:
+                    return
+            except (aiohttp.ClientError, TimeoutError, OSError) as e:
+                last_err = e
+            time.sleep(1.0)
     raise RuntimeError(
         f"sglang server at {url} did not become healthy within {timeout:.0f}s "
         f"(last error: {last_err!r})."
@@ -566,14 +568,11 @@ class SGLangServerProcess:
             # local signal.
             return True
         try:
-            url = f"{self.get_control_url()}/health"
-            return (
-                requests.get(
-                    url, timeout=2, proxies={"http": None, "https": None}
-                ).status_code
-                == 200
-            )
-        except requests.exceptions.RequestException:
+            with SyncHTTPClient(
+                self.get_control_url(), transport="http-json", timeout_s=2.0
+            ) as client:
+                return client.request("GET", "/health", timeout_s=2.0).status == 200
+        except (aiohttp.ClientError, TimeoutError, OSError):
             return False
 
     def terminate(self) -> None:

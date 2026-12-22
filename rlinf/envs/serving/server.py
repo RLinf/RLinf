@@ -48,7 +48,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from rlinf.cli.launcher import VenvResolver
-from rlinf.scheduler.connection.http import HTTPServer, RPCError
+from rlinf.scheduler.connection.http import HTTPClient, HTTPServer, RPCError
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import EnvPhase, EvalResult, ShardConfig, VectorEnv
@@ -2285,30 +2285,29 @@ class EnvServer:
         )
 
         async def _head_health() -> dict[str, Any]:
-            import aiohttp
-
             active_total = 0
             warm_total = 0
-            timeout = aiohttp.ClientTimeout(total=2.0)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
 
-                async def _query(url: str) -> tuple[int, int]:
-                    try:
-                        async with session.get(f"{url}/health") as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                return (
-                                    int(data.get("active_slots", 0)),
-                                    int(data.get("warm_count", 0)),
-                                )
-                    except Exception:
-                        pass
-                    return 0, 0
+            async def _query(url: str) -> tuple[int, int]:
+                try:
+                    async with HTTPClient(
+                        url, transport="http-json", timeout_s=2.0
+                    ) as client:
+                        resp = await client.request("GET", "/health")
+                    if resp.status == 200:
+                        data = resp.json()
+                        return (
+                            int(data.get("active_slots", 0)),
+                            int(data.get("warm_count", 0)),
+                        )
+                except Exception:
+                    pass
+                return 0, 0
 
-                counts = await asyncio.gather(*(_query(u) for u in shard_urls))
-                for active_n, warm_n in counts:
-                    active_total += active_n
-                    warm_total += warm_n
+            counts = await asyncio.gather(*(_query(u) for u in shard_urls))
+            for active_n, warm_n in counts:
+                active_total += active_n
+                warm_total += warm_n
             return {
                 "status": "ok",
                 "env_name": self._manifest.name,

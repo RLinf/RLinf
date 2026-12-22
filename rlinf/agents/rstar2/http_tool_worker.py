@@ -14,8 +14,8 @@
 
 import asyncio
 import logging
+from urllib.parse import urlsplit
 
-import aiohttp
 from omegaconf import DictConfig
 
 from rlinf.agents.rstar2.http_code_judge_tool import (
@@ -23,7 +23,7 @@ from rlinf.agents.rstar2.http_code_judge_tool import (
     ToolBase,
 )
 from rlinf.agents.tool_call.schema import ToolChannelRequest, ToolChannelResponse
-from rlinf.scheduler import Channel
+from rlinf.scheduler import Channel, HTTPClient
 from rlinf.workers.agent.tool_worker import ToolWorker
 
 
@@ -34,7 +34,7 @@ class HttpToolWorker(ToolWorker):
         super().__init__()
         self.cfg = cfg
         self.request_processor_task = None
-        self.client_session = None
+        self._http_clients: dict[str, HTTPClient] = {}
         self.active_tasks = set()
         self.tools: dict[str, ToolBase] = {}
 
@@ -66,19 +66,9 @@ class HttpToolWorker(ToolWorker):
         try:
             loop = asyncio.get_running_loop()
             self.request_processor_task = loop.create_task(self._process_requests())
-            tool_connector = aiohttp.TCPConnector(
-                limit=self.concurrency_limit,
-                force_close=True,
-                enable_cleanup_closed=True,
-            )
-            tool_timeout = aiohttp.ClientTimeout(total=60)
-            self.client_session = aiohttp.ClientSession(
-                connector=tool_connector, timeout=tool_timeout
-            )
         except RuntimeError:
             # No event loop running, will be created later
             self.request_processor_task = None
-            self.client_session = None
 
     def stop_server(self):
         """Cleanup worker resources."""
@@ -87,36 +77,20 @@ class HttpToolWorker(ToolWorker):
 
         self.is_running = False
 
-        # Cancel all activate tasks
-        if self.active_tasks:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.run_until_complete(asyncio.wait(self.active_tasks, timeout=30.0))
-            except RuntimeError:
-                self.logger.warning(
-                    f"{self.__class__.__name__}.stop_server: try to cancel all activate tasksm but no running loop."
-                )
-            finally:
-                self.active_tasks = set()
+        # Cancel all active tasks
+        for task in list(self.active_tasks):
+            if not task.done():
+                task.cancel()
+        self.active_tasks = set()
 
         # Cancel request processor task
-        if (
-            hasattr(self, "request_processor_task")
-            and self.request_processor_task
-            and not self.request_processor_task.done()
-        ):
+        if self.request_processor_task and not self.request_processor_task.done():
             self.request_processor_task.cancel()
 
-        if self.client_session and not self.client_session.closed:
-            try:
-                loop = asyncio.get_running_loop()
-                loop.run_until_complete(self.client_session.close())
-            except RuntimeError:
-                self.logger.warning(
-                    f"{self.__class__.__name__}.stop_server: try to close session but no running loop."
-                )
-            finally:
-                self.client_session = None
+        clients = list(self._http_clients.values())
+        self._http_clients.clear()
+        for client in clients:
+            client.close_sync()
 
     async def _process_requests(self):
         async def send_request(session_id: str, request: ToolChannelRequest):
@@ -170,7 +144,20 @@ class HttpToolWorker(ToolWorker):
                 self.active_tasks.remove(task)
 
     async def _send_request(self, url, data):
-        async with self.client_session.post(url, json=data) as response:
-            response.raise_for_status()
-            response_json = await response.json()
-        return response_json
+        parsed = urlsplit(url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        client = self._http_clients.get(base_url)
+        if client is None or client.closed:
+            client = HTTPClient(
+                base_url,
+                transport="http-json",
+                timeout_s=60.0,
+                max_connections=self.concurrency_limit,
+            )
+            self._http_clients[base_url] = client
+        response = await client.request("POST", path, json=data)
+        response.raise_for_status(url)
+        return response.json()

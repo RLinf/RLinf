@@ -3321,31 +3321,45 @@ def test_prepare_sglang_patch_state_reshapes_promoted_scalars():
     assert prepared["weight"].shape == (2, 2)
 
 
-def test_sglang_server_process_health_uses_control_url(monkeypatch):
+def test_sglang_server_process_health_uses_control_url():
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
     from types import SimpleNamespace
 
     from rlinf.workers.rollout.sglang import process as process_mod
 
-    proc = process_mod.SGLangServerProcess(
-        server_args_kwargs={},
-        acquire_free_port=lambda *_: 0,
-        server_type="embodied",
-        bind_host="127.0.0.1",
-        advertise_host="10.0.0.5",
-        apply_rlinf_patch=False,
-    )
-    requested_urls: list[str] = []
-    monkeypatch.setattr(
-        process_mod.requests,
-        "get",
-        lambda url, **kwargs: (
-            requested_urls.append(url) or SimpleNamespace(status_code=200)
-        ),
-    )
-    proc._server_proc = SimpleNamespace(is_alive=lambda: True)
-    proc._server_port = 31234
-    assert proc.is_healthy()
-    assert requested_urls == ["http://127.0.0.1:31234/health"]
+    seen_requests: list[tuple[str, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_requests.append((self.client_address[0], self.path))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        proc = process_mod.SGLangServerProcess(
+            server_args_kwargs={},
+            acquire_free_port=lambda *_: 0,
+            server_type="embodied",
+            bind_host="127.0.0.1",
+            advertise_host="10.0.0.5",
+            apply_rlinf_patch=False,
+        )
+        proc._server_proc = SimpleNamespace(is_alive=lambda: True)
+        proc._server_port = server.server_port
+        assert proc.get_control_url() == f"http://127.0.0.1:{server.server_port}"
+        assert proc.is_healthy()
+        assert seen_requests == [("127.0.0.1", "/health")]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_validate_embodied_sglang_weight_sync_cfg():
@@ -3557,12 +3571,16 @@ def test_sglang_router_verify_routes_and_embodied_paths():
     thread.start()
     try:
         router = SGLangRouterWorker.__new__(SGLangRouterWorker)
+        router._proc = None
+        router._http_client = None
         router._router_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
 
-        router.verify_routes(["/v1/actions/generations", "/rollout/generate"])
-
-        with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
-            router.verify_routes(["/v1/actions/generations", "/missing_route"])
+            with pytest.raises(RuntimeError, match=r"/missing_route.*HTTP 404"):
+                router.verify_routes(["/v1/actions/generations", "/missing_route"])
+        finally:
+            router.stop()
     finally:
         server.shutdown()
         server.server_close()
@@ -6693,71 +6711,84 @@ class TestSGLang0522Compatibility:
             _ = RewardVideoProcessor.__new__(RewardVideoProcessor).image_token_id
 
     def test_http_client_empty_and_whitespace_200_sync_and_async(self, monkeypatch):
+        import json
         import sys
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        from aiohttp import web
+        import msgpack
 
-        from rlinf.utils import http_client as http_client_mod
         from rlinf.utils.http_client import InferenceHTTPClient
 
-        sync_client = InferenceHTTPClient("http://127.0.0.1:12345")
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                if self.path in ("/empty", "/release_memory_occupation", "/bin"):
+                    body = b""
+                    content_type = "text/plain"
+                elif self.path == "/whitespace":
+                    body = b"  \r\n\t "
+                    content_type = "text/plain"
+                elif self.path == "/msgpack":
+                    body = msgpack.packb([{"ok": True}], use_bin_type=True)
+                    content_type = "application/msgpack"
+                else:
+                    body = json.dumps({"status": "ok"}).encode("utf-8")
+                    content_type = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-        def _fake_resp(content: bytes, headers: dict, json_val=None):
-            return SimpleNamespace(
-                status_code=200,
-                ok=True,
-                content=content,
-                text=content.decode("utf-8", errors="ignore"),
-                headers=headers,
-                json=lambda: json_val
-                if json_val is not None
-                else (_ for _ in ()).throw(AssertionError("unexpected json()")),
-            )
+            def log_message(self, format, *args):
+                return
 
-        for body in (b"", b"  \r\n\t "):
-            monkeypatch.setattr(
-                http_client_mod.requests,
-                "post",
-                lambda *a, _b=body, **kw: _fake_resp(_b, {}),
-            )
-            assert sync_client.post("/release_memory_occupation", {}) == {}
-        with pytest.raises(RuntimeError, match="expected a msgpack response"):
-            sync_client.post("/bin", {}, msgpack=True)
-        # Validate content-type before lazily importing optional msgspec.
-        monkeypatch.setitem(sys.modules, "msgspec", None)
-        with pytest.raises(RuntimeError, match="Expected a msgpack rollout response"):
-            sync_client.post("/bin", {}, response_msgpack=True)
-
-        async def _run_async():
-            async def handle(request):
-                if request.path in ("/empty", "/release_memory_occupation"):
-                    return web.Response(status=200, body=b"")
-                if request.path == "/whitespace":
-                    return web.Response(status=200, body=b"  \n\t ")
-                return web.json_response({"status": "ok"})
-
-            app = web.Application()
-            app.router.add_post("/{path:.*}", handle)
-            runner = web.AppRunner(app)
-            await runner.setup()
-            await web.TCPSite(runner, "127.0.0.1", 0).start()
-            client = InferenceHTTPClient(f"http://127.0.0.1:{runner.addresses[0][1]}")
-            try:
-                assert await client.async_post("/empty", {}) == {}
-                assert await client.async_post("/whitespace", {}) == {}
-                assert await client.async_release_memory_occupation() == {}
-                assert await client.async_post("/json", {}) == {"status": "ok"}
+        server = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        try:
+            # Plain msgpack decoding works without optional msgspec installed.
+            monkeypatch.setitem(sys.modules, "msgspec", None)
+            with InferenceHTTPClient(base_url) as sync_client:
+                assert sync_client.post("/empty", {}) == {}
+                assert sync_client.post("/whitespace", {}) == {}
+                assert sync_client.post("/release_memory_occupation", {}) == {}
+                assert sync_client.post("/json", {}) == {"status": "ok"}
+                assert sync_client.post("/msgpack", {}, response_msgpack=True) == [
+                    {"ok": True}
+                ]
                 with pytest.raises(RuntimeError, match="expected a msgpack response"):
-                    await client.async_post("/empty", {}, msgpack=True)
+                    sync_client.post("/bin", {}, msgpack=True)
                 with pytest.raises(
                     RuntimeError, match="Expected a msgpack rollout response"
                 ):
-                    await client.async_post("/empty", {}, response_msgpack=True)
-            finally:
-                await client.aclose()
-                await runner.cleanup()
+                    sync_client.post("/bin", {}, response_msgpack=True)
 
-        asyncio.run(_run_async())
+            async def _run_async():
+                async with InferenceHTTPClient(base_url) as client:
+                    assert await client.async_post("/empty", {}) == {}
+                    assert await client.async_post("/whitespace", {}) == {}
+                    assert await client.async_release_memory_occupation() == {}
+                    assert await client.async_post("/json", {}) == {"status": "ok"}
+                    assert await client.async_post(
+                        "/msgpack", {}, response_msgpack=True
+                    ) == [{"ok": True}]
+                    with pytest.raises(
+                        RuntimeError, match="expected a msgpack response"
+                    ):
+                        await client.async_post("/empty", {}, msgpack=True)
+                    with pytest.raises(
+                        RuntimeError, match="Expected a msgpack rollout response"
+                    ):
+                        await client.async_post("/empty", {}, response_msgpack=True)
+
+            asyncio.run(_run_async())
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_embodied_scheduler_run_task_method_unpacks_io_struct(self, monkeypatch):
         stubs = _ensure_embodied_sglang_stubs(monkeypatch)

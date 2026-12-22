@@ -453,11 +453,7 @@ class SGLangServerBackend(RolloutBackend):
             if self._client is not None:
                 client = self._client
                 self._client = None
-                try:
-                    loop = asyncio.get_running_loop()
-                    loop.create_task(client.aclose())
-                except RuntimeError:
-                    asyncio.run(client.aclose())
+                client.close()
         finally:
             if self._process is not None:
                 proc = self._process
