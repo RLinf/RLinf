@@ -7765,7 +7765,7 @@ def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
                 client_ref = weakref.ref(inner)
                 loop = inner._sync_loop
                 thread = inner._sync_thread
-                session = inner._session
+                session = handles.session
                 assert loop is not None and thread is not None and session is not None
                 del inner
                 del client
