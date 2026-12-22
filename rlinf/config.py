@@ -4175,6 +4175,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             512 * 1024 * 1024,
             path="session_server",
         )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
+        if type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be a bool, "
+                f"found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
@@ -4239,6 +4253,16 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 session_cfg,
                 "max_media_store_bytes",
                 8 * 1024**3,
+                path="session_server",
+            )
+        default_image_cache_bytes = 2 * 1024**3
+        if "max_image_cache_bytes" not in session_cfg:
+            session_cfg.max_image_cache_bytes = default_image_cache_bytes
+        elif session_cfg.max_image_cache_bytes is not None:
+            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_image_cache_bytes",
+                default_image_cache_bytes,
                 path="session_server",
             )
         # Checked before the conversion: dict() of anything else raises a
@@ -4333,6 +4357,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
+        cfg.session_server.max_image_cache_bytes is not None
+        and cfg.session_server.max_image_cache_bytes < 0
+    ):
+        raise ValueError(
+            "session_server.max_image_cache_bytes must be a non-negative int "
+            f"or None, found {cfg.session_server.max_image_cache_bytes!r}."
+        )
+    if (
+        cfg.session_server.verify_assembly
+        and cfg.session_server.suppress_visual_special_tokens
+    ):
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True: visual token "
+            "suppression injects logit_bias into forwarded sampling_params."
         )
     if (
         cfg.session_server.max_concurrent_requests is not None
@@ -4556,6 +4597,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "algorithm.score_centering=True requires "
             f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    if bool(
+        OmegaConf.select(
+            cfg, "session_server.suppress_visual_special_tokens", default=False
+        )
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support sampling "
+            "and cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True."
         )
     return cfg
 
