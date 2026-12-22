@@ -1557,6 +1557,30 @@ def preinsert_gpu_cfg():
     os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
     reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
 )
+def test_preinsert_joint_ik_follows_controller_reconfiguration(preinsert_gpu_cfg):
+    from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
+    from rlinf.envs.sim.maniskill.peg_preinsert import preinsert_kinematics
+
+    preinsert_gpu_cfg.wrap_obs_mode = "rlt_openpi_joint"
+    preinsert_gpu_cfg.init_params.control_mode = "pd_joint_delta_pos"
+    env = ManiskillRLTEnv(preinsert_gpu_cfg, 1, 0, 1, None)
+    try:
+        task = env.env.unwrapped
+        solver = preinsert_kinematics(task)
+        assert preinsert_kinematics(task) is solver
+
+        env.reset(seed=41, options={"reconfigure": True})
+        new_solver = preinsert_kinematics(task)
+        assert new_solver is not solver
+        assert new_solver.articulation is task.agent.robot
+    finally:
+        env.env.close()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RLINF_TEST_MANISKILL_GPU") != "1",
+    reason="Requires ManiSkill GPU physics, renderer, and GPU IK assets.",
+)
 def test_preinsert_jitter_uses_each_environment_seed(preinsert_gpu_cfg):
     from rlinf.envs.sim.maniskill.maniskill_rlt_env import ManiskillRLTEnv
 

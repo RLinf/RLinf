@@ -166,15 +166,15 @@ class ManiskillRLTEnv(ManiskillEnv):
         with open_dict(cfg):
             cfg.init_params.num_envs = num_envs
         env_args = OmegaConf.to_container(cfg.init_params, resolve=True)
+        wrap_obs_mode = cfg.get("wrap_obs_mode", "default")
         env_args = patch_rlt_openpi_joint_env_args(
-            env_args,
-            wrap_obs_mode=getattr(cfg, "wrap_obs_mode", "default"),
+            env_args, wrap_obs_mode=wrap_obs_mode
         )
         allow_pci_render_backend()
         self._eef_action_normalizer = None
         stats_path = cfg.get("normalized_actions_stats_path")
         if stats_path:
-            if getattr(cfg, "wrap_obs_mode", "default") != OPENPI_EEF_WRAP_MODE or (
+            if wrap_obs_mode != OPENPI_EEF_WRAP_MODE or (
                 self._rlt_switch_cfg or {}
             ).get("enable", False):
                 raise ValueError(
@@ -185,7 +185,7 @@ class ManiskillRLTEnv(ManiskillEnv):
             self._eef_action_normalizer = EEFNormalizer(stats_path)
         self.env: BaseEnv = gym.make(**env_args)
         try:
-            if getattr(cfg, "wrap_obs_mode", "default") == OPENPI_EEF_WRAP_MODE:
+            if wrap_obs_mode == OPENPI_EEF_WRAP_MODE:
                 validate_eef_gpu_controller(self.env)
             if self._eef_action_normalizer is not None:
                 self._eef_action_normalizer.to(self.device)

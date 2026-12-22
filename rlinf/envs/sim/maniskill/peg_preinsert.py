@@ -17,8 +17,11 @@
 import math
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakKeyDictionary
 
 import torch
+
+_JOINT_IK_BY_ARM = WeakKeyDictionary()
 
 
 @dataclass(frozen=True)
@@ -39,7 +42,7 @@ class PegPreinsertConfig:
 
 
 def preinsert_kinematics(task: Any) -> Any:
-    """Return GPU TCP kinematics owned by the current arm controller."""
+    """Return the GPU TCP kinematics for the current arm controller."""
     from mani_skill.agents.controllers.utils.kinematics import Kinematics
 
     if not task.gpu_sim_enabled or task.device.type != "cuda":
@@ -50,15 +53,15 @@ def preinsert_kinematics(task: Any) -> Any:
     if task.control_mode == "pd_ee_delta_pose":
         kinematics = arm.kinematics
     else:
-        # A reconfigured articulation owns a new controller and a new solver.
-        if not hasattr(arm, "_preinsert_kinematics"):
-            arm._preinsert_kinematics = Kinematics(
+        kinematics = _JOINT_IK_BY_ARM.get(arm)
+        if kinematics is None:
+            kinematics = Kinematics(
                 task.agent.urdf_path,
                 task.agent.ee_link_name,
                 task.agent.robot,
                 arm.active_joint_indices,
             )
-        kinematics = arm._preinsert_kinematics
+            _JOINT_IK_BY_ARM[arm] = kinematics
     if not kinematics.use_gpu_ik:
         raise ValueError("Expected the GPU preinsert kinematics solver.")
     return kinematics
