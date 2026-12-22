@@ -266,6 +266,17 @@ RLinf assigns each worker its own rendering device: it asks the driver for the E
 
 Set ``MUJOCO_EGL_DEVICE_ID`` yourself only to override that choice; an explicit value is always respected. Setting it to a CUDA ordinal renders on the wrong GPU whenever the two namespaces disagree.
 
+LIBERO Hangs During Startup or Reset
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+On Linux, if LIBERO processes sharing an NVIDIA GPU hang while creating EGL contexts, set ``RLINF_LIBERO_EGL_LOCK=1`` before launching the job. The lock is off by default. OSMesa and GLX ignore it.
+
+Within the same Linux network namespace, processes that enable the lock take turns creating contexts on each GPU, including during hard resets. Ordinary environment steps still run in parallel.
+
+If RLinf cannot determine the GPU's UUID, check that ``MUJOCO_EGL_DEVICE_ID`` selects a single EGL device visible to CUDA.
+
+If a worker spends 60 seconds waiting for the lock or creating a context, the parent stops it and reports the GPU, process ID, and stage that timed out. The kernel releases the lock when the worker exits. Check for stalled jobs on that GPU before restarting.
+
 EGL Device ID Out of Range (MUJOCO_EGL_DEVICE_ID)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

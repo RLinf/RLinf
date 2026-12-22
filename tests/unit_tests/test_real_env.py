@@ -5318,6 +5318,20 @@ def test_an_unmapped_device_has_no_egl_index(egl_devices):
     assert NvidiaGPUManager.get_egl_device_id(8) is None
 
 
+def test_egl_uuid_uses_the_visible_cuda_ordinal(monkeypatch, egl_devices):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4,5,6,7")
+    uuid = bytes(range(16))
+    devices = {3: SimpleNamespace(uuid=SimpleNamespace(bytes=list(uuid)))}
+    monkeypatch.setattr(
+        NvidiaGPUManager.get_torch_platform(),
+        "get_device_properties",
+        devices.__getitem__,
+    )
+    assert NvidiaGPUManager.get_egl_device_uuid(1) == uuid.hex()
+    with pytest.raises(RuntimeError, match="EGL device 8"):
+        NvidiaGPUManager.get_egl_device_uuid(8)
+
+
 def test_a_uuid_device_has_no_egl_index(egl_devices):
     assert NvidiaGPUManager.get_egl_device_id("GPU-05d35c06-da01") is None
 

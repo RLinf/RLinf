@@ -21,6 +21,11 @@ import gym
 import numpy as np
 
 from rlinf.envs.sim.libero.art_state import object_state
+from rlinf.envs.sim.libero.egl_lock import (
+    _egl_lock_uuid,
+    _EGLWorkerConnection,
+    _guard_egl_contexts,
+)
 from rlinf.envs.sim.libero.utils import import_libero_module
 from rlinf.envs.venv import (
     BaseVectorEnv,
@@ -233,12 +238,18 @@ def _worker(
         p.close()
 
 
+def _egl_worker(uuid: str, progress: connection.Connection, *args) -> None:
+    with progress, _guard_egl_contexts(uuid, progress):
+        _worker(*args)
+
+
 class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
     def __init__(
         self,
         env_fn: Callable[[], gym.Env],
         share_memory: bool = False,
         is_libero_mem: bool = False,
+        egl_uuid: str | None = None,
     ):
         ctx = multiprocessing.get_context("spawn")
         self.parent_remote, self.child_remote = ctx.Pipe()
@@ -257,9 +268,19 @@ class ReconfigureSubprocEnvWorker(SubprocEnvWorker):
             self.buffer,
             is_libero_mem,
         )
-        self.process = ctx.Process(target=_worker, args=args, daemon=True)
+        target = _worker
+        if egl_uuid is not None:
+            progress, report = ctx.Pipe(duplex=False)
+            target = _egl_worker
+            args = (egl_uuid, report, *args)
+        self.process = ctx.Process(target=target, args=args, daemon=True)
         self.process.start()
         self.child_remote.close()
+        if egl_uuid is not None:
+            report.close()
+            self.parent_remote = _EGLWorkerConnection(
+                self.parent_remote, progress, self.process, egl_uuid
+            )
         EnvWorker.__init__(self, env_fn)
 
     def reconfigure_env_fn(self, env_fn_param):
@@ -280,9 +301,11 @@ class ReconfigureSubprocEnv(SubprocVectorEnv):
         is_libero_mem: bool = False,
         **kwargs: Any,
     ) -> None:
+        egl_uuid = _egl_lock_uuid()
+
         def worker_fn(fn: Callable[[], gym.Env]) -> ReconfigureSubprocEnvWorker:
             return ReconfigureSubprocEnvWorker(
-                fn, share_memory=False, is_libero_mem=is_libero_mem
+                fn, share_memory=False, is_libero_mem=is_libero_mem, egl_uuid=egl_uuid
             )
 
         BaseVectorEnv.__init__(self, env_fns, worker_fn, **kwargs)
