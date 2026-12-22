@@ -482,6 +482,42 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    For per-subtask LIBERO success rates matching upstream OpenPI, or for MetaWorld (which does not support ``env.eval.auto_reset=True``), use the standalone script in `toolkits/standalone_eval_scripts/openpi/README.md <https://github.com/RLinf/RLinf/blob/main/toolkits/standalone_eval_scripts/openpi/README.md>`__.
 
+.. _openpi-batch-invariant:
+
+.. dropdown:: Align rollout and actor log-probabilities with batch-invariant kernels (optional)
+
+   Rollout and actor replay often run with different batch sizes or attention paths, which can produce different log-probabilities for the same action. Enabling ``batch_invariant_ops`` keeps a fixed forward reduction order across batch sizes for OpenPI's patch embedding, linear projections, feed-forward layers, RMSNorm variance, and attention kernels, and routes SigLIP attention through explicit memory-efficient SDPA instead of ``nn.MultiheadAttention``'s inference-only fast path.
+
+   Prerequisites:
+
+   - NVIDIA Ampere (SM80+) or newer GPU.
+   - PyTorch 2.6 or later and Triton.
+
+   **Enable batch-invariant kernels**
+
+   Set ``actor.model.openpi.batch_invariant_ops: True`` in your OpenPI training YAML (or pass ``actor.model.openpi.batch_invariant_ops=true`` on the Hydra CLI):
+
+   .. code-block:: yaml
+
+      actor:
+        model:
+          openpi:
+            batch_invariant_ops: True
+
+   Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi`` (use the leading ``+`` on the CLI, such as ``+rollout.model.openpi.batch_invariant_ops=false``, because the base config omits ``rollout.model.openpi``). Omit the key or set it to ``False`` to use standard PyTorch operators.
+
+   **Covered layers and scope**
+
+   - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
+
+   **Verify parity and overhead**
+
+   - Match weights, attention backend, and forward precision between rollout and actor (see :ref:`Align rollout and actor FSDP mixed precision <openpi-rollout-precision>` for FP32 master weights with BF16 FSDP).
+   - Enable ``algorithm.recompute_logprobs: True`` in YAML (or pass ``+algorithm.recompute_logprobs=True`` on the CLI, since ``algorithm/ppo.yaml`` omits the key) and inspect ``train/actor/rollout_train_joint_logprob_gap_max`` before the first optimizer step.
+   - To fail fast on numerical drift, also set ``algorithm.max_recompute_logprob_gap`` in YAML (or ``+algorithm.max_recompute_logprob_gap=...`` on the CLI).
+   - Benchmark step time and peak GPU memory at your usual batch sizes; fixed tiles primarily add latency during small-batch rollout while actor training and peak GPU memory stay close to baseline.
+
 .. _openpi-rollout-precision:
 
 .. dropdown:: Align rollout and actor FSDP mixed precision (optional)
