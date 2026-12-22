@@ -72,6 +72,7 @@ from ..wrappers.spec import (
     WrapperContext,
     WrapperLike,
     WrapperSpec,
+    apply_wrappers,
     build_wrappers_from_cfg,
     normalize_wrappers,
 )
@@ -1234,9 +1235,8 @@ class EnvServer(Generic[EnvT]):
             created_sb = True
 
         raw_env: Any = None
-        built_layers: list[Any] = []
         build_fut: asyncio.Future[Any] | None = None
-        wrap_fut: asyncio.Future[Any] | None = None
+        wrap_fut: asyncio.Future[tuple[Any, tuple[Any, ...]]] | None = None
         try:
             raw_build_fn = functools.partial(
                 _build_hosted_env_instance,
@@ -1273,12 +1273,9 @@ class EnvServer(Generic[EnvT]):
                 build_fut = entry.submit_sync(raw_build_fn)
 
             raw_env = await asyncio.shield(build_fut)
-            built_layers.append(raw_env)
 
             # Server-side wrappers stay outside hosted child processes so
-            # stateful wrappers survive offload/respawn cycles. Recording every
-            # layer avoids relying on gym.Wrapper inheritance and guarantees
-            # inner wrappers close cleanly if an outer wrapper fails to init.
+            # stateful wrappers survive offload/respawn cycles.
             if self._wrappers:
                 wrapper_ctx = WrapperContext(
                     num_envs=entry.num_envs,
@@ -1286,15 +1283,13 @@ class EnvServer(Generic[EnvT]):
                     rank=self._rank,
                     seed_offset=entry.seed_offset,
                 )
-
-                def _wrap_layers() -> tuple[Any, tuple[Any, ...]]:
-                    cur = raw_env
-                    for spec in self._wrappers:
-                        cur = spec.apply(cur, ctx=wrapper_ctx)
-                        built_layers.append(cur)
-                    return cur, tuple(reversed(built_layers))
-
-                wrap_fut = entry.submit_sync(_wrap_layers)
+                wrap_fut = entry.submit_sync(
+                    apply_wrappers,
+                    raw_env,
+                    self._wrappers,
+                    wrapper_ctx,
+                    return_layers=True,
+                )
                 env_obj, env_layers = await asyncio.shield(wrap_fut)
             else:
                 env_obj = raw_env
@@ -1305,25 +1300,21 @@ class EnvServer(Generic[EnvT]):
             if build_fut is not None and raw_env is None:
                 with contextlib.suppress(BaseException):
                     raw_env = await asyncio.shield(build_fut)
-                    if raw_env is not None and not built_layers:
-                        built_layers.append(raw_env)
             if wrap_fut is not None:
-                with contextlib.suppress(BaseException):
-                    await asyncio.shield(wrap_fut)
-            if len(built_layers) > 1:
-                to_close = built_layers[-1]
-                close_layers = tuple(
-                    reversed(
-                        built_layers[1:] if mode is SandboxMode.HOST else built_layers
-                    )
-                )
-            else:
-                to_close = raw_env if mode is not SandboxMode.HOST else None
-                close_layers = (to_close,) if to_close is not None else ()
-            if to_close is not None:
+                try:
+                    wrapped_obj, wrapped_layers = await asyncio.shield(wrap_fut)
+                except BaseException:
+                    # apply_wrappers() already closed any built layers and raw_env.
+                    wrapped_obj, wrapped_layers = None, ()
+                if wrapped_obj is not None:
+                    with contextlib.suppress(Exception):
+                        await self._invoke_env_hook(
+                            entry, wrapped_obj, "close", layers=wrapped_layers
+                        )
+            elif raw_env is not None and mode is not SandboxMode.HOST:
                 with contextlib.suppress(Exception):
                     await self._invoke_env_hook(
-                        entry, to_close, "close", layers=close_layers
+                        entry, raw_env, "close", layers=(raw_env,)
                     )
             if created_sb and sb is not None:
                 with contextlib.suppress(Exception):

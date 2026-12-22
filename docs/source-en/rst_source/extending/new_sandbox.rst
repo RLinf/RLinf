@@ -107,7 +107,7 @@ Once registered, select your sandbox in Hydra YAML:
        env_type: shell
        sandbox: demo
 
-Then run training with ``rlinf train <your_config.yaml>`` (or pass your sandbox instance directly to ``EnvClient.launch("shell", sandbox=EchoSandbox())`` in Python).
+Then start a server with ``rlinf env serve --config <your_config.yaml> --split train`` (or pass your sandbox instance directly to ``EnvClient.launch("shell", sandbox=EchoSandbox())`` in Python).
 
 Local CPU Verification
 ----------------------

@@ -107,7 +107,7 @@
        env_type: shell
        sandbox: demo
 
-随后执行 ``rlinf train <your_config.yaml>``\ （或在 Python 中直接传入 ``EnvClient.launch("shell", sandbox=EchoSandbox())``）。
+随后执行 ``rlinf env serve --config <your_config.yaml> --split train`` 启动环境服务（或在 Python 中直接传入 ``EnvClient.launch("shell", sandbox=EchoSandbox())``）。
 
 本地 CPU 验证
 -------------

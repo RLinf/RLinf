@@ -362,6 +362,7 @@ def _scan_churn_hotspots(
         repo_root,
         "log",
         "--no-merges",
+        "--no-renames",
         "--format=__COMMIT__\t%H\t%s",
         "--numstat",
         f"{merge_base}..{head}",

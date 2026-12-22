@@ -61,6 +61,8 @@
        total_num_envs: 8
        sandbox: dev_container
 
+像 ``maniskill`` 这类批量模拟器配置可直接通过 ``rlinf train`` 启动；像 ``shell`` 这类单实例 Agent 配置请用 ``rlinf env serve --split eval`` 启动并通过 Python 客户端连接。
+
 对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
 
 解释器启动期生效的环境变量（如 ``PYTHONUTF8`` 或 ``LD_LIBRARY_PATH``）需写在环境的 ``manifest.yaml`` 的 ``env_vars`` 字段中，以便在启动独立解释器前注入；``process.env_vars`` 会在子进程启动后才生效。

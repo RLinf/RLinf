@@ -210,7 +210,11 @@ class ProcessSandbox(Sandbox):
         if not self._alive:
             return False
         if self._hosted_env is not None:
-            return not self._hosted_env.is_closed
+            return (
+                not self._hosted_env.is_closed
+                and not self._hosted_env.is_faulted
+                and (self._hosted_env.is_offloaded or self._hosted_env.is_alive)
+            )
         return True
 
     async def pause(self) -> None:

@@ -9590,15 +9590,18 @@ def test_review_r6_invariants_physical_real_device_lease_fork_fault_watchdog_and
                 await b0.close()
                 await b1.close()
 
-        # F7: Crashed ProcessEnv (exit 47) is retired on release AND replaced cleanly on same-lease reset.
+        # F7 + ProcessSandbox.health(): Crashed ProcessEnv reports unhealthy, is retired on release, and is replaced on same-lease reset.
         async with EnvServer(
             _CrashingProcessEnv, num_envs=1, sandbox=ProcessSandbox()
         ) as srv_crash:
             async with srv_crash.client() as c_crash1:
                 o_before, _ = await c_crash1.reset()
                 pid_before = o_before["pid"]
+                host_sb = srv_crash._envs[0].sandbox
+                assert host_sb is not None and await host_sb.health() is True
                 with pytest.raises(RPCError):
                     await c_crash1.step("crash")
+                assert await host_sb.health() is False
             assert srv_crash._envs[0].env is None
             async with srv_crash.client() as c_crash2:
                 o_after, _ = await c_crash2.reset()
@@ -9608,6 +9611,23 @@ def test_review_r6_invariants_physical_real_device_lease_fork_fault_watchdog_and
                     await c_crash2.step("crash")
                 o_same_lease, _ = await c_crash2.reset()
                 assert o_same_lease["pid"] != pid_after
+
+        # Direct ProcessSandbox.health() detects silently killed child process before any RPC runs,
+        # while staying healthy when intentionally offloaded via offload='process_respawn'.
+        sb_offload = ProcessSandbox(offload="process_respawn")
+        hosted_off = sb_offload.host_env(_DeviceProbeProcessEnv)
+        try:
+            assert await sb_offload.health() is True
+            hosted_off.offload()
+            assert await sb_offload.health() is True
+            hosted_off.onload()
+            assert await sb_offload.health() is True
+            assert hosted_off._proc is not None and hosted_off._proc.pid is not None
+            os.kill(hosted_off._proc.pid, signal.SIGKILL)
+            hosted_off._proc.join(timeout=2.0)
+            assert await sb_offload.health() is False
+        finally:
+            await sb_offload.close()
 
         # F8: Abruptly killing IsolatedVenvProcess reaps nested ProcessSandbox _ProcessWorker and its helper.
         wrapper_py = tmp_path / "r6_alt_python.sh"

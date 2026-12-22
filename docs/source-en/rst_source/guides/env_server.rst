@@ -61,6 +61,8 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
        total_num_envs: 8
        sandbox: dev_container
 
+Use ``rlinf train`` for batched simulator splits such as ``maniskill``; serve single-instance agent splits such as ``shell`` with ``rlinf env serve --split eval`` and connect with the Python client.
+
 Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
 
 Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` under ``env_vars`` in the environment's ``manifest.yaml`` so they take effect before launching an isolated interpreter; worker ``process.env_vars`` applies only after the child process starts.

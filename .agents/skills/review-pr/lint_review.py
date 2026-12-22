@@ -329,6 +329,7 @@ class ReviewLinter:
     FINDING = re.compile(r"^#### (F\d+) · ([\w-]+) · ([\w-]+): \S")
     INLINE_HEADING = re.compile(r"^\*\*(F\d+) · ([\w-]+) · ([\w-]+): \S.*\*\*$")
     LOCATION = re.compile(r"`([^`:\s]+):(\d+)(?:-(\d+))?`")
+    FILE_LOCATION = re.compile(r"`([^`:\s]+)(?::\d+(?:-\d+)?)?`")
 
     def __init__(self, payload: dict, pr: PullRequest | None) -> None:
         self.payload = payload
@@ -476,7 +477,7 @@ class ReviewLinter:
         correctness_by_file: dict[str, int] = {}
         design_files: set[str] = set()
         for row in rows:
-            loc_match = self.LOCATION.search(row.location)
+            loc_match = self.FILE_LOCATION.search(row.location)
             if not loc_match:
                 continue
             loc_path = loc_match[1]
