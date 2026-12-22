@@ -1454,8 +1454,11 @@ class DynamicRolloutResult:
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
-        if "group_level" in folding_scale:
+        if "group_level" in folding_scale and num_sequence > 0:
             ratio = num_sequence_after / num_sequence
+            context["applied_loss_scale"] = (
+                context.get("applied_loss_scale", 1.0) * ratio
+            )
             packed_batch["loss_scales"] = [
                 row * ratio for row in packed_batch["loss_scales"]
             ]

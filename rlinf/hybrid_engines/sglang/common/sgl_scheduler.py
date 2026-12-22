@@ -204,7 +204,9 @@ class Scheduler(_Scheduler):
         # not. is_weight_offloaded above still gates the sync path.
         self.offloaded_tags: dict = dict.fromkeys(GPU_MEMORY_ALL_TYPES, False)
         self.weight_norm_dict = None
+        self._draft_model = None
         self._sync_draft_model = None
+        self._draft_shared_embed_head = (False, False)
         self._draft_static_state = None
 
         try:
@@ -280,6 +282,40 @@ class Scheduler(_Scheduler):
             return set(GPU_MEMORY_ALL_TYPES)
         return set(recv_req.tags)
 
+    @staticmethod
+    def _resolve_draft_model(draft_worker):
+        """Locate the draft model module across SGLang speculative layouts."""
+        for attr_path in (
+            ("draft_runner", "model"),
+            ("draft_model_runner", "model"),
+            ("draft_worker", "draft_runner", "model"),
+            ("draft_worker", "model_runner", "model"),
+        ):
+            cur = draft_worker
+            for attr in attr_path:
+                cur = getattr(cur, attr, None)
+                if cur is None:
+                    break
+            if cur is not None:
+                return cur
+        return None
+
+    def _speculative_algorithm(self) -> Optional[str]:
+        """Return this scheduler's normalized speculative algorithm, if enabled."""
+        raw_alg = self.server_args.speculative_algorithm
+        return raw_alg.strip().upper() if isinstance(raw_alg, str) else None
+
+    def _resolve_required_draft_model(self, *, require: bool = False):
+        """Resolve draft model; raise when a weight-bearing spec algorithm lacks one."""
+        draft_model = self._resolve_draft_model(self.draft_worker)
+        if draft_model is None and (
+            require or self._speculative_algorithm() not in (None, "", "NONE", "NGRAM")
+        ):
+            raise AttributeError(
+                f"Unable to locate draft model on {type(self.draft_worker).__name__}"
+            )
+        return draft_model
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
         requested_tags = self.resolve_memory_tags(recv_req)
         already_offloaded = {
@@ -290,9 +326,9 @@ class Scheduler(_Scheduler):
             f"{sorted(already_offloaded)} already offloaded. "
             f"offload_state={self.offloaded_tags}"
         )
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        if self._draft_model is not None and "weights" in requested_tags:
             export_static_state, _ = _resolve_static_state_helpers()
-            self._draft_static_state = export_static_state(self._sync_draft_model)
+            self._draft_static_state = export_static_state(self._draft_model)
         for tag in requested_tags:
             self.offloaded_tags[tag] = True
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
@@ -313,9 +349,9 @@ class Scheduler(_Scheduler):
             self.offloaded_tags[tag] = False
         self.is_weight_offloaded = self.offloaded_tags.get("weights", False)
         result = self._invoke_memory_occupation("resume_memory_occupation", recv_req)
-        if self._sync_draft_model is not None and "weights" in requested_tags:
+        if self._draft_model is not None and "weights" in requested_tags:
             _, import_static_state = _resolve_static_state_helpers()
-            import_static_state(self._sync_draft_model, self._draft_static_state)
+            import_static_state(self._draft_model, self._draft_static_state)
             self._draft_static_state = None
         if self.weight_reload == "cpu":
             model = self.tp_worker.worker.model_runner.model
@@ -409,16 +445,53 @@ class Scheduler(_Scheduler):
             del weight
         batch_weight.clear()
 
+    @staticmethod
+    def _embed_and_head_pairs(target, draft):
+        if draft is None or not (
+            hasattr(target, "get_embed_and_head")
+            and hasattr(draft, "get_embed_and_head")
+        ):
+            return None
+        return tuple(
+            zip(target.get_embed_and_head(), draft.get_embed_and_head(), strict=True)
+        )
+
+    @classmethod
+    def _detect_shared_draft_embed_and_head(cls, target, draft) -> tuple[bool, bool]:
+        """Record which of (embed, head) SGLang aliased to target at startup."""
+        pairs = cls._embed_and_head_pairs(target, draft)
+        if pairs is None:
+            return (False, False)
+        return tuple(
+            source is not None
+            and dest is not None
+            and source.data_ptr() == dest.data_ptr()
+            for source, dest in pairs
+        )
+
     @torch.no_grad()
     def _sync_draft_embed_and_head(self) -> None:
-        """Refresh the draft's copies of target embeddings and output weights."""
-        target = self.tp_worker.worker.model_runner.model
-        draft = self._sync_draft_model
-        for source, dest in zip(
-            target.get_embed_and_head(), draft.get_embed_and_head(), strict=True
-        ):
-            if source.data_ptr() != dest.data_ptr():
-                dest.copy_(source)
+        """Refresh draft copies of target embeddings/lm_head that SGLang shares."""
+        pairs = self._embed_and_head_pairs(
+            self.tp_worker.worker.model_runner.model, self._draft_model
+        )
+        if pairs is None:
+            return
+        shared_mask = (
+            (True, True)
+            if self._sync_draft_model is not None
+            else self._draft_shared_embed_head
+        )
+        for is_shared, (source, dest) in zip(shared_mask, pairs, strict=True):
+            if (
+                not is_shared
+                or source is None
+                or dest is None
+                or source.shape != dest.shape
+                or source.data_ptr() == dest.data_ptr()
+            ):
+                continue
+            dest.copy_(source)
 
     def sync_hf_weight(self, recv_req: SyncHFWeightInput):
         assert self.weight_reload == "sync", (
@@ -438,7 +511,7 @@ class Scheduler(_Scheduler):
             self.batch_load_hf_weight,
             on_first_bucket=self._resume_weights_if_offloaded,
         )
-        if self._sync_draft_model is not None:
+        if self._draft_model is not None:
             self._sync_draft_embed_and_head()
         if self.weight_norm_dict is not None:
             # validate the weight norm dict between load model and first sync.
@@ -586,8 +659,8 @@ class Scheduler(_Scheduler):
         # spans nodes. Both values are logged.
         self.model_instance_id = model_instance_id
         self.weight_reload = weight_reload
+        self.cfg = config
         if weight_reload == "sync":
-            self.cfg = config
             self._actor_group_name = self.cfg.actor.group_name
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode
@@ -612,13 +685,14 @@ class Scheduler(_Scheduler):
             ):
                 patch_sglang_presharded_weights(model)
             if self.cfg.rollout.sync_mtp:
-                if self.draft_worker.server_args.disable_overlap_schedule:
-                    self._sync_draft_model = self.draft_worker.draft_model_runner.model
-                else:
-                    self._sync_draft_model = (
-                        self.draft_worker.draft_worker.draft_runner.model
-                    )
+                self._draft_model = self._resolve_required_draft_model(require=True)
+                self._sync_draft_model = self._draft_model
                 patch_sglang_presharded_weights(self._sync_draft_model)
+            else:
+                self._draft_model = self._resolve_required_draft_model()
+            self._draft_shared_embed_head = self._detect_shared_draft_embed_and_head(
+                model, self._draft_model
+            )
             # it's important to use load_weight to load resharded weight from megatron
             sync_models = (
                 (model,)
@@ -657,6 +731,7 @@ class Scheduler(_Scheduler):
                 cpu_state_dict[key] = value.to("cpu", non_blocking=True)
             self.cpu_state_dict = cpu_state_dict
             Worker.torch_platform.synchronize()
+            self._draft_model = self._resolve_required_draft_model()
 
             self._rlinf_worker.log_info(
                 f"Running Scheduler dp rank {self._rlinf_worker.get_parent_rank()}, "

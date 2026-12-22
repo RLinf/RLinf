@@ -3244,15 +3244,22 @@ class TestMegatronModelConfig:
                 },
                 False,
             ),
-            (False, {"speculative_algorithm": "NEXTN"}, False),
+            (False, {"speculative_algorithm": "NEXTN"}, True),
             (
                 False,
                 {
                     "speculative_algorithm": "EAGLE",
                     "speculative_draft_model_path": "/unused/checkpoint",
                 },
+                True,
+            ),
+            (
+                False,
+                {"speculative_draft_model_path": "/unused/checkpoint"},
                 False,
             ),
+            (False, {"speculative_algorithm": "STANDALONE"}, False),
+            (False, {"speculative_algorithm": 123}, False),
             (
                 False,
                 {
@@ -3331,7 +3338,10 @@ class TestMegatronModelConfig:
                     assert result.sglang[name] == value
             assert actor.model.load_mtp is (load_mtp is True)
             assert actor.model.mtp_loss_scaling_factor == 0.1
-            if load_mtp is True:
+            if (
+                load_mtp is True
+                or sglang_options.get("speculative_algorithm") is not None
+            ):
                 assert result.sglang.speculative_algorithm.upper() in ("NEXTN", "EAGLE")
                 assert result.sglang.speculative_draft_model_path == sglang_options.get(
                     "speculative_draft_model_path", rollout.model.model_path
@@ -3348,11 +3358,15 @@ class TestMegatronModelConfig:
             validate_rollout_cfg(result, OmegaConf.create({}), actor)
             assert OmegaConf.to_container(result, resolve=True) == normalized
         else:
+            algo = sglang_options.get("speculative_algorithm")
+            draft_path = sglang_options.get("speculative_draft_model_path")
+            bad_algo = algo is not None and not (
+                isinstance(algo, str) and algo.upper() in ("NEXTN", "EAGLE")
+            )
             error = (
-                "requires NEXTN or its EAGLE alias"
-                if load_mtp is True
-                and sglang_options.get("speculative_algorithm") == "STANDALONE"
-                else "load_mtp|external draft"
+                "NEXTN or its EAGLE alias"
+                if bad_algo and draft_path in (None, rollout.model.model_path)
+                else "speculative_algorithm|load_mtp|external draft"
             )
             with pytest.raises(AssertionError, match=error):
                 validate_megatron_cfg(actor)
@@ -5032,7 +5046,6 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         get_loss_agg_func,
         register_policy_loss,
     )
-    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
     from rlinf.workers.actor.megatron_actor_worker import MegatronActor
 
     make_worker, _ = megatron_cpu
@@ -5061,8 +5074,8 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         return loss, {"actor/policy_loss": loss.detach()}
 
     try:
-        # 1. MAMegatronActor forwards ref_logprobs & rollout_logprobs, and rejects
-        # importance_sampling_fix=True in __init__.
+        # 1. MAMegatronActor forwards ref_logprobs & rollout_logprobs and supports
+        # importance_sampling_fix=True with both rollout and recomputed logprobs.
         ma_worker = make_worker("actor")
         ma_worker.cfg.algorithm.update(
             {
@@ -5098,23 +5111,30 @@ def test_megatron_actors_forward_ref_and_rollout_logprobs_and_handle_is_fix(
         assert seen[-1]["rollout_logprobs"] is not None
         assert seen[-1]["importance_sampling_fix"] is False
 
-        # Fail fast in MAMegatronActor.__init__ when importance_sampling_fix=True.
-        monkeypatch.setattr(
-            MegatronActor,
-            "__init__",
-            lambda self, cfg, placement: setattr(self, "cfg", cfg),
+        # Dynamic MAMegatronActor accepts importance_sampling_fix=True (including
+        # IcePop mask bounds) and enforces both rollout_logprobs and recomputed_logprobs.
+        ma_worker.cfg.algorithm.loss_type = "actor"
+        ma_worker.cfg.algorithm.importance_sampling_fix = True
+        ma_worker.cfg.algorithm.importance_sampling_clip = 2.0
+        ma_worker.cfg.algorithm.importance_sampling_mask_low = 0.2
+        ma_worker.cfg.algorithm.importance_sampling_mask_high = 5.0
+        ma_out_is, ma_loss_fn_is = ma_worker.get_forward_step_func()(
+            iter([copy.deepcopy(ma_batch)]), _TokenModel("actor")
         )
-        monkeypatch.setattr(
-            MAMegatronActor, "_init_auto_scheduler", lambda self, role: None
+        ma_loss_is, ma_metrics_is = ma_loss_fn_is(ma_out_is)
+        ma_loss_is.backward()
+        assert "actor/importance_sampling_weight" in ma_metrics_is
+        assert "actor/importance_sampling_masked_fraction" in ma_metrics_is
+        assert "actor/behav_approx_kl" in ma_metrics_is
+        bad_ma_batch = copy.deepcopy(ma_batch)
+        del bad_ma_batch["recomputed_logprobs"]
+        bad_out, bad_loss_fn = ma_worker.get_forward_step_func()(
+            iter([bad_ma_batch]), _TokenModel("actor")
         )
-        bad_ma_cfg = OmegaConf.create(
-            {
-                "agentloop": {"is_dynamic_rollout_batch": True},
-                "algorithm": {"importance_sampling_fix": True},
-            }
-        )
-        with pytest.raises(ValueError, match="dynamic rollout batch"):
-            MAMegatronActor(bad_ma_cfg, placement=None)
+        with pytest.raises(
+            ValueError, match="requires both rollout_logprobs and recomputed_logprobs"
+        ):
+            bad_loss_fn(bad_out)
 
         # 2. Single-turn MegatronActor forwards ref_logprobs & rollout_logprobs
         # and delegates importance_sampling_fix to policy_loss.
@@ -5247,22 +5267,148 @@ def test_config_importance_sampling_validation_reasoning_and_dynamic(monkeypatch
                 _make_reasoning_is_cfg(importance_sampling_clip=bad_clip)
             )
 
-    with pytest.raises(ValueError, match="Dynamic rollout batch"):
-        cfg_mod.validate_reasoning_cfg(_make_reasoning_is_cfg(dynamic=True))
+    # Dynamic rollout batch + importance_sampling_fix is supported on Megatron
+    # (including IcePop bounds and Dr.GRPO) and still rejected on FSDP.
+    dyn_mg_cfg = _make_reasoning_is_cfg(dynamic=True)
+    dyn_mg_cfg.algorithm.importance_sampling_mask_low = 0.2
+    dyn_mg_cfg.algorithm.importance_sampling_mask_high = 5.0
+    dyn_mg_cfg.algorithm.grpo_normalize_std = False
+    validated_dyn_mg = cfg_mod.validate_reasoning_cfg(dyn_mg_cfg)
+    assert validated_dyn_mg.algorithm.recompute_logprobs is True
 
-    for backend in ("fsdp", "megatron"):
-        sr1_cfg = OmegaConf.create(
+    bad_band_cfg = _make_reasoning_is_cfg(dynamic=True)
+    bad_band_cfg.algorithm.importance_sampling_mask_low = 5.0
+    bad_band_cfg.algorithm.importance_sampling_mask_high = 0.2
+    with pytest.raises(ValueError, match="importance_sampling_mask_low"):
+        cfg_mod.validate_reasoning_cfg(bad_band_cfg)
+
+    dyn_fsdp_cfg = _make_reasoning_is_cfg(dynamic=True)
+    dyn_fsdp_cfg.actor.training_backend = "fsdp"
+    with pytest.raises(ValueError, match="actor.training_backend='megatron'"):
+        cfg_mod.validate_reasoning_cfg(dyn_fsdp_cfg)
+
+    # IcePop mask bounds require importance_sampling_fix=True.
+    disabled_with_bounds = _make_reasoning_is_cfg(importance_sampling_fix=False)
+    disabled_with_bounds.algorithm.importance_sampling_mask_low = 0.2
+    with pytest.raises(ValueError, match="importance_sampling_fix=True"):
+        cfg_mod.validate_reasoning_cfg(disabled_with_bounds)
+
+    # Dr.GRPO toggle rejects non-grpo_dynamic estimators and ignores explicit None.
+    bad_drgrpo = _make_reasoning_is_cfg(dynamic=False)
+    bad_drgrpo.algorithm.grpo_normalize_std = False
+    with pytest.raises(ValueError, match="grpo_dynamic"):
+        cfg_mod.validate_reasoning_cfg(bad_drgrpo)
+
+    null_drgrpo = _make_reasoning_is_cfg(dynamic=False)
+    null_drgrpo.algorithm.grpo_normalize_std = None
+    cfg_mod.validate_reasoning_cfg(null_drgrpo)
+
+    from rlinf.algorithms.utils import build_dynamic_advantage_kwargs
+
+    adv_kwargs = build_dynamic_advantage_kwargs(
+        batch={
+            "rewards": torch.tensor([1.0, 0.0]),
+            "response_mask": [torch.tensor([True]), torch.tensor([True])],
+            "idx_to_traj": [0, 1],
+            "rollout_logprobs": [torch.tensor([0.0]), torch.tensor([0.0])],
+        },
+        algorithm_cfg=OmegaConf.create(
             {
-                "actor": {"training_backend": backend},
+                "adv_type": "grpo_dynamic",
+                "group_size": 2,
+                "grpo_normalize_std": None,
+            }
+        ),
+        task_type="reasoning",
+        device="cpu",
+        kl_beta=0.0,
+        kl_penalty_type="kl",
+    )
+    assert "grpo_normalize_std" not in adv_kwargs
+
+    # Direct _validate_importance_sampling_cfg rejects dynamic non-Megatron.
+    with pytest.raises(ValueError, match="actor.training_backend='megatron'"):
+        cfg_mod._validate_importance_sampling_cfg(
+            OmegaConf.create(
+                {
+                    "adv_type": "grpo_dynamic",
+                    "loss_type": "actor",
+                    "recompute_logprobs": True,
+                    "importance_sampling_fix": True,
+                    "importance_sampling_clip": 2.0,
+                }
+            ),
+            is_dynamic_rollout_batch=True,
+            training_backend="fsdp",
+        )
+
+    # SearchR1 allows recompute_logprobs=True + return_logprobs=True when
+    # importance_sampling_fix=True, and still rejects that pair when fix=False.
+    monkeypatch.setattr(cfg_mod, "Cluster", lambda: object())
+    monkeypatch.setattr(
+        cfg_mod,
+        "ModelParallelComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(is_collocated=True),
+    )
+
+    def _make_searchr1_cfg(*, importance_sampling_fix: bool):
+        return OmegaConf.create(
+            {
+                "runner": {"synchronous": False},
+                "data": {},
+                "critic": {"use_critic_model": False},
+                "reward": {"reward_type": "searchr1"},
+                "rollout": {"return_logprobs": True},
+                "actor": {"training_backend": "megatron"},
                 "agentloop": {"is_dynamic_rollout_batch": True},
                 "algorithm": {
                     "adv_type": "grpo_dynamic",
-                    "importance_sampling_fix": True,
+                    "recompute_logprobs": True,
+                    "importance_sampling_fix": importance_sampling_fix,
                 },
             }
         )
-        with pytest.raises(ValueError, match="Dynamic rollout batch"):
-            cfg_mod.validate_searchr1_cfg(sr1_cfg)
+
+    cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(importance_sampling_fix=True))
+    with pytest.raises(ValueError, match="return_logprobs"):
+        cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(importance_sampling_fix=False))
+
+    # runner.logprob_max_tokens_per_mbs validates positive int and Megatron backend.
+    cfg_mod._validate_logprob_max_tokens_per_mbs(
+        OmegaConf.create(
+            {
+                "runner": {"logprob_max_tokens_per_mbs": 32768},
+                "actor": {"training_backend": "megatron"},
+            }
+        )
+    )
+    cfg_mod._validate_logprob_max_tokens_per_mbs(
+        OmegaConf.create(
+            {
+                "runner": {"logprob_max_tokens_per_mbs": None},
+                "actor": {"training_backend": "fsdp"},
+            }
+        )
+    )
+    for bad_cap in (0, -1, True, 1.5, "8192"):
+        with pytest.raises(ValueError, match="logprob_max_tokens_per_mbs"):
+            cfg_mod._validate_logprob_max_tokens_per_mbs(
+                OmegaConf.create(
+                    {
+                        "runner": {"logprob_max_tokens_per_mbs": bad_cap},
+                        "actor": {"training_backend": "megatron"},
+                    }
+                )
+            )
+    with pytest.raises(ValueError, match="actor.training_backend='megatron'"):
+        cfg_mod._validate_logprob_max_tokens_per_mbs(
+            OmegaConf.create(
+                {
+                    "runner": {"logprob_max_tokens_per_mbs": 16384},
+                    "actor": {"training_backend": "fsdp"},
+                }
+            )
+        )
 
 
 def test_safe_normalize_handles_single_valid_element():
