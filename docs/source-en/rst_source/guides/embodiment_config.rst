@@ -427,13 +427,6 @@ actor
        to ``False``; requires an NVIDIA Ampere (SM80+) or newer GPU, PyTorch
        2.6+, and Triton. See :ref:`Align rollout and actor log-probabilities
        with batch-invariant kernels <openpi-batch-invariant>`.
-   * - ``actor.model.openpi.siglip_mha_fast_path``
-     - Whether OpenPI's SigLIP ``nn.MultiheadAttention`` blocks may use
-       PyTorch's inference-only fast path. Defaults to ``null`` (automatically
-       ``False`` when ``batch_invariant_ops`` is ``True``, otherwise ``True``);
-       set ``True`` or ``False`` explicitly to override. See
-       :ref:`Align rollout and actor log-probabilities with batch-invariant
-       kernels <openpi-batch-invariant>`.
    * - ``actor.model.use_proprio``
      - Whether to feed proprioceptive state to the model.
    * - ``actor.model.use_film``

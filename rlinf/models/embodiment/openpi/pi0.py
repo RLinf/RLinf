@@ -135,7 +135,6 @@ class Pi0(model.BaseModel):
             use_gradient_checkpointing=False,
             pytorch_numerics=config.pytorch_numerics,
             dtype_mm=config.dtype,
-            mha_fast_path=config.siglip_mha_fast_path,
             temporal_layers=(
                 config.short_memory_temporal_layers if config.short_memory else ()
             ),
@@ -199,9 +198,8 @@ class Pi0(model.BaseModel):
 
         replace_linear_modules(self)
         self.img.stem.patch_embed_fn = batch_invariant_patch_embedding
-        if not self._config.siglip_mha_fast_path:
-            for block in self.img.encoder.layers:
-                block.linear_fn = batch_invariant_linear
+        for block in self.img.encoder.layers:
+            block.linear_fn = batch_invariant_linear
         for layer in self.llm.layers:
             layer.attn.batch_invariant_attention = True
             for norm in (*layer.pre_attention_norms, *layer.pre_ffw_norms):

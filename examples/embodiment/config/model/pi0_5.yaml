@@ -39,4 +39,3 @@ openpi:
   # torch cannot compile against the venv Triton.
   torch_compile: True
   batch_invariant_ops: False
-  siglip_mha_fast_path: null

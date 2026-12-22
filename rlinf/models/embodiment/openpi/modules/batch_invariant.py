@@ -173,20 +173,27 @@ if triton is not None:
         return output
 
     def _setup_context(ctx, inputs, output):
-        inputs, weight, _ = inputs
-        ctx.save_for_backward(inputs, weight)
+        x, weight, _ = inputs
+        ctx.save_for_backward(
+            x if weight.requires_grad else None,
+            weight if x.requires_grad else None,
+        )
 
     def _backward(ctx, grad):
-        inputs, weight = ctx.saved_tensors
+        x, weight = ctx.saved_tensors
         need_input, need_weight, need_bias = ctx.needs_input_grad
-        m = math.prod(inputs.shape[:-1])
-        grad = grad.reshape(m, weight.shape[0])
+        m = math.prod(grad.shape[:-1])
+        grad_2d = grad.reshape(m, grad.shape[-1])
         with torch.autocast("cuda", enabled=False):
-            grad_input = (grad @ weight).reshape_as(inputs) if need_input else None
-            grad_weight = (
-                grad.mT @ inputs.reshape(m, weight.shape[1]) if need_weight else None
+            grad_input = (
+                (grad_2d @ weight).reshape(*grad.shape[:-1], weight.shape[1])
+                if need_input
+                else None
             )
-            grad_bias = grad.sum(dim=0) if need_bias else None
+            grad_weight = (
+                grad_2d.mT @ x.reshape(m, x.shape[-1]) if need_weight else None
+            )
+            grad_bias = grad_2d.sum(dim=0) if need_bias else None
         return grad_input, grad_weight, grad_bias
 
     _linear.register_autograd(_backward, setup_context=_setup_context)
@@ -282,11 +289,14 @@ def batch_invariant_linear(
             "batch_invariant_linear requires FP32, BF16, or FP16 inputs, weights, and bias."
         )
     if torch.is_autocast_enabled("cuda"):
-        dtype = torch.get_autocast_dtype("cuda")
-        inputs, weight = inputs.to(dtype), weight.to(dtype)
-        if bias is not None:
-            bias = bias.to(dtype)
-    elif inputs.dtype != weight.dtype or (
+        autocast_dtype = torch.get_autocast_dtype("cuda")
+        if inputs.dtype == torch.float32:
+            inputs = inputs.to(autocast_dtype)
+        if weight.dtype == torch.float32:
+            weight = weight.to(autocast_dtype)
+        if bias is not None and bias.dtype == torch.float32:
+            bias = bias.to(autocast_dtype)
+    if inputs.dtype != weight.dtype or (
         bias is not None and bias.dtype != weight.dtype
     ):
         raise ValueError(

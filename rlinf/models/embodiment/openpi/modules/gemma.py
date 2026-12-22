@@ -473,11 +473,7 @@ class FeedForward(nn.Module):
         if self.linear_fn is not None:
             gate = self.linear_fn(x, self.w_gating[0].T.to(dtype))
             value = self.linear_fn(x, self.w_gating[1].T.to(dtype))
-            activations = (
-                F.gelu(gate, approximate="tanh") * value
-                if self.pytorch_numerics
-                else gelu_glu(gate, value, dynamic=True)
-            )
+            activations = gelu_glu(gate, value, dynamic=True)
             return self.linear_fn(activations, self.w_linear.T.to(dtype))
         if self.pytorch_numerics:
             gate = F.linear(x, self.w_gating[0].T.contiguous().to(dtype))

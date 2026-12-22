@@ -87,12 +87,6 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         raise ValueError(
             f"Expected a boolean for openpi.batch_invariant_ops, got {batch_invariant_ops!r}."
         )
-    siglip_mha_fast_path = model_cfg.get("siglip_mha_fast_path", None)
-    if siglip_mha_fast_path is not None and not isinstance(siglip_mha_fast_path, bool):
-        raise ValueError(
-            "Expected a boolean or null for openpi.siglip_mha_fast_path, "
-            f"got {siglip_mha_fast_path!r}."
-        )
     if batch_invariant_ops:
         from rlinf.models.embodiment.openpi.modules.batch_invariant import (
             validate_batch_invariant_support,
@@ -156,7 +150,6 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "dtype": _pi0_dtype_name(embed_dtype),
         "pcd": False,
         "batch_invariant_ops": batch_invariant_ops,
-        "siglip_mha_fast_path": siglip_mha_fast_path,
         "pytorch_numerics": bool(
             OmegaConf.select(model_cfg, "pytorch_numerics", default=False)
         ),

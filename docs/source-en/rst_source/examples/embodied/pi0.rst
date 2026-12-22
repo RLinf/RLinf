@@ -486,7 +486,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
 .. dropdown:: Align rollout and actor log-probabilities with batch-invariant kernels (optional)
 
-   Rollout and actor replay often run with different batch sizes or attention paths, which can produce different log-probabilities for the same action. Enabling ``batch_invariant_ops`` keeps a fixed forward reduction order across batch sizes for OpenPI's patch embedding, linear projections, feed-forward layers, RMSNorm variance, and attention kernels, and automatically disables SigLIP's inference-only MHA fast path.
+   Rollout and actor replay often run with different batch sizes or attention paths, which can produce different log-probabilities for the same action. Enabling ``batch_invariant_ops`` keeps a fixed forward reduction order across batch sizes for OpenPI's patch embedding, linear projections, feed-forward layers, RMSNorm variance, and attention kernels, and routes SigLIP attention through explicit memory-efficient SDPA instead of ``nn.MultiheadAttention``'s inference-only fast path.
 
    Prerequisites:
 
@@ -508,25 +508,8 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
 
    **Covered layers and scope**
 
-   - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend.
-   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``) and PEFT LoRA adapters (``is_lora: True``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
-
-   **SigLIP MHA fast path**
-
-   PyTorch's ``nn.MultiheadAttention`` uses an inference-only fast path in eval mode with ``torch.no_grad()`` that differs numerically from the training attention path.
-
-   By default (``siglip_mha_fast_path: null``), RLinf disables the fast path when ``batch_invariant_ops`` is enabled and keeps it on otherwise. Set ``True`` or ``False`` explicitly to override:
-
-   .. code-block:: yaml
-
-      actor:
-        model:
-          openpi:
-            siglip_mha_fast_path: False
-
-   Forcing ``siglip_mha_fast_path: True`` alongside ``batch_invariant_ops: True`` reverts SigLIP attention projections and SDPA back to standard ``nn.MultiheadAttention``.
-
-   Hugging Face rollout inherits the actor setting unless overridden under ``rollout.model.openpi``; eval-only configs set ``rollout.model.openpi.siglip_mha_fast_path``. When ``openpi.pytorch_numerics: True`` is set (with ``batch_invariant_ops: False``), SigLIP runs explicit SDPA instead of ``nn.MultiheadAttention``, so this flag has no effect.
+   - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
 
    **Verify parity and overhead**
 

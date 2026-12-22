@@ -45,7 +45,6 @@ class Pi0Config:
     short_memory_temporal_layers: tuple[int, ...] = (3, 7, 11, 15)
     short_memory_drop_history_layer: int = 15
     batch_invariant_ops: bool = False
-    siglip_mha_fast_path: bool | None = None
 
     def __post_init__(self):
         if self.pi05 and self.max_token_len == 48:
@@ -55,10 +54,6 @@ class Pi0Config:
         if self.batch_invariant_ops and self.pytorch_numerics:
             raise ValueError(
                 "batch_invariant_ops=True cannot be combined with pytorch_numerics=True."
-            )
-        if self.siglip_mha_fast_path is None:
-            object.__setattr__(
-                self, "siglip_mha_fast_path", not self.batch_invariant_ops
             )
 
     def fake_obs(self, batch_size: int = 1) -> model.Observation:

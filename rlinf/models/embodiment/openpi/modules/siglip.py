@@ -123,7 +123,6 @@ class Encoder1DBlock(nn.Module):
         mlp_dim: int | None = None,
         dropout: float = 0.0,
         pytorch_numerics: bool = False,
-        mha_fast_path: bool = True,
         linear_fn: LinearFn | None = None,
     ):
         super().__init__()
@@ -131,9 +130,8 @@ class Encoder1DBlock(nn.Module):
         self.linear_fn = linear_fn
         self.norm1 = nn.LayerNorm(dim, eps=1e-6)
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
-        # Sequence-first MHA bypasses PyTorch's inference-only fast path.
         self.attn = nn.MultiheadAttention(
-            dim, num_heads, dropout=dropout, batch_first=mha_fast_path
+            dim, num_heads, dropout=dropout, batch_first=True
         )
         self.mlp = MlpBlock(dim, mlp_dim, dropout)
         self.dropout1 = nn.Dropout(dropout)
@@ -200,12 +198,7 @@ class Encoder1DBlock(nn.Module):
             )
             y = self.attn.out_proj(y)
         else:
-            if not self.attn.batch_first:
-                y = y.transpose(0, 1)
-                y, _ = self.attn(y, y, y, need_weights=False)
-                y = y.transpose(0, 1)
-            else:
-                y, _ = self.attn(y, y, y, need_weights=False)
+            y, _ = self.attn(y, y, y, need_weights=False)
         y = self.dropout1(y)
         x = x + y
 
@@ -230,7 +223,6 @@ class Encoder(nn.Module):
         use_gradient_checkpointing: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
-        mha_fast_path: bool = True,
     ):
         super().__init__()
         self.temporal_layers = tuple(temporal_layers)
@@ -257,7 +249,6 @@ class Encoder(nn.Module):
                     mlp_dim,
                     dropout,
                     pytorch_numerics=pytorch_numerics,
-                    mha_fast_path=mha_fast_path,
                 )
                 for _ in range(depth)
             ]
@@ -317,7 +308,6 @@ class SigLIPViT(nn.Module):
         pytorch_numerics: bool = False,
         temporal_layers: Sequence[int] = (),
         drop_history_layer: int | None = None,
-        mha_fast_path: bool = True,
     ):
         super().__init__()
 
@@ -359,7 +349,6 @@ class SigLIPViT(nn.Module):
             use_gradient_checkpointing=use_gradient_checkpointing,
             temporal_layers=temporal_layers,
             drop_history_layer=drop_history_layer,
-            mha_fast_path=mha_fast_path,
         )
 
         # Output head: projects width -> num_classes (used when num_classes matches PaliGemma width)

@@ -483,7 +483,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
 .. dropdown:: 用 Batch-Invariant 算子对齐 rollout 与 actor 的 log-prob（可选）
 
-   rollout 与 actor replay 的 batch size 或注意力路径不一致时，同一动作算出的 log-prob 可能存在偏差。开启 ``batch_invariant_ops`` 后，OpenPI 的图像 patch 投影、线性投影、FFN、RMSNorm 方差归约与注意力算子会在不同 batch size 下保持一致的前向计算路径，同时自动关闭 SigLIP 推理专用 MHA fast path。
+   rollout 与 actor replay 的 batch size 或注意力路径不一致时，同一动作算出的 log-prob 可能存在偏差。开启 ``batch_invariant_ops`` 后，OpenPI 的图像 patch 投影、线性投影、FFN、RMSNorm 方差归约与注意力算子会在不同 batch size 下保持一致的前向计算路径，同时 SigLIP 注意力直接走显式 memory-efficient SDPA，自动绕开 ``nn.MultiheadAttention`` 推理专用 fast path。
 
    前置条件：
 
@@ -505,25 +505,8 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
 
    **覆盖范围与边界**
 
-   - **使用 batch-invariant 算子的层**：SigLIP 图像 patch 投影、编码器投影与 MLP，PaliGemma 与 action expert 的注意力投影、FFN、RMSNorm 方差归约与 adaRMS 调制层，以及动作/状态/时间 MLP、value head 与 ``flow_noise`` 噪声头均运行在固定累加顺序的 Triton 算子上（FP32 线性层采用 TF32x3 计算、FP32 累加）；SigLIP 与 Gemma 注意力使用 PyTorch 的 memory-efficient SDPA 后端。
-   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）以及开启 ``is_lora: True`` 时的 PEFT LoRA adapter 仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
-
-   **控制 SigLIP MHA fast path**
-
-   PyTorch 的 ``nn.MultiheadAttention`` 在 eval 模式配合 ``torch.no_grad()`` 下会走推理专用 fast path，数值结果与训练路径有差异。
-
-   默认 ``siglip_mha_fast_path: null`` 会在开启 ``batch_invariant_ops`` 时自动关闭该路径，其余情况保持开启；也可显式设为 ``True`` 或 ``False`` 覆盖：
-
-   .. code-block:: yaml
-
-      actor:
-        model:
-          openpi:
-            siglip_mha_fast_path: False
-
-   在开启 ``batch_invariant_ops: True`` 时若强制设为 ``siglip_mha_fast_path: True``，SigLIP 注意力投影与 SDPA 会退回标准 ``nn.MultiheadAttention``。
-
-   Hugging Face rollout 默认继承 actor 设置，也可在 ``rollout.model.openpi`` 下覆盖；纯评估配置直接设在 ``rollout.model.openpi.siglip_mha_fast_path`` 下。在关闭 ``batch_invariant_ops`` 且开启 ``openpi.pytorch_numerics: True`` 时，SigLIP 改用显式 SDPA 而非 ``nn.MultiheadAttention``，该开关不生效。
+   - **使用 batch-invariant 算子的层**：SigLIP 图像 patch 投影、编码器投影与 MLP，PaliGemma 与 action expert 的注意力投影、FFN、RMSNorm 方差归约与 adaRMS 调制层，以及动作/状态/时间 MLP、value head 与 ``flow_noise`` 噪声头均运行在固定累加顺序的 Triton 算子上（FP32 线性层采用 TF32x3 计算、FP32 累加）；SigLIP 与 Gemma 注意力使用 PyTorch 的 memory-efficient SDPA 后端，Gemma RoPE 保持 eager 执行，GELU-GLU 与 gated residual 使用独立的动态形状编译路径。
+   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）、PEFT LoRA adapter（``is_lora: True``）、RLT token transformer（``use_rlt: True``）与 DSRL SAC head（``task: dsrl``）仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
 
    **验证数值一致与性能开销**
 
