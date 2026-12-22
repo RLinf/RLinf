@@ -8788,3 +8788,144 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
             sys.modules.pop("r4_ext_plugin", None)
 
     asyncio.run(_run_async())
+
+    # Review F1: IsolatedVenvProcess reaps grandchildren via process-group kill
+    # and terminates managed isolated servers on parent SIGKILL without affecting
+    # standalone rlinf env serve specs (parent_pid=None).
+    import contextlib
+    import signal
+
+    from rlinf.envs.serving.process import IsolatedVenvProcess
+
+    standalone_spec = tmp_path / "standalone_spec.json"
+    EnvServer(CounterEnv, num_envs=1).write_launch_spec(standalone_spec)
+    assert json.loads(standalone_spec.read_text(encoding="utf-8"))["parent_pid"] is None
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if sys.platform == "linux":
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                state = stat.rsplit(")", 1)[1].strip().split()[0]
+                if state in {"Z", "X"}:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    # 1. Forced terminate_sync() reaps non-daemon grandchildren in the isolated process group.
+    gc_pid_file = tmp_path / "grandchild.pid"
+    child_script = tmp_path / "ignore_term_with_grandchild.py"
+    child_script.write_text(
+        "import pathlib, signal, subprocess, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    proc_owner = IsolatedVenvProcess()
+    proc_owner.proc = subprocess.Popen(
+        [sys.executable, str(child_script)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    grandchild_pid: int | None = None
+    try:
+        deadline = time.monotonic() + 5.0
+        while not gc_pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert gc_pid_file.exists()
+        grandchild_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+        child_pid = proc_owner.proc.pid
+        assert _pid_alive(child_pid) and _pid_alive(grandchild_pid)
+        proc_owner.terminate_sync()
+        deadline = time.monotonic() + 2.0
+        while _pid_alive(grandchild_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _pid_alive(child_pid)
+        assert not _pid_alive(grandchild_pid)
+    finally:
+        proc_owner.terminate_sync()
+        if grandchild_pid is not None and _pid_alive(grandchild_pid):
+            with contextlib.suppress(OSError):
+                os.kill(grandchild_pid, signal.SIGKILL)
+
+    # 2. On Linux, SIGKILL of the parent tears down the managed isolated EnvServer via PR_SET_PDEATHSIG.
+    if sys.platform == "linux":
+        import shlex
+        import urllib.request
+
+        wrapper_py = tmp_path / "alt_python.sh"
+        wrapper_py.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper_py.chmod(0o755)
+
+        parent_info_file = tmp_path / "pdeath_parent_info.json"
+        parent_script = tmp_path / "pdeath_parent.py"
+        parent_script.write_text(
+            "import asyncio, json, pathlib\n"
+            "from rlinf.envs.sandbox import LocalSandbox\n"
+            "from rlinf.envs.serving.server import EnvServer\n"
+            "from rlinf.envs.shell_env import ShellEnv\n"
+            "async def main():\n"
+            f"    srv = EnvServer(ShellEnv, num_envs=1, sandbox=LocalSandbox(), python={str(wrapper_py)!r})\n"
+            "    await srv.start()\n"
+            "    assert srv._isolated_proc is not None and srv._isolated_proc.proc is not None\n"
+            f"    pathlib.Path({str(parent_info_file)!r}).write_text(\n"
+            "        json.dumps({'child_pid': srv._isolated_proc.proc.pid, 'url': srv.url}),\n"
+            "        encoding='utf-8',\n"
+            "    )\n"
+            "    await asyncio.sleep(60)\n"
+            "asyncio.run(main())\n",
+            encoding="utf-8",
+        )
+        parent_env = dict(os.environ)
+        parent_env["PYTHONPATH"] = f"{REPO_ROOT}:{REPO_ROOT / 'tests' / 'unit_tests'}"
+        parent_proc = subprocess.Popen(
+            [sys.executable, str(parent_script)],
+            env=parent_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        iso_child_pid: int | None = None
+        try:
+            deadline = time.monotonic() + 15.0
+            while not parent_info_file.exists() and time.monotonic() < deadline:
+                assert parent_proc.poll() is None, (
+                    parent_proc.stderr.read().decode("utf-8", errors="replace")
+                    if parent_proc.stderr is not None
+                    else ""
+                )
+                time.sleep(0.05)
+            assert parent_info_file.exists()
+            info = json.loads(parent_info_file.read_text(encoding="utf-8"))
+            iso_child_pid = int(info["child_pid"])
+            assert _pid_alive(iso_child_pid)
+            with urllib.request.urlopen(
+                f"{info['url'].rstrip('/')}/health", timeout=5.0
+            ) as resp:
+                assert resp.status == 200
+
+            os.kill(parent_proc.pid, signal.SIGKILL)
+            parent_proc.wait(timeout=5.0)
+
+            deadline = time.monotonic() + 10.0
+            while _pid_alive(iso_child_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _pid_alive(iso_child_pid)
+        finally:
+            if parent_proc.poll() is None:
+                parent_proc.kill()
+                parent_proc.wait(timeout=5.0)
+            if iso_child_pid is not None and _pid_alive(iso_child_pid):
+                with contextlib.suppress(OSError):
+                    os.killpg(iso_child_pid, signal.SIGKILL)

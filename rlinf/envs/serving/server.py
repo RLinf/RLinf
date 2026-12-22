@@ -40,6 +40,7 @@ import functools
 import inspect
 import json
 import logging
+import os
 import signal
 import sys
 import time
@@ -2888,6 +2889,7 @@ class EnvServer(Generic[EnvT]):
         ready_path: Path | None = None,
         announce_banner: bool = False,
         unlink_spec: bool = False,
+        parent_pid: int | None = None,
     ) -> None:
         """Write a JSON launch specification for ``python -m rlinf.envs.serving.process``."""
         spec_data = {
@@ -2899,6 +2901,7 @@ class EnvServer(Generic[EnvT]):
             "ready_file": str(ready_path) if ready_path is not None else None,
             "announce_banner": announce_banner,
             "unlink_spec": unlink_spec,
+            "parent_pid": parent_pid,
         }
         spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
 
@@ -2918,7 +2921,9 @@ class EnvServer(Generic[EnvT]):
         self._isolated_proc = proc_owner
         info = await proc_owner.start(
             target_python,
-            write_spec=lambda sp, rp: self.write_launch_spec(sp, ready_path=rp),
+            write_spec=lambda sp, rp: self.write_launch_spec(
+                sp, ready_path=rp, parent_pid=os.getpid()
+            ),
             env=self.build_subprocess_env(target_python),
         )
         if isinstance(info.get("envs"), list):
