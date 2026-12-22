@@ -16,6 +16,7 @@
 import copy
 from typing import Any, Optional, Union
 
+import franka_sim  # noqa: F401  # Registers FrankaSim Gym tasks (e.g. PandaPickCube).
 import gym
 import numpy as np
 import torch
