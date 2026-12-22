@@ -16,11 +16,17 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 from rlinf.envs.sim.metaworld.utils import load_prompt_from_json
 
 
-@register_env("metaworld", batched=True, lazy=True)
+@register_env(
+    "metaworld",
+    batched=True,
+    lazy=True,
+    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+)
 def load_metaworld(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`MetaWorldEnv`."""
     from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv

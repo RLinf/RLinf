@@ -12,6 +12,63 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import contextlib
+import os
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from rlinf.envs.host import HostCapabilities
+
+
+def configure_software_render(
+    env_args: dict[str, Any],
+    *,
+    save_video: bool,
+    seed_offset: int = 0,
+    total_num_processes: int = 1,
+    worker_info: Any = None,
+    host: HostCapabilities | None = None,
+) -> dict[str, str]:
+    """Configure software Vulkan rendering when hardware graphics are absent.
+
+    Applies Mesa lavapipe ICD, shader cache, and adaptive ``LP_NUM_THREADS``
+    before ``gym.make`` initializes SAPIEN, and drops unused human-render
+    cameras when ``save_video`` is disabled under software rendering.
+    """
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.process import ProcessConfig
+
+    caps = host if host is not None else HostCapabilities.probe()
+    _, total_local_workers = ProcessConfig.local_worker_layout(
+        1,
+        seed_offset=seed_offset,
+        total_num_processes=total_num_processes,
+        worker_info=worker_info,
+    )
+    soft_env = ProcessConfig.resolve_software_render_env(
+        "vulkan",
+        total_local_workers=total_local_workers,
+        host=caps,
+    )
+    if soft_env:
+        os.environ.update(soft_env)
+        cache_dir = soft_env.get("MESA_SHADER_CACHE_DIR")
+        if cache_dir:
+            with contextlib.suppress(OSError):
+                os.makedirs(cache_dir, exist_ok=True)
+
+    render_backend = str(env_args.get("render_backend") or "").lower()
+    is_software = (
+        not caps.has_hardware_graphics
+        or render_backend in ("cpu", "sapien_cpu")
+        or bool(soft_env)
+    )
+    if is_software and not save_video:
+        env_args["render_mode"] = None
+    return soft_env
+
 
 def allow_pci_render_backend() -> None:
     """Let ManiSkill accept a full ``pci:<domain>:<bus>:<slot>.<func>`` render backend.

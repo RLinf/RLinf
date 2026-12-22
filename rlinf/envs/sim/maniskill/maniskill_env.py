@@ -29,6 +29,7 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.envs.env import ActionContext
 from rlinf.envs.sim.maniskill.utils import (
     allow_pci_render_backend,
+    configure_software_render,
     get_batch_rng_state,
     set_batch_rng_state,
 )
@@ -84,6 +85,13 @@ class ManiskillEnv(gym.Env):
 
         import_all_tasks()
         allow_pci_render_backend()
+        configure_software_render(
+            env_args,
+            save_video=bool(self.video_cfg.save_video),
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+        )
         self.env: BaseEnv = gym.make(**env_args)
         self.prev_step_reward = torch.zeros(self.num_envs, dtype=torch.float32).to(
             self.device

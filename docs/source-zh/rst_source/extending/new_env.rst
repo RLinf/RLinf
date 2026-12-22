@@ -178,7 +178,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
    * - 接口
      - 作用
    * - ``BatchVectorEnv(env_fns, ...)``
-     - 支持传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂列表；可配置 ``process=ProcessConfig(...)``\ （传入 ``in_process=True`` 便于单进程调试）。
+     - 支持传入单个工厂函数配合 ``num_envs=N``，或直接传入 ``N`` 个工厂列表；可传 ``process=ProcessConfig(...)``，并配合 ``worker_offset``、``total_local_workers`` 与 ``render_api``\ （``"opengl"`` 或 ``"vulkan"``）自动应用线程限制、NUMA 绑核与软件渲染配置（传入 ``in_process=True`` 可单进程调试）。
    * - ``reset`` / ``step`` / ``chunk_step``
      - 并行调度全部或 ``env_ids`` 指定的子进程，自动堆叠同构的 NumPy 数组、PyTorch 张量或嵌套字典。
    * - ``vec[i].method(...)``
@@ -247,7 +247,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 ~~~~~~~~
 
 1. ``EnvServer`` 将外层封装类视为普通 ``VectorEnv``，默认直接运行在服务端进程内。
-2. 在封装类内部，``BatchVectorEnv`` 启动 ``N`` 个常驻工作子进程，应用 ``ProcessConfig``\ （线程数、绑核与环境变量），并建立本地共享内存 IPC。
+2. 在封装类内部，``BatchVectorEnv`` 根据 ``HostCapabilities`` 为每个子进程解析 ``ProcessConfig``\ （多子进程池默认将数值库线程数设为 ``1``，多 NUMA 主机分配不相交本地核，缺少硬件图形接口时配置软件渲染），随后启动 ``N`` 个常驻工作子进程并建立本地共享内存 IPC。
 3. 批量调用并行分发输入并汇总观测，子集调用（``vec[i]`` 与 ``vec.on(ids)``）只触达目标子进程。
 
 原生批量模拟器 Env

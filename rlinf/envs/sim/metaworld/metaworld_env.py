@@ -124,12 +124,21 @@ class MetaWorldEnv(gym.Env):
             self.env = gym.vector.AsyncVectorEnv(self.get_env_fns())
         else:
             env_fn_params = self.get_env_fn_params()
+            worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+                self.num_envs,
+                seed_offset=self.seed_offset,
+                total_num_processes=self.total_num_processes,
+                worker_info=self.worker_info,
+            )
             self.env = BatchVectorEnv(
                 [
                     functools.partial(_MetaWorldWorkerEnv, param["env_name"])
                     for param in env_fn_params
                 ],
                 process=ProcessConfig.from_cfg(self.cfg),
+                worker_offset=worker_offset,
+                total_local_workers=total_local_workers,
+                render_api="opengl",
             )
 
     def get_env_fns(self):

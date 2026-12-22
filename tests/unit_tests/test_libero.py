@@ -17,6 +17,7 @@
 import importlib
 import sys
 from collections import deque
+from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
@@ -130,6 +131,9 @@ def test_libero_partial_reset_preserves_other_histories(libero_history_env):
             return raw_obs, 0.0, False, {}
 
         def reset_memory_progress(self):
+            return None
+
+        def set_camera_rendering(self, _enabled):
             return None
 
     env.task_suite = Mock()
@@ -295,6 +299,9 @@ class OffScreenRenderEnv(gym.Env):
         )
         env.num_envs = 4
         env.group_size = 2
+        env.seed_offset = 0
+        env.total_num_processes = 1
+        env.worker_info = None
         env.is_libero_mem = False
         env.short_memory = None
         env.seed = 42
@@ -471,6 +478,9 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
             success = self.trial % 2 == 0 and self.timestep >= 3
             return raw_obs, float(success), success, {}
 
+        def set_camera_rendering(self, _enabled):
+            return None
+
     monkeypatch.setenv("LIBERO_TYPE", "standard")
     env = LiberoEnv.__new__(LiberoEnv)
     env.cfg = OmegaConf.create(
@@ -517,3 +527,166 @@ def test_libero_eval_keeps_exhausted_slots_reset_without_recounting(
     assert env._task_success_stats == {
         0: {"total": num_trials, "success": (num_trials + 1) // 2}
     }
+
+
+def test_libero_task_affinity_matching_preserves_multiset_and_groups():
+    pytest.importorskip("gymnasium")
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv
+
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.is_eval = False
+    env.num_envs = 8
+    env.group_size = 2
+    env.num_group = 4
+    # 4 tasks, 10 trials each -> reset_state_ids 0..9 -> task 0, 10..19 -> task 1, etc.
+    env.cumsum_trial_id_bins = np.array([10, 20, 30, 40])
+    # Current slots hold groups for tasks [2, 0, 3, 1].
+    env.task_ids = np.array([2, 2, 0, 0, 3, 3, 1, 1])
+
+    # Sampled groups contain tasks [0, 1, 2, 2] in a different order.
+    sampled = np.array([5, 17, 21, 28])
+    matched = env._match_task_affinity_groups(sampled)
+    # Multiset is preserved identically.
+    assert sorted(matched.tolist()) == sorted(sampled.tolist())
+    # Groups 0 (task 2), 1 (task 0), and 3 (task 1) reuse their existing tasks,
+    # and FIFO ordering keeps 21 on slot 0 and leftover 28 on unmatched slot 2.
+    assert matched.tolist() == [21, 5, 28, 17]
+
+    # When tasks already match, matching is an exact identity permutation.
+    already_aligned = np.array([22, 3, 34, 15])
+    assert env._match_task_affinity_groups(already_aligned).tolist() == [22, 3, 34, 15]
+
+    # Evaluation mode leaves reset_state_ids ordering untouched.
+    env.is_eval = True
+    assert env._match_task_affinity_groups(sampled).tolist() == sampled.tolist()
+
+
+def test_libero_worker_seeded_hard_reset_and_settling_render_skip(monkeypatch):
+    pytest.importorskip("gymnasium")
+    from rlinf.envs import BatchVectorEnv
+    from rlinf.envs.sim.libero.libero_env import LiberoEnv, _LiberoWorkerEnv
+
+    class _FakeObservable:
+        def __init__(self) -> None:
+            self._enabled = True
+
+    class _FakeRobosuite:
+        def __init__(self) -> None:
+            self.hard_reset = True
+            self.reset_hard_flags: list[bool] = []
+            self.render_enabled_on_step: list[bool] = []
+            self._observables = {
+                "agentview_image": _FakeObservable(),
+                "robot0_eye_in_hand_image": _FakeObservable(),
+            }
+            self.fail_on_step: int | None = None
+            self._step_calls = 0
+
+        def _make_obs(self) -> dict[str, np.ndarray]:
+            return {
+                "agentview_image": np.zeros((2, 2, 3), dtype=np.uint8),
+                "robot0_eye_in_hand_image": np.zeros((2, 2, 3), dtype=np.uint8),
+                "robot0_eef_pos": np.zeros(3),
+                "robot0_eef_quat": np.array([0.0, 0.0, 0.0, 1.0]),
+                "robot0_gripper_qpos": np.zeros(2),
+            }
+
+        def seed(self, _seed: int) -> list[int]:
+            return [_seed]
+
+        def reset(self) -> dict[str, np.ndarray]:
+            self.reset_hard_flags.append(bool(self.hard_reset))
+            if self.hard_reset:
+                # Real robosuite rebuilds observables enabled on hard_reset.
+                for obs in self._observables.values():
+                    obs._enabled = True
+            return self._make_obs()
+
+        def set_init_state(self, _state: Any) -> dict[str, np.ndarray]:
+            return self._make_obs()
+
+        def step(self, _action: Any):
+            self._step_calls += 1
+            enabled = all(obs._enabled for obs in self._observables.values())
+            self.render_enabled_on_step.append(enabled)
+            if self.fail_on_step is not None and self._step_calls == self.fail_on_step:
+                raise RuntimeError("boom during settling")
+            return self._make_obs(), 0.0, False, {}
+
+        def close(self) -> None:
+            return None
+
+    # 1. _LiberoWorkerEnv reuses hard_reset=False for identical seeded resets,
+    #    and switches back to hard_reset=True on a new seed.
+    rob = _FakeRobosuite()
+    worker = _LiberoWorkerEnv(lambda: rob)
+    worker.seed(7)
+    worker.reset()
+    worker.seed(7)
+    worker.reset()
+    worker.seed(8)
+    worker.reset()
+    assert rob.reset_hard_flags == [True, False, True]
+
+    # 2. LiberoEnv.reset() disables camera rendering during settling steps
+    #    0..num_steps_wait-2, enables on num_steps_wait-1, and restores via finally.
+    monkeypatch.setenv("LIBERO_TYPE", "standard")
+    robs = [_FakeRobosuite(), _FakeRobosuite()]
+    env = LiberoEnv.__new__(LiberoEnv)
+    env.cfg = OmegaConf.create(
+        {
+            "num_steps_wait": 4,
+            "reset_gripper_open": True,
+            "max_episode_steps": 10,
+            "reward_coef": 1.0,
+        }
+    )
+    env.num_envs = 2
+    env.group_size = 1
+    env.num_group = 2
+    env.art_cluster_states = False
+    env.seed = 0
+    env.is_eval = False
+    env.is_start = False
+    env.is_libero_mem = False
+    env.auto_reset = False
+    env.ignore_terminations = False
+    env.use_rel_reward = False
+    env.use_step_penalty = False
+    env.use_fixed_reset_state_ids = True
+    env.skip_intermediate_renders = True
+    env.short_memory = None
+    env.specific_reset_id = None
+    env.current_raw_obs = None
+    env.cumsum_trial_id_bins = np.array([5])
+    env.task_ids = np.array([0, 0])
+    env.trial_ids = np.array([0, 1])
+    env.task_descriptions = ["task", "task"]
+    env.task_suite = Mock()
+    env.task_suite.get_task_init_states.return_value = np.zeros((5, 2))
+    env.prev_step_reward = np.zeros(2)
+    env._elapsed_steps = np.zeros(2, dtype=np.int32)
+    env._init_metrics()
+    env.env = BatchVectorEnv(
+        [lambda r=r: _LiberoWorkerEnv(lambda: r) for r in robs],
+        in_process=True,
+    )
+    try:
+        env.reset(reset_state_ids=np.array([0, 1]))
+        for r in robs:
+            assert r.render_enabled_on_step == [False, False, False, True]
+            assert r.reset_hard_flags == [True]
+        # Second reset on the same task skips hard_reset.
+        env.reset(reset_state_ids=np.array([2, 3]))
+        for r in robs:
+            assert r.reset_hard_flags == [True, False]
+            assert r.render_enabled_on_step[-4:] == [False, False, False, True]
+
+        # Exception mid-settling still re-enables camera rendering via finally.
+        robs[0].fail_on_step = robs[0]._step_calls + 2
+        with pytest.raises(RuntimeError, match="boom during settling"):
+            env.reset(reset_state_ids=np.array([0, 1]))
+        assert all(obs._enabled for obs in robs[0]._observables.values())
+        assert all(obs._enabled for obs in robs[1]._observables.values())
+    finally:
+        env.env.close()

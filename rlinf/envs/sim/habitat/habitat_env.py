@@ -304,9 +304,18 @@ class HabitatEnv(gym.Env):
 
     def _init_env(self):
         env_fns = self._get_env_fns()
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=None,
+        )
         self.env = BatchVectorEnv(
             [functools.partial(_HabitatWorkerEnv, fn) for fn in env_fns],
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl",
         )
 
     def close(self):

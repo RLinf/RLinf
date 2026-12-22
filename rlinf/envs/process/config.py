@@ -25,7 +25,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from dataclasses import fields as dataclass_fields
 from enum import Enum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal
+
+if TYPE_CHECKING:
+    from ..host import HostCapabilities
+
+RenderAPI = Literal["opengl", "vulkan"]
 
 
 class OffloadMode(str, Enum):
@@ -327,6 +332,260 @@ class ProcessConfig:
         )
         return cls.parse(raw, path=path)
 
+    @staticmethod
+    def local_worker_layout(
+        num_envs: int,
+        *,
+        seed_offset: int = 0,
+        total_num_processes: int = 1,
+        worker_info: Any = None,
+    ) -> tuple[int, int]:
+        """Compute ``(worker_offset, total_local_workers)`` for this host node.
+
+        In multi-node Ray runs, uses ``NODE_LOCAL_RANK`` and
+        ``NODE_LOCAL_WORLD_SIZE`` so core partitioning and thread budgets reflect
+        processes sharing the local machine rather than the whole cluster.
+        """
+        per_proc = max(1, int(num_envs))
+        total_procs = max(1, int(total_num_processes))
+        offset = max(0, int(seed_offset))
+
+        raw_local_ws = os.environ.get("NODE_LOCAL_WORLD_SIZE")
+        raw_local_rank = os.environ.get("NODE_LOCAL_RANK")
+        if raw_local_ws is not None and raw_local_rank is not None:
+            try:
+                local_ws = int(raw_local_ws)
+                local_rank = int(raw_local_rank)
+            except ValueError:
+                local_ws = -1
+                local_rank = -1
+            if local_ws > 0 and 0 <= local_rank < local_ws:
+                group_ws = (
+                    int(worker_info.group_world_size)
+                    if worker_info is not None
+                    else total_procs
+                )
+                stages_per_worker = max(1, total_procs // max(1, group_ws))
+                stage_id = offset % stages_per_worker
+                local_procs = local_ws * stages_per_worker
+                local_proc_idx = local_rank * stages_per_worker + stage_id
+                return local_proc_idx * per_proc, local_procs * per_proc
+
+        return offset * per_proc, total_procs * per_proc
+
+    @staticmethod
+    def _is_software_render_requested(
+        render_api: RenderAPI,
+        explicit_env: Mapping[str, str],
+        host_env: Mapping[str, str],
+    ) -> bool:
+        if render_api == "opengl":
+            gl_backend = (
+                explicit_env.get("MUJOCO_GL") or host_env.get("MUJOCO_GL") or ""
+            ).lower()
+            pygl = (
+                explicit_env.get("PYOPENGL_PLATFORM")
+                or host_env.get("PYOPENGL_PLATFORM")
+                or ""
+            ).lower()
+            return gl_backend == "osmesa" or pygl == "osmesa"
+        icd = (
+            explicit_env.get("VK_ICD_FILENAMES")
+            or host_env.get("VK_ICD_FILENAMES")
+            or explicit_env.get("VK_DRIVER_FILES")
+            or host_env.get("VK_DRIVER_FILES")
+            or ""
+        )
+        return "lvp_icd" in icd
+
+    @classmethod
+    def resolve_software_render_env(
+        cls,
+        render_api: RenderAPI,
+        *,
+        total_local_workers: int = 1,
+        host: HostCapabilities | None = None,
+        explicit_env: Mapping[str, str] | None = None,
+        host_env: Mapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        """Compute non-intrusive software rendering env vars when hardware graphics are absent.
+
+        Returns an empty mapping on hardware-graphics hosts unless software
+        rendering is already active in ``explicit_env`` or ``host_env``.
+        """
+        from ..host import HostCapabilities
+
+        caps = host if host is not None else HostCapabilities.probe()
+        user_env = explicit_env or {}
+        parent_env = os.environ if host_env is None else host_env
+        use_soft = not caps.has_hardware_graphics
+        soft_active = use_soft or cls._is_software_render_requested(
+            render_api, user_env, parent_env
+        )
+        if not soft_active:
+            return {}
+
+        resolved: dict[str, str] = {}
+
+        def _is_unset(key: str) -> bool:
+            return key not in user_env and not parent_env.get(key)
+
+        if use_soft:
+            if render_api == "opengl":
+                if _is_unset("MUJOCO_GL") and caps.has_osmesa:
+                    resolved["MUJOCO_GL"] = "osmesa"
+                if _is_unset("PYOPENGL_PLATFORM") and caps.has_osmesa:
+                    resolved["PYOPENGL_PLATFORM"] = "osmesa"
+            elif render_api == "vulkan" and caps.software_vulkan_icd is not None:
+                # ROCm venv activation often points VK_ICD_FILENAMES at radeon_icd,
+                # which fails on compute-only GPUs (e.g. AMD CDNA). Prefer lavapipe
+                # unless the caller explicitly configured VK_ICD_FILENAMES in process.env_vars.
+                if "VK_ICD_FILENAMES" not in user_env and "lvp_icd" not in (
+                    parent_env.get("VK_ICD_FILENAMES") or ""
+                ):
+                    resolved["VK_ICD_FILENAMES"] = caps.software_vulkan_icd
+                if "VK_DRIVER_FILES" not in user_env and "lvp_icd" not in (
+                    parent_env.get("VK_DRIVER_FILES") or ""
+                ):
+                    resolved["VK_DRIVER_FILES"] = caps.software_vulkan_icd
+            if _is_unset("MESA_SHADER_CACHE_DIR"):
+                resolved["MESA_SHADER_CACHE_DIR"] = caps.default_shader_cache_dir
+
+        if _is_unset("LP_NUM_THREADS"):
+            workers = max(1, int(total_local_workers))
+            cores_per_worker = max(1, len(caps.available_cpus) // workers)
+            # Leave 1 core for Python/physics (2 for Vulkan lavapipe's internal queues).
+            reserve = 2 if render_api == "vulkan" else 1
+            lp_threads = max(1, min(4, cores_per_worker - reserve))
+            resolved["LP_NUM_THREADS"] = str(lp_threads)
+
+        return resolved
+
+    @staticmethod
+    def _partition_numa_affinity(
+        numa_cpus: tuple[tuple[int, ...], ...],
+        *,
+        worker_offset: int,
+        num_workers: int,
+        total_local_workers: int,
+    ) -> tuple[tuple[int, ...], ...]:
+        """Assign contiguous, non-overlapping NUMA-local CPU spans to each worker."""
+        num_nodes = len(numa_cpus)
+        node_buckets: list[list[int]] = [[] for _ in range(num_nodes)]
+        for g in range(total_local_workers):
+            node_idx = (g * num_nodes) // total_local_workers
+            node_buckets[node_idx].append(g)
+
+        affinities: list[tuple[int, ...]] = []
+        for local_idx in range(num_workers):
+            g = (worker_offset + local_idx) % total_local_workers
+            node_idx = (g * num_nodes) // total_local_workers
+            bucket = node_buckets[node_idx]
+            pos = bucket.index(g)
+            node_cores = numa_cpus[node_idx]
+            span = max(1, len(node_cores) // len(bucket))
+            if len(node_cores) >= len(bucket) * span:
+                start = pos * span
+                affinities.append(node_cores[start : start + span])
+            else:
+                start = (pos * span) % len(node_cores)
+                affinities.append(
+                    tuple(
+                        node_cores[(start + k) % len(node_cores)] for k in range(span)
+                    )
+                )
+        return tuple(affinities)
+
+    @classmethod
+    def resolve_pool(
+        cls,
+        process: ProcessConfig | Mapping[str, Any] | bool | None = None,
+        *,
+        num_workers: int,
+        worker_offset: int = 0,
+        total_local_workers: int | None = None,
+        render_api: RenderAPI | None = None,
+        host: HostCapabilities | None = None,
+        start_method: StartMethod | str | None = None,
+        offload: OffloadMode | str | None = None,
+        rpc_timeout_s: float | None = None,
+        num_threads: int | None = None,
+        cpu_affinity: Sequence[int] | None = None,
+        env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
+        daemon: bool | None = None,
+        path: str = "process",
+    ) -> tuple[ProcessConfig, ...]:
+        """Resolve per-worker :class:`ProcessConfig` objects from host capabilities."""
+        if num_workers <= 0:
+            raise ValueError(f"Expected num_workers > 0, got {num_workers}.")
+        if worker_offset < 0:
+            raise ValueError(f"Expected worker_offset >= 0, got {worker_offset}.")
+
+        from ..host import HostCapabilities
+
+        base_cfg = cls.resolve(
+            process,
+            start_method=start_method,
+            offload=offload,
+            rpc_timeout_s=rpc_timeout_s,
+            num_threads=num_threads,
+            cpu_affinity=cpu_affinity,
+            env_vars=env_vars,
+            cwd=cwd,
+            daemon=daemon,
+            path=path,
+        )
+        total_workers = max(
+            num_workers,
+            int(total_local_workers)
+            if total_local_workers is not None
+            else num_workers,
+        )
+        caps = host if host is not None else HostCapabilities.probe()
+
+        # Cap intra-process numeric/framework thread pools to 1 under multi-worker
+        # concurrency so N subprocesses never spawn N * cpu_count competing threads.
+        eff_threads = base_cfg.num_threads
+        if eff_threads is None and total_workers > 1:
+            eff_threads = 1
+
+        eff_env = dict(base_cfg.env_vars)
+        if render_api is not None:
+            soft_env = cls.resolve_software_render_env(
+                render_api,
+                total_local_workers=total_workers,
+                host=caps,
+                explicit_env=base_cfg.env_vars,
+            )
+            for k, v in soft_env.items():
+                eff_env.setdefault(k, v)
+
+        per_worker_affinities: tuple[tuple[int, ...] | None, ...]
+        if base_cfg.cpu_affinity is not None:
+            per_worker_affinities = tuple(
+                base_cfg.cpu_affinity for _ in range(num_workers)
+            )
+        elif len(caps.numa_cpus) > 1 and total_workers >= len(caps.numa_cpus):
+            per_worker_affinities = cls._partition_numa_affinity(
+                caps.numa_cpus,
+                worker_offset=worker_offset,
+                num_workers=num_workers,
+                total_local_workers=total_workers,
+            )
+        else:
+            per_worker_affinities = tuple(None for _ in range(num_workers))
+
+        return tuple(
+            replace(
+                base_cfg,
+                num_threads=eff_threads,
+                cpu_affinity=worker_aff,
+                env_vars=dict(eff_env),
+            )
+            for worker_aff in per_worker_affinities
+        )
+
     def apply_in_child(self, *, before_init: bool) -> None:
         """Apply configured working directory, env vars, thread caps, and CPU affinity in a child."""
         if before_init:
@@ -338,13 +597,24 @@ class ProcessConfig:
                     os.environ[key] = thread_str
             if self.env_vars:
                 os.environ.update(self.env_vars)
+                cache_dir = self.env_vars.get("MESA_SHADER_CACHE_DIR")
+                if cache_dir:
+                    with contextlib.suppress(OSError):
+                        os.makedirs(cache_dir, exist_ok=True)
             if self.cpu_affinity is not None:
                 set_aff = getattr(os, "sched_setaffinity", None)
                 if callable(set_aff):
                     set_aff(0, set(self.cpu_affinity))
-        if self.num_threads is not None and "torch" in sys.modules:
-            torch_mod = sys.modules["torch"]
-            set_threads = getattr(torch_mod, "set_num_threads", None)
-            if callable(set_threads):
-                with contextlib.suppress(Exception):
-                    set_threads(self.num_threads)
+        if self.num_threads is not None:
+            if "torch" in sys.modules:
+                torch_mod = sys.modules["torch"]
+                set_threads = getattr(torch_mod, "set_num_threads", None)
+                if callable(set_threads):
+                    with contextlib.suppress(Exception):
+                        set_threads(self.num_threads)
+            if "cv2" in sys.modules:
+                cv2_mod = sys.modules["cv2"]
+                set_cv2_threads = getattr(cv2_mod, "setNumThreads", None)
+                if callable(set_cv2_threads):
+                    with contextlib.suppress(Exception):
+                        set_cv2_threads(self.num_threads)

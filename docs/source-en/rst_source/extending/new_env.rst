@@ -178,7 +178,7 @@ Key Interfaces
    * - Interface
      - Role
    * - ``BatchVectorEnv(env_fns, ...)``
-     - Accepts either one factory with ``num_envs=N`` or a list of ``N`` factories, plus optional ``process=ProcessConfig(...)`` (pass ``in_process=True`` for single-process debugging).
+     - Accepts one factory with ``num_envs=N`` or a list of ``N`` factories, optional ``process=ProcessConfig(...)``, and optional ``worker_offset``, ``total_local_workers``, and ``render_api`` (``"opengl"`` or ``"vulkan"``) for host-aware thread caps, NUMA-local core affinity, and software rendering setup (pass ``in_process=True`` for single-process debugging).
    * - ``reset`` / ``step`` / ``chunk_step``
      - Run all workers (or ``env_ids``) in parallel and stack homogeneous NumPy arrays, PyTorch tensors, or nested dicts.
    * - ``vec[i].method(...)``
@@ -247,7 +247,7 @@ Call Flow
 ~~~~~~~~~
 
 1. ``EnvServer`` treats your wrapper class like any regular ``VectorEnv`` and runs it in-process unless you attach a sandbox.
-2. Inside the wrapper, ``BatchVectorEnv`` spawns ``N`` persistent worker processes, applies ``ProcessConfig`` (threads, affinity, env vars) inside each worker, and connects over local shared-memory IPC.
+2. Inside the wrapper, ``BatchVectorEnv`` resolves per-worker ``ProcessConfig`` values from ``HostCapabilities`` (capping multi-worker numeric threads to ``1``, partitioning NUMA-local CPU spans on multi-NUMA hosts, and configuring software rendering when hardware graphics are absent), spawns ``N`` persistent worker processes, and connects over local shared-memory IPC.
 3. Vectorized calls scatter inputs across workers in parallel and stack homogeneous observations before returning; subset calls (``vec[i]`` and ``vec.on(ids)``) touch only the addressed workers.
 
 Native Batched Simulator Env

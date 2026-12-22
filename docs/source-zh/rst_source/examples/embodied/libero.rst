@@ -348,6 +348,12 @@ LIBERO 强化学习
 
          **成功指标解读：** 有序任务要求完成整个子目标序列并保留最终目标状态。``strict_success`` 表示当前控制步是否满足该条件（含 fork 的 overshoot 检查），各任务评测统计以回合结束时的 ``strict_success`` 为准（``success_at_end`` 记录同一条件）。``success_once`` 在任意一步成功后保持为真，即使之后失去最终状态也是如此。诊断进度可查看 episode info 中的 ``subgoals_completed``、``subgoals_total``、``subgoal_progress``\ （已完成数 / 总数）与 ``overshot``；进度每控制步推进一次并在重置时清空（重置稳定步骤不计入）。
 
+.. note::
+
+   LIBERO 默认跳过动作 chunk 内部中间步的相机渲染（\ ``skip_intermediate_renders: True``\ ）。每个控制步都需要图像时（如 ``short_memory`` 或 ``online_lerobot``\ ），将其设为 ``False``。
+
+   在缺少硬件图形接口的主机（如 AMD CDNA 或华为昇腾）上，RLinf 自动配置 OSMesa、Mesa 着色器缓存、子进程单线程数值库与 NUMA 本地绑核。设置 ``rollout.pipeline_stage_num=2`` 可让仿真与推理并行，保持 ``runner.overlap_env_bootstrap=True`` 可将回合重置隐藏在 actor 更新阶段。
+
 **LIBERO 上的其他支持模型：** :doc:`OpenPI π₀ / π₀.₅ <pi0>` · :doc:`GR00T <gr00t>` · :doc:`Dexbotic <dexbotic>` · :doc:`ABot-M0 <abot_m0>` · :doc:`StarVLA <starvla>`
 
 .. admonition:: 进一步配置

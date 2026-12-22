@@ -553,7 +553,7 @@ class _ProcessPool(Generic[EnvT]):
         env_fns: Sequence[Callable[[], EnvT]],
         *,
         in_process: bool = False,
-        process_cfg: ProcessConfig,
+        process_cfg: ProcessConfig | Sequence[ProcessConfig],
     ) -> None:
         factories = list(env_fns)
         if not factories:
@@ -566,10 +566,21 @@ class _ProcessPool(Generic[EnvT]):
             if not in_process:
                 _ProcessWorker.validate_factory(fn, host_label="BatchVectorEnv")
 
+        if isinstance(process_cfg, ProcessConfig):
+            worker_cfgs = tuple(process_cfg for _ in factories)
+        else:
+            worker_cfgs = tuple(process_cfg)
+            if len(worker_cfgs) != len(factories):
+                raise ValueError(
+                    f"Expected {len(factories)} per-worker ProcessConfig entries, "
+                    f"got {len(worker_cfgs)}."
+                )
+
         self._env_fns: tuple[Callable[[], EnvT], ...] = tuple(factories)
         self._in_process: bool = bool(in_process)
-        self._process_cfg: ProcessConfig = process_cfg
-        self._rpc_timeout_s: float | None = process_cfg.rpc_timeout_s
+        self._worker_cfgs: tuple[ProcessConfig, ...] = worker_cfgs
+        self._process_cfg: ProcessConfig = worker_cfgs[0]
+        self._rpc_timeout_s: float | None = self._process_cfg.rpc_timeout_s
 
         self._local_envs: list[EnvT] = []
         self._async_runner = _SyncAsyncRunner(owner="BatchVectorEnv(in_process=True)")
@@ -658,6 +669,10 @@ class _ProcessPool(Generic[EnvT]):
     @property
     def process_config(self) -> ProcessConfig:
         return self._process_cfg
+
+    @property
+    def worker_process_configs(self) -> tuple[ProcessConfig, ...]:
+        return self._worker_cfgs
 
     def normalize_index(self, index: int) -> int:
         if isinstance(index, bool):
@@ -853,14 +868,14 @@ class _ProcessPool(Generic[EnvT]):
                         child_conn,
                         _CloudpickleBox(fn),
                         inherited_parent_conns,
-                        self._process_cfg,
+                        self._worker_cfgs[idx],
                         False,
                         1,
                         None,
                         os.getpid(),
                         "BatchVectorEnv",
                     ),
-                    daemon=self._process_cfg.daemon,
+                    daemon=self._worker_cfgs[idx].daemon,
                 )
                 try:
                     proc.start()

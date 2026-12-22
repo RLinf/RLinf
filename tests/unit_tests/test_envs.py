@@ -220,12 +220,27 @@ def test_unified_env_registry_builtins_actions_and_hooks():
     )
     assert (
         EnvRegistry.get_config_policy("libero").skip_intermediate_renders_default
-        is False
+        is True
     )
     assert (
         EnvRegistry.get_config_policy("behavior").skip_intermediate_renders_default
         is False
     )
+    for concurrent_env in (
+        "libero",
+        "calvin",
+        "metaworld",
+        "robocasa",
+        "robocasa365",
+        "dexjoco",
+        "habitat",
+        "d4rl",
+    ):
+        assert (
+            EnvRegistry.get_config_policy(concurrent_env).supports_concurrent_reset
+            is True
+        )
+    assert EnvRegistry.get_config_policy("maniskill").supports_concurrent_reset is False
 
     # Config policies derive defaults cleanly for dict configs (from_yaml path).
     ms_dict = {"use_fixed_reset_state_ids": True, "init_params": {"control_mode": None}}
@@ -1485,3 +1500,287 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+def test_host_capabilities_probe_graphics_numa_and_doctor(tmp_path):
+    from rlinf.envs import HostCapabilities
+    from rlinf.envs.install.installer import EnvInstaller
+
+    assert HostCapabilities.parse_cpu_list("0-3,8,10-11") == (0, 1, 2, 3, 8, 10, 11)
+    assert HostCapabilities.parse_cpu_list("") == ()
+
+    # NUMA probing filters each node's cpulist by the process affinity mask.
+    node_root = tmp_path / "sys_node"
+    (node_root / "node0").mkdir(parents=True)
+    (node_root / "node1").mkdir(parents=True)
+    (node_root / "node0" / "cpulist").write_text("0-3\n", encoding="utf-8")
+    (node_root / "node1" / "cpulist").write_text("4-7\n", encoding="utf-8")
+    assert HostCapabilities._probe_numa_cpus((0, 1, 4, 5), node_root=node_root) == (
+        (0, 1),
+        (4, 5),
+    )
+    assert HostCapabilities._probe_numa_cpus((0, 1), node_root=node_root) == ((0, 1),)
+
+    # Graphics classification: NVIDIA devices and DRM VGA/3D controllers count
+    # as hardware graphics; AMD CDNA compute-only (0x038000) and Ascend/empty do not.
+    drm_cdna = tmp_path / "drm_cdna"
+    (drm_cdna / "renderD128" / "device").mkdir(parents=True)
+    (drm_cdna / "renderD128" / "device" / "class").write_text(
+        "0x038000\n", encoding="utf-8"
+    )
+    assert (
+        HostCapabilities._probe_has_hardware_graphics(
+            "Linux",
+            ("/dev/dri/renderD128",),
+            dev_root=tmp_path / "empty_dev",
+            drm_sys_root=drm_cdna,
+        )
+        is False
+    )
+
+    drm_vga = tmp_path / "drm_vga"
+    (drm_vga / "renderD128" / "device").mkdir(parents=True)
+    (drm_vga / "renderD128" / "device" / "class").write_text(
+        "0x030000\n", encoding="utf-8"
+    )
+    assert (
+        HostCapabilities._probe_has_hardware_graphics(
+            "Linux",
+            ("/dev/dri/renderD128",),
+            dev_root=tmp_path / "empty_dev",
+            drm_sys_root=drm_vga,
+        )
+        is True
+    )
+
+    drm_3d = tmp_path / "drm_3d"
+    (drm_3d / "renderD128" / "device").mkdir(parents=True)
+    (drm_3d / "renderD128" / "device" / "class").write_text(
+        "0x030200\n", encoding="utf-8"
+    )
+    assert (
+        HostCapabilities._probe_has_hardware_graphics(
+            "Linux",
+            ("/dev/dri/renderD128",),
+            dev_root=tmp_path / "empty_dev",
+            drm_sys_root=drm_3d,
+        )
+        is True
+    )
+
+    nv_dev = tmp_path / "nv_dev"
+    nv_dev.mkdir()
+    (nv_dev / "nvidiactl").write_text("", encoding="utf-8")
+    (nv_dev / "nvidia0").write_text("", encoding="utf-8")
+    assert (
+        HostCapabilities._probe_has_hardware_graphics(
+            "Linux",
+            (),
+            dev_root=nv_dev,
+            drm_sys_root=tmp_path / "no_drm",
+        )
+        is True
+    )
+    assert HostCapabilities._probe_has_hardware_graphics("Darwin", ()) is True
+
+    # Software Vulkan ICD lookup picks lavapipe JSON manifests.
+    icd_dir = tmp_path / "icd.d"
+    icd_dir.mkdir()
+    (icd_dir / "radeon_icd.x86_64.json").write_text("{}", encoding="utf-8")
+    lvp = icd_dir / "lvp_icd.x86_64.json"
+    lvp.write_text("{}", encoding="utf-8")
+    assert HostCapabilities._probe_software_vulkan_icd(
+        "x86_64", icd_dirs=(icd_dir,)
+    ) == str(lvp)
+
+    # Probe caching and EnvInstaller doctor formatting stay consistent.
+    HostCapabilities.clear_cache()
+    caps = HostCapabilities.probe()
+    assert caps is HostCapabilities.probe()
+    assert caps.cpu_count >= 1
+    assert len(caps.available_cpus) >= 1
+    assert caps.numa_nodes == max(1, len(caps.numa_cpus))
+    HostCapabilities.clear_cache()
+
+    installer = EnvInstaller(tmp_path / ".rlinf")
+    facts = installer.probe_host(env_dir=tmp_path / ".rlinf")
+    assert facts.capabilities is not None
+    report = installer.render_doctor("shell")
+    assert "Compute:" in report
+    assert "Graphics:" in report
+
+
+def test_maniskill_configure_software_render_compute_only_vs_hardware_gpu(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from rlinf.envs.host import HostCapabilities
+    from rlinf.envs.sim.maniskill.utils import configure_software_render
+
+    monkeypatch.delenv("VK_ICD_FILENAMES", raising=False)
+    monkeypatch.delenv("VK_DRIVER_FILES", raising=False)
+    monkeypatch.delenv("LP_NUM_THREADS", raising=False)
+    monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
+
+    hw_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=64,
+        available_cpus=tuple(range(64)),
+        numa_cpus=(tuple(range(64)),),
+        total_memory_mb=131072,
+        has_kvm_rw=False,
+        render_nodes=("/dev/dri/renderD128",),
+        has_hardware_graphics=True,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(tmp_path / "cache_hw"),
+    )
+    hw_args = {"id": "PickCube-v1", "render_mode": "all"}
+    assert configure_software_render(hw_args, save_video=False, host=hw_host) == {}
+    assert hw_args["render_mode"] == "all"
+    assert "VK_ICD_FILENAMES" not in os.environ
+
+    # Compute-only GPU host with ROCm radeon_icd already exported: override with
+    # lavapipe, create shader cache dir, cap LP_NUM_THREADS, and drop render_mode.
+    monkeypatch.setenv("VK_ICD_FILENAMES", "/opt/rocm/share/vulkan/radeon_icd.json")
+    cache_dir = tmp_path / "mesa_cache"
+    soft_host = HostCapabilities(
+        os_name="Linux",
+        arch="x86_64",
+        kernel="6.8.0",
+        cpu_count=160,
+        available_cpus=tuple(range(160)),
+        numa_cpus=(tuple(range(80)), tuple(range(80, 160))),
+        total_memory_mb=262144,
+        has_kvm_rw=False,
+        render_nodes=("/dev/dri/renderD128",),
+        has_hardware_graphics=False,
+        software_vulkan_icd="/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
+        has_osmesa=True,
+        default_shader_cache_dir=str(cache_dir),
+    )
+    soft_args = {"id": "PickCube-v1", "render_mode": "all"}
+    applied = configure_software_render(
+        soft_args,
+        save_video=False,
+        total_num_processes=32,
+        host=soft_host,
+    )
+    assert applied["VK_ICD_FILENAMES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    assert applied["VK_DRIVER_FILES"] == "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+    assert applied["LP_NUM_THREADS"] == "3"
+    assert applied["MESA_SHADER_CACHE_DIR"] == str(cache_dir)
+    assert cache_dir.is_dir()
+    assert soft_args["render_mode"] is None
+
+    # Keeping save_video=True preserves render_mode even under software rendering.
+    video_args = {"id": "PickCube-v1", "render_mode": "rgb_array"}
+    configure_software_render(video_args, save_video=True, host=soft_host)
+    assert video_args["render_mode"] == "rgb_array"
+
+
+def test_env_worker_bootstrap_step_concurrent_vs_serial_by_policy():
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    class _TimedResetEnv:
+        def __init__(self, stage_id: int, barrier: threading.Barrier | None):
+            self.stage_id = stage_id
+            self.barrier = barrier
+
+        def update_reset_state_ids(self) -> None:
+            return None
+
+        def reset(self):
+            if self.barrier is not None:
+                self.barrier.wait(timeout=2.0)
+            else:
+                time.sleep(0.05)
+            return {"stage": torch.tensor([self.stage_id])}, {}
+
+    def _make_worker(env_type: str, envs: list[_TimedResetEnv]) -> EnvWorker:
+        worker = object.__new__(EnvWorker)
+        worker.stage_num = len(envs)
+        worker.train_num_envs_per_stage = 1
+        worker.model_cfg = SimpleNamespace(num_action_chunks=2)
+        worker.train_assignment = SimpleNamespace(
+            cfg=OmegaConf.create({"env_type": env_type, "auto_reset": False})
+        )
+        worker.env_list = envs
+        worker.enable_offload = False
+        worker.train_enable_offload = False
+        worker._accelerator_type = EnvWorker.accelerator_type
+        worker._timer_metrics = {}
+        return worker
+
+    # Concurrent-capable env ("libero") hits the 2-thread barrier simultaneously
+    # and returns outputs in stage order.
+    barrier = threading.Barrier(2)
+    concurrent_worker = _make_worker(
+        "libero", [_TimedResetEnv(0, barrier), _TimedResetEnv(1, barrier)]
+    )
+    outputs = EnvWorker.bootstrap_step.__wrapped__(concurrent_worker)
+    assert [int(out.obs["stage"].item()) for out in outputs] == [0, 1]
+
+    # Non-concurrent env ("maniskill") runs stages serially on the calling thread.
+    active = 0
+    max_active = 0
+
+    class _SerialCheckEnv:
+        def __init__(self, stage_id: int):
+            self.stage_id = stage_id
+
+        def update_reset_state_ids(self) -> None:
+            return None
+
+        def reset(self):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            time.sleep(0.03)
+            active -= 1
+            return {"stage": torch.tensor([self.stage_id])}, {}
+
+    serial_worker = _make_worker("maniskill", [_SerialCheckEnv(0), _SerialCheckEnv(1)])
+    serial_outputs = EnvWorker.bootstrap_step.__wrapped__(serial_worker)
+    assert max_active == 1
+    assert [int(out.obs["stage"].item()) for out in serial_outputs] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("config_name", "expected_overlap"),
+    [
+        ("libero_spatial_ppo_openpi_pi05", True),
+        ("libero_10_ppo_openpi_pi05", True),
+        ("libero_spatial_dagger_openpi_lerobot", False),
+    ],
+)
+def test_libero_configs_validate_with_updated_render_and_bootstrap_defaults(
+    monkeypatch, config_name, expected_overlap
+):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    import rlinf.config as config_module
+
+    root = Path(__file__).resolve().parents[2]
+    config_dir = root / "examples/embodiment/config"
+    monkeypatch.setenv("EMBODIED_PATH", str(config_dir.parent))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setattr(config_module, "Cluster", lambda: None)
+    monkeypatch.setattr(
+        config_module,
+        "EmbodiedComponentPlacement",
+        lambda _cfg, _cluster: SimpleNamespace(get_world_size=lambda _name: 4),
+    )
+    with initialize_config_dir(config_dir=str(config_dir), version_base=None):
+        cfg = compose(config_name=config_name)
+
+    validate_embodied_cfg(cfg)
+    assert bool(cfg.runner.overlap_env_bootstrap) is expected_overlap

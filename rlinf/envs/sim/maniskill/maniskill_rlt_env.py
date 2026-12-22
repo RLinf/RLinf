@@ -40,7 +40,10 @@ from rlinf.envs.sim.maniskill.peg_insertion_side_variants import (
     snapshot_peg_insertion_event_state,
     wrap_rlt_openpi_joint_obs,
 )
-from rlinf.envs.sim.maniskill.utils import allow_pci_render_backend
+from rlinf.envs.sim.maniskill.utils import (
+    allow_pci_render_backend,
+    configure_software_render,
+)
 
 __all__ = ["ManiskillRLTEnv"]
 
@@ -175,6 +178,13 @@ class ManiskillRLTEnv(ManiskillEnv):
 
         import_all_tasks()
         allow_pci_render_backend()
+        configure_software_render(
+            env_args,
+            save_video=bool(self.video_cfg.save_video),
+            seed_offset=seed_offset,
+            total_num_processes=total_num_processes,
+            worker_info=worker_info,
+        )
         self.env: BaseEnv = gym.make(**env_args)
         self.prev_step_reward = torch.zeros(self.num_envs, dtype=torch.float32).to(
             self.device

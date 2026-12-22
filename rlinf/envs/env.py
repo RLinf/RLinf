@@ -57,6 +57,7 @@ class EnvConfigPolicy:
     """
 
     supports_offload: bool = True
+    supports_concurrent_reset: bool = False
     skip_intermediate_renders_default: bool | None = None
     validate: EnvConfigValidator | None = None
 

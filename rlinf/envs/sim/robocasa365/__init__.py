@@ -18,13 +18,19 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env
 
 
-@register_env("robocasa365", batched=True, lazy=True)
+@register_env(
+    "robocasa365",
+    batched=True,
+    lazy=True,
+    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+)
 def load_robocasa365(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`Robocasa365Env`."""
     from rlinf.envs.sim.robocasa365.robocasa365_env import Robocasa365Env

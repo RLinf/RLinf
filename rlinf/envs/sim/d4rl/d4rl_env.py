@@ -206,10 +206,19 @@ class D4RLEnv(gym.Env):
             functools.partial(_D4RLWorkerEnv, _task_name, _render_mode)
             for _ in range(self.num_envs)
         ]
+        worker_offset, total_local_workers = ProcessConfig.local_worker_layout(
+            self.num_envs,
+            seed_offset=self.seed_offset,
+            total_num_processes=self.total_num_processes,
+            worker_info=self.worker_info,
+        )
         self.env = BatchVectorEnv(
             env_fns,
             in_process=not self.use_subproc_vector_env,
             process=ProcessConfig.from_cfg(self.cfg),
+            worker_offset=worker_offset,
+            total_local_workers=total_local_workers,
+            render_api="opengl" if _save_video else None,
         )
         self._seed_list = [self.seed + i for i in range(self.num_envs)]
         self.env.seed(per_env(self._seed_list))

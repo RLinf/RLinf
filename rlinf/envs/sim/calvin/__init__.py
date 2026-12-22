@@ -20,6 +20,7 @@ import importlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
@@ -30,7 +31,12 @@ ENV_CFG_DIR = Path(__file__).parent / "calvin_cfg/"
 _LAZY_EXPORTS = {"CalvinBenchmark", "_get_calvin_tasks_and_reward", "make_env"}
 
 
-@register_env("calvin", batched=True, lazy=True)
+@register_env(
+    "calvin",
+    batched=True,
+    lazy=True,
+    config_policy=EnvConfigPolicy(supports_concurrent_reset=True),
+)
 def load_calvin(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`CalvinEnv`."""
     from rlinf.envs.sim.calvin.calvin_gym_env import CalvinEnv
