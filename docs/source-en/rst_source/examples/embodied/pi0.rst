@@ -510,7 +510,7 @@ NVIDIA CUDA supports all four environments listed above (select **π₀** or **�
    **Covered layers and scope**
 
    - **Batch-invariant kernels**: SigLIP image patch embedding, SigLIP encoder projections and MLPs, PaliGemma and action-expert projections, feed-forward layers, RMSNorm variance reductions, adaRMS modulation layers, action/state/time MLPs, value head, and ``flow_noise`` head run on fixed-reduction Triton kernels (FP32 linear inputs compute with TF32x3 and FP32 accumulation). SigLIP and Gemma attention use PyTorch's memory-efficient SDPA backend, while Gemma RoPE stays eager and GELU-GLU / gated residuals use dynamic-shape compilation.
-   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), PEFT LoRA adapters (``is_lora: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
+   - **Standard PyTorch operators and exclusions**: Short-memory temporal attention (``short_memory: True``), RLT token transformers (``use_rlt: True``), and DSRL SAC heads (``task: dsrl``) remain on standard PyTorch operators. ``batch_invariant_ops: True`` cannot be combined with ``pytorch_numerics: True``.
 
    **Verify parity and overhead**
 

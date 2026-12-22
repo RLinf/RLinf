@@ -1953,9 +1953,11 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
         "examples/embodiment/config/model/pi0_5.yaml",
         "examples/sft/config/model/pi0.yaml",
         "examples/sft/config/model/pi0_5.yaml",
+        "examples/offline_rl/config/model/pi0_5.yaml",
     ):
         assert OmegaConf.load(repo_root / rel_path).openpi.batch_invariant_ops is False
     monkeypatch.setenv("EMBODIED_PATH", str(repo_root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(repo_root))
     with initialize_config_dir(
         version_base="1.1", config_dir=str(repo_root / "examples/embodiment/config")
     ):
@@ -1964,6 +1966,14 @@ def test_batch_invariant_ops_cpu_guards_and_config(monkeypatch):
             overrides=["actor.model.openpi.batch_invariant_ops=true"],
         )
     assert override_cfg.actor.model.openpi.batch_invariant_ops is True
+    with initialize_config_dir(
+        version_base="1.1", config_dir=str(repo_root / "examples/offline_rl/config")
+    ):
+        offline_override_cfg = compose(
+            config_name="cfg_rl_openpi",
+            overrides=["actor.model.openpi.batch_invariant_ops=true"],
+        )
+    assert offline_override_cfg.actor.model.openpi.batch_invariant_ops is True
 
 
 @_requires_batch_invariant_cuda

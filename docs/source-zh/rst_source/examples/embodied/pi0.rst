@@ -507,7 +507,7 @@ NVIDIA CUDA 支持上方列出的全部四个环境（在下方选择 **π₀** 
    **覆盖范围与边界**
 
    - **使用 batch-invariant 算子的层**：SigLIP 图像 patch 投影、编码器投影与 MLP，PaliGemma 与 action expert 的注意力投影、FFN、RMSNorm 方差归约与 adaRMS 调制层，以及动作/状态/时间 MLP、value head 与 ``flow_noise`` 噪声头均运行在固定累加顺序的 Triton 算子上（FP32 线性层采用 TF32x3 计算、FP32 累加）；SigLIP 与 Gemma 注意力使用 PyTorch 的 memory-efficient SDPA 后端，Gemma RoPE 保持 eager 执行，GELU-GLU 与 gated residual 使用独立的动态形状编译路径。
-   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）、PEFT LoRA adapter（``is_lora: True``）、RLT token transformer（``use_rlt: True``）与 DSRL SAC head（``task: dsrl``）仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
+   - **保留标准 PyTorch 算子与互斥项**：短记忆时序注意力（``short_memory: True``）、RLT token transformer（``use_rlt: True``）与 DSRL SAC head（``task: dsrl``）仍使用标准 PyTorch 算子。``batch_invariant_ops: True`` 不可与 ``pytorch_numerics: True`` 同时启用。
 
    **验证数值一致与性能开销**
 
