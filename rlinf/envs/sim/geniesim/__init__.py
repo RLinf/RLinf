@@ -14,6 +14,31 @@
 
 """GenieSim environment adapter package."""
 
-from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
+from __future__ import annotations
 
-__all__ = ["GenieSimEnv"]
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
+
+
+@register_env("geniesim", mode=EnvMode.VECTOR, lazy=True)
+def load_geniesim(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`GenieSimEnv`."""
+    from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
+
+    return GenieSimEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "GenieSimEnv":
+        value = load_geniesim()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["GenieSimEnv", "load_geniesim"]

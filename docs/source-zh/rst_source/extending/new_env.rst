@@ -431,7 +431,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
      - 编写 ``manifest.yaml`` 并执行 ``rlinf env install``
      - Python 依赖冲突，需安装到 ``--dir`` 隔离目录
    * - 内置模拟器贡献
-     - 在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中添加 ``EnvManifest``
+     - 在 ``rlinf/envs/sim/<name>/__init__.py`` 中使用 ``@register_env(..., lazy=True)``
      - 向 RLinf 主仓库贡献新模拟器
 
 仓库外注册
@@ -476,23 +476,21 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 内置模拟器注册
 ~~~~~~~~~~~~~~
 
-对于位于 ``rlinf/envs/sim/<name>/`` 下的内置模拟器，在 ``rlinf/envs/builtins.py`` 的 ``BuiltinEnvCatalog`` 中添加延迟加载方法与清单条目，并用 ``LazyEnvLoader`` 包裹导入逻辑。模拟器默认需要独立子进程（如 IsaacLab）时再传入 ``sandbox="process"``：
+仓库内模拟器使用完全相同的 ``@register_env`` 装饰器，直接写在各自目录的 ``rlinf/envs/sim/<name>/__init__.py`` 中，无需修改任何中心注册文件。在延迟加载函数上加 ``lazy=True``，即可确保可选模拟器依赖仅在真正选用时导入；仅在模拟器默认需要独立子进程（如 IsaacLab）时传入 ``sandbox="process"``：
 
 .. code-block:: python
 
-   # rlinf/envs/builtins.py
-   class BuiltinEnvCatalog:
-       @staticmethod
-       def load_point_reach(_env_cfg=None):
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+   # rlinf/envs/sim/point_reach/__init__.py
+   from rlinf.envs import EnvMode, register_env
 
-           return PointReachEnv
 
-   # 位于 BuiltinEnvCatalog.build_manifests() 内
-   "point_reach": EnvManifest.embodied(
-       "point_reach",
-       loader=LazyEnvLoader(cls.load_point_reach),
-   ),
+   @register_env("point_reach", mode=EnvMode.VECTOR, lazy=True)
+   def load_point_reach(_env_cfg=None):
+       from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+       return PointReachEnv
+
+``EnvRegistry`` 会自动扫描发现 ``rlinf/envs/sim/`` 下的所有环境包。请保持 ``__init__.py`` 顶层不导入模拟器或 ``torch``，以保证轻量环境中的自动发现不受依赖限制。
 
 配置与启动
 ~~~~~~~~~~

@@ -120,20 +120,87 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         EnvMode,
         EnvRegistry,
         LazyEnvLoader,
+        ShellEnv,
         VectorEnv,
         register_env,
     )
-    from rlinf.envs.builtins import BUILTIN_ENV_MANIFESTS
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
     from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
     from rlinf.envs.sim.world_model.env import WorldModelEnv
 
-    # Every built-in manifest resolves lazily through EnvRegistry with a real LazyEnvLoader.
-    assert len(BUILTIN_ENV_MANIFESTS) >= 28
-    for name, expected in BUILTIN_ENV_MANIFESTS.items():
+    # Every in-tree environment auto-discovers via @register_env without a central catalog.
+    discovered = EnvRegistry.list_envs()
+    assert len(discovered) >= 28
+    expected_builtins = {
+        "behavior",
+        "calvin",
+        "d4rl",
+        "dexjoco",
+        "diffusion",
+        "embodichain",
+        "frankasim",
+        "g1_mimic",
+        "genesis",
+        "geniesim",
+        "habitat",
+        "isaaclab",
+        "libero",
+        "maniskill",
+        "maniskill_rlt",
+        "metaworld",
+        "mujoco_warp",
+        "polaris",
+        "real",
+        "robocasa",
+        "robocasa365",
+        "robodojo",
+        "robolab",
+        "robotwin",
+        "roboverse",
+        "shell",
+        "simple",
+        "world_model",
+    }
+    assert expected_builtins.issubset(set(discovered))
+    for name in expected_builtins:
         manifest = EnvRegistry.get(name)
-        assert manifest == expected
-        assert isinstance(manifest.loader, LazyEnvLoader)
+        assert manifest.name == name
+        if name == "shell":
+            assert manifest.resolve_env_cls() is ShellEnv
+        else:
+            assert isinstance(manifest.loader, LazyEnvLoader)
+
+    # Auto-discovery imports zero torch/ray modules and stays order-invariant when a
+    # built-in package is imported directly before EnvRegistry.get(..., env_dir=...).
+    import subprocess
+    import sys
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json, sys, tempfile; from pathlib import Path; "
+                "import rlinf.envs.shell_env; "
+                "import rlinf.envs.sim.libero; "
+                "from rlinf.envs import EnvRegistry; "
+                "names = EnvRegistry.list_envs(); "
+                "assert len(names) >= 28, names; "
+                "assert 'torch' not in sys.modules, 'torch eagerly imported'; "
+                "assert 'ray' not in sys.modules, 'ray eagerly imported'; "
+                "d = Path(tempfile.mkdtemp()); "
+                "(d / 'registry.json').write_text(json.dumps({'envs': {'shell': {"
+                "'sandbox': 'local', 'manifest': {'name': 'shell'}}}})); "
+                "assert EnvRegistry.get('shell', env_dir=d).sandbox == 'local'; "
+                "print('AUTODISCOVERY_OK')"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert probe.returncode == 0, f"stdout={probe.stdout}\nstderr={probe.stderr}"
+    assert "AUTODISCOVERY_OK" in probe.stdout
 
     # Canonical names resolve cleanly; retired aliases are rejected.
     real_manifest = EnvRegistry.get("real")

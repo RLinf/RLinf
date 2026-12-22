@@ -12,10 +12,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .tasks.stack_cube import IsaaclabStackCubeEnv
+"""IsaacLab environment registration and lazy task registry."""
 
-REGISTER_ISAACLAB_ENVS = {
-    "Isaac-Stack-Cube-Franka-IK-Rel-Visuomotor-Rewarded-v0": IsaaclabStackCubeEnv,
-}
+from __future__ import annotations
 
-__all__ = [list(REGISTER_ISAACLAB_ENVS.keys())]
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    REGISTER_ISAACLAB_ENVS: dict[str, type[Any]]
+
+
+def _get_registered_tasks() -> dict[str, type[Any]]:
+    from .tasks.stack_cube import IsaaclabStackCubeEnv
+
+    return {
+        "Isaac-Stack-Cube-Franka-IK-Rel-Visuomotor-Rewarded-v0": IsaaclabStackCubeEnv,
+    }
+
+
+@register_env("isaaclab", mode=EnvMode.VECTOR, lazy=True, sandbox="process")
+def load_isaaclab(env_cfg: Any = None) -> type[Any]:
+    """Resolve an IsaacLab task class from ``env_cfg.init_params.id``."""
+    tasks = __getattr__("REGISTER_ISAACLAB_ENVS")
+    if env_cfg is None:
+        raise ValueError(
+            "env_cfg is required for isaaclab environment type. "
+            "Please provide env_cfg.init_params.id to select the task."
+        )
+    task_id = env_cfg.init_params.id
+    assert task_id in tasks, (
+        f"Task type {task_id} has not been registered! "
+        f"Available tasks: {list(tasks.keys())}"
+    )
+    return tasks[task_id]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "REGISTER_ISAACLAB_ENVS":
+        value = _get_registered_tasks()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["REGISTER_ISAACLAB_ENVS", "load_isaaclab"]

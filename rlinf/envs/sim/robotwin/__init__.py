@@ -11,3 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""RoboTwin environment registration."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rlinf.envs.env import EnvConfigPolicy, EnvMode
+from rlinf.envs.registry import register_env
+
+
+@register_env(
+    "robotwin",
+    mode=EnvMode.VECTOR,
+    lazy=True,
+    config_policy=EnvConfigPolicy(skip_intermediate_renders_default=True),
+)
+def load_robotwin(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`RoboTwinEnv`."""
+    from rlinf.envs.sim.robotwin.robotwin_env import RoboTwinEnv
+
+    return RoboTwinEnv
+
+
+__all__ = ["load_robotwin"]

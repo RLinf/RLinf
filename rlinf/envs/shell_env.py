@@ -19,16 +19,17 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .env import Env
+from .env import Env, EnvMode
+from .registry import register_env
 from .sandbox.base import ExecResult, Sandbox
 
 
+@register_env("shell", mode=EnvMode.SESSION, sandbox="nono", network=False)
 class ShellEnv(Env):
     """Minimal shell-command environment executing actions inside a :class:`Sandbox`.
 
-    Registered as ``"shell"`` in :class:`BuiltinEnvCatalog`. Demonstrates the
-    injected-sandbox pattern: ``EnvServer`` starts a workspace or container
-    sandbox per instance and passes it to ``__init__(sandbox=...)``.
+    Demonstrates the injected-sandbox pattern: ``EnvServer`` starts a workspace
+    or container sandbox per instance and passes it to ``__init__(sandbox=...)``.
     """
 
     def __init__(self, sandbox: Sandbox) -> None:
@@ -56,7 +57,8 @@ class ShellEnv(Env):
     async def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         if isinstance(action, Mapping) and "command" in action:
             cmd = action["command"]
-            timeout_s = float(action.get("timeout_s", 30.0))
+            raw_timeout = action.get("timeout_s")
+            timeout_s = float(raw_timeout) if raw_timeout is not None else None
             exec_res = await self.sandbox.exec(cmd, timeout_s=timeout_s)
         elif isinstance(action, (str, list, tuple)):
             exec_res = await self.sandbox.exec(action)
@@ -77,7 +79,7 @@ class ShellEnv(Env):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:

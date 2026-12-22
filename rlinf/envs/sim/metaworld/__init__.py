@@ -11,9 +11,22 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import os
+from __future__ import annotations
 
+import os
+from typing import Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
 from rlinf.envs.sim.metaworld.utils import load_prompt_from_json
+
+
+@register_env("metaworld", mode=EnvMode.VECTOR, lazy=True)
+def load_metaworld(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`MetaWorldEnv`."""
+    from rlinf.envs.sim.metaworld.metaworld_env import MetaWorldEnv
+
+    return MetaWorldEnv
 
 
 class MetaWorldBenchmark:

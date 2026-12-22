@@ -12,8 +12,40 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from franka_sim.mujoco_gym_env import GymRenderingSpec, MujocoGymEnv
+"""FrankaSim environment registration."""
 
-from .frankasim_env import FrankaSimEnv
+from __future__ import annotations
 
-__all__ = ["FrankaSimEnv", "GymRenderingSpec", "MujocoGymEnv"]
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from franka_sim.mujoco_gym_env import GymRenderingSpec, MujocoGymEnv
+
+    from .frankasim_env import FrankaSimEnv
+
+
+@register_env("frankasim", mode=EnvMode.VECTOR, lazy=True)
+def load_frankasim(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`FrankaSimEnv`."""
+    from rlinf.envs.sim.frankasim.frankasim_env import FrankaSimEnv
+
+    return FrankaSimEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "FrankaSimEnv":
+        value = load_frankasim()
+    elif name in ("GymRenderingSpec", "MujocoGymEnv"):
+        from franka_sim import mujoco_gym_env
+
+        value = getattr(mujoco_gym_env, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+__all__ = ["FrankaSimEnv", "GymRenderingSpec", "MujocoGymEnv", "load_frankasim"]

@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .polaris_env import PolarisEnv
+"""PolaRiS environment registration."""
 
-__all__ = ["PolarisEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from .polaris_env import PolarisEnv
+
+
+@register_env("polaris", mode=EnvMode.VECTOR, lazy=True, sandbox="process")
+def load_polaris(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`PolarisEnv`."""
+    from rlinf.envs.sim.polaris.polaris_env import PolarisEnv
+
+    return PolarisEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "PolarisEnv":
+        value = load_polaris()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["PolarisEnv", "load_polaris"]

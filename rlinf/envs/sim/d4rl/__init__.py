@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
+"""D4RL environment registration."""
 
-__all__ = ["D4RLEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
+
+
+@register_env("d4rl", mode=EnvMode.VECTOR, lazy=True)
+def load_d4rl(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`D4RLEnv`."""
+    from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
+
+    return D4RLEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "D4RLEnv":
+        value = load_d4rl()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["D4RLEnv", "load_d4rl"]

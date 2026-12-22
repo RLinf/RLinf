@@ -1,4 +1,4 @@
-# Copyright 2026 The RLinf Authors.
+# Copyright 2025 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,3 +13,26 @@
 # limitations under the License.
 
 """RoboDojo simulation environment; runtime imports are deferred to construction."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rlinf.envs.env import EnvConfigPolicy, EnvMode
+from rlinf.envs.registry import register_env
+
+
+@register_env(
+    "robodojo",
+    mode=EnvMode.VECTOR,
+    lazy=True,
+    config_policy=EnvConfigPolicy(supports_offload=False),
+)
+def load_robodojo(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`RoboDojoEnv`."""
+    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
+
+    return RoboDojoEnv
+
+
+__all__ = ["load_robodojo"]

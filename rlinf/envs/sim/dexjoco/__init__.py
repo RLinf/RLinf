@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
+"""DexJoCo environment registration."""
 
-__all__ = ["DexJoCoEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
+
+
+@register_env("dexjoco", mode=EnvMode.VECTOR, lazy=True)
+def load_dexjoco(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`DexJoCoEnv`."""
+    from rlinf.envs.sim.dexjoco.dexjoco_env import DexJoCoEnv
+
+    return DexJoCoEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DexJoCoEnv":
+        value = load_dexjoco()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["DexJoCoEnv", "load_dexjoco"]

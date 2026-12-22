@@ -16,9 +16,12 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.metadata
 import json
 import logging
+import pkgutil
+import sys
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -27,29 +30,46 @@ from typing import Any, ClassVar, TypeVar
 
 from rlinf.utils.ext_module import load_user_extension_module
 
-from .builtins import BUILTIN_ENV_CONFIG_POLICIES, BUILTIN_ENV_MANIFESTS
 from .env import EnvConfigPolicy, EnvMode
-from .install.manifest import EnvManifest, ResourceSpec
+from .install.manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 logger = logging.getLogger(__name__)
 
 EnvClsT = TypeVar("EnvClsT", bound=Callable[..., Any])
 
 
+class _DiscoveryState(threading.local):
+    """Per-thread flag marking active in-tree package discovery."""
+
+    def __init__(self) -> None:
+        self.active: bool = False
+
+
+_DISCOVERY_STATE = _DiscoveryState()
+
+
 class EnvRegistry:
-    """Process-local registry resolving built-in, plugin, and installed envs."""
+    """Process-local registry resolving in-tree, plugin, and installed envs."""
 
     ENTRY_POINT_GROUP: ClassVar[str] = "rlinf.envs"
 
     _LOCK: ClassVar[threading.RLock] = threading.RLock()
     _MANIFESTS: ClassVar[dict[str, EnvManifest]] = {}
     _CONFIG_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = {}
+    _EARLY_REGISTRATIONS: ClassVar[
+        dict[str, list[tuple[EnvManifest, EnvConfigPolicy | None]]]
+    ] = {}
+    _DISCOVERED: ClassVar[dict[str, EnvManifest]] = {}
+    _DISCOVERED_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = {}
+    _BUILTINS_LOADED: ClassVar[bool] = False
     _ENTRY_POINTS_LOADED: ClassVar[bool] = False
-    _BUILTINS: ClassVar[dict[str, EnvManifest]] = BUILTIN_ENV_MANIFESTS
-    _BUILTIN_POLICIES: ClassVar[dict[str, EnvConfigPolicy]] = (
-        BUILTIN_ENV_CONFIG_POLICIES
-    )
     _DEFAULT_CONFIG_POLICY: ClassVar[EnvConfigPolicy] = EnvConfigPolicy()
+
+    @staticmethod
+    def _loader_module(manifest: EnvManifest) -> str | None:
+        loader = manifest.loader
+        target = loader.resolve if isinstance(loader, LazyEnvLoader) else loader
+        return target.__module__ if callable(target) else None
 
     @classmethod
     def register(
@@ -77,12 +97,24 @@ class EnvRegistry:
         override: bool,
     ) -> None:
         with cls._LOCK:
+            if _DISCOVERY_STATE.active:
+                cls._DISCOVERED[manifest.name] = manifest
+                if config_policy is not None:
+                    cls._DISCOVERED_POLICIES[manifest.name] = config_policy
+                return
+
             if not override and manifest.name in cls._MANIFESTS:
                 raise ValueError(
                     f"Environment {manifest.name!r} is already registered; "
                     "pass override=True to replace it."
                 )
             cls._MANIFESTS[manifest.name] = manifest
+            if not cls._BUILTINS_LOADED and not override:
+                src_mod = cls._loader_module(manifest)
+                if src_mod is not None:
+                    cls._EARLY_REGISTRATIONS.setdefault(src_mod, []).append(
+                        (manifest, config_policy)
+                    )
             if config_policy is not None:
                 cls._CONFIG_POLICIES[manifest.name] = config_policy
             elif override:
@@ -94,6 +126,53 @@ class EnvRegistry:
         with cls._LOCK:
             cls._MANIFESTS.pop(name, None)
             cls._CONFIG_POLICIES.pop(name, None)
+
+    @classmethod
+    def _load_builtins(cls) -> None:
+        """Auto-discover in-tree environments under ``rlinf.envs`` once per process."""
+        if cls._BUILTINS_LOADED:
+            return
+        with cls._LOCK:
+            if cls._BUILTINS_LOADED or _DISCOVERY_STATE.active:
+                return
+            import rlinf.envs.sim as sim_pkg
+
+            builtin_modules = [
+                "rlinf.envs.shell_env",
+                "rlinf.envs.real",
+                *(
+                    info.name
+                    for info in pkgutil.iter_modules(
+                        sim_pkg.__path__, prefix=f"{sim_pkg.__name__}."
+                    )
+                    if info.ispkg and not info.name.rsplit(".", 1)[-1].startswith("_")
+                ),
+            ]
+            _DISCOVERY_STATE.active = True
+            try:
+                for mod_name in builtin_modules:
+                    already_loaded = mod_name in sys.modules
+                    importlib.import_module(mod_name)
+                    if already_loaded:
+                        # If a built-in package was imported directly before
+                        # discovery ran, populate _DISCOVERED from its original
+                        # registrations and demote any un-overridden entry so
+                        # lookup precedence stays order-invariant.
+                        for orig_manifest, orig_policy in cls._EARLY_REGISTRATIONS.pop(
+                            mod_name, ()
+                        ):
+                            env_name = orig_manifest.name
+                            cls._DISCOVERED[env_name] = orig_manifest
+                            if orig_policy is not None:
+                                cls._DISCOVERED_POLICIES[env_name] = orig_policy
+                            if cls._MANIFESTS.get(env_name) is orig_manifest:
+                                cls._MANIFESTS.pop(env_name, None)
+                                if cls._CONFIG_POLICIES.get(env_name) is orig_policy:
+                                    cls._CONFIG_POLICIES.pop(env_name, None)
+                cls._EARLY_REGISTRATIONS.clear()
+                cls._BUILTINS_LOADED = True
+            finally:
+                _DISCOVERY_STATE.active = False
 
     @classmethod
     def load_external(cls) -> None:
@@ -141,11 +220,15 @@ class EnvRegistry:
 
     @classmethod
     def from_raw_manifest(cls, raw: Mapping[str, Any]) -> EnvManifest:
-        """Build an :class:`EnvManifest` from raw YAML/JSON, inheriting omitted built-in fields."""
+        """Build an :class:`EnvManifest` from raw YAML/JSON, inheriting omitted fields."""
+        cls._load_builtins()
         manifest = EnvManifest.from_dict(raw)
-        builtin = cls._BUILTINS.get(manifest.name)
-        if builtin is not None and not raw.get("loader"):
-            # Minimal manifests for built-in environments may only declare install
+        with cls._LOCK:
+            base = cls._MANIFESTS.get(manifest.name) or cls._DISCOVERED.get(
+                manifest.name
+            )
+        if base is not None and not raw.get("loader"):
+            # Minimal manifests for registered environments may only declare install
             # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
             overrides: dict[str, Any] = {}
             for field_name in (
@@ -154,9 +237,9 @@ class EnvRegistry:
                 "physical",
             ):
                 if field_name not in raw or raw[field_name] is None:
-                    overrides[field_name] = getattr(builtin, field_name)
-            if "sandbox" not in raw and builtin.sandbox is not None:
-                overrides["sandbox"] = builtin.sandbox
+                    overrides[field_name] = getattr(base, field_name)
+            if "sandbox" not in raw and base.sandbox is not None:
+                overrides["sandbox"] = base.sandbox
             if overrides:
                 manifest = replace(manifest, **overrides)
         return manifest
@@ -189,11 +272,12 @@ class EnvRegistry:
         Lookup order:
         1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
         2. Installed declarative manifests in ``<env_dir>/registry.json``.
-        3. Built-in manifests (all embodied simulators, real-world tasks, and sandboxes).
+        3. Auto-discovered in-tree environments under ``rlinf.envs``.
 
         Raises:
             KeyError: If no environment matches ``name``.
         """
+        cls._load_builtins()
         cls.load_external()
         canonical = str(name)
         with cls._LOCK:
@@ -205,8 +289,10 @@ class EnvRegistry:
         if from_dir is not None:
             return from_dir
 
-        if canonical in cls._BUILTINS:
-            return cls._BUILTINS[canonical]
+        with cls._LOCK:
+            discovered = cls._DISCOVERED.get(canonical)
+        if discovered is not None:
+            return discovered
 
         available = cls.list_envs(env_dir=env_dir)
         raise KeyError(
@@ -216,20 +302,22 @@ class EnvRegistry:
     @classmethod
     def get_config_policy(cls, name: str) -> EnvConfigPolicy:
         """Return the embodied training-config policy for ``name`` (or defaults)."""
+        cls._load_builtins()
         cls.load_external()
         canonical = str(name)
         with cls._LOCK:
             registered = cls._CONFIG_POLICIES.get(canonical)
-        if registered is not None:
-            return registered
-        return cls._BUILTIN_POLICIES.get(canonical, cls._DEFAULT_CONFIG_POLICY)
+            if registered is not None:
+                return registered
+            return cls._DISCOVERED_POLICIES.get(canonical, cls._DEFAULT_CONFIG_POLICY)
 
     @classmethod
     def list_envs(cls, *, env_dir: str | Path | None = None) -> list[str]:
         """Return sorted names of all discoverable environments."""
+        cls._load_builtins()
         cls.load_external()
         with cls._LOCK:
-            names = set(cls._MANIFESTS) | set(cls._BUILTINS)
+            names = set(cls._MANIFESTS) | set(cls._DISCOVERED)
         if env_dir is not None:
             registry_file = Path(env_dir).expanduser() / "registry.json"
             if registry_file.is_file():
@@ -242,6 +330,7 @@ def register_env(
     name: str,
     *,
     mode: EnvMode | str = EnvMode.SESSION,
+    lazy: bool = False,
     sandbox: str | None = None,
     physical: bool = False,
     config_policy: EnvConfigPolicy | None = None,
@@ -255,14 +344,19 @@ def register_env(
     verify_import: str | None = None,
     override: bool = False,
 ) -> Callable[[EnvClsT], EnvClsT]:
-    """Decorator registering an environment class or factory in :class:`EnvRegistry`."""
+    """Decorator registering an environment class, factory, or lazy loader in :class:`EnvRegistry`.
+
+    Set ``lazy=True`` when decorating a deferred class loader ``(env_cfg) -> env_cls``
+    so optional dependencies are imported only when the environment is instantiated.
+    """
 
     def _decorator(target: EnvClsT) -> EnvClsT:
+        loader: Any = LazyEnvLoader(target) if lazy else target
         manifest = EnvManifest(
             name=name,
             mode=EnvMode(mode),
             sandbox=sandbox,
-            loader=target,
+            loader=loader,
             physical=physical,
             image=image,
             command=tuple(command),

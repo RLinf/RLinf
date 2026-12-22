@@ -17,3 +17,25 @@
 Reference motion, kinematics, reward, and the simulator adapter.
 Submodules are imported explicitly so mjlab loads only with the simulator.
 """
+
+from __future__ import annotations
+
+from typing import Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+
+@register_env("g1_mimic", mode=EnvMode.VECTOR, lazy=True)
+def load_g1_mimic(env_cfg: Any = None) -> type[Any]:
+    """Resolve training or evaluation G1Mimic environment class."""
+    if env_cfg is not None and env_cfg.get("eval_tasks", None):
+        from rlinf.envs.sim.g1_mimic.g1_mimic_eval_env import G1MimicEvalEnv
+
+        return G1MimicEvalEnv
+    from rlinf.envs.sim.g1_mimic.g1_mimic_env import G1MimicEnv
+
+    return G1MimicEnv
+
+
+__all__ = ["load_g1_mimic"]

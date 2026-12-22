@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .habitat_env import HabitatEnv
+"""Habitat environment registration."""
 
-__all__ = ["HabitatEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from .habitat_env import HabitatEnv
+
+
+@register_env("habitat", mode=EnvMode.VECTOR, lazy=True)
+def load_habitat(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`HabitatEnv`."""
+    from rlinf.envs.sim.habitat.habitat_env import HabitatEnv
+
+    return HabitatEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HabitatEnv":
+        value = load_habitat()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["HabitatEnv", "load_habitat"]

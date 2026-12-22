@@ -27,12 +27,15 @@ from omegaconf import open_dict
 from omegaconf.omegaconf import OmegaConf
 
 from rlinf.envs.env import ActionContext
+from rlinf.envs.sim.maniskill import import_all_tasks
 from rlinf.envs.sim.maniskill.utils import (
     allow_pci_render_backend,
     get_batch_rng_state,
     set_batch_rng_state,
 )
 from rlinf.envs.utils import recursive_to_device
+
+import_all_tasks()
 
 __all__ = ["ManiskillEnv"]
 

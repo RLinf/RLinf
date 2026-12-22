@@ -29,7 +29,7 @@ class PolarisEnv(IsaaclabBaseEnv):
     """RLinf wrapper for PolaRiS environments.
 
     The wrapper:
-    - Runs under ``ProcessSandbox`` (declared in ``BuiltinEnvCatalog``) when
+    - Runs under ``ProcessSandbox`` (registered in ``rlinf.envs.sim.polaris``) when
       hosted by ``EnvServer``.
     - Exposes the canonical RLinf observation dict (``main_images``,
       ``wrist_images``, ``states``, ``task_descriptions``).

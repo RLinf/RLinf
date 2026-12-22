@@ -4706,7 +4706,7 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
 
     # Minimal built-in dir manifest preserves EnvMode.VECTOR and LazyEnvLoader.
     libero_m = EnvRegistry.get("libero", env_dir=env_dir)
-    builtin_libero = EnvRegistry._BUILTINS["libero"]
+    builtin_libero = EnvRegistry.get("libero")
     assert libero_m.mode is EnvMode.VECTOR
     assert libero_m.deps == ("custom-dep",)
     assert libero_m.loader == builtin_libero.loader
@@ -4951,7 +4951,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
                 "name: custom_lazy_sim",
                 "mode: vector",
                 "loader:",
-                "  lazy_resolver: rlinf.envs.builtins:BuiltinEnvCatalog.load_libero",
+                "  lazy_resolver: rlinf.envs.sim.libero:load_libero",
             ]
         )
         + "\n",

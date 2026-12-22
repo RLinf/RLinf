@@ -431,7 +431,7 @@ Choose the registration level that matches how you use RLinf:
      - Ship ``manifest.yaml`` and run ``rlinf env install``
      - Conflicting Python dependencies under ``--dir``
    * - Built-in RLinf simulator
-     - Add an ``EnvManifest`` to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``
+     - ``@register_env(..., lazy=True)`` in ``rlinf/envs/sim/<name>/__init__.py``
      - Contributing a new simulator to RLinf
 
 Out-of-Tree Registration
@@ -476,23 +476,21 @@ Because Ray workers run in separate processes, make your environment discoverabl
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-For an in-tree simulator under ``rlinf/envs/sim/<name>/``, add a loader method and manifest entry to ``BuiltinEnvCatalog`` in ``rlinf/envs/builtins.py``. Wrap the deferred import in ``LazyEnvLoader`` so optional simulator packages load only when selected, and pass ``sandbox="process"`` only if the simulator needs a dedicated child process by default (such as IsaacLab):
+In-tree simulators use the same ``@register_env`` decorator inside their own ``rlinf/envs/sim/<name>/__init__.py``—no central registry file needs editing. Pass ``lazy=True`` on a deferred loader function so optional simulator dependencies load only when selected, and pass ``sandbox="process"`` only if the simulator requires a dedicated child process by default (such as IsaacLab):
 
 .. code-block:: python
 
-   # rlinf/envs/builtins.py
-   class BuiltinEnvCatalog:
-       @staticmethod
-       def load_point_reach(_env_cfg=None):
-           from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+   # rlinf/envs/sim/point_reach/__init__.py
+   from rlinf.envs import EnvMode, register_env
 
-           return PointReachEnv
 
-   # inside BuiltinEnvCatalog.build_manifests()
-   "point_reach": EnvManifest.embodied(
-       "point_reach",
-       loader=LazyEnvLoader(cls.load_point_reach),
-   ),
+   @register_env("point_reach", mode=EnvMode.VECTOR, lazy=True)
+   def load_point_reach(_env_cfg=None):
+       from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
+
+       return PointReachEnv
+
+``EnvRegistry`` discovers every package under ``rlinf/envs/sim/`` automatically. Keep ``__init__.py`` free of simulator or ``torch`` top-level imports so discovery works in lightweight environments.
 
 Config and Launch
 ~~~~~~~~~~~~~~~~~

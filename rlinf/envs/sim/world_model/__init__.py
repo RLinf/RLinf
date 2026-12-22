@@ -20,14 +20,27 @@ backends are imported only when that ``backend`` is used, because those modules
 pull in optional generation stacks.
 """
 
+from __future__ import annotations
+
 import importlib
 from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .env import WorldModelEnv
     from .registry import register_backend
 
-__all__ = ["WorldModelEnv", "register_backend"]
+__all__ = ["WorldModelEnv", "load_world_model", "register_backend"]
+
+
+@register_env("world_model", mode=EnvMode.VECTOR, lazy=True)
+def load_world_model(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`WorldModelEnv`."""
+    from rlinf.envs.sim.world_model.env import WorldModelEnv
+
+    return WorldModelEnv
 
 
 def __getattr__(name: str) -> Any:

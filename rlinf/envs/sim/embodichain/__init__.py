@@ -1,4 +1,4 @@
-# Copyright 2025 The RLinf Authors.
+# Copyright 2026 The RLinf Authors.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
+"""EmbodiChain environment registration."""
 
-__all__ = ["EmbodiChainEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
+
+
+@register_env("embodichain", mode=EnvMode.VECTOR, lazy=True)
+def load_embodichain(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`EmbodiChainEnv`."""
+    from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
+
+    return EmbodiChainEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "EmbodiChainEnv":
+        value = load_embodichain()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["EmbodiChainEnv", "load_embodichain"]

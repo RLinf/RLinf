@@ -14,7 +14,37 @@
 
 """SIMPLE benchmark integration."""
 
-from rlinf.envs.sim.simple.dataset import SimpleLeRobotResetDataset
-from rlinf.envs.sim.simple.simple_env import SimpleEnv
+from __future__ import annotations
 
-__all__ = ["SimpleEnv", "SimpleLeRobotResetDataset"]
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.simple.dataset import SimpleLeRobotResetDataset
+    from rlinf.envs.sim.simple.simple_env import SimpleEnv
+
+
+@register_env("simple", mode=EnvMode.VECTOR, lazy=True)
+def load_simple(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`SimpleEnv`."""
+    from rlinf.envs.sim.simple.simple_env import SimpleEnv
+
+    return SimpleEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "SimpleEnv":
+        value = load_simple()
+    elif name == "SimpleLeRobotResetDataset":
+        from rlinf.envs.sim.simple.dataset import SimpleLeRobotResetDataset
+
+        value = SimpleLeRobotResetDataset
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
+
+
+__all__ = ["SimpleEnv", "SimpleLeRobotResetDataset", "load_simple"]

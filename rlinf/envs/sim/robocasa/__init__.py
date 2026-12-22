@@ -12,6 +12,33 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+"""RoboCasa environment registration."""
 
-__all__ = ["RobocasaEnv"]
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from rlinf.envs.env import EnvMode
+from rlinf.envs.registry import register_env
+
+if TYPE_CHECKING:
+    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+
+@register_env("robocasa", mode=EnvMode.VECTOR, lazy=True)
+def load_robocasa(_env_cfg: Any = None) -> type[Any]:
+    """Lazily import :class:`RobocasaEnv`."""
+    from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
+
+    return RobocasaEnv
+
+
+def __getattr__(name: str) -> Any:
+    if name == "RobocasaEnv":
+        value = load_robocasa()
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["RobocasaEnv", "load_robocasa"]
