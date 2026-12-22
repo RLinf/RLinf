@@ -38,6 +38,9 @@ from .connection import Connection
 from .spec import ConnectionSpec, PeerSpec
 
 if TYPE_CHECKING:
+    from torch._C._distributed_c10d import Store
+
+    from ..manager import WorkerManager
     from ..worker import Worker, WorkerAddress
 
 
@@ -51,11 +54,29 @@ class ClusterRendezvous:
         """Bind rendezvous to ``cur_worker`` and its Ray manager proxies."""
         self._worker = cur_worker
         self._conn_manager = ConnectionManager.get_proxy()
-        self._worker_manager = cur_worker.manager_proxy
+        manager_proxy = cur_worker.manager_proxy
+        assert manager_proxy is not None, (
+            f"Worker {cur_worker.worker_address.get_name()} has no WorkerManager proxy."
+        )
+        self._worker_manager: WorkerManager = manager_proxy
         self._cur_worker_address = cur_worker.worker_address
         self._map_lock = threading.RLock()
         self._name_conn_map: dict[str, Connection] = {}
         self._logger = cur_worker._logger
+
+    def _get_worker_info_bounded(self, address: WorkerAddress) -> Optional[WorkerInfo]:
+        """Fetch ``WorkerInfo`` through the Ray manager proxy with a bounded call timeout."""
+        return self._worker_manager.get_worker_info(
+            address,
+            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+        )
+
+    def _get_connection_bounded(self, name: str) -> Optional[ConnectionSpec]:
+        """Fetch ``ConnectionSpec`` through the Ray manager proxy with a bounded call timeout."""
+        return self._conn_manager.get_connection(
+            name,
+            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,  # pyright: ignore[reportCallIssue]
+        )
 
     @property
     def connection_manager(self) -> ConnectionManager:
@@ -162,10 +183,7 @@ class ClusterRendezvous:
             if peer.address is None:
                 continue
             try:
-                current = self._worker_manager.get_worker_info(
-                    peer.address,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                current = self._get_worker_info_bounded(peer.address)
             except GetTimeoutError:
                 return False
             if current is None or not current.alive:
@@ -324,7 +342,7 @@ class ClusterRendezvous:
         on_stale_reset: Callable[[], None],
         *,
         abort_event: Optional[threading.Event] = None,
-    ) -> tuple[int, Optional[dist.Store], int, bool]:
+    ) -> tuple[int, Optional[Store], int, bool]:
         """Run epoch barrier and master-port publication before blocking store connect.
 
         Returns ``(barrier_epoch, master_store_or_None, master_port, rank0_published_port)``.
@@ -339,7 +357,7 @@ class ClusterRendezvous:
             )
         rank0_published_master_port = False
         master_port: Optional[int] = None
-        store: Optional[dist.Store] = None
+        store: Optional[Store] = None
 
         try:
             if abort_event is not None and abort_event.is_set():
@@ -352,7 +370,7 @@ class ClusterRendezvous:
                     joined_barrier=False,
                 )
             if rank == 0:
-                store = dist.TCPStore(
+                tcp_store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                     host_name=spec.master_addr,
                     port=0,
                     world_size=spec.world_size,
@@ -360,7 +378,8 @@ class ClusterRendezvous:
                     timeout=connect_timeout,
                     wait_for_workers=False,
                 )
-                master_port = store.port
+                store = tcp_store
+                master_port = tcp_store.port
                 try:
                     self._conn_manager.set_master_port(
                         spec.name, master_port, epoch=barrier_epoch
@@ -484,13 +503,13 @@ class ClusterRendezvous:
     def connect_store(
         cls,
         spec: ConnectionSpec,
-        store: Optional[dist.Store],
+        store: Optional[Store],
         master_port: int,
         connect_timeout: timedelta,
         *,
         abort_event: Optional[threading.Event] = None,
         on_wait_slice: Optional[Callable[[], None]] = None,
-    ) -> dist.Store:
+    ) -> Store:
         """Connect non-master ``TCPStore`` and synchronize all ranks outside local locks."""
         if abort_event is not None and abort_event.is_set():
             raise TransportError(
@@ -514,7 +533,7 @@ class ClusterRendezvous:
                     seconds=min(cls.RENDEZVOUS_STORE_SLICE_TIMEOUT_S, remaining)
                 )
                 try:
-                    store = dist.TCPStore(
+                    store = dist.TCPStore(  # pyright: ignore[reportPrivateImportUsage]
                         host_name=spec.master_addr,
                         port=master_port,
                         world_size=spec.world_size,
@@ -602,10 +621,7 @@ class ClusterRendezvous:
                     f"Aborted waiting for worker {worker_address.get_name()} to be ready."
                 )
             try:
-                worker_info = self._worker_manager.get_worker_info(
-                    worker_address,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                worker_info = self._get_worker_info_bounded(worker_address)
             except GetTimeoutError:
                 worker_info = None
             if worker_info is not None and worker_info.alive:
@@ -649,10 +665,7 @@ class ClusterRendezvous:
                     f"Aborted waiting for connection {name} to be ready."
                 )
             try:
-                spec = self._conn_manager.get_connection(
-                    name,
-                    _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                )
+                spec = self._get_connection_bounded(name)
             except GetTimeoutError:
                 spec = None
             if spec is not None and self.spec_is_fresh(spec):
@@ -662,10 +675,7 @@ class ClusterRendezvous:
                     if addr == self._cur_worker_address:
                         continue
                     try:
-                        wi = self._worker_manager.get_worker_info(
-                            addr,
-                            _manager_call_timeout=Cluster.MANAGER_CALL_TIMEOUT_S,
-                        )
+                        wi = self._get_worker_info_bounded(addr)
                     except GetTimeoutError:
                         continue
                     if wi is not None and not wi.alive and not wi.auto_recovery:

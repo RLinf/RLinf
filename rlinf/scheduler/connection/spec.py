@@ -17,9 +17,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from ..hardware import AcceleratorType
+
+if TYPE_CHECKING:
+    from ..manager import WorkerInfo
+    from ..worker import WorkerAddress
 
 
 @dataclass
@@ -68,11 +72,11 @@ class PeerSpec:
     global_accelerator_ids: tuple[int, ...] = ()
     unique_id: Optional[str] = None
     generation: int = 0
-    address: Any = None
-    worker_info: Any = None
+    address: Optional[WorkerAddress] = None
+    worker_info: Optional[WorkerInfo] = None
 
     @classmethod
-    def from_worker_info(cls, rank: int, worker_info: Any) -> PeerSpec:
+    def from_worker_info(cls, rank: int, worker_info: WorkerInfo) -> PeerSpec:
         """Construct a :class:`PeerSpec` from a scheduler ``WorkerInfo``."""
         return cls(
             rank=rank,
