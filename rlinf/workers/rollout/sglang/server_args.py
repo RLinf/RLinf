@@ -64,6 +64,7 @@ def _check_reserved_keys(plain_cfg: Mapping[str, Any]) -> None:
             "pp_size",
             "load_format",
             "skip_server_warmup",
+            "api_key",
         }
     )
     first_class_owners = {
@@ -111,6 +112,26 @@ def _has_draft_weights(algorithm: str) -> bool:
     return algorithm != "NGRAM"
 
 
+def _is_dummy_load_format(load_format: Any) -> bool:
+    """Return whether ``load_format`` selects SGLang's dummy weight loader."""
+    return isinstance(load_format, str) and load_format.strip().lower() == "dummy"
+
+
+def _validate_attn_cp_size(args: Mapping[str, Any]) -> None:
+    """Reject SGLang attention context parallelism under RL weight sync."""
+    attn_cp_size = args.get("attn_cp_size")
+    if (
+        isinstance(attn_cp_size, int)
+        and not isinstance(attn_cp_size, bool)
+        and attn_cp_size > 1
+    ):
+        raise ValueError(
+            "rollout.sglang.attn_cp_size > 1 is not supported with RL weight "
+            "synchronization because placement and resharding do not account "
+            f"for attention context parallelism, got attn_cp_size={attn_cp_size!r}."
+        )
+
+
 def _validate_unbiased_thresholds(args: Mapping[str, Any]) -> None:
     """Require configured speculative acceptance thresholds to equal 1.0."""
     for threshold_key in (
@@ -146,7 +167,7 @@ def _validate_speculative_config(
     if sync_mtp or not _has_draft_weights(algorithm):
         return
 
-    if plain_cfg.get("speculative_draft_load_format") == "dummy":
+    if _is_dummy_load_format(plain_cfg.get("speculative_draft_load_format")):
         raise ValueError(
             "Speculative decoding with unsynced draft weights cannot use "
             "speculative_draft_load_format='dummy' because draft weights would "
@@ -223,7 +244,7 @@ def _apply_rl_speculative_guards(
 
     if is_rl_weight_sync:
         draft_load_format = merged_args.get("speculative_draft_load_format")
-        if draft_load_format == "dummy":
+        if _is_dummy_load_format(draft_load_format):
             raise ValueError(
                 "Speculative decoding with weight_reload='sync' and unsynced "
                 "draft weights cannot use speculative_draft_load_format='dummy' "
@@ -333,10 +354,22 @@ def validate_env(
         Validated ``dict[str, str]`` mapping.
 
     Raises:
-        ValueError: If keys or values are not strings, ``env_cfg`` is non-empty
-            under ``backend_type='engine'``, or ``SGLANG_TIMEOUT_KEEP_ALIVE`` is
-            set while ``session_server.enable`` owns it.
+        ValueError: If keys or values are not strings, scheduler-managed device
+            visibility variables are overridden, ``env_cfg`` is non-empty under
+            ``backend_type='engine'``, or ``SGLANG_TIMEOUT_KEEP_ALIVE`` is set
+            while ``session_server.enable`` owns it.
     """
+    reserved_env_keys = frozenset(
+        {
+            "CUDA_VISIBLE_DEVICES",
+            "HIP_VISIBLE_DEVICES",
+            "ROCR_VISIBLE_DEVICES",
+            "ASCEND_RT_VISIBLE_DEVICES",
+            "MACA_VISIBLE_DEVICES",
+            "MUSA_VISIBLE_DEVICES",
+            "SUPA_VISIBLE_DEVICES",
+        }
+    )
     plain_env = _to_plain_mapping(env_cfg, config_path="rollout.sglang.env")
     for key, value in plain_env.items():
         if not isinstance(key, str) or not key:
@@ -348,6 +381,11 @@ def validate_env(
             raise ValueError(
                 f"rollout.sglang.env[{key!r}] must be a string "
                 f"(quote values such as '1' in YAML), got {type(value).__name__} ({value!r})."
+            )
+        if key in reserved_env_keys:
+            raise ValueError(
+                f"rollout.sglang.env must not override scheduler-managed device "
+                f"visibility variable {key!r}."
             )
     if plain_env and backend_type != "server":
         raise ValueError(
@@ -388,6 +426,7 @@ def validate_sglang_config(
     )
     _check_reserved_keys(plain_cfg)
     if is_rl_training:
+        _validate_attn_cp_size(plain_cfg)
         _validate_speculative_config(plain_cfg, sync_mtp=sync_mtp)
 
 
@@ -538,6 +577,9 @@ def build_server_args(
         merged_args.pop("dtype", None)
     else:
         merged_args["dtype"] = formatted_dtype
+
+    if is_rl_weight_sync:
+        _validate_attn_cp_size(merged_args)
 
     _apply_rl_speculative_guards(
         merged_args,

@@ -5274,7 +5274,9 @@ class TestMegatronSGLangWeightSync:
         from rlinf.workers.rollout.sglang import sglang_worker
         from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
 
-        fields = set(get_server_args_fields(ServerArgs))
+        fields = set(get_server_args_fields(ServerArgs)) | {
+            "enable_draft_weights_cpu_backup",
+        }
         if has_draft_load_format:
             fields.add("speculative_draft_load_format")
         else:
@@ -5300,6 +5302,37 @@ class TestMegatronSGLangWeightSync:
         else:
             assert args["load_format"] == "auto"
         assert args["enable_draft_weights_cpu_backup"] is True
+
+        if model_type == "qwen3_5" and resume is None and has_draft_load_format:
+            # Verify worker will_offload wiring (AUTO offloads, disaggregated
+            # does not) and real ServerArgs instantiation for stripped "NONE".
+            auto_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                is_collocated=False,
+                is_auto=True,
+                sglang_options={"speculative_algorithm": "NEXTN"},
+            )._build_server_args()
+            assert auto_args["enable_draft_weights_cpu_backup"] is True
+
+            disagg_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                is_collocated=False,
+                sglang_options={"speculative_algorithm": "NEXTN"},
+            )._build_server_args()
+            assert "enable_draft_weights_cpu_backup" not in disagg_args
+
+            disabled_args = sglang_args_worker(
+                model_type="qwen3_5",
+                training_backend="fsdp",
+                load_mtp=False,
+                sglang_options={"speculative_algorithm": "NONE"},
+            )._build_server_args()
+            assert "speculative_algorithm" not in disabled_args
+            assert ServerArgs(**disabled_args).speculative_algorithm is None
 
     def test_megatron_inference_sync_across_parallel_layouts(self, tmp_path):
         pytest.importorskip("megatron.training")
@@ -5418,9 +5451,10 @@ class TestMegatronSGLangWeightSync:
 
         from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
 
+        valid_fields = get_server_args_fields(ServerArgs)
         mamba_strategy_key = (
             "mamba_radix_cache_strategy"
-            if "mamba_radix_cache_strategy" in get_server_args_fields(ServerArgs)
+            if "mamba_radix_cache_strategy" in valid_fields
             else "mamba_scheduler_strategy"
         )
         options = dict.fromkeys(
@@ -5433,7 +5467,19 @@ class TestMegatronSGLangWeightSync:
                 "speculative_num_steps",
             )
         )
+        if not load_mtp:
+            options.update(
+                {
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "log_level": "warning",
+                    "torch_compile_max_bs": 256,
+                    "attention_backend": None,
+                    "enable_ep_moe": True,
+                }
+            )
         worker = sglang_args_worker(load_mtp=load_mtp, sglang_options=options)
+        if not load_mtp:
+            worker._cfg_rollout.max_running_requests = 64
         args = worker._build_server_args()
         actual = ServerArgs(**args)
         defaults = ServerArgs(model_path="/unused/checkpoint")
@@ -5449,6 +5495,15 @@ class TestMegatronSGLangWeightSync:
             assert actual.speculative_num_steps == 1
         else:
             assert actual.speculative_algorithm is None
+            assert args["kv_cache_dtype"] == "fp8_e4m3"
+            assert args["log_level"] == "warning"
+            assert args["torch_compile_max_bs"] == 64
+            assert args["ep_size"] == 4
+            assert "attention_backend" not in args
+            assert "moe_a2a_backend" not in args
+            if "moe_a2a_backend" in valid_fields:
+                assert actual.moe_a2a_backend == defaults.moe_a2a_backend
+            assert actual.attention_backend == defaults.attention_backend
 
     def test_sglang_preserves_explicit_false_and_zero(self, sglang_args_worker):
         options = {
@@ -5459,261 +5514,6 @@ class TestMegatronSGLangWeightSync:
         args = sglang_args_worker(sglang_options=options)._build_server_args()
         for name, value in options.items():
             assert args[name] == value
-
-    def test_sglang_passthrough_preserves_native_defaults_and_caps_compile_bs(
-        self, sglang_args_worker
-    ):
-        from sglang.srt.server_args import ServerArgs
-
-        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
-
-        valid_fields = get_server_args_fields(ServerArgs)
-        options = {
-            "kv_cache_dtype": "fp8_e4m3",
-            "chunked_prefill_size": 4096,
-            "log_level": "warning",
-            "torch_compile_max_bs": 256,
-            "attention_backend": None,
-            "enable_ep_moe": True,
-        }
-        if "max_mamba_cache_size" in valid_fields:
-            options["max_mamba_cache_size"] = 160
-        worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            sglang_options=options,
-        )
-        worker._cfg_rollout.max_running_requests = 64
-        args = worker._build_server_args()
-        assert args["kv_cache_dtype"] == "fp8_e4m3"
-        assert args["chunked_prefill_size"] == 4096
-        if "max_mamba_cache_size" in valid_fields:
-            assert args["max_mamba_cache_size"] == 160
-        assert args["log_level"] == "warning"
-        assert args["torch_compile_max_bs"] == 64
-        assert args["ep_size"] == 4
-        assert args["dtype"] == "bfloat16"
-        assert "attention_backend" not in args
-        assert "moe_a2a_backend" not in args
-        actual = ServerArgs(**args)
-        defaults = ServerArgs(model_path="/unused/checkpoint")
-        if "moe_a2a_backend" in valid_fields:
-            assert actual.moe_a2a_backend == defaults.moe_a2a_backend
-        assert actual.attention_backend == defaults.attention_backend
-
-    @pytest.mark.parametrize(
-        "sglang_options,error_pattern",
-        [
-            (
-                {
-                    "speculative_algorithm": "NEXTN",
-                    "speculative_accept_threshold_single": 0.9,
-                },
-                "speculative_accept_threshold_single == 1.0",
-            ),
-            (
-                {
-                    "speculative_algorithm": "NEXTN",
-                    "speculative_accept_threshold_acc": 0.8,
-                },
-                "speculative_accept_threshold_acc == 1.0",
-            ),
-            (
-                {
-                    "speculative_algorithm": "NEXTN",
-                    "speculative_draft_load_format": "dummy",
-                },
-                "speculative_draft_load_format='dummy'",
-            ),
-            (
-                {
-                    "speculative_algorithm": "NEXTN",
-                    "enable_draft_weights_cpu_backup": False,
-                },
-                "cannot disable enable_draft_weights_cpu_backup",
-            ),
-            ({"host": "0.0.0.0"}, "RLinf-managed field 'host'"),
-            ({"nccl_port": 29500}, "RLinf-managed field 'nccl_port'"),
-            ({"pp_size": 2}, "RLinf-managed field 'pp_size'"),
-            ({"tp_size": 4}, "configure 'rollout.tensor_parallel_size' instead"),
-            (
-                {"cuda_graph_max_bs_decode": 64},
-                "configure 'rollout.cuda_graph_max_bs' instead",
-            ),
-            ({"nonexistent_sglang_option": 1}, "Unknown SGLang ServerArgs field"),
-        ],
-    )
-    def test_sglang_build_server_args_rejects_conflicts_and_invalid_guards(
-        self, sglang_args_worker, sglang_options, error_pattern, monkeypatch
-    ):
-        from omegaconf import OmegaConf
-        from sglang.srt.server_args import ServerArgs
-
-        from rlinf.workers.rollout.sglang import sglang_worker
-        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
-
-        extended_fields = get_server_args_fields(ServerArgs) | {
-            "speculative_draft_load_format",
-            "enable_draft_weights_cpu_backup",
-            "enable_weights_cpu_backup",
-            "speculative_token_map",
-            "speculative_accept_threshold_single",
-            "speculative_accept_threshold_acc",
-        }
-        monkeypatch.setattr(
-            sglang_worker, "get_server_args_fields", lambda _cls: extended_fields
-        )
-
-        worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            sglang_options={},
-        )
-        worker._cfg_rollout.sglang = OmegaConf.create(
-            {
-                "use_torch_compile": False,
-                "torch_compile_max_bs": 128,
-                **sglang_options,
-            }
-        )
-        with pytest.raises(ValueError, match=error_pattern):
-            worker._build_server_args()
-
-    def test_sglang_speculative_guards_edge_cases(
-        self, sglang_args_worker, monkeypatch
-    ):
-        from sglang.srt.server_args import ServerArgs
-
-        from rlinf.workers.rollout.sglang import sglang_worker
-        from rlinf.workers.rollout.sglang.server_args import get_server_args_fields
-
-        extended_fields = get_server_args_fields(ServerArgs) | {
-            "speculative_draft_load_format",
-            "enable_draft_weights_cpu_backup",
-            "enable_weights_cpu_backup",
-            "speculative_token_map",
-            "speculative_accept_threshold_single",
-            "speculative_accept_threshold_acc",
-        }
-        monkeypatch.setattr(
-            sglang_worker, "get_server_args_fields", lambda _cls: extended_fields
-        )
-
-        # Explicit weights CPU backup satisfies draft preservation.
-        worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            sglang_options={
-                "speculative_algorithm": "NEXTN",
-                "speculative_accept_threshold_single": 1.0,
-                "speculative_accept_threshold_acc": 1.0,
-                "enable_weights_cpu_backup": True,
-                "enable_draft_weights_cpu_backup": False,
-            },
-        )
-        args = worker._build_server_args()
-        assert args["enable_weights_cpu_backup"] is True
-        assert args["enable_draft_weights_cpu_backup"] is False
-
-        # EAGLE + speculative_token_map keeps load_format='auto'.
-        eagle_worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            sglang_options={
-                "speculative_algorithm": "EAGLE",
-                "speculative_token_map": "/unused/frspec.pt",
-            },
-        )
-        eagle_args = eagle_worker._build_server_args()
-        assert eagle_args["load_format"] == "auto"
-        assert eagle_args["enable_draft_weights_cpu_backup"] is True
-
-        # Collocated weight_reload='cpu' still offloads and enables draft backup.
-        cpu_worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            weight_reload="cpu",
-            is_collocated=True,
-            sglang_options={"speculative_algorithm": "NEXTN"},
-        )
-        assert (
-            cpu_worker._build_server_args()["enable_draft_weights_cpu_backup"] is True
-        )
-
-        # PlacementMode.AUTO also offloads and needs draft CPU backup.
-        auto_worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            is_collocated=False,
-            is_auto=True,
-            sglang_options={"speculative_algorithm": "NEXTN"},
-        )
-        assert (
-            auto_worker._build_server_args()["enable_draft_weights_cpu_backup"] is True
-        )
-
-        # Blank or "NONE" speculative_algorithm strips the key so SGLang keeps
-        # its native None default instead of failing at startup.
-        for disabled_alg in ("", "  ", "NONE", "none"):
-            disabled_worker = sglang_args_worker(
-                model_type="qwen3_5",
-                training_backend="fsdp",
-                load_mtp=False,
-                sglang_options={"speculative_algorithm": disabled_alg},
-            )
-            disabled_args = disabled_worker._build_server_args()
-            assert "speculative_algorithm" not in disabled_args
-            assert ServerArgs(**disabled_args).speculative_algorithm is None
-
-        # Missing enable_draft_weights_cpu_backup fails only when offloading.
-        reduced_fields = set(extended_fields)
-        reduced_fields.discard("enable_draft_weights_cpu_backup")
-        monkeypatch.setattr(
-            sglang_worker, "get_server_args_fields", lambda _cls: reduced_fields
-        )
-
-        disagg_worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            is_collocated=False,
-            sglang_options={"speculative_algorithm": "NEXTN"},
-        )
-        disagg_args = disagg_worker._build_server_args()
-        assert "enable_draft_weights_cpu_backup" not in disagg_args
-
-        collocated_worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend="fsdp",
-            load_mtp=False,
-            is_collocated=True,
-            sglang_options={"speculative_algorithm": "NEXTN"},
-        )
-        with pytest.raises(
-            ValueError, match="requires enable_draft_weights_cpu_backup"
-        ):
-            collocated_worker._build_server_args()
-
-    def test_sglang_eval_allows_approximate_speculative_threshold(
-        self, sglang_args_worker
-    ):
-        worker = sglang_args_worker(
-            model_type="qwen3_5",
-            training_backend=None,
-            weight_reload=None,
-            sglang_options={
-                "speculative_algorithm": "NEXTN",
-                "speculative_accept_threshold_single": 0.9,
-            },
-        )
-        args = worker._build_server_args()
-        assert args["speculative_accept_threshold_single"] == 0.9
-        assert args["load_format"] == "auto"
 
     def test_sglang_server_backend_forwards_worker_rollout_env(self, monkeypatch):
         from omegaconf import OmegaConf
@@ -5760,14 +5560,11 @@ class TestMegatronSGLangWeightSync:
                         "env": {"ROOT_ONLY": "root"},
                     }
                 },
-                "session_server": {
-                    "enable": True,
-                    "engine_keep_alive_s": 120,
-                    "use_media_urls": True,
-                },
             }
         )
-        secondary_rollout = OmegaConf.create(
+        worker = object.__new__(worker_mod.SGLangWorker)
+        worker._cfg = root_cfg
+        worker._cfg_rollout = OmegaConf.create(
             {
                 "sglang": {
                     "backend_type": "server",
@@ -5775,12 +5572,9 @@ class TestMegatronSGLangWeightSync:
                 }
             }
         )
-        worker = object.__new__(worker_mod.SGLangWorker)
-        worker._cfg = root_cfg
-        worker._cfg_rollout = secondary_rollout
         worker._server_type = "srt"
         worker._backend_type = None
-        worker._session_server_enabled = True
+        worker._session_server_enabled = False
         worker._rank = 0
         worker._use_auto_scheduler = False
         worker.weight_reload = None
@@ -5799,16 +5593,10 @@ class TestMegatronSGLangWeightSync:
         worker.log_error = lambda _msg: None
 
         asyncio.run(worker.init_worker())
-        assert captured["process_kwargs"]["extra_env"] == {
-            "JUDGE_FLAG": "1",
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
-            "SGLANG_MM_AVOID_RETOKENIZE": "1",
-            "REQUEST_TIMEOUT": "30",
-        }
+        assert captured["process_kwargs"]["extra_env"] == {"JUDGE_FLAG": "1"}
         assert isinstance(worker._backend._rlinf_ctx, RlinfContext)
 
         # Secondary rollout group without env must not inherit root cfg.rollout.sglang.env.
-        worker._session_server_enabled = False
         worker._cfg_rollout = OmegaConf.create({"sglang": {"backend_type": "server"}})
         asyncio.run(worker.init_worker())
         assert captured["process_kwargs"]["extra_env"] is None

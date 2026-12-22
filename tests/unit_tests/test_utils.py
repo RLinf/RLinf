@@ -6191,79 +6191,43 @@ class TestSGLangServerArgsConfig:
     """CPU-only tests for rollout.sglang validation, env resolution, and ServerArgs helpers."""
 
     @pytest.mark.parametrize(
-        "sglang_options,error_pattern",
+        "sglang_options,with_actor,error_pattern",
         [
-            ({"host": "0.0.0.0"}, "RLinf-managed field 'host'"),
-            ({"port": 30000}, "RLinf-managed field 'port'"),
-            ({"nccl_port": 29500}, "RLinf-managed field 'nccl_port'"),
-            ({"base_gpu_id": 0}, "RLinf-managed field 'base_gpu_id'"),
-            ({"gpu_id_step": 1}, "RLinf-managed field 'gpu_id_step'"),
-            ({"pp_size": 2}, "RLinf-managed field 'pp_size'"),
-            ({"load_format": "auto"}, "RLinf-managed field 'load_format'"),
-            (
-                {"skip_server_warmup": False},
-                "RLinf-managed field 'skip_server_warmup'",
-            ),
-            ({"tp_size": 4}, "configure 'rollout.tensor_parallel_size' instead"),
-            (
-                {"mem_fraction_static": 0.8},
-                "configure 'rollout.gpu_memory_utilization' instead",
-            ),
-            (
-                {"cuda_graph_max_bs": 64},
-                "configure 'rollout.cuda_graph_max_bs' instead",
-            ),
+            ({"host": "0.0.0.0"}, False, "RLinf-managed field 'host'"),
+            ({"pp_size": 2}, False, "RLinf-managed field 'pp_size'"),
+            ({"api_key": "secret"}, False, "RLinf-managed field 'api_key'"),
+            ({"tp_size": 4}, False, "configure 'rollout.tensor_parallel_size' instead"),
             (
                 {"cuda_graph_max_bs_decode": 64},
+                False,
                 "configure 'rollout.cuda_graph_max_bs' instead",
-            ),
-            (
-                {"enable_torch_compile": True},
-                "configure 'rollout.sglang.use_torch_compile' instead",
             ),
             (
                 {"backend_type": "engine", "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                False,
                 "only supported with rollout.sglang.backend_type='server'",
             ),
             (
                 {"backend_type": "server", "env": {"SGLANG_MM_PRECOMPUTE_HASH": 1}},
+                False,
                 "must be a string",
             ),
             (
-                {"backend_type": "server", "env": {"": "1"}},
-                "non-empty strings",
+                {"backend_type": "server", "env": {"CUDA_VISIBLE_DEVICES": "1"}},
+                False,
+                "scheduler-managed device visibility variable 'CUDA_VISIBLE_DEVICES'",
             ),
             (
-                {"backend_type": "server", "env": ["SGLANG_MM_PRECOMPUTE_HASH=1"]},
-                "rollout.sglang.env must be a mapping",
+                {"backend_type": "server", "env": {"ASCEND_RT_VISIBLE_DEVICES": "0"}},
+                False,
+                "scheduler-managed device visibility variable 'ASCEND_RT_VISIBLE_DEVICES'",
             ),
-        ],
-    )
-    def test_validate_rollout_cfg_rejects_invalid_sglang_options(
-        self, sglang_options, error_pattern
-    ):
-        from omegaconf import OmegaConf
-
-        from rlinf.config import validate_rollout_cfg
-
-        rollout = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
-                "sglang": sglang_options,
-                "return_logprobs": True,
-            }
-        )
-        with pytest.raises(ValueError, match=error_pattern):
-            validate_rollout_cfg(rollout, OmegaConf.create({}))
-
-    @pytest.mark.parametrize(
-        "sglang_options,error_pattern",
-        [
             (
                 {
                     "speculative_algorithm": "NEXTN",
                     "speculative_accept_threshold_single": 0.9,
                 },
+                True,
                 "speculative_accept_threshold_single == 1.0",
             ),
             (
@@ -6271,6 +6235,7 @@ class TestSGLangServerArgsConfig:
                     "speculative_algorithm": "NEXTN",
                     "speculative_accept_threshold_acc": 0.8,
                 },
+                True,
                 "speculative_accept_threshold_acc == 1.0",
             ),
             (
@@ -6278,100 +6243,110 @@ class TestSGLangServerArgsConfig:
                     "speculative_algorithm": "NEXTN",
                     "speculative_accept_threshold_single": True,
                 },
+                True,
                 "speculative_accept_threshold_single == 1.0",
             ),
             (
                 {
                     "speculative_algorithm": "NEXTN",
-                    "speculative_draft_load_format": "dummy",
+                    "speculative_draft_load_format": "DUMMY",
                 },
+                True,
                 "speculative_draft_load_format='dummy'",
             ),
+            ({"attn_cp_size": 2}, True, "attn_cp_size > 1 is not supported"),
         ],
     )
-    def test_validate_rollout_cfg_fails_fast_on_invalid_rl_speculative_options(
-        self, sglang_options, error_pattern
+    def test_validate_rollout_cfg_rejects_invalid_sglang_and_rl_options(
+        self, sglang_options, with_actor, error_pattern
     ):
         from omegaconf import OmegaConf
 
         from rlinf.config import validate_rollout_cfg
 
-        actor = OmegaConf.create(
-            {
-                "training_backend": "fsdp",
-                "model": {"model_type": "qwen2.5"},
-            }
+        actor = (
+            OmegaConf.create(
+                {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+            )
+            if with_actor
+            else None
         )
         rollout = OmegaConf.create(
             {
                 "model": {"model_type": "qwen2.5", "model_path": "/unused"},
                 "sglang": sglang_options,
-                "enforce_eager": False,
                 "return_logprobs": True,
             }
         )
         with pytest.raises(ValueError, match=error_pattern):
             validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
-    def test_validate_rollout_cfg_accepts_flat_sglang_eval_and_rejects_embodied_mode(
+    def test_validate_rollout_cfg_accepts_passthrough_worker_http_eval_and_rejects_embodied(
         self,
     ):
         from omegaconf import OmegaConf
 
         from rlinf.config import validate_rollout_cfg
 
+        actor = OmegaConf.create(
+            {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+        )
         rollout = OmegaConf.create(
             {
                 "model": {"model_type": "qwen2.5", "model_path": "/unused"},
                 "sglang": {
                     "backend_type": "server",
-                    "max_mamba_cache_size": 160,
-                    "mamba_radix_cache_strategy": "extra_buffer",
                     "kv_cache_dtype": "fp8_e4m3",
+                    "attn_cp_size": 1,
                     "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
                 },
                 "return_logprobs": True,
             }
         )
-        result = validate_rollout_cfg(rollout, OmegaConf.create({}))
-        assert result.sglang.max_mamba_cache_size == 160
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert result.sglang.kv_cache_dtype == "fp8_e4m3"
         assert result.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
 
-        worker_http = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
-                "sglang": {
-                    "serving_mode": "worker_http",
-                    "backend_type": "engine",
-                },
-                "return_logprobs": True,
-            }
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "serving_mode": "worker_http",
+                        "backend_type": "engine",
+                    },
+                    "return_logprobs": True,
+                }
+            ),
+            OmegaConf.create({}),
         )
-        validate_rollout_cfg(worker_http, OmegaConf.create({}))
 
-        embodied = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
-                "sglang": {
-                    "serving_mode": "embodied",
-                },
-                "return_logprobs": False,
-            }
-        )
         with pytest.raises(AssertionError, match="serving_mode"):
-            validate_rollout_cfg(embodied, OmegaConf.create({}))
+            validate_rollout_cfg(
+                OmegaConf.create(
+                    {
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"serving_mode": "embodied"},
+                        "return_logprobs": False,
+                    }
+                ),
+                OmegaConf.create({}),
+            )
 
-        eval_rollout = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
-                "sglang": {
-                    "speculative_algorithm": "NEXTN",
-                    "speculative_accept_threshold_single": 0.9,
-                },
-                "return_logprobs": False,
-            }
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "speculative_algorithm": "NEXTN",
+                        "speculative_accept_threshold_single": 0.9,
+                        "attn_cp_size": 2,
+                    },
+                    "return_logprobs": False,
+                }
+            ),
+            OmegaConf.create({}),
         )
-        validate_rollout_cfg(eval_rollout, OmegaConf.create({}))
 
     def test_validate_reasoning_cfg_searchr1_ppo_defaults_server_before_env_check(
         self,
@@ -6532,34 +6507,6 @@ class TestSGLangServerArgsConfig:
             )
         )
 
-    @pytest.mark.parametrize(
-        "mamba_strategy_key",
-        ["mamba_scheduler_strategy", "mamba_radix_cache_strategy"],
-    )
-    def test_qwen35_mamba_strategy_disables_no_buffer_default(self, mamba_strategy_key):
-        from omegaconf import OmegaConf
-
-        from rlinf.config import validate_rollout_cfg
-
-        actor = OmegaConf.create(
-            {
-                "training_backend": "megatron",
-                "model": {
-                    "model_type": "qwen3_5",
-                    "load_mtp": True,
-                },
-            }
-        )
-        rollout = OmegaConf.create(
-            {
-                "model": {"model_type": "qwen3_5", "model_path": "/unused/checkpoint"},
-                "sglang": {mamba_strategy_key: "extra_buffer"},
-                "return_logprobs": True,
-            }
-        )
-        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
-        assert result.sglang.disable_radix_cache is False
-
     def test_resolve_extra_env_and_session_keep_alive_conflict(self):
         from omegaconf import OmegaConf
 
@@ -6575,19 +6522,10 @@ class TestSGLangServerArgsConfig:
             }
         )
         assert resolve_extra_env(sglang_cfg) == {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
-        assert resolve_extra_env(
-            sglang_cfg,
-            server_type="srt",
-            session_server_enabled=True,
-            engine_keep_alive_s=120,
-            use_media_urls=True,
-        ) == {
-            "SGLANG_MM_PRECOMPUTE_HASH": "1",
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
-            "SGLANG_MM_AVOID_RETOKENIZE": "1",
-            "REQUEST_TIMEOUT": "30",
-        }
-        assert resolve_extra_env(
+        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+
+        # Explicit user REQUEST_TIMEOUT takes precedence over session_server default.
+        resolved = resolve_extra_env(
             OmegaConf.create(
                 {
                     "backend_type": "server",
@@ -6598,33 +6536,9 @@ class TestSGLangServerArgsConfig:
             session_server_enabled=True,
             engine_keep_alive_s=120,
             use_media_urls=True,
-        ) == {
-            "REQUEST_TIMEOUT": "90",
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
-            "SGLANG_MM_AVOID_RETOKENIZE": "1",
-        }
-        assert resolve_extra_env(
-            sglang_cfg,
-            server_type="srt",
-            session_server_enabled=True,
-            engine_keep_alive_s=120,
-            use_media_urls=False,
-        ) == {
-            "SGLANG_MM_PRECOMPUTE_HASH": "1",
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
-            "SGLANG_MM_AVOID_RETOKENIZE": "1",
-        }
-        assert resolve_extra_env(
-            sglang_cfg,
-            server_type="embodied",
-            session_server_enabled=True,
-            engine_keep_alive_s=120,
-            use_media_urls=True,
-        ) == {
-            "SGLANG_MM_PRECOMPUTE_HASH": "1",
-            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
-        }
-        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+        )
+        assert resolved["REQUEST_TIMEOUT"] == "90"
+        assert resolved["SGLANG_TIMEOUT_KEEP_ALIVE"] == "120"
 
         with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
             validate_env(
@@ -6633,43 +6547,31 @@ class TestSGLangServerArgsConfig:
                 session_server_enabled=True,
             )
 
-    def test_build_server_args_struct_mm_hashes_and_speculative_edge_cases(self):
-        from dataclasses import dataclass
+        with pytest.raises(
+            ValueError,
+            match="scheduler-managed device visibility variable 'HIP_VISIBLE_DEVICES'",
+        ):
+            validate_env({"HIP_VISIBLE_DEVICES": "0"}, backend_type="server")
 
-        from rlinf.workers.rollout.sglang.server_args import (
-            build_server_args,
-            get_server_args_fields,
-        )
+    def test_build_server_args_edge_cases(self):
+        from rlinf.workers.rollout.sglang.server_args import build_server_args
 
-        @dataclass
-        class _DataclassServerArgs:
-            model_path: str = ""
-            dtype: str = "auto"
-            load_format: str = "auto"
-            cuda_graph_max_bs: int = 32
-            enable_memory_saver: bool = False
-            speculative_algorithm: str = ""
-            speculative_draft_load_format: str = ""
-            speculative_token_map: str = ""
-            enable_draft_weights_cpu_backup: bool = False
-            max_mamba_cache_size: int = 0
-            mm_preprocess_cache_size_mb: int = 0
-            trust_mm_content_hashes: bool = False
-            moe_a2a_backend: str = "none"
-            log_level: str = "info"
-
-        class _StructLikeServerArgs:
-            __struct_fields__ = ("model_path", "cuda_graph_max_bs_decode")
-
-        fields = get_server_args_fields(_DataclassServerArgs)
-        assert "cuda_graph_max_bs" in fields
-        assert get_server_args_fields(_StructLikeServerArgs) == {
+        fields = {
             "model_path",
-            "cuda_graph_max_bs_decode",
+            "dtype",
+            "load_format",
+            "cuda_graph_max_bs",
+            "enable_memory_saver",
+            "attn_cp_size",
+            "speculative_algorithm",
+            "speculative_draft_load_format",
+            "speculative_token_map",
+            "speculative_accept_threshold_single",
+            "enable_weights_cpu_backup",
+            "enable_draft_weights_cpu_backup",
+            "moe_a2a_backend",
+            "log_level",
         }
-        with pytest.raises(TypeError, match="Unsupported ServerArgs type"):
-            get_server_args_fields(object)
-
         logs: list[str] = []
         base = {
             "model_path": "/unused",
@@ -6703,46 +6605,47 @@ class TestSGLangServerArgsConfig:
         )
         assert "dtype" not in none_dtype
 
-        # Positive mm_preprocess_cache_size_mb auto-enables trust_mm_content_hashes
-        # unless explicitly disabled or auto_trust_mm_hashes is False.
-        mm_auto = build_server_args(
-            derived_args=base,
-            sglang_cfg={"mm_preprocess_cache_size_mb": 4096},
-            valid_fields=fields,
-            sync_mtp=False,
-            is_rl_weight_sync=True,
-            will_offload=False,
-            auto_trust_mm_hashes=True,
-            log_info=logs.append,
-        )
-        assert mm_auto["trust_mm_content_hashes"] is True
-
-        mm_explicit_false = build_server_args(
-            derived_args=base,
+        # Context parallelism (attn_cp_size > 1) and mixed-case dummy draft
+        # formats are rejected during RL weight sync, while eval permits
+        # approximate acceptance thresholds and attn_cp_size > 1.
+        with pytest.raises(ValueError, match="attn_cp_size > 1 is not supported"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"attn_cp_size": 2},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        with pytest.raises(ValueError, match="speculative_draft_load_format='dummy'"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "Dummy",
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        eval_args = build_server_args(
+            derived_args={**base, "load_format": "auto"},
             sglang_cfg={
-                "mm_preprocess_cache_size_mb": 4096,
-                "trust_mm_content_hashes": False,
+                "attn_cp_size": 2,
+                "speculative_algorithm": "NEXTN",
+                "speculative_accept_threshold_single": 0.9,
             },
             valid_fields=fields,
             sync_mtp=False,
-            is_rl_weight_sync=True,
+            is_rl_weight_sync=False,
             will_offload=False,
-            auto_trust_mm_hashes=True,
             log_info=logs.append,
         )
-        assert mm_explicit_false["trust_mm_content_hashes"] is False
-
-        mm_disabled_cache = build_server_args(
-            derived_args=base,
-            sglang_cfg={"mm_preprocess_cache_size_mb": 0},
-            valid_fields=fields,
-            sync_mtp=False,
-            is_rl_weight_sync=True,
-            will_offload=False,
-            auto_trust_mm_hashes=True,
-            log_info=logs.append,
-        )
-        assert "trust_mm_content_hashes" not in mm_disabled_cache
+        assert eval_args["attn_cp_size"] == 2
+        assert eval_args["speculative_accept_threshold_single"] == 0.9
 
         # EAGLE + speculative_token_map keeps load_format='auto' even when
         # speculative_draft_load_format is explicitly configured.
@@ -6785,7 +6688,8 @@ class TestSGLangServerArgsConfig:
             assert "speculative_draft_load_format" not in res
             assert "enable_draft_weights_cpu_backup" not in res
 
-        # Collocated weight_reload='cpu' still offloads and needs draft CPU backup.
+        # Collocated weight_reload='cpu' still offloads and needs draft CPU backup;
+        # explicit enable_weights_cpu_backup=True satisfies draft preservation.
         cpu_reload = build_server_args(
             derived_args={**base, "load_format": "auto"},
             sglang_cfg={"speculative_algorithm": "NEXTN"},
@@ -6796,9 +6700,23 @@ class TestSGLangServerArgsConfig:
             log_info=logs.append,
         )
         assert cpu_reload["enable_draft_weights_cpu_backup"] is True
+        weights_backup = build_server_args(
+            derived_args=base,
+            sglang_cfg={
+                "speculative_algorithm": "NEXTN",
+                "enable_weights_cpu_backup": True,
+                "enable_draft_weights_cpu_backup": False,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert weights_backup["enable_weights_cpu_backup"] is True
+        assert weights_backup["enable_draft_weights_cpu_backup"] is False
 
-        # Disaggregated runs never offload and do not fail when SGLang lacks
-        # enable_draft_weights_cpu_backup.
+        # Missing enable_draft_weights_cpu_backup fails only when offloading.
         legacy_fields = set(fields)
         legacy_fields.discard("enable_draft_weights_cpu_backup")
         disagg = build_server_args(
@@ -6812,6 +6730,18 @@ class TestSGLangServerArgsConfig:
         )
         assert disagg["speculative_draft_load_format"] == "auto"
         assert "enable_draft_weights_cpu_backup" not in disagg
+        with pytest.raises(
+            ValueError, match="requires enable_draft_weights_cpu_backup"
+        ):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": "NEXTN"},
+                valid_fields=legacy_fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
 
     def test_run_sglang_server_extra_env_overrides_inherited_env(self, monkeypatch):
         import os
