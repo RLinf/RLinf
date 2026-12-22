@@ -24,6 +24,7 @@ the writing side: the puts, their settlements, and the pending-byte budget.
 """
 
 import asyncio
+import math
 from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Awaitable, Callable, Iterator, Optional
 
@@ -31,9 +32,13 @@ import numpy as np
 import torch
 from ray.exceptions import RayActorError
 
-from rlinf.scheduler.channel import Channel, Collector, register_collector
+from rlinf.scheduler import (
+    Channel,
+    Collector,
+    PeerCommunicationError,
+    register_collector,
+)
 from rlinf.scheduler.channel.channel import DEFAULT_KEY
-from rlinf.scheduler.collective import PeerCommunicationError
 from rlinf.utils.logging import get_logger
 
 logger = get_logger()
@@ -42,6 +47,7 @@ logger = get_logger()
 # used for the pending-bytes backpressure, which needs an estimate, not an
 # exact size.
 _BYTES_PER_LIST_ELEMENT = 8
+_MIN_LOGPROB = torch.finfo(torch.float32).min
 _PART_OVERHEAD_BYTES = 256
 
 __all__ = [
@@ -76,9 +82,9 @@ class PayloadPart:
         group_id: Group this part belongs to.
         traj_index: Trajectory within the group.
         turn_index: Generate call within the trajectory, 0-based.
-        input_ids: Token ids sent to the engine (full turn prompt in token-ID
-            mode, caller-supplied per-turn delta token ids in TITO multimodal
-            mode, or ``[]`` in text-only multimodal mode).
+        input_ids: Compact token ids sent to the engine for this turn. When
+            ``prefix_len`` is set, holds only the delta tokens appended after
+            ``(prev_input_ids + prev_output_ids)[:prefix_len]``.
         output_ids: Token ids the engine produced.
         logprobs: Per-token logprobs of ``output_ids``, engine view, or None
             when the response carried none.
@@ -94,8 +100,7 @@ class PayloadPart:
         rewards: Group rewards, on the finalize part only.
         verdicts: Verdicts indexed by traj_index, on the finalize part only:
             kept lengths, continuity flags, the agent's per-turn is_end flags,
-            and each
-            trajectory's slice of the training extra fields.
+            and each trajectory's slice of the training extra fields.
         verify: Assembly-verification record, on the finalize part only and
             only in verify mode: the reference result fields the agent
             reported at close, both sides' per-turn sampling params.
@@ -104,15 +109,18 @@ class PayloadPart:
             ``session_server.topk_log_probs > 0``.
         topk_logprobs: Optional per-token top-K logprobs from the sampler
             (``[num_output_tokens][K]``), collected alongside ``topk_ids``.
-        delta_text: Incremental prompt text for this turn when using
-            multimodal or text streaming sessions, else None.
-        image_data: Base64-encoded images introduced on this turn only,
-            else None.
-        output_text: Decoded text returned by the engine for this turn,
-            stored when ``delta_text`` is set.
-        prompt_tokens: Engine-reported prompt token count for this turn, when
-            available. Used on the read side to verify multimodal
-            re-tokenization alignment.
+        prompt_tokens: Engine-reported expanded prompt token count for this
+            turn, when available. Used on the read side to verify multimodal
+            placeholder expansion parity.
+        image_hashes: Ordered SHA-256 hex digests of images referenced by this
+            turn's prompt (or only newly appended digests when ``prefix_len``
+            is set), else None.
+        new_images: Raw image bytes first seen on this turn within the group,
+            hoisted into :attr:`GroupPayload.image_blobs` by the collector.
+        prefix_len: When not None, number of leading tokens shared with the
+            previous trained turn's ``input_ids + output_ids``; read-side
+            assembly reconstructs this turn's full prompt from that prefix
+            plus ``input_ids`` in O(L) total storage.
     """
 
     group_id: int
@@ -131,10 +139,10 @@ class PayloadPart:
     verify: Optional[dict] = None
     topk_ids: Optional[list[list[int]]] = None
     topk_logprobs: Optional[list[list[float]]] = None
-    delta_text: Optional[str] = None
-    image_data: Optional[list[str]] = None
-    output_text: Optional[str] = None
     prompt_tokens: Optional[int] = None
+    image_hashes: Optional[list[str]] = None
+    new_images: Optional[dict[str, bytes]] = None
+    prefix_len: Optional[int] = None
 
 
 @dataclass
@@ -156,11 +164,12 @@ class GroupPayload:
 
     A light container: it holds the parts in the order they were put and does
     no merging, counting, or task-level interpretation -- assembly is the read
-    side's job.
+    side's job. Deduplicated image blobs for the group live in ``image_blobs``.
     """
 
     group_id: int
     parts: list[PayloadPart]
+    image_blobs: Optional[dict[str, bytes]] = None
 
 
 @register_collector("payload")
@@ -168,10 +177,10 @@ class PayloadCollector(Collector):
     """Accumulate a group's parts on the payload channel.
 
     Parts are accumulated per key and held until the finalize part (``last``)
-    arrives, at which point the group's parts are emitted as one
-    :class:`GroupPayload` and the key's state is dropped. A
-    :class:`PayloadDiscard` drops the key's state and emits nothing. The
-    channel serializes same-key puts, so the accumulation needs no locking.
+    arrives, at which point the group's parts (and hoisted deduplicated
+    ``image_blobs``) are emitted as one :class:`GroupPayload` and the key's
+    pending state is dropped. A :class:`PayloadDiscard` drops the key's
+    pending state and emits nothing.
     """
 
     def __init__(self) -> None:
@@ -187,8 +196,8 @@ class PayloadCollector(Collector):
             key: The key the item was put under.
 
         Yields:
-            ``(key, GroupPayload)`` when the item finalizes the group;
-            nothing otherwise.
+            ``(key, GroupPayload)`` when the item finalizes the group; nothing
+            otherwise.
 
         Raises:
             TypeError: If the item is neither a PayloadPart nor a
@@ -206,7 +215,19 @@ class PayloadCollector(Collector):
         parts.append(item)
         if item.last:
             del self._pending[key]
-            yield key, GroupPayload(group_id=item.group_id, parts=parts)
+            image_blobs: dict[str, bytes] = {}
+            for part in parts:
+                if part.new_images:
+                    image_blobs.update(part.new_images)
+                    part.new_images = None
+            yield (
+                key,
+                GroupPayload(
+                    group_id=item.group_id,
+                    parts=parts,
+                    image_blobs=image_blobs or None,
+                ),
+            )
 
 
 class PayloadWriter:
@@ -438,6 +459,33 @@ class PayloadWriter:
         return success
 
 
+def _parse_logprob(entry: Any, *, topk: bool) -> tuple[float, Optional[int]]:
+    """Only unselected top-K alternatives may have zero probability."""
+    token_id = None
+    if isinstance(entry, (list, tuple)) and entry:
+        value = entry[0]
+        if len(entry) > 1:
+            token_id = entry[1]
+    elif isinstance(entry, dict):
+        value = entry.get("logprob")
+        token_id = entry.get("token_id")
+    else:
+        value = entry
+
+    field = "output_top_logprobs" if topk else "output_token_logprobs"
+    if token_id is not None and (type(token_id) is not int or token_id < 0):
+        raise ValueError(f"Invalid {field} token ID: {token_id!r}.")
+    try:
+        lp = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Malformed {field} entry: {entry!r}.") from exc
+    if isinstance(value, bool) or not (
+        _MIN_LOGPROB <= lp <= 0 or (topk and lp == -math.inf)
+    ):
+        raise ValueError(f"Invalid {field} logprob: {value!r}.")
+    return lp, token_id
+
+
 def extract_topk_logprobs(
     meta_info: dict[str, Any],
     output_ids: list[int],
@@ -453,28 +501,34 @@ def extract_topk_logprobs(
     """
     raw_token_lps = meta_info.get("output_token_logprobs")
     token_logprobs: Optional[list[float]] = None
-    if isinstance(raw_token_lps, list) and len(raw_token_lps) == len(output_ids):
+    if raw_token_lps is not None:
+        if not isinstance(raw_token_lps, list):
+            raise ValueError(
+                "output_token_logprobs must be a list, "
+                f"got {type(raw_token_lps).__name__}."
+            )
+        if len(raw_token_lps) != len(output_ids):
+            raise ValueError(
+                "output_token_logprobs length mismatch "
+                f"(got {len(raw_token_lps)}, expected {len(output_ids)})."
+            )
         token_logprobs = []
-        for entry in raw_token_lps:
-            try:
-                if isinstance(entry, (list, tuple)) and entry:
-                    token_logprobs.append(float(entry[0]))
-                elif isinstance(entry, dict) and "logprob" in entry:
-                    token_logprobs.append(float(entry["logprob"]))
-                else:
-                    token_logprobs.append(float(entry))
-            except (TypeError, ValueError) as exc:
+        for pos, entry in enumerate(raw_token_lps):
+            lp, token_id = _parse_logprob(entry, topk=False)
+            token_logprobs.append(lp)
+            if token_id is not None and token_id != output_ids[pos]:
                 raise ValueError(
-                    f"Malformed output_token_logprobs entry: {entry!r}."
-                ) from exc
+                    f"output_token_logprobs[{pos}] belongs to token {token_id}, "
+                    f"expected output_ids[{pos}]={output_ids[pos]}."
+                )
 
     if topk <= 0:
         return token_logprobs, None, None
 
-    if not output_ids:
+    raw_topk = meta_info.get("output_top_logprobs")
+    if not output_ids and raw_topk is None:
         return token_logprobs, [], []
 
-    raw_topk = meta_info.get("output_top_logprobs")
     if not isinstance(raw_topk, list) or len(raw_topk) != len(output_ids):
         got_len = len(raw_topk) if isinstance(raw_topk, list) else None
         raise ValueError(
@@ -489,22 +543,11 @@ def extract_topk_logprobs(
         step_lps: list[float] = []
         if isinstance(step_entries, list):
             for entry in step_entries[:topk]:
-                try:
-                    if isinstance(entry, (list, tuple)) and len(entry) >= 2:
-                        lp, tid = float(entry[0]), int(entry[1])
-                    elif (
-                        isinstance(entry, dict)
-                        and "logprob" in entry
-                        and "token_id" in entry
-                    ):
-                        lp = float(entry["logprob"])
-                        tid = int(entry["token_id"])
-                    else:
-                        continue
-                except (TypeError, ValueError) as exc:
+                lp, tid = _parse_logprob(entry, topk=True)
+                if tid is None or (lp == -math.inf and tid == output_ids[step_idx]):
                     raise ValueError(
-                        f"Malformed output_top_logprobs entry at token {step_idx}: {entry!r}."
-                    ) from exc
+                        f"Invalid output_top_logprobs entry at token {step_idx}: {entry!r}."
+                    )
                 step_ids.append(tid)
                 step_lps.append(lp)
         if len(step_ids) < topk:
@@ -526,12 +569,8 @@ def _estimate_part_bytes(part: PayloadPart) -> int:
         nbytes += sum(len(row) for row in part.topk_ids) * _BYTES_PER_LIST_ELEMENT
     if part.topk_logprobs is not None:
         nbytes += sum(len(row) for row in part.topk_logprobs) * _BYTES_PER_LIST_ELEMENT
-    if part.delta_text is not None:
-        nbytes += len(part.delta_text)
-    if part.output_text is not None:
-        nbytes += len(part.output_text)
-    if part.image_data is not None:
-        nbytes += sum(len(img) for img in part.image_data)
+    if part.new_images is not None:
+        nbytes += sum(len(blob) for blob in part.new_images.values())
     return nbytes + _PART_OVERHEAD_BYTES
 
 

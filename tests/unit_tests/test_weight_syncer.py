@@ -1582,6 +1582,176 @@ def test_bucket_weight_syncer_skips_frozen_params_but_syncs_persistent_buffers()
     torch.testing.assert_close(sender_model.scalar_buf, receiver_model.scalar_buf)
 
 
+def test_bucket_weight_syncer_fast_copy_and_custom_load_state_dict_fallback():
+    # 1. Standard models (including tied aliases and persistent buffers) qualify for fast copy.
+    tied_model = _TiedParamWeightSyncModel()
+    fast_targets = BucketWeightSyncer._build_fast_copy_targets(tied_model)
+    assert fast_targets is not None
+    assert set(fast_targets.keys()) == {
+        "embed",
+        "lm_head",
+        "frozen",
+        "persistent_buf",
+        "persistent_buf_alias",
+    }
+    assert "non_persistent_buf" not in fast_targets
+
+    # 2. Custom load_state_dict, submodule _load_from_state_dict (BatchNorm), and hooks fall back.
+    class _CustomLoadModel(_TinyWeightSyncModel):
+        def __init__(self):
+            super().__init__()
+            self.custom_load_calls = 0
+
+        def load_state_dict(self, state_dict, strict=True, assign=False):
+            self.custom_load_calls += 1
+            return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+    custom_model = _CustomLoadModel()
+    assert BucketWeightSyncer._build_fast_copy_targets(custom_model) is None
+
+    bn_model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.BatchNorm1d(4))
+    assert BucketWeightSyncer._build_fast_copy_targets(bn_model) is None
+
+    pre_hook_model = _TinyWeightSyncModel()
+    pre_hook_model.register_load_state_dict_pre_hook(lambda *args: None)
+    assert BucketWeightSyncer._build_fast_copy_targets(pre_hook_model) is None
+
+    post_hook_model = _TinyWeightSyncModel()
+    post_hook_model.register_load_state_dict_post_hook(lambda *args: None)
+    assert BucketWeightSyncer._build_fast_copy_targets(post_hook_model) is None
+
+    # 3. Standard model apply() copies without invoking model.load_state_dict;
+    #    custom model apply() still invokes its custom load_state_dict override.
+    sender_model = _TinyWeightSyncModel()
+    fast_receiver = copy.deepcopy(sender_model)
+    custom_receiver = _CustomLoadModel()
+    with torch.no_grad():
+        sender_model.linear.weight.fill_(11.25)
+        sender_model.linear.bias.fill_(-3.5)
+        sender_model.tensor3d.fill_(9.0)
+        sender_model.scalar_buf.fill_(7.5)
+        sender_model.vector_buf.fill_(19.0)
+
+    def _forbid_load_state_dict(*_args, **_kwargs):
+        raise AssertionError("fast-copy apply() should bypass model.load_state_dict")
+
+    fast_receiver.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+
+    syncer = BucketWeightSyncer(
+        bucket_size=32,
+        bucket_dtype=torch.float32,
+        bucket_device="cpu",
+        load_instant=True,
+    )
+
+    async def _run_both() -> tuple[int, int]:
+        await _init_bucket_syncer(syncer, sender_model)
+        t_fast = _InMemoryTransport()
+        t_custom = _InMemoryTransport()
+        await syncer.sync(sender_model.state_dict(), t_fast.send, version=31)
+        await syncer.sync(sender_model.state_dict(), t_custom.send, version=32)
+        v1 = await syncer.apply(fast_receiver, t_fast.recv)
+        v2 = await syncer.apply(custom_receiver, t_custom.recv)
+        return v1, v2
+
+    v1, v2 = asyncio.run(_run_both())
+    assert v1 == 31 and v2 == 32
+    assert custom_receiver.custom_load_calls > 0
+    _assert_state_dict_equal(
+        _clone_state_dict(sender_model), _clone_state_dict(fast_receiver)
+    )
+    _assert_state_dict_equal(
+        _clone_state_dict(sender_model), _clone_state_dict(custom_receiver)
+    )
+
+    # 4. Tied-weight deduplication preserves load_state_dict last-write-wins semantics.
+    tied_dst = _TiedParamWeightSyncModel()
+    tied_dst.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+    tied_bucket = {
+        BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(1, dtype=torch.int32),
+        BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(34, dtype=torch.int32),
+        "embed": torch.full_like(tied_dst.embed, 2.0),
+        "lm_head": torch.full_like(tied_dst.lm_head, 5.5),
+    }
+
+    async def _run_tied() -> int:
+        t_tied = _InMemoryTransport()
+        await t_tied.send(tied_bucket)
+        return await syncer.apply(tied_dst, t_tied.recv)
+
+    assert asyncio.run(_run_tied()) == 34
+    assert torch.all(tied_dst.embed == 5.5)
+
+    # 5. Pinned CPU bucket -> accelerator target uses non_blocking H2D, deduplicates
+    #    tied GPU params in _foreach_copy_, and drains streams even when recv() fails mid-sync.
+    if (
+        Worker.torch_platform is not None
+        and hasattr(Worker.torch_platform, "is_available")
+        and Worker.torch_platform.is_available()
+    ):
+        dev = torch.device(f"{Worker.torch_device_type}:0")
+        gpu_receiver = _TinyWeightSyncModel().to(dev)
+        gpu_receiver.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+
+        async def _run_pinned_h2d() -> int:
+            t_pin = _InMemoryTransport()
+            for b in syncer.iter_buckets(sender_model.state_dict(), version=33):
+                pinned_b = {
+                    k: (v.pin_memory() if v.device.type == "cpu" else v)
+                    for k, v in b.items()
+                }
+                await t_pin.send(pinned_b)
+            return await syncer.apply(gpu_receiver, t_pin.recv)
+
+        assert asyncio.run(_run_pinned_h2d()) == 33
+        _assert_state_dict_equal_on_cpu(
+            _clone_state_dict(sender_model), _clone_state_dict(gpu_receiver)
+        )
+
+        # Tied GPU weights in one bucket: last key wins without aliased _foreach_copy_.
+        tied_gpu = _TiedParamWeightSyncModel().to(dev)
+        tied_gpu.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+        tied_gpu_bucket = {
+            BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
+                1, dtype=torch.int32, device=dev
+            ),
+            BucketWeightSyncer._SYNCER_VERSION_KEY: torch.tensor(
+                35, dtype=torch.int32, device=dev
+            ),
+            "embed": torch.full_like(tied_gpu.embed, 1.25),
+            "lm_head": torch.full_like(tied_gpu.lm_head, 6.75),
+        }
+
+        async def _run_tied_gpu() -> int:
+            t_tg = _InMemoryTransport()
+            await t_tg.send(tied_gpu_bucket)
+            return await syncer.apply(tied_gpu, t_tg.recv)
+
+        assert asyncio.run(_run_tied_gpu()) == 35
+        assert torch.all(tied_gpu.embed.cpu() == 6.75)
+
+        # Mid-apply recv failure must still synchronize in-flight H2D before unwinding.
+        failing_receiver = _TinyWeightSyncModel().to(dev)
+        failing_receiver.load_state_dict = _forbid_load_state_dict  # type: ignore[method-assign]
+        buckets = [
+            {k: (v.pin_memory() if v.device.type == "cpu" else v) for k, v in b.items()}
+            for b in syncer.iter_buckets(sender_model.state_dict(), version=36)
+        ]
+        assert len(buckets) >= 2
+        call_idx = 0
+
+        async def _failing_recv():
+            nonlocal call_idx
+            idx = call_idx
+            call_idx += 1
+            if idx == 0:
+                return buckets[0]
+            raise RuntimeError("simulated peer drop mid-sync")
+
+        with pytest.raises(RuntimeError, match="simulated peer drop mid-sync"):
+            asyncio.run(syncer.apply(failing_receiver, _failing_recv))
+
+
 def test_weight_syncer_factory_builds_patch_and_bucket():
     patch_cfg = OmegaConf.create(
         {
@@ -1825,9 +1995,16 @@ def test_async_embodied_runner_startup_sync_is_blocking() -> None:
     runner = object.__new__(AsyncEmbodiedRunner)
     runner.global_step = 0
     runner.max_steps = 0
+    runner.session_server = None
+    runner._session_stopped = False
+    runner._env_stopped = False
+    runner._log_stopped = True
+    runner.logger = MagicMock()
+    runner.metric_logger = MagicMock()
     runner.actor = _LifecycleWorker()
     runner.rollout = _LifecycleWorker()
     runner.env = _LifecycleWorker()
+    runner.env.shutdown = MagicMock()
     runner.reward = None
     runner.env_channel = None
     runner.rollout_channel = None
@@ -2629,8 +2806,15 @@ def _ensure_embodied_sglang_stubs(monkeypatch):
                 self.status_code = status_code
                 self.detail = detail
 
+        class _Response:
+            def __init__(self, content=b"", media_type=None, status_code=200):
+                self.content = content
+                self.media_type = media_type
+                self.status_code = status_code
+
         fastapi.HTTPException = _HTTPException
         fastapi.Request = object
+        fastapi.Response = _Response
         monkeypatch.setitem(sys.modules, "fastapi", fastapi)
         installed_stub = True
 

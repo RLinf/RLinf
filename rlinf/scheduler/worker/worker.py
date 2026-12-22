@@ -29,7 +29,17 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Callable, Collection, Optional, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Collection,
+    Coroutine,
+    Literal,
+    Optional,
+    TypeVar,
+    overload,
+)
 
 import ray
 import ray.util.state
@@ -46,12 +56,57 @@ from ..manager import WorkerAddress
 from .routing import split_channel_message
 
 if TYPE_CHECKING:
-    from ..collective import CollectiveGroupOptions
-    from ..collective.tensor_compression import TensorCodecProvider
+    from ..channel.channel import Channel
+    from ..connection import (
+        AsyncFuncWork,
+        ClusterRendezvous,
+        Connection,
+        ConnectionOptions,
+        HTTPClient,
+        HTTPServer,
+        TransportMode,
+    )
     from ..manager import CommandManager, WorkerInfo
+    from ..transport.codec import CompressionCodec
+    from ..transport.compression import TensorCodecProvider
     from .worker_group import WorkerGroup
 
 WorkerClsType = TypeVar("WorkerClsType")
+_T = TypeVar("_T")
+
+
+class _TrackedRLock:
+    """Reentrant lock that tracks whether the calling thread currently owns it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._local = threading.local()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        """Acquire the underlying reentrant lock and track per-thread nesting depth."""
+        acquired = (
+            self._lock.acquire(blocking)
+            if timeout == -1
+            else self._lock.acquire(blocking, timeout)
+        )
+        if acquired:
+            self._local.depth = getattr(self._local, "depth", 0) + 1
+        return acquired
+
+    def release(self) -> None:
+        """Release the underlying reentrant lock and decrement per-thread depth."""
+        self._lock.release()
+        self._local.depth = max(0, getattr(self._local, "depth", 1) - 1)
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.release()
+
+    def held_by_current_thread(self) -> bool:
+        """Return whether the calling thread currently holds this lock."""
+        return getattr(self._local, "depth", 0) > 0
 
 
 class WorkerCMDType(str, Enum):
@@ -529,7 +584,10 @@ class Worker(metaclass=WorkerMeta):
 
         # Init ray and managers
         self._worker_manager = None
-        self._collective = None
+        self._rendezvous: Optional[ClusterRendezvous] = None
+        self._http_servers: dict[str, HTTPServer] = {}
+        self._registered_http_servers: dict[str, str] = {}
+        self._http_clients: dict[str, HTTPClient] = {}
         self._setup_managers()
 
         # Setup MASTER_ADDR and MASTER_PORT
@@ -540,7 +598,9 @@ class Worker(metaclass=WorkerMeta):
         self._setup_collective_resources()
 
         self._lock = threading.Lock()
-        self._comm_lock = threading.RLock()
+        self._comm_lock = _TrackedRLock()
+        self._death_handler_lock = threading.Lock()
+        self._pending_death_peers: dict[WorkerAddress, int] = {}
         # Local cmd queue for self-dispatched peer-liveness checks; deduplicated per group_name.
         self._self_dispatch_lock = threading.Lock()
         self._self_dispatched_groups: set[str] = set()
@@ -662,31 +722,60 @@ class Worker(metaclass=WorkerMeta):
         del rank, world_size, args, kwargs
         return None
 
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> None: ...
+
+    @overload
+    def send(
+        self,
+        object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+        piggyback_payload: Optional[Any] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
+
     def send(
         self,
         object: torch.Tensor | list[torch.Tensor] | dict[str, torch.Tensor] | Any,
         dst_group_name: str,
         dst_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         piggyback_payload: Optional[Any] = None,
-    ):
-        """Send an object to a specific worker address in the collective group.
+    ) -> Optional["AsyncFuncWork"]:
+        """Send an object to a specific worker address.
 
-        The function is specially optimized for tensors, tensor lists or tuples,
-        tensor dictionaries, and dataclasses containing tensor fields. Supported
-        containers may mix CPU and accelerator tensors; each tensor uses its
-        corresponding communication path.
+        Supports bare tensors, tensor containers, dataclasses, and arbitrary
+        nested structures mixing CPU tensors, accelerator tensors, NumPy arrays,
+        and scalars. CPU payloads transfer over the CPU plane and accelerator
+        tensors transfer over the accelerator plane (CUDA IPC or CCL).
 
         .. note::
             Do not mix send with recv_tensor
 
         .. note::
-            Complex nested dictionaries are serialized as Python objects and sent
-            through the CPU communication path.
-
-        .. note::
-            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
+            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because CCL communicators are established lazily on first use.
 
         .. note::
             This method is not thread safe.
@@ -694,19 +783,19 @@ class Worker(metaclass=WorkerMeta):
         Args:
             object (torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any): The object to send.
             dst_group_name (str): The name of the destination worker group.
-            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the object to. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the object to.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the recv side.
-            piggyback_payload (Optional[Any]): The payload to piggyback on the send operation. This payload will be sent to the recv side and can be used to pass additional information to the recv side without disrupting the object's data structure, e.g., list/dict of tensors that are optimized for sending.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the recv side.
+            piggyback_payload (Optional[Any]): Optional payload piggybacked on the send operation.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        return self._run_collective_op_with_retry(
+        return self._run_connection_op_with_retry(
             worker_addresses=[self._worker_address, dst_addr],
-            operation=lambda: self._get_collective_group(dst_addr).send(
+            operation=lambda: self._get_peer_connection(dst_addr).send(
                 object=object,
                 async_op=async_op,
                 options=options,
@@ -717,37 +806,64 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
+    @overload
+    def recv(
+        self,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
     def recv(
         self,
         src_group_name: str,
         src_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
-    ):
-        """Out-of-place receive of an object from a specific worker address in the collective group.
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any:
+        """Out-of-place receive of an object from a specific worker address.
 
         .. note::
             Do not mix recv with send_tensor
 
         .. note::
-            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
+            When transferring GPU objects, the first send needs to be paired with a recv at the other end. Calling async send or recv first at both ends will result in communication hang, because CCL communicators are established lazily on first use.
 
         .. note::
             This method is not thread safe.
 
         Args:
-            async_op (bool): Whether to perform the operation asynchronously.
             src_group_name (str): The name of the source worker group.
-            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the object from. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the object from.
+            async_op (bool): Whether to perform the operation asynchronously.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the send side.
 
         Returns:
-            AsyncWork | torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any: An AsyncWork object if async_op is True, otherwise the received object. If the send side sends a piggyback payload, the received object will be a tuple of the received object and the piggyback payload.
+            AsyncWork | torch.Tensor | List[torch.Tensor] | Dict[str, torch.Tensor] | Any: An AsyncWork object if async_op is True, otherwise the received object (or ``(object, piggyback_payload)`` when piggybacked).
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        return self._run_collective_op_with_retry(
+        return self._run_connection_op_with_retry(
             worker_addresses=[self._worker_address, src_addr],
-            operation=lambda: self._get_collective_group(src_addr).recv(
+            operation=lambda: self._get_peer_connection(src_addr).recv(
                 async_op=async_op, options=options
             ),
             retry_on_peer_death=bool(
@@ -755,21 +871,48 @@ class Worker(metaclass=WorkerMeta):
             ),
         )
 
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> None: ...
+
+    @overload
+    def send_tensor(
+        self,
+        tensor: torch.Tensor,
+        dst_group_name: str,
+        dst_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
+
     def send_tensor(
         self,
         tensor: torch.Tensor,
         dst_group_name: str,
         dst_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
-    ):
-        """Send a tensor to a specific worker address in the collective group. This function is optimized for sending a single tensor and does not introduce metadata communication overhead like send. But it needs to be paired with the in-place recv_tensor function which requires apriori knowledge of the tensor shape and dtype.
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]:
+        """Send a single contiguous tensor directly without metadata overhead.
 
         .. note::
             Do not mix send_tensor with recv
-
-        .. note::
-            When transferring GPU objects, the first send_tensor needs to be paired with a recv_tensor at the other end. Calling async send_tensor or recv_tensor first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
 
         .. note::
             This method is not thread safe.
@@ -777,24 +920,54 @@ class Worker(metaclass=WorkerMeta):
         Args:
             tensor (torch.Tensor): The tensor to send.
             dst_group_name (str): The name of the destination worker group.
-            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the tensor to. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            dst_rank (int | List[int]): The rank or list of ranks in the destination worker group to send the tensor to.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the recv side.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         dst_addr = WorkerAddress(dst_group_name, ranks=dst_rank)
-        return self._run_collective_op_with_retry(
+        return self._run_connection_op_with_retry(
             worker_addresses=[self._worker_address, dst_addr],
-            operation=lambda: self._get_collective_group(dst_addr).send_tensor(
+            operation=lambda: self._get_peer_connection(dst_addr).send_tensor(
                 tensor=tensor, async_op=async_op, options=options
             ),
             retry_on_peer_death=bool(
                 options is not None and options.retry_on_peer_death
             ),
         )
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> None: ...
+
+    @overload
+    def recv_tensor(
+        self,
+        tensor: torch.Tensor,
+        src_group_name: str,
+        src_rank: int | list[int],
+        async_op: bool,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]: ...
 
     def recv_tensor(
         self,
@@ -802,40 +975,86 @@ class Worker(metaclass=WorkerMeta):
         src_group_name: str,
         src_rank: int | list[int],
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
-    ):
-        """In-place receive of a tensor from a specific worker address in the collective group. This function is optimized for receiving a single tensor and does not introduce metadata communication overhead like recv. But it requires preallocation of the tensor with the correct shape and dtype.
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Optional["AsyncFuncWork"]:
+        """In-place receive of a single preallocated contiguous tensor.
 
         .. note::
             Do not mix recv_tensor with send
 
         .. note::
-            When transferring GPU objects, the first send_tensor needs to be paired with a recv_tensor at the other end. Calling async send_tensor or recv_tensor first at both ends will result in communication hang, because NCCL communicators are established in a lazy manner when the first pair of send/recv is called.
-
-        .. note::
             This method is not thread safe.
 
         Args:
-            tensor (torch.Tensor): The tensor to receive. It must be preallocated with the correct shape and dtype.
+            tensor (torch.Tensor): Preallocated destination tensor with matching shape and dtype.
             src_group_name (str): The name of the source worker group.
-            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the tensor from. For SPMD-like workers, this should be a single rank. For SPSD-like workers forked by parent workers, this can be a list of ranks that forms a path from the root worker to the target worker.
+            src_rank (int | List[int]): The rank or list of ranks in the source worker group to receive the tensor from.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group. The options will only take effect when two workers first communicate with each other, and will be ignored for subsequent communications. This option must match the options of the send side.
+            options (Optional[ConnectionOptions]): Optional transport options applied when the connection is first initialized. Must match the send side.
 
         Returns:
             Optional[AsyncWork]: An AsyncWork object if async_op is True, otherwise None.
 
         """
         src_addr = WorkerAddress(src_group_name, ranks=src_rank)
-        return self._run_collective_op_with_retry(
+        return self._run_connection_op_with_retry(
             worker_addresses=[self._worker_address, src_addr],
-            operation=lambda: self._get_collective_group(src_addr).recv_tensor(
+            operation=lambda: self._get_peer_connection(src_addr).recv_tensor(
                 tensor=tensor, async_op=async_op, options=options
             ),
             retry_on_peer_death=bool(
                 options is not None and options.retry_on_peer_death
             ),
         )
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        async_op: Literal[False] = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        *,
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any],
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ],
+        src: Optional[tuple[str, tuple[int] | int]],
+        async_op: Literal[True],
+        options: Optional["ConnectionOptions"] = None,
+    ) -> "AsyncFuncWork": ...
+
+    @overload
+    def broadcast(
+        self,
+        object: Optional[Any] = None,
+        groups: Optional[
+            list[tuple[str, list[int] | list[tuple[int]] | tuple[int] | int]]
+        ] = None,
+        src: Optional[tuple[str, tuple[int] | int]] = None,
+        async_op: bool = False,
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any: ...
 
     def broadcast(
         self,
@@ -845,8 +1064,8 @@ class Worker(metaclass=WorkerMeta):
         ] = None,
         src: Optional[tuple[str, tuple[int] | int]] = None,
         async_op: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
-    ):
+        options: Optional["ConnectionOptions"] = None,
+    ) -> Any:
         """Broadcast an object across workers in one or more groups.
 
         The source is the first worker address in the expanded group list.
@@ -858,7 +1077,7 @@ class Worker(metaclass=WorkerMeta):
             groups: The participating groups with ranks. Each element must be a (group_name, ranks) tuple where ranks is either a single int (one worker of the rank), a list of ints (multiple workers of the same group), a tuple of ints (one worker of the rank path), or a list of tuples of ints (multiple workers of the rank paths of the same group).
             src: The source group and rank. If not provided, the source will be the first worker address in the expanded group list.
             async_op (bool): Whether to perform the operation asynchronously.
-            options (Optional[CollectiveGroupOptions]): The options for the collective group.
+            options (Optional[ConnectionOptions]): Optional connection transport options.
 
         Returns:
             AsyncWork | Any: An AsyncWork object if async_op is True, otherwise the
@@ -924,9 +1143,9 @@ class Worker(metaclass=WorkerMeta):
             src_addr = worker_addresses[0]
         with self._lock:
             worker_addresses.sort()
-        return self._run_collective_op_with_retry(
+        return self._run_connection_op_with_retry(
             worker_addresses=worker_addresses,
-            operation=lambda: self._collective.create_collective_group(
+            operation=lambda: self._get_or_create_connection(
                 worker_addresses
             ).broadcast(
                 object=object,
@@ -937,7 +1156,7 @@ class Worker(metaclass=WorkerMeta):
             retry_on_peer_death=bool(
                 options is not None and options.retry_on_peer_death
             ),
-            group_name=self._collective._get_group_name(worker_addresses),
+            conn_name=self._rendezvous.default_name(worker_addresses),
         )
 
     def create_channel(
@@ -974,7 +1193,7 @@ class Worker(metaclass=WorkerMeta):
             auto_recovery=auto_recovery,
         )
 
-    def connect_channel(self, channel_name: str):
+    def connect_channel(self, channel_name: str) -> "Channel":
         """Connect to an existing channel.
 
         Args:
@@ -987,6 +1206,213 @@ class Worker(metaclass=WorkerMeta):
         from ..channel.channel import Channel
 
         return Channel.connect(name=channel_name, current_worker=self)
+
+    def _resolve_http_local_device(self) -> torch.device:
+        if (
+            not self.has_accelerator
+            or self.torch_platform is None
+            or not self.torch_platform.is_available()
+        ):
+            return torch.device("cpu")
+        is_init_fn = getattr(self.torch_platform, "is_initialized", None)
+        if callable(is_init_fn) and is_init_fn():
+            idx = int(self.torch_platform.current_device())
+        elif self._local_rank >= 0:
+            idx = int(self._local_rank)
+        else:
+            idx = 0
+        return torch.device(f"{self.torch_device_type}:{idx}")
+
+    def create_http_server(
+        self,
+        name: str,
+        *,
+        host: Optional[str] = None,
+        port: int = 0,
+        compression: "CompressionCodec" = "none",
+        timeout_s: float = 60.0,
+        register: bool = False,
+    ) -> "HTTPServer":
+        """Create a worker-owned :class:`HTTPServer` bound to this worker's node and device.
+
+        When ``register`` is ``True``, the server URL is automatically registered
+        in :class:`ConnectionManager` on :meth:`HTTPServer.start` and unregistered
+        on :meth:`HTTPServer.close`, allowing peer workers to connect by ``name``
+        via :meth:`connect_http_server`.
+
+        Args:
+            name: Logical server name unique within this worker (and cluster-wide when ``register=True``).
+            host: Optional bind host; defaults to this worker's ``node_ip``.
+            port: Bind port; ``0`` chooses an ephemeral port.
+            compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
+            timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
+            register: Register the bound URL in :class:`ConnectionManager` when started.
+
+        Returns:
+            The created :class:`HTTPServer` ready for route registration and ``await server.start()``.
+        """
+        from ..connection import HTTPServer
+
+        self._setup_managers()
+        if name in self._http_servers:
+            raise ValueError(
+                f"Worker {self._worker_name} already owns an HTTPServer named {name!r}."
+            )
+        bind_host = host if host is not None else self._worker_info.node_ip
+        local_device = self._resolve_http_local_device()
+        on_start = None
+        on_close = None
+        if register:
+            assert self._rendezvous is not None
+            conn_mgr = self._rendezvous.connection_manager
+
+            async def _on_start(url: str) -> None:
+                advertised_url = url
+                if bind_host in ("0.0.0.0", "", "::"):
+                    node_ip = self._worker_info.node_ip
+                    display_ip = (
+                        f"[{node_ip}]"
+                        if ":" in node_ip and not node_ip.startswith("[")
+                        else node_ip
+                    )
+                    advertised_url = f"http://{display_ip}:{server.port}"
+                self._registered_http_servers[name] = advertised_url
+                try:
+                    await asyncio.to_thread(
+                        conn_mgr.register_http_endpoint, name, advertised_url
+                    )
+                except BaseException:
+                    self._registered_http_servers.pop(name, None)
+                    raise
+
+            async def _on_close() -> None:
+                self._http_servers.pop(name, None)
+                registered_url = self._registered_http_servers.pop(name, None)
+                if registered_url is not None:
+                    await asyncio.to_thread(
+                        conn_mgr.unregister_http_endpoint,
+                        name,
+                        expected_url=registered_url,
+                    )
+
+            on_start = _on_start
+            on_close = _on_close
+        else:
+
+            def _on_close_local() -> None:
+                self._http_servers.pop(name, None)
+
+            on_close = _on_close_local
+
+        server = HTTPServer(
+            host=bind_host,
+            port=port,
+            compression=compression,
+            device=local_device,
+            timeout_s=timeout_s,
+        )
+        server._set_lifecycle_hooks(on_start=on_start, on_close=on_close)
+        self._http_servers[name] = server
+        return server
+
+    def close_http_server(self, name: str) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes and removes a worker-owned :class:`HTTPServer`.
+
+        Defined as a regular method returning a coroutine (rather than ``async def``)
+        so Ray does not force synchronous ``Worker`` subclasses into asyncio actors.
+        """
+        server = self._http_servers.pop(name, None)
+
+        async def _close() -> None:
+            if server is not None:
+                await server.close()
+
+        return _close()
+
+    def connect_http_server(
+        self,
+        url_or_name: str,
+        *,
+        name: Optional[str] = None,
+        transport: "TransportMode" = "auto",
+        compression: "CompressionCodec" = "none",
+        timeout_s: float = 60.0,
+        headers: Optional[dict[str, str]] = None,
+    ) -> "HTTPClient":
+        """Create a worker-owned :class:`HTTPClient` for a URL or registered service name.
+
+        Args:
+            url_or_name: Full HTTP URL (e.g. ``"http://10.0.0.1:8080"``) or a
+                service name registered in :class:`ConnectionManager`.
+            name: Optional tracking key for :meth:`close_http_client`; defaults to ``url_or_name``.
+            transport: Transport mode (``"auto"``, ``"connection"``, ``"ws-stream"``, ``"http-frame"``, ``"http-json"``).
+            compression: Payload compression codec (``"none"``, ``"lz4"``, or ``"zstd"``).
+            timeout_s: Request and handshake timeout in seconds.
+            headers: Optional default HTTP headers.
+
+        Returns:
+            A tracked :class:`HTTPClient` bound to this worker's accelerator when available.
+        """
+        from ..connection import HTTPClient
+
+        self._setup_managers()
+        if "://" in url_or_name:
+            resolved_url = url_or_name
+        else:
+            assert self._rendezvous is not None
+            resolved_url = self._rendezvous.connection_manager.get_http_endpoint(
+                url_or_name
+            )
+            if resolved_url is None:
+                raise KeyError(
+                    f"No HTTP server endpoint named {url_or_name!r} is registered in ConnectionManager."
+                )
+
+        key = name or url_or_name
+        previous_client = self._http_clients.pop(key, None)
+        if previous_client is not None:
+            try:
+                previous_client._close_sync()
+            except Exception:
+                self.log_warning(
+                    f"Failed to close replaced HTTPClient {key!r}:\n{traceback.format_exc()}"
+                )
+        local_device = self._resolve_http_local_device()
+        client = HTTPClient(
+            resolved_url,
+            transport=transport,
+            compression=compression,
+            device=local_device,
+            timeout_s=timeout_s,
+            headers=headers,
+        )
+        self._http_clients[key] = client
+        return client
+
+    def close_http_client(self, name: str) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes and removes a worker-owned :class:`HTTPClient`."""
+        client = self._http_clients.pop(name, None)
+
+        async def _close() -> None:
+            if client is not None:
+                await client.close()
+
+        return _close()
+
+    def close_all_http(self) -> Coroutine[Any, Any, None]:
+        """Return a coroutine that closes all worker-owned HTTP clients and servers."""
+        clients = list(self._http_clients.values())
+        self._http_clients.clear()
+        servers = list(self._http_servers.values())
+        self._http_servers.clear()
+
+        async def _close_all() -> None:
+            for client in clients:
+                await client.close()
+            for server in servers:
+                await server.close()
+
+        return _close_all()
 
     @classmethod
     def get_cmd_manager(cls) -> "CommandManager":
@@ -1211,7 +1637,7 @@ class Worker(metaclass=WorkerMeta):
         batch_size: int | None = None,
         split_fn: Optional[Callable[[Any, list[int]], list[Any]]] = None,
         enable_p2p: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         decoupled_mode: bool = False,
         send_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
@@ -1270,7 +1696,7 @@ class Worker(metaclass=WorkerMeta):
         Returns:
             ``AsyncRouteWork`` if ``async_op`` is True; otherwise ``None``.
         """
-        from ..collective import AsyncRouteWork
+        from ..connection import AsyncRouteWork
         from .routing import (
             build_send_plan,
             decoupled_build_send_plan,
@@ -1417,7 +1843,7 @@ class Worker(metaclass=WorkerMeta):
         merge_fn: Optional[Callable[[list[Any]], Any]] = None,
         infer_batch_size_fn: Optional[Callable[[Any], int]] = None,
         enable_p2p: bool = False,
-        options: Optional["CollectiveGroupOptions"] = None,
+        options: Optional["ConnectionOptions"] = None,
         decoupled_mode: bool = False,
         recv_queue_size: int = 0,
         peer_ranks: Optional[Collection[int]] = None,
@@ -1483,7 +1909,7 @@ class Worker(metaclass=WorkerMeta):
                 "decoupled_mode is True."
             )
 
-        from ..collective import AsyncRouteWork
+        from ..connection import AsyncRouteWork
         from .routing import (
             build_recv_plan,
             decoupled_build_recv_plan,
@@ -2222,27 +2648,62 @@ class Worker(metaclass=WorkerMeta):
                 f"Failed to stop command dispatcher during shutdown:\n{traceback.format_exc()}"
             )
 
-        if self._collective is not None:
+        for client_name, client in list(self._http_clients.items()):
+            self._http_clients.pop(client_name, None)
             try:
-                # Peers are not simultaneously entering collective teardown, so
-                # force-abort local NCCL communicators instead of blocking in
-                # ncclCommDestroy.
-                self._collective.reset_all_local_groups(
-                    peer_dead=True, recreate_queues=False
-                )
+                client._close_sync()
             except Exception:
                 self.log_warning(
-                    f"Failed to clear collective groups during shutdown:\n{traceback.format_exc()}"
+                    f"Failed to close HTTPClient {client_name!r} during shutdown:\n{traceback.format_exc()}"
+                )
+
+        owned_servers = list(self._http_servers.items())
+        self._http_servers.clear()
+        for server_name, server in owned_servers:
+            try:
+                server.close_sync()
+            except Exception:
+                self.log_warning(
+                    f"Failed to close HTTPServer {server_name!r} during shutdown:\n{traceback.format_exc()}"
+                )
+            registered_url = self._registered_http_servers.pop(server_name, None)
+            if registered_url is not None and self._rendezvous is not None:
+                try:
+                    self._rendezvous.connection_manager.unregister_http_endpoint(
+                        server_name, expected_url=registered_url
+                    )
+                except Exception:
+                    pass
+        remaining_registered = list(self._registered_http_servers.items())
+        self._registered_http_servers.clear()
+        if self._rendezvous is not None:
+            for server_name, registered_url in remaining_registered:
+                try:
+                    self._rendezvous.connection_manager.unregister_http_endpoint(
+                        server_name, expected_url=registered_url
+                    )
+                except Exception:
+                    pass
+
+        if self._rendezvous is not None:
+            try:
+                # Permanently close local connections (without respawning work
+                # queues or replaying work on a dying actor) and abort NCCL
+                # communicators/sockets so teardown never blocks on peers.
+                self._rendezvous.close_all_local_connections(peer_dead=True)
+            except Exception:
+                self.log_warning(
+                    f"Failed to close connections during shutdown:\n{traceback.format_exc()}"
                 )
 
     def _setup_managers(self):
         """When the Worker is not a Ray actor, we need to initialize Ray if it is not already initialized."""
-        from ..collective import Collective
+        from ..connection import ClusterRendezvous
         from ..manager import WorkerManager
 
         if (
             self._worker_manager is None
-            or self._collective is None
+            or self._rendezvous is None
             or Worker.PID != os.getpid()
         ):
             self._worker_manager = WorkerManager.get_proxy()
@@ -2252,7 +2713,7 @@ class Worker(metaclass=WorkerMeta):
             if isinstance(assigned_generation, int):
                 self._generation = assigned_generation
                 self._worker_info.generation = assigned_generation
-            self._collective = Collective(self)
+            self._rendezvous = ClusterRendezvous(self)
 
             Worker.PID = os.getpid()
 
@@ -2374,8 +2835,8 @@ class Worker(metaclass=WorkerMeta):
         the same settings and both ends of a transfer agree by construction.
         """
         from ..cluster.config import TensorBufferPoolConfig
-        from ..collective.tensor_buffer_pool import TensorBufferPool
-        from ..collective.tensor_compression import probe_tensor_codec_library
+        from ..transport.buffer_pool import TensorBufferPool
+        from ..transport.compression import TensorCodec
 
         collective_config = Cluster().collective_config
         self._tensor_compression_config = (
@@ -2395,7 +2856,7 @@ class Worker(metaclass=WorkerMeta):
             self._tensor_compression_config is not None
             and self._tensor_compression_config.enabled
         ):
-            probe_tensor_codec_library(self._tensor_compression_config.codec)
+            TensorCodec.probe_library(self._tensor_compression_config.codec)
 
     def _get_tensor_codec_provider(self) -> "TensorCodecProvider":
         """Return the lazily initialized Worker-wide codec provider."""
@@ -2520,95 +2981,105 @@ class Worker(metaclass=WorkerMeta):
                     pass
         return False
 
-    def _run_collective_op_with_retry(
+    def _has_pending_death_handler(self, worker_addresses: list[WorkerAddress]) -> bool:
+        """Return whether a death notification for any address in ``worker_addresses`` is pending."""
+        with self._death_handler_lock:
+            return any(
+                self._pending_death_peers.get(addr, 0) > 0 for addr in worker_addresses
+            )
+
+    def _run_connection_op_with_retry(
         self,
         worker_addresses: list[WorkerAddress],
-        operation: Callable[[], Any],
+        operation: Callable[[], _T],
         retry_on_peer_death: bool = False,
-        group_name: Optional[str] = None,
-    ) -> Any:
-        """Run a collective op, retrying only while peers are recoverable or alive.
+        conn_name: Optional[str] = None,
+    ) -> _T:
+        """Run a connection op, retrying only while peers are recoverable or alive.
 
         When a peer dies and does not have auto-recovery enabled (and
-        ``retry_on_peer_death`` is False), cleans up local collective state and
-        fails fast by re-raising ``MCProcessGroupError`` instead of retrying
+        ``retry_on_peer_death`` is False), cleans up local connection state and
+        fails fast by re-raising ``TransportError`` instead of retrying
         indefinitely.
         """
-        from ..collective import MCProcessGroupError
+        from ..connection import ClusterRendezvous
+        from ..transport import TransportError
 
-        if group_name is None:
-            worker_addresses = sorted(
-                worker_addresses, key=lambda addr: addr.get_name()
-            )
-            group_name = self._collective._get_group_name(worker_addresses)
+        if conn_name is None:
+            sorted_addresses = sorted(worker_addresses)
+            conn_name = ClusterRendezvous.default_name(sorted_addresses)
         retry_count = 0
         next_warn_after_s = Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
         start_time = time.monotonic()
         while True:
+            if not self._comm_lock.held_by_current_thread():
+                while self._has_pending_death_handler(worker_addresses):
+                    time.sleep(0.002)
             try:
                 with self._comm_lock:
                     result = operation()
                 return result
-            except MCProcessGroupError as error:
+            except TransportError as error:
                 retry_count += 1
                 elapsed_s = time.monotonic() - start_time
                 if not retry_on_peer_death and self._has_non_recoverable_dead_peer(
                     worker_addresses
                 ):
                     self.log_warning(
-                        f"Collective communication failed on {group_name} because a peer is dead "
+                        f"Connection communication failed on {conn_name} because a peer is dead "
                         f"without auto-recovery; failing fast: {error}"
                     )
-                    self._self_dispatch_dead_peer_check(group_name)
+                    self._self_dispatch_dead_peer_check(conn_name)
                     raise
                 if retry_count == 1 or elapsed_s >= next_warn_after_s:
                     self.log_warning(
-                        f"Collective communication failed on {group_name} with error {error}; retrying until recovery "
+                        f"Connection communication failed on {conn_name} with error {error}; retrying until recovery "
                         f"({retry_count} retries over {elapsed_s:.2f}s)."
                     )
                     while elapsed_s >= next_warn_after_s:
                         next_warn_after_s += Cluster.COLLECTIVE_RETRY_WARN_INTERVAL_S
-                self._self_dispatch_dead_peer_check(group_name)
+                self._self_dispatch_dead_peer_check(conn_name)
                 time.sleep(0.01)
 
-    def _self_dispatch_dead_peer_check(self, group_name: str) -> None:
-        """Enqueue a deduplicated local liveness check for group_name without a Ray RPC round-trip."""
+    def _self_dispatch_dead_peer_check(self, conn_name: str) -> None:
+        """Enqueue a deduplicated local liveness check for ``conn_name`` without a Ray RPC round-trip."""
         if getattr(self, "_cmd_manager", None) is None:
             return
         with self._self_dispatch_lock:
-            if group_name in self._self_dispatched_groups:
+            if conn_name in self._self_dispatched_groups:
                 return
-            self._self_dispatched_groups.add(group_name)
+            self._self_dispatched_groups.add(conn_name)
             self._self_cmd_queue.append(
                 WorkerCMD(
                     id=uuid.uuid4().hex,
-                    function_name="check_collective_group_liveness",
+                    function_name="check_connection_liveness",
                     args=(),
-                    kwargs={"group_name": group_name},
+                    kwargs={"conn_name": conn_name},
                     type=WorkerCMDType.INVOKE,
                     no_return=True,
                 )
             )
 
-    def check_collective_group_liveness(self, group_name: str) -> dict[str, Any]:
-        """Check peers in a local collective group and invoke on_concerned_worker_death for any dead ones."""
+    def check_connection_liveness(self, conn_name: str) -> dict[str, Any]:
+        """Check peers in a local connection and invoke ``on_concerned_worker_death`` for dead ones."""
         # Clear dedup flag first so a new failure burst can re-enqueue a fresh check.
         with self._self_dispatch_lock:
-            self._self_dispatched_groups.discard(group_name)
+            self._self_dispatched_groups.discard(conn_name)
 
-        group = self._collective._name_group_map.get(group_name)
-        group_info = getattr(group, "_group_info", None) if group is not None else None
-        if group is None:
-            return {"group_name": group_name, "dead_peers": []}
+        if self._rendezvous is None:
+            return {"conn_name": conn_name, "dead_peers": []}
 
-        # Group already reset; calling on_concerned_worker_death with no unique_id would tear down rebuilt state.
-        if group_info is None:
-            return {"group_name": group_name, "dead_peers": []}
+        conn = self._rendezvous.get_local_connection(conn_name)
+        spec = conn._spec if conn is not None else None
+        if conn is None or spec is None:
+            # Connection already reset; calling on_concerned_worker_death with no
+            # unique_id would tear down rebuilt state.
+            return {"conn_name": conn_name, "dead_peers": []}
 
         peer_entries = [
-            (worker_info.address, worker_info.unique_id, worker_info.generation)
-            for worker_info in group_info.workers
-            if worker_info.address != self._worker_address
+            (peer.address, peer.unique_id, peer.generation)
+            for peer in spec.peers
+            if peer.address is not None and peer.address != self._worker_address
         ]
 
         dead_peers: list[str] = []
@@ -2651,61 +3122,59 @@ class Worker(metaclass=WorkerMeta):
                     f"{peer_address.get_name()}:\n{traceback.format_exc()}"
                 )
 
-        # A surviving peer may have reset and advanced the group epoch after a
-        # transient init/transport failure without dying, or a local transport
-        # failure may have poisoned _mc_group before peer death became visible.
-        initialized_epoch = group._initialized_epoch
+        # A surviving peer may have reset and advanced the connection epoch, or
+        # our own transport may have been aborted/broken while the peer remained
+        # alive; reset locally (and advance epoch if needed) so both sides resync.
+        initialized_epoch = conn._initialized_epoch
         if not dead_peers and initialized_epoch is not None:
             try:
                 current_epoch = (
-                    self._collective._coll_manager.get_collective_group_epoch(
-                        group_name
-                    )
+                    self._rendezvous.connection_manager.get_connection_epoch(conn_name)
                 )
             except (ray.exceptions.RayError, ValueError, RuntimeError):
                 current_epoch = initialized_epoch
-            mc_group = group._mc_group
-            mc_aborted = mc_group is not None and mc_group.is_aborted
-            if current_epoch != initialized_epoch or mc_aborted:
+            transport_broken = conn.is_transport_broken()
+            if current_epoch != initialized_epoch or transport_broken:
+                # Phase A (out-of-band, without _comm_lock): abort the local
+                # connection first so a caller blocked inside with _comm_lock
+                # unblocks promptly before Phase B acquires _comm_lock.
+                conn.abort_local(
+                    reason=(
+                        f"liveness check detected stale epoch "
+                        f"({initialized_epoch} != {current_epoch}) or broken transport"
+                    ),
+                    expected_epoch=initialized_epoch,
+                )
                 with self._comm_lock:
-                    current_group = self._collective._name_group_map.get(group_name)
+                    current_conn = self._rendezvous.get_local_connection(conn_name)
                     if (
-                        current_group is group
-                        and current_group._initialized_epoch == initialized_epoch
+                        current_conn is conn
+                        and current_conn._initialized_epoch == initialized_epoch
                     ):
-                        if current_epoch == initialized_epoch and mc_aborted:
-                            try:
-                                self._collective._coll_manager.advance_collective_group_epoch(
-                                    group_name, expected_epoch=initialized_epoch
-                                )
-                            except (
-                                ray.exceptions.RayError,
-                                ValueError,
-                                RuntimeError,
-                            ) as exc:
-                                self.log_debug(
-                                    f"Failed to advance epoch for {group_name}: {exc}"
-                                )
-                        current_group.reset_on_failure(peer_dead=True)
+                        if current_epoch == initialized_epoch and transport_broken:
+                            self._rendezvous.advance_epoch(
+                                conn_name, expected_epoch=initialized_epoch
+                            )
+                        current_conn.reset_on_failure(peer_dead=True)
 
-        return {"group_name": group_name, "dead_peers": dead_peers}
+        return {"conn_name": conn_name, "dead_peers": dead_peers}
 
     def _is_death_already_handled(
         self, dead_worker_address: WorkerAddress, dead_unique_id: str | None
     ) -> bool:
-        """Return True when this incarnation's death was handled and no group pins it."""
-        if dead_unique_id is None:
+        """Return True when this incarnation's death was handled and no connection pins it."""
+        if dead_unique_id is None or self._rendezvous is None:
             return False
         already_handled = self._handled_dead_unique_ids.get(dead_worker_address)
         if already_handled is None or dead_unique_id not in already_handled:
             return False
         still_pinned = any(
-            (group_info := group._group_info) is not None
+            (spec := conn._spec) is not None
             and any(
-                wi.address == dead_worker_address and wi.unique_id == dead_unique_id
-                for wi in group_info.workers
+                peer.address == dead_worker_address and peer.unique_id == dead_unique_id
+                for peer in spec.peers
             )
-            for group in list(self._collective._name_group_map.values())
+            for _, conn in self._rendezvous.snapshot_local_connections()
         )
         return not still_pinned
 
@@ -2717,149 +3186,273 @@ class Worker(metaclass=WorkerMeta):
     ) -> dict[str, Any]:
         """Handle notifications when a concerned worker has died."""
         del dead_generation
-        # Phase A (out-of-band, without _comm_lock): abort any stalled NCCL/rendezvous
-        # collective referencing the dead peer so a main thread holding _comm_lock
-        # unblocks promptly instead of starving this handler.
+        # Fast-path duplicate skip before Phase A when no local connection still
+        # pins the dead incarnation.
         if self._is_death_already_handled(dead_worker_address, dead_unique_id):
             return {
                 "dead_worker_address": dead_worker_address.get_name(),
                 "removed_groups": [],
             }
-        for group in list(self._collective._name_group_map.values()):
-            if any(worker == dead_worker_address for worker in group._worker_addresses):
-                try:
-                    group.abort_for_dead_peer(dead_worker_address, dead_unique_id)
-                except (RuntimeError, ValueError, OSError) as exc:
-                    self.log_warning(
-                        f"Failed to abort collective group {group._group_name} for "
-                        f"dead peer {dead_worker_address.get_name()}: {exc}"
-                    )
 
-        with self._comm_lock:
-            # Skip duplicate notifications for the same (peer, incarnation).
-            if self._is_death_already_handled(dead_worker_address, dead_unique_id):
-                return {
-                    "dead_worker_address": dead_worker_address.get_name(),
-                    "removed_groups": [],
-                }
-
-            related_group_names: list[str] = []
-            for group_name, group in list(self._collective._name_group_map.items()):
-                if any(
-                    worker == dead_worker_address for worker in group._worker_addresses
-                ):
-                    group_info = group._group_info
-                    if dead_unique_id is not None and group_info is not None:
-                        matched_worker_info = next(
-                            (
-                                worker_info
-                                for worker_info in group_info.workers
-                                if worker_info.address == dead_worker_address
-                            ),
-                            None,
-                        )
-                        # The group was created with a newer incarnation –
-                        # this death notification is stale; skip.
-                        if (
-                            matched_worker_info is not None
-                            and matched_worker_info.unique_id
-                            and matched_worker_info.unique_id != dead_unique_id
-                        ):
-                            continue
-                    related_group_names.append(group_name)
-
-            if len(related_group_names) == 0:
-                return {
-                    "dead_worker_address": dead_worker_address.get_name(),
-                    "removed_groups": [],
-                }
-
-            # Collect active child broadcast sub-groups of matched parent groups
-            # BEFORE resetting parents (parent reset clears its sub-group caches).
-            related_set = set(related_group_names)
-            child_sub_group_epochs: dict[str, Optional[int]] = {}
-            pending_parents = [
-                self._collective._name_group_map[name]
-                for name in related_group_names
-                if name in self._collective._name_group_map
-            ]
-            while pending_parents:
-                parent_group = pending_parents.pop()
-                for sub_group in parent_group.get_child_sub_groups():
-                    sub_name = sub_group._group_name
-                    if (
-                        sub_name in related_set
-                        or sub_name in child_sub_group_epochs
-                        or sub_name not in self._collective._name_group_map
+        # Phase A (out-of-band, without _comm_lock): abort any dead-peer
+        # transport and wake blocked rendezvous waits before taking _comm_lock
+        # so a thread holding _comm_lock unblocks promptly.
+        with self._death_handler_lock:
+            self._pending_death_peers[dead_worker_address] = (
+                self._pending_death_peers.get(dead_worker_address, 0) + 1
+            )
+        released_pending_flag = False
+        try:
+            aborted_conn_names: list[str] = []
+            rendezvous = self._rendezvous
+            if rendezvous is not None:
+                already_handled_phase_a = (
+                    self._handled_dead_unique_ids.get(dead_worker_address)
+                    if dead_unique_id is not None
+                    else None
+                )
+                for _, conn in rendezvous.snapshot_local_connections():
+                    if not any(
+                        worker == dead_worker_address
+                        for worker in conn._worker_addresses
                     ):
                         continue
-                    with sub_group._state_lock:
-                        sub_epoch = sub_group._initialized_epoch
-                    child_sub_group_epochs[sub_name] = sub_epoch
-                    pending_parents.append(sub_group)
-
-            self.log_debug(
-                f"Worker {dead_worker_address.get_name()} died, resetting related groups: {related_group_names}"
-            )
-
-            # Unregister stale groups from the CollectiveManager BEFORE
-            # resetting local state.  Unregister increments the epoch and
-            # clears barrier members; if we reset first, the requeued work
-            # may race ahead and see the old (already-full) barrier, skipping
-            # the rendezvous with the replacement worker.
-            # When we have a unique_id, use the atomic conditional method
-            # that only removes the group if it still references the dead
-            # incarnation — this avoids the TOCTOU race where a replacement
-            # worker has already registered a new group under the same name.
-            from ..manager import CollectiveManager
-
-            coll_manager = CollectiveManager.get_proxy()
-            for group_name in related_group_names:
-                if dead_unique_id is not None:
-                    coll_manager.unregister_collective_group_if_stale(
-                        group_name, dead_worker_address, dead_unique_id
+                    spec = conn._spec
+                    if (
+                        already_handled_phase_a is not None
+                        and dead_unique_id in already_handled_phase_a
+                    ):
+                        pinned = spec is not None and any(
+                            peer.address == dead_worker_address
+                            and peer.unique_id == dead_unique_id
+                            for peer in spec.peers
+                        )
+                        if not pinned:
+                            continue
+                    try:
+                        aborted = conn.abort_for_dead_peer(
+                            dead_worker_address=dead_worker_address,
+                            dead_unique_id=dead_unique_id,
+                        )
+                    except Exception:
+                        continue
+                    if isinstance(aborted, list):
+                        for aborted_conn in aborted:
+                            aborted_conn_names.append(aborted_conn.name)
+            with self._comm_lock:
+                with self._death_handler_lock:
+                    remaining = (
+                        self._pending_death_peers.get(dead_worker_address, 0) - 1
                     )
-                else:
-                    coll_manager.unregister_collective_group(group_name)
-
-            # Unregister each active child broadcast sub-group with CAS
-            # (expected_epoch) before resetting locally so surviving peers close
-            # their GLOO sockets together and non-masters wait for the master to
-            # re-register the sub-group on the next epoch without barrier races.
-            for sub_name, sub_epoch in child_sub_group_epochs.items():
-                if sub_epoch is not None:
-                    coll_manager.unregister_collective_group(
-                        sub_name, expected_epoch=sub_epoch
+                    if remaining <= 0:
+                        self._pending_death_peers.pop(dead_worker_address, None)
+                    else:
+                        self._pending_death_peers[dead_worker_address] = remaining
+                    released_pending_flag = True
+                return self._handle_concerned_worker_death_locked(
+                    dead_worker_address=dead_worker_address,
+                    dead_unique_id=dead_unique_id,
+                    aborted_conn_names=aborted_conn_names,
+                )
+        finally:
+            if not released_pending_flag:
+                with self._death_handler_lock:
+                    remaining = (
+                        self._pending_death_peers.get(dead_worker_address, 0) - 1
                     )
+                    if remaining <= 0:
+                        self._pending_death_peers.pop(dead_worker_address, None)
+                    else:
+                        self._pending_death_peers[dead_worker_address] = remaining
 
-            for group_name in related_group_names:
-                self._collective.reset_local_group(group_name, peer_dead=True)
-            for sub_name in child_sub_group_epochs:
-                self._collective.reset_local_group(sub_name, peer_dead=True)
-
-            # Recorded after reset completes so a mid-reset exception still allows a retry.
-            if dead_unique_id is not None:
-                self._handled_dead_unique_ids.setdefault(
-                    dead_worker_address, set()
-                ).add(dead_unique_id)
-
+    def _handle_concerned_worker_death_locked(
+        self,
+        dead_worker_address: WorkerAddress,
+        dead_unique_id: str | None,
+        aborted_conn_names: list[str],
+    ) -> dict[str, Any]:
+        """Phase B of peer-death cleanup, invoked while holding ``self._comm_lock``."""
+        if self._rendezvous is None:
             return {
                 "dead_worker_address": dead_worker_address.get_name(),
-                "removed_groups": related_group_names,
+                "removed_groups": [],
+            }
+        local_conns = dict(self._rendezvous.snapshot_local_connections())
+
+        # Skip duplicate notifications for the same (peer, incarnation).
+        if dead_unique_id is not None:
+            already_handled = self._handled_dead_unique_ids.get(dead_worker_address)
+            if already_handled is not None and dead_unique_id in already_handled:
+                still_pinned = any(
+                    conn._spec is not None
+                    and any(
+                        peer.address == dead_worker_address
+                        and peer.unique_id == dead_unique_id
+                        for peer in conn._spec.peers
+                    )
+                    for conn in local_conns.values()
+                )
+                if not still_pinned:
+                    if aborted_conn_names:
+                        from ..manager import ConnectionManager
+
+                        conn_manager = ConnectionManager.get_proxy()
+                        unique_aborted = [
+                            name
+                            for name in dict.fromkeys(aborted_conn_names)
+                            if name in local_conns
+                        ]
+                        for aborted_name in unique_aborted:
+                            conn = local_conns[aborted_name]
+                            if any(
+                                worker == dead_worker_address
+                                for worker in conn._worker_addresses
+                            ):
+                                conn_manager.unregister_connection_if_stale(
+                                    aborted_name, dead_worker_address, dead_unique_id
+                                )
+                            else:
+                                with conn._lock:
+                                    sub_epoch = conn._initialized_epoch
+                                if sub_epoch is not None:
+                                    conn_manager.unregister_connection(
+                                        aborted_name, expected_epoch=sub_epoch
+                                    )
+                        for aborted_name in unique_aborted:
+                            self._rendezvous.reset_local_connection(
+                                aborted_name, peer_dead=True
+                            )
+                    return {
+                        "dead_worker_address": dead_worker_address.get_name(),
+                        "removed_groups": [],
+                    }
+
+        related_conn_names: list[str] = []
+        for conn_name, conn in list(local_conns.items()):
+            if any(worker == dead_worker_address for worker in conn._worker_addresses):
+                if dead_unique_id is not None and conn._spec is not None:
+                    matched_peer = next(
+                        (
+                            peer
+                            for peer in conn._spec.peers
+                            if peer.address == dead_worker_address
+                        ),
+                        None,
+                    )
+                    if (
+                        matched_peer is not None
+                        and matched_peer.unique_id
+                        and matched_peer.unique_id != dead_unique_id
+                    ):
+                        continue
+                related_conn_names.append(conn_name)
+
+        related_set = set(related_conn_names)
+        # Collect active child broadcast sub-connections of matched parents
+        # BEFORE resetting parents (parent reset clears its sub-connection caches).
+        child_sub_conn_epochs: dict[str, Optional[int]] = {}
+        pending_parents = [
+            local_conns[name] for name in related_conn_names if name in local_conns
+        ]
+        while pending_parents:
+            parent_conn = pending_parents.pop()
+            for sub_conn in parent_conn.get_child_sub_groups():
+                sub_name = sub_conn.name
+                if (
+                    sub_name in related_set
+                    or sub_name in child_sub_conn_epochs
+                    or sub_name not in local_conns
+                ):
+                    continue
+                with sub_conn._lock:
+                    sub_epoch = sub_conn._initialized_epoch
+                child_sub_conn_epochs[sub_name] = sub_epoch
+                pending_parents.append(sub_conn)
+        for name in aborted_conn_names:
+            if (
+                name not in related_set
+                and name not in child_sub_conn_epochs
+                and name in local_conns
+            ):
+                sub_conn = local_conns[name]
+                with sub_conn._lock:
+                    sub_epoch = sub_conn._initialized_epoch
+                child_sub_conn_epochs[name] = sub_epoch
+
+        if not related_conn_names and not child_sub_conn_epochs:
+            return {
+                "dead_worker_address": dead_worker_address.get_name(),
+                "removed_groups": [],
             }
 
-    def _get_collective_group(
-        self, peer_addr: WorkerAddress, force_recreate: bool = False
-    ):
-        """Get a collective group for communication with a peer worker."""
-        workers = [self._worker_address, peer_addr]
-        # Ensure the order is the same with the same two ranks
-        workers = sorted(workers, key=lambda x: x.get_name())
-        self._setup_managers()
-        with self._lock:
-            return self._collective.create_collective_group(
-                workers, force_recreate=force_recreate
+        self.log_debug(
+            f"Worker {dead_worker_address.get_name()} died, resetting related connections: {related_conn_names}"
+        )
+
+        # Unregister stale connections and CAS-unregister surviving child
+        # sub-connections BEFORE resetting local state so surviving peers close
+        # sockets together and non-masters wait for re-registration on the next epoch.
+        from ..manager import ConnectionManager
+
+        conn_manager = ConnectionManager.get_proxy()
+        for conn_name in related_conn_names:
+            if dead_unique_id is not None:
+                conn_manager.unregister_connection_if_stale(
+                    conn_name, dead_worker_address, dead_unique_id
+                )
+            else:
+                conn_manager.unregister_connection(conn_name)
+        for sub_name, sub_epoch in child_sub_conn_epochs.items():
+            if sub_epoch is not None:
+                conn_manager.unregister_connection(sub_name, expected_epoch=sub_epoch)
+
+        for conn_name in related_conn_names:
+            self._rendezvous.reset_local_connection(conn_name, peer_dead=True)
+        for sub_name in child_sub_conn_epochs:
+            self._rendezvous.reset_local_connection(sub_name, peer_dead=True)
+
+        # Recorded after reset completes so a mid-reset exception still allows a retry.
+        if dead_unique_id is not None:
+            self._handled_dead_unique_ids.setdefault(dead_worker_address, set()).add(
+                dead_unique_id
             )
+
+        return {
+            "dead_worker_address": dead_worker_address.get_name(),
+            "removed_groups": related_conn_names,
+        }
+
+    def _get_or_create_connection(
+        self,
+        worker_addresses: list[WorkerAddress],
+        conn_name: Optional[str] = None,
+        force_recreate: bool = False,
+    ) -> "Connection":
+        """Return (creating lazily if needed) a cluster :class:`Connection`."""
+        self._setup_managers()
+        assert self._rendezvous is not None
+        with self._lock:
+            return self._rendezvous.create_connection(
+                worker_addresses, name=conn_name, force_recreate=force_recreate
+            )
+
+    def abort_peer_connection(self, peer_addr: WorkerAddress, reason: str) -> None:
+        """Abort the local 2-rank peer connection with ``peer_addr`` if one exists."""
+        rendezvous = self._rendezvous
+        if rendezvous is None:
+            return
+        workers = sorted([self._worker_address, peer_addr])
+        conn_name = rendezvous.default_name(workers)
+        conn = rendezvous.get_local_connection(conn_name)
+        if conn is not None:
+            conn.abort_local(reason=reason)
+
+    def _get_peer_connection(
+        self, peer_addr: WorkerAddress, force_recreate: bool = False
+    ) -> "Connection":
+        """Get a 2-rank :class:`Connection` for communication with a peer worker."""
+        workers = sorted([self._worker_address, peer_addr])
+        return self._get_or_create_connection(workers, force_recreate=force_recreate)
 
     def _setup_worker_info(self):
         """Get the worker information for local access.

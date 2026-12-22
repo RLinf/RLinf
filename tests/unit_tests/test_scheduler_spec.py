@@ -15,9 +15,11 @@
 """Model-based stateful property tests and runtime verification for SchedulerSpec."""
 
 import asyncio
+import contextlib
 import logging
 import os
 import signal
+import socket
 import threading
 import time
 from pathlib import Path
@@ -41,11 +43,18 @@ from scheduler_spec import (
 )
 
 from rlinf.scheduler import (
+    AsyncChannelWork,
+    AsyncFuncWork,
     Channel,
     Cluster,
+    Connection,
+    ConnectionManager,
+    ConnectionSpec,
     FlexiblePlacementStrategy,
     NodePlacementStrategy,
     PackedPlacementStrategy,
+    PeerSpec,
+    TransportError,
     Worker,
     WorkerAddress,
 )
@@ -57,12 +66,16 @@ from rlinf.scheduler.hardware import (
     HardwareInfo,
     HardwareResource,
 )
-from rlinf.scheduler.manager.coll_manager import CollectiveGroupInfo, CollectiveManager
 from rlinf.scheduler.manager.command_manager import CommandManager
 from rlinf.scheduler.manager.node_manager import NodeManager
 from rlinf.scheduler.manager.worker_manager import WorkerInfo, WorkerManager
 from rlinf.scheduler.trace import TRACE_PATH_ENV, load_scheduler_trace
-from rlinf.scheduler.worker.worker import WorkerCMD, WorkerCMDResponse, WorkerCMDType
+from rlinf.scheduler.worker.worker import (
+    WorkerCMD,
+    WorkerCMDResponse,
+    WorkerCMDType,
+    _TrackedRLock,
+)
 
 
 @pytest.fixture(scope="module")
@@ -360,7 +373,7 @@ class _DelayedRecoveryProbeWorker(ElasticProbeWorker):
     def stored_channel_parallel_gets_and_pool_check(
         self, count: int, started_file: str, key: str = "k"
     ) -> dict[str, Any]:
-        from rlinf.scheduler.collective.async_work import AsyncChannelWork
+        from rlinf.scheduler.connection.async_work import AsyncChannelWork
 
         assert self._stored_channel is not None
         works = [self._stored_channel.get(key=key, async_op=True) for _ in range(count)]
@@ -415,15 +428,30 @@ class _DelayedRecoveryProbeWorker(ElasticProbeWorker):
     def abort_peer_group_and_check_epoch(
         self, peer_group: str, peer_rank: int
     ) -> tuple[int, int]:
-        from rlinf.scheduler.manager import CollectiveManager
+        from unittest import mock
+
+        from rlinf.scheduler.manager import ConnectionManager
 
         peer_addr = WorkerAddress(peer_group, peer_rank)
-        group = self._get_collective_group(peer_addr)
-        cm = CollectiveManager.get_proxy()
-        epoch_before = cm.get_collective_group_epoch(group._group_name)
-        group.abort_local(reason="test non-master abort")
-        group._init_group(fail_fast_on_dead=True)
-        epoch_after = cm.get_collective_group_epoch(group._group_name)
+        conn = self._get_peer_connection(peer_addr)
+        assert conn is not None
+        cm = ConnectionManager.get_proxy()
+        epoch_before = cm.get_connection_epoch(conn._name)
+        conn.abort_local(reason="test non-master abort")
+
+        class _StopBeforeRendezvous(Exception):
+            pass
+
+        with mock.patch.object(
+            conn._rendezvous,
+            "prepare_rendezvous",
+            side_effect=_StopBeforeRendezvous(),
+        ):
+            try:
+                conn._ensure_initialized()
+            except _StopBeforeRendezvous:
+                pass
+        epoch_after = cm.get_connection_epoch(conn._name)
         return (epoch_before, epoch_after)
 
     def crash_if_first(self, marker_file: str) -> tuple[int, int]:
@@ -481,7 +509,7 @@ class TestSchedulerSpecModels:
     def test_control_plane_stateful_model(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Fuzz real WorkerManager + CommandManager + CollectiveManager against SchedulerSpec."""
+        """Fuzz real WorkerManager + CommandManager + ConnectionManager against SchedulerSpec."""
         slots = [WorkerAddress("spec_grp", r) for r in range(3)]
         pg_names = ["pg_01", "pg_12"]
         total_trace_events = 0
@@ -500,7 +528,7 @@ class TestSchedulerSpecModels:
                 self.loop = asyncio.new_event_loop()
                 self.wm = WorkerManager(start_liveness_thread=False)
                 self.cm = CommandManager()
-                self.coll = CollectiveManager()
+                self.coll = ConnectionManager()
 
                 self.uid_seq = 0
                 self.req_seq = 0
@@ -617,7 +645,7 @@ class TestSchedulerSpecModels:
                 active_gen = self.spec.wm_slot_gen.get(name) if was_active else None
                 pending_before = list(self.spec.cmd_pending_reqs.get(name, set()))
                 self.wm.unregister_worker(addr, unique_id=uid)
-                self.coll.unregister_collective_groups_for_dead_worker(
+                self.coll.unregister_connections_for_dead_worker(
                     addr, dead_unique_id=uid
                 )
                 self.loop.run_until_complete(
@@ -711,7 +739,7 @@ class TestSchedulerSpecModels:
                 self._sync_spec()
 
             @rule(pg_name=st.sampled_from(pg_names))
-            def register_collective_group(self, pg_name: str):
+            def register_connection(self, pg_name: str):
                 member_slots = (
                     [slots[0], slots[1]] if pg_name == "pg_01" else [slots[1], slots[2]]
                 )
@@ -721,10 +749,15 @@ class TestSchedulerSpecModels:
                 ):
                     return
                 members = [self.wm.get_worker_info(s) for s in member_slots]
-                ginfo = CollectiveGroupInfo(
-                    group_name=pg_name, workers=members, master_addr="127.0.0.1"
+                spec = ConnectionSpec(
+                    name=pg_name,
+                    peers=tuple(
+                        PeerSpec.from_worker_info(idx, wi)
+                        for idx, wi in enumerate(members)
+                    ),
+                    master_addr="127.0.0.1",
                 )
-                self.coll.register_collective_group(ginfo)
+                self.coll.register_connection(spec)
                 self._sync_spec()
 
             @rule(
@@ -732,16 +765,16 @@ class TestSchedulerSpecModels:
                 epoch_delta=st.sampled_from([-1, 0, 1]),
             )
             def set_master_port(self, pg_name: str, epoch_delta: int):
-                if self.coll.get_collective_group(pg_name) is None:
+                if self.coll.get_connection(pg_name) is None:
                     return
                 self.port_seq += 1
                 cur_ep = self.spec.coll_epoch.get(pg_name, 0)
                 ep = max(0, cur_ep + epoch_delta)
                 if ep != cur_ep:
-                    with pytest.raises(ValueError, match="Stale epoch"):
-                        self.coll.set_master_port_info(pg_name, self.port_seq, epoch=ep)
+                    with pytest.raises(ValueError, match="epoch mismatch"):
+                        self.coll.set_master_port(pg_name, self.port_seq, epoch=ep)
                 else:
-                    self.coll.set_master_port_info(pg_name, self.port_seq, epoch=ep)
+                    self.coll.set_master_port(pg_name, self.port_seq, epoch=ep)
                 self._sync_spec()
 
             @rule(
@@ -751,10 +784,10 @@ class TestSchedulerSpecModels:
             def get_master_port(self, pg_name: str, epoch_delta: int):
                 cur_ep = self.spec.coll_epoch.get(pg_name, 0)
                 ep = max(0, cur_ep + epoch_delta)
-                got = self.coll.get_master_port_info(pg_name, epoch=ep)
+                got = self.coll.get_master_port(pg_name, expected_epoch=ep)
                 expected = self.spec.coll_port_by_epoch.get(pg_name)
                 if (
-                    self.coll.get_collective_group(pg_name) is not None
+                    self.coll.get_connection(pg_name) is not None
                     and expected is not None
                     and expected[0] == ep
                     and cur_ep == ep
@@ -765,7 +798,7 @@ class TestSchedulerSpecModels:
 
             @rule(pg_name=st.sampled_from(pg_names))
             def advance_epoch(self, pg_name: str):
-                self.coll.advance_collective_group_epoch(pg_name)
+                self.coll.advance_connection_epoch(pg_name)
                 self._sync_spec()
 
             @invariant()
@@ -786,14 +819,14 @@ class TestSchedulerSpecModels:
                         assert info.group_world_size == self.slot_version[addr]
 
                 for pg_name in pg_names:
-                    ginfo = self.coll.get_collective_group(pg_name)
-                    if ginfo is not None:
-                        assert self.coll.get_collective_group_epoch(
+                    spec = self.coll.get_connection(pg_name)
+                    if spec is not None:
+                        assert self.coll.get_connection_epoch(
                             pg_name
                         ) == self.spec.coll_epoch.get(pg_name, 0)
-                        for wi in ginfo.workers:
-                            assert wi.unique_id not in self.spec.wm_dead_uids, (
-                                f"PG {pg_name} still references dead incarnation {wi.unique_id}"
+                        for peer in spec.peers:
+                            assert peer.unique_id not in self.spec.wm_dead_uids, (
+                                f"PG {pg_name} still references dead incarnation {peer.unique_id}"
                             )
 
                 master = self.wm.get_master_worker_of_group("spec_grp")
@@ -1170,8 +1203,8 @@ class TestSchedulerSpecModels:
                 t_kill = time.monotonic()
                 os.kill(victim_pid, signal.SIGKILL)
                 res = blk.wait()[0]
-                assert res[0] == "raised" and res[2] == "MCProcessGroupError", (
-                    f"FT-1 violated: expected MCProcessGroupError, got {res}"
+                assert res[0] == "raised" and res[2] == "TransportError", (
+                    f"FT-1 violated: expected TransportError, got {res}"
                 )
                 assert time.monotonic() - t_kill < 10.0
 
@@ -1542,9 +1575,9 @@ class TestSchedulerRuntimeVerification:
             os.kill(sender_pid, signal.SIGKILL)
             res = blk.wait()[0]
             assert res[0] == "raised", (
-                f"Expected MCProcessGroupError instead of silent return, got {res}"
+                f"Expected TransportError instead of silent return, got {res}"
             )
-            assert res[2] == "MCProcessGroupError"
+            assert res[2] == "TransportError"
             assert time.monotonic() - t_kill < 10.0
 
             send_g.scale_down([0], force=True)
@@ -1880,12 +1913,8 @@ class TestSchedulerRuntimeVerification:
     def test_async_work_queue_reset_replay_stateful_model(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Hypothesis RuleBasedStateMachine fuzzing real CollectiveGroup async queue reset/replay."""
+        """Hypothesis RuleBasedStateMachine fuzzing real Connection async queue reset/replay."""
         import logging
-
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 
         trial = [0]
         total_events = 0
@@ -1898,24 +1927,13 @@ class TestSchedulerRuntimeVerification:
                 monkeypatch.setenv(TRACE_PATH_ENV, self.trace_path)
                 self.spec = SchedulerSpec()
 
-                self.cg = object.__new__(CollectiveGroup)
-                self.cg._group_name = f"cg_wq_{trial[0]}"
-                self.cg._cur_worker_address = WorkerAddress("wq_w", 0)
-                self.cg._worker = None
-                self.cg._logger = logging.getLogger(self.cg._group_name)
-                self.cg._reset_lock = threading.Lock()
-                self.cg._init_lock = threading.Lock()
-                self.cg._state_lock = threading.Lock()
-                self.cg._aborted_event = threading.Event()
-                self.cg._shut_down = False
-                self.cg._resetting_count = 0
-                self.cg._initialized_epoch = None
-                self.cg._mc_group = None
-                self.cg._group_info = None
-                self.cg._ipc_sub_groups = {}
-                self.cg._diff_dev_broadcast_sub_groups = {}
-                self.cg._pending_reset_enqueues = {}
-                self.cg._reset_work_queues()
+                self.cg = Connection(
+                    spec=None,
+                    name=f"cg_wq_{trial[0]}",
+                    cur_worker_address=WorkerAddress("wq_w", 0),
+                    logger=logging.getLogger(f"cg_wq_{trial[0]}"),
+                    start_work_queues=True,
+                )
 
                 self.next_comm_id = 0
                 self.allow_succeed = threading.Event()
@@ -1926,6 +1944,21 @@ class TestSchedulerRuntimeVerification:
             def _sync(self) -> None:
                 nonlocal total_events
                 total_events += self.spec.consume_trace_file(self.trace_path)
+
+            @rule()
+            def enqueue_fast_work(self):
+                """Fast-completing work stresses wq_enqueue before wq_settle ordering."""
+                if len(self.works) >= 10 or self.is_shutdown:
+                    return
+                cid = self.next_comm_id
+                self.next_comm_id += 1
+                work = AsyncFuncWork(lambda c=cid: c)
+                self.cg._watch_work(work, "send", cid, is_async=True)
+                self.cg._enqueue_async_work(
+                    "_send_work_queues", "send", work, cid, None
+                )
+                self.works.append((cid, work))
+                self._sync()
 
             @rule()
             def enqueue_blocking_work(self):
@@ -1957,13 +1990,13 @@ class TestSchedulerRuntimeVerification:
 
                 def _op():
                     if not allow.is_set():
-                        raise MCProcessGroupError("transient transport failure")
+                        raise TransportError("transient transport failure")
                     return cid
 
                 work = AsyncFuncWork(
                     _op,
                     should_retry=True,
-                    retry_exception=MCProcessGroupError,
+                    retry_exception=TransportError,
                     retry_time=0.005,
                 )
                 self.cg._watch_work(work, "send", cid, is_async=True)
@@ -1985,8 +2018,18 @@ class TestSchedulerRuntimeVerification:
                 """Simulate external cancellation (e.g. Channel fence) before reset_on_failure."""
                 for _, work in self.works:
                     if not work.done():
-                        work._fail_done(MCProcessGroupError("external fence"))
+                        work._fail_done(TransportError("external fence"))
                         break
+                self._sync()
+
+            @rule()
+            def abort_local_and_reset(self):
+                if self.is_shutdown:
+                    return
+                self.cg.abort_local("model-injected local abort")
+                self.cg.reset_on_failure(
+                    drain_timeout=0.03, peer_dead=True, recreate_queues=True
+                )
                 self._sync()
 
             @rule()
@@ -1998,6 +2041,16 @@ class TestSchedulerRuntimeVerification:
                 )
                 self._sync()
 
+            @rule()
+            def close_connection(self):
+                if self.is_shutdown:
+                    return
+                self.is_shutdown = True
+                self.cg.close(peer_dead=True, drain_timeout=0.03)
+                # Idempotent second close must not re-emit shutdown or break invariants.
+                self.cg.close(peer_dead=True, drain_timeout=0.03)
+                self._sync()
+
             def teardown(self):
                 if not self.is_shutdown:
                     self.is_shutdown = True
@@ -2007,7 +2060,7 @@ class TestSchedulerRuntimeVerification:
                         drain_timeout=0.03, peer_dead=True, recreate_queues=False
                     )
                 self.release_blocking.set()
-                # Every enqueued work MUST settle (either ok or MCProcessGroupError), never hang.
+                # Every enqueued work MUST settle (either ok or TransportError), never hang.
                 deadline = time.monotonic() + 3.0
                 for _, work in self.works:
                     while not work.done() and time.monotonic() < deadline:
@@ -2015,9 +2068,10 @@ class TestSchedulerRuntimeVerification:
                     assert work.done(), "AsyncFuncWork was stranded after PG shutdown!"
                     try:
                         work.wait()
-                    except MCProcessGroupError:
+                    except TransportError:
                         pass
                 self._sync()
+                self.spec.assert_shutdown_quiescent()
 
         run_state_machine_as_test(
             AsyncQueueStateMachine,
@@ -2493,7 +2547,6 @@ class TestSchedulerRuntimeVerification:
         from concurrent.futures import Future as ConcurrentFuture
 
         from rlinf.scheduler.channel.channel import Channel
-        from rlinf.scheduler.collective.async_work import AsyncChannelWork
 
         trial = [0]
         total_events = 0
@@ -2900,9 +2953,9 @@ class TestSchedulerRuntimeVerification:
             res = blk.wait()
             dt = time.monotonic() - t_kill
             assert dt < 10.0, f"3-rank broadcast did not fail fast: took {dt:.2f}s"
-            assert all(
-                r[0] == "raised" and r[2] == "MCProcessGroupError" for r in res
-            ), f"Expected MCProcessGroupError on surviving ranks 0 and 1, got {res}"
+            assert all(r[0] == "raised" and r[2] == "TransportError" for r in res), (
+                f"Expected TransportError on surviving ranks 0 and 1, got {res}"
+            )
 
             bcast_g.scale_down([2], force=True)
             bcast_g.scale_up(NodePlacementStrategy([0]))
@@ -3171,7 +3224,7 @@ class TestSchedulerRuntimeVerification:
     def test_live_async_enqueue_does_not_deadlock_during_pg_init_rv(
         self, cluster: Cluster, cluster_trace_path: str, tmp_path: Path
     ):
-        """Back-to-back async sends must not deadlock on CollectiveGroup._lock during init."""
+        """Back-to-back async sends must not deadlock on Connection._lock during init."""
         start_idx = len(load_scheduler_trace(cluster_trace_path))
         marker = tmp_path / "two_async_enqueued"
         sender = ElasticProbeWorker.create_group().launch(
@@ -3436,35 +3489,24 @@ class TestSchedulerRuntimeVerification:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """pg_reset_complete must precede any concurrent pg_init_complete even with slow sub-groups."""
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
         from rlinf.scheduler.trace import emit_scheduler_trace
 
         trace_path = str(tmp_path / "reset_order_t4.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "pg_order_t4"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._group_info = None
-        cg._mc_group = None
+        cg = Connection(
+            spec=None,
+            name="pg_order_t4",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=logging.getLogger("test_reset_order_t4"),
+            start_work_queues=True,
+        )
         cg._initialized_epoch = 1
-        cg._worker = None
-        cg._logger = logging.getLogger("test_reset_order_t4")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
 
         mc_shutdown_started = threading.Event()
 
-        class _SlowMcGroup:
+        class _SlowTransport:
             def abort(self, reason: str = "") -> None:
                 del reason
 
@@ -3473,25 +3515,28 @@ class TestSchedulerRuntimeVerification:
                 mc_shutdown_started.set()
                 time.sleep(0.15)
 
-        cg._mc_group = _SlowMcGroup()
+        cg._transport = _SlowTransport()
 
         # Simulate prior OOB abort on this group.
         emit_scheduler_trace(
             "pg_oob_abort",
-            pg_name=cg._group_name,
+            pg_name=cg._name,
             worker_addr=cg._cur_worker_address.get_name(),
             reason="test",
         )
 
         def _concurrent_reinit() -> None:
-            mc_shutdown_started.wait(timeout=2.0)
-            with cg._state_lock:
-                emit_scheduler_trace(
-                    "pg_init_complete",
-                    pg_name=cg._group_name,
-                    worker_addr=cg._cur_worker_address.get_name(),
-                    epoch=2,
-                )
+            assert mc_shutdown_started.wait(timeout=2.0), (
+                "_SlowTransport.shutdown was never invoked!"
+            )
+            with cg._lock:
+                with cg._state_trace_lock:
+                    emit_scheduler_trace(
+                        "pg_init_complete",
+                        pg_name=cg._name,
+                        worker_addr=cg._cur_worker_address.get_name(),
+                        epoch=2,
+                    )
 
         reinit_thread = threading.Thread(target=_concurrent_reinit, daemon=True)
         reinit_thread.start()
@@ -3585,58 +3630,92 @@ class TestSchedulerRuntimeVerification:
         """Transient abort_local must not livelock future init; final shutdown must stay latched."""
         from unittest import mock
 
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg_latch_lifecycle"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._rank = -1
-        cg._peer_rank = -1
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_latch_lifecycle")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
-
-        w0 = mock.Mock(address=WorkerAddress("w", 0), node_ip="127.0.0.1")
-        w1 = mock.Mock(address=WorkerAddress("w", 1), node_ip="127.0.0.1")
-        cg._collective = mock.Mock()
-        cg._collective._get_worker_info_safe.side_effect = [w0, w1]
-        cg._coll_manager = mock.Mock()
+        addr0 = WorkerAddress("w", 0)
+        addr1 = WorkerAddress("w", 1)
+        spec = ConnectionSpec(
+            name="cg_latch_lifecycle",
+            master_addr="127.0.0.1",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name=addr0.get_name(),
+                    ip="127.0.0.1",
+                    address=addr0,
+                    unique_id="u0",
+                    generation=1,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name=addr1.get_name(),
+                    ip="127.0.0.1",
+                    address=addr1,
+                    unique_id="u1",
+                    generation=1,
+                ),
+            ),
+            epoch=1,
+        )
+        conn_mgr = mock.Mock()
+        conn_mgr.get_connection_epoch.return_value = 1
+        worker_mgr = mock.Mock()
+        rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
+        rendezvous._map_lock = threading.RLock()
+        rendezvous._worker = None
+        rendezvous._conn_manager = conn_mgr
+        rendezvous._worker_manager = worker_mgr
+        rendezvous._cur_worker_address = addr0
+        rendezvous._name_conn_map = {}
+        rendezvous._logger = logging.getLogger("test_latch_lifecycle")
+        cg = Connection(
+            spec=None,
+            name="cg_latch_lifecycle",
+            worker_addresses=[addr0, addr1],
+            cur_worker_address=addr0,
+            rendezvous=rendezvous,
+            logger=logging.getLogger("test_latch_lifecycle"),
+            start_work_queues=True,
+        )
 
         try:
-            # 1. Standalone abort_local() with _group_info=None fails once, consumes latch,
-            #    and lets the next _init_group() proceed instead of livelocking forever.
+            # 1. Standalone abort_local() with _spec=None fails once, consumes latch,
+            #    and lets the next _ensure_initialized() resolve spec instead of livelocking.
             cg.abort_local("stale put rejected")
-            with pytest.raises(MCProcessGroupError):
-                cg._init_group()
+            with pytest.raises(TransportError):
+                cg._ensure_initialized()
             assert not cg._aborted_event.is_set()
-            cg._init_group()
-            assert cg._group_info is not None
+
+            class _StopAfterResolve(Exception):
+                pass
+
+            with (
+                mock.patch.object(rendezvous, "resolve_spec", return_value=spec),
+                mock.patch.object(
+                    rendezvous, "prepare_rendezvous", side_effect=_StopAfterResolve()
+                ),
+            ):
+                with pytest.raises(_StopAfterResolve):
+                    cg._ensure_initialized()
+            assert cg._spec is spec
 
             # 2. Final shutdown (recreate_queues=False) sets _shut_down=True and keeps
-            #    _aborted_event latched even if _raise_if_rendezvous_should_abort runs.
+            #    _aborted_event latched even if raise_if_rendezvous_should_abort runs.
             cg.reset_on_failure(peer_dead=True, recreate_queues=False)
             assert cg._shut_down is True
             assert cg._aborted_event.is_set()
-            cg._group_info = mock.Mock(group_name=cg._group_name)
-            with pytest.raises(MCProcessGroupError):
-                cg._raise_if_rendezvous_should_abort(barrier_epoch=0)
+            with pytest.raises(TransportError):
+                rendezvous.raise_if_rendezvous_should_abort(
+                    spec,
+                    barrier_epoch=1,
+                    worker_addresses=[addr0, addr1],
+                    on_stale_reset=cg._clear_local_state,
+                    abort_event=cg._aborted_event,
+                )
             assert cg._aborted_event.is_set()
-            with pytest.raises(MCProcessGroupError, match="shut down"):
-                cg._init_group()
+            with pytest.raises(TransportError, match="shut down"):
+                cg._ensure_initialized()
         finally:
             if not cg._shut_down:
                 cg.reset_on_failure(peer_dead=True, recreate_queues=False)
@@ -3645,32 +3724,17 @@ class TestSchedulerRuntimeVerification:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """reset_on_failure(recreate_queues=False) must fail queued works even on drain_timeout."""
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
-
         trace_path = str(tmp_path / "drain_timeout_shutdown.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg_drain_timeout"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_drain_timeout")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg_drain_timeout",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=logging.getLogger("test_drain_timeout"),
+            start_work_queues=True,
+        )
 
         started = threading.Event()
         release = threading.Event()
@@ -3678,11 +3742,9 @@ class TestSchedulerRuntimeVerification:
         def _blocked():
             started.set()
             release.wait(timeout=2.0)
-            raise MCProcessGroupError("aborted")
+            raise TransportError("aborted")
 
-        w1 = AsyncFuncWork(
-            _blocked, should_retry=True, retry_exception=MCProcessGroupError
-        )
+        w1 = AsyncFuncWork(_blocked, should_retry=True, retry_exception=TransportError)
         w2 = AsyncFuncWork(lambda: "queued")
         cg._watch_work(w1, "send", 0, is_async=True)
         cg._watch_work(w2, "send", 1, is_async=True)
@@ -3693,7 +3755,7 @@ class TestSchedulerRuntimeVerification:
         cg.reset_on_failure(drain_timeout=0.05, peer_dead=True, recreate_queues=False)
         # Queued w2 must already be failed even before w1 exits.
         assert w2.done(), "Queued work w2 was silently dropped on drain_timeout"
-        with pytest.raises(MCProcessGroupError):
+        with pytest.raises(TransportError):
             w2.wait()
 
         # Releasing w1 must also settle w1 cleanly via the late-replay sink.
@@ -3702,11 +3764,12 @@ class TestSchedulerRuntimeVerification:
         while not w1.done() and time.monotonic() < deadline:
             time.sleep(0.01)
         assert w1.done(), "Late-exiting work w1 was silently dropped on shutdown"
-        with pytest.raises(MCProcessGroupError):
+        with pytest.raises(TransportError):
             w1.wait()
+        validate_scheduler_trace(load_scheduler_trace(trace_path))
 
     def test_channel_worker_fence_sender_unregisters_before_peer_dead_reset(self):
-        """fence_sender must unregister CollectiveManager before reset_on_failure(peer_dead=True)."""
+        """fence_sender must unregister ConnectionManager before reset_on_failure(peer_dead=True)."""
         from unittest import mock
 
         from rlinf.scheduler.channel.channel_worker import ChannelWorker
@@ -3717,29 +3780,30 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
-        cw._comm_lock = threading.RLock()
+        cw._comm_lock = _TrackedRLock()
 
         src_addr = WorkerAddress("prod", 0)
         peer_info = mock.Mock(address=src_addr, generation=1, unique_id="uid-1")
         call_order: list[str] = []
 
         group = mock.Mock()
-        group._group_name = "cg-ch_fence_order:0-prod:0"
+        group._name = "cg-ch_fence_order:0-prod:0"
         group._worker_addresses = [WorkerAddress("ch_fence_order", 0), src_addr]
-        group._group_info = mock.Mock(workers=[peer_info])
+        group._spec = mock.Mock(peers=[peer_info])
         group.abort_local.side_effect = lambda **_: call_order.append("abort_local")
         group.reset_on_failure.side_effect = lambda **kw: call_order.append(
             f"reset(peer_dead={kw.get('peer_dead')})"
         )
-        cw._collective = mock.Mock(_name_group_map={group._group_name: group})
+        cw._rendezvous = mock.Mock(_name_conn_map={group._name: group})
+        cw._rendezvous.snapshot_local_connections.return_value = [(group._name, group)]
 
-        coll_mgr = mock.Mock()
-        coll_mgr.unregister_collective_group_if_stale.side_effect = lambda *_: (
+        conn_mgr = mock.Mock()
+        conn_mgr.unregister_connection_if_stale.side_effect = lambda *_: (
             call_order.append("unregister_if_stale")
         )
         with mock.patch(
-            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-            return_value=coll_mgr,
+            "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+            return_value=conn_mgr,
         ):
             assert cw.fence_sender(src_addr, 2) == 2
 
@@ -3750,22 +3814,21 @@ class TestSchedulerRuntimeVerification:
         ]
 
     def test_async_coll_work_then_enforces_abort_check_and_error_wrapping(self):
-        """AsyncCollWork.then() must propagate mc_group abort checks and MCProcessGroupError."""
+        """AsyncCollWork.then() must propagate transport abort checks and TransportError."""
         from unittest import mock
 
-        from rlinf.scheduler.collective.async_work import AsyncCollWork
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
+        from rlinf.scheduler.connection.async_work import AsyncCollWork
 
         fut = torch.futures.Future()
         raw_work = mock.Mock()
         raw_work.get_future.return_value = fut
-        mc_group = mock.Mock(is_aborted=True, abort_reason="peer dead")
-        coll_work = AsyncCollWork([raw_work], mc_group=mc_group, sync_device=None)
+        transport = mock.Mock(is_aborted=True, abort_reason="peer dead")
+        coll_work = AsyncCollWork([raw_work], transport=transport, sync_device=None)
 
         called = [False]
         chained = coll_work.then(lambda: called.__setitem__(0, True))
         fut.set_result(None)
-        with pytest.raises(MCProcessGroupError, match="peer dead"):
+        with pytest.raises(TransportError, match="peer dead"):
             chained.wait()
         assert not called[0]
 
@@ -3844,32 +3907,18 @@ class TestSchedulerRuntimeVerification:
         from rlinf.scheduler.channel import StaleGenerationError
         from rlinf.scheduler.channel.channel_worker import ChannelWorker
         from rlinf.scheduler.channel.hooks import resolve_collector
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 
         trace_path = str(tmp_path / "channel_fence_inflight_recv.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg-ch-prod"
-        cg._cur_worker_address = WorkerAddress("ch", 0)
-        cg._worker_addresses = [WorkerAddress("ch", 0), WorkerAddress("prod", 0)]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_ch_fence_recv")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg-ch-prod",
+            worker_addresses=[WorkerAddress("ch", 0), WorkerAddress("prod", 0)],
+            cur_worker_address=WorkerAddress("ch", 0),
+            logger=logging.getLogger("test_ch_fence_recv"),
+            start_work_queues=True,
+        )
 
         cw = ChannelWorker.__new__(ChannelWorker)
         cw._group_name = "ch_no_steal"
@@ -3877,9 +3926,11 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
-        cw._comm_lock = threading.RLock()
+        cw._comm_lock = _TrackedRLock()
+        cw._death_handler_lock = threading.Lock()
+        cw._pending_death_peers = {}
         cw._worker_manager = None
-        cw._collective = None
+        cw._rendezvous = None
         cw._collector = resolve_collector(None)
         cw._deals = False
         cw._queue_map = {}
@@ -3897,14 +3948,14 @@ class TestSchedulerRuntimeVerification:
 
             def _recv_op():
                 if not allow_deliver.is_set():
-                    raise MCProcessGroupError("peer gen 1 died")
+                    raise TransportError("peer gen 1 died")
                 delivered.append((cid, "fresh-item"))
                 return ("fresh-item", ("k", 0))
 
             w = AsyncFuncWork(
                 _recv_op,
                 should_retry=True,
-                retry_exception=MCProcessGroupError,
+                retry_exception=TransportError,
                 retry_time=0.005,
             )
             cg._watch_work(w, "recv", cid, is_async=True)
@@ -3946,39 +3997,24 @@ class TestSchedulerRuntimeVerification:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         """Overlapping reset_on_failure(recreate=True) and final shutdown must satisfy CO-2."""
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
-
         trace_path = str(tmp_path / "concurrent_reset_shutdown_co2.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg_conc_reset"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_conc_reset")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg_conc_reset",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=logging.getLogger("test_conc_reset"),
+            start_work_queues=True,
+        )
 
         works: list[AsyncFuncWork] = []
         for cid in range(4):
             w = AsyncFuncWork(
-                lambda: (_ for _ in ()).throw(MCProcessGroupError("transient")),
+                lambda: (_ for _ in ()).throw(TransportError("transient")),
                 should_retry=True,
-                retry_exception=MCProcessGroupError,
+                retry_exception=TransportError,
                 retry_time=0.005,
             )
             cg._watch_work(w, "send", cid, is_async=True)
@@ -4005,63 +4041,78 @@ class TestSchedulerRuntimeVerification:
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
     def test_sync_and_check_abort_wraps_stream_error_and_liveness_forwards_gen(self):
-        """sync_and_check_abort wraps stream errors in MCProcessGroupError; liveness passes dead_generation."""
+        """sync_and_check_abort wraps stream errors in TransportError; liveness passes dead_generation."""
         from unittest import mock
 
-        from rlinf.scheduler.collective.multi_channel_pg import (
-            MCProcessGroupError,
-            MultiChannelProcessGroup,
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.transport.accel_plane import AccelPlane
+        from rlinf.scheduler.transport.transport import Transport
+
+        stream_spec = ConnectionSpec(
+            name="pg_stream_err",
+            master_addr="127.0.0.1",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name="w:0",
+                    ip="127.0.0.1",
+                    accelerator_type=AcceleratorType.NV_GPU,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name="w:1",
+                    ip="127.0.0.1",
+                    accelerator_type=AcceleratorType.NV_GPU,
+                ),
+            ),
+        )
+        transport = Transport(
+            rank=0,
+            num_channels=1,
+            spec=stream_spec,
+            logger=logging.getLogger("test_stream_err"),
         )
 
-        mc = MultiChannelProcessGroup.__new__(MultiChannelProcessGroup)
-        mc._group_name = "pg_stream_err"
-        mc._no_accel_ccl = False
-        mc._aborted = False
-        mc._abort_reason = None
-        mc._abort_lock = threading.Lock()
-        mc._send_accel_ccl_process_groups = []
-        mc._recv_accel_ccl_process_groups = []
-        mc._collective_accel_ccl_process_groups = []
-        mc._logger = logging.getLogger("test_stream_err")
+        with mock.patch.object(
+            AccelPlane,
+            "sync_current_stream",
+            side_effect=RuntimeError("CUDA error: device-side assert"),
+        ):
+            with pytest.raises(TransportError, match="stream synchronize failed"):
+                transport.sync_and_check_abort(torch.device("cuda:0"))
+        assert transport.is_aborted
 
-        from types import SimpleNamespace
-
-        bad_stream = mock.Mock()
-        bad_stream.synchronize.side_effect = RuntimeError(
-            "CUDA error: device-side assert"
-        )
-        fake_platform = SimpleNamespace(current_stream=lambda device=None: bad_stream)
-        with mock.patch.object(Worker, "torch_platform", fake_platform):
-            with pytest.raises(MCProcessGroupError, match="stream synchronize failed"):
-                mc.sync_and_check_abort(torch.device("cuda:0"))
-        assert mc.is_aborted
-
-        # Verify check_collective_group_liveness forwards peer generation to on_concerned_worker_death.
+        # Verify check_connection_liveness forwards peer generation to on_concerned_worker_death.
         worker = Worker.__new__(Worker)
-        worker._comm_lock = threading.RLock()
+        worker._comm_lock = _TrackedRLock()
         worker._self_dispatch_lock = threading.Lock()
         worker._self_dispatched_groups = set()
         worker._worker_address = WorkerAddress("self", 0)
         peer_addr = WorkerAddress("peer", 0)
         fake_group = mock.Mock()
         fake_group._initialized_epoch = 0
-        fake_group._mc_group.is_aborted = False
-        fake_group._group_info = mock.Mock(
-            workers=[
+        fake_group._transport.is_aborted = False
+        fake_group._spec = mock.Mock(
+            peers=[
                 mock.Mock(
                     address=worker._worker_address, unique_id="u-s", generation=1
                 ),
                 mock.Mock(address=peer_addr, unique_id="u-p", generation=3),
             ]
         )
-        worker._collective = mock.Mock(_name_group_map={"cg": fake_group})
+        worker._rendezvous = mock.Mock(_name_conn_map={"cg": fake_group})
+        worker._rendezvous.snapshot_local_connections.return_value = [
+            ("cg", fake_group)
+        ]
+        worker._rendezvous.get_local_connection.return_value = fake_group
         worker._worker_manager = mock.Mock()
         worker._worker_manager.get_worker_info.return_value = mock.Mock(
             alive=False, actor_name="peer:0", unique_id="u-p"
         )
         recorded_calls: list[dict] = []
         worker.on_concerned_worker_death = lambda **kw: recorded_calls.append(kw)
-        worker.check_collective_group_liveness("cg")
+        worker.check_connection_liveness("cg")
         assert recorded_calls == [
             {
                 "dead_worker_address": peer_addr,
@@ -4071,84 +4122,75 @@ class TestSchedulerRuntimeVerification:
         ]
 
     def test_sync_collective_ops_after_shutdown_raise_mc_error(self):
-        """Sync send/recv/send_tensor/recv_tensor/broadcast raise MCProcessGroupError after shutdown."""
-        from types import SimpleNamespace
-        from unittest import mock
-
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
-
+        """Sync send/recv/send_tensor/recv_tensor/broadcast raise TransportError after shutdown."""
         src = WorkerAddress("sender", 0)
         dst = WorkerAddress("receiver", 0)
-        with (
-            mock.patch(
-                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
-                return_value=mock.Mock(),
-            ),
-            mock.patch.object(
-                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
-            ),
-        ):
-            cg = CollectiveGroup(None, None, "pg_sync_shutdown", [src, dst], src)
+        cg = Connection(
+            spec=None,
+            name="pg_sync_shutdown",
+            worker_addresses=[src, dst],
+            cur_worker_address=src,
+            logger=logging.getLogger("test_sync_shutdown"),
+            start_work_queues=True,
+        )
 
         cg.reset_on_failure(peer_dead=True, recreate_queues=False)
 
         t = torch.zeros(2)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.send(t, async_op=False)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.recv(async_op=False)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.send_tensor(t, async_op=False)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.recv_tensor(t, async_op=False)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.broadcast(t, src_addr=src, async_op=False)
-        with pytest.raises(MCProcessGroupError, match="shut down"):
+        with pytest.raises(TransportError, match="shut down"):
             cg.send(t, async_op=True).wait()
 
     def test_sync_devices_and_check_abort_deduplicates_and_syncs_all_devices(self):
-        """_sync_devices_and_check_abort syncs each unique accelerator device once."""
+        """_sync_accel_devices syncs each unique accelerator device once."""
         from types import SimpleNamespace
-        from unittest import mock
-
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
 
         src = WorkerAddress("sender", 0)
         dst = WorkerAddress("receiver", 0)
-        with (
-            mock.patch(
-                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
-                return_value=mock.Mock(),
-            ),
-            mock.patch.object(
-                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
-            ),
-        ):
-            cg = CollectiveGroup(None, None, "pg_multi_dev", [src, dst], src)
+        cg = Connection(
+            spec=None,
+            name="pg_multi_dev",
+            worker_addresses=[src, dst],
+            cur_worker_address=src,
+            logger=logging.getLogger("test_multi_dev"),
+            start_work_queues=False,
+        )
 
         synced: list[torch.device] = []
         cg._sync_and_check_abort = lambda dev: synced.append(dev)
 
-        cg._sync_devices_and_check_abort(
-            [torch.device("cuda:0"), torch.device("cuda:0")]
+        cg._sync_accel_devices(
+            [
+                SimpleNamespace(device=torch.device("cuda:0")),
+                SimpleNamespace(device=torch.device("cuda:0")),
+            ]
         )
         assert synced == [torch.device("cuda:0")]
 
         synced.clear()
-        cg._sync_devices_and_check_abort(
+        cg._sync_accel_devices(
             [
-                torch.device("cuda:0"),
-                torch.device("cuda:1"),
-                torch.device("cuda:0"),
-                torch.device("cuda:2"),
+                SimpleNamespace(device=torch.device("cuda:0")),
+                SimpleNamespace(device=torch.device("cuda:1")),
+                SimpleNamespace(device=torch.device("cuda:0")),
+                SimpleNamespace(device=torch.device("cuda:2")),
             ]
         )
-        assert synced == [
+        assert set(synced) == {
             torch.device("cuda:0"),
             torch.device("cuda:1"),
             torch.device("cuda:2"),
-        ]
+        }
+        assert len(synced) == 3
         cg.reset_on_failure(peer_dead=True, recreate_queues=False)
 
     def test_channel_worker_put_comm_lock_closes_fence_toctou_window(
@@ -4168,9 +4210,11 @@ class TestSchedulerRuntimeVerification:
         cw._generation_fence_lock = threading.Lock()
         cw._min_valid_generation_by_sender = {}
         cw._inflight_put_recvs = {}
-        cw._comm_lock = threading.RLock()
+        cw._comm_lock = _TrackedRLock()
+        cw._death_handler_lock = threading.Lock()
+        cw._pending_death_peers = {}
         cw._worker_manager = None
-        cw._collective = None
+        cw._rendezvous = None
         cw._collector = resolve_collector(None)
         cw._deals = False
         cw._queue_map = {}
@@ -4281,27 +4325,14 @@ class TestSchedulerRuntimeVerification:
 
     def test_concurrent_reset_on_failure_clears_aborted_event_when_last_finishes(self):
         """Two concurrent reset_on_failure(recreate_queues=True) calls must not leave _aborted_event set."""
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg_conc_clear"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_conc_clear")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg_conc_clear",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=logging.getLogger("test_conc_clear"),
+            start_work_queues=True,
+        )
 
         try:
             t1 = threading.Thread(
@@ -4339,29 +4370,16 @@ class TestSchedulerRuntimeVerification:
 
         from rlinf.scheduler.channel import StaleGenerationError
         from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
 
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg-ch-uninit"
-        cg._cur_worker_address = WorkerAddress("ch", 0)
         src = WorkerAddress("prod", 0)
-        cg._worker_addresses = [WorkerAddress("ch", 0), src]
-        cg._group_info = None
-        cg._mc_group = None
-        cg._initialized_epoch = None
-        cg._worker = None
-        cg._logger = logging.getLogger("test_stale_no_poison")
-        cg._reset_lock = threading.Lock()
-        cg._init_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg-ch-uninit",
+            worker_addresses=[WorkerAddress("ch", 0), src],
+            cur_worker_address=WorkerAddress("ch", 0),
+            logger=logging.getLogger("test_stale_no_poison"),
+            start_work_queues=True,
+        )
 
         try:
             # 1. Failing a watched recv work with StaleGenerationError must NOT poison _direction_failures["recv"].
@@ -4376,19 +4394,19 @@ class TestSchedulerRuntimeVerification:
             )
 
             # 2. fence_sender() and _validate_sender_generation() must abort & reset an
-            #    uninitialized (_group_info=None) group referencing src_addr without touching CollectiveManager.
+            #    uninitialized (_spec=None) connection referencing src_addr without touching ConnectionManager.
             cw = ChannelWorker.__new__(ChannelWorker)
             cw._group_name = "ch_uninit_fence"
             cw._rank = 0
             cw._generation_fence_lock = threading.Lock()
             cw._min_valid_generation_by_sender = {src: 1}
             cw._inflight_put_recvs = {}
-            cw._comm_lock = threading.RLock()
+            cw._comm_lock = _TrackedRLock()
             cw._worker_manager = None
             calls: list[str] = []
             uninit_group = mock.Mock()
-            uninit_group._group_name = "cg-ch-prod"
-            uninit_group._group_info = None
+            uninit_group._name = "cg-ch-prod"
+            uninit_group._spec = None
             uninit_group._worker_addresses = [WorkerAddress("ch", 0), src]
             uninit_group.abort_local.side_effect = lambda **_: calls.append(
                 "abort_local"
@@ -4396,25 +4414,28 @@ class TestSchedulerRuntimeVerification:
             uninit_group.reset_on_failure.side_effect = lambda **kw: calls.append(
                 f"reset(peer_dead={kw.get('peer_dead')})"
             )
-            cw._collective = mock.Mock(_name_group_map={"cg-ch-prod": uninit_group})
-            coll_mgr = mock.Mock()
+            cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-prod": uninit_group})
+            cw._rendezvous.snapshot_local_connections.return_value = [
+                ("cg-ch-prod", uninit_group)
+            ]
+            conn_mgr = mock.Mock()
             with mock.patch(
-                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-                return_value=coll_mgr,
+                "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+                return_value=conn_mgr,
             ):
                 cw._validate_sender_generation(src, 2)
             assert calls == ["abort_local", "reset(peer_dead=True)"]
-            coll_mgr.unregister_collective_group.assert_not_called()
-            coll_mgr.unregister_collective_group_if_stale.assert_not_called()
+            conn_mgr.unregister_connection.assert_not_called()
+            conn_mgr.unregister_connection_if_stale.assert_not_called()
 
-            # 2b. When group._group_info ALREADY holds replacement gen 2 while a fenced
+            # 2b. When conn._spec ALREADY holds replacement gen 2 while a fenced
             #     gen-1 recv_work was still tracked, _validate_sender_generation must
             #     abort, advance epoch (preserving gen-2 registration), and reset locally.
             gen2_calls: list[str] = []
             gen2_peer = mock.Mock(address=src, generation=2, unique_id="uid-2")
             gen2_group = mock.Mock()
-            gen2_group._group_name = "cg-ch-prod"
-            gen2_group._group_info = mock.Mock(workers=[gen2_peer])
+            gen2_group._name = "cg-ch-prod"
+            gen2_group._spec = mock.Mock(peers=[gen2_peer])
             gen2_group._worker_addresses = [WorkerAddress("ch", 0), src]
             gen2_group.abort_local.side_effect = lambda **_: gen2_calls.append(
                 "abort_local"
@@ -4425,14 +4446,17 @@ class TestSchedulerRuntimeVerification:
             cw._min_valid_generation_by_sender = {src: 1}
             stale_recv = AsyncFuncWork(lambda: None)
             cw._inflight_put_recvs = {src: [(1, stale_recv)]}
-            cw._collective = mock.Mock(_name_group_map={"cg-ch-prod": gen2_group})
-            coll_mgr_2 = mock.Mock()
-            coll_mgr_2.advance_collective_group_epoch.side_effect = lambda _name: (
+            cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-prod": gen2_group})
+            cw._rendezvous.snapshot_local_connections.return_value = [
+                ("cg-ch-prod", gen2_group)
+            ]
+            conn_mgr_2 = mock.Mock()
+            conn_mgr_2.advance_connection_epoch.side_effect = lambda _name: (
                 gen2_calls.append("advance_epoch")
             )
             with mock.patch(
-                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-                return_value=coll_mgr_2,
+                "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+                return_value=conn_mgr_2,
             ):
                 cw._validate_sender_generation(src, 2)
             assert stale_recv.done()
@@ -4441,22 +4465,22 @@ class TestSchedulerRuntimeVerification:
                 "advance_epoch",
                 "reset(peer_dead=True)",
             ]
-            coll_mgr_2.unregister_collective_group.assert_not_called()
-            coll_mgr_2.unregister_collective_group_if_stale.assert_not_called()
+            conn_mgr_2.unregister_connection.assert_not_called()
+            conn_mgr_2.unregister_connection_if_stale.assert_not_called()
 
             # 2c. Phase A -> Phase B TOCTOU: if an exiting init thread clears
-            #     group._group_info = None after Phase A's abort_local, Phase B
+            #     conn._spec = None after Phase A's abort_local, Phase B
             #     must still execute Phase A's stronger unregister / advance_epoch.
             toctou_calls: list[str] = []
             stale_peer = mock.Mock(address=src, generation=1, unique_id="uid-1")
             toctou_group = mock.Mock()
-            toctou_group._group_name = "cg-ch-toctou"
-            toctou_group._group_info = mock.Mock(workers=[stale_peer])
+            toctou_group._name = "cg-ch-toctou"
+            toctou_group._spec = mock.Mock(peers=[stale_peer])
             toctou_group._worker_addresses = [WorkerAddress("ch", 0), src]
 
             def _clear_on_abort(**_kw):
                 toctou_calls.append("abort_local")
-                toctou_group._group_info = None
+                toctou_group._spec = None
 
             toctou_group.abort_local.side_effect = _clear_on_abort
             toctou_group.reset_on_failure.side_effect = lambda **kw: (
@@ -4464,14 +4488,17 @@ class TestSchedulerRuntimeVerification:
             )
             cw._min_valid_generation_by_sender = {src: 1}
             cw._inflight_put_recvs = {}
-            cw._collective = mock.Mock(_name_group_map={"cg-ch-toctou": toctou_group})
-            coll_mgr_3 = mock.Mock()
-            coll_mgr_3.unregister_collective_group_if_stale.side_effect = (
+            cw._rendezvous = mock.Mock(_name_conn_map={"cg-ch-toctou": toctou_group})
+            cw._rendezvous.snapshot_local_connections.return_value = [
+                ("cg-ch-toctou", toctou_group)
+            ]
+            conn_mgr_3 = mock.Mock()
+            conn_mgr_3.unregister_connection_if_stale.side_effect = (
                 lambda name, addr, uid: toctou_calls.append(f"unregister({uid})")
             )
             with mock.patch(
-                "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-                return_value=coll_mgr_3,
+                "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+                return_value=conn_mgr_3,
             ):
                 cw.fence_sender(src, 2)
             assert toctou_calls == [
@@ -4669,10 +4696,10 @@ class TestSchedulerRuntimeVerification:
         trace_path = str(tmp_path / "r8_regressions.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
-        from rlinf.scheduler.manager.coll_manager import CollectiveManager
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionOptions, ConnectionSpec
         from rlinf.scheduler.manager.command_manager import CommandManager
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
         from rlinf.scheduler.worker.worker import WorkerCMD
         from rlinf.scheduler.worker.worker_group import WorkerGroup
 
@@ -4773,70 +4800,91 @@ class TestSchedulerRuntimeVerification:
 
         asyncio.run(_check_cmd_supersede())
 
-        # 2. CollectiveManager.advance_collective_group_epoch(expected_epoch=...)
-        #    advances only when current epoch matches, and _raise_if_rendezvous_should_abort
+        # 2. ConnectionManager.advance_connection_epoch(expected_epoch=...)
+        #    advances only when current epoch matches, and raise_if_rendezvous_should_abort
         #    clears ghost barrier membership at barrier_epoch without disturbing newer epochs.
-        coll_mgr = CollectiveManager()
+        conn_mgr = ConnectionManager()
         pg_name = "cg-epoch-guard"
-        coll_mgr.join_collective_group_barrier(pg_name, 0, "w0:0")
-        assert coll_mgr.get_collective_group_barrier_count(pg_name, 0) == 1
-        assert coll_mgr.advance_collective_group_epoch(pg_name, expected_epoch=0) == 1
-        assert coll_mgr.get_collective_group_barrier_count(pg_name, 0) == 0
+        conn_mgr.join_connection_barrier(pg_name, 0, "w0:0")
+        assert conn_mgr.get_connection_barrier_count(pg_name, 0) == 1
+        assert conn_mgr.advance_connection_epoch(pg_name, expected_epoch=0) == 1
+        assert conn_mgr.get_connection_barrier_count(pg_name, 0) == 0
         # Stale expected_epoch=0 must NOT bump epoch 1 -> 2.
-        assert coll_mgr.advance_collective_group_epoch(pg_name, expected_epoch=0) == 1
-        assert coll_mgr.get_collective_group_epoch(pg_name) == 1
+        assert conn_mgr.advance_connection_epoch(pg_name, expected_epoch=0) == 1
+        assert conn_mgr.get_connection_epoch(pg_name) == 1
 
-        # 3. _raise_if_rendezvous_should_abort advances barrier_epoch on _aborted_event
-        #    and unreachable-peer exit, _reset_group_for_rendezvous_retry guards epoch
-        #    and clears abort latch, and _init_group emits pg_reset_complete under _state_trace_lock.
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = pg_name
-        cg._cur_worker_address = WorkerAddress("w0", 0)
-        cg._worker_addresses = [WorkerAddress("w0", 0), WorkerAddress("w1", 0)]
-        cg._coll_manager = coll_mgr
-        cg._mc_group = None
-        cg._rank = -1
-        cg._peer_rank = -1
-        cg._initialized_epoch = None
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._aborted_event = threading.Event()
-        cg._state_lock = threading.Lock()
-        cg._group_info = mock.Mock(group_name=pg_name)
+        # 3. raise_if_rendezvous_should_abort advances barrier_epoch on _aborted_event
+        #    and unreachable-peer exit, _reset_transport_for_rendezvous_retry guards epoch
+        #    and clears abort latch, and _ensure_initialized emits pg_reset_complete under _state_trace_lock.
+        w0_addr = WorkerAddress("w0", 0)
+        w1_addr = WorkerAddress("w1", 0)
+        worker_mgr = mock.Mock(get_worker_info=mock.Mock(return_value=None))
+        rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
+        rendezvous._map_lock = threading.RLock()
+        rendezvous._worker = None
+        rendezvous._conn_manager = conn_mgr
+        rendezvous._worker_manager = worker_mgr
+        rendezvous._cur_worker_address = w0_addr
+        rendezvous._name_conn_map = {}
+        rendezvous._logger = logging.getLogger("test_r8_regressions")
+        cg = Connection(
+            spec=None,
+            name=pg_name,
+            worker_addresses=[w0_addr, w1_addr],
+            cur_worker_address=w0_addr,
+            rendezvous=rendezvous,
+            logger=logging.getLogger("test_r8_regressions"),
+            start_work_queues=False,
+        )
+        cg_spec = ConnectionSpec(
+            name=pg_name, master_addr="127.0.0.1", peers=(), epoch=1
+        )
+        cg._spec = cg_spec
 
-        coll_mgr.join_collective_group_barrier(pg_name, 1, "w0:0")
+        conn_mgr.join_connection_barrier(pg_name, 1, "w0:0")
         cg._aborted_event.set()
-        with pytest.raises(MCProcessGroupError, match="aborted during rendezvous"):
-            cg._raise_if_rendezvous_should_abort(1)
-        assert coll_mgr.get_collective_group_epoch(pg_name) == 2
-        assert coll_mgr.get_collective_group_barrier_count(pg_name, 1) == 0
+        with pytest.raises(TransportError, match="aborted during rendezvous"):
+            rendezvous.raise_if_rendezvous_should_abort(
+                cg_spec,
+                1,
+                [w0_addr, w1_addr],
+                cg._clear_local_state,
+                abort_event=cg._aborted_event,
+            )
+        assert conn_mgr.get_connection_epoch(pg_name) == 2
+        assert conn_mgr.get_connection_barrier_count(pg_name, 1) == 0
 
         # Unreachable peer during rendezvous also advances barrier_epoch (clears ghost barrier).
-        cg._group_info = mock.Mock(group_name=pg_name, workers=[])
-        cg._collective = mock.Mock(
-            _worker_manager=mock.Mock(get_worker_info=mock.Mock(return_value=None))
-        )
-        coll_mgr.join_collective_group_barrier(pg_name, 2, "w0:0")
-        with pytest.raises(MCProcessGroupError, match="became unreachable"):
-            cg._raise_if_rendezvous_should_abort(2)
-        assert coll_mgr.get_collective_group_epoch(pg_name) == 3
-        assert coll_mgr.get_collective_group_barrier_count(pg_name, 2) == 0
+        cg._spec = cg_spec
+        conn_mgr.join_connection_barrier(pg_name, 2, "w0:0")
+        with pytest.raises(TransportError, match="became unreachable"):
+            rendezvous.raise_if_rendezvous_should_abort(
+                cg_spec,
+                2,
+                [w0_addr, w1_addr],
+                cg._clear_local_state,
+                abort_event=cg._aborted_event,
+            )
+        assert conn_mgr.get_connection_epoch(pg_name) == 3
+        assert conn_mgr.get_connection_barrier_count(pg_name, 2) == 0
 
-        # _reset_group_for_rendezvous_retry with stale barrier_epoch must NOT bump epoch 3 -> 4
+        # _reset_transport_for_rendezvous_retry with stale barrier_epoch must NOT bump epoch 3 -> 4
         # and must clear standalone _aborted_event.
-        fake_mc = mock.Mock()
-        cg._mc_group = fake_mc
-        cg._group_info = mock.Mock(group_name=pg_name)
+        fake_transport = mock.Mock()
+        cg._transport = fake_transport
+        cg._spec = cg_spec
         cg._aborted_event.set()
-        cg._reset_group_for_rendezvous_retry(fake_mc, pg_name, barrier_epoch=2)
-        assert coll_mgr.get_collective_group_epoch(pg_name) == 3
+        cg._reset_transport_for_rendezvous_retry(
+            fake_transport, pg_name, barrier_epoch=2
+        )
+        assert conn_mgr.get_connection_epoch(pg_name) == 3
         assert not cg._aborted_event.is_set()
 
-        # Standalone abort before _init_group clears latch and emits balanced pg_reset_complete (T4).
-        cg._group_info = None
+        # Standalone abort before _ensure_initialized clears latch and emits balanced pg_reset_complete (T4).
+        cg._spec = None
         cg._aborted_event.set()
-        with pytest.raises(MCProcessGroupError, match="aborted before init"):
-            cg._init_group(fail_fast_on_dead=True)
+        with pytest.raises(TransportError, match="aborted before init"):
+            cg._ensure_initialized(ConnectionOptions(retry_on_peer_death=False))
         assert not cg._aborted_event.is_set()
 
         # 4. An active in-flight call marked cancelled by scale_down(force=True)
@@ -4890,23 +4938,22 @@ class TestSchedulerRuntimeVerification:
             actor_b.step.remote.assert_not_called()
             assert wg_c._workers == [WorkerGroup.WorkerRank(actor_b, 0)]
 
-        # 5. Worker.broadcast with >=11 ranks passes numeric-sorted group_name to
-        #    _run_collective_op_with_retry so liveness checks match create_collective_group.
-        from rlinf.scheduler.collective.collective import Collective
-
+        # 5. Worker.broadcast with >=11 ranks passes numeric-sorted conn_name to
+        #    _run_connection_op_with_retry so liveness checks match connect.
         w_bcast = Worker.__new__(Worker)
         w_bcast._worker_address = WorkerAddress("rollout", 2)
         w_bcast._lock = threading.Lock()
-        w_bcast._collective = Collective.__new__(Collective)
-        captured_group_names: list[str] = []
-        w_bcast._run_collective_op_with_retry = (
+        w_bcast._rendezvous = ClusterRendezvous.__new__(ClusterRendezvous)
+        w_bcast._rendezvous._map_lock = threading.RLock()
+        captured_conn_names: list[str] = []
+        w_bcast._run_connection_op_with_retry = (
             lambda worker_addresses,
             operation,
             retry_on_peer_death=False,
-            group_name=None: (captured_group_names.append(group_name))
+            conn_name=None: (captured_conn_names.append(conn_name))
         )
         w_bcast.broadcast(object="x", groups=[("rollout", [10, 2])])
-        assert captured_group_names == ["cg-rollout:2-rollout:10"]
+        assert captured_conn_names == ["cg-rollout:2-rollout:10"]
 
         # 6. _mark_ranks_terminal_if_exhausted must NOT mark a rank terminal while
         #    its popped replay ref is actively executing (neither failed nor waiting),
@@ -4953,49 +5000,80 @@ class TestSchedulerRuntimeVerification:
         wg_bud._recover_failed_workers.assert_not_called()
         c_exhausted._mark_ranks_terminal_if_exhausted.assert_called_once_with([0])
 
-        # 8. _is_pg_ready_locked rejects uncommitted (_initialized_epoch=None) or
-        #    aborted mc_groups, and _get_ready_mc_group raises retryable MCProcessGroupError.
-        cg._mc_group = mock.Mock(is_initialized=True, is_aborted=False)
+        # 8. _is_transport_ready_locked rejects uncommitted (_initialized_epoch=None) or
+        #    aborted transports, and _get_ready_transport raises retryable TransportError.
+        cg._transport = mock.Mock(is_initialized=True, is_aborted=False)
         cg._initialized_epoch = None
         cg._aborted_event.clear()
-        assert cg._is_pg_ready_locked() is False
+        assert cg._is_transport_ready_locked() is False
         cg._initialized_epoch = 3
-        assert cg._is_pg_ready_locked() is True
-        cg._mc_group.is_aborted = True
-        assert cg._is_pg_ready_locked() is False
-        cg._mc_group = None
-        with pytest.raises(MCProcessGroupError, match="not initialized or was reset"):
-            cg._get_ready_mc_group()
-        cg._group_info = None
-        with pytest.raises(MCProcessGroupError, match="metadata was reset"):
-            cg._get_ready_group_info()
+        assert cg._is_transport_ready_locked() is True
+        cg._transport.is_aborted = True
+        assert cg._is_transport_ready_locked() is False
+        cg._transport = None
+        with pytest.raises(TransportError, match="not initialized or was reset"):
+            cg._get_ready_transport()
+        cg._spec = None
+        with pytest.raises(TransportError, match="metadata was reset"):
+            cg._get_ready_spec()
 
-        # 9. MultiChannelProcessGroup._broadcast raises retryable MCProcessGroupError
-        #    even when the underlying PG was already unregistered (KeyError in _get_process_group_name).
-        from rlinf.scheduler.collective.multi_channel_pg import MultiChannelProcessGroup
+        # 9. Transport.broadcast raises retryable TransportError even when the
+        #    underlying accel PG was already unregistered (KeyError in _get_process_group_name).
+        from datetime import timedelta
 
-        mc_destroyed = MultiChannelProcessGroup.__new__(MultiChannelProcessGroup)
-        mc_destroyed._group_name = "cg-destroyed"
-        mc_destroyed._cur_rank = 0
-        mc_destroyed._aborted = False
-        mc_destroyed._abort_reason = None
-        mc_destroyed._abort_lock = threading.Lock()
-        mc_destroyed._send_gloo_process_groups = []
-        mc_destroyed._recv_gloo_process_groups = []
-        mc_destroyed._send_accel_ccl_process_groups = []
-        mc_destroyed._recv_accel_ccl_process_groups = []
-        mc_destroyed._collective_gloo_process_groups = []
-        mc_destroyed._collective_accel_ccl_process_groups = []
-        mc_destroyed._logger = mock.Mock()
+        from rlinf.scheduler.connection.spec import PeerSpec
+        from rlinf.scheduler.hardware import AcceleratorType
+        from rlinf.scheduler.transport.accel_plane import AccelPlane
+        from rlinf.scheduler.transport.transport import Transport
+
+        destroyed_spec = ConnectionSpec(
+            name="cg-destroyed",
+            master_addr="127.0.0.1",
+            peers=(
+                PeerSpec(
+                    rank=0,
+                    name="w:0",
+                    ip="127.0.0.1",
+                    accelerator_type=AcceleratorType.NV_GPU,
+                ),
+                PeerSpec(
+                    rank=1,
+                    name="w:1",
+                    ip="127.0.0.1",
+                    accelerator_type=AcceleratorType.NV_GPU,
+                ),
+            ),
+        )
+        t_destroyed = Transport(
+            rank=0,
+            num_channels=1,
+            spec=destroyed_spec,
+            logger=mock.Mock(),
+        )
+        t_destroyed._is_initialized = True
+        accel_plane = AccelPlane(
+            rank=0,
+            world_size=2,
+            num_channels=1,
+            group_name="cg-destroyed",
+            accel_type=AcceleratorType.NV_GPU,
+            ccl_backend="nccl",
+            store=None,
+            timeout=timedelta(seconds=5),
+            logger=mock.Mock(),
+        )
+        accel_plane._initialized = True
+        accel_plane._collective_groups = [object()]
+        t_destroyed._accel_plane = accel_plane
         with (
             mock.patch(
                 "torch.distributed._get_process_group_name",
                 side_effect=KeyError("unregistered"),
             ),
-            pytest.raises(MCProcessGroupError, match="cg-destroyed"),
+            pytest.raises(TransportError, match="cg-destroyed"),
         ):
-            mc_destroyed._broadcast(
-                torch.zeros(1), src=0, group=object(), async_op=False
+            t_destroyed.broadcast(
+                torch.zeros(1), device="cuda", channel_id=0, src=0, async_op=False
             )
 
         # 10. _schedule_replay_on_recovered_ranks drops replay if rank became terminal
@@ -5057,32 +5135,1456 @@ class TestSchedulerRuntimeVerification:
         spec = SchedulerSpec()
         assert spec.consume_trace_file(trace_path) > 0
 
+    def test_detects_hardened_spec_rejections_tr1_and_http1_violations(self):
+        """Negative mutation tests for biconditional rejections, post-shutdown CO-2, TR-1, and HTTP-1."""
+        # False worker_update_rejected for live incarnation
+        with pytest.raises(SpecViolationError, match=r"\[T1\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "worker_register",
+                        "addr": "w:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                    {
+                        "event": "worker_update_rejected",
+                        "addr": "w:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                ]
+            )
+        # False cmd_register_rejected for valid generation
+        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "w:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                    {
+                        "event": "cmd_register_rejected",
+                        "addr": "w:0",
+                        "unique_id": "u2",
+                        "generation": 2,
+                    },
+                ]
+            )
+        # False cmd_rejected for live incarnation
+        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "w:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                    {
+                        "event": "cmd_rejected",
+                        "addr": "w:0",
+                        "req_id": "r1",
+                        "target_unique_id": "u1",
+                        "target_generation": 1,
+                    },
+                ]
+            )
+        # T2 supersede without draining pending command
+        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "w:0",
+                        "unique_id": "u1",
+                        "generation": 1,
+                    },
+                    {
+                        "event": "cmd_enqueued",
+                        "addr": "w:0",
+                        "req_id": "r-orphan",
+                        "target_unique_id": "u1",
+                        "target_generation": 1,
+                        "no_return": False,
+                    },
+                    {
+                        "event": "cmd_register_worker",
+                        "addr": "w:0",
+                        "unique_id": "u2",
+                        "generation": 2,
+                    },
+                ]
+            )
+        # T2/GEN-2 unregistered-slot command enqueue must be rejected by spec
+        with pytest.raises(SpecViolationError, match=r"\[T2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_enqueued",
+                        "addr": "unreg:0",
+                        "req_id": "r-unreg",
+                        "target_unique_id": "u1",
+                        "no_return": True,
+                    }
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[GEN-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "cmd_enqueued",
+                        "addr": "unreg:0",
+                        "req_id": "r-unreg-gen",
+                        "target_generation": 1,
+                        "no_return": True,
+                    }
+                ]
+            )
+        # T3 dead member UID recorded in ConnectionManager & false rejection
+        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "coll_dead_uid_recorded",
+                        "dead_addr": "w:0",
+                        "dead_unique_id": "u-dead",
+                    },
+                    {
+                        "event": "coll_group_register",
+                        "pg_name": "pg-dead",
+                        "epoch": 1,
+                        "members": [["w:0", "u-dead"]],
+                    },
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "coll_group_register_rejected",
+                        "pg_name": "pg-live",
+                        "dead_unique_id": "u-never-died",
+                    }
+                ]
+            )
+        # CH-1 close-exclusivity: ch_close while tracked ch_recovering_ranks is non-empty
+        # must fail even if the event's self-reported recovering_ranks is [].
+        with pytest.raises(SpecViolationError, match=r"\[CH-1\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "ch_recovery_start", "channel_name": "ch1", "rank": 0},
+                    {
+                        "event": "ch_close",
+                        "channel_name": "ch1",
+                        "recovering_ranks": [],
+                    },
+                    {
+                        "event": "ch_recovery_end",
+                        "channel_name": "ch1",
+                        "rank": 0,
+                        "recovered": False,
+                    },
+                ]
+            )
+        # GEN-3 fabricated ch_put_fenced (no preceding ch_sender_fenced) must fail GEN-3
+        with pytest.raises(SpecViolationError, match=r"\[GEN-3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_put_fenced",
+                        "channel_name": "dist-ch",
+                        "channel_rank": 0,
+                        "sender_addr": "s:0",
+                        "sender_generation": 1,
+                        "min_valid_generation": 2,
+                    }
+                ]
+            )
+        # GEN-3 multi-rank channel isolation: rank 0 fence must not falsely flag rank 1
+        assert (
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ch_sender_fenced",
+                        "channel_name": "dist-ch",
+                        "channel_rank": 0,
+                        "sender_addr": "s:0",
+                        "min_valid_generation": 2,
+                    },
+                    {
+                        "event": "ch_put_accepted",
+                        "channel_name": "dist-ch",
+                        "channel_rank": 1,
+                        "sender_addr": "s:0",
+                        "sender_generation": 1,
+                    },
+                ]
+            )
+            == []
+        )
+        # group_shutdown with dangling recovery / scaling must violate AR-2 / T5
+        with pytest.raises(SpecViolationError, match=r"\[AR-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "ar_recovery_start",
+                        "group_name": "g-leak",
+                        "ranks": [0],
+                    },
+                    {
+                        "event": "group_shutdown",
+                        "group_name": "g-leak",
+                        "pending_recovery_ranks": [],
+                    },
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[T5\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "scale_down_start",
+                        "group_name": "g-scale",
+                        "ranks": [1],
+                    },
+                    {
+                        "event": "group_shutdown",
+                        "group_name": "g-scale",
+                        "pending_recovery_ranks": [],
+                    },
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "coll_port_set",
+                        "pg_name": "pg-unregistered",
+                        "epoch": 0,
+                        "port": 25001,
+                    }
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[T3\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "coll_group_register",
+                        "pg_name": "pg-ok",
+                        "epoch": 1,
+                        "members": [],
+                    },
+                    {"event": "coll_port_rejected", "pg_name": "pg-ok", "epoch": 1},
+                ]
+            )
+        # CO-2 post-shutdown init/enqueue and settling un-enqueued work
+        with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "pg_shutdown_complete",
+                        "pid": 1,
+                        "worker_addr": "w:0",
+                        "pg_name": "pg-sd",
+                    },
+                    {
+                        "event": "pg_init_complete",
+                        "pid": 1,
+                        "worker_addr": "w:0",
+                        "pg_name": "pg-sd",
+                        "epoch": 2,
+                    },
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[CO-2\]"):
+            validate_scheduler_trace(
+                [
+                    {
+                        "event": "wq_settle",
+                        "pid": 1,
+                        "worker_addr": "w:0",
+                        "pg_name": "pg-u",
+                        "direction": "send",
+                        "comm_id": 99,
+                        "status": "ok",
+                    }
+                ]
+            )
+        # TR-1: Transport init after abort
+        with pytest.raises(SpecViolationError, match=r"\[TR-1\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "tr_abort", "transport_id": "t1", "group_name": "g"},
+                    {"event": "tr_init", "transport_id": "t1", "group_name": "g"},
+                ]
+            )
+        # HTTP-1: HTTPServer closed with leaked open connection or WebSocket,
+        # and assert_shutdown_quiescent(check_all_closed=True) catches leaked clients/transports.
+        with pytest.raises(SpecViolationError, match=r"\[HTTP-1\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "http_conn_open", "server_id": "s1", "conn_id": "c1"},
+                    {"event": "http_server_close", "server_id": "s1"},
+                ]
+            )
+        with pytest.raises(SpecViolationError, match=r"\[HTTP-1\]"):
+            validate_scheduler_trace(
+                [
+                    {"event": "http_ws_open", "server_id": "s2", "ws_id": "ws-1"},
+                    {"event": "http_server_close", "server_id": "s2"},
+                ]
+            )
+        q_spec = SchedulerSpec()
+        q_spec.step({"event": "tr_init", "transport_id": "tr-leak", "group_name": "g"})
+        with pytest.raises(SpecViolationError, match="transport"):
+            q_spec.assert_shutdown_quiescent(check_all_closed=True)
+        q_cli = SchedulerSpec()
+        q_cli.step({"event": "http_client_open", "client_id": "cli-leak"})
+        with pytest.raises(SpecViolationError, match="HTTPClient"):
+            q_cli.assert_shutdown_quiescent(check_all_closed=True)
+
+    def test_shm_buffer_pool_stateful_model(self):
+        """Hypothesis RuleBasedStateMachine verifying SHMBufferPool allocator conservation & copy_into."""
+        from typing import Any
+
+        from rlinf.scheduler.transport.shm import SHMBufferPool
+
+        class SHMPoolModel(RuleBasedStateMachine):
+            def __init__(self):
+                super().__init__()
+                self.pool = SHMBufferPool.create(size_bytes=8192)
+                self.attached = SHMBufferPool.attach(self.pool.name)
+                self.live: list[tuple[Any, bytes]] = []
+
+            def _check_conservation(self):
+                alloc_bytes = sum(self.pool._allocated.values())
+                free_bytes = sum(length for _, length in self.pool._free_blocks)
+                assert alloc_bytes + free_bytes == self.pool.size
+                # Free blocks must be strictly sorted and coalesced (non-adjacent).
+                for i in range(len(self.pool._free_blocks) - 1):
+                    s0, l0 = self.pool._free_blocks[i]
+                    s1, _ = self.pool._free_blocks[i + 1]
+                    assert s0 + l0 < s1
+
+            @rule(nbytes=st.sampled_from([0, 1, 7, 64, 128, 513, 1024, 2048]))
+            def alloc_and_verify(self, nbytes: int):
+                raw = bytes((i * 31 + len(self.live)) % 251 for i in range(nbytes))
+                t = (
+                    torch.frombuffer(bytearray(raw), dtype=torch.uint8)
+                    if nbytes > 0
+                    else torch.empty(0, dtype=torch.uint8)
+                )
+                try:
+                    ref = self.pool.put_tensor(t)
+                except MemoryError:
+                    self._check_conservation()
+                    return
+                dst = bytearray(nbytes)
+                self.attached.copy_into(ref, memoryview(dst))
+                assert bytes(dst) == raw
+                self.live.append((ref, raw))
+                self._check_conservation()
+
+            @rule(idx=st.integers(0, 15))
+            def verify_and_release(self, idx: int):
+                if not self.live:
+                    return
+                pos = idx % len(self.live)
+                ref, expected = self.live.pop(pos)
+                dst = bytearray(len(expected))
+                self.attached.copy_into(ref, memoryview(dst))
+                assert bytes(dst) == expected
+                self.pool.release(ref)
+                # Double-release of a non-empty block must be rejected without corrupting state.
+                if ref.nbytes > 0:
+                    with pytest.raises(KeyError):
+                        self.pool.release(ref)
+                self._check_conservation()
+
+            def teardown(self):
+                for ref, _ in self.live:
+                    self.pool.release(ref)
+                self.live.clear()
+                self._check_conservation()
+                self.attached.close()
+                self.pool.close()
+
+        run_state_machine_as_test(
+            SHMPoolModel,
+            settings=settings(
+                max_examples=20,
+                stateful_step_count=15,
+                deadline=None,
+                derandomize=True,
+                database=None,
+            ),
+        )
+
+        # Concurrent copy_into() vs close() must never leak mmap/FD with BufferError.
+        for _ in range(10):
+            p_conc = SHMBufferPool.create(size_bytes=4096)
+            a_conc = SHMBufferPool.attach(p_conc.name)
+            payload = torch.arange(1024, dtype=torch.uint8)
+            ref = p_conc.put_tensor(payload)
+            stop = threading.Event()
+            unexpected: list[BaseException] = []
+
+            def _reader(att=a_conc, r=ref, ev=stop, errs=unexpected):
+                buf = bytearray(1024)
+                mv = memoryview(buf)
+                while not ev.is_set():
+                    try:
+                        att.copy_into(r, mv)
+                    except (RuntimeError, ValueError, OSError):
+                        break
+                    except BaseException as exc:
+                        errs.append(exc)
+                        break
+
+            t_r = threading.Thread(target=_reader, daemon=True)
+            t_r.start()
+            time.sleep(0.005)
+            a_conc.close()
+            stop.set()
+            t_r.join(timeout=2.0)
+            p_conc.close()
+            assert not unexpected, f"Concurrent copy_into/close failed: {unexpected}"
+
+    def test_round1_concurrency_and_lifecycle_regressions(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Real-object concurrency regressions for all Round 1 Critical/Major findings."""
+        from concurrent.futures import Future as ConcurrentFuture
+        from datetime import timedelta
+        from unittest import mock
+
+        import torch.distributed as dist
+
+        from rlinf.scheduler.channel import Channel
+        from rlinf.scheduler.channel.channel_worker import ChannelWorker
+        from rlinf.scheduler.channel.hooks import resolve_collector
+        from rlinf.scheduler.connection.async_work import (
+            AsyncChannelCommWork,
+            AsyncChannelWork,
+        )
+        from rlinf.scheduler.connection.http import HTTPClient, HTTPServer, RPCError
+        from rlinf.scheduler.connection.rendezvous import ClusterRendezvous
+        from rlinf.scheduler.connection.spec import ConnectionSpec, PeerSpec
+        from rlinf.scheduler.manager.connection_manager import ConnectionManager
+        from rlinf.scheduler.transport.transport import Transport
+        from rlinf.scheduler.worker.worker import _TrackedRLock
+
+        trace_path = str(tmp_path / "round1_regressions.jsonl")
+        monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
+
+        # 1. CRITICAL-1: ChannelWorker.put() holding _comm_lock must not deadlock
+        #    with concurrent on_concerned_worker_death incrementing _pending_death_peers.
+        w_deadlock = Worker.__new__(Worker)
+        w_deadlock._comm_lock = _TrackedRLock()
+        w_deadlock._death_handler_lock = threading.Lock()
+        src_addr = WorkerAddress("prod", 0)
+        w_deadlock._pending_death_peers = {src_addr: 1}
+        w_deadlock._worker_address = WorkerAddress("ch", 0)
+        with w_deadlock._comm_lock:
+            res_locked = w_deadlock._run_connection_op_with_retry(
+                worker_addresses=[w_deadlock._worker_address, src_addr],
+                operation=lambda: "no-deadlock",
+            )
+        assert res_locked == "no-deadlock"
+
+        # 2. CRITICAL-2: AsyncChannelWork._settle_exception racing
+        #    AsyncChannelCommWork._store_channel_data must never AB-BA deadlock.
+        peer = ("abba_ch", 0)
+        AsyncChannelCommWork.clear_peer_failure(peer)
+        for trial_idx in range(30):
+            rpc_fut: ConcurrentFuture = ConcurrentFuture()
+
+            class _Ref:
+                def future(self):
+                    return rpc_fut
+
+            class _FakeActor:
+                class _M:
+                    def remote(self, *a, **kw):
+                        return _Ref()
+
+                get_op = _M()
+
+            req_work = AsyncChannelWork(
+                channel_name="abba_ch",
+                channel_key=f"k{trial_idx}",
+                channel_actor=_FakeActor(),
+                method="get_op",
+                ordered=True,
+            )
+            comm_work = AsyncFuncWork(lambda: ("payload", trial_idx))
+            ch_comm = AsyncChannelCommWork(
+                comm_work,
+                trial_idx,
+                None,
+                peer=peer,
+                request_work=req_work,
+            )
+            barrier = threading.Barrier(2)
+
+            def _t_fail():
+                barrier.wait()
+                rpc_fut.set_exception(RuntimeError("actor died"))
+
+            def _t_data():
+                barrier.wait()
+                comm_work(None)
+
+            t1 = threading.Thread(target=_t_fail)
+            t2 = threading.Thread(target=_t_data)
+            t1.start()
+            t2.start()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            assert not t1.is_alive() and not t2.is_alive(), "AB-BA deadlock detected!"
+            try:
+                ch_comm.wait()
+            except RuntimeError:
+                pass
+            AsyncChannelCommWork.clear_peer_failure(peer)
+
+        # 3. CRITICAL-3: Channel._abort_send_on_put_error delegates to
+        #    worker.abort_peer_connection with canonical WorkerAddress ordering.
+        w_abort = Worker.__new__(Worker)
+        w_abort._worker_address = WorkerAddress("prod", 10)
+        ch_addr = WorkerAddress("prod", 2)
+        canonical_name = ClusterRendezvous.default_name(
+            sorted([w_abort._worker_address, ch_addr])
+        )
+        assert canonical_name == "cg-prod:2-prod:10"
+        fake_conn = mock.Mock()
+        rv_abort = ClusterRendezvous.__new__(ClusterRendezvous)
+        rv_abort._map_lock = threading.RLock()
+        rv_abort._name_conn_map = {canonical_name: fake_conn}
+        w_abort._rendezvous = rv_abort
+
+        ch_obj = object.__new__(Channel)
+        ch_obj._channel_name = "prod"
+        ch_obj._current_worker = w_abort
+        send_w = AsyncFuncWork(lambda: None)
+        put_w = AsyncFuncWork(lambda: (_ for _ in ()).throw(RuntimeError("fenced")))
+        ch_obj._abort_send_on_put_error(put_w, [send_w], target_rank=2)
+        put_w(None)
+        assert send_w.done()
+        fake_conn.abort_local.assert_called_once()
+
+        # 4. CRITICAL-4: Connection.close() racing reset_on_failure(recreate=True)
+        #    serializes under _reset_lock and satisfies CO-2.
+        cg_race = Connection(
+            spec=None,
+            name="cg_close_race",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=logging.getLogger("test_close_race"),
+            start_work_queues=True,
+        )
+        race_works = []
+        for cid in range(4):
+            w = AsyncFuncWork(
+                lambda: (_ for _ in ()).throw(TransportError("transient")),
+                should_retry=True,
+                retry_exception=TransportError,
+                retry_time=0.005,
+            )
+            cg_race._watch_work(w, "send", cid, is_async=True)
+            cg_race._enqueue_async_work("_send_work_queues", "send", w, cid, None)
+            race_works.append(w)
+        tr = threading.Thread(
+            target=cg_race.reset_on_failure,
+            kwargs={"drain_timeout": 0.2, "peer_dead": True, "recreate_queues": True},
+        )
+        tc = threading.Thread(
+            target=cg_race.close, kwargs={"peer_dead": True, "drain_timeout": 0.2}
+        )
+        tr.start()
+        tc.start()
+        tr.join(timeout=5.0)
+        tc.join(timeout=5.0)
+        assert cg_race._closed is True and cg_race._shut_down is True
+        assert all(w.done() for w in race_works)
+
+        # 5. CRITICAL-5: Broadcast sub-connections use dedicated non-aliasing names
+        #    with start_work_queues=False instead of aliasing user P2P connections.
+        a0, a1, a2 = (
+            WorkerAddress("bc", 0),
+            WorkerAddress("bc", 1),
+            WorkerAddress("bc", 2),
+        )
+        created_sub_calls: list[tuple[list[WorkerAddress], str | None, bool]] = []
+
+        def _fake_factory(addrs, *, name=None, start_work_queues=True):
+            created_sub_calls.append((list(addrs), name, start_work_queues))
+            return Connection(
+                spec=None,
+                name=name or "sub",
+                worker_addresses=addrs,
+                cur_worker_address=a0,
+                start_work_queues=start_work_queues,
+            )
+
+        bc_conn = Connection(
+            spec=ConnectionSpec(
+                name="cg-bc:0-bc:1-bc:2",
+                master_addr="127.0.0.1",
+                peers=(
+                    PeerSpec(rank=0, name="bc:0", ip="127.0.0.1", address=a0),
+                    PeerSpec(rank=1, name="bc:1", ip="127.0.0.1", address=a1),
+                    PeerSpec(rank=2, name="bc:2", ip="127.0.0.1", address=a2),
+                ),
+            ),
+            name="cg-bc:0-bc:1-bc:2",
+            worker_addresses=[a0, a1, a2],
+            cur_worker_address=a0,
+            sub_connection_factory=_fake_factory,
+            start_work_queues=False,
+        )
+        sub = bc_conn._get_or_create_sub_connection(0, 1)
+        assert created_sub_calls == [
+            ([a0, a1], "bcast-sub-cg-bc:0-bc:1-bc:2-0-1", False)
+        ]
+        assert sub.name != ClusterRendezvous.default_name([a0, a1])
+        bc_conn.close()
+
+        # 6. MAJOR-1: _ensure_initialized advances ConnectionManager epoch when
+        #    retiring a committed aborted transport (prevents T4 same-epoch rebuild).
+        cm_ep = ConnectionManager()
+        rv_ep = ClusterRendezvous.__new__(ClusterRendezvous)
+        rv_ep._worker = None
+        rv_ep._conn_manager = cm_ep
+        rv_ep._worker_manager = mock.Mock()
+        rv_ep._cur_worker_address = a0
+        rv_ep._map_lock = threading.RLock()
+        rv_ep._name_conn_map = {}
+        rv_ep._logger = logging.getLogger("test_ep_adv")
+        spec_ep = ConnectionSpec(
+            name="cg-ep-adv",
+            master_addr="127.0.0.1",
+            peers=(
+                PeerSpec(rank=0, name="bc:0", ip="127.0.0.1", address=a0),
+                PeerSpec(rank=1, name="bc:1", ip="127.0.0.1", address=a1),
+            ),
+            epoch=0,
+        )
+        cg_ep = Connection(
+            spec=spec_ep,
+            name="cg-ep-adv",
+            worker_addresses=[a0, a1],
+            cur_worker_address=a0,
+            rendezvous=rv_ep,
+            start_work_queues=False,
+        )
+        cg_ep._initialized_epoch = 0
+        cg_ep.abort_local("local transient fault")
+        with mock.patch.object(
+            rv_ep, "resolve_spec", side_effect=RuntimeError("stop-after-retire")
+        ):
+            with pytest.raises(RuntimeError, match="stop-after-retire"):
+                cg_ep._ensure_initialized()
+        assert cm_ep.get_connection_epoch("cg-ep-adv") == 1
+        cg_ep.close()
+
+        # 7. MAJOR-2 & Round 2 FV-M3: check_connection_liveness uses real Connection +
+        #    ConnectionManager, executes epoch-fenced Phase A abort_local() before
+        #    _comm_lock, and skips aborting a concurrently rebuilt higher-epoch connection.
+        b0 = WorkerAddress("b", 0)
+        cm_live = ConnectionManager()
+        spec_live = cm_live.register_connection(
+            ConnectionSpec(
+                name="cg-live-real",
+                peers=(
+                    PeerSpec(
+                        rank=0, name="a:0", ip="127.0.0.1", address=a0, unique_id="u-a0"
+                    ),
+                    PeerSpec(
+                        rank=1, name="b:0", ip="127.0.0.1", address=b0, unique_id="u-b0"
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert spec_live is not None
+        rv_live = ClusterRendezvous.__new__(ClusterRendezvous)
+        rv_live._map_lock = threading.RLock()
+        rv_live._worker = None
+        rv_live._conn_manager = cm_live
+        rv_live._cur_worker_address = a0
+        rv_live._logger = logging.getLogger("test_live_rv")
+        conn_live = Connection(
+            spec=spec_live,
+            rank=0,
+            name="cg-live-real",
+            rendezvous=rv_live,
+            worker_addresses=[a0, b0],
+            cur_worker_address=a0,
+            start_work_queues=True,
+        )
+        conn_live._initialized_epoch = spec_live.epoch
+        rv_live._name_conn_map = {"cg-live-real": conn_live}
+
+        # Stale expected_epoch must be a no-op (no pg_oob_abort emitted, not aborted).
+        assert (
+            conn_live.abort_local("stale-epoch", expected_epoch=spec_live.epoch + 99)
+            is False
+        )
+        assert not conn_live._aborted_event.is_set()
+
+        # Advance epoch in ConnectionManager so liveness check must abort_local before _comm_lock.
+        cm_live.advance_connection_epoch("cg-live-real")
+        w_live = Worker.__new__(Worker)
+        w_live._comm_lock = _TrackedRLock()
+        w_live._self_dispatch_lock = threading.Lock()
+        w_live._self_dispatched_groups = set()
+        w_live._worker_address = a0
+        w_live._rendezvous = rv_live
+        w_live._worker_manager = mock.Mock()
+        w_live._worker_manager.get_worker_info.return_value = mock.Mock(
+            alive=True, actor_name="", unique_id="u-b0"
+        )
+        with w_live._comm_lock:
+            t_live = threading.Thread(
+                target=w_live.check_connection_liveness, args=("cg-live-real",)
+            )
+            t_live.start()
+            assert conn_live._aborted_event.wait(timeout=2.0), (
+                "check_connection_liveness blocked on _comm_lock before Phase A abort!"
+            )
+        t_live.join(timeout=3.0)
+        assert not t_live.is_alive()
+        assert conn_live._initialized_epoch is None
+        conn_live.close(peer_dead=True)
+
+        # 8. MAJOR-3 & Round 2 TR-1: Transport.init() rejects pre-init abort, concurrent
+        #    mid-init abort (via abort-aware store polling), and double-init.
+        tr_ab = Transport(rank=0, num_channels=1, spec=spec_ep)
+        tr_ab.abort("pre-init abort")
+        with pytest.raises(TransportError, match="aborted"):
+            tr_ab.init(
+                store=dist.HashStore(),
+                timeout=timedelta(seconds=5),
+                handshake_timeout=timedelta(seconds=2),
+            )
+        assert tr_ab.is_initialized is False
+        tr_ab.shutdown(peer_dead=True)
+
+        tr_mid = Transport(rank=0, num_channels=1, spec=spec_ep)
+        mid_errs: list[BaseException] = []
+
+        def _init_mid():
+            try:
+                tr_mid.init(
+                    store=dist.HashStore(),
+                    timeout=timedelta(seconds=10),
+                    handshake_timeout=timedelta(seconds=10),
+                )
+            except BaseException as exc:
+                mid_errs.append(exc)
+
+        t_mid = threading.Thread(target=_init_mid, daemon=True)
+        t_mid.start()
+        time.sleep(0.08)
+        tr_mid.abort("mid-init abort")
+        t_mid.join(timeout=3.0)
+        assert not t_mid.is_alive(), "Transport.init hung past mid-init abort!"
+        assert len(mid_errs) == 1
+        assert tr_mid.is_initialized is False
+        tr_mid.shutdown(peer_dead=True)
+
+        # Double-init rejection on a live 1-rank Transport
+        spec_1r = ConnectionSpec(
+            name="cg-1r-tr",
+            peers=(PeerSpec(rank=0, name="a:0", ip="127.0.0.1", address=a0),),
+            master_addr="127.0.0.1",
+        )
+        tr_once = Transport(rank=0, num_channels=1, spec=spec_1r)
+        tr_once.init(
+            store=dist.HashStore(),
+            timeout=timedelta(seconds=5),
+            handshake_timeout=timedelta(seconds=2),
+        )
+        with pytest.raises(TransportError, match="already been initialized"):
+            tr_once.init(
+                store=dist.HashStore(),
+                timeout=timedelta(seconds=5),
+                handshake_timeout=timedelta(seconds=2),
+            )
+        tr_once.shutdown()
+
+        # 8b. Round 2 R2-C2: Detached-queue per-slot FIFO gate (CO-1) + lock-free
+        #     Future settlement in _late_replay_handler.
+        cg_fifo = Connection(
+            spec=None,
+            name="cg-detached-fifo",
+            cur_worker_address=a0,
+            start_work_queues=True,
+        )
+        exec_order: list[int] = []
+        w0_started = threading.Event()
+        w0_release = threading.Event()
+        w0_replayed = threading.Event()
+        w0_attempts = {"n": 0}
+
+        def _op0():
+            w0_attempts["n"] += 1
+            if w0_attempts["n"] == 1:
+                w0_started.set()
+                w0_release.wait(timeout=3.0)
+                raise TransportError("transient-0")
+            exec_order.append(0)
+            w0_replayed.set()
+            return 0
+
+        work0 = AsyncFuncWork(
+            _op0, should_retry=True, retry_exception=TransportError, retry_time=0.005
+        )
+        cg_fifo._watch_work(work0, "send", 0, is_async=True)
+        cg_fifo._enqueue_async_work("_send_work_queues", "send", work0, 0, None)
+        assert w0_started.wait(timeout=2.0)
+
+        # Reset times out while work0 is still running on old queue -> fails work0
+        # immediately so replacement queues and sync callers proceed without wedging.
+        cg_fifo.reset_on_failure(
+            drain_timeout=0.02, peer_dead=True, recreate_queues=True
+        )
+        with pytest.raises(TransportError, match="timed out"):
+            work0.wait()
+
+        # Enqueue work1 AFTER reset while old wedged thread is still blocked.
+        work1_gate = threading.Event()
+        work1_started = threading.Event()
+        work1 = AsyncFuncWork(
+            lambda: (
+                work1_started.set(),
+                work1_gate.wait(timeout=3.0),
+                exec_order.append(1),
+                1,
+            )[3]
+        )
+        cg_fifo._watch_work(work1, "send", 1, is_async=True)
+        cg_fifo._enqueue_async_work("_send_work_queues", "send", work1, 1, None)
+        assert work1_started.wait(timeout=2.0)
+
+        # Sync caller must wait behind work1 on the replacement queue.
+        sync_ready = threading.Event()
+
+        def _sync_waiter():
+            cg_fifo._wait_for_sync_queue_idle("_send_work_queues", "send", 2)
+            exec_order.append(2)
+            sync_ready.set()
+
+        t_sync = threading.Thread(target=_sync_waiter, daemon=True)
+        t_sync.start()
+        time.sleep(0.05)
+        assert not sync_ready.is_set(), "Sync caller overtook active work1"
+
+        work1_gate.set()
+        assert work1.wait() == 1
+        assert sync_ready.wait(timeout=3.0)
+        assert exec_order == [1, 2], f"FIFO violated on replacement queue: {exec_order}"
+        w0_release.set()
+        cg_fifo.close(peer_dead=True)
+
+        # 8c. Round 2/3 FV-M1 & R3-ST-M2: ConnectionManager rejects dead-UID registration
+        #     after BOTH unregister_connections_for_dead_worker AND direct
+        #     unregister_connection_if_stale, without disrupting a live replacement spec/epoch/port!
+        cm_dead = ConnectionManager()
+        cm_dead.unregister_connections_for_dead_worker(b0, dead_unique_id="u-gone")
+        rejected = cm_dead.register_connection(
+            ConnectionSpec(
+                name="cg-dead-toctou",
+                peers=(
+                    PeerSpec(
+                        rank=0, name="a:0", ip="127.0.0.1", address=a0, unique_id="u-a"
+                    ),
+                    PeerSpec(
+                        rank=1,
+                        name="b:0",
+                        ip="127.0.0.1",
+                        address=b0,
+                        unique_id="u-gone",
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert rejected is None
+        assert cm_dead.get_connection("cg-dead-toctou") is None
+
+        # Direct unregister_connection_if_stale records dead UID and emits coll_dead_uid_recorded;
+        # a subsequent fresh replacement spec+port is NOT disrupted by a delayed stale register!
+        live_spec = cm_dead.register_connection(
+            ConnectionSpec(
+                name="cg-live-keep",
+                peers=(
+                    PeerSpec(
+                        rank=0, name="a:0", ip="127.0.0.1", address=a0, unique_id="u-a"
+                    ),
+                    PeerSpec(
+                        rank=1,
+                        name="b:0",
+                        ip="127.0.0.1",
+                        address=b0,
+                        unique_id="u-b-old",
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert live_spec is not None
+        assert (
+            cm_dead.unregister_connection_if_stale("cg-live-keep", b0, "u-b-old")
+            is True
+        )
+        fresh_spec = cm_dead.register_connection(
+            ConnectionSpec(
+                name="cg-live-keep",
+                peers=(
+                    PeerSpec(
+                        rank=0, name="a:0", ip="127.0.0.1", address=a0, unique_id="u-a"
+                    ),
+                    PeerSpec(
+                        rank=1,
+                        name="b:0",
+                        ip="127.0.0.1",
+                        address=b0,
+                        unique_id="u-b-new",
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert fresh_spec is not None
+        fresh_epoch = fresh_spec.epoch
+        cm_dead.set_master_port("cg-live-keep", 32123, epoch=fresh_epoch)
+        stale_again = cm_dead.register_connection(
+            ConnectionSpec(
+                name="cg-live-keep",
+                peers=(
+                    PeerSpec(
+                        rank=0, name="a:0", ip="127.0.0.1", address=a0, unique_id="u-a"
+                    ),
+                    PeerSpec(
+                        rank=1,
+                        name="b:0",
+                        ip="127.0.0.1",
+                        address=b0,
+                        unique_id="u-b-old",
+                    ),
+                ),
+                master_addr="127.0.0.1",
+            )
+        )
+        assert stale_again is None
+        assert cm_dead.get_connection_epoch("cg-live-keep") == fresh_epoch
+        assert (
+            cm_dead.get_master_port("cg-live-keep", expected_epoch=fresh_epoch) == 32123
+        )
+        # Same-configuration re-registration with master_port=None must preserve the live port (R4-FV-M4).
+        same_again = cm_dead.register_connection(
+            ConnectionSpec(
+                name="cg-live-keep",
+                peers=fresh_spec.peers,
+                master_addr="127.0.0.1",
+            )
+        )
+        assert same_again is not None and same_again.epoch == fresh_epoch
+        assert (
+            cm_dead.get_master_port("cg-live-keep", expected_epoch=fresh_epoch) == 32123
+        )
+
+        # 9. MAJOR-4: ChannelWorker.put() propagates TransportError instead of
+        #    returning None (silent item drop).
+        cw_err = ChannelWorker.__new__(ChannelWorker)
+        cw_err._group_name = "ch_err"
+        cw_err._rank = 0
+        cw_err._generation_fence_lock = threading.Lock()
+        cw_err._min_valid_generation_by_sender = {}
+        cw_err._inflight_put_recvs = {}
+        cw_err._comm_lock = _TrackedRLock()
+        cw_err._death_handler_lock = threading.Lock()
+        cw_err._pending_death_peers = {}
+        cw_err._worker_manager = None
+        cw_err._rendezvous = None
+        cw_err._collector = resolve_collector(None)
+        cw_err._deals = False
+        cw_err._queue_map = {}
+        cw_err._consumer_queues = {}
+        cw_err._logger = logging.getLogger("test_ch_err")
+        cw_err._stacklevel = 2
+        fail_work = AsyncFuncWork(
+            lambda: (_ for _ in ()).throw(TransportError("link dropped"))
+        )
+        fail_work(None)
+        cw_err.recv = lambda *_a, **_kw: fail_work
+        with pytest.raises(TransportError, match="link dropped"):
+            asyncio.run(cw_err.put(src_addr, nowait=False, src_generation=1))
+
+        # 10. MAJOR-5 & HTTP-1: HTTPServer/HTTPClient lifecycle, transient-error
+        #     auto negotiation (does NOT latch http-json), and clean connection
+        #     conservation across close().
+        async def _check_http_lifecycle() -> None:
+            # Unreachable port in auto mode must raise TransportError without latching http-json.
+            bad_client = HTTPClient(
+                "http://127.0.0.1:1", transport="auto", timeout_s=1.0
+            )
+            try:
+                with pytest.raises(TransportError):
+                    await bad_client.post("/echo", {"x": 1})
+                assert bad_client.transport is None
+            finally:
+                await bad_client.close()
+
+            srv = HTTPServer(host="127.0.0.1", port=0)
+            srv.post("/echo", lambda p: asyncio.sleep(0, result=p))
+
+            async def _custom_ws_echo(stream) -> None:
+                while True:
+                    try:
+                        msg = await stream.recv()
+                    except EOFError:
+                        break
+                    await stream.send(msg)
+
+            srv.websocket("/custom_ws", _custom_ws_echo)
+
+            async def _not_found(_p):
+                raise RPCError(404, "missing-item")
+
+            srv.post("/missing", _not_found)
+
+            slow_entered = asyncio.Event()
+            slow_release = asyncio.Event()
+
+            async def _slow(_p):
+                slow_entered.set()
+                await slow_release.wait()
+                return {"done": True}
+
+            srv.post("/slow", _slow)
+            url = await srv.start()
+            try:
+                # Transport-agnostic RPCError across all 4 transports (R2-M6).
+                for mode in ("connection", "ws-stream", "http-frame", "http-json"):
+                    cli = HTTPClient(url, transport=mode)
+                    try:
+                        assert await cli.post("/echo", {"v": 42}) == {"v": 42}
+                        with pytest.raises(RPCError) as exc_info:
+                            await cli.post("/missing", {})
+                        assert exc_info.value.status == 404
+                        assert "missing-item" in exc_info.value.message
+                    finally:
+                        await cli.close()
+
+                # HTTPClient.close() wakes in-flight conn.recv() promptly (R2-M4).
+                cli_stall = HTTPClient(url, transport="connection", timeout_s=30.0)
+                assert await cli_stall.post("/echo", {"ok": 1}) == {"ok": 1}
+                slow_task = asyncio.create_task(cli_stall.post("/slow", {}))
+                await asyncio.wait_for(slow_entered.wait(), timeout=2.0)
+                t0 = time.monotonic()
+                await asyncio.wait_for(cli_stall.close(), timeout=3.0)
+                assert time.monotonic() - t0 < 3.0
+                slow_release.set()
+                with pytest.raises(Exception):
+                    await slow_task
+                # Round 3/5 FV-M3 & R5-M2: Closing HTTPServer while BOTH a ws-stream client
+                # AND a custom websocket() stream are active closes promptly (HTTP-1).
+                cli_ws_active = HTTPClient(url, transport="ws-stream")
+                assert await cli_ws_active.post("/echo", {"ws": 1}) == {"ws": 1}
+                custom_ws = await cli_ws_active.websocket("/custom_ws")
+                await custom_ws.send({"ping": 1})
+                assert await custom_ws.recv() == {"ping": 1}
+                await asyncio.wait_for(srv.close(), timeout=3.0)
+                await custom_ws.close()
+                await cli_ws_active.close()
+            finally:
+                await srv.close()
+            assert len(srv._connections) == 0
+            assert len(srv._connection_tasks) == 0
+            assert len(srv._ws_connections) == 0
+
+            # Round 5 R5-M1: close_sync() on the owning running loop with active ws-stream
+            # must preserve _ws_connections and finish promptly via deduplicated _close_task.
+            srv_same_loop = HTTPServer(host="127.0.0.1", port=0)
+            srv_same_loop.post("/echo", lambda p: asyncio.sleep(0, result=p))
+            url_sl = await srv_same_loop.start()
+            cli_sl = HTTPClient(url_sl, transport="ws-stream")
+            assert await cli_sl.post("/echo", {"ok": 2}) == {"ok": 2}
+            srv_same_loop.close_sync()
+            await asyncio.wait_for(srv_same_loop.close(), timeout=3.0)
+            await cli_sl.close()
+            assert srv_same_loop._closed is True
+            assert len(srv_same_loop._ws_connections) == 0
+
+            # Round 6 R6-M1: Cancelling one caller awaiting HTTPServer.close() or
+            # HTTPClient.close() must NOT cancel or poison the underlying teardown task.
+            close_entered = asyncio.Event()
+            close_release = asyncio.Event()
+            on_close_count = [0]
+
+            async def _gated_on_close() -> None:
+                on_close_count[0] += 1
+                close_entered.set()
+                await close_release.wait()
+
+            srv_shield = HTTPServer(host="127.0.0.1", port=0)
+            srv_shield._set_lifecycle_hooks(on_close=_gated_on_close)
+            srv_shield.post("/echo", lambda p: asyncio.sleep(0, result=p))
+            url_shield = await srv_shield.start()
+            shield_port = srv_shield.port
+            assert shield_port is not None
+            cli_shield = HTTPClient(url_shield, transport="http-frame")
+            assert await cli_shield.post("/echo", {"ok": 3}) == {"ok": 3}
+
+            close_caller = asyncio.create_task(srv_shield.close())
+            await asyncio.wait_for(close_entered.wait(), timeout=2.0)
+            close_caller.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_caller
+            assert srv_shield._close_task is not None
+            assert not srv_shield._close_task.cancelled()
+            close_release.set()
+            await asyncio.wait_for(srv_shield.close(), timeout=3.0)
+            assert on_close_count[0] == 1
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                assert probe.connect_ex(("127.0.0.1", shield_port)) != 0
+
+            # Cancel one caller awaiting HTTPClient.close() while teardown is in flight.
+            cli_close_caller = asyncio.create_task(cli_shield.close())
+            cli_close_caller.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await cli_close_caller
+            await asyncio.wait_for(cli_shield.close(), timeout=3.0)
+            assert cli_shield._session is None
+
+            # Round 6 R6-M2: HTTPServer.start() racing with close() must raise
+            # RuntimeError and leave no listening socket behind.
+            start_entered = asyncio.Event()
+            start_release = asyncio.Event()
+            race_port_box: list[int] = []
+            race_on_close_count = [0]
+
+            async def _gated_on_start(bound_url: str) -> None:
+                race_port_box.append(int(bound_url.rsplit(":", 1)[1]))
+                start_entered.set()
+                await start_release.wait()
+
+            srv_race = HTTPServer(host="127.0.0.1", port=0)
+            srv_race._set_lifecycle_hooks(
+                on_start=_gated_on_start,
+                on_close=lambda: race_on_close_count.__setitem__(
+                    0, race_on_close_count[0] + 1
+                ),
+            )
+            start_task = asyncio.create_task(srv_race.start())
+            await asyncio.wait_for(start_entered.wait(), timeout=2.0)
+            await asyncio.wait_for(srv_race.close(), timeout=3.0)
+            start_release.set()
+            with pytest.raises(RuntimeError, match="closed during start"):
+                await start_task
+            assert len(race_port_box) == 1
+            assert race_on_close_count[0] == 1
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                assert probe.connect_ex(("127.0.0.1", race_port_box[0])) != 0
+
+        asyncio.run(_check_http_lifecycle())
+
+        # Cross-loop close_sync() on HTTPServer and HTTPClient running on background loop (R2-M5),
+        # AND close_sync() from a DIFFERENT active event loop after owner_loop stopped (R3-ST-M3).
+        bg_loop = asyncio.new_event_loop()
+        bg_ready = threading.Event()
+
+        def _run_bg():
+            asyncio.set_event_loop(bg_loop)
+            bg_ready.set()
+            bg_loop.run_forever()
+
+        bg_thread = threading.Thread(target=_run_bg, daemon=True)
+        bg_thread.start()
+        bg_ready.wait()
+        try:
+            srv_bg = HTTPServer(host="127.0.0.1", port=0)
+            srv_bg.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            bg_url = asyncio.run_coroutine_threadsafe(srv_bg.start(), bg_loop).result(
+                timeout=5.0
+            )
+            cli_bg = HTTPClient(bg_url, transport="connection")
+            assert asyncio.run_coroutine_threadsafe(
+                cli_bg.post("/ping", {"ok": True}), bg_loop
+            ).result(timeout=5.0) == {"ok": True}
+            cli_bg.sync().close()
+            srv_bg.close_sync()
+            assert srv_bg._closed is True
+            assert len(srv_bg._connections) == 0
+        finally:
+            bg_loop.call_soon_threadsafe(bg_loop.stop)
+            bg_thread.join(timeout=3.0)
+            bg_loop.close()
+
+        # Round 6 R6-M3 & R6-M4: close_sync() on a stopped-but-open loop must run full
+        # async teardown on that loop so sockets, ClientSession, and on_close finish cleanly.
+        loop_open = asyncio.new_event_loop()
+        open_on_close_count = [0]
+        try:
+            srv_open = HTTPServer(host="127.0.0.1", port=0)
+            srv_open._set_lifecycle_hooks(
+                on_close=lambda: open_on_close_count.__setitem__(
+                    0, open_on_close_count[0] + 1
+                )
+            )
+            srv_open.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            url_open = loop_open.run_until_complete(srv_open.start())
+            open_port = srv_open.port
+            assert open_port is not None
+            cli_open = HTTPClient(url_open, transport="http-frame")
+            assert loop_open.run_until_complete(
+                cli_open.post("/ping", {"open": 1})
+            ) == {"open": 1}
+            assert cli_open._session is not None and not cli_open._session.closed
+            cli_open.sync().close()
+            srv_open.close_sync()
+            assert cli_open._session is None
+            assert srv_open._site is None and srv_open._runner is None
+            assert open_on_close_count[0] == 1
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                assert probe.connect_ex(("127.0.0.1", open_port)) != 0
+        finally:
+            loop_open.close()
+
+        # Stopped owner_loop closed from another active loop must not raise cross-loop RuntimeError,
+        # must close listening sockets and invoke sync on_close (R6-M3),
+        # AND must flush http_conn_close / http_ws_close before http_server_close (R4-FV-M1).
+        for stopped_mode in ("connection", "ws-stream", "http-json"):
+            loop_a = asyncio.new_event_loop()
+            closed_on_close_count = [0]
+            srv_stopped = HTTPServer(host="127.0.0.1", port=0)
+            srv_stopped._set_lifecycle_hooks(
+                on_close=lambda: closed_on_close_count.__setitem__(
+                    0, closed_on_close_count[0] + 1
+                )
+            )
+            srv_stopped.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            url_stopped = loop_a.run_until_complete(srv_stopped.start())
+            stopped_port = srv_stopped.port
+            assert stopped_port is not None
+            cli_stopped = HTTPClient(url_stopped, transport=stopped_mode)
+            assert loop_a.run_until_complete(cli_stopped.post("/ping", {"a": 1})) == {
+                "a": 1
+            }
+            loop_a.close()
+
+            async def _close_from_loop_b(c=cli_stopped, s=srv_stopped) -> None:
+                c.sync().close()
+                s.close_sync()
+
+            asyncio.run(_close_from_loop_b())
+            assert srv_stopped._closed is True
+            assert srv_stopped._site is None and srv_stopped._runner is None
+            assert cli_stopped._session is None
+            assert closed_on_close_count[0] == 1
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                assert probe.connect_ex(("127.0.0.1", stopped_port)) != 0
+
+        # Round 7 R7-M1: Same-loop close_sync() followed by immediate asyncio.run() exit
+        # cancels _close_task mid-flight; finally safety net must still close listening
+        # sockets, 2-rank Connection transports (TR-1), ClientSession, and flush HTTP-1
+        # conn/ws close traces strictly before http_server_close.
+        for cancel_mode in ("connection", "ws-stream"):
+            port_box: list[int] = []
+            session_box: list = []
+            conn_box: list = []
+            cli_box: list[HTTPClient] = []
+            srv_box: list[HTTPServer] = []
+
+            async def _close_sync_and_exit_immediately(mode: str = cancel_mode) -> None:
+                s = HTTPServer(host="127.0.0.1", port=0)
+                s.post("/ping", lambda p: asyncio.sleep(0, result=p))
+                u = await s.start()
+                port_box.append(s.port)
+                c = HTTPClient(u, transport=mode)
+                assert await c.post("/ping", {"m": mode}) == {"m": mode}
+                session_box.append(c._session)
+                conn_box.append(c._conn)
+                cli_box.append(c)
+                srv_box.append(s)
+                c.sync().close()
+                s.close_sync()
+                # Yield once so _close_task starts and suspends on its first await,
+                # then exit asyncio.run() so _close_task is cancelled mid-teardown.
+                await asyncio.sleep(0)
+
+            asyncio.run(_close_sync_and_exit_immediately())
+            assert srv_box[0]._site is None and srv_box[0]._runner is None
+            assert session_box[0] is not None and session_box[0].closed
+            if conn_box[0] is not None:
+                assert conn_box[0]._shut_down is True
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                assert probe.connect_ex(("127.0.0.1", port_box[0])) != 0
+            # Sync facade must reject calls after close without spawning a thread (R7-Minor-3).
+            with pytest.raises(RuntimeError, match="closed"):
+                cli_box[0].sync().post("/ping", {"after": True})
+            assert cli_box[0]._sync_thread is None
+
+        # Foreign-loop async close() after owner_loop closes must not fail on cross-loop
+        # gather and must close sockets + traces cleanly (R7-Minor-4).
+        loop_foreign = asyncio.new_event_loop()
+        srv_foreign = HTTPServer(host="127.0.0.1", port=0)
+        srv_foreign.post("/ping", lambda p: asyncio.sleep(0, result=p))
+        url_foreign = loop_foreign.run_until_complete(srv_foreign.start())
+        foreign_port = srv_foreign.port
+        cli_foreign = HTTPClient(url_foreign, transport="connection")
+        assert loop_foreign.run_until_complete(cli_foreign.post("/ping", {"f": 1})) == {
+            "f": 1
+        }
+        loop_foreign.close()
+
+        async def _async_close_from_foreign_loop() -> None:
+            await cli_foreign.close()
+            await srv_foreign.close()
+
+        asyncio.run(_async_close_from_foreign_loop())
+        assert srv_foreign._site is None and cli_foreign._session is None
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            assert probe.connect_ex(("127.0.0.1", foreign_port)) != 0
+
+        # Round 8 R8-M1: Concurrent HTTPServer.start() must NOT bypass _start_lock
+        # while on_start is still awaiting.
+        async def _check_concurrent_start_and_sync_close() -> None:
+            on_start_entered = asyncio.Event()
+            on_start_release = asyncio.Event()
+            on_start_done = [False]
+
+            async def _slow_on_start(_url: str) -> None:
+                on_start_entered.set()
+                await on_start_release.wait()
+                on_start_done[0] = True
+
+            ws_slow_entered = asyncio.Event()
+            ws_slow_release = asyncio.Event()
+
+            async def _ws_slow(_p):
+                ws_slow_entered.set()
+                await ws_slow_release.wait()
+                return {"done": True}
+
+            async def _ws_quick_exit(_stream) -> None:
+                return
+
+            srv_conc = HTTPServer(host="127.0.0.1", port=0)
+            srv_conc._set_lifecycle_hooks(on_start=_slow_on_start)
+            srv_conc.post("/ping", lambda p: asyncio.sleep(0, result=p))
+            srv_conc.post("/ws_slow", _ws_slow)
+            srv_conc.websocket("/quick_exit_ws", _ws_quick_exit)
+            t_a = asyncio.create_task(srv_conc.start())
+            await asyncio.wait_for(on_start_entered.wait(), timeout=2.0)
+            t_b = asyncio.create_task(srv_conc.start())
+            await asyncio.sleep(0.02)
+            assert not t_b.done(), (
+                "Concurrent start() returned before on_start finished"
+            )
+            on_start_release.set()
+            url_a, url_b = await asyncio.gather(t_a, t_b)
+            assert on_start_done[0] is True
+            assert url_a == url_b
+
+            # Round 8 R8-M2: Using sync facade (sync().post) and closing via
+            # async await cli.close() must stop/join _sync_thread and close _sync_loop.
+            cli_sync_async_close = HTTPClient(url_a, transport="http-frame")
+            res = await asyncio.to_thread(
+                cli_sync_async_close.sync().post, "/ping", {"sync": 1}
+            )
+            assert res == {"sync": 1}
+            sync_thread = cli_sync_async_close._sync_thread
+            sync_loop = cli_sync_async_close._sync_loop
+            assert sync_thread is not None and sync_thread.is_alive()
+            assert sync_loop is not None and not sync_loop.is_closed()
+            await cli_sync_async_close.close()
+            assert cli_sync_async_close._sync_loop is None
+            assert cli_sync_async_close._sync_thread is None
+            assert not sync_thread.is_alive()
+            assert sync_loop.is_closed()
+
+            # Round 9 R9-M1 & R9-M2: Stalled ws-stream RPC closed via BOTH async
+            # await cli.close() and sync cli.sync().close() must finish promptly (< 3s,
+            # not 10s ws_close stall) and wake any blocked sync().post() caller
+            # instead of deadlocking on _sync_loop teardown.
+            cli_ws_async = HTTPClient(url_a, transport="ws-stream", timeout_s=30.0)
+            assert await cli_ws_async.post("/ping", {"ws": 1}) == {"ws": 1}
+            t_ws_slow = asyncio.create_task(cli_ws_async.post("/ws_slow", {}))
+            await asyncio.wait_for(ws_slow_entered.wait(), timeout=2.0)
+            t0 = time.monotonic()
+            await asyncio.wait_for(cli_ws_async.close(), timeout=3.0)
+            assert time.monotonic() - t0 < 2.5
+            with pytest.raises(Exception):
+                await asyncio.wait_for(t_ws_slow, timeout=2.0)
+
+            ws_slow_entered.clear()
+            cli_ws_sync = HTTPClient(url_a, transport="ws-stream", timeout_s=30.0)
+            assert await asyncio.to_thread(
+                cli_ws_sync.sync().post, "/ping", {"ws": 2}
+            ) == {"ws": 2}
+            sync_exc: list[BaseException] = []
+            sync_done = threading.Event()
+
+            def _blocked_sync_rpc() -> None:
+                try:
+                    cli_ws_sync.sync().post("/ws_slow", {})
+                except BaseException as exc:
+                    sync_exc.append(exc)
+                finally:
+                    sync_done.set()
+
+            t_sync_rpc = threading.Thread(target=_blocked_sync_rpc, daemon=True)
+            t_sync_rpc.start()
+            await asyncio.wait_for(ws_slow_entered.wait(), timeout=2.0)
+            t0 = time.monotonic()
+            await asyncio.to_thread(cli_ws_sync.sync().close)
+            assert time.monotonic() - t0 < 2.5
+            assert await asyncio.to_thread(sync_done.wait, 2.0), (
+                "sync().post caller deadlocked after sync().close()"
+            )
+            assert len(sync_exc) == 1
+            ws_slow_release.set()
+
+            # Round 10 R10-M1: Server custom WS handler exiting while client is NOT
+            # reading must not stall ws.close() / srv.close() for aiohttp's 10s default.
+            cli_quick_ws = HTTPClient(url_a, transport="http-frame")
+            idle_ws = await cli_quick_ws.websocket("/quick_exit_ws")
+            await asyncio.sleep(0.05)
+            t0 = time.monotonic()
+            await asyncio.wait_for(srv_conc.close(), timeout=3.0)
+            assert time.monotonic() - t0 < 2.5
+            await idle_ws.close()
+            await cli_quick_ws.close()
+
+        asyncio.run(_check_concurrent_start_and_sync_close())
+
+        spec_final = SchedulerSpec()
+        assert spec_final.consume_trace_file(trace_path) > 0
+        spec_final.assert_shutdown_quiescent(check_all_closed=True)
+
     def test_queue_reset_drain_timeout_fails_wedged_items_without_blocking_new_work(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """Timed-out wedged queue items fail cleanly with MCProcessGroupError without blocking new work."""
-        from types import SimpleNamespace
-        from unittest import mock
-
-        from rlinf.scheduler.collective.async_work import AsyncFuncWork
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
-
+        """Timed-out wedged queue items fail cleanly with TransportError without blocking new work."""
         trace_path = str(tmp_path / "queue_reset_timeout.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
 
         src = WorkerAddress("sender", 0)
         dst = WorkerAddress("receiver", 0)
-        with (
-            mock.patch(
-                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
-                return_value=mock.Mock(),
-            ),
-            mock.patch.object(
-                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
-            ),
-        ):
-            cg = CollectiveGroup(None, None, "pg_timeout_reset", [src, dst], src)
+        cg = Connection(
+            spec=None,
+            name="pg_timeout_reset",
+            worker_addresses=[src, dst],
+            cur_worker_address=src,
+            logger=logging.getLogger("test_queue_reset_timeout"),
+            start_work_queues=True,
+        )
 
         started_0 = threading.Event()
         release_0 = threading.Event()
@@ -5090,17 +6592,11 @@ class TestSchedulerRuntimeVerification:
         def _work_0():
             started_0.set()
             release_0.wait(timeout=5.0)
-            raise MCProcessGroupError("aborted during reset")
+            raise TransportError("aborted during reset")
 
-        w0 = AsyncFuncWork(
-            _work_0, should_retry=True, retry_exception=MCProcessGroupError
-        )
-        w1 = AsyncFuncWork(
-            lambda: 1, should_retry=True, retry_exception=MCProcessGroupError
-        )
-        w2 = AsyncFuncWork(
-            lambda: 2, should_retry=True, retry_exception=MCProcessGroupError
-        )
+        w0 = AsyncFuncWork(_work_0, should_retry=True, retry_exception=TransportError)
+        w1 = AsyncFuncWork(lambda: 1, should_retry=True, retry_exception=TransportError)
+        w2 = AsyncFuncWork(lambda: 2, should_retry=True, retry_exception=TransportError)
 
         cg._watch_work(w0, "send", 0, is_async=True)
         cg._watch_work(w1, "send", 1, is_async=True)
@@ -5111,9 +6607,9 @@ class TestSchedulerRuntimeVerification:
         # Drain times out while w0 is wedged: w0/w1 fail cleanly instead of
         # replaying out-of-order later or hanging the replacement queue.
         cg.reset_on_failure(drain_timeout=0.05, peer_dead=True, recreate_queues=True)
-        with pytest.raises(MCProcessGroupError, match="timed out"):
+        with pytest.raises(TransportError, match="timed out"):
             w0.wait()
-        with pytest.raises(MCProcessGroupError, match="timed out"):
+        with pytest.raises(TransportError, match="timed out"):
             w1.wait()
 
         # New work w2 on the replacement queue completes immediately even while
@@ -5294,7 +6790,7 @@ class TestSchedulerRuntimeVerification:
             cw._min_valid_generation_by_sender = {}
             cw._inflight_put_recvs = {}
             cw._worker_manager = wm
-            cw._collective = None
+            cw._rendezvous = None
             return cw
 
         # Blocked gen-1 put_via_ray on a full bounded queue must not insert after fence + drain.
@@ -5435,7 +6931,7 @@ class TestSchedulerRuntimeVerification:
             cw._min_valid_generation_by_sender = {}
             cw._inflight_put_recvs = {}
             cw._worker_manager = None
-            cw._collective = None
+            cw._rendezvous = None
             return cw
 
         # Rejected gen-1 write must not enter stateful collector buffer.
@@ -5690,12 +7186,12 @@ class TestSchedulerRuntimeVerification:
             assert not dead_info.alive
             assert dead_info.auto_recovery is False
 
-            # Receiver must fail fast with MCProcessGroupError instead of retrying forever.
+            # Receiver must fail fast with TransportError instead of retrying forever.
             status, elapsed, exc_type, _ = recv_g.recv_obj_catch(sender_name, 0).wait()[
                 0
             ]
             assert status == "raised"
-            assert exc_type == "MCProcessGroupError"
+            assert exc_type == "TransportError"
             assert elapsed < 5.0, (
                 f"recv on permanently scaled-down auto-recovery peer took {elapsed:.2f}s"
             )
@@ -5909,7 +7405,7 @@ class TestSchedulerRuntimeVerification:
 
             status, elapsed, exc_type, _ = recv_handle.wait()[0]
             assert status == "raised"
-            assert exc_type == "MCProcessGroupError"
+            assert exc_type == "TransportError"
             assert elapsed < 5.0, (
                 f"Peer recv waited {elapsed:.2f}s after RAISE actor death"
             )
@@ -5922,33 +7418,33 @@ class TestSchedulerRuntimeVerification:
         """abort_for_dead_peer avoids self-recursion and WorkerManager.unregister_worker logs without hanging."""
         from unittest import mock
 
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.manager.coll_manager import CollectiveManager
         from rlinf.scheduler.manager.command_manager import CommandManager
         from rlinf.scheduler.manager.worker_manager import WorkerNode
 
-        # 1. Self-referential sub-groups in a 2-worker CollectiveGroup must not recurse infinitely.
+        # 1. Self-referential sub-connections in a 2-worker Connection must not recurse infinitely.
         addr0 = WorkerAddress("cg_self", 0)
         addr1 = WorkerAddress("cg_self", 1)
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg-self-cycle"
-        cg._cur_worker_address = addr1
-        cg._worker_addresses = [addr0, addr1]
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
+        cg = Connection(
+            spec=None,
+            name="cg-self-cycle",
+            worker_addresses=[addr0, addr1],
+            cur_worker_address=addr1,
+            logger=logging.getLogger("test_self_cycle"),
+            start_work_queues=False,
+        )
         cg._initialized_epoch = 1
-        cg._mc_group = mock.Mock()
-        cg._group_info = mock.Mock(
-            workers=[
+        cg._transport = mock.Mock()
+        cg._spec = mock.Mock(
+            peers=[
                 mock.Mock(address=addr0, unique_id="u0"),
                 mock.Mock(address=addr1, unique_id="u1"),
             ]
         )
-        cg._ipc_sub_groups = {0: cg}
-        cg._diff_dev_broadcast_sub_groups = {0: (cg, 0)}
+        cg._ipc_sub_connections = {0: cg}
+        cg._diff_dev_broadcast_sub_connections = {0: (cg, 0)}
 
-        assert cg.abort_for_dead_peer(addr0, "u0") is True
-        cg._mc_group.abort.assert_called_once()
+        assert cg.abort_for_dead_peer(addr0, "u0") == [cg]
+        cg._transport.abort.assert_called_once()
 
         # 2. WorkerManager.unregister_worker logs cleanly and fails fast when sibling managers are unavailable.
         monkeypatch.setattr(WorkerManager, "manager", WorkerManager.manager)
@@ -5976,7 +7472,7 @@ class TestSchedulerRuntimeVerification:
         wm._slot_generations[waddr] = 1
 
         monkeypatch.setattr(
-            CollectiveManager,
+            ConnectionManager,
             "get_proxy",
             classmethod(
                 lambda cls, no_wait=False: (_ for _ in ()).throw(ValueError("missing"))
@@ -6087,7 +7583,7 @@ class TestSchedulerRuntimeVerification:
         import uuid
 
         from rlinf.scheduler import ErrorPolicy, WorkerGroupFuncExecutionError
-        from rlinf.scheduler.collective.async_work import AsyncChannelWork
+        from rlinf.scheduler.connection.async_work import AsyncChannelWork
         from rlinf.scheduler.manager import WorkerManager
 
         tag = uuid.uuid4().hex[:8]
@@ -6170,7 +7666,7 @@ class TestSchedulerRuntimeVerification:
                 .wait()[0]
             )
             assert status == "raised"
-            assert exc_type == "MCProcessGroupError"
+            assert exc_type == "TransportError"
             assert elapsed < 5.0
         finally:
             wg2.shutdown()
@@ -6219,18 +7715,15 @@ class TestSchedulerRuntimeVerification:
 
     def test_async_channel_locks_no_abba_deadlock_and_sync_idle_waits_for_reset(self):
         """AsyncChannelWork/AsyncChannelCommWork never AB-BA deadlock; sync waits for reset requeue."""
-        from types import SimpleNamespace
         from unittest import mock
 
         from torch.futures import Future
 
-        from rlinf.scheduler.collective.async_work import (
+        from rlinf.scheduler.connection.async_work import (
             AsyncChannelCommWork,
             AsyncChannelWork,
             AsyncFuncWork,
         )
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
 
         # Stress concurrent _settle_exception (AsyncChannelWork.lock) vs
         # _store_channel_data (AsyncChannelCommWork.store_lock) across 100 iterations.
@@ -6282,16 +7775,14 @@ class TestSchedulerRuntimeVerification:
         # _wait_for_sync_queue_idle must wait until reset_on_failure finishes requeuing.
         src = WorkerAddress("sync_wait_s", 0)
         dst = WorkerAddress("sync_wait_r", 0)
-        with (
-            mock.patch(
-                "rlinf.scheduler.collective.collective_group.CollectiveManager.get_proxy",
-                return_value=mock.Mock(),
-            ),
-            mock.patch.object(
-                Worker, "current_worker", SimpleNamespace(has_accelerator=False)
-            ),
-        ):
-            cg = CollectiveGroup(None, None, "pg_sync_wait_reset", [src, dst], src)
+        cg = Connection(
+            spec=None,
+            name="pg_sync_wait_reset",
+            worker_addresses=[src, dst],
+            cur_worker_address=src,
+            logger=logging.getLogger("test_sync_wait_reset"),
+            start_work_queues=True,
+        )
 
         try:
             async_ran = threading.Event()
@@ -6309,10 +7800,10 @@ class TestSchedulerRuntimeVerification:
             w0 = AsyncFuncWork(
                 lambda: (async_ran.set(), "ok")[1],
                 should_retry=True,
-                retry_exception=MCProcessGroupError,
+                retry_exception=TransportError,
             )
             cg._watch_work(w0, "send", 0, is_async=True)
-            with cg._state_lock:
+            with cg._queue_lock:
                 cg._resetting_count = 1
                 cg._pending_reset_enqueues[("_send_work_queues", 0)] = [(w0, 0, None)]
 
@@ -6329,7 +7820,7 @@ class TestSchedulerRuntimeVerification:
             assert not sync_returned.is_set(), (
                 "Sync path returned while reset_on_failure had pending requeued work"
             )
-            with cg._state_lock:
+            with cg._queue_lock:
                 cg._resetting_count = 0
                 orig_requeue("_send_work_queues", "send", cg._send_work_queues, [[]])
             assert async_ran.wait(timeout=5.0)
@@ -6639,8 +8130,8 @@ class TestSchedulerRuntimeVerification:
         finally:
             wg_msg.shutdown()
 
-        # Non-master abort_local() on an initialized group advances CollectiveManager
-        #       epoch during _init_group() so reconnect cannot hang on the completed epoch.
+        # Non-master abort_local() on an initialized connection advances ConnectionManager
+        # epoch during _ensure_initialized() so reconnect cannot hang on the completed epoch.
         wg_p2p = _DelayedRecoveryProbeWorker.create_group().launch(
             cluster=cluster,
             placement_strategy=NodePlacementStrategy([0, 0]),
@@ -6671,12 +8162,10 @@ class TestSchedulerRuntimeVerification:
         from unittest import mock
 
         from rlinf.scheduler.channel.channel_worker import ChannelWorker
-        from rlinf.scheduler.collective.async_work import (
+        from rlinf.scheduler.connection.async_work import (
             AsyncChannelWork,
             AsyncFuncWork,
         )
-        from rlinf.scheduler.collective.collective_group import CollectiveGroup
-        from rlinf.scheduler.collective.multi_channel_pg import MCProcessGroupError
         from rlinf.scheduler.worker.worker_group import (
             ErrorPolicy,
             WorkerGroup,
@@ -6804,32 +8293,17 @@ class TestSchedulerRuntimeVerification:
         assert w2_info.alive is True and w2_info.auto_recovery is True
 
         # 4. Wedged queue timeout settles comm_id=0 BEFORE replacement runs comm_id=1,
-        #    detached thread blocked on _init_lock never touches new PG, and sync wait aborts on _aborted_event.
+        #    detached thread blocked on _init_lock never touches new transport, and sync wait aborts on _aborted_event.
         trace_path = str(tmp_path / "bf1_trace.jsonl")
         monkeypatch.setenv(TRACE_PATH_ENV, trace_path)
-        cg = CollectiveGroup.__new__(CollectiveGroup)
-        cg._group_name = "cg-bf1"
-        cg._cur_worker_address = WorkerAddress("w", 0)
-        cg._worker_addresses = [WorkerAddress("w", 0), WorkerAddress("w", 1)]
-        cg._logger = mock.Mock()
-        cg._worker = SimpleNamespace(has_accelerator=False)
-        cg._direction_failures = {"send": None, "recv": None}
-        cg._init_lock = threading.Lock()
-        cg._reset_lock = threading.Lock()
-        cg._state_lock = threading.Lock()
-        cg._aborted_event = threading.Event()
-        cg._shut_down = False
-        cg._resetting_count = 0
-        cg._pending_reset_enqueues = {}
-        cg._mc_group = None
-        cg._group_info = None
-        cg._initialized_epoch = None
-        cg._ipc_sub_groups = {}
-        cg._diff_dev_broadcast_sub_groups = {}
-        cg._send_work_queues = []
-        cg._recv_work_queues = []
-        cg.collective_work_queues = []
-        cg._reset_work_queues()
+        cg = Connection(
+            spec=None,
+            name="cg-bf1",
+            worker_addresses=[WorkerAddress("w", 0), WorkerAddress("w", 1)],
+            cur_worker_address=WorkerAddress("w", 0),
+            logger=mock.Mock(),
+            start_work_queues=True,
+        )
 
         # CO-1 ordering across wedged queue timeout + concurrently pending comm_id=1.
         w0_started = threading.Event()
@@ -6878,7 +8352,7 @@ class TestSchedulerRuntimeVerification:
         assert settled_order == [("w0", "err"), ("w1", "ok")]
         validate_scheduler_trace(load_scheduler_trace(trace_path))
 
-        # Detached settled work blocked on _init_lock must not touch replacement PG.
+        # Detached settled work blocked on _init_lock must not touch replacement transport.
         new_pg = mock.Mock(is_initialized=True, is_aborted=False)
         detached_exc: list[BaseException] = []
         r0_waiting = threading.Event()
@@ -6888,8 +8362,8 @@ class TestSchedulerRuntimeVerification:
             try:
                 with cg._bind_active_work(r0_work):
                     r0_waiting.set()
-                    cg._init_process_group()
-                    cg._get_ready_mc_group().recv()
+                    cg._ensure_initialized()
+                    cg._get_ready_transport().recv()
             except BaseException as exc:
                 detached_exc.append(exc)
 
@@ -6898,15 +8372,14 @@ class TestSchedulerRuntimeVerification:
             t_det.start()
             assert r0_waiting.wait(timeout=5.0)
             time.sleep(0.05)
-            r0_work._fail_done(MCProcessGroupError("timed out"))
-            with cg._state_lock:
-                cg._mc_group = new_pg
-                cg._initialized_epoch = 1
+            r0_work._fail_done(TransportError("timed out"))
+            with cg._lock:
+                with cg._state_trace_lock:
+                    cg._transport = new_pg
+                    cg._initialized_epoch = 1
         t_det.join(timeout=5.0)
         assert not t_det.is_alive()
-        assert len(detached_exc) == 1 and isinstance(
-            detached_exc[0], MCProcessGroupError
-        )
+        assert len(detached_exc) == 1 and isinstance(detached_exc[0], TransportError)
         new_pg.recv.assert_not_called()
 
         # _wait_for_sync_queue_idle aborts promptly when _aborted_event is set.
@@ -6932,7 +8405,7 @@ class TestSchedulerRuntimeVerification:
         t_sync.join(timeout=2.0)
         busy_release.set()
         assert not t_sync.is_alive()
-        assert len(sync_exc) == 1 and isinstance(sync_exc[0], MCProcessGroupError)
+        assert len(sync_exc) == 1 and isinstance(sync_exc[0], TransportError)
         cg.reset_on_failure(drain_timeout=1.0, peer_dead=True, recreate_queues=False)
 
         # 5. Saturated _retry_executor on a dead recovering channel must not starve chained healthy channel puts.
@@ -7041,53 +8514,56 @@ class TestSchedulerRuntimeVerification:
         assert fw1.get_next_work() is fw2
         assert fw1.get_last_work() is fw2
 
-        # 7. abort_for_dead_peer(dead_addr, None) checks membership before aborting healthy sub-groups.
+        # 7. abort_for_dead_peer(dead_addr, None) checks membership before aborting healthy sub-connections.
         w0_addr = WorkerAddress("oob_g", 0)
         w1_addr = WorkerAddress("oob_g", 1)
         w2_addr = WorkerAddress("oob_g", 2)
-        healthy_sub = CollectiveGroup.__new__(CollectiveGroup)
-        healthy_sub._group_name = "cg-oob_g:0-oob_g:2"
-        healthy_sub._cur_worker_address = w0_addr
-        healthy_sub._state_lock = threading.Lock()
-        healthy_sub._aborted_event = threading.Event()
+        healthy_sub = Connection(
+            spec=None,
+            name="cg-oob_g:0-oob_g:2",
+            worker_addresses=[w0_addr, w2_addr],
+            cur_worker_address=w0_addr,
+            logger=mock.Mock(),
+            start_work_queues=False,
+        )
         healthy_sub._initialized_epoch = 0
-        healthy_sub._mc_group = mock.Mock()
-        healthy_sub._group_info = SimpleNamespace(
-            workers=[
+        healthy_sub._transport = mock.Mock()
+        healthy_sub._spec = SimpleNamespace(
+            peers=[
                 SimpleNamespace(address=w0_addr, unique_id="u0"),
                 SimpleNamespace(address=w2_addr, unique_id="u2"),
             ]
         )
-        healthy_sub._ipc_sub_groups = {}
-        healthy_sub._diff_dev_broadcast_sub_groups = {}
 
-        parent_cg = CollectiveGroup.__new__(CollectiveGroup)
-        parent_cg._group_name = "cg-oob_g:0-oob_g:1-oob_g:2"
-        parent_cg._cur_worker_address = w0_addr
-        parent_cg._state_lock = threading.Lock()
-        parent_cg._aborted_event = threading.Event()
+        parent_cg = Connection(
+            spec=None,
+            name="cg-oob_g:0-oob_g:1-oob_g:2",
+            worker_addresses=[w0_addr, w1_addr, w2_addr],
+            cur_worker_address=w0_addr,
+            logger=mock.Mock(),
+            start_work_queues=False,
+        )
         parent_cg._initialized_epoch = 0
-        parent_cg._mc_group = mock.Mock()
-        parent_cg._group_info = SimpleNamespace(
-            workers=[
+        parent_cg._transport = mock.Mock()
+        parent_cg._spec = SimpleNamespace(
+            peers=[
                 SimpleNamespace(address=w0_addr, unique_id="u0"),
                 SimpleNamespace(address=w1_addr, unique_id="u1"),
                 SimpleNamespace(address=w2_addr, unique_id="u2"),
             ]
         )
-        parent_cg._ipc_sub_groups = {}
-        parent_cg._diff_dev_broadcast_sub_groups = {2: (healthy_sub, 0)}
+        parent_cg._diff_dev_broadcast_sub_connections = {2: (healthy_sub, 0)}
 
-        # 7. abort_for_dead_peer(dead_addr, None) rejects unrelated top-level groups,
-        #    while cascading abort_local to cached child sub-groups when the parent matches.
-        assert healthy_sub.abort_for_dead_peer(w1_addr, None) is False
+        # 7. abort_for_dead_peer(dead_addr, None) rejects unrelated top-level connections,
+        #    while cascading abort_local to cached child sub-connections when the parent matches.
+        assert healthy_sub.abort_for_dead_peer(w1_addr, None) == []
         assert not healthy_sub._aborted_event.is_set()
-        healthy_sub._mc_group.abort.assert_not_called()
+        healthy_sub._transport.abort.assert_not_called()
 
-        assert parent_cg.abort_for_dead_peer(w1_addr, None) is True
-        parent_cg._mc_group.abort.assert_called_once()
+        assert parent_cg.abort_for_dead_peer(w1_addr, None) == [parent_cg, healthy_sub]
+        parent_cg._transport.abort.assert_called_once()
         assert healthy_sub._aborted_event.is_set()
-        healthy_sub._mc_group.abort.assert_called_once()
+        healthy_sub._transport.abort.assert_called_once()
 
         # 8. Concurrent scale_down([1]) vs scale_up(1) with rank 1 in _pending_recovery_ranks
         #    must preserve linearizability and never kill a freshly scaled-up rank 1.
@@ -7150,15 +8626,21 @@ class TestSchedulerRuntimeVerification:
         assert killed_ranks == []
         assert wg_race._active_ranks() == [0, 2]
 
-        # 9. Channel._abort_send_on_put_error wraps raw remote errors as MCProcessGroupError
-        #    so CollectiveGroup._direction_failures["send"] is not permanently poisoned.
+        # 9. Channel._abort_send_on_put_error wraps raw remote errors as TransportError
+        #    so Connection._direction_failures["send"] is not permanently poisoned.
         from rlinf.scheduler.channel.channel import Channel
 
-        ch_group = CollectiveGroup.__new__(CollectiveGroup)
-        ch_group._group_name = "cg-ch_poison:0-w_sender:0"
-        ch_group._cur_worker_address = WorkerAddress("w_sender", 0)
-        ch_group._logger = mock.Mock()
-        ch_group._direction_failures = {"send": None, "recv": None}
+        ch_group = Connection(
+            spec=None,
+            name="cg-ch_poison:0-w_sender:0",
+            worker_addresses=[
+                WorkerAddress("ch_poison", 0),
+                WorkerAddress("w_sender", 0),
+            ],
+            cur_worker_address=WorkerAddress("w_sender", 0),
+            logger=mock.Mock(),
+            start_work_queues=False,
+        )
         ch_group.abort_local = mock.Mock()
         send_work = AsyncFuncWork(lambda: None)
         ch_group._watch_work(send_work, "send", 0, is_async=True)
@@ -7168,76 +8650,77 @@ class TestSchedulerRuntimeVerification:
         ch_obj._channel_name = "ch_poison"
         ch_obj._current_worker = SimpleNamespace(
             worker_address=WorkerAddress("w_sender", 0),
-            _collective=SimpleNamespace(
-                _get_group_name=lambda _ws: ch_group._group_name,
-                _name_group_map={ch_group._group_name: ch_group},
+            abort_peer_connection=lambda _addr, reason="": ch_group.abort_local(
+                reason=reason
             ),
         )
         ch_obj._abort_send_on_put_error(fake_put_work, [send_work], target_rank=0)
         fake_put_work._fail_done(ValueError("collector rejected payload"))
-        with pytest.raises(MCProcessGroupError, match="collector rejected payload"):
+        with pytest.raises(TransportError, match="collector rejected payload"):
             send_work.wait()
         assert ch_group._direction_failures["send"] is None
         ch_group.abort_local.assert_called_once()
 
-        # 10. Parent death aborts and epoch-advances cached child broadcast sub-groups
-        #     even when the dead peer is not directly a member of the child sub-group.
+        # 10. Parent death aborts and CAS-unregisters cached child broadcast sub-connections
+        #     even when the dead peer is not directly a member of the child sub-connection.
         w0 = WorkerAddress("hb_grp", 0)
         w1 = WorkerAddress("hb_grp", 1)
         w2 = WorkerAddress("hb_grp", 2)
 
-        def _make_stub_cg(name: str, members: list[WorkerAddress], epoch: int):
-            g = CollectiveGroup.__new__(CollectiveGroup)
-            g._group_name = name
-            g._cur_worker_address = w1
-            g._worker_addresses = list(members)
-            g._state_lock = threading.Lock()
-            g._aborted_event = threading.Event()
-            g._group_info = SimpleNamespace(
-                group_name=name,
-                workers=[
+        def _make_stub_conn(name: str, members: list[WorkerAddress], epoch: int):
+            g = Connection(
+                spec=None,
+                name=name,
+                worker_addresses=list(members),
+                cur_worker_address=w1,
+                logger=mock.Mock(),
+                start_work_queues=False,
+            )
+            g._spec = SimpleNamespace(
+                name=name,
+                peers=[
                     SimpleNamespace(address=a, unique_id=f"u-{a.rank}") for a in members
                 ],
             )
-            g._mc_group = mock.Mock()
+            g._transport = mock.Mock()
             g._initialized_epoch = epoch
-            g._ipc_sub_groups = {}
-            g._diff_dev_broadcast_sub_groups = {}
             return g
 
-        parent_cg = _make_stub_cg("cg-hb_parent", [w0, w1, w2], epoch=0)
-        child_cg = _make_stub_cg("cg-hb_child_12", [w1, w2], epoch=2)
-        parent_cg._ipc_sub_groups[(1, 2)] = child_cg
-        assert parent_cg.abort_for_dead_peer(w0, "u-0") is True
-        parent_cg._mc_group.abort.assert_called_once()
-        child_cg._mc_group.abort.assert_called_once()
-        assert child_cg._aborted_event.is_set()
+        parent_hb = _make_stub_conn("cg-hb_parent", [w0, w1, w2], epoch=0)
+        child_hb = _make_stub_conn("cg-hb_child_12", [w1, w2], epoch=2)
+        parent_hb._ipc_sub_connections[(1, 2)] = child_hb
+        assert parent_hb.abort_for_dead_peer(w0, "u-0") == [parent_hb, child_hb]
+        parent_hb._transport.abort.assert_called_once()
+        child_hb._transport.abort.assert_called_once()
+        assert child_hb._aborted_event.is_set()
 
         fake_worker = Worker.__new__(Worker)
         fake_worker._comm_lock = threading.Lock()
+        fake_worker._death_handler_lock = threading.Lock()
+        fake_worker._pending_death_peers = {}
         fake_worker._handled_dead_unique_ids = {}
         fake_worker._logger = mock.Mock()
         fake_worker._stacklevel = 2
         reset_calls: list[tuple[str, bool]] = []
-        fake_worker._collective = SimpleNamespace(
-            _name_group_map={
-                parent_cg._group_name: parent_cg,
-                child_cg._group_name: child_cg,
-            },
-            reset_local_group=lambda name, peer_dead=False: reset_calls.append(
+        fake_worker._rendezvous = SimpleNamespace(
+            snapshot_local_connections=lambda: [
+                (parent_hb.name, parent_hb),
+                (child_hb.name, child_hb),
+            ],
+            reset_local_connection=lambda name, peer_dead=False: reset_calls.append(
                 (name, peer_dead)
             ),
         )
-        fake_coll_mgr = mock.Mock()
+        fake_conn_mgr = mock.Mock()
         with mock.patch(
-            "rlinf.scheduler.manager.CollectiveManager.get_proxy",
-            return_value=fake_coll_mgr,
+            "rlinf.scheduler.manager.ConnectionManager.get_proxy",
+            return_value=fake_conn_mgr,
         ):
             fake_worker.on_concerned_worker_death(w0, dead_unique_id="u-0")
-        fake_coll_mgr.unregister_collective_group_if_stale.assert_called_once_with(
+        fake_conn_mgr.unregister_connection_if_stale.assert_called_once_with(
             "cg-hb_parent", w0, "u-0"
         )
-        fake_coll_mgr.unregister_collective_group.assert_called_once_with(
+        fake_conn_mgr.unregister_connection.assert_called_once_with(
             "cg-hb_child_12", expected_epoch=2
         )
         assert reset_calls == [("cg-hb_parent", True), ("cg-hb_child_12", True)]
@@ -7266,8 +8749,6 @@ class TestSchedulerRuntimeVerification:
                 and time.monotonic() < deadline
             ):
                 time.sleep(0.005)
-            # Simulate concurrent scale_up reclaiming rank 1 (clears _cancelled_recovery_ranks)
-            # and the new replacement crashing into _pending_recovery_ranks.
             with wg_stale._recovery_state_lock:
                 wg_stale._cancelled_recovery_ranks.discard(1)
                 wg_stale._pending_recovery_ranks.add(1)
@@ -7275,112 +8756,71 @@ class TestSchedulerRuntimeVerification:
         assert not t_stale_sd.is_alive()
         assert 1 in wg_stale._pending_recovery_ranks
 
-        # 12. _init_process_group TCPStore connect & store.wait abort promptly on
-        #     _aborted_event instead of hanging for the full 30-60s rendezvous timeout.
-        import socket as _socket
+        # 12. ClusterRendezvous.connect_store TCPStore connect & store.wait abort promptly on
+        #     abort_event instead of hanging for the full rendezvous timeout, while failing fast
+        #     on DistNetworkError.
+        from datetime import timedelta as _timedelta
 
         import torch.distributed as _dist
 
-        sock = _socket.socket()
+        from rlinf.scheduler import ClusterRendezvous, ConnectionSpec, PeerSpec
+
+        sock = socket.socket()
         sock.bind(("127.0.0.1", 0))
         closed_port = sock.getsockname()[1]
         sock.close()
 
-        cg_tcp = CollectiveGroup.__new__(CollectiveGroup)
-        cg_tcp._group_name = "cg_tcp_slice"
-        cg_tcp._cur_worker_address = w1
-        cg_tcp._worker_addresses = [w0, w1]
-        cg_tcp._rank = 1
-        cg_tcp._logger = mock.Mock()
-        cg_tcp._init_lock = threading.Lock()
-        cg_tcp._state_lock = threading.Lock()
-        cg_tcp._aborted_event = threading.Event()
-        cg_tcp._resetting_count = 0
-        cg_tcp._shut_down = False
-        cg_tcp._initialized_epoch = None
-        cg_tcp._mc_group = SimpleNamespace(
-            is_initialized=False,
-            is_aborted=False,
-            shutdown=lambda peer_dead=False: None,
-        )
-        cg_tcp._group_info = SimpleNamespace(
-            group_name="cg_tcp_slice",
+        slice_spec = ConnectionSpec(
+            name="cg_tcp_slice",
+            peers=(
+                PeerSpec(rank=0, name="hb_grp:0", ip="127.0.0.1", address=w0),
+                PeerSpec(rank=1, name="hb_grp:1", ip="127.0.0.1", address=w1),
+            ),
             master_addr="127.0.0.1",
-            world_size=2,
-            workers=[
-                SimpleNamespace(address=w0, unique_id="u0"),
-                SimpleNamespace(address=w1, unique_id="u1"),
-            ],
+            master_port=closed_port,
         )
-        cg_tcp._init_group = lambda fail_fast_on_dead=True: None
-        cg_tcp._collective = SimpleNamespace(
-            _worker_manager=SimpleNamespace(
-                get_worker_info=lambda _a: SimpleNamespace(alive=True, actor_name="")
-            )
-        )
-        cg_tcp._coll_manager = SimpleNamespace(
-            get_collective_group_epoch=lambda _n: 0,
-            join_collective_group_barrier=lambda *_a: 2,
-            get_collective_group_barrier_count=lambda *_a: 2,
-            get_master_port_info=lambda *_a, **_kw: closed_port,
-            advance_collective_group_epoch=lambda *_a, **_kw: 1,
-            reset_master_port_info=lambda *_a, **_kw: None,
-        )
-        t_abort = threading.Timer(0.15, cg_tcp._aborted_event.set)
-        t_abort.start()
+        abort_ev1 = threading.Event()
+        t_abort1 = threading.Timer(0.15, abort_ev1.set)
+        t_abort1.start()
         t0_tcp = time.monotonic()
         try:
-            with pytest.raises(MCProcessGroupError):
-                cg_tcp._init_process_group()
+            with pytest.raises(TransportError):
+                ClusterRendezvous.connect_store(
+                    spec=slice_spec,
+                    store=None,
+                    master_port=closed_port,
+                    connect_timeout=_timedelta(seconds=30.0),
+                    abort_event=abort_ev1,
+                )
         finally:
-            t_abort.cancel()
+            t_abort1.cancel()
         assert time.monotonic() - t0_tcp < 4.0
 
         # Same check for store.wait(["__rlinf_init_ready__"]) when rank 0 waits on dead rank 1.
-        cg_wait = CollectiveGroup.__new__(CollectiveGroup)
-        cg_wait._group_name = "cg_store_wait_slice"
-        cg_wait._cur_worker_address = w0
-        cg_wait._worker_addresses = [w0, w1]
-        cg_wait._rank = 0
-        cg_wait._logger = mock.Mock()
-        cg_wait._init_lock = threading.Lock()
-        cg_wait._state_lock = threading.Lock()
-        cg_wait._aborted_event = threading.Event()
-        cg_wait._resetting_count = 0
-        cg_wait._shut_down = False
-        cg_wait._initialized_epoch = None
-        cg_wait._mc_group = SimpleNamespace(
-            is_initialized=False,
-            is_aborted=False,
-            shutdown=lambda peer_dead=False: None,
-        )
-        cg_wait._group_info = SimpleNamespace(
-            group_name="cg_store_wait_slice",
-            master_addr="127.0.0.1",
+        master_store = _dist.TCPStore(
+            host_name="127.0.0.1",
+            port=0,
             world_size=2,
-            workers=[
-                SimpleNamespace(address=w0, unique_id="u0"),
-                SimpleNamespace(address=w1, unique_id="u1"),
-            ],
+            is_master=True,
+            timeout=_timedelta(seconds=30.0),
+            wait_for_workers=False,
         )
-        cg_wait._init_group = lambda fail_fast_on_dead=True: None
-        cg_wait._collective = cg_tcp._collective
-        cg_wait._coll_manager = SimpleNamespace(
-            get_collective_group_epoch=lambda _n: 0,
-            set_master_port_info=lambda *_a, **_kw: None,
-            join_collective_group_barrier=lambda *_a: 2,
-            get_collective_group_barrier_count=lambda *_a: 2,
-            advance_collective_group_epoch=lambda *_a, **_kw: 1,
-            reset_master_port_info=lambda *_a, **_kw: None,
-        )
-        t_abort2 = threading.Timer(0.15, cg_wait._aborted_event.set)
+        abort_ev2 = threading.Event()
+        t_abort2 = threading.Timer(0.15, abort_ev2.set)
         t_abort2.start()
         t0_wait = time.monotonic()
         try:
-            with pytest.raises(MCProcessGroupError):
-                cg_wait._init_process_group()
+            with pytest.raises(TransportError):
+                ClusterRendezvous.connect_store(
+                    spec=slice_spec,
+                    store=master_store,
+                    master_port=int(master_store.port),
+                    connect_timeout=_timedelta(seconds=30.0),
+                    abort_event=abort_ev2,
+                )
         finally:
             t_abort2.cancel()
+            del master_store
         assert time.monotonic() - t0_wait < 4.0
 
         # Broken TCPStore socket during store.wait (DistNetworkError) must fail immediately
@@ -7402,40 +8842,16 @@ class TestSchedulerRuntimeVerification:
                 wait_calls += 1
                 raise _dist.DistNetworkError("Connection was likely closed")
 
-        cg_broken = CollectiveGroup.__new__(CollectiveGroup)
-        cg_broken._group_name = "cg_store_broken"
-        cg_broken._cur_worker_address = w1
-        cg_broken._worker_addresses = [w0, w1]
-        cg_broken._rank = 1
-        cg_broken._logger = mock.Mock()
-        cg_broken._init_lock = threading.Lock()
-        cg_broken._state_lock = threading.Lock()
-        cg_broken._aborted_event = threading.Event()
-        cg_broken._resetting_count = 0
-        cg_broken._shut_down = False
-        cg_broken._initialized_epoch = None
-        cg_broken._mc_group = SimpleNamespace(
-            is_initialized=False,
-            is_aborted=False,
-            shutdown=lambda peer_dead=False: None,
-        )
-        cg_broken._group_info = SimpleNamespace(
-            group_name="cg_store_broken",
-            master_addr="127.0.0.1",
-            world_size=2,
-            workers=[
-                SimpleNamespace(address=w0, unique_id="u0"),
-                SimpleNamespace(address=w1, unique_id="u1"),
-            ],
-        )
-        cg_broken._init_group = lambda fail_fast_on_dead=True: None
-        cg_broken._collective = cg_tcp._collective
-        cg_broken._coll_manager = cg_tcp._coll_manager
-        with mock.patch.object(_dist, "TCPStore", return_value=_BrokenWaitStore()):
-            with pytest.raises(
-                MCProcessGroupError, match="Connection was likely closed"
-            ):
-                cg_broken._init_process_group()
+        with pytest.raises(
+            _dist.DistNetworkError, match="Connection was likely closed"
+        ):
+            ClusterRendezvous.connect_store(
+                spec=slice_spec,
+                store=_BrokenWaitStore(),  # type: ignore[arg-type]
+                master_port=closed_port,
+                connect_timeout=_timedelta(seconds=30.0),
+                abort_event=threading.Event(),
+            )
         assert wait_calls == 1
 
     def test_live_recovery_rollback_prekill_unregister_and_non_owner_policy(

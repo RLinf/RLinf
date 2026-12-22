@@ -16,7 +16,7 @@ import inspect
 from typing import Any, Optional
 
 import torch
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
@@ -61,6 +61,7 @@ from rlinf.utils.distributed import (
 from rlinf.utils.metric_utils import (
     compute_dp_staleness_metrics,
 )
+from rlinf.utils.multimodal import collate_vision_tensors, load_multimodal_processor
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
     PlacementMode,
@@ -106,6 +107,7 @@ class MAFSDPActor(FSDPActor):
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
         self._mm_processor = None
+        self._mm_image_cache: dict[Any, Any] = {}
         self._dummy_visual_rows = None
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch, (
@@ -145,30 +147,7 @@ class MAFSDPActor(FSDPActor):
     def _get_mm_processor(self) -> Any:
         """Lazily load the HuggingFace processor when a multimodal payload arrives."""
         if self._mm_processor is None:
-            from transformers import AutoProcessor
-
-            model_path = (
-                OmegaConf.select(self.cfg, "actor.model.model_path", default=None)
-                or OmegaConf.select(
-                    self.cfg, "actor.tokenizer.tokenizer_model", default=None
-                )
-                or OmegaConf.select(self.cfg, "rollout.model.model_path", default=None)
-            )
-            if not model_path:
-                raise ValueError(
-                    "Cannot load multimodal AutoProcessor: none of "
-                    "actor.model.model_path, actor.tokenizer.tokenizer_model, or "
-                    "rollout.model.model_path is configured."
-                )
-            trust_remote_code = bool(
-                OmegaConf.select(
-                    self.cfg, "actor.model.trust_remote_code", default=True
-                )
-            )
-            self._mm_processor = AutoProcessor.from_pretrained(
-                model_path,
-                trust_remote_code=trust_remote_code,
-            )
+            self._mm_processor = load_multimodal_processor(self.cfg)
         return self._mm_processor
 
     def _receive_rollout_result(
@@ -180,6 +159,7 @@ class MAFSDPActor(FSDPActor):
             self._payload_channels,
             self.cfg,
             processor_factory=self._get_mm_processor,
+            image_cache=self._mm_image_cache,
         )
 
     def _get_num_rollout_results_per_dp(self) -> int:
@@ -259,50 +239,36 @@ class MAFSDPActor(FSDPActor):
             f"multi_modal_inputs length ({len(mm_list)}) must match "
             f"input_ids batch size ({len(lengths)})"
         )
-        non_none = [inputs for inputs in mm_list if inputs is not None]
-        if not non_none:
+        if not any(inputs is not None for inputs in mm_list):
             return {}
 
-        all_keys: list[str] = []
-        seen_keys: set[str] = set()
-        for inputs in non_none:
-            for key in inputs:
-                if key not in seen_keys:
-                    seen_keys.add(key)
-                    all_keys.append(key)
-
-        collated: dict[str, torch.Tensor] = {}
-        for key in all_keys:
-            if key == "mm_token_type_ids":
-                type_rows: list[torch.Tensor] = []
-                for inputs, seq_len in zip(mm_list, lengths):
-                    if inputs is not None and "mm_token_type_ids" in inputs:
-                        row = (
-                            inputs["mm_token_type_ids"]
-                            .reshape(-1)
-                            .to(device=device, dtype=torch.long)
+        collated = collate_vision_tensors(mm_list, device)
+        if self._accepts_mm_token_type_ids() and any(
+            inputs is not None and "mm_token_type_ids" in inputs for inputs in mm_list
+        ):
+            type_rows: list[torch.Tensor] = []
+            for inputs, seq_len in zip(mm_list, lengths):
+                if inputs is not None and "mm_token_type_ids" in inputs:
+                    row = (
+                        inputs["mm_token_type_ids"]
+                        .reshape(-1)
+                        .to(device=device, dtype=torch.long)
+                    )
+                    if row.numel() != seq_len:
+                        raise ValueError(
+                            "mm_token_type_ids length must match input_ids "
+                            f"length, got {row.numel()} vs {seq_len}."
                         )
-                        if row.numel() != seq_len:
-                            raise ValueError(
-                                "mm_token_type_ids length must match input_ids "
-                                f"length, got {row.numel()} vs {seq_len}."
-                            )
-                    else:
-                        row = torch.zeros(seq_len, dtype=torch.long, device=device)
-                    type_rows.append(row)
-                if self.enable_dynamic_batch_size:
-                    collated[key] = torch.cat(type_rows, dim=0).unsqueeze(0)
                 else:
-                    assert width is not None
-                    collated[key] = batch_pad_to_fixed_len(type_rows, width, 0)
+                    row = torch.zeros(seq_len, dtype=torch.long, device=device)
+                type_rows.append(row)
+            if self.enable_dynamic_batch_size:
+                collated["mm_token_type_ids"] = torch.cat(type_rows, dim=0).unsqueeze(0)
             else:
-                chunks = [
-                    inputs[key]
-                    for inputs in mm_list
-                    if inputs is not None and key in inputs
-                ]
-                if chunks:
-                    collated[key] = torch.cat(chunks, dim=0).to(device)
+                assert width is not None
+                collated["mm_token_type_ids"] = batch_pad_to_fixed_len(
+                    type_rows, width, 0
+                )
         return collated
 
     def _unwrap_hf_model(self) -> Any:
@@ -501,8 +467,6 @@ class MAFSDPActor(FSDPActor):
             for param in rope_params.values()
         )
         accepts_mm_types = "mm_token_type_ids" in rope_params
-        if accepts_mm_types and "mm_token_type_ids" not in multi_modal_inputs:
-            return position_ids
         if accepts_mm_types and mm_list is not None:
             for row_mm in mm_list:
                 if (
@@ -953,6 +917,7 @@ class MAFSDPActor(FSDPActor):
         staleness_metrics = compute_dp_staleness_metrics(
             rollout_results, version, self.get_rollout_metrics_group(global_batch)
         )
+        del rollout_results
         if staleness_metrics is not None:
             if rollout_metrics is None:
                 rollout_metrics = {}

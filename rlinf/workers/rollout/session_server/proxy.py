@@ -177,6 +177,8 @@ class SessionProxy:
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         """Run one agentic generate turn; returns the server's response dict."""
         raise NotImplementedError
@@ -455,11 +457,12 @@ class HttpSessionProxy(SessionProxy):
     def _client_for(self, endpoint: SessionEndpointSpec) -> Any:
         client = self._clients.get(endpoint.rank)
         if client is None:
-            from rlinf.utils.http_client import InferenceHTTPClient
+            from rlinf.scheduler import HTTPClient
 
-            client = InferenceHTTPClient(
+            client = HTTPClient(
                 endpoint.http_url,
-                keepalive_timeout=endpoint.keepalive_timeout_s,
+                transport="auto",
+                timeout_s=endpoint.request_timeout_s,
             )
             self._clients[endpoint.rank] = client
         return client
@@ -491,11 +494,15 @@ class HttpSessionProxy(SessionProxy):
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        *,
+        image_data: Optional[list[str]] = None,
     ) -> dict:
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"input_ids": input_ids}
+        if image_data is not None:
+            body["image_data"] = list(image_data)
         if sampling_params is not None:
-            body["sampling_params"] = sampling_params
+            body["sampling_params"] = dict(sampling_params)
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",
@@ -515,14 +522,13 @@ class HttpSessionProxy(SessionProxy):
         sampling_params: Optional[dict] = None,
         input_ids: Optional[list[int]] = None,
     ) -> dict:
-        """Run one multimodal / text generate call on a session.
+        """Run one incremental multimodal / text generate call on a session.
 
-        Sends only the incremental turn ``text``, optional pre-tokenized delta
-        ``input_ids``, and new ``image_data``. When ``input_ids`` is supplied,
-        the session server runs in multimodal Token-In-Token-Out (TITO) mode
-        and forwards exact accumulated ``input_ids + image_data`` through the
-        router (never re-tokenizing earlier assistant turns); otherwise it
-        falls back to stateless accumulated text forwarding.
+        Send only this turn's incremental ``text`` and new ``image_data``. Pass
+        the new text's compact ``input_ids`` when available; otherwise the
+        session server encodes ``text`` with the model tokenizer so every turn
+        runs through the same Token-In-Token-Out (TITO) pipeline without
+        re-tokenizing earlier replies.
         """
         endpoint = self.select_endpoint(group_id)
         body: dict[str, Any] = {"text": text}
@@ -600,11 +606,20 @@ class HttpSessionProxy(SessionProxy):
             return await self._post_once(group_id, path, body, timeout_s)
         import aiohttp
 
-        connect_errors = (aiohttp.ClientOSError, aiohttp.ServerDisconnectedError)
+        from rlinf.scheduler import TransportError
+
+        connect_errors = (
+            aiohttp.ClientOSError,
+            aiohttp.ServerDisconnectedError,
+            ConnectionResetError,
+            TransportError,
+        )
         for attempt in range(_CONNECT_RETRY_ATTEMPTS):
             try:
                 return await self._post_once(group_id, path, body, timeout_s)
             except connect_errors as exc:
+                if isinstance(exc, TransportError) and exc.status is not None:
+                    raise
                 logger.warning(
                     "POST %s for group %d failed on attempt %d/%d (%r), retrying",
                     path,
@@ -624,14 +639,18 @@ class HttpSessionProxy(SessionProxy):
         timeout_s: Optional[float],
     ) -> dict:
         """One POST, with a 410 turned into a :class:`SessionDiscardedError`."""
-        from rlinf.utils.http_client import HTTPStatusError
+        from rlinf.scheduler import RPCError, TransportError
 
         endpoint = self.select_endpoint(group_id)
         try:
-            return await self._client_for(endpoint).async_post(
+            return await self._client_for(endpoint).post(
                 path, body, timeout_s=timeout_s
             )
-        except HTTPStatusError as exc:
+        except RPCError as exc:
+            if exc.status == _DISCARDED_STATUS:
+                raise SessionDiscardedError(exc.message) from exc
+            raise
+        except TransportError as exc:
             if exc.status == _DISCARDED_STATUS:
                 raise SessionDiscardedError(self._error_message(exc)) from exc
             raise
@@ -651,7 +670,7 @@ class HttpSessionProxy(SessionProxy):
         first_error: Optional[BaseException] = None
         for client in clients:
             try:
-                await client.aclose()
+                await client.close()
             except BaseException as exc:
                 if first_error is None:
                     first_error = exc

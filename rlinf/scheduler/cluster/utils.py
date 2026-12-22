@@ -77,41 +77,48 @@ def without_http_proxies():
 
 
 _LOADED_EXT_MODULES: weakref.WeakSet[types.ModuleType] = weakref.WeakSet()
+_EXT_MODULE_LOCK = threading.RLock()
 
 
 def load_user_extension_module(logger: Optional[logging.Logger] = None) -> None:
     """Import ``RLINF_EXT_MODULE`` and call ``register()`` once per module."""
     from .cluster import Cluster, ClusterEnvVar
 
-    ext_module_name = Cluster.get_sys_env_var(ClusterEnvVar.EXT_MODULE)
-    if ext_module_name is None:
+    ext_module_spec = Cluster.get_sys_env_var(ClusterEnvVar.EXT_MODULE)
+    if not ext_module_spec:
         return
 
     log = logger or logging.getLogger(__name__)
-    try:
-        ext_module = importlib.import_module(ext_module_name)
-        if ext_module in _LOADED_EXT_MODULES:
-            return
-        if hasattr(ext_module, "register"):
-            ext_module.register()
-            log.debug(
-                "Loaded extension module '%s' and called register()",
-                ext_module_name,
-            )
-        else:
-            log.warning(
-                "Extension module '%s' has no register() function",
-                ext_module_name,
-            )
-        _LOADED_EXT_MODULES.add(ext_module)
-    except ImportError as e:
-        log.warning(
-            "Failed to import extension module '%s': %s",
-            ext_module_name,
-            e,
-        )
-    except Exception:
-        log.exception("Error loading extension module '%s'", ext_module_name)
+    module_names = [m.strip() for m in ext_module_spec.split(",") if m.strip()]
+    with _EXT_MODULE_LOCK:
+        for ext_module_name in module_names:
+            ext_module: types.ModuleType | None = None
+            try:
+                ext_module = importlib.import_module(ext_module_name)
+                if ext_module in _LOADED_EXT_MODULES:
+                    continue
+                _LOADED_EXT_MODULES.add(ext_module)
+                if hasattr(ext_module, "register"):
+                    ext_module.register()
+                    log.debug(
+                        "Loaded extension module '%s' and called register()",
+                        ext_module_name,
+                    )
+                else:
+                    log.warning(
+                        "Extension module '%s' has no register() function",
+                        ext_module_name,
+                    )
+            except ImportError as e:
+                log.warning(
+                    "Failed to import extension module '%s': %s",
+                    ext_module_name,
+                    e,
+                )
+            except Exception:
+                if ext_module is not None:
+                    _LOADED_EXT_MODULES.discard(ext_module)
+                log.exception("Error loading extension module '%s'", ext_module_name)
 
 
 class DistributedRayLogCollector:

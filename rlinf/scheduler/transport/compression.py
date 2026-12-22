@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Codecs available to collective tensor compression.
+"""Codecs available to transport tensor compression.
 
 Each codec contributes three pieces, kept together below: the codec itself,
 which drives a system compression library through ``ctypes``; a configuration
@@ -25,6 +25,8 @@ import ctypes
 import ctypes.util
 import weakref
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from queue import Empty, LifoQueue
 from typing import ClassVar, Literal, Optional
@@ -32,6 +34,32 @@ from typing import ClassVar, Literal, Optional
 import torch
 
 from ..cluster.config import TensorCompressionConfig, TensorCompressionManager
+
+
+class _PyBuffer(ctypes.Structure):
+    """CPython ``Py_buffer`` layout for zero-copy read-only buffer pointer access."""
+
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("obj", ctypes.py_object),
+        ("len", ctypes.c_ssize_t),
+        ("itemsize", ctypes.c_ssize_t),
+        ("readonly", ctypes.c_int),
+        ("ndim", ctypes.c_int),
+        ("format", ctypes.c_char_p),
+        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+        ("internal", ctypes.c_void_p),
+    ]
+
+
+_PY_GET_BUFFER = ctypes.pythonapi.PyObject_GetBuffer
+_PY_GET_BUFFER.argtypes = [ctypes.py_object, ctypes.c_void_p, ctypes.c_int]
+_PY_GET_BUFFER.restype = ctypes.c_int
+_PY_RELEASE_BUFFER = ctypes.pythonapi.PyBuffer_Release
+_PY_RELEASE_BUFFER.argtypes = [ctypes.c_void_p]
+_PY_RELEASE_BUFFER.restype = None
 
 
 @dataclass(frozen=True)
@@ -45,18 +73,93 @@ class TensorCompressionWireMetadata:
 class TensorCodec(ABC):
     """Compress tensors into preallocated uint8 tensors without Python bytes."""
 
+    @staticmethod
+    def load_library(name: str) -> ctypes.CDLL:
+        """Load a system compression shared library by short name."""
+        library_path = ctypes.util.find_library(name)
+        if library_path is None:
+            raise RuntimeError(f"System lib{name} is not available.")
+        return ctypes.CDLL(library_path)
+
+    @staticmethod
+    def tensor_bytes(tensor: torch.Tensor, name: str) -> int:
+        """Validate a contiguous CPU tensor and return its byte length."""
+        if tensor.device.type != "cpu":
+            raise ValueError(f"{name} must be a CPU tensor.")
+        if not tensor.is_contiguous():
+            raise ValueError(f"{name} must be contiguous.")
+        return tensor.numel() * tensor.element_size()
+
+    @classmethod
+    def byte_tensor(cls, tensor: torch.Tensor, name: str) -> int:
+        """Validate a contiguous uint8 CPU tensor and return its byte length."""
+        size = cls.tensor_bytes(tensor, name)
+        if tensor.dtype != torch.uint8:
+            raise ValueError(f"{name} must have dtype torch.uint8.")
+        return size
+
+    @staticmethod
+    def validate_compressed_size(compressed_bytes: int, capacity: int) -> None:
+        """Ensure ``compressed_bytes`` lies within ``[0, capacity]``."""
+        if not 0 <= compressed_bytes <= capacity:
+            raise ValueError(
+                f"Compressed size must be in [0, {capacity}], got {compressed_bytes}."
+            )
+
+    @classmethod
+    def probe_library(cls, codec: str) -> None:
+        """Check that a registered codec's system library can be loaded."""
+        if codec not in TensorCompressionManager.codec_config_register:
+            raise ValueError(f"Unsupported tensor codec: {codec!r}.")
+        cls.load_library(codec)
+
+    @classmethod
+    @contextmanager
+    def source_pointer(
+        cls,
+        source: torch.Tensor | bytes | bytearray | memoryview,
+        name: str,
+        *,
+        require_uint8: bool = False,
+    ) -> Iterator[tuple[int, int]]:
+        """Yield ``(data_ptr, nbytes)`` for a CPU tensor or contiguous buffer.
+
+        Uses the CPython buffer protocol directly for non-tensor inputs so
+        read-only ``bytes`` and ``memoryview`` slices compress or decompress
+        zero-copy without wrapping them in writable tensors or mutating global
+        warning filters.
+        """
+        if isinstance(source, torch.Tensor):
+            nbytes = (
+                cls.byte_tensor(source, name)
+                if require_uint8
+                else cls.tensor_bytes(source, name)
+            )
+            yield int(source.data_ptr()), nbytes
+            return
+        buf = _PyBuffer()
+        _PY_GET_BUFFER(source, ctypes.byref(buf), 0)
+        try:
+            yield int(buf.buf or 0), int(buf.len)
+        finally:
+            _PY_RELEASE_BUFFER(ctypes.byref(buf))
+
     @abstractmethod
     def compress_bound(self, source_bytes: int) -> int | None:
         """Return worst-case capacity, or ``None`` when the input is unsupported."""
 
     @abstractmethod
-    def compress_into(self, source: torch.Tensor, destination: torch.Tensor) -> int:
+    def compress_into(
+        self,
+        source: torch.Tensor | bytes | bytearray | memoryview,
+        destination: torch.Tensor,
+    ) -> int:
         """Compress source into destination and return the encoded byte count."""
 
     @abstractmethod
     def decompress_into(
         self,
-        source: torch.Tensor,
+        source: torch.Tensor | bytes | bytearray | memoryview,
         compressed_bytes: int,
         destination: torch.Tensor,
     ) -> None:
@@ -91,7 +194,7 @@ class LZ4TensorCodec(TensorCodec):
         if acceleration <= 0:
             raise ValueError("LZ4 acceleration must be positive.")
         self.acceleration = acceleration
-        self._library = _load_library("lz4")
+        self._library = self.load_library("lz4")
         self._library.LZ4_compressBound.argtypes = [ctypes.c_int]
         self._library.LZ4_compressBound.restype = ctypes.c_int
         self._library.LZ4_compress_fast.argtypes = [
@@ -116,49 +219,56 @@ class LZ4TensorCodec(TensorCodec):
             return None
         return int(self._library.LZ4_compressBound(source_bytes))
 
-    def compress_into(self, source: torch.Tensor, destination: torch.Tensor) -> int:
+    def compress_into(
+        self,
+        source: torch.Tensor | bytes | bytearray | memoryview,
+        destination: torch.Tensor,
+    ) -> int:
         """Compress source into destination and return the encoded byte count."""
-        source_bytes = _tensor_bytes(source, "source")
-        destination_bytes = _byte_tensor(destination, "destination")
-        required_bytes = self.compress_bound(source_bytes)
-        if required_bytes is None:
-            raise ValueError(f"LZ4 does not support source size {source_bytes}.")
-        if destination_bytes < required_bytes:
-            raise ValueError(
-                f"LZ4 destination requires {required_bytes} bytes, got "
-                f"{destination_bytes}."
+        destination_bytes = self.byte_tensor(destination, "destination")
+        with self.source_pointer(source, "source") as (source_ptr, source_bytes):
+            required_bytes = self.compress_bound(source_bytes)
+            if required_bytes is None:
+                raise ValueError(f"LZ4 does not support source size {source_bytes}.")
+            if destination_bytes < required_bytes:
+                raise ValueError(
+                    f"LZ4 destination requires {required_bytes} bytes, got "
+                    f"{destination_bytes}."
+                )
+            if source_bytes == 0:
+                return 0
+            compressed_bytes = self._library.LZ4_compress_fast(
+                source_ptr,
+                destination.data_ptr(),
+                source_bytes,
+                destination_bytes,
+                self.acceleration,
             )
-        if source_bytes == 0:
-            return 0
-        compressed_bytes = self._library.LZ4_compress_fast(
-            source.data_ptr(),
-            destination.data_ptr(),
-            source_bytes,
-            destination_bytes,
-            self.acceleration,
-        )
         if compressed_bytes <= 0:
             raise RuntimeError("LZ4 compression failed.")
         return int(compressed_bytes)
 
     def decompress_into(
         self,
-        source: torch.Tensor,
+        source: torch.Tensor | bytes | bytearray | memoryview,
         compressed_bytes: int,
         destination: torch.Tensor,
     ) -> None:
         """Restore source into destination, which must be exactly the raw size."""
-        source_capacity = _byte_tensor(source, "source")
-        destination_bytes = _tensor_bytes(destination, "destination")
-        _validate_compressed_size(compressed_bytes, source_capacity)
-        if compressed_bytes == 0 and destination_bytes == 0:
-            return
-        restored_bytes = self._library.LZ4_decompress_safe(
-            source.data_ptr(),
-            destination.data_ptr(),
-            compressed_bytes,
-            destination_bytes,
-        )
+        destination_bytes = self.tensor_bytes(destination, "destination")
+        with self.source_pointer(source, "source", require_uint8=True) as (
+            source_ptr,
+            source_capacity,
+        ):
+            self.validate_compressed_size(compressed_bytes, source_capacity)
+            if compressed_bytes == 0 and destination_bytes == 0:
+                return
+            restored_bytes = self._library.LZ4_decompress_safe(
+                source_ptr,
+                destination.data_ptr(),
+                compressed_bytes,
+                destination_bytes,
+            )
         if restored_bytes < 0:
             raise RuntimeError("LZ4 decompression detected invalid compressed data.")
         if restored_bytes != destination_bytes:
@@ -181,7 +291,7 @@ class LZ4CompressionConfig(TensorCompressionConfig):
     acceleration: int = 1
     """LZ4 fast-compression acceleration. Higher trades ratio for speed."""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate the LZ4 parameters."""
         super().__post_init__()
         if type(self.acceleration) is not int:
@@ -233,7 +343,7 @@ class ZstdTensorCodec(TensorCodec):
         if type(level) is not int or level < 1:
             raise ValueError("Zstd compression level must be a positive integer.")
         self.level = level
-        self._library = _load_library("zstd")
+        self._library = self.load_library("zstd")
         self._library.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
         self._library.ZSTD_compressBound.restype = ctypes.c_size_t
         self._library.ZSTD_createCCtx.restype = ctypes.c_void_p
@@ -262,9 +372,13 @@ class ZstdTensorCodec(TensorCodec):
         self._library.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
         self._library.ZSTD_getErrorName.restype = ctypes.c_char_p
         self._compression_context = self._library.ZSTD_createCCtx()
+        if not self._compression_context:
+            raise RuntimeError("Zstd failed to allocate compression context.")
         self._decompression_context = self._library.ZSTD_createDCtx()
-        if not self._compression_context or not self._decompression_context:
-            raise RuntimeError("Zstd failed to allocate codec contexts.")
+        if not self._decompression_context:
+            self._library.ZSTD_freeCCtx(self._compression_context)
+            self._compression_context = None
+            raise RuntimeError("Zstd failed to allocate decompression context.")
         self._compression_finalizer = weakref.finalize(
             self, self._library.ZSTD_freeCCtx, self._compression_context
         )
@@ -278,46 +392,53 @@ class ZstdTensorCodec(TensorCodec):
             return None
         return int(self._library.ZSTD_compressBound(source_bytes))
 
-    def compress_into(self, source: torch.Tensor, destination: torch.Tensor) -> int:
+    def compress_into(
+        self,
+        source: torch.Tensor | bytes | bytearray | memoryview,
+        destination: torch.Tensor,
+    ) -> int:
         """Compress source into destination and return the encoded byte count."""
-        source_bytes = _tensor_bytes(source, "source")
-        destination_bytes = _byte_tensor(destination, "destination")
-        required_bytes = self.compress_bound(source_bytes)
-        if required_bytes is None:
-            raise ValueError(f"Zstd does not support source size {source_bytes}.")
-        if destination_bytes < required_bytes:
-            raise ValueError(
-                f"Zstd destination requires {required_bytes} bytes, got "
-                f"{destination_bytes}."
+        destination_bytes = self.byte_tensor(destination, "destination")
+        with self.source_pointer(source, "source") as (source_ptr, source_bytes):
+            required_bytes = self.compress_bound(source_bytes)
+            if required_bytes is None:
+                raise ValueError(f"Zstd does not support source size {source_bytes}.")
+            if destination_bytes < required_bytes:
+                raise ValueError(
+                    f"Zstd destination requires {required_bytes} bytes, got "
+                    f"{destination_bytes}."
+                )
+            compressed_bytes = self._library.ZSTD_compressCCtx(
+                self._compression_context,
+                destination.data_ptr(),
+                destination_bytes,
+                source_ptr,
+                source_bytes,
+                self.level,
             )
-        compressed_bytes = self._library.ZSTD_compressCCtx(
-            self._compression_context,
-            destination.data_ptr(),
-            destination_bytes,
-            source.data_ptr(),
-            source_bytes,
-            self.level,
-        )
         self._check_result(compressed_bytes, "compression")
         return int(compressed_bytes)
 
     def decompress_into(
         self,
-        source: torch.Tensor,
+        source: torch.Tensor | bytes | bytearray | memoryview,
         compressed_bytes: int,
         destination: torch.Tensor,
     ) -> None:
         """Restore source into destination, which must be exactly the raw size."""
-        source_capacity = _byte_tensor(source, "source")
-        destination_bytes = _tensor_bytes(destination, "destination")
-        _validate_compressed_size(compressed_bytes, source_capacity)
-        restored_bytes = self._library.ZSTD_decompressDCtx(
-            self._decompression_context,
-            destination.data_ptr(),
-            destination_bytes,
-            source.data_ptr(),
-            compressed_bytes,
-        )
+        destination_bytes = self.tensor_bytes(destination, "destination")
+        with self.source_pointer(source, "source", require_uint8=True) as (
+            source_ptr,
+            source_capacity,
+        ):
+            self.validate_compressed_size(compressed_bytes, source_capacity)
+            restored_bytes = self._library.ZSTD_decompressDCtx(
+                self._decompression_context,
+                destination.data_ptr(),
+                destination_bytes,
+                source_ptr,
+                compressed_bytes,
+            )
         self._check_result(restored_bytes, "decompression")
         if restored_bytes != destination_bytes:
             raise ValueError(
@@ -348,7 +469,7 @@ class ZstdCompressionConfig(TensorCompressionConfig):
     max_inflight: int = 4
     """Reusable Zstd contexts per Worker, shared by compression and decompression."""
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         """Validate the Zstd parameters."""
         super().__post_init__()
         if type(self.level) is not int:
@@ -401,46 +522,3 @@ class ZstdCodecProvider(TensorCodecProvider):
     def release(self, codec: TensorCodec) -> None:
         """Return the codec to the queue."""
         self._codecs.put_nowait(codec)
-
-
-def probe_tensor_codec_library(codec: str) -> None:
-    """Check that a configured codec's system library can be loaded.
-
-    Args:
-        codec (str): The registered codec name, whose system library shares it.
-
-    Raises:
-        ValueError: The codec is not registered.
-    """
-    if codec not in TensorCompressionManager.codec_config_register:
-        raise ValueError(f"Unsupported tensor codec: {codec!r}.")
-    _load_library(codec)
-
-
-def _load_library(name: str) -> ctypes.CDLL:
-    library_path = ctypes.util.find_library(name)
-    if library_path is None:
-        raise RuntimeError(f"System lib{name} is not available.")
-    return ctypes.CDLL(library_path)
-
-
-def _tensor_bytes(tensor: torch.Tensor, name: str) -> int:
-    if tensor.device.type != "cpu":
-        raise ValueError(f"{name} must be a CPU tensor.")
-    if not tensor.is_contiguous():
-        raise ValueError(f"{name} must be contiguous.")
-    return tensor.numel() * tensor.element_size()
-
-
-def _byte_tensor(tensor: torch.Tensor, name: str) -> int:
-    size = _tensor_bytes(tensor, name)
-    if tensor.dtype != torch.uint8:
-        raise ValueError(f"{name} must have dtype torch.uint8.")
-    return size
-
-
-def _validate_compressed_size(compressed_bytes: int, capacity: int) -> None:
-    if not 0 <= compressed_bytes <= capacity:
-        raise ValueError(
-            f"Compressed size must be in [0, {capacity}], got {compressed_bytes}."
-        )
