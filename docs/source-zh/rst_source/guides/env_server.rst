@@ -63,6 +63,8 @@
 
 对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
 
+解释器启动期生效的环境变量（如 ``PYTHONUTF8`` 或 ``LD_LIBRARY_PATH``）需写在环境的 ``manifest.yaml`` 的 ``env_vars`` 字段中，以便在启动独立解释器前注入；``process.env_vars`` 会在子进程启动后才生效。
+
 如需挂载自定义服务端 wrapper（位于 ``process`` 沙箱外侧，卸载重启子进程时可保留状态），可在环境块下通过 ``wrappers`` 列表声明目标类与参数，或在 Python 中传给 ``EnvClient.launch``。
 
 具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。除非在配置中开启，通过 ``rlinf env serve`` 启动的常驻服务不会额外附加 wrapper；实际挂载的 wrapper 会打印在启动日志并暴露在 ``client.wrappers`` 中。
@@ -133,7 +135,9 @@
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-退出 ``with`` 代码块时会自动释放所占用的实例并停止托管服务。传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2)`` 可将常规 Python 或模拟器环境托管进独立子进程，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接已运行的常驻服务。如需编写自定义环境或将单场景 CPU 模拟器并行化，请参阅 :doc:`../extending/new_env`。
+退出 ``with`` 代码块时会自动释放所占用的实例并停止托管服务。``local`` 沙箱仅在会话工作目录下运行可信宿主机命令，不提供操作系统级安全隔离；执行不可信代码请改用 ``nono``、``bwrap`` 或 ``container``。
+
+传入 ``python=...`` 可切换至独立虚拟环境，传入 ``sandbox=ProcessSandbox(num_threads=2)`` 可将常规 Python 或模拟器环境托管进独立子进程，直接调用 ``EnvClient("http://127.0.0.1:8000")`` 则可连接已运行的常驻服务。如需编写自定义环境或将单场景 CPU 模拟器并行化，请参阅 :doc:`../extending/new_env`。
 
 注意事项
 --------
@@ -142,7 +146,7 @@
 
    同时开启训练与评测时，切勿共用顶层 ``env.endpoint``。请分别配置 ``env.train.endpoint`` 与 ``env.eval.endpoint``，避免训练和评测客户端争抢同一批托管实例。
 
-训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程被 ``SIGKILL`` 强杀后自动回收，请在启动服务端时显式设置 ``lease_ttl_s``。
+训练进程正常结束或异常退出时都会主动关闭环境 worker，并立即释放常驻服务上的实例。常驻服务默认不会自动回收空闲实例；若需在进程被 ``SIGKILL`` 强杀后自动回收，请在 ``rlinf env serve`` 中传入 ``--lease-ttl <秒数>``\ （或在 YAML 与 Python 启动参数中设置 ``lease_ttl_s``）。
 
 延伸阅读
 --------

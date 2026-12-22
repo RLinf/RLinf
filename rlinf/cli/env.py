@@ -199,6 +199,13 @@ class EnvCLI:
             help="Binary frame compression codec (default: none).",
         )
         p_serve.add_argument(
+            "--lease-ttl",
+            dest="lease_ttl_s",
+            type=float,
+            default=None,
+            help="Optional idle lease expiry in seconds for automatic reclamation (default: unlimited).",
+        )
+        p_serve.add_argument(
             "--dir",
             dest="env_dir",
             default=None,
@@ -474,6 +481,7 @@ class EnvCLI:
                 dir=args.env_dir,
                 cluster=cluster_obj,
                 compression=args.compression,
+                lease_ttl_s=args.lease_ttl_s,
                 overrides=args.overrides,
             )
             if not args.cluster:

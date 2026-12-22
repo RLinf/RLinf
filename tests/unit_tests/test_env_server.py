@@ -6801,15 +6801,19 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         with pytest.raises(RuntimeError, match="closed during startup"):
             await start_task
 
-        # 4. ContainerSandbox.start() cancellation removes owned workdir and runs rm -f.
+        # 4. ContainerSandbox.start() cancellation removes owned workdir and runs rm -f
+        #    using the unique per-attempt container name.
         run_entered = asyncio.Event()
         rm_calls: list[list[str]] = []
         created_workdirs: list[Path] = []
+        started_names: list[str] = []
 
         async def _blocking_run_cli(self, argv):
             if len(argv) >= 2 and argv[1] == "run":
                 v_idx = argv.index("-v")
                 created_workdirs.append(Path(argv[v_idx + 1].split(":", 1)[0]))
+                name_idx = argv.index("--name")
+                started_names.append(argv[name_idx + 1])
                 run_entered.set()
                 await asyncio.Future()
             if len(argv) >= 2 and argv[1] == "rm":
@@ -6832,6 +6836,8 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         )
         await asyncio.wait_for(run_entered.wait(), timeout=5.0)
         assert len(created_workdirs) == 1
+        assert len(started_names) == 1
+        assert started_names[0].startswith("rlinf-cancel-case-")
         expected_workdir = created_workdirs[0]
         assert expected_workdir.is_dir()
         sb_task.cancel()
@@ -6839,8 +6845,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
             await sb_task
         assert not expected_workdir.exists()
         assert any(
-            cmd[:3] == ["/usr/bin/docker", "rm", "-f"]
-            and cmd[-1] == "rlinf-cancel-case"
+            cmd[:3] == ["/usr/bin/docker", "rm", "-f"] and cmd[-1] == started_names[0]
             for cmd in rm_calls
         )
 
@@ -8929,3 +8934,320 @@ def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshot
             if iso_child_pid is not None and _pid_alive(iso_child_pid):
                 with contextlib.suppress(OSError):
                     os.killpg(iso_child_pid, signal.SIGKILL)
+
+
+class _PhysicalProcessHookEnv(Env):
+    """Simulated physical env inside ProcessSandbox logging hold/on_release to a file."""
+
+    physical = True
+
+    def __init__(self, cfg: Any = None) -> None:
+        self._log_path = Path(str(cfg["log_path"]))
+
+    def _record(self, tag: str) -> None:
+        with self._log_path.open("a", encoding="utf-8") as fp:
+            fp.write(f"{os.getpid()}:{tag}\n")
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        return {"pid": os.getpid()}, {}
+
+    def step(self, action: Any):
+        sleep_s = float(action)
+        if sleep_s > 0:
+            time.sleep(sleep_s)
+        return {"pid": os.getpid()}, 0.0, False, False, {}
+
+    def hold(self) -> None:
+        self._record("hold")
+
+    def on_release(self) -> None:
+        self._record("on_release")
+
+
+class _HelperSpawningEnv(Env):
+    """Child env spawning a native helper subprocess during reset() for process-group kill tests."""
+
+    def __init__(self, helper_pid_file: str) -> None:
+        self._helper_pid_file = Path(helper_pid_file)
+        self._helper: subprocess.Popen[bytes] | None = None
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        if self._helper is None:
+            self._helper = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"]
+            )
+            self._helper_pid_file.write_text(str(self._helper.pid), encoding="utf-8")
+        return {"pid": os.getpid()}, {}
+
+    def step(self, action: Any):
+        time.sleep(float(action))
+        return {"ok": True}, 0.0, False, False, {}
+
+
+class _PointReachDefaultChunkEnv(VectorEnv):
+    """Minimal VectorEnv without custom chunk_step(), matching extending/new_env.rst."""
+
+    def __init__(self, num_envs: int = 4) -> None:
+        self.num_envs = int(num_envs)
+        self.device = torch.device("cpu")
+        self.pos = torch.zeros(self.num_envs, 2)
+
+    def reset(
+        self, *, seed: int | None = None, options: Any = None, env_ids: Any = None
+    ):
+        del seed, options, env_ids
+        self.pos.zero_()
+        return {"states": self.pos.clone()}, {}
+
+    def step(self, actions: Any):
+        act = torch.as_tensor(actions, dtype=torch.float32)
+        assert act.shape == (self.num_envs, 2)
+        self.pos = self.pos + 0.1 * act
+        reward = -torch.linalg.norm(self.pos, dim=-1)
+        terminated = torch.zeros(self.num_envs, dtype=torch.bool)
+        truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+        return {"states": self.pos.clone()}, reward, terminated, truncated, {}
+
+
+def test_review_f1_to_f8_physical_teardown_reset_lease_struct_pgid_container_chunk_and_ttl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F1-F8: fail-closed physical teardown, initial reset lease tracking, struct process inherit, ProcessEnv pgid kill, container name safety, default VectorEnv.chunk_step, and CLI/YAML lease_ttl_s."""
+    import argparse
+    import contextlib
+    import signal
+
+    from omegaconf import OmegaConf
+
+    from rlinf.cli.env import EnvCLI
+    from rlinf.envs.layout import EnvAssignment
+    from rlinf.envs.process import ProcessEnv
+    from rlinf.envs.sandbox import ContainerSandbox, LeaseSpec
+    from rlinf.workers.env.env_worker import EnvWorker
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if sys.platform == "linux":
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat.rsplit(")", 1)[1].strip().split()[0] in {"Z", "X"}:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    # F3: Inheriting top-level env.process into a structured DictConfig split does not raise ConfigKeyError.
+    struct_cfg = OmegaConf.create(
+        {
+            "env": {
+                "process": {"num_threads": 2},
+                "train": {"env_type": "shell", "total_num_envs": 1},
+            }
+        }
+    )
+    OmegaConf.set_struct(struct_cfg, True)
+    fake_worker = object.__new__(EnvWorker)
+    fake_worker.cfg = struct_cfg
+    fake_worker.stage_num = 1
+    fake_worker._rank = 0
+    fake_worker._worker_info = None
+    captured_env_cfg: list[Any] = []
+
+    def _fake_launch(env_type: str, **kwargs: Any) -> Any:
+        captured_env_cfg.append(kwargs["env_cfg"])
+        raise RuntimeError("stop-after-capture")
+
+    monkeypatch.setattr(EnvClient, "launch", staticmethod(_fake_launch))
+    with pytest.raises(RuntimeError, match="stop-after-capture"):
+        fake_worker._launch_local_env(
+            assignment=EnvAssignment(
+                name=None, cfg=struct_cfg.env.train, rank=0, world_size=1
+            ),
+            num_envs_per_stage=1,
+            insert_delay=False,
+            split="train",
+            compression="none",
+            worker_device=None,
+            cleanup_stack=contextlib.ExitStack(),
+        )
+    monkeypatch.undo()
+    assert len(captured_env_cfg) == 1
+    assert captured_env_cfg[0].process.num_threads == 2
+    assert "process" not in struct_cfg.env.train
+
+    # F4: Forced ProcessEnv teardown during a blocked step reaps helper subprocesses via process group.
+    helper_pid_file = tmp_path / "proc_helper.pid"
+    penv = ProcessEnv(
+        lambda: _HelperSpawningEnv(str(helper_pid_file)),
+        process=ProcessConfig(),
+    )
+    helper_pid: int | None = None
+    try:
+        penv.reset()
+        helper_pid = int(helper_pid_file.read_text(encoding="utf-8").strip())
+        assert _pid_alive(helper_pid)
+
+        def _blocked_step() -> None:
+            with contextlib.suppress(RuntimeError):
+                penv.step(60.0)
+
+        step_thread = threading.Thread(target=_blocked_step, daemon=True)
+        step_thread.start()
+        time.sleep(0.1)
+        penv.close()
+        step_thread.join(timeout=5.0)
+        deadline = time.monotonic() + 2.0
+        while _pid_alive(helper_pid) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not _pid_alive(helper_pid)
+    finally:
+        penv.close()
+        if helper_pid is not None and _pid_alive(helper_pid):
+            with contextlib.suppress(OSError):
+                os.kill(helper_pid, signal.SIGKILL)
+
+    # F8: EnvServer.from_yaml reads lease_ttl_s and `rlinf env serve` exposes --lease-ttl.
+    ttl_yaml = tmp_path / "ttl_env.yaml"
+    ttl_yaml.write_text(
+        "sandboxes:\n  local_sb:\n    type: local\n"
+        "env:\n  train:\n    env_type: shell\n    total_num_envs: 1\n    sandbox: local_sb\n",
+        encoding="utf-8",
+    )
+    srv_yaml_ttl = EnvServer.from_yaml(
+        ttl_yaml, overrides=["+env.train.lease_ttl_s=60"]
+    )
+    assert srv_yaml_ttl._lease_ttl_s == 60.0
+    srv_explicit_ttl = EnvServer.from_yaml(
+        ttl_yaml, lease_ttl_s=30.0, overrides=["+env.train.lease_ttl_s=60"]
+    )
+    assert srv_explicit_ttl._lease_ttl_s == 30.0
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    EnvCLI.register_subparser(sub)
+    parsed_serve = parser.parse_args(
+        ["env", "serve", "--config", str(ttl_yaml), "--lease-ttl", "45"]
+    )
+    assert parsed_serve.lease_ttl_s == 45.0
+
+    async def _run_async() -> None:
+        # F1: Physical ProcessSandbox env retries hold() after short step drain and retires on long stuck step.
+        hook_log = tmp_path / "phys_hooks.log"
+        async with EnvServer(
+            _PhysicalProcessHookEnv,
+            num_envs=1,
+            sandbox=ProcessSandbox(),
+            env_cfg={"log_path": str(hook_log)},
+        ) as srv:
+            # 1a. Idle release -> hold + on_release, warm instance reused.
+            async with srv.client() as c1:
+                obs1, _ = await c1.reset()
+                pid1 = obs1["pid"]
+            lines = hook_log.read_text(encoding="utf-8").strip().splitlines()
+            assert lines == [f"{pid1}:hold", f"{pid1}:on_release"]
+
+            # 1b. 0.6s step -> out-of-band hold hits 200ms lock timeout, drains, retries hold + on_release.
+            hook_log.write_text("", encoding="utf-8")
+            async with srv.client() as c2:
+                obs2, _ = await c2.reset()
+                assert obs2["pid"] == pid1
+                step_task = asyncio.create_task(c2.step(0.6))
+                await asyncio.sleep(0.1)
+                await c2.release()
+                with contextlib.suppress(Exception):
+                    await step_task
+            lines = hook_log.read_text(encoding="utf-8").strip().splitlines()
+            assert lines == [f"{pid1}:hold", f"{pid1}:on_release"]
+
+            # 1c. Stuck 6s step (> 5s drain) -> fail-closed retires instance so next client gets a fresh PID.
+            hook_log.write_text("", encoding="utf-8")
+            async with srv.client() as c3:
+                obs3, _ = await c3.reset()
+                assert obs3["pid"] == pid1
+                stuck_task = asyncio.create_task(c3.step(6.0))
+                await asyncio.sleep(0.1)
+                await c3.release()
+                with contextlib.suppress(Exception):
+                    await stuck_task
+            assert srv._envs[0].env is None
+            async with srv.client() as c4:
+                obs4, _ = await c4.reset()
+                assert obs4["pid"] != pid1
+
+        # F2: Timed-out initial reset is released on close(), and short TTL stays alive via heartbeat during initial reset.
+        class _SlowResetEnv(Env):
+            def reset(self, *, seed: int | None = None, options: Any = None):
+                del seed, options
+                time.sleep(0.6)
+                return {"ok": True}, {}
+
+            def step(self, action: Any):
+                return {"a": action}, 0.0, False, False, {}
+
+        async with EnvServer(_SlowResetEnv, num_envs=1) as srv_no_ttl:
+            async with EnvClient(
+                srv_no_ttl.url, transport="http-json", timeout_s=0.15
+            ) as c_to:
+                with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                    await c_to.reset()
+            assert (await srv_no_ttl.client().health())["active_envs"] == 0
+            # Wait for the timed-out 0.6s reset to unwind, then verify next client claims cleanly.
+            await asyncio.sleep(0.6)
+            async with EnvClient(srv_no_ttl.url, transport="http-json") as c_after:
+                obs_after, _ = await c_after.reset()
+                assert obs_after == {"ok": True}
+
+        async with EnvServer(_SlowResetEnv, num_envs=1, lease_ttl_s=0.3) as srv_ttl:
+            async with EnvClient(srv_ttl.url, transport="http-json") as c_live:
+                obs_live, _ = await c_live.reset()
+                assert obs_live == {"ok": True}
+                assert (await c_live.health())["active_envs"] == 1
+
+        # F5: ContainerSandbox.start() exit 125 does not run rm -f against an existing container name.
+        recorded_cmds: list[list[str]] = []
+
+        async def _dup_run_cli(self, argv):
+            recorded_cmds.append(list(argv))
+            if len(argv) >= 2 and argv[1] == "run":
+                return 125, "", "Conflict. The container name is already in use"
+            return 0, "", ""
+
+        monkeypatch.setattr(
+            ContainerSandbox,
+            "_detect_cli",
+            staticmethod(lambda: ("/usr/bin/docker", None)),
+        )
+        monkeypatch.setattr(ContainerSandbox, "_run_cli", _dup_run_cli)
+        sb_dup = ContainerSandbox(image="python:3.11-slim")
+        with pytest.raises(RuntimeError, match="Failed to start container"):
+            await sb_dup.start(
+                lease=LeaseSpec(
+                    lease_id="duplicate", scratch_root=str(tmp_path / "dup_sb")
+                )
+            )
+        assert len(recorded_cmds) == 1 and recorded_cmds[0][1] == "run"
+        name_val = recorded_cmds[0][recorded_cmds[0].index("--name") + 1]
+        assert name_val.startswith("rlinf-duplicate-") and name_val != "rlinf-duplicate"
+
+        # F6: Default VectorEnv.chunk_step() slices [num_envs, chunk_len, action_dim] for PointReachEnv-style envs.
+        async with EnvClient.launch(
+            _PointReachDefaultChunkEnv, batched=True, num_envs=4
+        ) as c_chunk:
+            obs0, _ = await c_chunk.reset()
+            assert obs0["states"].shape == (4, 2)
+            obs_list, rewards, terms, truncs, infos = await c_chunk.chunk_step(
+                torch.ones(4, 2, 2)
+            )
+            assert len(obs_list) == 2 and len(infos) == 2
+            assert obs_list[-1]["states"].shape == (4, 2)
+            assert rewards.shape == (4, 2)
+            assert terms.shape == (4, 2)
+            assert truncs.shape == (4, 2)
+
+    asyncio.run(_run_async())

@@ -848,6 +848,20 @@ class EnvServer(Generic[EnvT]):
         )
 
         python_override = split_dict_mutable.get("python") or slices.get("env_python")
+        raw_lease_ttl = (
+            lease_ttl_s
+            if lease_ttl_s is not None
+            else split_dict_mutable.get("lease_ttl_s")
+        )
+        if raw_lease_ttl is None:
+            raw_lease_ttl = slices.get("env_lease_ttl_s")
+        effective_lease_ttl = (
+            float(raw_lease_ttl) if raw_lease_ttl is not None else None
+        )
+        if effective_lease_ttl is not None and effective_lease_ttl <= 0:
+            raise ValueError(
+                f"Expected positive lease_ttl_s, got {effective_lease_ttl!r}."
+            )
         split_env_cfg = _EnvInspector.to_cfg_obj(split_dict_mutable)
         return cls.from_name(
             env_name,
@@ -863,7 +877,7 @@ class EnvServer(Generic[EnvT]):
             placement=resolved_placement,
             compression=compression,
             device=device,
-            lease_ttl_s=lease_ttl_s,
+            lease_ttl_s=effective_lease_ttl,
             shard=ShardConfig(
                 seed_offset=0,
                 total_num_processes=total_instances,
@@ -1525,6 +1539,45 @@ class EnvServer(Generic[EnvT]):
         )
         return 1, ([td] if td is not None else [])
 
+    async def _close_detached_env(
+        self,
+        entry: _HostedEnv,
+        env_obj: Any,
+        *,
+        layers: tuple[Any, ...],
+        collect_errors: list[BaseException] | None = None,
+    ) -> None:
+        """Close a detached env, terminating any inner ``ProcessEnv`` out-of-band first."""
+        proc_env = _EnvInspector.find_process_env(env_obj, layers=layers)
+        if proc_env is None:
+            await entry.wait_inflight_idle(timeout_s=5.0)
+            try:
+                await self._invoke_env_hook(entry, env_obj, "close", layers=layers)
+            except BaseException as exc:
+                if collect_errors is not None:
+                    collect_errors.append(exc)
+        elif env_obj is proc_env:
+            try:
+                await self._invoke_env_hook(entry, proc_env, "close", out_of_band=True)
+            except BaseException as exc:
+                if collect_errors is not None:
+                    collect_errors.append(exc)
+        else:
+            # Outer wrappers wrap ProcessEnv: terminate the child out-of-band
+            # first to unblock any hung call, then drain entry.executor before
+            # flushing and closing outer wrappers.
+            try:
+                await self._invoke_env_hook(entry, proc_env, "close", out_of_band=True)
+            except BaseException as exc:
+                if collect_errors is not None:
+                    collect_errors.append(exc)
+            await entry.wait_inflight_idle(timeout_s=5.0)
+            try:
+                await self._invoke_env_hook(entry, env_obj, "close", layers=layers)
+            except BaseException as exc:
+                if collect_errors is not None:
+                    collect_errors.append(exc)
+
     async def _run_env_teardown(
         self,
         td: _EnvTeardown,
@@ -1533,10 +1586,11 @@ class EnvServer(Generic[EnvT]):
     ) -> None:
         """Run detached env teardown outside ``_lease_lock``, then clear ``releasing``."""
         try:
+            retire_warm_env = False
             if td.env_to_hold is not None:
                 # Run out-of-band so a wedged step()/reset() on entry.executor
                 # never blocks physical hold() or unrelated instances.
-                with contextlib.suppress(Exception):
+                try:
                     await self._invoke_env_hook(
                         td.entry,
                         td.env_to_hold,
@@ -1544,10 +1598,47 @@ class EnvServer(Generic[EnvT]):
                         out_of_band=True,
                         layers=td.env_layers,
                     )
-            if td.env_to_release is not None:
+                except Exception:
+                    logger.warning(
+                        "EnvServer(%s) env[%d].hold() failed out-of-band; "
+                        "draining active RPC before retry or retirement",
+                        self.name,
+                        td.entry.env_index,
+                        exc_info=True,
+                    )
+                    if td.env_to_close is None:
+                        drained = await td.entry.wait_inflight_idle(timeout_s=5.0)
+                        if drained and not self._closed:
+                            try:
+                                await self._invoke_env_hook(
+                                    td.entry,
+                                    td.env_to_hold,
+                                    "hold",
+                                    layers=td.env_layers,
+                                )
+                            except Exception:
+                                logger.warning(
+                                    "EnvServer(%s) env[%d].hold() retry failed; "
+                                    "retiring environment instance",
+                                    self.name,
+                                    td.entry.env_index,
+                                    exc_info=True,
+                                )
+                                retire_warm_env = True
+                        else:
+                            retire_warm_env = True
+            if not retire_warm_env and td.env_to_release is not None:
                 # Drain any active RPC on this slot before running warm-slot cleanup.
                 drained = await td.entry.wait_inflight_idle(timeout_s=5.0)
-                if drained and not self._closed:
+                if not drained:
+                    logger.warning(
+                        "EnvServer(%s) env[%d] did not drain within 5.0s before "
+                        "on_release(); retiring environment instance",
+                        self.name,
+                        td.entry.env_index,
+                    )
+                    retire_warm_env = True
+                elif not self._closed:
                     try:
                         await self._invoke_env_hook(
                             td.entry,
@@ -1557,57 +1648,51 @@ class EnvServer(Generic[EnvT]):
                         )
                     except Exception:
                         logger.warning(
-                            "EnvServer(%s) env[%d].on_release() failed",
+                            "EnvServer(%s) env[%d].on_release() failed; "
+                            "retiring environment instance",
                             self.name,
                             td.entry.env_index,
                             exc_info=True,
                         )
+                        retire_warm_env = True
+            if retire_warm_env and td.env_to_close is None:
+                # Fail closed: never return an un-held or uncleaned warm instance to the pool.
+                retired_env: Any | None = None
+                retired_layers: tuple[Any, ...] = ()
+                retired_host_sb: Sandbox | None = None
+                expected_env = td.env_to_hold or td.env_to_release
+                async with self._lease_lock:
+                    if td.entry.env is expected_env:
+                        retired_env = td.entry.env
+                        retired_layers = td.entry.env_layers
+                        td.entry.env = None
+                        td.entry.env_layers = ()
+                        td.entry.paused = False
+                        if (
+                            td.entry.sandbox is not None
+                            and td.entry.sandbox_mode is SandboxMode.HOST
+                        ):
+                            retired_host_sb = td.entry.sandbox
+                            td.entry.sandbox = None
+                            td.entry.sandbox_mode = SandboxMode.NONE
+                            td.entry.sandbox_caps = None
+                if retired_env is not None:
+                    await self._close_detached_env(
+                        td.entry,
+                        retired_env,
+                        layers=retired_layers,
+                        collect_errors=collect_errors,
+                    )
+                if retired_host_sb is not None:
+                    with contextlib.suppress(Exception):
+                        await retired_host_sb.close()
             if td.env_to_close is not None:
-                proc_env = _EnvInspector.find_process_env(
-                    td.env_to_close, layers=td.env_layers
+                await self._close_detached_env(
+                    td.entry,
+                    td.env_to_close,
+                    layers=td.env_layers,
+                    collect_errors=collect_errors,
                 )
-                if proc_env is None:
-                    await td.entry.wait_inflight_idle(timeout_s=5.0)
-                    try:
-                        await self._invoke_env_hook(
-                            td.entry,
-                            td.env_to_close,
-                            "close",
-                            layers=td.env_layers,
-                        )
-                    except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
-                elif td.env_to_close is proc_env:
-                    try:
-                        await self._invoke_env_hook(
-                            td.entry, proc_env, "close", out_of_band=True
-                        )
-                    except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
-                else:
-                    # Outer wrappers wrap ProcessEnv: terminate the child
-                    # out-of-band first to unblock any hung call, then drain
-                    # entry.executor before flushing/closing outer wrappers.
-                    try:
-                        await self._invoke_env_hook(
-                            td.entry, proc_env, "close", out_of_band=True
-                        )
-                    except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
-                    await td.entry.wait_inflight_idle(timeout_s=5.0)
-                    try:
-                        await self._invoke_env_hook(
-                            td.entry,
-                            td.env_to_close,
-                            "close",
-                            layers=td.env_layers,
-                        )
-                    except BaseException as exc:
-                        if collect_errors is not None:
-                            collect_errors.append(exc)
             if td.sandbox is not None:
                 await td.entry.wait_inflight_idle(timeout_s=5.0)
                 recycled = False

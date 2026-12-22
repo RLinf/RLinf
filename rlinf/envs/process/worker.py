@@ -155,6 +155,14 @@ class _ProcessWorker:
     }
 
     @staticmethod
+    def terminate_process_group(pid: int | None) -> None:
+        """Reap any surviving helper processes in a worker's own session group."""
+        if pid is None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+            os.killpg(pid, signal.SIGKILL)
+
+    @staticmethod
     def register_hang_dump_signal_handler() -> None:
         """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
         target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
@@ -358,6 +366,8 @@ class _ProcessWorker:
 
     def serve(self) -> None:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
+        with contextlib.suppress(OSError):
+            os.setsid()
         self.register_hang_dump_signal_handler()
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
@@ -1074,6 +1084,8 @@ class _ProcessPool(Generic[EnvT]):
                 if proc.is_alive():
                     with contextlib.suppress(Exception):
                         proc.join(timeout=max(0.0, kill_deadline - time.monotonic()))
+            for proc in procs:
+                _ProcessWorker.terminate_process_group(proc.pid)
             for conn, proc in zip(conns, procs):
                 peer_dead = (not graceful) or interrupted or (proc.exitcode != 0)
                 with contextlib.suppress(Exception):

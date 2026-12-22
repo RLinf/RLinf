@@ -27,6 +27,7 @@ import os
 import shutil
 import string
 import subprocess
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
@@ -159,15 +160,17 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         lease: LeaseSpec,
         network: bool,
         env_vars: Mapping[str, str],
+        container_name: str | None = None,
     ) -> list[str]:
         """Assemble the ``docker``/``podman run`` command for a container lease."""
+        resolved_name = container_name or f"rlinf-{lease.lease_id}"
         argv = [
             cli,
             "run",
             "-d",
             "--rm",
             "--name",
-            f"rlinf-{lease.lease_id}",
+            resolved_name,
             "--cpus",
             f"{lease.resources.cpu:g}",
             "--memory",
@@ -259,7 +262,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             explicit_workdir=resolved.workdir,
         )
         owns_workdir = resolved.workdir is None
-        container_name = f"rlinf-{resolved.lease_id}"
+        container_name = f"rlinf-{resolved.lease_id}-{uuid.uuid4().hex[:8]}"
+        run_failed_cleanly = False
         try:
             network = self._resolve_network(manifest, resolved)
             merged_env: dict[str, str] = {}
@@ -275,19 +279,22 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
                 lease=resolved,
                 network=network,
                 env_vars=merged_env,
+                container_name=container_name,
             )
             rc, stdout, stderr = await self._run_cli(argv)
             if rc != 0:
+                run_failed_cleanly = True
                 raise RuntimeError(
                     f"Failed to start container ({image}) via {cli}: "
                     f"{(stderr or stdout).strip()}"
                 )
         except BaseException:
             try:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(
-                        self._run_cli([cli, "rm", "-f", container_name])
-                    )
+                if not run_failed_cleanly:
+                    with contextlib.suppress(Exception):
+                        await asyncio.shield(
+                            self._run_cli([cli, "rm", "-f", container_name])
+                        )
             finally:
                 if owns_workdir:
                     self.remove_workspace(workdir)

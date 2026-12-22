@@ -63,6 +63,8 @@ To attach a sandbox—either hosting an entire simulator in a child-process sand
 
 Single-scene CPU simulators that manage their own parallel worker pool (such as LIBERO, CALVIN, and RoboCasa) do not need an outer ``process`` sandbox; to tune thread caps, CPU affinity, or RPC timeouts on their internal worker processes, set ``process`` options directly under that environment block.
 
+Set interpreter startup variables such as ``PYTHONUTF8`` or ``LD_LIBRARY_PATH`` under ``env_vars`` in the environment's ``manifest.yaml`` so they take effect before launching an isolated interpreter; worker ``process.env_vars`` applies only after the child process starts.
+
 To attach custom server-side wrappers (outside any ``process`` sandbox so stateful wrappers survive offload respawns), add a ``wrappers`` list under the environment block with each wrapper's ``target`` and keyword arguments, or pass them directly to ``EnvClient.launch``.
 
 Standard embodied blocks (``video_cfg``, ``data_collection``, and ``delay_sampler``) become server-side wrappers automatically when enabled in YAML. Resident servers launched via ``rlinf env serve`` attach no wrappers unless enabled in config and report active wrappers in the startup banner and ``client.wrappers``.
@@ -133,7 +135,9 @@ Standalone Python scripts can launch a managed local server or attach to an exis
        result = env.exec(["python3", "hello.py"])
        print(result.stdout.strip())  # 42
 
-Exiting the ``with`` block releases the occupied instance and stops the managed server. Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2)`` to run a standard Python or simulator environment inside a dedicated child process, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To build custom environments or parallelize a single-scene CPU simulator across worker processes, see :doc:`../extending/new_env`.
+Exiting the ``with`` block releases the occupied instance and stops the managed server. The ``local`` sandbox runs trusted host commands in a per-session directory without OS isolation; use ``nono``, ``bwrap``, or ``container`` for untrusted code.
+
+Pass ``python=...`` to isolate dependencies in a separate virtual environment, pass ``sandbox=ProcessSandbox(num_threads=2)`` to run a standard Python or simulator environment inside a dedicated child process, or call ``EnvClient("http://127.0.0.1:8000")`` to attach to a running resident server. To build custom environments or parallelize a single-scene CPU simulator across worker processes, see :doc:`../extending/new_env`.
 
 Caveats
 -------
@@ -142,7 +146,7 @@ Caveats
 
    Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation clients never contend for the same hosted instances.
 
-Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers do not expire idle instances automatically; if you need automatic reclamation after a ``SIGKILL``, configure ``lease_ttl_s`` when starting the server.
+Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers do not expire idle instances automatically; if you need automatic reclamation after a ``SIGKILL``, pass ``--lease-ttl <seconds>`` to ``rlinf env serve`` (or set ``lease_ttl_s`` in YAML or Python).
 
 See Also
 --------

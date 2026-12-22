@@ -53,9 +53,69 @@ class VectorEnv(ABC):
     def step(self, actions: Any) -> Any:
         """Step the vector of environments with ``actions``."""
 
+    @staticmethod
+    def _stack_chunk_values(values: list[Any]) -> Any:
+        first = values[0]
+        if type(first).__module__.startswith("torch"):
+            import torch
+
+            return torch.stack(values, dim=1)
+        if type(first).__module__.startswith("numpy"):
+            import numpy as np
+
+            return np.stack(values, axis=1)
+        if isinstance(first, (list, tuple)):
+            return [
+                [values[t][i] for t in range(len(values))] for i in range(len(first))
+            ]
+        return values
+
     def chunk_step(self, chunk_actions: Any) -> Any:
-        """Step an action chunk; subclasses with chunk semantics override this."""
-        return self.step(chunk_actions)
+        """Step an action chunk shaped ``[num_envs, chunk_len, ...]`` via ``step()``."""
+        if (
+            type(chunk_actions).__module__.startswith(("torch", "numpy"))
+            and chunk_actions.ndim >= 2
+        ):
+            chunk_len = int(chunk_actions.shape[1])
+            step_slices = [chunk_actions[:, t] for t in range(chunk_len)]
+        elif (
+            isinstance(chunk_actions, Sequence)
+            and not isinstance(chunk_actions, (str, bytes))
+            and len(chunk_actions) > 0
+            and isinstance(chunk_actions[0], Sequence)
+            and not isinstance(chunk_actions[0], (str, bytes))
+        ):
+            chunk_len = len(chunk_actions[0])
+            step_slices = [
+                [chunk_actions[i][t] for i in range(len(chunk_actions))]
+                for t in range(chunk_len)
+            ]
+        else:
+            return self.step(chunk_actions)
+
+        if chunk_len <= 0:
+            raise ValueError(
+                f"Expected positive chunk length in chunk_actions, got {chunk_len}."
+            )
+        obs_list: list[Any] = []
+        rewards: list[Any] = []
+        terminations: list[Any] = []
+        truncations: list[Any] = []
+        infos_list: list[Any] = []
+        for step_actions in step_slices:
+            obs, reward, terminated, truncated, info = self.step(step_actions)
+            obs_list.append(obs)
+            rewards.append(reward)
+            terminations.append(terminated)
+            truncations.append(truncated)
+            infos_list.append(info)
+        return (
+            obs_list,
+            self._stack_chunk_values(rewards),
+            self._stack_chunk_values(terminations),
+            self._stack_chunk_values(truncations),
+            infos_list,
+        )
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""

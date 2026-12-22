@@ -953,14 +953,21 @@ class EnvClient(Generic[EnvT]):
         candidates = self._candidate_reset_urls()
         last_409: RPCError | None = None
         reply: dict[str, Any] | None = None
-        chosen_url = candidates[0]
+        prev_bound_url = self._bound_url
+        prev_lease_active = self._lease_active
         for idx, target_url in enumerate(candidates):
             http = self._get_http_client(target_url)
+            self._bound_url = target_url
+            self._lease_active = True
+            self._ensure_heartbeat_running()
             try:
                 reply = await http.post("/reset", payload, timeout_s=self._timeout_s)
-                chosen_url = target_url
                 break
             except RPCError as exc:
+                if not prev_lease_active:
+                    self._lease_active = False
+                    if self._requested_env_index is None:
+                        self._bound_url = prev_bound_url
                 if exc.status == STOPPED_HTTP_STATUS:
                     raise KeyboardInterrupt(str(exc)) from None
                 if exc.status == 409 and idx + 1 < len(candidates):
@@ -971,15 +978,12 @@ class EnvClient(Generic[EnvT]):
             assert last_409 is not None
             raise last_409
 
-        self._bound_url = chosen_url
-        self._lease_active = True
         if "env_index" in reply:
             self._assigned_env_index = int(reply["env_index"])
         if isinstance(reply.get("methods"), list):
             self._methods = frozenset(reply["methods"])
         if isinstance(reply.get("meta"), Mapping):
             self._meta.update(reply["meta"])
-        self._ensure_heartbeat_running()
         return reply["obs"], reply["info"]
 
     async def _post_lease_op(
@@ -1288,7 +1292,7 @@ class EnvClient(Generic[EnvT]):
         reply = await http.post(
             "/release",
             {"lease_id": self._lease_id},
-            timeout_s=self._bounded_timeout(5.0),
+            timeout_s=15.0,
         )
         return int(reply.get("released", 0))
 

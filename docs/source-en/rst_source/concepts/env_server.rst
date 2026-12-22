@@ -52,7 +52,7 @@ RLinf separates package dependencies from runtime isolation with two orthogonal 
 
 - **In-process (no sandbox):** Trusted Python tasks, GPU simulators without memory offload, and CPU simulators with their own worker pool run directly inside the server process.
 - **Hosted inside a sandbox:** When a sandbox is attached and the environment constructor omits ``sandbox``, the server runs the entire environment inside a hosting sandbox (such as ``process``), providing child-process isolation, CPU/thread tuning, timeouts, and respawn offload without modifying environment code.
-- **Injected into an environment:** When the constructor declares ``sandbox``, the server keeps grading and episode logic on the trusted side and passes an isolated command/file sandbox (``local``, ``nono``, ``bwrap``, or ``container``) for untrusted agent execution.
+- **Injected into an environment:** When the constructor declares ``sandbox``, the server keeps grading and episode logic on the trusted side and passes a command/file sandbox—``local`` for trusted host commands inside a per-session working directory, or ``nono``, ``bwrap``, or ``container`` for untrusted agent execution.
 
 Before launch, RLinf verifies host prerequisites and fails fast if a required binary, namespace permission, or container runtime is missing, or if an environment is paired with an incompatible sandbox type.
 

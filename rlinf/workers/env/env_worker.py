@@ -23,7 +23,7 @@ from typing import Any, Literal, cast, get_args
 
 import numpy as np
 import torch
-from omegaconf import DictConfig, ListConfig, OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf, open_dict
 
 from rlinf.algorithms.prefix_off_policy.config import (
     is_gate_trace_enabled,
@@ -530,7 +530,11 @@ class EnvWorker(Worker):
         top_process = self.cfg.env.get("process", None)
         if top_process is not None and env_cfg.get("process", None) is None:
             env_cfg = copy.deepcopy(env_cfg)
-            env_cfg["process"] = copy.deepcopy(top_process)
+            if OmegaConf.is_config(env_cfg):
+                with open_dict(env_cfg):
+                    env_cfg["process"] = copy.deepcopy(top_process)
+            else:
+                env_cfg["process"] = copy.deepcopy(top_process)
 
         env_path = (
             f"env.{split}.{EnvLayout.ENVS_KEY}.{assignment.name}"

@@ -715,7 +715,8 @@ class _YamlConfigLoader:
 
                 cfg = OmegaConf.load(yaml_path)
                 if overrides:
-                    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(list(overrides)))
+                    normalized = [item.lstrip("+") for item in overrides]
+                    cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(normalized))
                 return cls._extract_omegaconf_slices(cfg, yaml_path, split)
             except ImportError:
                 return cls._extract_plain_slices(
@@ -775,6 +776,7 @@ class _YamlConfigLoader:
         )
         env_sandbox = OmegaConf.select(cfg, "env.sandbox", default=None)
         env_warm_size = OmegaConf.select(cfg, "env.warm_size", default=None)
+        env_lease_ttl_s = OmegaConf.select(cfg, "env.lease_ttl_s", default=None)
         stage_num_raw = OmegaConf.select(cfg, "rollout.pipeline_stage_num", default=1)
         policy_setup = OmegaConf.select(
             cfg, "actor.model.policy_setup", default=None
@@ -794,6 +796,7 @@ class _YamlConfigLoader:
             "env_process": env_process,
             "env_sandbox": env_sandbox,
             "env_warm_size": env_warm_size,
+            "env_lease_ttl_s": env_lease_ttl_s,
             "delay_sampler": delay_sampler,
             "stage_num": max(1, int(stage_num_raw if stage_num_raw is not None else 1)),
             "policy_setup": policy_setup,
@@ -883,6 +886,7 @@ class _YamlConfigLoader:
             "env_process": env_root.get("process"),
             "env_sandbox": env_root.get("sandbox"),
             "env_warm_size": env_root.get("warm_size"),
+            "env_lease_ttl_s": env_root.get("lease_ttl_s"),
             "delay_sampler": env_root.get("delay_sampler"),
             "stage_num": max(1, int(stage_raw if stage_raw is not None else 1)),
             "policy_setup": policy_setup,

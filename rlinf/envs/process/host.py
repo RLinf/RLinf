@@ -667,6 +667,7 @@ class ProcessEnv(Generic[EnvT]):
                 finally:
                     self._rpc_lock.release()
 
+        pid = proc.pid if proc is not None else None
         if proc is not None and proc.is_alive():
             with contextlib.suppress(Exception):
                 proc.terminate()
@@ -677,6 +678,7 @@ class ProcessEnv(Generic[EnvT]):
                 proc.kill()
             with contextlib.suppress(Exception):
                 proc.join(timeout=1.0)
+        _ProcessWorker.terminate_process_group(pid)
         if conn is not None:
             peer_dead = (not graceful) or (proc is not None and proc.exitcode != 0)
             drained = False
