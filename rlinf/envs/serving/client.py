@@ -43,7 +43,12 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
 
-from rlinf.scheduler.connection.http import HTTPClient, RPCError, TransportMode
+from rlinf.scheduler.connection.http import (
+    HTTPClient,
+    HTTPServer,
+    RPCError,
+    TransportMode,
+)
 from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EvalResult, ShardConfig
@@ -73,6 +78,9 @@ class EnvEndpointInfo(TypedDict):
     num_envs: int
     seed_offset: int
     total_num_processes: int
+
+
+_DEFAULT_TIMEOUT: Any = object()
 
 
 class _InProcessHTTPClient:
@@ -592,7 +600,7 @@ class EnvClient(Generic[EnvT]):
                     normalized,
                     transport=self._transport,
                     compression=self._compression,
-                    device=self._device,
+                    device=self._device if HTTPServer._has_torch() else None,
                     timeout_s=self._timeout_s,
                 )
             self._shared_clients[normalized] = client
@@ -702,8 +710,11 @@ class EnvClient(Generic[EnvT]):
         if self._connect_lock is None:
             self._connect_lock = asyncio.Lock()
         async with self._connect_lock:
+            if self._closed:
+                raise RuntimeError("EnvClient has been closed.")
             if self._discovered:
                 return self
+            had_managed = self._managed_server is not None
             started_managed = False
             try:
                 if (
@@ -713,6 +724,10 @@ class EnvClient(Generic[EnvT]):
                     await self._managed_server.start()
                     started_managed = True
                     self._seed_urls = [self._managed_server.url.rstrip("/")]
+                if not self._seed_urls:
+                    raise RuntimeError(
+                        "EnvClient has no server URLs available to connect to."
+                    )
 
                 all_envs: list[EnvEndpointInfo] = []
                 methods: set[str] = set()
@@ -723,6 +738,19 @@ class EnvClient(Generic[EnvT]):
                 for seed_url in self._seed_urls:
                     http = self._get_http_client(seed_url)
                     info = await http.get("/health", timeout_s=self._timeout_s)
+                    shard_status = str(info.get("status") or "")
+                    if shard_status and shard_status != "ok":
+                        unreachable = info.get("unreachable_shards")
+                        detail = (
+                            f" (unreachable_shards={unreachable})"
+                            if unreachable
+                            else ""
+                        )
+                        raise RPCError(
+                            503,
+                            f"Environment server at {seed_url} reported status "
+                            f"{shard_status!r}{detail}.",
+                        )
                     raw_ttl = info.get("lease_ttl_s")
                     if raw_ttl is not None:
                         ttl_val = float(raw_ttl)
@@ -825,6 +853,8 @@ class EnvClient(Generic[EnvT]):
                         await srv.close()
                 if started_managed:
                     self._seed_urls = []
+                if had_managed and self._managed_server is None:
+                    self._closed = True
                 raise
 
     def __getitem__(self, index: int) -> EnvClient[EnvT]:
@@ -952,18 +982,24 @@ class EnvClient(Generic[EnvT]):
         self._ensure_heartbeat_running()
         return reply["obs"], reply["info"]
 
-    async def step(self, action: Any) -> Any:
-        """Step the bound environment with ``action``."""
+    async def _post_lease_op(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        timeout_s: Any = _DEFAULT_TIMEOUT,
+    ) -> Any:
+        """Send a lease-bound RPC, activate lease heartbeat, and translate cooperative stops."""
         await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "action": action,
-        }
+        req_payload: dict[str, Any] = {"lease_id": self._lease_id, **payload}
         if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
+            req_payload["env_index"] = self._local_env_index
+        effective_timeout = (
+            self._timeout_s if timeout_s is _DEFAULT_TIMEOUT else timeout_s
+        )
         try:
             reply = await self._require_target_http().post(
-                "/step", payload, timeout_s=self._timeout_s
+                path, req_payload, timeout_s=effective_timeout
             )
         except RPCError as exc:
             if exc.status == STOPPED_HTTP_STATUS:
@@ -971,30 +1007,24 @@ class EnvClient(Generic[EnvT]):
             raise
         self._lease_active = True
         self._ensure_heartbeat_running()
+        return reply
+
+    async def step(self, action: Any) -> Any:
+        """Step the bound environment with ``action``."""
+        reply = await self._post_lease_op("/step", {"action": action})
         return reply["result"]
 
     async def prepare_actions(
         self, raw_chunk_actions: Any, context: ActionContext
     ) -> Any:
         """Adapt raw policy chunk actions via the hosted environment's ``prepare_actions``."""
-        await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "actions": raw_chunk_actions,
-            "action_context": context.to_dict(),
-        }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        try:
-            reply = await self._require_target_http().post(
-                "/prepare_actions", payload, timeout_s=self._timeout_s
-            )
-        except RPCError as exc:
-            if exc.status == STOPPED_HTTP_STATUS:
-                raise KeyboardInterrupt(str(exc)) from None
-            raise
-        self._lease_active = True
-        self._ensure_heartbeat_running()
+        reply = await self._post_lease_op(
+            "/prepare_actions",
+            {
+                "actions": raw_chunk_actions,
+                "action_context": context.to_dict(),
+            },
+        )
         return reply["actions"]
 
     async def chunk_step(
@@ -1008,25 +1038,10 @@ class EnvClient(Generic[EnvT]):
         When ``action_context`` is provided, the server runs the environment's
         :meth:`prepare_actions` before stepping in the same RPC round-trip.
         """
-        await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "actions": actions,
-        }
+        payload: dict[str, Any] = {"actions": actions}
         if action_context is not None:
             payload["action_context"] = action_context.to_dict()
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        try:
-            reply = await self._require_target_http().post(
-                "/chunk_step", payload, timeout_s=self._timeout_s
-            )
-        except RPCError as exc:
-            if exc.status == STOPPED_HTTP_STATUS:
-                raise KeyboardInterrupt(str(exc)) from None
-            raise
-        self._lease_active = True
-        self._ensure_heartbeat_running()
+        reply = await self._post_lease_op("/chunk_step", payload)
         return reply["result"]
 
     async def exec(
@@ -1038,14 +1053,10 @@ class EnvClient(Generic[EnvT]):
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
         """Execute a command inside the bound sandbox."""
-        await self.connect()
         payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
             "command": command,
             "timeout_s": float(timeout_s) if timeout_s is not None else None,
         }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
         if cwd is not None:
             payload["cwd"] = cwd
         if env is not None:
@@ -1056,73 +1067,31 @@ class EnvClient(Generic[EnvT]):
             req_timeout = max(self._timeout_s, float(timeout_s) + 10.0)
         else:
             req_timeout = self._timeout_s
-        reply = await self._require_target_http().post(
-            "/exec",
-            payload,
-            timeout_s=req_timeout,
-        )
+        reply = await self._post_lease_op("/exec", payload, timeout_s=req_timeout)
         return ExecResult.from_dict(reply)
 
     async def put_file(self, path: str, content: bytes | str) -> None:
         """Write ``content`` to ``path`` relative to the bound sandbox workspace."""
-        await self.connect()
         raw = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "path": path,
-            "content": raw,
-        }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        await self._require_target_http().post(
-            "/put_file", payload, timeout_s=self._timeout_s
-        )
+        await self._post_lease_op("/put_file", {"path": path, "content": raw})
 
     async def get_file(self, path: str) -> bytes:
         """Read bytes from ``path`` relative to the bound sandbox workspace."""
-        await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "path": path,
-        }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        reply = await self._require_target_http().post(
-            "/get_file", payload, timeout_s=self._timeout_s
-        )
+        reply = await self._post_lease_op("/get_file", {"path": path})
         data = reply["content"]
         return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
     async def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
         """Evaluate the bound environment and return a structured :class:`EvalResult`."""
-        await self.connect()
-        payload: dict[str, Any] = {"lease_id": self._lease_id}
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
+        payload: dict[str, Any] = {}
         if sample is not None:
             payload["sample"] = sample
-        try:
-            reply = await self._require_target_http().post(
-                "/evaluate", payload, timeout_s=self._timeout_s
-            )
-        except RPCError as exc:
-            if exc.status == STOPPED_HTTP_STATUS:
-                raise KeyboardInterrupt(str(exc)) from None
-            raise
+        reply = await self._post_lease_op("/evaluate", payload)
         return EvalResult.from_dict(reply)
 
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
         """Fork the current episode state/workspace into ``n`` independent clients."""
-        await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "n": int(n),
-        }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        reply = await self._require_target_http().post(
-            "/fork", payload, timeout_s=self._timeout_s
-        )
+        reply = await self._post_lease_op("/fork", {"n": int(n)})
         fallback_url = (self._bound_url or self.url).rstrip("/")
         table_by_key = {
             (str(e["url"]).rstrip("/"), int(e["env_index"])): e for e in self._env_table
@@ -1225,31 +1194,18 @@ class EnvClient(Generic[EnvT]):
     async def _invoke_rpc(
         self, method_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> Any:
-        await self.connect()
-        payload: dict[str, Any] = {
-            "lease_id": self._lease_id,
-            "method": method_name,
-            "args": list(args),
-            "kwargs": kwargs,
-        }
-        if self._local_env_index is not None:
-            payload["env_index"] = self._local_env_index
-        try:
-            reply = await self._require_target_http().post(
-                "/rpc", payload, timeout_s=self._timeout_s
-            )
-        except RPCError as exc:
-            if exc.status == STOPPED_HTTP_STATUS:
-                raise KeyboardInterrupt(str(exc)) from None
-            raise
-        self._lease_active = True
-        self._ensure_heartbeat_running()
+        reply = await self._post_lease_op(
+            "/rpc",
+            {
+                "method": method_name,
+                "args": list(args),
+                "kwargs": kwargs,
+            },
+        )
         return reply["result"]
 
     async def stop(self) -> int:
         """Send an out-of-band cooperative ``request_stop()`` signal without blocking on data locks."""
-        import aiohttp
-
         target_url = self._bound_url or (
             self._seed_urls[0] if self._seed_urls else None
         )
@@ -1258,16 +1214,12 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
-        timeout = aiohttp.ClientTimeout(total=self._bounded_timeout(10.0))
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(f"{target_url}/stop", json=payload) as resp:
-                data = await resp.json()
-                if resp.status >= 400:
-                    raise RPCError(
-                        resp.status,
-                        str(data.get("error") or data),
-                    )
-                return int(data.get("stopped", 0))
+        timeout_s = self._bounded_timeout(10.0)
+        async with HTTPClient(
+            target_url, transport="http-json", timeout_s=timeout_s
+        ) as http:
+            data = await http.post("/stop", payload, timeout_s=timeout_s)
+        return int(data.get("stopped", 0)) if isinstance(data, Mapping) else 0
 
     async def close_env(self) -> None:
         """Close the remote hosted environment and propagate any close error."""
@@ -1282,10 +1234,14 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {"lease_id": self._lease_id}
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
+        target_url = self._bound_url or (
+            self._seed_urls[0] if self._seed_urls else None
+        )
         try:
-            await self._require_target_http().post(
-                "/close_env", payload, timeout_s=self._timeout_s
-            )
+            if target_url is not None:
+                await self._get_http_client(target_url).post(
+                    "/close_env", payload, timeout_s=self._timeout_s
+                )
         finally:
             self._lease_active = False
             self._assigned_env_index = None

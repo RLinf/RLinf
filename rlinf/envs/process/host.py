@@ -111,6 +111,7 @@ class ProcessEnv(Generic[EnvT]):
         self._reset_params: frozenset[str] = frozenset()
         self._remote_attrs: dict[str, Any] = {}
         self._metadata: dict[str, Any] = {}
+        self._is_start: bool = False
         self._pending_is_start: bool | None = None
 
         self._spawn()
@@ -217,9 +218,18 @@ class ProcessEnv(Generic[EnvT]):
         """Static ``metadata`` dict reported by the child environment (e.g. ``render_fps``)."""
         return dict(self._metadata)
 
-    def set_pending_is_start(self, value: bool | None) -> None:
-        """Queue ``is_start`` to be applied inside the child process on the next :meth:`reset`."""
-        self._pending_is_start = bool(value) if value is not None else None
+    @property
+    def is_start(self) -> bool:
+        """Whether the next :meth:`reset` starts a fresh episode sequence."""
+        if self._pending_is_start is not None:
+            return self._pending_is_start
+        return self._is_start
+
+    @is_start.setter
+    def is_start(self, value: bool) -> None:
+        val = bool(value)
+        self._is_start = val
+        self._pending_is_start = val
 
     def _spawn(self) -> None:
         ctx: Any = multiprocessing.get_context(self._process_cfg.start_method.value)
@@ -488,8 +498,13 @@ class ProcessEnv(Generic[EnvT]):
         """Forward ``reset()`` to the child environment."""
         pending = self._pending_is_start
         self._pending_is_start = None
-        if pending is not None and "is_start" not in kwargs:
-            kwargs = {**kwargs, "is_start": pending}
+        self._is_start = False
+        if pending is not None:
+            return self._send_op(
+                "reset_with_is_start",
+                (pending, args, kwargs),
+                method_name="reset",
+            )
         return self.call("reset", *args, **kwargs)
 
     def step(self, *args: Any, **kwargs: Any) -> Any:

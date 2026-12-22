@@ -1825,6 +1825,12 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
         def step(self, action):
             return {"a": action}, 0.0, False, False, {}
 
+        def offload(self) -> None:
+            return None
+
+        def onload(self) -> None:
+            return None
+
     probe_calls = 0
     orig_probe = TrackingWorkspaceSandbox.probe
 
@@ -3101,7 +3107,9 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
             return 0, f"{cid}\n", ""
         if argv[1] == "inspect":
             cid = argv[-1]
-            return (0, "true\n", "") if cid not in removed_cids else (1, "", "gone")
+            return (
+                (0, "true false\n", "") if cid not in removed_cids else (1, "", "gone")
+            )
         if argv[1] == "rm":
             removed_cids.append(argv[-1])
             return 0, "", ""
@@ -6610,9 +6618,16 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
         _, rep_unsb = await installer.ainstall(plan_unsb, verify=True)
         assert rep_unsb is not None and rep_unsb.passed and rep_unsb.sandbox is None
 
-        # 6. Active-lease pause/resume updates /health paused_envs, and concurrent close()
-        #    calls await the same teardown.
-        async with EnvServer(CounterEnv, num_envs=2) as srv:
+        # 6. Active-lease pause/resume updates /health paused_envs for pausable envs,
+        #    and concurrent close() calls await the same teardown.
+        class _PausableCounterEnv(CounterEnv):
+            def offload(self) -> None:
+                return None
+
+            def onload(self) -> None:
+                return None
+
+        async with EnvServer(_PausableCounterEnv, num_envs=2) as srv:
             async with srv.client() as root:
                 await root[0].reset(seed=1)
                 await root[1].reset(seed=2)
@@ -7926,3 +7941,850 @@ def test_physical_hold_paused_state_partial_factory_and_caller_registration(
                 assert await root[0].custom_scale(4) == 12
 
     asyncio.run(_run())
+
+
+class _FailingStateBatchedEnv(VectorEnv):
+    """Batched env whose get_state() fails so fork rollback behavior can be verified."""
+
+    def __init__(self, num_envs: int = 2) -> None:
+        self.num_envs = int(num_envs)
+        self.closed = False
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+        env_ids: Any = None,
+    ) -> tuple[list[int], dict[str, Any]]:
+        del seed, options, env_ids
+        return [0] * self.num_envs, {}
+
+    def step(
+        self, action: Any
+    ) -> tuple[list[Any], list[float], list[bool], list[bool], dict[str, Any]]:
+        del action
+        return (
+            [1] * self.num_envs,
+            [0.0] * self.num_envs,
+            [False] * self.num_envs,
+            [False] * self.num_envs,
+            {},
+        )
+
+    def get_state(self) -> bytes:
+        raise RuntimeError("get_state boom")
+
+    def load_state(self, state: bytes) -> None:
+        del state
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _KwargResetAndIsStartEnv(Env):
+    """Env with both an is_start attribute and a distinct reset(..., is_start=...) kwarg."""
+
+    def __init__(self) -> None:
+        self.is_start = False
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+        is_start: Any = "unset",
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        del seed, options
+        attr_val = self.is_start
+        self.is_start = False
+        return {"attr_is_start": attr_val, "kwarg_is_start": is_start}, {}
+
+    def step(
+        self, action: Any
+    ) -> tuple[dict[str, Any], float, bool, bool, dict[str, Any]]:
+        return {"a": action}, 0.0, False, False, {}
+
+
+class _SlowStartupCloseMarkerEnv(VectorEnv):
+    """Batched env sleeping during __init__ and writing a close marker on close()."""
+
+    def __init__(self, num_envs: int = 1, cfg: Any = None) -> None:
+        self.num_envs = int(num_envs)
+        started_path = Path(cfg["started_path"])
+        self._closed_path = Path(cfg["closed_path"])
+        started_path.write_text("started\n", encoding="utf-8")
+        time.sleep(0.6)
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        del seed, options
+        return [0] * self.num_envs, {}
+
+    def step(self, action: Any):
+        del action
+        return [0] * self.num_envs, [0.0], [False], [False], {}
+
+    def close(self) -> None:
+        self._closed_path.write_text("closed\n", encoding="utf-8")
+
+
+def test_clean_review_f1_to_f11_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F1-F11 root-cause fixes across fork, client, cluster, pause, yaml, venv, installer, ProcessEnv, and registry."""
+    import signal
+    import subprocess
+
+    from aiohttp import web
+
+    from rlinf.envs.install import EnvInstaller
+    from rlinf.envs.manifest import ResourceSpec
+    from rlinf.envs.process import OffloadMode, ProcessConfig, ProcessEnv
+    from rlinf.envs.process.worker import _ProcessWorker
+    from rlinf.envs.sandbox import (
+        ExecResult,
+        IsolationLevel,
+        Sandbox,
+    )
+    from rlinf.envs.shell_env import ShellEnv
+    from rlinf.envs.wrappers.insert_delay import InsertDelay
+    from rlinf.scheduler.connection.http import TransportError
+
+    # F5: EnvServer.from_yaml() rejects non-divisible total_num_envs instead of silently truncating/inflating.
+    bad_batched_yaml = tmp_path / "bad_batched.yaml"
+    bad_batched_yaml.write_text(
+        "env:\n  train:\n    env_type: simple\n    total_num_envs: 6\n"
+        "rollout:\n  pipeline_stage_num: 4\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="must be a positive multiple"):
+        EnvServer.from_yaml(bad_batched_yaml, split="train")
+
+    bad_single_yaml = tmp_path / "bad_single.yaml"
+    bad_single_yaml.write_text(
+        "env:\n  train:\n    env_type: shell\n    total_num_envs: 1\n"
+        "rollout:\n  pipeline_stage_num: 2\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="rollout.pipeline_stage_num"):
+        EnvServer.from_yaml(bad_single_yaml, split="train")
+
+    # F8: cluster != None defers host-binary Sandbox.probe() to worker nodes while cluster=None fails fast.
+    probe_calls = {"count": 0}
+
+    class _UnavailableWorkerOnlySandbox(Sandbox):
+        name = "unit_worker_only_unavail"
+
+        @classmethod
+        def probe(cls) -> SandboxCapabilities:
+            probe_calls["count"] += 1
+            return SandboxCapabilities(
+                isolation=IsolationLevel.OS,
+                available=False,
+                reason="worker-only binary missing on head node",
+            )
+
+        async def start(self, manifest=None, lease=None):
+            del manifest, lease
+            return self
+
+        async def exec(self, command, *, timeout_s=None, cwd=None, env=None):
+            del command, timeout_s, cwd, env
+            raise NotImplementedError
+
+        async def health(self) -> bool:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeCluster:
+        num_nodes = 2
+
+    SandboxRegistry.register("unit_worker_only_unavail", _UnavailableWorkerOnlySandbox)
+    try:
+        worker_manifest = EnvManifest(
+            name="unit_worker_only_env",
+            sandbox="unit_worker_only_unavail",
+            loader=ShellEnv,
+        )
+        cluster_srv = EnvServer.from_manifest(worker_manifest, cluster=_FakeCluster())
+        assert probe_calls["count"] == 0
+        assert isinstance(cluster_srv._sandbox_blueprint, _UnavailableWorkerOnlySandbox)
+        with pytest.raises(RuntimeError, match="worker-only binary missing"):
+            EnvServer.from_manifest(worker_manifest)
+        assert probe_calls["count"] == 1
+    finally:
+        SandboxRegistry.unregister("unit_worker_only_unavail")
+
+    # F10: EnvRegistry.from_raw_manifest() inherits all omitted fields and merges env_vars.
+    base_manifest = EnvManifest(
+        name="unit_full_inherit_env",
+        batched=True,
+        sandbox="local",
+        loader=ShellEnv,
+        physical=True,
+        image="python:3.11-slim",
+        deps=("numpy",),
+        env_vars={"A": "1", "B": "2"},
+        network=True,
+        resources=ResourceSpec(cpu=4.0, memory_mb=8192),
+        python="/opt/base/bin/python",
+        verify_import="math",
+    )
+    EnvRegistry.register(base_manifest, override=True)
+    try:
+        merged = EnvRegistry.from_raw_manifest(
+            {
+                "name": "unit_full_inherit_env",
+                "deps": ["pyyaml"],
+                "env_vars": {"B": "9", "C": "3"},
+            }
+        )
+        assert merged.batched is True
+        assert merged.sandbox == "local"
+        assert merged.loader is ShellEnv
+        assert merged.physical is True
+        assert merged.image == "python:3.11-slim"
+        assert merged.deps == ("pyyaml",)
+        assert merged.env_vars == {"A": "1", "B": "9", "C": "3"}
+        assert merged.network is True
+        assert merged.resources.cpu == 4.0 and merged.resources.memory_mb == 8192
+        assert merged.python == "/opt/base/bin/python"
+        assert merged.verify_import == "math"
+    finally:
+        EnvRegistry.unregister("unit_full_inherit_env")
+
+    # F9: ProcessEnv implements is_start property and never strips child reset(..., is_start=...) kwargs.
+    with ProcessEnv(_KwargResetAndIsStartEnv) as proc_env:
+        obs_kw, _ = proc_env.reset(is_start="from_user_kwarg")
+        assert obs_kw == {"attr_is_start": False, "kwarg_is_start": "from_user_kwarg"}
+
+        proc_env.is_start = True
+        assert proc_env.is_start is True
+        obs_prop, _ = proc_env.reset()
+        assert proc_env.is_start is False
+        assert obs_prop == {"attr_is_start": True, "kwarg_is_start": "unset"}
+
+        wrapped = InsertDelay(proc_env, {"type": "constant", "delay": 0.001})
+        wrapped.is_start = True
+        assert proc_env.is_start is True
+        obs_wrapped, _ = wrapped.reset()
+        assert obs_wrapped == {"attr_is_start": True, "kwarg_is_start": "unset"}
+
+    # F11: _ProcessPool._invoke_parallel dumps hung child tracebacks on send() TimeoutError.
+    dump_calls: list[tuple[str, str]] = []
+    orig_dump = _ProcessWorker.dump_hung_child_tracebacks
+
+    def _spy_dump(proc, *, label, action, timeout_s):
+        dump_calls.append((label, action))
+        return orig_dump(proc, label=label, action=action, timeout_s=timeout_s)
+
+    monkeypatch.setattr(_ProcessWorker, "dump_hung_child_tracebacks", _spy_dump)
+    with BatchVectorEnv(
+        [CounterEnv],
+        process=ProcessConfig(rpc_timeout_s=30.0),
+    ) as batch_env:
+
+        def _timeout_send(*args, **kwargs):
+            del args, kwargs
+            raise TimeoutError("simulated send timeout")
+
+        monkeypatch.setattr(batch_env._pool._conns[0], "send", _timeout_send)
+        with pytest.raises(TimeoutError, match="timed out sending reset"):
+            batch_env.reset()
+    assert any("sending reset()" in action for _, action in dump_calls)
+
+    # F6: IsolatedVenvProcess cancels server.start() on SIGTERM and runs server.close().
+    started_marker = tmp_path / "iso_started.txt"
+    closed_marker = tmp_path / "iso_closed.txt"
+    spec_path = tmp_path / "iso_cancel_spec.json"
+    ready_path = tmp_path / "iso_cancel_ready.json"
+    srv_for_spec = EnvServer(
+        _SlowStartupCloseMarkerEnv,
+        batched=True,
+        num_envs=[1, 1],
+        env_cfg={
+            "started_path": str(started_marker),
+            "closed_path": str(closed_marker),
+        },
+        dir=tmp_path,
+    )
+    srv_for_spec.write_launch_spec(spec_path, ready_path=ready_path)
+    sub_env = dict(os.environ)
+    sub_env["PYTHONPATH"] = f"{REPO_ROOT}:{REPO_ROOT / 'tests' / 'unit_tests'}"
+    iso_proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "rlinf.envs.serving.process",
+            "--spec-file",
+            str(spec_path),
+        ],
+        env=sub_env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not started_marker.exists() and time.monotonic() < deadline:
+            assert iso_proc.poll() is None, (
+                f"Subprocess exited early: {iso_proc.stderr.read().decode() if iso_proc.stderr else ''}"
+            )
+            time.sleep(0.02)
+        assert started_marker.exists()
+        iso_proc.send_signal(signal.SIGTERM)
+        rc = iso_proc.wait(timeout=10.0)
+        assert rc == 0
+        assert closed_marker.exists()
+    finally:
+        if iso_proc.poll() is None:
+            iso_proc.kill()
+            iso_proc.wait(timeout=5.0)
+
+    async def _run_async() -> None:
+        # F1a: Forking while parent is still inside slow __init__ returns HTTP 409 instead of b_env=None.
+        init_entered = threading.Event()
+        init_release = threading.Event()
+
+        class _SlowInitForkEnv(Env):
+            def __init__(self) -> None:
+                init_entered.set()
+                init_release.wait(timeout=5.0)
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return {"ok": True}, {}
+
+            def step(self, action):
+                return {"a": action}, 0.0, False, False, {}
+
+        async with EnvServer(_SlowInitForkEnv, num_envs=2) as srv:
+            async with srv.client() as root:
+                s0 = root[0]
+                reset_task = asyncio.create_task(s0.reset())
+                assert await asyncio.to_thread(init_entered.wait, 5.0)
+                try:
+                    with pytest.raises(RPCError) as fork_exc:
+                        await s0.fork(1)
+                    assert fork_exc.value.status == 409
+                finally:
+                    init_release.set()
+                await reset_task
+
+        # F1b: Heterogeneous num_envs=[2, 4] rejects fork when no matching-size free slot exists.
+        async with EnvServer(
+            _LegacyGymBatchedSim, batched=True, num_envs=[2, 4]
+        ) as srv:
+            async with srv.client() as root:
+                await root[0].reset()
+                with pytest.raises(RPCError) as het_exc:
+                    await root[0].fork(1)
+                assert het_exc.value.status == 409
+
+        # F1c: Failed get_state() during fork rollback preserves pre-existing warm env on idle slot.
+        async with EnvServer(
+            _FailingStateBatchedEnv, batched=True, num_envs=[2, 2]
+        ) as srv:
+            warm_slot1_env = srv._envs[1].env
+            assert warm_slot1_env is not None
+            async with srv.client() as root:
+                await root[0].reset()
+                with pytest.raises(RPCError, match="get_state boom"):
+                    await root[0].fork(1)
+            assert srv._envs[1].env is warm_slot1_env
+            assert warm_slot1_env.closed is False
+
+        # F2: Failed managed connect() closes the client (no zombie reconnect), and unconnected close_env() succeeds.
+        bad_client = EnvClient.launch(_LegacyGymBatchedSim, batched=True, num_envs=2)
+        with pytest.raises(ValueError, match="Expected environment 'wrong_name'"):
+            await bad_client.connect(expected_env_name="wrong_name")
+        with pytest.raises(RuntimeError, match="EnvClient has been closed"):
+            await bad_client.connect()
+
+        unconnected = EnvClient.launch(_LegacyGymBatchedSim, batched=True, num_envs=2)
+        await unconnected.close_env()
+        assert unconnected._closed is True
+
+        # F3: EnvClient.stop() handles non-JSON 502 via TransportError, and connect() rejects degraded /health.
+        app = web.Application()
+
+        async def _degraded_health(_req):
+            return web.json_response(
+                {
+                    "status": "degraded",
+                    "unreachable_shards": ["http://127.0.0.1:9"],
+                    "env_name": "demo",
+                    "envs": [],
+                }
+            )
+
+        async def _plain_502_stop(_req):
+            return web.Response(status=502, text="Bad Gateway")
+
+        app.router.add_get("/health", _degraded_health)
+        app.router.add_post("/stop", _plain_502_stop)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+        mock_url = f"http://127.0.0.1:{port}"
+        try:
+            c_stop = EnvClient(mock_url)
+            try:
+                with pytest.raises(TransportError):
+                    await c_stop.stop()
+            finally:
+                await c_stop.close()
+            c_deg = EnvClient(mock_url)
+            try:
+                with pytest.raises(RPCError) as deg_exc:
+                    await c_deg.connect()
+                assert deg_exc.value.status == 503
+            finally:
+                await c_deg.close()
+        finally:
+            await runner.cleanup()
+
+        # F4: ProcessSandbox(offload="none") without offload hook stays paused_envs=0 after pause().
+        async with EnvServer(
+            _LegacyGymBatchedSim,
+            batched=True,
+            num_envs=2,
+            sandbox=ProcessSandbox(offload=OffloadMode.NONE),
+        ) as srv:
+            async with srv.client() as c:
+                await c.reset()
+                await c.pause()
+                assert srv._envs[0].paused is False
+                assert (await c.health())["paused_envs"] == 0
+
+        # F7: EnvInstaller.verify() checks host venv verify_import outside restricted LocalWorkspaceSandbox.
+        inst_dir = tmp_path / "f7_env_dir"
+        venv_bin = inst_dir / "envs" / "host_verify_env" / "bin"
+        venv_bin.mkdir(parents=True)
+        (venv_bin / "python").symlink_to(sys.executable)
+        exec_commands: list[Any] = []
+
+        class _StrictWorkspaceSandbox(LocalSandbox):
+            name = "strict_workspace_test"
+
+            async def exec(self, command, *, timeout_s=None, cwd=None, env=None):
+                del timeout_s, cwd, env
+                exec_commands.append(command)
+                if str(inst_dir) in str(command):
+                    return ExecResult(
+                        exit_code=1, stdout="", stderr="blocked host env_dir"
+                    )
+                return ExecResult(exit_code=0, stdout="rlinf-env-ok\n", stderr="")
+
+        installer = EnvInstaller(env_dir=inst_dir)
+        rep = await installer.verify(
+            "host_verify_env",
+            sandbox=_StrictWorkspaceSandbox(),
+            manifest=EnvManifest(
+                name="host_verify_env",
+                loader=ShellEnv,
+                verify_import="math",
+            ),
+        )
+        assert rep.passed is True, rep.detail
+        assert exec_commands == ["echo rlinf-env-ok"]
+
+    asyncio.run(_run_async())
+
+
+class _EvalBatchedLeaseEnv(VectorEnv):
+    """Batched env implementing evaluate() and chunk_step() to verify lease activation and snapshots."""
+
+    def __init__(self, num_envs: int = 2) -> None:
+        self.num_envs = int(num_envs)
+        self.offloaded = False
+
+    def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+        del seed, options
+        self.offloaded = False
+        return [0] * self.num_envs, {}
+
+    def step(self, action: Any):
+        del action
+        self.offloaded = False
+        return (
+            [1] * self.num_envs,
+            [0.0] * self.num_envs,
+            [False] * self.num_envs,
+            [False] * self.num_envs,
+            {},
+        )
+
+    def evaluate(self, sample: dict[str, Any] | None = None) -> EvalResult:
+        del sample
+        return EvalResult(reward=1.0, success=True)
+
+    def offload(self) -> None:
+        self.offloaded = True
+
+    def onload(self) -> None:
+        self.offloaded = False
+
+
+def test_round2_design_fixes_leases_torchfree_device_pause_registry_and_snapshots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify R2-F1..R2-F5: lease auto-claim release, torch-free device hint, unified pause, plugin registry, and snapshot safety."""
+    from rlinf.envs import ActionContext
+    from rlinf.envs.install import EnvInstaller
+    from rlinf.envs.sandbox import ContainerSandbox
+    from rlinf.envs.shell_env import ShellEnv
+
+    # R2-F4: Installing an out-of-tree plugin with a sandbox override persists it cleanly as single source of truth.
+    @register_env("unit_r2_plugin_env", sandbox="nono", override=True)
+    class _PluginNonoEnv(ShellEnv):
+        pass
+
+    inst_dir = tmp_path / "r2_plugin_install"
+    installer = EnvInstaller(env_dir=inst_dir)
+    try:
+        plan = installer.resolve_plan("unit_r2_plugin_env", sandbox=LocalSandbox())
+        assert plan.manifest.sandbox == "local"
+        record, rep = installer.install(plan, verify=True)
+        assert rep is not None and rep.passed
+        assert record.sandbox == "local"
+        assert record.manifest["sandbox"] == "local"
+
+        resolved = EnvRegistry.get("unit_r2_plugin_env", env_dir=inst_dir)
+        assert resolved.sandbox == "local"
+        assert resolved.loader is _PluginNonoEnv
+
+        plan2 = installer.resolve_plan("unit_r2_plugin_env")
+        assert plan2.sandbox_name == "local"
+        assert plan2.manifest.sandbox == "local"
+    finally:
+        EnvRegistry.unregister("unit_r2_plugin_env")
+
+    # R2-F3d: Paused ContainerSandbox is never recyclable or reported healthy for warm standby.
+    csb = ContainerSandbox(image="python:3.11-slim")
+    csb._alive = True
+    csb.container_id = "fake-cid"
+    csb._cli = "docker"
+    assert csb.is_recyclable() is True
+    csb._paused = True
+    assert csb.is_recyclable() is False
+
+    async def _run_async() -> None:
+        assert await csb.health() is False
+
+        # R2-F1: evaluate() on a bound initialized slot activates _lease_active and releases on close().
+        async with EnvServer(
+            _EvalBatchedLeaseEnv, batched=True, num_envs=[2, 2]
+        ) as srv:
+            async with EnvClient(srv.url, env_index=0) as c1:
+                ev = await c1.evaluate()
+                assert ev.success is True
+                assert c1._lease_active is True
+            assert len(srv._leases) == 0
+            async with EnvClient(srv.url, env_index=0) as c2:
+                obs, _ = await c2.reset()
+                assert obs == [0, 0]
+
+        # R2-F2 / R3-F2: Torch-free process ignores inherited GPU device hint on BOTH server and client.
+        import rlinf.scheduler.connection.http as _http_mod
+
+        monkeypatch.setattr(_http_mod, "_torch", None)
+        async with EnvServer(CounterEnv, num_envs=1, device="cuda:0") as srv:
+            async with srv.client(transport="http-json") as c:
+                health = await c.health()
+                assert health["meta"]["device"] is None
+                obs, _ = await c.reset(seed=3)
+                assert obs == {"pos": 3}
+            async with EnvClient(
+                srv.url, device="cuda:0", transport="http-json"
+            ) as c_direct:
+                obs2, _ = await c_direct.reset(seed=7)
+                assert obs2 == {"pos": 7}
+        monkeypatch.undo()
+
+        # R2-F3a/b/c: Non-pausable envs stay paused_envs=0; outer wrappers run on ProcessSandbox pause/resume;
+        #             reset()/step() clears paused_envs on custom-offload envs.
+        async with EnvServer(CounterEnv, num_envs=1) as srv:
+            async with srv.client() as c:
+                await c.reset()
+                await c.pause()
+                assert (await c.health())["paused_envs"] == 0
+
+        wrapper_events: list[str] = []
+
+        class _OffloadHookWrapper:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def reset(self, *args: Any, **kwargs: Any) -> Any:
+                return self._inner.reset(*args, **kwargs)
+
+            def step(self, action: Any) -> Any:
+                return self._inner.step(action)
+
+            def offload(self) -> None:
+                wrapper_events.append("offload")
+                self._inner.offload()
+
+            def onload(self) -> None:
+                wrapper_events.append("onload")
+                self._inner.onload()
+
+            def close(self) -> None:
+                self._inner.close()
+
+        async with EnvServer(
+            _StatefulRespawnEnv,
+            num_envs=1,
+            sandbox=ProcessSandbox(offload="process_respawn"),
+            wrappers=[_OffloadHookWrapper],
+        ) as srv:
+            async with srv.client() as c:
+                await c.reset(seed=2)
+                await c.pause()
+                assert (await c.health())["paused_envs"] == 1
+                await c.resume()
+                assert (await c.health())["paused_envs"] == 0
+        assert wrapper_events == ["offload", "onload"]
+
+        async with EnvServer(_EvalBatchedLeaseEnv, batched=True, num_envs=2) as srv:
+            async with srv.client() as c:
+                await c.reset()
+                await c.pause()
+                assert (await c.health())["paused_envs"] == 1
+                await c.step([0, 0])
+                assert (await c.health())["paused_envs"] == 0
+                await c.pause()
+                assert (await c.health())["paused_envs"] == 1
+                await c.reset()
+                assert (await c.health())["paused_envs"] == 0
+
+        # R2-F5: Non-integer env_index returns HTTP 400 (not 500), and chunk_step uses a slot snapshot
+        #        so concurrent /close_env during prepare_actions cannot crash with NoneType.
+        prep_entered = asyncio.Event()
+        prep_release = asyncio.Event()
+
+        class _SlowPrepareChunkEnv(VectorEnv):
+            def __init__(self, num_envs: int = 1) -> None:
+                self.num_envs = int(num_envs)
+
+            def reset(self, *, seed=None, options=None):
+                del seed, options
+                return [0], {}
+
+            def step(self, action):
+                return [action], [0.0], [False], [False], {}
+
+            async def prepare_actions(self, raw_actions, ctx):
+                del ctx
+                prep_entered.set()
+                await prep_release.wait()
+                return raw_actions
+
+            def chunk_step(self, actions):
+                return {"chunk": actions}
+
+        async with EnvServer(_SlowPrepareChunkEnv, batched=True, num_envs=1) as srv:
+            with pytest.raises(RPCError) as bad_idx_exc:
+                await srv._handle_step(
+                    {"lease_id": "l1", "env_index": "abc", "action": 1}
+                )
+            assert bad_idx_exc.value.status == 400
+
+            async with srv.client() as root:
+                c0 = root[0]
+                await c0.reset()
+                ctx = ActionContext(
+                    model_type="openpi", num_action_chunks=1, action_dim=1
+                )
+                chunk_task = asyncio.create_task(
+                    c0.chunk_step([[0.0]], action_context=ctx)
+                )
+                await asyncio.wait_for(prep_entered.wait(), timeout=5.0)
+                close_task = asyncio.create_task(
+                    srv._handle_close_env({"lease_id": c0.lease_id, "env_index": 0})
+                )
+                await asyncio.sleep(0.05)
+                prep_release.set()
+                res = await chunk_task
+                assert res == {"chunk": [[0.0]]}
+                await close_task
+
+        # R3-F1: Concurrent cancel_group during fork() does not leak branch slots or over-count cancelled leases.
+        fork_entered = asyncio.Event()
+        fork_release = asyncio.Event()
+
+        class _SlowForkStateEnv(Env):
+            def __init__(self) -> None:
+                self.pos = 0
+
+            def reset(self, *, seed=None, options=None):
+                del options
+                self.pos = int(seed or 0)
+                return {"pos": self.pos}, {}
+
+            def step(self, action):
+                self.pos += int(action)
+                return {"pos": self.pos}, 0.0, False, False, {}
+
+            async def get_state(self) -> dict[str, int]:
+                fork_entered.set()
+                await fork_release.wait()
+                return {"pos": self.pos}
+
+            async def load_state(self, state: dict[str, int]) -> None:
+                self.pos = int(state["pos"])
+
+        async with EnvServer(_SlowForkStateEnv, num_envs=3) as srv:
+            async with srv.client() as c_parent, srv.client() as c_admin:
+                await c_parent.reset(seed=5, group_id="g-r3-fork")
+                fork_task = asyncio.create_task(c_parent.fork(2))
+                await asyncio.wait_for(fork_entered.wait(), timeout=5.0)
+                cancelled_count = await c_admin.cancel_group("g-r3-fork")
+                assert cancelled_count == 1
+                fork_release.set()
+                with pytest.raises(RPCError) as fork_exc:
+                    await fork_task
+                assert fork_exc.value.status == 409
+                assert all(
+                    e.is_free and not e.releasing and e.inflight_ops == 0
+                    for e in srv._envs
+                )
+                # All 3 slots remain immediately claimable after cancelled fork.
+                clients = [srv.client() for _ in range(3)]
+                try:
+                    for idx, cli in enumerate(clients):
+                        await cli.connect()
+                        obs_i, _ = await cli.reset(seed=idx)
+                        assert obs_i == {"pos": idx}
+                finally:
+                    for cli in clients:
+                        await cli.close()
+
+        # R3-F3: EnvServer.serve_forever() cancels an in-progress start() on stop_event and always closes.
+        start_entered = asyncio.Event()
+        closed_called = False
+        srv_cancel = EnvServer(CounterEnv, num_envs=1)
+
+        async def _slow_start() -> EnvServer[Any]:
+            start_entered.set()
+            await asyncio.sleep(60.0)
+            return srv_cancel
+
+        orig_close = srv_cancel.close
+
+        async def _tracking_close() -> None:
+            nonlocal closed_called
+            closed_called = True
+            await orig_close()
+
+        monkeypatch.setattr(srv_cancel, "start", _slow_start)
+        monkeypatch.setattr(srv_cancel, "close", _tracking_close)
+        stop_evt = asyncio.Event()
+        ready_called = False
+
+        def _mark_ready(_srv: Any) -> None:
+            nonlocal ready_called
+            ready_called = True
+
+        serve_task = asyncio.create_task(
+            srv_cancel.serve_forever(on_ready=_mark_ready, stop_event=stop_evt)
+        )
+        await asyncio.wait_for(start_entered.wait(), timeout=5.0)
+        stop_evt.set()
+        await asyncio.wait_for(serve_task, timeout=5.0)
+        assert ready_called is False
+        assert closed_called is True
+
+        # R4-F1: Failed pre-reset RPCs and fork() on an initialized bound slot roll back auto-claimed leases.
+        class _BatchedNoEvalEnv(VectorEnv):
+            def __init__(self, num_envs: int = 2) -> None:
+                self.num_envs = int(num_envs)
+
+            def reset(self, *, seed=None, options=None):
+                del options
+                val = int(seed or 0)
+                return [val] * self.num_envs, {}
+
+            def step(self, action):
+                return (
+                    [action] * self.num_envs,
+                    [0.0] * self.num_envs,
+                    [False] * self.num_envs,
+                    [False] * self.num_envs,
+                    {},
+                )
+
+        async with EnvServer(_BatchedNoEvalEnv, batched=True, num_envs=[2]) as srv:
+            async with EnvClient(srv.url, env_index=0) as c_fail:
+                with pytest.raises(RPCError) as eval_err:
+                    await c_fail.evaluate()
+                assert eval_err.value.status == 400
+                assert c_fail._lease_active is False
+                assert len(srv._leases) == 0
+                assert srv._envs[0].is_free is True
+
+                with pytest.raises(RPCError) as fork_err:
+                    await c_fail.fork(1)
+                assert fork_err.value.status == 409
+                assert c_fail._lease_active is False
+                assert len(srv._leases) == 0
+                assert srv._envs[0].is_free is True
+
+            async with EnvClient(srv.url, env_index=0) as c_next:
+                obs_ok, _ = await c_next.reset(seed=2)
+                assert obs_ok == [2, 2]
+
+        # R4-F2: External task cancellation of serve_forever() during start() cancels child tasks with no unhandled exceptions.
+        loop_exceptions: list[dict[str, Any]] = []
+        loop = asyncio.get_running_loop()
+        prev_handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, ctx: loop_exceptions.append(ctx))
+        try:
+            ext_start_entered = asyncio.Event()
+            srv_ext = EnvServer(CounterEnv, num_envs=1)
+
+            async def _slow_start_impl() -> None:
+                ext_start_entered.set()
+                await asyncio.sleep(60.0)
+
+            monkeypatch.setattr(srv_ext, "_start_impl", _slow_start_impl)
+            ext_task = asyncio.create_task(srv_ext.serve_forever())
+            await asyncio.wait_for(ext_start_entered.wait(), timeout=5.0)
+            ext_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await ext_task
+            await asyncio.sleep(0)
+            assert loop_exceptions == []
+        finally:
+            loop.set_exception_handler(prev_handler)
+
+        # R4-F3: EnvRegistry.from_raw_manifest() loads RLINF_EXT_MODULE plugins before inheriting base fields.
+        ext_mod_dir = tmp_path / "r4_ext_pkg"
+        ext_mod_dir.mkdir()
+        (ext_mod_dir / "r4_ext_plugin.py").write_text(
+            "from rlinf.envs import Env, register_env\n"
+            "@register_env('unit_r4_ext_sim')\n"
+            "class UnitR4ExtSim(Env):\n"
+            "    def reset(self, *, seed=None, options=None):\n"
+            "        return {'ok': True}, {}\n"
+            "    def step(self, action):\n"
+            "        return {'a': action}, 0.0, False, False, {}\n",
+            encoding="utf-8",
+        )
+        monkeypatch.syspath_prepend(str(ext_mod_dir))
+        monkeypatch.setenv("RLINF_EXT_MODULE", "r4_ext_plugin")
+        try:
+            inherited = EnvRegistry.from_raw_manifest(
+                {"name": "unit_r4_ext_sim", "sandbox": "local"}
+            )
+            assert inherited.loader is not None
+            assert inherited.sandbox == "local"
+        finally:
+            EnvRegistry.unregister("unit_r4_ext_sim")
+            sys.modules.pop("r4_ext_plugin", None)
+
+    asyncio.run(_run_async())

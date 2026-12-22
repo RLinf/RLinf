@@ -223,18 +223,18 @@ class SandboxRegistry:
         return {name: sb_cls.probe() for name, sb_cls in sandboxes}
 
     @classmethod
-    def resolve_with_caps(
+    def resolve_blueprint(
         cls,
         manifest: EnvManifest,
         *,
         override: Sandbox | None = None,
-    ) -> tuple[Sandbox | None, SandboxCapabilities | None]:
-        """Validate and return ``(blueprint, capabilities)`` with a single ``probe()`` call.
+    ) -> Sandbox | None:
+        """Validate and return an unstarted :class:`Sandbox` blueprint without host probing.
 
         Raises:
             TypeError: If ``override`` is not a :class:`Sandbox` instance.
             ValueError: If ``override`` has already been started.
-            RuntimeError: If the sandbox class is unregistered or unavailable on this host.
+            RuntimeError: If the declared sandbox name is unregistered.
         """
         if override is not None:
             if not isinstance(override, Sandbox):
@@ -247,9 +247,8 @@ class SandboxRegistry:
                     f"Expected an unstarted Sandbox blueprint, got started "
                     f"{type(override).__name__} ({override.instance_id!r})."
                 )
-            blueprint = override.clone()
-            sandbox_cls = type(blueprint)
-        elif manifest.sandbox is not None:
+            return override.clone()
+        if manifest.sandbox is not None:
             try:
                 sandbox_cls = cls.get(manifest.sandbox)
             except KeyError as exc:
@@ -257,11 +256,25 @@ class SandboxRegistry:
                     f"Sandbox {manifest.sandbox!r} for environment {manifest.name!r} "
                     f"is unavailable: {exc}"
                 ) from exc
-            blueprint = sandbox_cls()
-        else:
-            return None, None
+            return sandbox_cls()
+        return None
 
-        caps = sandbox_cls.probe()
+    @classmethod
+    def resolve_with_caps(
+        cls,
+        manifest: EnvManifest,
+        *,
+        override: Sandbox | None = None,
+    ) -> tuple[Sandbox | None, SandboxCapabilities | None]:
+        """Validate and return ``(blueprint, capabilities)`` with a single ``probe()`` call.
+
+        Raises:
+            RuntimeError: If the resolved sandbox is unavailable on this host.
+        """
+        blueprint = cls.resolve_blueprint(manifest, override=override)
+        if blueprint is None:
+            return None, None
+        caps = type(blueprint).probe()
         if not caps.available:
             reason = caps.reason or "unavailable"
             raise RuntimeError(

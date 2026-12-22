@@ -89,8 +89,8 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._executed: bool = False
 
     def is_recyclable(self) -> bool:
-        """Executed containers may hold residual ``/tmp`` or process state and must not be recycled."""
-        return not self._tainted and not self._executed
+        """Executed or paused containers must not be recycled into the warm standby pool."""
+        return not self._tainted and not self._executed and not self._paused
 
     def to_config(self) -> dict[str, Any]:
         data = super().to_config()
@@ -358,14 +358,21 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         if (
             not self._alive
             or self._tainted
+            or self._paused
             or self.container_id is None
             or not self._cli
         ):
             return False
         rc, stdout, _ = await self._run_cli(
-            [self._cli, "inspect", "-f", "{{.State.Running}}", self.container_id]
+            [
+                self._cli,
+                "inspect",
+                "-f",
+                "{{.State.Running}} {{.State.Paused}}",
+                self.container_id,
+            ]
         )
-        return rc == 0 and stdout.strip().lower() == "true"
+        return rc == 0 and stdout.strip().lower() == "true false"
 
     async def reset(self) -> None:
         self._require_alive()

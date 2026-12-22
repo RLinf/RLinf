@@ -25,7 +25,6 @@ import asyncio
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -506,21 +505,12 @@ class EnvCLI:
                         shutil.rmtree(spec_dir, ignore_errors=True)
                         raise
 
-            async def _serve_forever() -> int:
-                stop_event = asyncio.Event()
-                loop = asyncio.get_running_loop()
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    try:
-                        loop.add_signal_handler(sig, stop_event.set)
-                    except NotImplementedError:
-                        pass
-                async with server:
-                    stream.write(f"{server.format_banner()}\n")
-                    stream.flush()
-                    await stop_event.wait()
-                return 0
+            def _announce(srv: object) -> None:
+                stream.write(f"{server.format_banner()}\n")
+                stream.flush()
 
-            return asyncio.run(_serve_forever())
+            asyncio.run(server.serve_forever(on_ready=_announce))
+            return 0
 
         err_stream.write(f"error: unknown env subcommand {args.env_command!r}\n")
         err_stream.flush()

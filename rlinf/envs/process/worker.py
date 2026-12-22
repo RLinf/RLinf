@@ -392,6 +392,13 @@ class _ProcessWorker:
                     self._handle_close()
                     break
 
+                if op == "reset_with_is_start":
+                    is_start_val, args, kwargs = payload
+                    self._handle_call(
+                        ("reset", args, kwargs), set_is_start=bool(is_start_val)
+                    )
+                    continue
+
                 if op != "call":
                     self._conn.send(
                         ("error", ("RuntimeError", f"Unknown worker op {op!r}.", ""))
@@ -433,21 +440,21 @@ class _ProcessWorker:
         self._conn.send(("ok", None))
 
     def _handle_call(
-        self, payload: tuple[str, tuple[Any, ...], dict[str, Any]]
+        self,
+        payload: tuple[str, tuple[Any, ...], dict[str, Any]],
+        *,
+        set_is_start: bool | None = None,
     ) -> None:
         method_name, args, kwargs = payload
         try:
-            call_kwargs = dict(kwargs)
-            if method_name == "reset" and "is_start" in call_kwargs:
-                is_start_val = call_kwargs.pop("is_start")
-                if is_start_val is not None:
-                    self._env.is_start = bool(is_start_val)
+            if set_is_start is not None:
+                self._env.is_start = set_is_start
             target = getattr(self._env, method_name)
             if not callable(target):
                 raise TypeError(
                     f"Attribute {method_name!r} on {type(self._env).__name__} is not callable."
                 )
-            result = target(*args, **call_kwargs)
+            result = target(*args, **kwargs)
             if inspect.isawaitable(result):
                 result = self._async_runner.run(result)
         except Exception as exc:
@@ -881,6 +888,12 @@ class _ProcessPool(Generic[EnvT]):
                     )
                     sent.append(idx)
                 except TimeoutError as exc:
+                    _ProcessWorker.dump_hung_child_tracebacks(
+                        self._procs[idx],
+                        label=f"{self._LABEL_PREFIX} {idx}",
+                        action=send_action,
+                        timeout_s=self._rpc_timeout_s,
+                    )
                     err = TimeoutError(
                         f"{self._LABEL_PREFIX} {idx} timed out {send_action}."
                     )

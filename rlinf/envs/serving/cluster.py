@@ -28,7 +28,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
-from rlinf.scheduler.connection.http import HTTPServer
+from rlinf.scheduler.connection.http import HTTPClient, HTTPServer
 from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
 from ..manifest import EnvManifest
@@ -153,6 +153,7 @@ class EnvServerShardWorker(Worker):
             "url": advertised_url,
             "methods": sorted(server.allowed_methods),
             "meta": dict(server.meta),
+            "warm_count": server.warm_count,
             "envs": [
                 {
                     "url": advertised_url,
@@ -199,6 +200,7 @@ class ClusterShardManager:
         self.shard_urls: list[str] = []
         self.methods: set[str] = set()
         self.meta: dict[str, Any] = {}
+        self.warm_count: int = 0
         self.head_http: HTTPServer | None = None
 
     async def start(
@@ -249,6 +251,9 @@ class ClusterShardManager:
             self.shard_urls = shard_urls
             self.methods = methods_union
             self.meta = merged_meta
+            self.warm_count = sum(
+                int(info.get("warm_count", 0)) for info in shard_infos
+            )
 
             head_http = HTTPServer(
                 host=host,
@@ -258,35 +263,47 @@ class ClusterShardManager:
             )
 
             async def _head_health() -> dict[str, Any]:
-                import aiohttp
-
                 active_total = 0
                 warm_total = 0
                 paused_total = 0
-                timeout = aiohttp.ClientTimeout(total=10.0)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
+                unreachable_shards: list[str] = []
 
-                    async def _query(url: str) -> tuple[int, int, int]:
-                        try:
-                            async with session.get(f"{url}/health") as resp:
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    return (
-                                        int(data.get("active_envs", 0)),
-                                        int(data.get("warm_count", 0)),
-                                        int(data.get("paused_envs", 0)),
-                                    )
-                        except Exception:
-                            pass
-                        return 0, 0, 0
+                async def _query(url: str) -> tuple[int, int, int, bool]:
+                    try:
+                        async with HTTPClient(
+                            url, transport="http-json", timeout_s=10.0
+                        ) as http:
+                            data = await http.get("/health", timeout_s=10.0)
+                        if isinstance(data, Mapping) and (
+                            not data.get("status") or data.get("status") == "ok"
+                        ):
+                            return (
+                                int(data.get("active_envs", 0)),
+                                int(data.get("warm_count", 0)),
+                                int(data.get("paused_envs", 0)),
+                                True,
+                            )
+                    except Exception:
+                        pass
+                    return 0, 0, 0, False
 
-                    results = await asyncio.gather(*(_query(u) for u in shard_urls))
-                    for active_n, warm_n, paused_n in results:
-                        active_total += active_n
-                        warm_total += warm_n
-                        paused_total += paused_n
-                return {
-                    "status": "ok",
+                results = await asyncio.gather(*(_query(u) for u in shard_urls))
+                for url, (active_n, warm_n, paused_n, ok) in zip(shard_urls, results):
+                    if not ok:
+                        unreachable_shards.append(url)
+                        continue
+                    active_total += active_n
+                    warm_total += warm_n
+                    paused_total += paused_n
+
+                if not unreachable_shards:
+                    status = "ok"
+                elif len(unreachable_shards) == len(shard_urls):
+                    status = "unhealthy"
+                else:
+                    status = "degraded"
+                payload: dict[str, Any] = {
+                    "status": status,
                     "env_name": env_name,
                     "batched": batched,
                     "num_envs": total_num_envs,
@@ -301,6 +318,9 @@ class ClusterShardManager:
                     "meta": dict(merged_meta),
                     "lease_ttl_s": shard_spec.get("lease_ttl_s"),
                 }
+                if unreachable_shards:
+                    payload["unreachable_shards"] = unreachable_shards
+                return payload
 
             head_http.get("/health", _head_health)
             await head_http.start()

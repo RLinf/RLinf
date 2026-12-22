@@ -22,7 +22,6 @@ import contextlib
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -281,35 +280,32 @@ class IsolatedVenvProcess:
                 ),
                 wrappers=wrappers,
             )
-            stop_event = asyncio.Event()
-            loop = asyncio.get_running_loop()
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                with contextlib.suppress(NotImplementedError):
-                    loop.add_signal_handler(sig, stop_event.set)
-            try:
-                await server.start()
-            except BaseException as exc:
+
+            def _on_start_error(exc: BaseException) -> None:
                 if ready_path is not None:
                     cls.write_json_atomic(ready_path, {"error": repr(exc)})
-                raise
-            if ready_path is not None:
-                cls.write_json_atomic(
-                    ready_path,
-                    {
-                        "url": server.url,
-                        "pid": os.getpid(),
-                        "envs": server.env_descriptors(),
-                        "methods": sorted(server.allowed_methods),
-                        "meta": dict(server.meta),
-                    },
-                )
-            if spec.get("announce_banner"):
-                sys.stdout.write(f"{server.format_banner()}\n")
-                sys.stdout.flush()
-            try:
-                await stop_event.wait()
-            finally:
-                await server.close()
+
+            def _on_ready(srv: EnvServer[Any]) -> None:
+                if ready_path is not None:
+                    cls.write_json_atomic(
+                        ready_path,
+                        {
+                            "url": srv.url,
+                            "pid": os.getpid(),
+                            "envs": srv.env_descriptors(),
+                            "methods": sorted(srv.allowed_methods),
+                            "meta": dict(srv.meta),
+                            "warm_count": srv.warm_count,
+                        },
+                    )
+                if spec.get("announce_banner"):
+                    sys.stdout.write(f"{srv.format_banner()}\n")
+                    sys.stdout.flush()
+
+            await server.serve_forever(
+                on_ready=_on_ready,
+                on_start_error=_on_start_error,
+            )
             return 0
 
         return asyncio.run(_main())

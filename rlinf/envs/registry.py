@@ -184,38 +184,46 @@ class EnvRegistry:
         return env_entry if isinstance(env_entry, dict) else None
 
     @classmethod
-    def get_installed_sandbox(
-        cls, name: str, *, env_dir: str | Path | None = None
-    ) -> str | None:
-        """Return the sandbox type recorded when ``name`` was installed in ``env_dir``."""
-        entry = cls._read_dir_entry(str(name), env_dir)
-        if entry is None:
-            return None
-        installed_sb = entry.get("sandbox")
-        return str(installed_sb) if installed_sb else None
-
-    @classmethod
     def from_raw_manifest(cls, raw: Mapping[str, Any]) -> EnvManifest:
         """Build an :class:`EnvManifest` from raw YAML/JSON, inheriting omitted fields."""
         cls._load_builtins()
+        cls.load_external()
         manifest = EnvManifest.from_dict(raw)
         with cls._LOCK:
             base = cls._MANIFESTS.get(manifest.name) or cls._DISCOVERED.get(
                 manifest.name
             )
-        if base is not None and not raw.get("loader"):
-            # Minimal manifests for registered environments may only declare install
-            # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
+        raw_loader = raw.get("loader")
+        same_as_base_loader = (
+            base is not None
+            and raw_loader is not None
+            and raw_loader == EnvManifest.serialize_loader(base.loader)
+        )
+        if base is not None and (not raw_loader or same_as_base_loader):
+            # Minimal or installed manifests for registered environments may only
+            # override install metadata (e.g. deps/sandbox/python); inherit omitted
+            # fields and keep live in-process loader objects when unchanged.
             overrides: dict[str, Any] = {}
             for field_name in (
                 "batched",
-                "loader",
                 "physical",
+                "image",
+                "deps",
+                "network",
+                "resources",
+                "python",
+                "verify_import",
             ):
                 if field_name not in raw or raw[field_name] is None:
                     overrides[field_name] = getattr(base, field_name)
+            if not raw_loader or same_as_base_loader:
+                overrides["loader"] = base.loader
             if "sandbox" not in raw and base.sandbox is not None:
                 overrides["sandbox"] = base.sandbox
+            if "env_vars" not in raw or raw["env_vars"] is None:
+                overrides["env_vars"] = dict(base.env_vars)
+            elif base.env_vars:
+                overrides["env_vars"] = {**base.env_vars, **manifest.env_vars}
             if overrides:
                 manifest = replace(manifest, **overrides)
         return manifest
@@ -232,7 +240,11 @@ class EnvRegistry:
             return None
         manifest = cls.from_raw_manifest(raw)
         installed_sb = env_entry.get("sandbox")
-        if installed_sb and str(installed_sb) != manifest.sandbox:
+        if (
+            "sandbox" not in raw
+            and installed_sb
+            and str(installed_sb) != manifest.sandbox
+        ):
             manifest = replace(manifest, sandbox=str(installed_sb))
         return manifest
 
@@ -246,8 +258,8 @@ class EnvRegistry:
         """Resolve an environment manifest by name across all registration sources.
 
         Lookup order:
-        1. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
-        2. Installed declarative manifests in ``<env_dir>/registry.json``.
+        1. Installed declarative manifests in ``<env_dir>/registry.json`` (when ``env_dir`` is given).
+        2. Explicitly registered manifests (in-process, entry points, ``RLINF_EXT_MODULE``).
         3. Auto-discovered in-tree environments under ``rlinf.envs``.
 
         Raises:
@@ -256,14 +268,14 @@ class EnvRegistry:
         cls._load_builtins()
         cls.load_external()
         canonical = str(name)
+        from_dir = cls._load_dir_manifest(canonical, env_dir)
+        if from_dir is not None:
+            return from_dir
+
         with cls._LOCK:
             registered = cls._MANIFESTS.get(canonical)
         if registered is not None:
             return registered
-
-        from_dir = cls._load_dir_manifest(canonical, env_dir)
-        if from_dir is not None:
-            return from_dir
 
         with cls._LOCK:
             discovered = cls._DISCOVERED.get(canonical)

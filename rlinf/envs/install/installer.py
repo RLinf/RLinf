@@ -232,6 +232,10 @@ class EnvInstaller:
             manifest, override=sandbox
         )
         self._validate_manifest_sandbox(manifest, resolved_sandbox, caps)
+        manifest = replace(
+            manifest,
+            sandbox=resolved_sandbox.name if resolved_sandbox is not None else None,
+        )
         slot_dir = self.env_dir / "envs" / manifest.name
 
         steps: list[str] = [f"create slot {slot_dir}"]
@@ -448,23 +452,16 @@ class EnvInstaller:
     ) -> VerifyReport:
         """Stage 4 (Verify): run a live quick check on an installed environment."""
         start = time.monotonic()
-        reg = self._store.read()
-        entry = (reg.get("envs") or {}).get(name)
         resolved_manifest = (
             manifest
             if manifest is not None
             else EnvRegistry.get(name, env_dir=self.env_dir)
         )
-        manifest_for_resolve = resolved_manifest
-        if sandbox is _UNSET and manifest is None and entry and entry.get("sandbox"):
-            manifest_for_resolve = replace(
-                resolved_manifest, sandbox=str(entry["sandbox"])
-            )
         override_sb: Sandbox | None = None if sandbox is _UNSET else sandbox
         inst, inst_caps = SandboxRegistry.resolve_with_caps(
-            manifest_for_resolve, override=override_sb
+            resolved_manifest, override=override_sb
         )
-        self._validate_manifest_sandbox(manifest_for_resolve, inst, inst_caps)
+        self._validate_manifest_sandbox(resolved_manifest, inst, inst_caps)
         if inst is None or inst_caps is None or not inst_caps.supports_exec:
             py_candidate = (
                 self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
@@ -528,20 +525,40 @@ class EnvInstaller:
                 py_candidate = (
                     self.env_dir / "envs" / resolved_manifest.name / "bin" / "python"
                 )
-                python_cmd = (
-                    str(py_candidate)
-                    if isinstance(inst, LocalWorkspaceSandbox)
-                    and py_candidate.is_file()
-                    else "python3"
-                )
-                res = await inst.exec(
-                    [
-                        python_cmd,
-                        "-c",
-                        "import importlib, sys; importlib.import_module(sys.argv[1])",
-                        resolved_manifest.verify_import,
-                    ],
-                )
+                if isinstance(inst, LocalWorkspaceSandbox) and py_candidate.is_file():
+                    host_proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [
+                            str(py_candidate),
+                            "-c",
+                            "import importlib, sys; importlib.import_module(sys.argv[1])",
+                            resolved_manifest.verify_import,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if host_proc.returncode != 0:
+                        return VerifyReport(
+                            name=name,
+                            sandbox=inst.name,
+                            passed=False,
+                            detail=(
+                                f"exit={host_proc.returncode}, "
+                                f"stderr={host_proc.stderr.strip()}"
+                            ),
+                            duration_s=time.monotonic() - start,
+                        )
+                    res = await inst.exec("echo rlinf-env-ok")
+                else:
+                    res = await inst.exec(
+                        [
+                            "python3",
+                            "-c",
+                            "import importlib, sys; importlib.import_module(sys.argv[1])",
+                            resolved_manifest.verify_import,
+                        ],
+                    )
             else:
                 res = await inst.exec("echo rlinf-env-ok")
             passed = res.exit_code == 0 and not res.timed_out
@@ -608,9 +625,6 @@ class EnvInstaller:
 
         if name is not None:
             manifest = EnvRegistry.get(name, env_dir=self.env_dir)
-            installed_sb = EnvRegistry.get_installed_sandbox(name, env_dir=self.env_dir)
-            if installed_sb and installed_sb != manifest.sandbox:
-                manifest = replace(manifest, sandbox=installed_sb)
             try:
                 chosen, chosen_caps = SandboxRegistry.resolve_with_caps(manifest)
                 self._validate_manifest_sandbox(manifest, chosen, chosen_caps)
