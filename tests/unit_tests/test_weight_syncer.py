@@ -5128,6 +5128,40 @@ class TestMegatronSGLangWeightSync:
         assert replies == []
         assert not any(event[0] == "flush" for event in events)
 
+    def test_sglang_sync_hf_weight_reuses_name_renamer_across_buckets(
+        self, weight_sync_receiver, monkeypatch
+    ):
+        from rlinf.hybrid_engines.sglang.common.io_struct import SyncHFWeightInput
+
+        expected = {
+            f"weight_{i}": torch.tensor([[float(i), float(i + 1)]]) for i in range(3)
+        }
+        scheduler, model, _, _ = weight_sync_receiver(
+            expected,
+            [{name: value} for name, value in expected.items()],
+            multimodal=False,
+            header=True,
+        )
+        orig_renamer = scheduler._hf_to_sglang_name
+        rename_calls = 0
+
+        def _counting_renamer(m):
+            nonlocal rename_calls
+            rename_calls += 1
+            return orig_renamer(m)
+
+        monkeypatch.setattr(scheduler, "_hf_to_sglang_name", _counting_renamer)
+        scheduler.sync_hf_weight(SyncHFWeightInput())
+        assert rename_calls == 1
+        for name, value in expected.items():
+            _assert_tensor_bits_equal(model.get_parameter(name), value)
+
+        # Direct batch_load_hf_weight(bucket) with rename=None still builds a renamer.
+        updated = torch.tensor([[9.0, 10.0]])
+        scheduler.batch_load_hf_weight({"weight_0": updated})
+        assert rename_calls == 2
+        _assert_tensor_bits_equal(model.get_parameter("weight_0"), updated)
+
     @pytest.mark.parametrize(
         "load_mtp,corrupt",
         [
@@ -6887,6 +6921,47 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
             f"Expected 1 bucket at 100B capacity, got {len(buckets)}"
         )
         assert set(buckets[0].keys()) == {"w0", "w1"}
+
+        # Exercise BucketWeightSyncer's iter_named_tensor_buckets with real DTensors.
+        bucketed = {}
+        dt_items = [
+            ("even_d0", dt_even_d0),
+            ("uneven_d0", dt_uneven_d0),
+            ("even_d1", dt_even_d1),
+            ("int_d0", dt_int_d0),
+            ("repl", dt_repl),
+        ]
+        for b in iter_named_tensor_buckets(
+            dt_items,
+            version=7,
+            bucket_size=64,
+            bucket_device="cpu",
+            dtype_resolver=lambda _k, dt: (
+                torch.float16 if dt.is_floating_point else dt
+            ),
+        ):
+            for k, v in b.items():
+                if k not in (
+                    BucketWeightSyncer._TOTAL_BUCKETS_KEY,
+                    BucketWeightSyncer._SYNCER_VERSION_KEY,
+                ):
+                    bucketed[k] = v
+        assert torch.equal(bucketed["even_d0"], src_even_d0.to(torch.float16))
+        assert torch.equal(bucketed["uneven_d0"], src_uneven_d0.to(torch.float16))
+        assert torch.equal(bucketed["even_d1"], src_even_d1.to(torch.float16))
+        assert torch.equal(bucketed["int_d0"], src_int_d0)
+        assert torch.equal(bucketed["repl"], src_repl.to(torch.float16))
+
+        # Non-tensor input raises TypeError before accessing tensor attributes.
+        with pytest.raises(TypeError, match="Expected torch.Tensor or DTensor"):
+            materialize_tensors([None])  # type: ignore[list-item]
+
+        # Mismatched local shard shape fails fast with ValueError instead of silent asymmetric fallback.
+        bad_dt = torch.distributed.tensor.DTensor.from_local(
+            torch.zeros(1, 4), mesh_1d, [Shard(0)], shape=(6, 4), stride=(4, 1)
+        )
+        with pytest.raises(ValueError, match="Sharded DTensor at index 0"):
+            materialize_tensors([bad_dt])
     finally:
         dist.destroy_process_group()
 
@@ -6958,6 +7033,63 @@ def test_fsdp_actor_sync_model_to_rollout_clear_memory_policy(monkeypatch):
         _make_worker(is_disaggregated=False, enable_offload=False)
     )
     assert clear_calls == [False]
+
+
+def test_iter_named_tensor_buckets_releases_materialized_tensors_before_yield():
+    """iter_named_tensor_buckets must not retain gathered tensors across yield."""
+    import gc
+    import weakref
+
+    w1 = torch.randn(64, 64, dtype=torch.float32)
+    w2 = torch.randn(64, 64, dtype=torch.float32)
+    gen = iter_named_tensor_buckets(
+        [("w1", w1), ("w2", w2)],
+        version=1,
+        bucket_size=1024,
+        bucket_device="cpu",
+        dtype_resolver=lambda _k, _dt: torch.float16,
+    )
+    bucket0 = next(gen)
+    ref_w1 = weakref.ref(bucket0["w1"])
+    del bucket0
+    gc.collect()
+    assert ref_w1() is None, (
+        "iter_named_tensor_buckets retained materialized tensor across yield"
+    )
+    gen.close()
+
+
+def test_copy_tensors_batched_groups_by_dtype_pair(monkeypatch):
+    """_copy_tensors_batched must group mixed (dst, src) dtypes into homogeneous launches."""
+    from rlinf.utils.utils import _copy_tensors_batched
+
+    seen_dtype_pairs: list[set[tuple[torch.dtype, torch.dtype]]] = []
+    orig_foreach_copy = torch._foreach_copy_
+
+    def _recording_foreach_copy(dsts, srcs):
+        seen_dtype_pairs.append({(d.dtype, s.dtype) for d, s in zip(dsts, srcs)})
+        return orig_foreach_copy(dsts, srcs)
+
+    monkeypatch.setattr(torch, "_foreach_copy_", _recording_foreach_copy)
+
+    srcs = [
+        torch.randn(8, dtype=torch.float32),
+        torch.randn(8, dtype=torch.bfloat16),
+        torch.randn(12, dtype=torch.float32),
+        torch.arange(6, dtype=torch.int64),
+    ]
+    dsts = [
+        torch.empty(8, dtype=torch.float16),
+        torch.empty(8, dtype=torch.float16),
+        torch.empty(12, dtype=torch.float16),
+        torch.empty(6, dtype=torch.int64),
+    ]
+    _copy_tensors_batched(dsts, srcs)
+
+    # Only the 2-element (float16, float32) group launches _foreach_copy_; singletons copy directly.
+    assert seen_dtype_pairs == [{(torch.float16, torch.float32)}]
+    for dst, src in zip(dsts, srcs):
+        assert torch.equal(dst, src.to(dst.dtype))
 
 
 if __name__ == "__main__":

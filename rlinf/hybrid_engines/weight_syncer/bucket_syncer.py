@@ -88,20 +88,26 @@ def iter_named_tensor_buckets(
     if len(bucket_plan) == 0:
         raise ValueError("No parameters to sync")
 
-    bucket: dict[str, torch.Tensor] = {
-        BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
-            len(bucket_plan), dtype=torch.int32, device=bucket_device
-        ),
-        BucketWeightSyncer._SYNCER_VERSION_KEY: torch.as_tensor(
-            version, dtype=torch.int32, device=bucket_device
-        ),
-    }
-    for bucket_items in bucket_plan:
+    for index, bucket_items in enumerate(bucket_plan):
+        bucket: dict[str, torch.Tensor] = (
+            {
+                BucketWeightSyncer._TOTAL_BUCKETS_KEY: torch.tensor(
+                    len(bucket_plan), dtype=torch.int32, device=bucket_device
+                ),
+                BucketWeightSyncer._SYNCER_VERSION_KEY: torch.as_tensor(
+                    version, dtype=torch.int32, device=bucket_device
+                ),
+            }
+            if index == 0
+            else {}
+        )
         gathered = materialize_tensors(
             [value for _, value, _ in bucket_items],
             dtypes=[transport_dtype for _, _, transport_dtype in bucket_items],
         )
-        for (key, _, transport_dtype), tensor in zip(bucket_items, gathered):
+        gathered.reverse()
+        for key, _, transport_dtype in bucket_items:
+            tensor = gathered.pop()
             if tensor.device != bucket_device or tensor.dtype != transport_dtype:
                 use_non_blocking = tensor.device == bucket_device or (
                     tensor.device.type == "cpu" and tensor.is_pinned()
@@ -112,12 +118,13 @@ def iter_named_tensor_buckets(
                     non_blocking=use_non_blocking,
                 )
             bucket[key] = tensor
-        yield bucket
-        bucket = {}
-
-    if bucket:
-        yield bucket
-        bucket = {}
+            del tensor
+        del gathered
+        # Hand off sole ownership before suspending at yield so caller
+        # `del bucket` frees device memory before the next materialize call.
+        pending = [bucket]
+        del bucket
+        yield pending.pop()
 
 
 class BucketWeightSyncer(WeightSyncer):

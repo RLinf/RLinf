@@ -62,17 +62,33 @@ _COALESCE_ALIGN = 16
 
 
 def _copy_tensors_batched(dsts: list[torch.Tensor], srcs: list[torch.Tensor]) -> None:
-    """Copy paired tensors via a fused ``_foreach_copy_`` launch when supported."""
+    """Copy paired tensors via fused ``_foreach_copy_`` launches grouped by dtype."""
     if not dsts:
         return
     if len(dsts) == 1:
         dsts[0].copy_(srcs[0])
         return
-    try:
-        torch._foreach_copy_(dsts, srcs)  # pyright: ignore[reportPrivateImportUsage]
-    except RuntimeError:
-        for dst, src in zip(dsts, srcs):
-            dst.copy_(src)
+    groups: dict[
+        tuple[torch.dtype, torch.dtype],
+        tuple[list[torch.Tensor], list[torch.Tensor]],
+    ] = {}
+    for dst, src in zip(dsts, srcs):
+        key = (dst.dtype, src.dtype)
+        pair = groups.get(key)
+        if pair is None:
+            groups[key] = ([dst], [src])
+        else:
+            pair[0].append(dst)
+            pair[1].append(src)
+    for g_dsts, g_srcs in groups.values():
+        if len(g_dsts) == 1:
+            g_dsts[0].copy_(g_srcs[0])
+            continue
+        try:
+            torch._foreach_copy_(g_dsts, g_srcs)  # pyright: ignore[reportPrivateImportUsage]
+        except RuntimeError:
+            for dst, src in zip(g_dsts, g_srcs):
+                dst.copy_(src)
 
 
 def materialize_tensor(tensor: torch.Tensor | DTensor) -> torch.Tensor:
@@ -164,6 +180,10 @@ def materialize_tensors(
     # Phase 1: Classify tensors into zero-comm fast paths, coalesced 1-D Shard
     # groups, and generic DTensor.full_tensor() fallbacks.
     for idx, tensor in enumerate(tensors):
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError(
+                f"Expected torch.Tensor or DTensor at index {idx}, got {type(tensor).__name__}."
+            )
         req_dtype = dtypes[idx] if dtypes is not None else None
         out_dtype = (
             req_dtype
@@ -171,10 +191,6 @@ def materialize_tensors(
             else tensor.dtype
         )
         if not isinstance(tensor, DTensor):
-            if not isinstance(tensor, torch.Tensor):
-                raise TypeError(
-                    f"Expected torch.Tensor or DTensor at index {idx}, got {type(tensor).__name__}."
-                )
             if not discard_output:
                 results[idx] = (
                     tensor.to(out_dtype) if tensor.dtype != out_dtype else tensor
@@ -189,6 +205,7 @@ def materialize_tensors(
             dim_size = mesh.size(mesh_dim)
             if isinstance(placement, Replicate):
                 continue
+            # Exact type check excludes _StridedShard (which subclasses Shard on PyTorch < 2.11).
             if type(placement) is Shard:
                 if dim_size > 1:
                     active_shards.append((mesh_dim, placement.dim, dim_size))
@@ -204,8 +221,10 @@ def materialize_tensors(
         global_shape = tuple(tensor.shape)
         if len(active_shards) == 0:
             if tuple(local.shape) != global_shape:
-                fallback_entries.append((idx, tensor, out_dtype))
-                continue
+                raise ValueError(
+                    f"Replicated DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                    f"expected {global_shape}."
+                )
             if not discard_output:
                 results[idx] = (
                     local.to(out_dtype) if local.dtype != out_dtype else local
@@ -241,8 +260,11 @@ def materialize_tensors(
             + global_shape[shard_dim + 1 :]
         )
         if tuple(local.shape) != expected_local_shape:
-            fallback_entries.append((idx, tensor, out_dtype))
-            continue
+            raise ValueError(
+                f"Sharded DTensor at index {idx} has local shape {tuple(local.shape)}, "
+                f"expected {expected_local_shape} for global shape {global_shape} "
+                f"sharded on dim {shard_dim} across {group_size} ranks (local_rank={local_rank})."
+            )
 
         pg = mesh.get_group(mesh_dim)
         coalesced_groups.setdefault((pg, local.device), []).append(
