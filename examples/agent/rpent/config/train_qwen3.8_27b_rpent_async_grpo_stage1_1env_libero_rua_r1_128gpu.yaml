@@ -1,0 +1,77 @@
+# RUA-R1 Iso-Compute Environment Scaling Ablation — Run A (1-Env: LIBERO-only, 65 Steps from Qwen3.8-27B Base):
+# 128 RL GPUs (h1..h16, 32x TP=4 SGLang / TP=4 CP=2 DP=16 Megatron) + 8 Env Nodes (henv_1,2,5,6,7,8,9,10 = 1,632 LIBERO workers)
+#
+# Preserves 100% of the original Stage 1 (train_qwen3.8_27b_rpent_async_grpo_stage1_5env_80gpu.yaml / train_qwen3.8_27b_rpent_async_base.yaml)
+# algorithm, protocol, and hyperparameters:
+#   - 3-Policy TIS + IcePop [0.2, 5.0] + Dr.GRPO (group_size=8, n_minibatches=2, reject_equal_reward=true)
+#   - From Qwen3.8-27B Base from scratch (runner.resume_dir: null), max_steps: 65, save_interval: 13 (global_step_{13,26,39,52,65})
+#   - Single-tool protocol (max_parallel_read_calls: 1, max_actions_per_call: 4, max_output_retries: 1, protocol_penalty: null)
+#   - Dynamic 48k compaction (keep=6/2/2, preserve_opening_images=true)
+#   - Length penalty (soft=3072, max=8192, coef=0.15), truncation_penalty=-0.1, process_reward_envs=[robodojo, robolab] (cap=0.5)
+#   - Constant lr=1.0e-6 (lr_warmup_iters: 0, lr_decay_iters: 280), difficulty_sampler.enabled: false
+#   - Active-episode refill high-throughput mode (no max_inflight_groups / max_inflight_per_task, max_ready_buffer_factor: 1.3)
+#
+# 1-Env Quota (Stage 1 G/S/O 1,500 LIBERO tasks):
+#   - libero: min 128 / max 128 | rollout_ep 1024 (128x8) / sampling_ep 1536 (192x8 <= 1,632w - 96) | max_buf 512 (>= 455)
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - rpent_infra: sgl0522_session_mtp
+  - _self_
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage1-1env-libero-rua-r1-128gpu-step65
+  resume_dir: null
+  max_steps: 65
+  save_interval: 13
+
+actor:
+  optim:
+    lr: 1.0e-06
+  lr_sched:
+    lr_warmup_iters: 0
+    max_lr: 1.0e-06
+    min_lr: 0.0
+    lr_decay_style: constant
+    lr_decay_iters: 280
+
+rollout:
+  router:
+    max_idle_secs: 3600
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 192
+
+tools:
+  rpent:
+    open_timeout_s: 600
+
+env:
+  rpent: ${stage1_1env_libero_rua_r1_128gpu_pools}
+
+stage1_1env_libero_rua_r1_128gpu_pools:
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+    rollout_episodes: 1024    # min floor: 128 groups x 8 episodes
+    sampling_episodes: 1536   # 192 groups x 8 <= 1,632 physical workers - 96 (204w/node x 8 nodes, GPUs [5,6,7])
+
+rollout_buffer:
+  max_buffered_groups: 576
+  max_ready_buffer_factor: 1.3
+  min_groups_per_task:
+    libero: 128
+  max_groups_per_task:
+    libero: 128
+  max_buffered_per_task:
+    libero: 512
+  difficulty_sampler:
+    enabled: false

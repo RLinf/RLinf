@@ -366,7 +366,11 @@ class MegatronModelManager:
     def setup_mbridge_model_and_optimizer(self):
         # Init megatron bridge
         from megatron.bridge import AutoBridge
-        from megatron.bridge.training.config import DistributedDataParallelConfig
+
+        try:
+            from megatron.bridge.training.config import DistributedDataParallelConfig
+        except ImportError:
+            from megatron.core.distributed import DistributedDataParallelConfig
 
         self.bridge = AutoBridge.from_hf_pretrained(
             self._cfg.megatron.load,
@@ -401,6 +405,7 @@ class MegatronModelManager:
                 "expert_model_parallel_size",
                 "context_parallel_size",
                 "gradient_accumulation_fusion",
+                "attention_backend",
                 "moe_aux_loss_coeff",
                 "moe_router_bias_update_rate",
             }
@@ -409,6 +414,23 @@ class MegatronModelManager:
                     continue
                 if name in _mbridge_user_override_fields:
                     # Runtime/training field: user override is legitimate.
+                    setattr(provider, name, getattr(self.transformer_config, name))
+            for name in (
+                "recompute_modules",
+                "persist_layer_norm",
+                "bias_activation_fusion",
+                "bias_dropout_fusion",
+                "masked_softmax_fusion",
+                "apply_rope_fusion",
+                "fp8",
+                "fp8_recipe",
+                "fp8_param",
+            ):
+                if (
+                    name in provider_field_names
+                    and self._cfg.model.get(name, None) is not None
+                    and hasattr(self.transformer_config, name)
+                ):
                     setattr(provider, name, getattr(self.transformer_config, name))
         else:
             for name in provider_field_names:
@@ -467,14 +489,22 @@ class MegatronModelManager:
 
         provider.finalize()
         self.provider = provider
-        ddp_config = DistributedDataParallelConfig(
-            use_distributed_optimizer=self._cfg.optim.use_distributed_optimizer,
-            overlap_grad_reduce=self._cfg.optim.get("overlap_grad_reduce", False),
-            overlap_param_gather=self._cfg.optim.get("overlap_param_gather", False),
-            check_for_nan_in_grad=True,
-            grad_reduce_in_fp32=True,
-        )
-        ddp_config.finalize()
+        ddp_kwargs = {
+            "use_distributed_optimizer": self._cfg.optim.use_distributed_optimizer,
+            "overlap_grad_reduce": self._cfg.optim.get("overlap_grad_reduce", False),
+            "overlap_param_gather": self._cfg.optim.get("overlap_param_gather", False),
+            "check_for_nan_in_grad": True,
+            "grad_reduce_in_fp32": True,
+        }
+        if self._cfg.megatron.get("ddp_pad_buckets_for_high_nccl_busbw", False):
+            ddp_kwargs["pad_buckets_for_high_nccl_busbw"] = True
+        if self._cfg.megatron.get("ddp_average_in_collective", False):
+            ddp_kwargs["average_in_collective"] = True
+        if self._cfg.megatron.get("ddp_bucket_size", None) is not None:
+            ddp_kwargs["bucket_size"] = self._cfg.megatron.ddp_bucket_size
+        ddp_config = DistributedDataParallelConfig(**ddp_kwargs)
+        if hasattr(ddp_config, "finalize"):
+            ddp_config.finalize()
 
         # Get Megatron Model
         with _bridge_shared_embeddings():
@@ -681,8 +711,35 @@ class MegatronModelManager:
         if hasattr(self, "megatron_type") and self.megatron_type == "sft":
             return
 
-        self.offload_model_weights_and_grad()
-        self.offload_megatron_optimizer()
+        cfg = getattr(self, "_cfg", None)
+        offload_weight = bool(
+            getattr(
+                self,
+                "offload_weight",
+                cfg.get("offload_weight", True) if cfg is not None else True,
+            )
+        )
+        offload_grad = bool(
+            getattr(
+                self,
+                "offload_grad",
+                cfg.get("offload_grad", True) if cfg is not None else True,
+            )
+        )
+        offload_opt = bool(
+            getattr(
+                self,
+                "offload_optimizer",
+                cfg.get("offload_optimizer", True) if cfg is not None else True,
+            )
+        )
+        if offload_weight or offload_grad:
+            self.offload_model_weights_and_grad(
+                offload_grad=offload_grad,
+                offload_weight=offload_weight,
+            )
+        if offload_opt:
+            self.offload_megatron_optimizer()
 
     def save_checkpoint(
         self,
@@ -704,6 +761,7 @@ class MegatronModelManager:
                     show_progress=(torch.distributed.get_rank() == 0),
                     strict=True,
                 )
+                gc.collect()
             # for the next training, we also need to save the megatron checkpoint
 
             args = get_args()
@@ -717,6 +775,220 @@ class MegatronModelManager:
                 checkpointing_context=self.checkpoint_context,
                 preprocess_common_state_dict_fn=preprocess_common_state_dict,
             )
+
+    @staticmethod
+    @contextmanager
+    def _preserve_hdo_params_around_dummy_step():
+        """Prevent HybridDeviceOptimizer.dummy_step() from mutating loaded GPU weights.
+
+        During ``DistributedOptimizer.load_state_dict``, Megatron invokes
+        ``HybridDeviceOptimizer.dummy_step()`` when ``len(optimizer.state) == 0``,
+        which injects ``torch.randn_like(param)`` gradients and runs ``step()``,
+        perturbing the live ``orig_param`` shards that ``load_checkpoint`` just
+        populated from ``model_optim_rng.pt``.
+        """
+        try:
+            from megatron.core.optimizer.cpu_offloading.hybrid_optimizer import (
+                HybridDeviceOptimizer,
+            )
+        except ImportError:
+            yield
+            return
+
+        orig_dummy_step = HybridDeviceOptimizer.dummy_step
+
+        def _clean_dummy_step(hdo_self):
+            saved_params = [
+                (param, param.detach().clone())
+                for group in hdo_self.param_groups
+                for param in group["params"]
+            ]
+            try:
+                return orig_dummy_step(hdo_self)
+            except KeyError:
+                if torch.cuda.is_available():
+                    raise
+                return False, None, None
+            finally:
+                h2d_stream = getattr(hdo_self, "_h2d_stream", None)
+                if h2d_stream is not None and torch.cuda.is_available():
+                    torch.cuda.current_stream().wait_stream(h2d_stream)
+                for param, saved in saved_params:
+                    param.data.copy_(saved)
+
+        HybridDeviceOptimizer.dummy_step = _clean_dummy_step
+        try:
+            yield
+        finally:
+            HybridDeviceOptimizer.dummy_step = orig_dummy_step
+
+    def _resync_optimizer_and_model_params_after_load(self) -> None:
+        """Sync HybridDeviceOptimizer sub-optimizers, main shards, and DP full buffers.
+
+        Megatron's ``DistributedOptimizer.load_parameter_state_from_dp_zero`` writes
+        ``master_param``, ``exp_avg``, and ``exp_avg_sq`` into ``hdo.state`` without
+        calling ``hdo._sync_hdo_state_to_sub_optimizers()``, leaving ``cpu_optimizers``
+        desynchronized and any ``dummy_step()``-mutated local shards stale.
+
+        Follows the strict unidirectional recovery order:
+          checkpoint HDO state -> HDO sub-optimizers & main_params
+          -> local 1/DP model shards (_copy_main_params_to_model_params)
+          -> full DP model buffers (bucket_group.start_param_sync(force_sync=True))
+        NEVER calls ``optimizer.reload_model_params()``.
+        """
+        optimizer = getattr(self, "optimizer", None)
+        if optimizer is None:
+            return
+        sub_opts = getattr(optimizer, "chained_optimizers", None)
+        if sub_opts is None:
+            sub_opts = [optimizer]
+
+        any_main_copied = False
+        for opt in sub_opts:
+            inner_opt = getattr(opt, "optimizer", opt)
+            sync_fn = getattr(inner_opt, "_sync_hdo_state_to_sub_optimizers", None)
+            if callable(sync_fn):
+                hdo_state = getattr(inner_opt, "state", None)
+                if (
+                    inner_opt.__class__.__name__ == "HybridDeviceOptimizer"
+                    and isinstance(hdo_state, dict)
+                    and len(hdo_state) == 0
+                ):
+                    # Base/release checkpoint with no optimizer state loaded: copy
+                    # freshly loaded model params into HDO inner params and do not
+                    # overwrite model shards from empty optimizer state.
+                    for orig_param, inner_param in getattr(
+                        inner_opt, "param_to_inner_param", {}
+                    ).items():
+                        if inner_param is not orig_param:
+                            inner_param.data.copy_(orig_param.data)
+                    continue
+
+                orig_update_fp32 = getattr(
+                    inner_opt, "_update_fp32_params_by_new_state", None
+                )
+
+                def _safe_update_fp32(hdo=inner_opt):
+                    if not getattr(hdo, "param_update_in_fp32", False):
+                        return
+                    for param, state in getattr(hdo, "state", {}).items():
+                        if not isinstance(state, dict) or "master_param" not in state:
+                            continue
+                        target = (getattr(hdo, "param_to_fp32_param", None) or {}).get(
+                            param
+                        )
+                        if target is None:
+                            target = (
+                                getattr(hdo, "param_to_inner_param", None) or {}
+                            ).get(param)
+                        if target is not None:
+                            target.data.copy_(state["master_param"])
+
+                if orig_update_fp32 is not None:
+                    inner_opt._update_fp32_params_by_new_state = _safe_update_fp32
+                try:
+                    sync_fn()
+                finally:
+                    if orig_update_fp32 is not None:
+                        inner_opt._update_fp32_params_by_new_state = orig_update_fp32
+
+                param_to_fp32 = getattr(inner_opt, "param_to_fp32_param", None) or {}
+                for param, fp32_param in param_to_fp32.items():
+                    if param is not fp32_param:
+                        param.data.copy_(fp32_param.data)
+
+            copy_main_fn = getattr(opt, "_copy_main_params_to_model_params", None)
+            if callable(copy_main_fn):
+                copy_main_fn()
+                any_main_copied = True
+
+        raw_model = getattr(self, "model", None)
+        model_chunks = (
+            list(raw_model)
+            if isinstance(raw_model, (list, tuple))
+            else ([raw_model] if raw_model is not None else [])
+        )
+        if model_chunks and all(
+            hasattr(chunk, "bucket_groups") and chunk.bucket_groups
+            for chunk in model_chunks
+        ):
+            for chunk in model_chunks:
+                for bg in chunk.bucket_groups:
+                    bg.start_param_sync(force_sync=True)
+                    if getattr(
+                        bg, "param_gather_handle", None
+                    ) is not None and callable(getattr(bg, "finish_param_sync", None)):
+                        bg.finish_param_sync()
+        elif any_main_copied:
+            for opt in sub_opts:
+                gather_fn = getattr(opt, "all_gather_model_params", None)
+                if callable(gather_fn):
+                    gather_fn()
+
+    def _sync_hdo_after_checkpoint_load(self) -> None:
+        """Backward-compatible alias for ``_resync_optimizer_and_model_params_after_load``."""
+        self._resync_optimizer_and_model_params_after_load()
+
+    def _sync_overridden_lr_scheduler_param_groups(self) -> None:
+        """Propagate overridden scheduler min_lr/max_lr into optimizer param_groups.
+
+        Megatron's ``get_megatron_optimizer`` stores ``min_lr`` and ``max_lr`` on each
+        ``param_group``, and ``optimizer.load_state_dict`` restores the checkpoint's old
+        values (e.g. Stage 1's ``min_lr=0.0``) even when ``override_opt_param_scheduler``
+        is enabled. Because ``OptimizerParamScheduler.get_lr`` prefers
+        ``param_group.get('min_lr', self.min_lr)``, those stale per-group fields silently
+        override the new scheduler config unless explicitly rewritten and stepped.
+        """
+        optimizer = getattr(self, "optimizer", None)
+        lr_scheduler = getattr(self, "lr_scheduler", None)
+        if optimizer is None or lr_scheduler is None:
+            return
+
+        sched_min_lr = float(lr_scheduler.min_lr)
+        sched_max_lr = float(lr_scheduler.max_lr)
+
+        visited_opts: set[int] = set()
+        visited_pgs: set[int] = set()
+        all_opts: list = []
+        queue: list = [optimizer]
+        while queue:
+            opt = queue.pop(0)
+            if opt is None or id(opt) in visited_opts:
+                continue
+            visited_opts.add(id(opt))
+            all_opts.append(opt)
+            for pg in getattr(opt, "param_groups", None) or ():
+                if not isinstance(pg, dict) or id(pg) in visited_pgs:
+                    continue
+                visited_pgs.add(id(pg))
+                lr_mult = float(pg.get("lr_mult", 1.0))
+                if "min_lr" in pg:
+                    pg["min_lr"] = sched_min_lr * lr_mult
+                if "max_lr" in pg:
+                    pg["max_lr"] = sched_max_lr * lr_mult
+
+            chained = getattr(opt, "chained_optimizers", None)
+            if chained:
+                queue.extend(chained)
+            inner = getattr(opt, "optimizer", None)
+            if inner is not None and inner is not opt:
+                queue.append(inner)
+            sub_opts = getattr(opt, "sub_optimizers", None)
+            if sub_opts:
+                queue.extend(sub_opts)
+            cpu_opts = getattr(opt, "cpu_optimizers", None)
+            if cpu_opts:
+                queue.extend(cpu_opts)
+            gpu_opt = getattr(opt, "gpu_optimizer", None)
+            if gpu_opt is not None:
+                queue.append(gpu_opt)
+
+        lr_scheduler.step(increment=0)
+
+        for opt in all_opts:
+            sync_pg_fn = getattr(opt, "_sync_hdo_param_groups_to_sub_optimizers", None)
+            if callable(sync_pg_fn):
+                sync_pg_fn()
 
     def load_checkpoint(self, load_path):
         with self.ensure_onloaded_and_then_offload():
@@ -733,12 +1005,23 @@ class MegatronModelManager:
 
             torch.load = trusted_torch_load
             try:
-                load_checkpoint(
-                    self.model,
-                    self.optimizer,
-                    self.lr_scheduler,
-                    checkpointing_context=self.checkpoint_context,
-                )
+                with self._preserve_hdo_params_around_dummy_step():
+                    load_checkpoint(
+                        self.model,
+                        self.optimizer,
+                        self.lr_scheduler,
+                        checkpointing_context=self.checkpoint_context,
+                    )
+                if self.optimizer is not None and not getattr(
+                    args, "no_load_optim", False
+                ):
+                    self._resync_optimizer_and_model_params_after_load()
+                if (
+                    getattr(args, "override_opt_param_scheduler", False)
+                    and self.optimizer is not None
+                    and self.lr_scheduler is not None
+                ):
+                    self._sync_overridden_lr_scheduler_param_groups()
             finally:
                 torch.load = original_torch_load
 

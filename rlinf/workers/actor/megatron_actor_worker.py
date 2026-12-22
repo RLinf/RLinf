@@ -20,11 +20,11 @@ from megatron.core import parallel_state
 from megatron.training.training import unwrap_model
 from megatron.training.utils import average_losses_across_data_parallel_group
 from omegaconf import DictConfig
-from torch.multiprocessing.reductions import reduce_tensor
 
 from rlinf.algorithms.registry import policy_loss
 from rlinf.algorithms.utils import apply_importance_sampling_correction, kl_penalty
 from rlinf.utils.distributed import (
+    pack_collocated_ipc_state_dict,
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
@@ -479,11 +479,13 @@ class MegatronActor(MegatronWorker):
         # prev_full_sd keeps it alive until the next bucket's wait.
         send_handles = []
         prev_full_sd = None
+        prev_staging: list[torch.Tensor] = []
         for bucket_idx, bucket_weight in enumerate(model_bucket_list):
             for send_handle in send_handles:
                 send_handle.wait()
             send_handles = []
             prev_full_sd = None
+            prev_staging = []
 
             # Every rank enters the gather: its collectives run on the TP / EP /
             # PP groups, which a rank with no rollout target still belongs to.
@@ -498,12 +500,9 @@ class MegatronActor(MegatronWorker):
                         dst_lm_head_rank=self.dst_lm_head_rank,
                         dst_shared_rank=self.dst_shared_rank,
                     )
-                    buffer = {k: reduce_tensor(v) for k, v in buffer.items()}
+                    buffer, staging_tensors = pack_collocated_ipc_state_dict(buffer)
                     if bucket_idx == 0:
-                        buffer["bucket_length"] = torch.tensor(
-                            [len(model_bucket_list)],
-                            device=torch.cuda.current_device(),
-                        )
+                        buffer["bucket_length"] = len(model_bucket_list)
                     send_handle = self.send(
                         buffer,
                         self.rollout_group_name,
@@ -512,6 +511,7 @@ class MegatronActor(MegatronWorker):
                     )
                     send_handles.append(send_handle)
                     del buffer
+                    prev_staging = staging_tensors
                 else:
                     # Disaggregate: narrow and send per target.
                     for target_idx in range(self.num_weight_targets):
@@ -535,18 +535,21 @@ class MegatronActor(MegatronWorker):
                         )
                         send_handles.append(send_handle)
                         del buffer
-                # Keeping one bucket's full_sd alive into the next bucket
-                # overlaps communication with the next gather, at a peak of
-                # two full_sd that bucket_capacity budgets for. A rank with
-                # no target has no send to anchor, so it skips this anchor
-                # and the del below frees its bucket right away.
-                prev_full_sd = full_sd
+                    # Keeping one bucket's full_sd alive into the next bucket
+                    # overlaps communication with the next gather, at a peak of
+                    # two full_sd that bucket_capacity budgets for.
+                    prev_full_sd = full_sd
             del full_sd
 
         for send_handle in send_handles:
             send_handle.wait()
-        # Release the last bucket's full_sd, now that its sends are done.
-        del send_handles, prev_full_sd
+        # Release the last bucket's full_sd and staging tensors once sends finish.
+        del send_handles, prev_full_sd, prev_staging
+        if (
+            self.rollout_sync_mode == RolloutSyncMode.COLLOCATED
+            and torch.cuda.is_available()
+        ):
+            torch.cuda.ipc_collect()
 
         if (
             self.placement_mode == PlacementMode.COLLOCATED

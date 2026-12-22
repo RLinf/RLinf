@@ -1,0 +1,148 @@
+# @package _global_
+# Pure-infra acceleration overlay for SGLang 0.5.22 + SessionServer + NEXTN MTP +
+# FLOP DP Balance + Dynamic Batching + Megatron Fusions + CUDA 13 runtime env.
+#
+# ZERO algorithmic drift vs train_qwen3.8_27b_rpent_async_base.yaml:
+#   - Does NOT touch Dr.GRPO, 3-Policy TIS/IcePop, loss_scales, sampling_params,
+#     reward/protocol penalties, or curriculum sampling.
+#   - Switch back to the legacy Channel path with 1 CLI flag:
+#       rpent_infra=channel_legacy
+
+runner:
+  enable_dynamic_batch_size: true
+  max_tokens_per_mbs: 32768
+  logprob_max_tokens_per_mbs: 65536
+  overlap_actor_batch_prep: true
+
+tools:
+  rpent:
+    store_images_on_disk: false  # SessionServer streams deduplicated aligned multimodal tensors in memory
+
+rollout:
+  gpu_memory_utilization: 0.82
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+  sglang:
+    backend_type: server
+    align_multimodal_inputs: true
+    attention_backend: fa3
+    mm_attention_backend: fa3
+    disable_overlap_schedule: false
+    disable_fast_image_processor: false
+    enable_dynamic_batch_tokenizer: false
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    mamba_radix_cache_strategy: extra_buffer
+    mamba_full_memory_ratio: 1.3
+    decode_log_interval: 200
+    env:
+      SGLANG_ENABLE_SPEC_V2: "1"
+      SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
+      SGLANG_MM_BUFFER_SIZE_MB: "0"
+  router:
+    type: sglang
+    policy: manual
+    assignment_mode: min_load
+    disable_retries: true
+    disable_health_check: true
+    request_timeout_secs: 3600
+    max_idle_secs: 600
+    max_concurrent_requests: -1
+    log_level: warn
+  env_vars:
+    PATH: ${oc.env:RPENT_PATH,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/rlinf_sgl0522/bin:${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    SGLANG_ENABLE_SPEC_V2: "1"
+    SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE: rlinf.hybrid_engines.sglang.multimodal.processors
+    SGLANG_MM_PRECOMPUTE_HASH: "1"
+    SGLANG_MM_BUFFER_SIZE_MB: "0"
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NCCL_MAX_CTAS: "8"
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
+
+agentloop:
+  env_vars:
+    PATH: ${oc.env:RPENT_PATH,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/rlinf_sgl0522/bin:${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NCCL_MAX_CTAS: "8"
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
+
+session_server:
+  enable: true
+  group_name: SessionServer
+  host: 0.0.0.0
+  port: 8030
+  num_servers: 16
+  payload_shards: 4
+  routing_granularity: half_group
+  fold_continuous_turns: true
+  verify_assembly: false
+  early_close_trajectories: true
+  notify_trajectory_finished: true
+  max_pending_payload_bytes: 4294967296
+  payload_put_timeout_s: 600.0
+  generate_timeout_s: 3600.0
+  engine_keep_alive_s: 120
+  keep_alive_s: 15
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/Megatron-LM}
+    PATH: ${oc.env:RPENT_PATH,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/rlinf_sgl0522/bin:${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+    PYTORCH_ALLOC_CONF: expandable_segments:False
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NCCL_MAX_CTAS: "8"
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override
+
+actor:
+  response_only_logits: true
+  enable_dp_load_balance: true
+  multimodal:
+    prefetch_batches: 0
+  model:
+    attention_backend: fused  # cuDNN 9.24 Hopper FusedAttention (supports head_dim=256 + CP=2 + thd; FA4 lacks CP)
+    persist_layer_norm: true
+    bias_activation_fusion: true
+    bias_dropout_fusion: true
+    masked_softmax_fusion: true
+    apply_rope_fusion: false
+    gradient_accumulation_fusion: true
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+    optimizer_enable_pin: true
+  megatron:
+    ddp_pad_buckets_for_high_nccl_busbw: true
+  env_vars:
+    PATH: ${oc.env:RPENT_PATH,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/rlinf_sgl0522/bin:${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}
+    CUDA_HOME: ${oc.env:CUDA_HOME,${oc.env:RPENT_STAGE_ROOT,/path/to/rpent_stage}/envs/cuda13_home}
+    LD_LIBRARY_PATH: ${oc.env:RPENT_LD_LIBRARY_PATH,${oc.env:LD_LIBRARY_PATH,/usr/lib/x86_64-linux-gnu}}
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    CUDNN_FRONTEND_CUDART_LIB_NAME: libcudart.so.13
+    CUDA_DEVICE_MAX_CONNECTIONS: "1"
+    NCCL_MAX_CTAS: "8"
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: override

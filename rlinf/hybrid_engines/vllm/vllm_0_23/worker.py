@@ -21,6 +21,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu_worker import Worker as _VllmInnerWorker
 
 from rlinf.scheduler import Worker as _RLinfWorker
+from rlinf.utils.distributed import unpack_collocated_ipc_state_dict
 from rlinf.utils.placement import PlacementMode
 from rlinf.workers.rollout.utils import RankMapper
 
@@ -95,23 +96,18 @@ class VLLMWorker(_VllmInnerWorker):
         model = self.model_runner.model
         colocate = self.placement_mode == PlacementMode.COLLOCATED
         batch_weight = []
+        ipc_owners = []
         if colocate:
-            for name, handle in state_dict.items():
-                func, args = handle
-                list_args = list(args)
-                # NOTE: the key is to change device id to the current device id
-                # in case two processes have different CUDA_VISIBLE_DEVICES
-                list_args[6] = torch.cuda.current_device()
-                new_weight = func(*list_args)
-                batch_weight.append((name, new_weight))
+            batch_weight, ipc_owners = unpack_collocated_ipc_state_dict(
+                state_dict, torch.cuda.current_device()
+            )
             model.load_weights(batch_weight)
         else:
             # disaggregate mode, recv tensor directly
             model.load_weights(state_dict.items())
 
-        for name, weight in batch_weight:
-            del weight
         batch_weight.clear()
+        ipc_owners.clear()
 
     def sync_hf_weight(self) -> None:
         use_cudagraph = not self.rlinf_config.rollout.enforce_eager

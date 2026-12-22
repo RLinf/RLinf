@@ -1,0 +1,26 @@
+{
+  "tasks": {
+    "DrawSVG-v1": "Trace the given SVG outline on the canvas with a red line.",
+    "DrawTriangle-v1": "Trace the triangular outline on the canvas with a red line.",
+    "FMBAssembly1Easy-v1": "Fit the green bridge piece onto the red assembly board.",
+    "LiftPegUpright-v1": "Stand the peg upright on the table.",
+    "PegInsertionSide-v1": "Insert the orange end of the peg into the hole in the box.",
+    "PickCube-v1": "Pick up the red cube and hold it at the target position.",
+    "PickCubeSO100-v1": "Pick up the red cube and hold it at the target position.",
+    "PickCubeWidowXAI-v1": "Pick up the red cube and hold it at the target position.",
+    "PickSingleYCB-v1": "Pick up the object and hold it at the target position.",
+    "PlaceSphere-v1": "Leave the sphere resting in the center of the shallow bin.",
+    "PlugCharger-v1": "Plug the charger into the socket.",
+    "PokeCube-v1": "Use the peg to push the red cube into the target region.",
+    "PullCube-v1": "Pull the cube into the target region.",
+    "PullCubeTool-v1": "Use the L-shaped tool to pull the distant cube within reach.",
+    "PushCube-v1": "Push the cube across the table into the target region.",
+    "PushT-v1": "Push the T-shaped block until it overlaps the matching target.",
+    "RollBall-v1": "Roll the ball into the target region at the far end of the table.",
+    "SO100GraspCube-v1": "Hold the cube off the table with the arm in its rest pose.",
+    "StackCube-v1": "Stack the red cube on the green cube and leave it balanced there.",
+    "StackPyramid-v1": "Build a pyramid with the red and green cubes side by side and the blue cube on top.",
+    "TwoRobotPickCube-v1": "Use the two arms to bring the red cube to the target position.",
+    "TwoRobotStackCube-v1": "Stack the blue cube on the green cube in the target region and release both cubes."
+  }
+}

@@ -396,6 +396,42 @@ def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool):
     return partitions
 
 
+# Calibrated to match veRL's calculate_workload (12*h^2*S + 2*h*S^2 for 7B dense,
+# h=4096 -> a = 6*h = 24576). Hybrid linear-attention models pass a larger
+# model-derived hidden_coeff reflecting their sparser full-attention layers.
+DEFAULT_FLOP_HIDDEN_COEFF = 24576
+
+
+def estimate_sequence_flop_cost(
+    seqlen: int,
+    hidden_coeff: int = DEFAULT_FLOP_HIDDEN_COEFF,
+) -> int:
+    """Quadratic+linear FLOP proxy ``a * S + S^2`` for Transformer/hybrid layers.
+
+    Balancing by token sum alone leaves two 5K sequences paired against one 10K
+    sequence unbalanced in quadratic attention cost; weighting partitions by
+    this proxy evens wall-clock microbatch latency across variable-length rows.
+    """
+    return int(hidden_coeff * seqlen + seqlen * seqlen)
+
+
+def get_flop_balanced_partitions(
+    seqlen_list: list[int],
+    k_partitions: int,
+    equal_size: bool = False,
+    hidden_coeff: int = DEFAULT_FLOP_HIDDEN_COEFF,
+) -> list[list[int]]:
+    """Partition indices into ``k_partitions`` minimizing quadratic FLOP spread."""
+    costs = [
+        estimate_sequence_flop_cost(s, hidden_coeff=hidden_coeff) for s in seqlen_list
+    ]
+    return get_seqlen_balanced_partitions(
+        seqlen_list=costs,
+        k_partitions=k_partitions,
+        equal_size=equal_size,
+    )
+
+
 def get_seqlen_balanced_partitions(
     seqlen_list: list[int], k_partitions: int, equal_size: bool
 ):
@@ -502,6 +538,8 @@ def get_iterator_dynamic(
     same_micro_num_in_dp=True,
     min_num_micro_batch=None,
     seq_len_effective: Optional[torch.Tensor] = None,
+    balance_by_flops: bool = False,
+    flop_hidden_coeff: int = DEFAULT_FLOP_HIDDEN_COEFF,
 ) -> tuple[Iterator, list[list[int]], int]:
     """
     Split a batch into microbatches based on max token length or fixed number
@@ -555,12 +593,31 @@ def get_iterator_dynamic(
 
         valid_max_token = 0
         while valid_max_token == 0:
-            # Use get_seqlen_balanced_partitions for partitioning
-            partitions = get_seqlen_balanced_partitions(
-                seqlen_list=seq_len_list,
-                k_partitions=num_micro_batches,
-                equal_size=False,
-            )
+            # Prefer FLOP-balanced partitions when requested; fall back to pure
+            # token-sum balancing at the same microbatch count if quadratic
+            # weighting would exceed max_tokens_per_mbs.
+            if balance_by_flops:
+                partitions = get_flop_balanced_partitions(
+                    seqlen_list=seq_len_list,
+                    k_partitions=num_micro_batches,
+                    equal_size=False,
+                    hidden_coeff=flop_hidden_coeff,
+                )
+                if any(
+                    sum(seq_len_list[idx] for idx in partition) > max_tokens_per_mbs
+                    for partition in partitions
+                ):
+                    partitions = get_seqlen_balanced_partitions(
+                        seqlen_list=seq_len_list,
+                        k_partitions=num_micro_batches,
+                        equal_size=False,
+                    )
+            else:
+                partitions = get_seqlen_balanced_partitions(
+                    seqlen_list=seq_len_list,
+                    k_partitions=num_micro_batches,
+                    equal_size=False,
+                )
 
             # Create microbatches
             valid_max_token = 1
@@ -681,6 +738,8 @@ def split_dynamic_batch_size(
     max_tokens_per_mbs: int,
     microbatch_group_size_per_vp_stage: int,
     seq_len_effective: Optional[torch.Tensor] = None,
+    balance_by_flops: bool = False,
+    flop_hidden_coeff: int = DEFAULT_FLOP_HIDDEN_COEFF,
 ) -> tuple[Iterator, int, int, list[list[int]]]:
     """Split a global batch using dynamic batch sizing."""
     max_tokens_per_mbs = max_tokens_per_mbs * cp_world_size
@@ -692,6 +751,8 @@ def split_dynamic_batch_size(
             num_batches_divided_by=microbatch_group_size_per_vp_stage,
             max_tokens_per_mbs=max_tokens_per_mbs,
             seq_len_effective=seq_len_effective,
+            balance_by_flops=balance_by_flops,
+            flop_hidden_coeff=flop_hidden_coeff,
         )
         assert n_micro_batch % microbatch_group_size_per_vp_stage == 0, (
             f"micro_batches {data_iter} must be divisible by microbatch_group_size_per_vp_stage {microbatch_group_size_per_vp_stage} for megatron backend"
@@ -701,6 +762,8 @@ def split_dynamic_batch_size(
             batch,
             max_tokens_per_mbs=max_tokens_per_mbs,
             seq_len_effective=seq_len_effective,
+            balance_by_flops=balance_by_flops,
+            flop_hidden_coeff=flop_hidden_coeff,
         )
     total_seqlen = max_tokens_per_mbs
     return data_iter, total_seqlen, n_micro_batch, indices

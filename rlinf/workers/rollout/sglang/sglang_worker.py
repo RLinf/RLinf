@@ -14,25 +14,31 @@
 
 import asyncio
 import copy
-import dataclasses
 import sys
-import traceback
 from typing import Any, Literal, Optional
+from uuid import uuid4
 
 from omegaconf import DictConfig, OmegaConf
 from sglang.srt.server_args import ServerArgs
 from transformers import AutoTokenizer
 
-from rlinf.config import torch_dtype_from_precision
+from rlinf.config import (
+    align_multimodal_inputs_enabled,
+    release_image_replay_enabled,
+    torch_dtype_from_precision,
+)
 from rlinf.data.schema.reasoning_requests import RolloutRequest, SeqGroupInfo
 from rlinf.data.schema.reasoning_results import RolloutResult
+from rlinf.hybrid_engines.sglang.common.token_metadata import decode_generation_result
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.scheduler.dynamic_scheduler.manager import RolloutScalingScheduler
 from rlinf.scheduler.dynamic_scheduler.utils import (
     get_scheduler_channel,
 )
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.rollout.backend import RlinfContext
+from rlinf.workers.rollout.sglang import sglang_version
 from rlinf.workers.rollout.sglang.backends import make_backend
 from rlinf.workers.rollout.sglang.rendezvous import (
     broadcast_instance_readiness,
@@ -41,13 +47,18 @@ from rlinf.workers.rollout.sglang.rendezvous import (
     wait_for_instance_readiness,
     wait_for_rollout_finished,
 )
+from rlinf.workers.rollout.sglang_server_args import (
+    build_server_args,
+    get_server_args_fields,
+)
 from rlinf.workers.rollout.utils import (
     MetaInfoStatsCollector,
     RunningStatusManager,
     print_sglang_outputs,
 )
 
-_SERVER_ARGS_FIELDS = {f.name for f in dataclasses.fields(ServerArgs)}
+_COHORT_CLEANUP_TIMEOUT_S = 60
+_SERVER_ARGS_FIELDS = get_server_args_fields(ServerArgs)
 
 
 class SGLangWorker(Worker):
@@ -74,6 +85,9 @@ class SGLangWorker(Worker):
         self.weight_reload = weight_reload
         if config_rollout is None:
             config_rollout = self._cfg.rollout
+            self._is_primary_rollout = True
+        else:
+            self._is_primary_rollout = config_rollout is self._cfg.rollout
         self._cfg_rollout = config_rollout
         self._placement = placement
         # Only the entry (node_rank 0) of a model instance serves channels
@@ -95,6 +109,11 @@ class SGLangWorker(Worker):
         self._dispatch_gate.set()
         # In-flight generate_and_send tasks of rollout_serverless.
         self._inflight_generates: set[asyncio.Task] = set()
+        self._closed_generation_cohorts = set()
+        self._generation_cohorts = {}
+        self._generation_outputs = {}
+        self._cohort_fences = {}
+        self._serverless_input_channel = None
         # The session-server data plane reads the weight version the
         # engines advertise in their responses, so every sync must also
         # write it to the engine.
@@ -186,16 +205,23 @@ class SGLangWorker(Worker):
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
             }
+        if "presence_penalty" in cfg_sampling_params:
+            sampling_params["presence_penalty"] = cfg_sampling_params.presence_penalty
         return sampling_params
 
     def _build_server_args(self) -> dict:
         """Build the shared sglang ServerArgs kwargs for the rollout backend.
 
-        Engine and Server backends consume the same product, so
-        version-compatibility branches live here only once.
+        Returns a plain dictionary so Engine and Server backends each
+        instantiate ``ServerArgs`` only once at startup, avoiding double
+        ``__post_init__`` execution and supporting both ``dataclass`` and
+        ``msgspec.Struct`` SGLang versions.
         """
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
+        enable_weights_cpu_backup = self._cfg_rollout.sglang.get(
+            "enable_weights_cpu_backup", False
+        )
         load_format = "dummy"  # dummy means randomize init weight
         if self.weight_reload == "sync":
             validate_weight_first_sync = self._cfg_rollout.get(
@@ -205,11 +231,9 @@ class SGLangWorker(Worker):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            independent_draft = (
-                self._cfg_rollout.sglang.get("speculative_algorithm") is not None
-                and not self._cfg_rollout.sync_mtp
-            )
-            # SGLang shares load_format between target and draft runners.
+            independent_draft = self._cfg_rollout.sglang.get(
+                "speculative_algorithm"
+            ) is not None and not self._cfg_rollout.get("sync_mtp", False)
             if (
                 self._cfg_rollout.validate_weight
                 or validate_weight_first_sync
@@ -219,49 +243,38 @@ class SGLangWorker(Worker):
         else:
             load_format = "auto"
 
-        # Older sglang lacks some of these fields and rejects unknown
-        # kwargs even at default values; forward only those the installed
-        # ServerArgs defines.
-        version_dependent_args = {
-            "moe_dp_size": self._cfg_rollout.sglang.get("moe_dp_size", 1),
-            "moe_a2a_backend": self._cfg_rollout.sglang.get("moe_a2a_backend", None),
-            "enable_deterministic_inference": self._cfg_rollout.sglang.get(
+        sglang_cfg = self._cfg_rollout.sglang
+        if align_multimodal_inputs_enabled(sglang_cfg):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                ensure_multimodal_processor_env,
+            )
+
+            ensure_multimodal_processor_env(sglang_version)
+
+        # Back up pretrained parameters that the actor does not synchronize.
+        if enable_weights_cpu_backup:
+            load_format = "auto"
+
+        version_dependent_defaults: dict[str, Any] = {
+            "moe_dp_size": sglang_cfg.get("moe_dp_size", 1),
+            "moe_a2a_backend": sglang_cfg.get("moe_a2a_backend", None),
+            "enable_deterministic_inference": sglang_cfg.get(
                 "enable_deterministic_inference", False
             ),
+            "nccl_port": self.acquire_free_port(),
         }
-        for name, value in self._cfg_rollout.sglang.items():
-            if value is None:
-                continue
-            if name in (
-                "mm_enable_dp_encoder",
-                "disable_radix_cache",
-            ) or name.startswith(("speculative_", "mamba_")):
-                version_dependent_args[name] = value
-        for name in list(version_dependent_args):
-            if name in _SERVER_ARGS_FIELDS:
-                continue
-            value = version_dependent_args.pop(name)
-            if name in self._cfg_rollout.sglang:
-                self.log_warning(
-                    f"sglang ServerArgs has no field {name!r}; "
-                    f"the configured value {value!r} is ignored"
-                )
 
-        server_args = ServerArgs(
-            model_path=self._cfg_rollout.model.model_path,
-            disable_cuda_graph=not use_cudagraph,
-            cuda_graph_max_bs=min(
-                self._cfg_rollout.cuda_graph_max_bs,
-                self._cfg_rollout.max_running_requests,
-            ),
-            tp_size=self._cfg_rollout.tensor_parallel_size,
+        base_args: dict[str, Any] = {
+            "model_path": self._cfg_rollout.model.model_path,
+            "disable_cuda_graph": not use_cudagraph,
+            "tp_size": self._cfg_rollout.tensor_parallel_size,
             # Expert parallel: pass ep_size explicitly. sglang derives
             # moe_tp = tp // ep // moe_dp itself. ep_size defaults to
             # tp when only enable_ep_moe is set, which is pure EP.
-            ep_size=self._cfg_rollout.sglang.get(
+            "ep_size": sglang_cfg.get(
                 "ep_size",
                 self._cfg_rollout.tensor_parallel_size
-                if self._cfg_rollout.sglang.get("enable_ep_moe", False)
+                if sglang_cfg.get("enable_ep_moe", False)
                 else 1,
             ),
             # DP-attention decouples attention TP from MoE TP: dp_size shards
@@ -269,44 +282,56 @@ class SGLangWorker(Worker):
             # moe_tp_size act on the experts, and moe_dense_tp_size on the
             # dense MLP layers. All fall back to sglang's own defaults, so
             # non-DPA configs are unaffected.
-            dp_size=self._cfg_rollout.sglang.get("dp_size", 1),
-            enable_dp_attention=self._cfg_rollout.sglang.get(
-                "enable_dp_attention", False
-            ),
-            enable_dp_lm_head=self._cfg_rollout.sglang.get("enable_dp_lm_head", False),
-            moe_dense_tp_size=self._cfg_rollout.sglang.get("moe_dense_tp_size", None),
-            mem_fraction_static=self._cfg_rollout.gpu_memory_utilization,
-            enable_memory_saver=use_cudagraph,
-            enable_torch_compile=self._cfg_rollout.sglang.use_torch_compile,
-            torch_compile_max_bs=min(
-                self._cfg_rollout.sglang.torch_compile_max_bs,
+            "dp_size": sglang_cfg.get("dp_size", 1),
+            "enable_dp_attention": sglang_cfg.get("enable_dp_attention", False),
+            "enable_dp_lm_head": sglang_cfg.get("enable_dp_lm_head", False),
+            "moe_dense_tp_size": sglang_cfg.get("moe_dense_tp_size", None),
+            "mem_fraction_static": self._cfg_rollout.gpu_memory_utilization,
+            "enable_memory_saver": sglang_cfg.get("enable_memory_saver", True),
+            "enable_weights_cpu_backup": enable_weights_cpu_backup,
+            "enable_torch_compile": sglang_cfg.use_torch_compile,
+            "torch_compile_max_bs": min(
+                sglang_cfg.torch_compile_max_bs,
                 self._cfg_rollout.max_running_requests,
             ),
-            load_format=load_format,
-            # disable_overlap_schedule=True,
-            dtype=torch_dtype_from_precision(self._cfg_rollout.model.precision),
+            "load_format": load_format,
+            "disable_overlap_schedule": sglang_cfg.get(
+                "disable_overlap_schedule", False
+            ),
+            "dtype": torch_dtype_from_precision(self._cfg_rollout.model.precision),
             # sglang will only return text/output_ids when skip_tokenizer_init=False/True
             # text is not needed in RL training, so set to True can save time.
-            skip_tokenizer_init=not self._cfg_rollout.detokenize,
+            "skip_tokenizer_init": not self._cfg_rollout.detokenize,
             # sglang will print statistics every decode_log_interval decode steps.
-            decode_log_interval=self._cfg_rollout.sglang.decode_log_interval,
-            attention_backend=self._cfg_rollout.sglang.attention_backend,
-            log_level="info",
-            max_running_requests=self._cfg_rollout.max_running_requests,
-            dist_init_addr=f"127.0.0.1:{str(self.acquire_free_port())}",
-            tool_call_parser=self._cfg_rollout.sglang.get("tool_call_parser", None),
-            trust_remote_code=self._cfg_rollout.model.trust_remote_code,
-            **version_dependent_args,
-        )
-
-        if self._cfg_rollout.sglang.get("backend_type", "engine") == "server":
+            "decode_log_interval": sglang_cfg.decode_log_interval,
+            "attention_backend": sglang_cfg.attention_backend,
+            "max_running_requests": self._cfg_rollout.max_running_requests,
+            "dist_init_addr": f"127.0.0.1:{self.acquire_free_port()}",
+            "tool_call_parser": sglang_cfg.get("tool_call_parser", None),
+            "trust_remote_code": self._cfg_rollout.model.trust_remote_code,
+        }
+        if sglang_cfg.get("backend_type", "engine") == "server":
             # Skip sglang's HTTP warmup: the Engine backend never runs it,
             # and the cache state it leaves makes Server outputs differ from
             # Engine. Readiness is checked via /health.
-            server_args.skip_server_warmup = True
+            base_args["skip_server_warmup"] = True
+
+        server_args = build_server_args(
+            base_args=base_args,
+            cuda_graph_max_bs=min(
+                self._cfg_rollout.cuda_graph_max_bs,
+                self._cfg_rollout.max_running_requests,
+            ),
+            version_dependent_defaults=version_dependent_defaults,
+            sglang_cfg=sglang_cfg,
+            valid_fields=_SERVER_ARGS_FIELDS,
+            sync_mtp=bool(self._cfg_rollout.get("sync_mtp", False)),
+            is_rl_weight_sync=self.weight_reload == "sync",
+            log_info=self.log_on_first_rank,
+        )
 
         self.log_on_first_rank(f"{server_args=}")
-        return dataclasses.asdict(server_args)
+        return server_args
 
     async def stop(self):
         """Stop the SGLang engine and finalize stats collectors."""
@@ -351,7 +376,6 @@ class SGLangWorker(Worker):
             return_logprob=False,
         )
         print_sglang_outputs(self._validate_prompts, engine_results, self._tokenizer)
-        print("===============================", flush=True)
 
     async def async_generate(
         self,
@@ -422,9 +446,10 @@ class SGLangWorker(Worker):
                     "nnodes": nnodes,
                     "node_rank": node_rank,
                 }
+        server_args = self._build_server_args()
         self._backend = make_backend(
             backend_type,
-            server_args=self._build_server_args(),
+            server_args=server_args,
             rlinf_ctx=RlinfContext(
                 parent_address=self.worker_address,
                 weight_reload=self.weight_reload,
@@ -447,16 +472,17 @@ class SGLangWorker(Worker):
         else:
             await self._backend.initialize()
         self.log_info(f"SGLang worker {self._rank} initialized.")
-        if self.weight_reload == "sync":
-            if self._cfg_rollout.validate_weight:
-                await self._validate_weight_at_first()
-            if self._placement.is_collocated:
+        if self.weight_reload == "sync" and self._cfg_rollout.validate_weight:
+            await self._validate_weight_at_first()
+        if self.weight_reload in ("sync", "cpu") and self._placement.is_collocated:
+            if self._session_server_enabled and self._is_primary_rollout:
+                self.log_info(
+                    "Deferring collocated offload until session router registration completes."
+                )
+            else:
                 await self.offload_engine()
-            if self._use_auto_scheduler:
-                asyncio.create_task(self._scheduler.main_loop())
-        elif self.weight_reload == "cpu":
-            if self._placement.is_collocated:
-                await self.offload_engine()
+        if self.weight_reload == "sync" and self._use_auto_scheduler:
+            asyncio.create_task(self._scheduler.main_loop())
 
     async def _initialize_multi_node_server_backend(self) -> None:
         """Server-backend init with instance-wide readiness signaling.
@@ -565,11 +591,13 @@ class SGLangWorker(Worker):
 
         Args:
             version: Weight version to record once the sync completes. None
-                keeps the version unchanged (the synchronous training path).
+                keeps the version unchanged for callers without version metadata.
         """
         if not self._is_model_instance_entry:
             return
-        await self._backend.sync_weights(pause_mode=self._pause_mode)
+        await self._backend.sync_weights(
+            pause_mode=self._pause_mode, weight_version=version
+        )
         if version is not None:
             self._weight_version = version
             if self._session_server_enabled:
@@ -588,7 +616,7 @@ class SGLangWorker(Worker):
             return None
         return self._backend.server_url
 
-    async def pause_generation(self, mode: str):
+    async def pause_generation(self, mode: str = "retract"):
         """Pause this instance's generation for an async weight sync.
 
         "in_place" / "retract" go to the backend (sglang-native). "drain" is
@@ -598,7 +626,6 @@ class SGLangWorker(Worker):
         """
         if not self._is_model_instance_entry:
             return
-        self._pause_mode = mode
         if mode in ("in_place", "retract"):
             await self._backend.pause_generation(mode)
         elif mode == "drain":
@@ -607,6 +634,7 @@ class SGLangWorker(Worker):
                 await asyncio.wait(self._inflight_generates)
         else:
             raise ValueError(f"Unsupported pause mode: {mode!r}")
+        self._pause_mode = mode
 
     async def continue_generation(self):
         """Resume generation after a pause (see `pause_generation`)."""
@@ -804,10 +832,24 @@ class SGLangWorker(Worker):
         channel_key: str,
         prompt_ids: list[int],
         sampling_params: Optional[dict] = None,
+        image_data: Optional[list] = None,
+        capture_images: Optional[dict] = None,
+        cohort_id: Optional[str] = None,
+        reply_started: Optional[asyncio.Event] = None,
     ):
         # Backstop for rollout_serverless's entry-rank gate; return instead
         # of raising because nobody awaits this task.
         if not self._is_model_instance_entry:
+            return
+
+        async def send(result):
+            operation = output_channel.put(result, key=channel_key, async_op=True)
+            if reply_started is not None:
+                reply_started.set()
+            await operation.async_wait()
+
+        if cohort_id is not None and cohort_id in self._closed_generation_cohorts:
+            await send({"error": "synchronous_oversample_drop"})
             return
         final_sampling_params = self._sampling_params
         if sampling_params is not None and len(sampling_params) > 0:
@@ -815,69 +857,184 @@ class SGLangWorker(Worker):
             for key, value in sampling_params.items():
                 final_sampling_params[key] = value
 
-        # Fire-and-forget: on failure, put an error payload on the same
-        # channel key so the requesting agent loop raises instead of
-        # waiting forever.
         try:
             version_start = self._weight_version
-            result = await self._backend.async_generate(
-                input_ids=prompt_ids,
-                sampling_params=final_sampling_params,
-                image_data=None,
-                return_logprob=self._return_logprobs,
-            )
-            # sglang will trim matched stop in result text, so we should only return output_ids
-            result_dict = {
-                "output_ids": result["output_ids"],
-                "finish_reason": result["meta_info"]["finish_reason"]["type"],
-                # Weight versions this call spanned: a call queued inside
-                # sglang across a sync starts on the old version and its
-                # tokens come from the new one (start != end).
-                "version_start": version_start,
-                "version_end": self._weight_version,
-            }
-            if self._return_logprobs:
-                result_dict["logprobs"] = [
-                    item[0] for item in result["meta_info"]["output_token_logprobs"]
-                ]
-        except Exception as e:
-            self.log_error(
-                f"Rollout generate request failed (channel_key={channel_key}):\n"
-                f"{traceback.format_exc()}"
-            )
-            try:
-                await output_channel.put(
-                    {"error": f"{type(e).__name__}: {e}"},
-                    key=channel_key,
-                    async_op=True,
-                ).async_wait()
-            except Exception:
-                self.log_error(
-                    f"Failed to deliver the generate error to channel_key={channel_key}"
+            captured = None
+            if capture_images is not None:
+                from rlinf.hybrid_engines.sglang.multimodal.replay import (
+                    generate_with_capture,
                 )
+
+                if not release_image_replay_enabled(self._cfg_rollout):
+                    raise ValueError(
+                        "Image capture requires SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE=rlinf.hybrid_engines.sglang.multimodal"
+                    )
+                result, captured, history = await generate_with_capture(
+                    self._backend.async_generate,
+                    prompt_ids,
+                    image_data,
+                    final_sampling_params,
+                    capture_images,
+                    self._return_logprobs,
+                )
+            else:
+                result = await self._backend.async_generate(
+                    input_ids=prompt_ids,
+                    sampling_params=final_sampling_params,
+                    image_data=image_data or None,
+                    return_logprob=self._return_logprobs,
+                )
+            if cohort_id is not None and cohort_id in self._closed_generation_cohorts:
+                await send({"error": "synchronous_oversample_drop"})
+                return
+            result_dict = decode_generation_result(
+                result, return_logprobs=self._return_logprobs
+            )
+            result_dict.update(
+                version_start=version_start, version_end=self._weight_version
+            )
+            if captured is not None:
+                result_dict.update(
+                    multimodal_input=captured,
+                    image_history=history,
+                    prompt_token_ids=captured["prompt_token_ids"],
+                )
+        except asyncio.CancelledError:
+            if (
+                cohort_id is None
+                or cohort_id not in self._closed_generation_cohorts
+                or (reply_started is not None and reply_started.is_set())
+            ):
+                raise
+            await send({"error": "synchronous_oversample_drop"})
             return
-        await output_channel.put(
-            result_dict, key=channel_key, async_op=True
-        ).async_wait()
+        except Exception as error:
+            # The requester waits on this key; report the failure instead of hanging it.
+            if cohort_id is not None and cohort_id in self._closed_generation_cohorts:
+                result_dict = {"error": "synchronous_oversample_drop"}
+            else:
+                self.log_error(
+                    f"generation failed for request {channel_key}: {error!r}"
+                )
+                result_dict = {"error": f"{type(error).__name__}: {error}"}
+            await send(result_dict)
+            return
+        await send(result_dict)
 
     async def rollout_serverless(self, input_channel: Channel, output_channel: Channel):
-        # Gate before get(): every rank consumes the same queue, and a
-        # non-entry rank would drop the requests it takes.
+        """Serve one model instance and retain request affinity across turns."""
         if not self._is_model_instance_entry:
             return
+        self._serverless_input_channel = input_channel
+        self._serverless_request_key = (
+            self._placement.rollout_model_instance_id(self._rank)
+            if self._cfg_rollout.get("replica_affinity", False)
+            else DEFAULT_KEY
+        )
         while True:
-            rollout_request = await input_channel.get(async_op=True).async_wait()
-            # Drain gate: while paused in "drain" mode, hold the request here
-            # instead of dispatching it; the sync happens without the engine
-            # having in-flight requests.
+            request = await input_channel.get(
+                key=self._serverless_request_key, async_op=True
+            ).async_wait()
+            if request is None:
+                break
+            if "cohort_fence" in request:
+                fence = self._cohort_fences.get(request["cohort_fence"])
+                if fence is not None:
+                    fence.set()
+                continue
             await self._dispatch_gate.wait()
+            reply_started = asyncio.Event()
             task = asyncio.create_task(
                 self.generate_and_send(
                     output_channel=output_channel,
-                    channel_key=rollout_request["channel_key"],
-                    prompt_ids=rollout_request["prompt_ids"],
-                    sampling_params=rollout_request.get("sampling_params", None),
+                    channel_key=request["channel_key"],
+                    prompt_ids=request["prompt_ids"],
+                    sampling_params=request.get("sampling_params"),
+                    image_data=request.get("image_data"),
+                    capture_images=request.get("capture_images"),
+                    cohort_id=request.get("cohort_id"),
+                    reply_started=reply_started,
                 )
             )
             self._inflight_generates.add(task)
+            self._generation_cohorts[task] = request.get("cohort_id")
+            self._generation_outputs[task] = (
+                output_channel,
+                request["channel_key"],
+                reply_started,
+            )
             task.add_done_callback(self._inflight_generates.discard)
+            task.add_done_callback(lambda done: self._generation_cohorts.pop(done))
+            task.add_done_callback(lambda done: self._generation_outputs.pop(done))
+
+    async def finish_generation_cohort(self, cohort_id: str) -> dict:
+        """Abort a synchronous cohort, reject late work and fence its input queue."""
+        if not self._is_model_instance_entry:
+            return {}
+        if self._serverless_input_channel is None:
+            raise RuntimeError(
+                "Cannot fence a rollout queue before the serverless worker starts"
+            )
+        foreign = {
+            version
+            for task, version in self._generation_cohorts.items()
+            if not task.done() and version != cohort_id
+        }
+        if foreign:
+            raise RuntimeError(
+                f"Cannot abort cohort {cohort_id}: unrelated generation is active "
+                f"({foreign})."
+            )
+        self._closed_generation_cohorts.clear()
+        self._closed_generation_cohorts.add(cohort_id)
+        await self._backend.abort_generation()
+        tasks = list(self._inflight_generates)
+        outputs = [self._generation_outputs[task] for task in tasks]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result, (output, key, replied) in zip(results, outputs, strict=True):
+                if isinstance(result, asyncio.CancelledError):
+                    if not replied.is_set():
+                        await output.put(
+                            {"error": "synchronous_oversample_drop"},
+                            key=key,
+                            async_op=True,
+                        ).async_wait()
+                elif isinstance(result, BaseException):
+                    raise result
+        fence_id = uuid4().hex
+        fence = self._cohort_fences[fence_id] = asyncio.Event()
+        try:
+            await self._serverless_input_channel.put(
+                {"cohort_fence": fence_id},
+                key=self._serverless_request_key,
+                async_op=True,
+            ).async_wait()
+            await asyncio.wait_for(fence.wait(), timeout=_COHORT_CLEANUP_TIMEOUT_S)
+        finally:
+            del self._cohort_fences[fence_id]
+        tasks = list(self._inflight_generates)
+        if tasks:
+            await asyncio.gather(*tasks)
+        await self._backend.abort_generation()
+        deadline = asyncio.get_running_loop().time() + _COHORT_CLEANUP_TIMEOUT_S
+        state = await self._backend.get_running_state()
+        while state.num_running_reqs or state.num_queue_reqs:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeError(
+                    f"Cohort {cohort_id} did not drain: running={state.num_running_reqs}, "
+                    f"queued={state.num_queue_reqs}."
+                )
+            await asyncio.sleep(0.05)
+            state = await self._backend.get_running_state()
+        return {
+            "cohort_id": cohort_id,
+            "rank": self._rank,
+            "aborted": True,
+            "queue_fenced": True,
+            "inflight": len(self._inflight_generates),
+            "running": state.num_running_reqs,
+            "queued": state.num_queue_reqs,
+        }

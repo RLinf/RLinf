@@ -12,10 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import os
 import pickle
+import sys
+import time
 from collections import UserDict
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence, Union
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field, fields, is_dataclass
+from multiprocessing.shared_memory import SharedMemory
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    ContextManager,
+    Optional,
+    Sequence,
+    Union,
+)
 
 import numpy as np
 import torch
@@ -56,8 +70,118 @@ class _LazyParallelState:
 parallel_state = _LazyParallelState()
 
 
+def _all_to_all_pickled(
+    outgoing: list[list],
+    dp_group: ProcessGroup,
+) -> tuple[list, int]:
+    """Exchange variable-sized Python payloads across ``dp_group`` via byte all-to-all.
+
+    Returns:
+        ``(incoming_items, local_sent_bytes)`` where ``local_sent_bytes`` is the
+        total serialized payload size sent by this rank to remote DP peers.
+    """
+    payloads = [pickle.dumps(items, protocol=5) if items else b"" for items in outgoing]
+    device = (
+        "cpu"
+        if torch.distributed.get_backend(dp_group) == "gloo"
+        else Worker.torch_platform.current_device()
+    )
+    send_sizes = torch.tensor(
+        [len(data) for data in payloads], dtype=torch.int64, device=device
+    )
+    recv_sizes = torch.empty_like(send_sizes)
+    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
+    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
+    local_sent_bytes = sum(send_counts)
+    data = bytearray(b"".join(payloads))
+    send = (
+        torch.frombuffer(data, dtype=torch.uint8).to(device)
+        if data
+        else torch.empty(0, dtype=torch.uint8, device=device)
+    )
+    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
+    torch.distributed.all_to_all_single(
+        recv, send, recv_counts, send_counts, group=dp_group
+    )
+    received = recv.cpu().numpy().tobytes()
+    incoming: list = []
+    offset = 0
+    for size in recv_counts:
+        if size:
+            incoming.extend(pickle.loads(received[offset : offset + size]))
+        offset += size
+    return incoming, local_sent_bytes
+
+
+@dataclass(frozen=True)
+class DynamicDPBalancePlan:
+    """Routing plan and imbalance statistics for row-level DP balancing."""
+
+    did_rebalance: bool
+    orig_num_rows: int
+    orig_real_indices: list[int]
+    partitions: list[list[int]]
+    origin_rank: list[int]
+    origin_local_idx: list[int]
+    all_rows_real: bool = True
+    metrics: dict[str, float] = field(default_factory=dict)
+
+
+def compute_dp_balance_metrics(
+    costs_by_rank: Sequence[Sequence[int]],
+    seqlens_by_rank: Sequence[Sequence[int]],
+    partitions: Sequence[Sequence[int]],
+) -> dict[str, float]:
+    """Compute before/after DP FLOP and sequence-length balance statistics."""
+    world_size = len(costs_by_rank)
+    if world_size == 0:
+        return {}
+    all_costs = [c for rank_costs in costs_by_rank for c in rank_costs]
+    all_seqlens = [s for rank_lens in seqlens_by_rank for s in rank_lens]
+    total_real = len(all_costs)
+    if total_real == 0:
+        return {}
+
+    flops_before = [sum(c) for c in costs_by_rank]
+    flops_after = [sum(all_costs[i] for i in part) for part in partitions]
+    tokens_before = [sum(s) for s in seqlens_by_rank]
+    tokens_after = [sum(all_seqlens[i] for i in part) for part in partitions]
+
+    mean_flops = sum(flops_before) / world_size
+    mean_tokens = sum(tokens_before) / world_size
+
+    stayed = 0
+    start = 0
+    for rank_idx, rank_costs in enumerate(costs_by_rank):
+        end = start + len(rank_costs)
+        stayed += sum(1 for gidx in partitions[rank_idx] if start <= gidx < end)
+        start = end
+
+    return {
+        "flop_max_over_mean_before": (
+            max(flops_before) / mean_flops if mean_flops > 0 else 1.0
+        ),
+        "flop_max_over_mean_after": (
+            max(flops_after) / mean_flops if mean_flops > 0 else 1.0
+        ),
+        "seqlen_max_over_mean_before": (
+            max(tokens_before) / mean_tokens if mean_tokens > 0 else 1.0
+        ),
+        "seqlen_max_over_mean_after": (
+            max(tokens_after) / mean_tokens if mean_tokens > 0 else 1.0
+        ),
+        "seqlen_minmax_diff_before": float(max(tokens_before) - min(tokens_before)),
+        "seqlen_minmax_diff_after": float(max(tokens_after) - min(tokens_after)),
+        "migrated_row_ratio": 1.0 - (stayed / total_real),
+    }
+
+
 def balance_rollout_groups(
-    results: list["DynamicRolloutResult"], dp_group: ProcessGroup
+    results: list["DynamicRolloutResult"],
+    dp_group: ProcessGroup,
+    *,
+    balance_by_flops: bool = True,
+    flop_hidden_coeff: int | None = None,
 ) -> list["DynamicRolloutResult"]:
     """Redistribute complete, real-length question groups before model broadcast.
 
@@ -69,22 +193,68 @@ def balance_rollout_groups(
             Counts may differ by rank; the global count must be divisible by
             the DP world size and provide at least one group per rank.
         dp_group: Process group connecting the DP data-I/O ranks.
+        balance_by_flops: When True (default), weight each sequence by linear +
+            quadratic attention FLOP proxy (``a * S + S^2``) so long-context
+            attention compute is balanced across DP ranks instead of token sum alone.
+        flop_hidden_coeff: Optional linear-to-quadratic crossover coefficient ``a``.
+            Defaults to ``DEFAULT_FLOP_HIDDEN_COEFF`` (24576, matching veRL).
 
     Returns:
         The complete groups assigned to this rank, in partition order.
     """
-    from rlinf.utils.data_iter_utils import get_seqlen_balanced_partitions
+    from rlinf.utils.data_iter_utils import (
+        DEFAULT_FLOP_HIDDEN_COEFF,
+        estimate_sequence_flop_cost,
+        get_seqlen_balanced_partitions,
+    )
 
     world_size = torch.distributed.get_world_size(dp_group)
     rank = torch.distributed.get_rank(dp_group)
     if world_size == 1:
         return results
-    local_costs = [sum(map(len, result.input_ids)) for result in results]
+    if balance_by_flops:
+        coeff = (
+            DEFAULT_FLOP_HIDDEN_COEFF
+            if flop_hidden_coeff is None
+            else int(flop_hidden_coeff)
+        )
+        local_costs = [
+            sum(
+                estimate_sequence_flop_cost(len(seq), hidden_coeff=coeff)
+                for seq in result.input_ids
+            )
+            for result in results
+        ]
+    else:
+        local_costs = [sum(map(len, result.input_ids)) for result in results]
     costs = [None] * world_size
     torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
-    partitions = get_seqlen_balanced_partitions(
-        sum(costs, []), k_partitions=world_size, equal_size=True
-    )
+    all_costs = sum(costs, [])
+    if len(all_costs) % world_size == 0:
+        partitions = get_seqlen_balanced_partitions(
+            all_costs, k_partitions=world_size, equal_size=True
+        )
+    else:
+        # Greedy LPT with guaranteed non-empty partitions when group count is not
+        # divisible by DP world size (e.g. 16 groups across 6 DP ranks).
+        if len(all_costs) < world_size:
+            raise ValueError(
+                f"Cannot balance {len(all_costs)} groups across {world_size} DP ranks"
+            )
+        order = sorted(range(len(all_costs)), key=lambda i: (-all_costs[i], i))
+        partitions = [[] for _ in range(world_size)]
+        loads = [0] * world_size
+        # Seed every partition with one of the heaviest groups so none is empty.
+        for rank_idx, item_idx in enumerate(order[:world_size]):
+            partitions[rank_idx].append(item_idx)
+            loads[rank_idx] += all_costs[item_idx]
+        for item_idx in order[world_size:]:
+            target = min(
+                range(world_size), key=lambda r: (loads[r], len(partitions[r]), r)
+            )
+            partitions[target].append(item_idx)
+            loads[target] += all_costs[item_idx]
+        partitions = [sorted(part) for part in partitions]
     start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
     destination = {
         idx: target for target, part in enumerate(partitions) for idx in part
@@ -98,35 +268,490 @@ def balance_rollout_groups(
             owned[idx] = result
         else:
             outgoing[target].append((idx, result))
-    payloads = [pickle.dumps(rows, protocol=5) if rows else b"" for rows in outgoing]
-    device = (
-        "cpu"
-        if torch.distributed.get_backend(dp_group) == "gloo"
-        else Worker.torch_platform.current_device()
-    )
-    send_sizes = torch.tensor(
-        [len(data) for data in payloads], dtype=torch.int64, device=device
-    )
-    recv_sizes = torch.empty_like(send_sizes)
-    torch.distributed.all_to_all_single(recv_sizes, send_sizes, group=dp_group)
-    send_counts, recv_counts = send_sizes.cpu().tolist(), recv_sizes.cpu().tolist()
-    data = bytearray(b"".join(payloads))
-    send = (
-        torch.frombuffer(data, dtype=torch.uint8).to(device)
-        if data
-        else torch.empty(0, dtype=torch.uint8, device=device)
-    )
-    recv = torch.empty(sum(recv_counts), dtype=torch.uint8, device=device)
-    torch.distributed.all_to_all_single(
-        recv, send, recv_counts, send_counts, group=dp_group
-    )
-    received = recv.cpu().numpy().tobytes()
-    offset = 0
-    for size in recv_counts:
-        if size:
-            owned.update(pickle.loads(received[offset : offset + size]))
-        offset += size
+    incoming, _ = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
     return [owned[idx] for idx in partitions[rank]]
+
+
+def balance_dynamic_actor_batch(
+    batch: "DynamicActorBatch",
+    dp_group: ProcessGroup,
+    *,
+    balance_by_flops: bool = True,
+    flop_hidden_coeff: int | None = None,
+    equal_size: bool = False,
+    divisor: int = 1,
+    min_row_len: int = 1,
+    pad_rows: bool = True,
+    return_plan: bool = False,
+) -> "DynamicActorBatch | tuple[DynamicActorBatch, DynamicDPBalancePlan]":
+    """Redistribute individual real sequence rows across DP ranks by FLOP load.
+
+    Used both after group-level advantage computation (in ``run_training``) and
+    around forward-only logprob passes (in ``run_inference``, paired with
+    :func:`unbalance_dynamic_row_tensors`). Only real rows (``_is_real_row != 0``
+    if present, else all rows) participate in balancing; local rows remain in
+    place without serialization while remote rows travel once in variable-sized
+    all-to-all byte buffers. When ``pad_rows`` is True, the balanced batches are
+    padded to a uniform row count divisible by ``divisor`` with zero-loss dummy
+    rows.
+    """
+    from rlinf.data.schema.actor_batch import pad_actor_batch_rows
+    from rlinf.utils.data_iter_utils import (
+        DEFAULT_FLOP_HIDDEN_COEFF,
+        estimate_sequence_flop_cost,
+        get_seqlen_balanced_partitions,
+    )
+
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    start_time = time.perf_counter()
+    num_rows = len(batch["input_ids"])
+    is_real = batch.get("_is_real_row")
+    if is_real is not None:
+        real_indices = [i for i, flag in enumerate(is_real.tolist()) if int(flag) != 0]
+    else:
+        real_indices = list(range(num_rows))
+    local_all_real = len(real_indices) == num_rows
+
+    if world_size <= 1:
+        if return_plan:
+            noop_plan = DynamicDPBalancePlan(
+                did_rebalance=False,
+                orig_num_rows=num_rows,
+                orig_real_indices=real_indices,
+                partitions=[list(range(len(real_indices)))],
+                origin_rank=[0] * len(real_indices),
+                origin_local_idx=list(range(len(real_indices))),
+                all_rows_real=local_all_real,
+                metrics={},
+            )
+            return batch, noop_plan
+        return batch
+
+    local_seqlens = [len(batch["input_ids"][i]) for i in real_indices]
+    if balance_by_flops:
+        coeff = (
+            DEFAULT_FLOP_HIDDEN_COEFF
+            if flop_hidden_coeff is None
+            else int(flop_hidden_coeff)
+        )
+        local_costs = [
+            estimate_sequence_flop_cost(seqlen, hidden_coeff=coeff)
+            for seqlen in local_seqlens
+        ]
+    else:
+        local_costs = list(local_seqlens)
+
+    gathered: list[tuple[list[int], list[int], bool] | None] = [None] * world_size
+    torch.distributed.all_gather_object(
+        gathered, (local_costs, local_seqlens, local_all_real), group=dp_group
+    )
+    costs = [item[0] for item in gathered]
+    seqlens = [item[1] for item in gathered]
+    all_rows_real = all(item[2] for item in gathered)
+    all_costs = sum(costs, [])
+    total_real = len(all_costs)
+    origin_rank = [
+        r for r, rank_costs in enumerate(costs) for _ in range(len(rank_costs))
+    ]
+    origin_local_idx = [pos for rank_costs in costs for pos in range(len(rank_costs))]
+    if total_real < world_size:
+        if return_plan:
+            identity_partitions: list[list[int]] = []
+            offset = 0
+            for rank_costs in costs:
+                identity_partitions.append(
+                    list(range(offset, offset + len(rank_costs)))
+                )
+                offset += len(rank_costs)
+            noop_metrics = compute_dp_balance_metrics(
+                costs, seqlens, identity_partitions
+            )
+            noop_metrics["migrated_mb"] = 0.0
+            noop_metrics["balance_time_s"] = 0.0
+            noop_plan = DynamicDPBalancePlan(
+                did_rebalance=False,
+                orig_num_rows=num_rows,
+                orig_real_indices=real_indices,
+                partitions=identity_partitions,
+                origin_rank=origin_rank,
+                origin_local_idx=origin_local_idx,
+                all_rows_real=all_rows_real,
+                metrics=noop_metrics,
+            )
+            return batch, noop_plan
+        return batch
+
+    avg_cost = sum(all_costs) / world_size
+    base, rem = divmod(total_real, world_size)
+    max_cap = (total_real + world_size - 1) // world_size
+    # Locality-preserving donor-recipient FLOP balancing:
+    # keep each rank's own rows in place and balance FLOPs via capped moves
+    # and 1-for-1 swaps, cutting multimodal all-to-all migration ~4-6x vs
+    # global LPT for both equal_size=True (exact base/base+1 counts) and
+    # equal_size=False (capped max_cap). Falls back to LPT + optimal
+    # partition permutation if residual imbalance exceeds 2%.
+    caps = (
+        [base + (1 if r < rem else 0) for r in range(world_size)]
+        if equal_size
+        else [max_cap] * world_size
+    )
+    partitions = [[] for _ in range(world_size)]
+    loads = [0] * world_size
+    for idx in range(total_real):
+        r0 = origin_rank[idx]
+        partitions[r0].append(idx)
+        loads[r0] += all_costs[idx]
+    # Satisfy per-rank row caps before FLOP balancing. When equal_size=True,
+    # sum(caps) == total_real so every rank reaches exact target count caps[r].
+    for r in range(world_size):
+        while len(partitions[r]) > caps[r]:
+            rec = min(
+                (d for d in range(world_size) if len(partitions[d]) < caps[d]),
+                key=lambda d: (loads[d], len(partitions[d]), d),
+            )
+            row = max(partitions[r], key=lambda idx: (all_costs[idx], -idx))
+            partitions[r].remove(row)
+            loads[r] -= all_costs[row]
+            partitions[rec].append(row)
+            loads[rec] += all_costs[row]
+    if not equal_size:
+        for r in range(world_size):
+            if not partitions[r]:
+                donor = max(
+                    (d for d in range(world_size) if len(partitions[d]) > 1),
+                    key=lambda d: (loads[d], -d),
+                )
+                row = min(partitions[donor], key=lambda idx: (all_costs[idx], idx))
+                partitions[donor].remove(row)
+                loads[donor] -= all_costs[row]
+                partitions[r].append(row)
+                loads[r] += all_costs[row]
+    for _ in range(total_real * 4):
+        r_max = max(range(world_size), key=lambda r: (loads[r], -r))
+        r_min = min(range(world_size), key=lambda r: (loads[r], r))
+        if avg_cost <= 0 or loads[r_max] <= avg_cost * 1.008:
+            break
+        improved = False
+        best_move = None
+        best_move_max = loads[r_max]
+        if (
+            not equal_size
+            and len(partitions[r_max]) > 1
+            and len(partitions[r_min]) < max_cap
+        ):
+            cand = min(
+                partitions[r_max],
+                key=lambda idx: (
+                    max(
+                        loads[r_max] - all_costs[idx],
+                        loads[r_min] + all_costs[idx],
+                    ),
+                    idx,
+                ),
+            )
+            c = all_costs[cand]
+            nm = max(loads[r_max] - c, loads[r_min] + c)
+            if nm < best_move_max:
+                best_move_max = nm
+                best_move = cand
+        best_swap = None
+        best_swap_max = loads[r_max]
+        for a in partitions[r_max]:
+            ca = all_costs[a]
+            for b in partitions[r_min]:
+                cb = all_costs[b]
+                if ca <= cb:
+                    continue
+                nm = max(loads[r_max] - ca + cb, loads[r_min] - cb + ca)
+                if nm < best_swap_max:
+                    best_swap_max = nm
+                    best_swap = (a, b)
+        if best_move is not None and (
+            best_swap is None or best_move_max <= best_swap_max
+        ):
+            c = all_costs[best_move]
+            partitions[r_max].remove(best_move)
+            loads[r_max] -= c
+            partitions[r_min].append(best_move)
+            loads[r_min] += c
+            improved = True
+        elif best_swap is not None:
+            a, b = best_swap
+            partitions[r_max].remove(a)
+            partitions[r_min].remove(b)
+            partitions[r_max].append(b)
+            partitions[r_min].append(a)
+            loads[r_max] += all_costs[b] - all_costs[a]
+            loads[r_min] += all_costs[a] - all_costs[b]
+            improved = True
+        else:
+            best_any = None
+            best_any_max = loads[r_max]
+            for r_other in range(world_size):
+                if r_other == r_max or loads[r_other] >= avg_cost:
+                    continue
+                for a in partitions[r_max]:
+                    ca = all_costs[a]
+                    for b in partitions[r_other]:
+                        cb = all_costs[b]
+                        if ca <= cb:
+                            continue
+                        nm = max(
+                            loads[r_max] - ca + cb,
+                            loads[r_other] - cb + ca,
+                        )
+                        if nm < best_any_max:
+                            best_any_max = nm
+                            best_any = (r_other, a, b)
+            if best_any is not None:
+                r_other, a, b = best_any
+                partitions[r_max].remove(a)
+                partitions[r_other].remove(b)
+                partitions[r_max].append(b)
+                partitions[r_other].append(a)
+                loads[r_max] += all_costs[b] - all_costs[a]
+                loads[r_other] += all_costs[a] - all_costs[b]
+                improved = True
+        if not improved:
+            break
+    if avg_cost > 0 and max(loads) > avg_cost * 1.02:
+        # Fallback to global LPT + locality-maximizing partition permutation,
+        # adopted only when it materially improves max load over local swaps.
+        local_max_load = max(loads)
+        if equal_size and total_real % world_size == 0:
+            fb_partitions = get_seqlen_balanced_partitions(
+                all_costs, k_partitions=world_size, equal_size=True
+            )
+        elif equal_size:
+            order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
+            fb_partitions = [[] for _ in range(world_size)]
+            fb_loads = [0] * world_size
+            for item_idx in order:
+                target = min(
+                    (r for r in range(world_size) if len(fb_partitions[r]) < caps[r]),
+                    key=lambda r: (fb_loads[r], len(fb_partitions[r]), r),
+                )
+                fb_partitions[target].append(item_idx)
+                fb_loads[target] += all_costs[item_idx]
+        else:
+            order = sorted(range(total_real), key=lambda i: (-all_costs[i], i))
+            fb_partitions = [[] for _ in range(world_size)]
+            fb_loads = [0] * world_size
+            for rank_idx, item_idx in enumerate(order[:world_size]):
+                fb_partitions[rank_idx].append(item_idx)
+                fb_loads[rank_idx] += all_costs[item_idx]
+            for item_idx in order[world_size:]:
+                target = min(
+                    range(world_size),
+                    key=lambda r: (fb_loads[r], len(fb_partitions[r]), r),
+                )
+                fb_partitions[target].append(item_idx)
+                fb_loads[target] += all_costs[item_idx]
+        fb_max_load = max(sum(all_costs[i] for i in part) for part in fb_partitions)
+        if fb_max_load < local_max_load * 0.985:
+            all_seqlens = sum(seqlens, [])
+            overlap = [[0] * world_size for _ in range(world_size)]
+            for p_idx, part in enumerate(fb_partitions):
+                for gidx in part:
+                    overlap[p_idx][origin_rank[gidx]] += all_seqlens[gidx]
+            try:
+                from scipy.optimize import linear_sum_assignment
+
+                row_ind, col_ind = linear_sum_assignment(
+                    [[-v for v in row] for row in overlap]
+                )
+                permuted = [[] for _ in range(world_size)]
+                for p_idx, r_idx in zip(
+                    row_ind.tolist(), col_ind.tolist(), strict=True
+                ):
+                    permuted[r_idx] = fb_partitions[p_idx]
+                fb_partitions = permuted
+            except Exception:
+                pass
+            partitions = fb_partitions
+    partitions = [sorted(part) for part in partitions]
+
+    start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
+    destination = {
+        idx: target for target, part in enumerate(partitions) for idx in part
+    }
+
+    list_keys = [
+        k for k, v in batch.items() if isinstance(v, list) and len(v) == num_rows
+    ]
+    tensor_keys = [
+        k
+        for k, v in batch.items()
+        if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == num_rows
+    ]
+    static_keys = [
+        k for k in batch.keys() if k not in list_keys and k not in tensor_keys
+    ]
+
+    def _extract_row(row_idx: int) -> dict:
+        row = {k: batch[k][row_idx] for k in list_keys}
+        for k in tensor_keys:
+            row[k] = batch[k][row_idx]
+        return row
+
+    outgoing = [[] for _ in range(world_size)]
+    owned: dict[int, dict] = {}
+    for local_pos, orig_idx in enumerate(real_indices):
+        gidx = start_idx + local_pos
+        target = destination[gidx]
+        row = _extract_row(orig_idx)
+        if target == rank:
+            owned[gidx] = row
+        else:
+            outgoing[target].append((gidx, row))
+
+    incoming, local_sent_bytes = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
+
+    ordered = [owned[idx] for idx in partitions[rank]]
+    balanced: DynamicActorBatch = {}
+    # Preserve optional list keys (e.g. multi_modal_inputs) when only a subset
+    # of DP ranks carry images.
+    all_list_keys = list(list_keys)
+    for row in ordered:
+        for k in row.keys():
+            if k not in all_list_keys and k not in tensor_keys:
+                all_list_keys.append(k)
+    for k in all_list_keys:
+        vals = [row.get(k) for row in ordered]
+        if k == "multi_modal_inputs" and all(v is None for v in vals):
+            continue
+        balanced[k] = vals
+    for k in tensor_keys:
+        balanced[k] = torch.stack([row[k] for row in ordered], dim=0)
+    for k in static_keys:
+        balanced[k] = batch[k]
+
+    if pad_rows:
+        device = (
+            "cpu"
+            if torch.distributed.get_backend(dp_group) == "gloo"
+            else Worker.torch_platform.current_device()
+        )
+        balanced = pad_actor_batch_rows(
+            balanced,
+            max(1, int(divisor)),
+            dp_group,
+            device,
+            min_row_len=min_row_len,
+        )
+
+    if return_plan:
+        local_elapsed_s = time.perf_counter() - start_time
+        comm_stats: list[tuple[int, float] | None] = [None] * world_size
+        torch.distributed.all_gather_object(
+            comm_stats, (local_sent_bytes, local_elapsed_s), group=dp_group
+        )
+        metrics = compute_dp_balance_metrics(costs, seqlens, partitions)
+        metrics["migrated_mb"] = sum(item[0] for item in comm_stats) / (1024.0 * 1024.0)
+        metrics["balance_time_s"] = max(item[1] for item in comm_stats)
+        plan = DynamicDPBalancePlan(
+            did_rebalance=True,
+            orig_num_rows=num_rows,
+            orig_real_indices=real_indices,
+            partitions=partitions,
+            origin_rank=origin_rank,
+            origin_local_idx=origin_local_idx,
+            all_rows_real=all_rows_real,
+            metrics=metrics,
+        )
+        return balanced, plan
+    return balanced
+
+
+def unbalance_dynamic_row_tensors(
+    rows: list[torch.Tensor],
+    plan: DynamicDPBalancePlan,
+    dp_group: ProcessGroup,
+) -> list[torch.Tensor]:
+    """Restore per-row forward outputs back to their pre-balance DP rank and order.
+
+    Inverse of :func:`balance_dynamic_actor_batch` for lightweight 1D outputs
+    such as ``recomputed_logprobs`` or ``ref_logprobs``: only migrated output
+    tensors cross DP ranks; rows that stayed local are returned without copying.
+    Requires all pre-balance input rows to be real (no dummy rows), which is
+    validated symmetrically across DP ranks before any collective.
+    """
+    if not plan.all_rows_real:
+        raise ValueError(
+            "unbalance_dynamic_row_tensors requires all pre-balance rows to be "
+            "real (no dummy padding rows in the original batch)."
+        )
+    if not plan.did_rebalance:
+        return rows
+    world_size = torch.distributed.get_world_size(dp_group)
+    rank = torch.distributed.get_rank(dp_group)
+    if world_size <= 1:
+        return rows
+
+    assigned = plan.partitions[rank]
+    if len(rows) < len(assigned):
+        raise ValueError(
+            f"Expected at least {len(assigned)} balanced row outputs on DP rank {rank}, "
+            f"got {len(rows)}"
+        )
+
+    outgoing: list[list[tuple[int, torch.Tensor]]] = [[] for _ in range(world_size)]
+    owned: dict[int, torch.Tensor] = {}
+    for local_pos, gidx in enumerate(assigned):
+        row = rows[local_pos]
+        dst = plan.origin_rank[gidx]
+        dst_pos = plan.origin_local_idx[gidx]
+        if dst == rank:
+            owned[dst_pos] = row
+        else:
+            payload = row.detach().cpu() if torch.is_tensor(row) else row
+            outgoing[dst].append((dst_pos, payload))
+
+    incoming, _ = _all_to_all_pickled(outgoing, dp_group)
+    owned.update(incoming)
+
+    expected_real = len(plan.orig_real_indices)
+    if len(owned) != expected_real:
+        raise RuntimeError(
+            f"DP unbalance on rank {rank} recovered {len(owned)} rows, "
+            f"expected {expected_real}"
+        )
+    return [owned[pos] for pos in range(expected_real)]
+
+
+def receive_balanced_groups(
+    receive: Callable[[], "DynamicRolloutResult"],
+    count: int,
+    *,
+    is_local: bool,
+    source_rank: Optional[int],
+    dp_group: Optional[ProcessGroup],
+    balance: bool,
+    flop_hidden_coeff: Optional[int] = None,
+    timer_ctx: Optional[Callable[[str], ContextManager]] = None,
+    timer_name: str = "group_dp_balance",
+) -> list["DynamicRolloutResult"]:
+    """Receive one step's groups on this DP rank, tag ``source_dp``, and optionally balance.
+
+    When ``is_local`` is True, distributed ``source_dp`` tagging and DP
+    balancing are skipped (``source_rank`` and ``dp_group`` are unused).
+    ``timer_ctx``, when given, wraps ``balance_rollout_groups`` under
+    ``timer_name``.
+    """
+    results = [receive() for _ in range(count)]
+    if not is_local:
+        for result in results:
+            result.extra_fields_train["source_dp"] = [source_rank] * result.num_sequence
+        if balance:
+            ctx = timer_ctx(timer_name) if timer_ctx is not None else nullcontext()
+            with ctx:
+                results = balance_rollout_groups(
+                    results, dp_group, flop_hidden_coeff=flop_hidden_coeff
+                )
+    return results
 
 
 def compute_rollout_metrics_dynamic(
@@ -293,7 +918,7 @@ def compute_rollout_metrics_dynamic(
         "reward_scores_turn": sum_turn_rewards / num_seq,
         "avg_turns_per_traj": num_seq / num_trajectories,
         "fraction_of_samples_properly_ended": sum_end / num_seq,
-        "advantages_mean": sum_adv / n_valid_token,
+        "advantages_mean": sum_adv / max(n_valid_token, 1),
         "advantages_max": adv_max,
         "advantages_min": adv_min,
     }
@@ -338,10 +963,13 @@ def compute_rollout_metrics(
     sum_rewards = reward_scores.sum().detach().item()
     sum_end = is_end.sum().detach().item()
 
-    mean_rlen = total_decode_lengths.float().mean().detach().item()
-    var_rlen = total_decode_lengths.float().var().detach().item()
-    min_rlen, max_rlen = total_decode_lengths.float().aminmax()
-    min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    if total_decode_lengths.numel() > 0:
+        mean_rlen = total_decode_lengths.float().mean().detach().item()
+        var_rlen = total_decode_lengths.float().var().detach().item()
+        min_rlen, max_rlen = total_decode_lengths.float().aminmax()
+        min_rlen, max_rlen = min_rlen.detach().item(), max_rlen.detach().item()
+    else:
+        mean_rlen = var_rlen = min_rlen = max_rlen = 0.0
 
     valid_adv = torch.masked_select(advantages, mask)
     n_valid_token = mask.sum().detach().item()
@@ -364,11 +992,15 @@ def compute_rollout_metrics(
         reduce_metrics.tolist()
     )
 
-    adv_max = torch.max(valid_adv).detach().item()
-    adv_min = torch.min(valid_adv).detach().item()
+    if valid_adv.numel() > 0:
+        adv_max = torch.max(valid_adv).detach().item()
+        neg_adv_min = -torch.min(valid_adv).detach().item()
+    else:
+        adv_max = float("-inf")
+        neg_adv_min = float("-inf")
     reduce_tensor = torch.as_tensor(
-        [-adv_min, adv_max],
-        device=Worker.torch_platform.current_device(),
+        [neg_adv_min, adv_max],
+        device=device,
         dtype=torch.float32,
     )
     torch.distributed.all_reduce(
@@ -376,46 +1008,76 @@ def compute_rollout_metrics(
         torch.distributed.ReduceOp.MAX,
         group=data_parallel_group,
     )
-    adv_min, adv_max = reduce_tensor.tolist()
+    neg_adv_min, adv_max = reduce_tensor.tolist()
+    if n_valid_token > 0:
+        adv_min = -neg_adv_min
+    else:
+        adv_min = 0.0
+        adv_max = 0.0
 
     values_metrics = None
     if "values" in rollout_batch:
         values = rollout_batch["values"].float().to(device=device)
         values = torch.masked_select(values, mask)
-        mean_value = torch.mean(values)
-        torch.distributed.all_reduce(mean_value, op=torch.distributed.ReduceOp.AVG)
-        max_value = torch.max(values).detach().item()
-        min_value = torch.min(values).detach().item()
+        sum_values = values.to(torch.float64).sum().detach().item()
+        n_values = values.numel()
+        reduce_value_sum = torch.as_tensor(
+            [sum_values, n_values],
+            device=device,
+            dtype=torch.float64,
+        )
+        torch.distributed.all_reduce(
+            reduce_value_sum,
+            op=torch.distributed.ReduceOp.SUM,
+            group=data_parallel_group,
+        )
+        total_values_sum, total_values_count = reduce_value_sum.tolist()
+        mean_value = (
+            total_values_sum / total_values_count if total_values_count > 0 else 0.0
+        )
+        if n_values > 0:
+            max_value = torch.max(values).detach().item()
+            neg_min_value = -torch.min(values).detach().item()
+        else:
+            max_value = float("-inf")
+            neg_min_value = float("-inf")
         reduce_value_tensor = torch.as_tensor(
-            [-min_value, max_value],
-            device=torch.cuda.current_device(),
+            [neg_min_value, max_value],
+            device=device,
             dtype=torch.float32,
         )
         torch.distributed.all_reduce(
-            reduce_value_tensor, op=torch.distributed.ReduceOp.MAX
+            reduce_value_tensor,
+            op=torch.distributed.ReduceOp.MAX,
+            group=data_parallel_group,
         )
-        min_value, max_value = reduce_value_tensor.tolist()
+        neg_min_value, max_value = reduce_value_tensor.tolist()
+        if total_values_count > 0:
+            min_value = -neg_min_value
+        else:
+            min_value = 0.0
+            max_value = 0.0
 
         values_metrics = {
-            "values_mean": mean_value.item(),
+            "values_mean": mean_value,
             "values_max": max_value,
-            "values_min": -min_value,
+            "values_min": min_value,
         }
 
     rollout_metrics = {
         "total_num_sequence": num_seq,
-        "prompt_length": sum_plen / num_seq,
-        "response_length": sum_rlen / num_seq,
+        "prompt_length": sum_plen / num_seq if num_seq > 0 else 0.0,
+        "response_length": sum_rlen / num_seq if num_seq > 0 else 0.0,
         "average_response_length": mean_rlen,
         "variance_of_response_length": var_rlen,
         "max_of_response_length": max_rlen,
         "min_of_response_length": min_rlen,
-        "total_length": (sum_plen + sum_rlen) / num_seq,
-        "reward_scores": sum_rewards / num_seq,
-        "fraction_of_samples_properly_ended": sum_end / num_seq,
-        "advantages_mean": sum_adv / n_valid_token,
+        "total_length": (sum_plen + sum_rlen) / num_seq if num_seq > 0 else 0.0,
+        "reward_scores": sum_rewards / num_seq if num_seq > 0 else 0.0,
+        "fraction_of_samples_properly_ended": sum_end / num_seq if num_seq > 0 else 0.0,
+        "advantages_mean": sum_adv / n_valid_token if n_valid_token > 0 else 0.0,
         "advantages_max": adv_max,
-        "advantages_min": -adv_min,
+        "advantages_min": adv_min,
     }
     if values_metrics is not None:
         rollout_metrics.update(values_metrics)
@@ -1096,12 +1758,26 @@ def all_reduce_dict(
     dictionary, dtype=torch.float32, group=None, op=torch.distributed.ReduceOp.SUM
 ):
     keys = sorted(dictionary)
+    is_gloo = (
+        torch.distributed.is_initialized()
+        and torch.distributed.get_backend(group) == "gloo"
+    )
+    device = "cpu" if is_gloo else Worker.torch_platform.current_device()
     tensor = torch.as_tensor(
         [dictionary[k] for k in keys],
         dtype=dtype,
-        device=Worker.torch_platform.current_device(),
+        device=device,
     )
-    torch.distributed.all_reduce(tensor, op=op, group=group)
+    use_gloo_avg = op == torch.distributed.ReduceOp.AVG and is_gloo
+    reduce_op = torch.distributed.ReduceOp.SUM if use_gloo_avg else op
+    torch.distributed.all_reduce(tensor, op=reduce_op, group=group)
+    if use_gloo_avg:
+        world_size = torch.distributed.get_world_size(group)
+        tensor = (
+            tensor / world_size
+            if tensor.is_floating_point()
+            else torch.div(tensor, world_size, rounding_mode="trunc")
+        )
     return dict(zip(keys, tensor.tolist()))
 
 
@@ -1300,11 +1976,88 @@ def vocab_parallel_entropy_and_log_probs(
     return entropy, log_probs
 
 
-def vocab_parallel_log_probs_from_logits(logits, labels):
+class _ChunkedVocabParallelLogProbs(torch.autograd.Function):
+    """Recompute vocabulary softmax in bounded token chunks during backward."""
+
+    @staticmethod
+    def forward(ctx, logits, labels, chunk_size, temperature):
+        tp_size = parallel_state.get_tensor_model_parallel_world_size()
+        tp_rank = parallel_state.get_tensor_model_parallel_rank() if tp_size > 1 else 0
+        group = (
+            parallel_state.get_tensor_model_parallel_group() if tp_size > 1 else None
+        )
+        width = logits.size(-1)
+        local = labels.long() - tp_rank * width
+        outside = (local < 0) | (local >= width)
+        local.masked_fill_(outside, 0)
+
+        # Reduce all rows at once; only the FP32 vocabulary workspace needs chunking.
+        extreme = torch.amax if temperature > 0 else torch.amin
+        maxima = extreme(logits, dim=-1).float().div_(temperature)
+        if group is not None:
+            torch.distributed.all_reduce(maxima, op=ReduceOp.MAX, group=group)
+        stats = maxima.new_empty((2, *labels.shape))
+        for start in range(0, logits.shape[-2], chunk_size):
+            rows = slice(start, start + chunk_size)
+            chunk = logits[..., rows, :].to(torch.float32, copy=True)
+            if temperature != 1.0:
+                chunk.div_(temperature)
+            chunk.sub_(maxima[..., rows, None])
+            target = chunk.gather(-1, local[..., rows, None]).squeeze(-1)
+            stats[0, ..., rows] = target.masked_fill_(outside[..., rows], 0)
+            stats[1, ..., rows] = chunk.exp_().sum(dim=-1)
+            del chunk
+        if group is not None:
+            torch.distributed.all_reduce(stats, op=ReduceOp.SUM, group=group)
+        predicted, denominator = stats.unbind()
+        ctx.save_for_backward(logits, local, outside, maxima, denominator)
+        ctx.chunk_size = chunk_size
+        ctx.temperature = temperature
+        return predicted - denominator.log()
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, grad_output):
+        logits, local, outside, maxima, denominator = ctx.saved_tensors
+        grad_input = torch.empty_like(logits)
+        # d log p(y) / d logits = (one_hot(y) - p) / temperature on this shard.
+        for start in range(0, logits.shape[-2], ctx.chunk_size):
+            rows = slice(start, start + ctx.chunk_size)
+            chunk = logits[..., rows, :].to(torch.float32, copy=True)
+            if ctx.temperature != 1.0:
+                chunk.div_(ctx.temperature)
+            chunk.sub_(maxima[..., rows, None]).exp_().div_(
+                denominator[..., rows, None]
+            )
+            chunk.scatter_add_(
+                -1, local[..., rows, None], outside[..., rows, None].float() - 1
+            )
+            chunk.mul_(-grad_output[..., rows, None])
+            if ctx.temperature != 1.0:
+                chunk.div_(ctx.temperature)
+            grad_input[..., rows, :].copy_(chunk)
+            del chunk
+        return grad_input, None, None, None
+
+
+def vocab_parallel_log_probs_from_logits(
+    logits, labels, *, chunk_size=0, temperature=1.0
+):
+    """Compute log probabilities, optionally recomputing FP32 softmax by chunk.
+
+    Tensor-parallel peers must use the same token count and chunk size.
+    Chunking preserves the input logits and stores no full FP32 softmax.
+    """
+    if chunk_size > 0:
+        return _ChunkedVocabParallelLogProbs.apply(
+            logits, labels, chunk_size, temperature
+        )
+
     from megatron.core import tensor_parallel
 
     return -tensor_parallel.vocab_parallel_cross_entropy(
-        vocab_parallel_logits=logits, target=labels
+        vocab_parallel_logits=logits / temperature if temperature != 1.0 else logits,
+        target=labels,
     )
 
 
@@ -1385,3 +2138,313 @@ class ScopedTimer:
                     f"Attempted to store new duration for {name=} before consuming last measurement. Call consume_durations() to consume the last set of measurements."
                 )
             self._duration_log[name] = self._timer.get(name=name)
+
+
+_SHM_BROADCAST_MIN_TENSOR_BYTES = 64 * 1024
+_SHM_ALIGN_BYTES = 64
+
+
+@dataclass(slots=True)
+class _ShmTensorPlaceholder:
+    index: int
+
+
+class _ShmBroadcastEnvelope:
+    # Plain __slots__ class (intentionally NOT a dataclass!) so
+    # CollectiveGroup._get_object_info treats it as OBJECT and sends the
+    # skeleton + small (<64KB) tensors in one _broadcast_object instead of
+    # splitting them into DATACLASS_WITH_TENSORS per-tensor Gloo broadcasts.
+    __slots__ = ("shm_name", "sender_pid", "specs", "skeleton")
+
+    def __init__(
+        self,
+        shm_name: str,
+        sender_pid: int,
+        specs: list[tuple[int, int, tuple[int, ...], torch.dtype]],
+        skeleton: Any,
+    ) -> None:
+        self.shm_name = shm_name
+        self.sender_pid = sender_pid
+        self.specs = specs
+        self.skeleton = skeleton
+
+
+def close_and_unlink_shm(shm: Optional[SharedMemory]) -> None:
+    """Close and unlink a creator-owned shared-memory segment."""
+    if shm is None:
+        return
+    try:
+        shm.close()
+    finally:
+        try:
+            shm.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def open_shm_untracked(name: str, *, sender_pid: Optional[int] = None) -> SharedMemory:
+    """Open an existing /dev/shm segment without registering it for unlink."""
+    if sys.version_info >= (3, 13):
+        return SharedMemory(name=name, create=False, track=False)
+    shm = SharedMemory(name=name, create=False)
+    if sender_pid != os.getpid():
+        try:
+            from multiprocessing import resource_tracker
+
+            resource_tracker.unregister(shm._name, "shared_memory")
+        except Exception:
+            pass
+    return shm
+
+
+def _map_containers(value: Any, leaf_fn) -> Any:
+    """Recursively transform nested dataclasses/dicts/lists/tuples, skipping scalar ints/floats."""
+    mapped = leaf_fn(value)
+    if mapped is not None:
+        return mapped
+    if is_dataclass(value) and not isinstance(value, type):
+        cloned = copy.copy(value)
+        for f in fields(value):
+            object.__setattr__(
+                cloned, f.name, _map_containers(getattr(value, f.name), leaf_fn)
+            )
+        return cloned
+    if type(value) is dict:
+        return {k: _map_containers(v, leaf_fn) for k, v in value.items()}
+    if type(value) is list:
+        return [
+            x if type(x) is int or type(x) is float else _map_containers(x, leaf_fn)
+            for x in value
+        ]
+    if type(value) is tuple:
+        return tuple(_map_containers(x, leaf_fn) for x in value)
+    return value
+
+
+def pack_cpu_tensors_to_shm(
+    obj: Any,
+    *,
+    min_bytes: int = _SHM_BROADCAST_MIN_TENSOR_BYTES,
+) -> tuple[Optional[SharedMemory], Any]:
+    """Pack large CPU tensors inside ``obj`` into one contiguous /dev/shm segment."""
+    tensors: list[torch.Tensor] = []
+    tensor_indices: dict[int, int] = {}
+
+    def _extract_leaf(value: Any) -> Any:
+        if not isinstance(value, torch.Tensor):
+            return None
+        if (
+            value.device.type != "cpu"
+            or value.requires_grad
+            or value.numel() * value.element_size() < min_bytes
+        ):
+            return value
+        idx = tensor_indices.get(id(value))
+        if idx is None:
+            idx = len(tensors)
+            tensor_indices[id(value)] = idx
+            tensors.append(value)
+        return _ShmTensorPlaceholder(idx)
+
+    skeleton = _map_containers(obj, _extract_leaf)
+    if not tensors:
+        return None, obj
+
+    specs: list[tuple[int, int, tuple[int, ...], torch.dtype]] = []
+    cursor = 0
+    for t in tensors:
+        nbytes = t.numel() * t.element_size()
+        offset = (cursor + _SHM_ALIGN_BYTES - 1) & ~(_SHM_ALIGN_BYTES - 1)
+        specs.append((offset, nbytes, tuple(t.shape), t.dtype))
+        cursor = offset + nbytes
+
+    try:
+        shm = SharedMemory(create=True, size=max(cursor, 1))
+    except OSError:
+        return None, obj
+
+    shm_u8 = None
+    failed = False
+    try:
+        shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
+        for t, (offset, nbytes, _shape, _dtype) in zip(tensors, specs):
+            if nbytes > 0:
+                shm_u8[offset : offset + nbytes].copy_(
+                    t.detach().contiguous().reshape(-1).view(torch.uint8)
+                )
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        shm_u8 = None
+        if failed:
+            close_and_unlink_shm(shm)
+
+    return shm, _ShmBroadcastEnvelope(
+        shm_name=shm.name, sender_pid=os.getpid(), specs=specs, skeleton=skeleton
+    )
+
+
+def unpack_cpu_tensors_from_shm(envelope: _ShmBroadcastEnvelope) -> Any:
+    """Materialize owned CPU tensor clones from a /dev/shm broadcast envelope."""
+    shm = open_shm_untracked(envelope.shm_name, sender_pid=envelope.sender_pid)
+    shm_u8 = None
+    try:
+        shm_u8 = torch.frombuffer(shm.buf, dtype=torch.uint8)
+        tensors = [
+            torch.empty(shape, dtype=dtype)
+            if nbytes == 0
+            else shm_u8[offset : offset + nbytes].view(dtype).reshape(shape).clone()
+            for offset, nbytes, shape, dtype in envelope.specs
+        ]
+    finally:
+        shm_u8 = None
+        shm.close()
+
+    return _map_containers(
+        envelope.skeleton,
+        lambda v: tensors[v.index] if isinstance(v, _ShmTensorPlaceholder) else None,
+    )
+
+
+_COLLOCATED_IPC_BUCKET_KEY = "__rlinf_ipc_bucket__"
+
+
+def _expandable_segments_requested() -> bool:
+    """Return True when PyTorch CUDA expandable_segments is enabled in env."""
+    for env_name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+        conf = os.environ.get(env_name, "")
+        for entry in conf.split(","):
+            key, _, val = entry.partition(":")
+            if key.strip() == "expandable_segments":
+                return val.strip().lower() in ("true", "1", "yes")
+    return False
+
+
+def _set_cuda_allocator_expandable(enabled: bool) -> None:
+    """Toggle PyTorch CUDA caching allocator expandable_segments mode."""
+    setting = f"expandable_segments:{enabled}"
+    if hasattr(torch._C, "_accelerator_setAllocatorSettings"):
+        torch._C._accelerator_setAllocatorSettings(setting)
+    elif hasattr(torch.cuda, "memory") and hasattr(
+        torch.cuda.memory, "_set_allocator_settings"
+    ):
+        torch.cuda.memory._set_allocator_settings(setting)
+
+
+def pack_collocated_ipc_state_dict(
+    state_dict: dict[str, torch.Tensor],
+) -> tuple[dict[str, Any], list[torch.Tensor]]:
+    """Pack a collocated weight bucket into per-dtype contiguous CUDA IPC buffers.
+
+    Coalesces hundreds of per-parameter ``reduce_tensor`` calls into one IPC
+    handle per ``(device, dtype)`` group, and temporarily switches the CUDA
+    allocator out of ``expandable_segments`` while allocating staging buffers so
+    cross-process IPC works cleanly in unprivileged containers (avoiding
+    ``pidfd_getfd: Operation not permitted``) while keeping
+    ``expandable_segments:True`` active during training.
+    """
+    from torch.multiprocessing.reductions import reduce_tensor
+
+    grouped: dict[tuple[torch.device, torch.dtype], list[tuple[str, torch.Tensor]]] = {}
+    has_cuda = False
+    for name, tensor in state_dict.items():
+        if tensor.device.type == "cuda":
+            has_cuda = True
+        grouped.setdefault((tensor.device, tensor.dtype), []).append((name, tensor))
+
+    toggled = has_cuda and _expandable_segments_requested()
+    staging_tensors: list[torch.Tensor] = []
+    wire_groups: list[
+        tuple[Any, torch.dtype, list[tuple[str, int, int, tuple[int, ...]]]]
+    ] = []
+    synced_devices: set[torch.device] = set()
+
+    if toggled:
+        _set_cuda_allocator_expandable(False)
+    try:
+        for (device, dtype), items in grouped.items():
+            empty_specs: list[tuple[str, int, int, tuple[int, ...]]] = []
+            non_empty: list[tuple[str, torch.Tensor, int]] = []
+            total_numel = 0
+            for name, tensor in items:
+                numel = tensor.numel()
+                if numel == 0:
+                    empty_specs.append((name, 0, 0, tuple(tensor.shape)))
+                else:
+                    non_empty.append((name, tensor, numel))
+                    total_numel += numel
+
+            if empty_specs:
+                wire_groups.append((None, dtype, empty_specs))
+            if not non_empty:
+                continue
+
+            flat = torch.empty(total_numel, dtype=dtype, device=device)
+            specs: list[tuple[str, int, int, tuple[int, ...]]] = []
+            offset = 0
+            for name, tensor, numel in non_empty:
+                flat[offset : offset + numel].copy_(
+                    tensor.detach().contiguous().reshape(-1)
+                )
+                specs.append((name, offset, numel, tuple(tensor.shape)))
+                offset += numel
+
+            if device.type == "cuda":
+                synced_devices.add(device)
+            staging_tensors.append(flat)
+            wire_groups.append((flat, dtype, specs))
+    finally:
+        if toggled:
+            _set_cuda_allocator_expandable(True)
+
+    for device in synced_devices:
+        torch.cuda.current_stream(device).synchronize()
+
+    reduced_groups = [
+        (
+            None if flat_or_none is None else reduce_tensor(flat_or_none),
+            dtype,
+            specs,
+        )
+        for flat_or_none, dtype, specs in wire_groups
+    ]
+    return {_COLLOCATED_IPC_BUCKET_KEY: reduced_groups}, staging_tensors
+
+
+def unpack_collocated_ipc_state_dict(
+    state_dict: dict[str, Any],
+    device: int | torch.device,
+) -> tuple[list[tuple[str, torch.Tensor]], list[torch.Tensor]]:
+    """Rebuild tensors from either a bucketed or legacy per-tensor IPC dict."""
+    device_idx = device.index if isinstance(device, torch.device) else device
+    weights: list[tuple[str, torch.Tensor]] = []
+    owners: list[torch.Tensor] = []
+
+    if _COLLOCATED_IPC_BUCKET_KEY in state_dict:
+        for handle, dtype, specs in state_dict[_COLLOCATED_IPC_BUCKET_KEY]:
+            if handle is None:
+                for name, _off, _numel, shape in specs:
+                    weights.append(
+                        (name, torch.empty(shape, dtype=dtype, device=device))
+                    )
+                continue
+            func, args = handle
+            list_args = list(args)
+            if len(list_args) > 6:
+                list_args[6] = device_idx
+            flat = func(*list_args)
+            owners.append(flat)
+            for name, offset, numel, shape in specs:
+                weights.append((name, flat[offset : offset + numel].view(shape)))
+        return weights, owners
+
+    for name, handle in state_dict.items():
+        func, args = handle
+        list_args = list(args)
+        if len(list_args) > 6:
+            list_args[6] = device_idx
+        new_weight = func(*list_args)
+        owners.append(new_weight)
+        weights.append((name, new_weight))
+    return weights, owners

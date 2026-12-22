@@ -57,6 +57,7 @@ class TurnRecord:
     kept_len: Optional[int] = None
     continues_prev: Optional[bool] = None
     is_end: bool = False
+    stopped_normally: bool = False
     merged_sampling_params: Optional[dict] = None
 
 
@@ -136,6 +137,7 @@ def classify_turns(
     entry: Optional[str],
     traj_index: int,
     group_id: int,
+    rewritten_turns: Optional[set] = None,
 ) -> tuple[list[bool], TurnCounts]:
     """Classify each turn pair, failing loud on under-reporting.
 
@@ -192,11 +194,12 @@ def classify_turns(
         if turn.lcp >= boundary:
             continues.append(True)
             counts.continuous += 1
-        elif turn.lcp >= previous.input_len and entry == "chat":
-            # A chat client rebuilt its history over the previous
-            # turn's output: the conversation rewrites and starts a new
-            # segment instead of failing the close. The generate entry
-            # has no such client and keeps the strict check.
+        elif turn.lcp >= previous.input_len and (
+            entry == "chat" or turn_index in (rewritten_turns or ())
+        ):
+            # A chat client or an agent declaring a compaction/chain rewrite
+            # rebuilt history over the previous turn's output: start a new
+            # segment instead of failing the close as under-reported truncation.
             continues.append(False)
             counts.rewritten += 1
         elif turn.lcp >= previous.input_len:

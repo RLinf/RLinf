@@ -438,6 +438,38 @@ def masked_mean_ratio(
     return (values / loss_mask_ratio * mask).mean()
 
 
+def row_masked_mean_with_denom(
+    values: torch.Tensor,
+    mask: torch.Tensor,
+    denom_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Per-row sum over ``mask`` divided by per-row count of ``denom_mask``, averaged over batch rows.
+
+    - Ensures exact ``1 / n_j`` pre-filter denominator per row (eliminating IcePop ``n_j / m_j`` inflation).
+    - Averaging over batch rows (``dim=0``) makes dummy rows contribute ``0 / B_micro`` and keeps
+      Megatron's ``1 / (D * num_microbatches)`` scaling invariant for any ``micro_batch_size >= 1``.
+    """
+    eff = mask.bool()
+    if eff.shape != values.shape:
+        eff = torch.broadcast_to(eff, values.shape)
+    den = eff if denom_mask is None else denom_mask.bool()
+    if den.shape != values.shape:
+        den = torch.broadcast_to(den, values.shape)
+    if values.ndim <= 1:
+        denom_count = den.sum()
+        if denom_count <= 0:
+            return (values * 0.0).sum()
+        return (values * eff).sum() / denom_count
+    row_sums = (values * eff).flatten(start_dim=1).sum(dim=1)
+    row_denoms = den.flatten(start_dim=1).sum(dim=1)
+    row_losses = torch.where(
+        row_denoms > 0,
+        row_sums / row_denoms.clamp_min(1),
+        row_sums * 0.0,
+    )
+    return row_losses.mean()
+
+
 def get_loss_agg_func(
     loss_agg: str,
 ) -> Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]:

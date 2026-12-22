@@ -1,0 +1,140 @@
+# RUA-R1 Stage 2 Noise-Free Deep Continuation (Steps 121-200, 80 steps resumed from stage2/global_step_120 with data.pt):
+# Full 7-Env Scaling (focused on RoboTwin + LIBERO + RoboLab) — 128 RL GPUs (h1..h16) + 8 Env Nodes (henv_1,2,5,6,7,8,9,10 = 61 healthy GPUs, 1,930 physical workers)
+#
+# Preserves 100% of the harness-v2-rl Stage 2 (train_qwen3.8_27b_rpent_async_grpo_stage2_7env_80gpu.yaml) algorithm, protocol, data paths, and hyperparameters:
+#   - Single-tool protocol (`max_parallel_read_calls: 1`, `max_output_retries: 1`, `protocol_penalty: null`)
+#   - Dynamic 48k compaction (`keep=6/2/2`, `preserve_opening_images=true`)
+#   - Length penalty (`soft=3072, max=8192, coef=0.15`), truncation_penalty=-0.1
+#   - Sampling (`T=1.0, top_p=1.0, top_k=-1, max_new_tokens=8192`), constant `lr=1.0e-6` (`lr_decay_iters: 500`)
+#   - Difficulty sampler (`enabled: true`, `mastered_weight: 0.15`)
+#   - Original Stage 2 dataset paths:
+#       * libero: train.jsonl + libero_10.jsonl (all seeds 0..49)
+#       * robopaint: stage1/train.jsonl + stage2/train.jsonl
+#       * robolab / robotwin / robodojo / maniskill / metaworld: original Stage 2 paths
+#   - Clean Stage 2 physics: NO RPENT_SIM2REAL_CONFIG, NO RPENT_ROBOLAB_RANDOMIZE_SHOULDER
+#
+# 7-Env Quotas & Active-Episode Refill Buffer Mix (1,930 physical workers across 8 env nodes):
+#   - robotwin : min 20 / max 47 | rollout_ep 160 / sampling_ep 352 (44g <= 384w) | max_buf 132
+#   - libero   : min 20 / max 43 | rollout_ep 160 / sampling_ep 384 (48g <= 480w) | max_buf 132
+#   - robolab  : min 10 / max 34 | rollout_ep  80 / sampling_ep 192 (24g <= 210w) | max_buf  86
+#   - maniskill: min  4 / max 10 | rollout_ep  32 / sampling_ep 128 (16g <= 288w) | max_buf  40
+#   - robopaint: min  4 / max  8 | rollout_ep  32 / sampling_ep  80 (10g <= 216w) | max_buf  30
+#   - metaworld: min  6 / max 12 | rollout_ep  48 / sampling_ep 112 (14g <= 192w) | max_buf  40
+#   - robodojo : min  2 / max 14 | rollout_ep  16 / sampling_ep 128 (16g <= 160w) | max_buf  46
+#   Totals: sum(min)=66 <= 128, sum(max)=168, sampling_batch_size=172 (1,376/8), sum(max_buf)=506 <= 640
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - rpent_infra: sgl0522_session_mtp
+  - _self_
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage2-7env-rua-r1-128gpu-step200
+  max_steps: 200
+  save_interval: 10
+
+actor:
+  optim:
+    lr: 1.0e-06
+  lr_sched:
+    max_lr: 1.0e-06
+    min_lr: 0.0
+    lr_decay_style: constant
+    lr_decay_iters: 500
+
+rollout:
+  router:
+    max_idle_secs: 3600
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 172
+
+tools:
+  rpent:
+    open_timeout_s: 600
+
+env:
+  rpent: ${stage2_7env_rua_r1_128gpu_pools}
+
+stage2_7env_rua_r1_128gpu_pools:
+  robotwin:
+    endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+    rollout_episodes: 160     # min floor: 20 groups x 8 episodes
+    sampling_episodes: 352    # 44 groups x 8 <= 384 physical workers (48w/node x 8 nodes, GPUs [5,6,7])
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/libero_10.jsonl
+    rollout_episodes: 160     # min floor: 20 groups x 8 episodes
+    sampling_episodes: 384    # 48 groups x 8 <= 480 physical workers (60w/node x 8 nodes, GPUs [5,6,7])
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 80      # min floor: 10 groups x 8 episodes
+    sampling_episodes: 192    # 24 groups x 8 <= 210 physical workers (5x30w + 3x20w across 8 nodes)
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 32      # min floor: 4 groups x 8 episodes
+    sampling_episodes: 128    # 16 groups x 8 <= 288 physical workers (36w/node x 8 nodes, GPUs [5,6,7])
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage1/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage2/train.jsonl
+    rollout_episodes: 32      # min floor: 4 groups x 8 episodes
+    sampling_episodes: 80     # 10 groups x 8 <= 216 physical workers (27w/node x 8 nodes, GPUs [5,6,7])
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 48      # min floor: 6 groups x 8 episodes
+    sampling_episodes: 112    # 14 groups x 8 <= 192 physical workers (24w/node x 8 nodes, GPUs [5,6,7])
+  robodojo:
+    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/train.jsonl
+    rollout_episodes: 16      # min floor: 2 groups x 8 episodes
+    sampling_episodes: 128    # 16 groups x 8 <= 160 physical workers (20w/node x 8 nodes)
+
+rollout_buffer:
+  max_buffered_groups: 640
+  max_ready_buffer_factor: 1.3
+  min_groups_per_task:
+    robotwin: 20
+    libero: 20
+    robolab: 10
+    maniskill: 4
+    robopaint: 4
+    metaworld: 6
+    robodojo: 2
+  max_groups_per_task:
+    robotwin: 47
+    libero: 43
+    robolab: 34
+    maniskill: 10
+    robopaint: 8
+    metaworld: 12
+    robodojo: 14
+  max_buffered_per_task:
+    robotwin: 132
+    libero: 132
+    robolab: 86
+    maniskill: 40
+    robopaint: 30
+    metaworld: 40
+    robodojo: 46
+  difficulty_sampler:
+    enabled: true
+    mastered_weight: 0.15

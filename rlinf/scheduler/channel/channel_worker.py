@@ -265,6 +265,16 @@ class LocalChannel:
                 f"Expected a key other than the default queue, got {key!r}"
             )
         queue = self._queue_map.pop(key, None)
+        if queue is not None:
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            queued_items = [wi.item for wi in queue.peek_all()]
+            dirs = collect_result_replay_dirs(queued_items)
+            if dirs:
+                cleanup_replay_dirs(dirs)
         return queue.qsize() if queue is not None else 0
 
 
@@ -680,8 +690,26 @@ class ChannelWorker(Worker):
                 f"Expected a key other than the default queue, got {key!r}"
             )
         dropped = self.qsize(key)
-        self._queue_map.pop(key, None)
-        self._consumer_queues.pop(key, None)
+        queue = self._queue_map.pop(key, None)
+        consumer_map = self._consumer_queues.pop(key, None)
+        collector_remove = getattr(self._collector, "remove_key", None)
+        if callable(collector_remove):
+            collector_remove(key)
+        unfetched_items = []
+        if queue is not None:
+            unfetched_items.extend(wi.item for wi in queue.peek_all())
+        if consumer_map:
+            for cq in consumer_map.values():
+                unfetched_items.extend(wi.item for wi in cq.peek_all())
+        if unfetched_items:
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            dirs = collect_result_replay_dirs(unfetched_items)
+            if dirs:
+                cleanup_replay_dirs(dirs)
         return dropped
 
     async def ensure_key_replica(self, key: Any, src_node_rank: int = -1) -> int:
