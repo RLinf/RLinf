@@ -55,7 +55,6 @@ from rlinf.utils.actor_batch_ops import (
     split_ragged_microbatches,
 )
 from rlinf.utils.data_iter_utils import get_iterator_k_split
-from rlinf.utils.distributed import compute_unified_rollout_metrics
 from rlinf.utils.multimodal import collate_vision_tensors, load_multimodal_processor
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
@@ -65,7 +64,6 @@ from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import (
     MicrobatchLossContext,
     compute_entropy_from_logits,
-    cpu_dict,
     cpu_weight_swap,
 )
 from rlinf.workers.actor.fsdp_actor_worker import (
@@ -832,37 +830,6 @@ class MAFSDPActor(FSDPActor):
             m_batch=m_batch,
         )
 
-    def _compute_rollout_metrics(self, batch: DynamicActorBatch):
-        rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
-        if rollout_metrics_compute_data_group is None:
-            return None
-
-        rollout_metrics, total_prompt_lengths, total_decode_lengths = (
-            compute_unified_rollout_metrics(
-                batch,
-                data_parallel_group=rollout_metrics_compute_data_group,
-            )
-        )
-        rollout_metrics = cpu_dict(rollout_metrics)
-
-        if self.cfg.actor.get("calculate_flops", False):
-            rollout_tflops = self.flops_calculator.flops_generate(
-                total_prompt_lengths, total_decode_lengths
-            )
-            rollout_tflops = rollout_tflops.float().sum().item() / 1e12
-            inference_tflops = self.flops_calculator.flops_inference(
-                total_prompt_lengths + total_decode_lengths
-            )
-            inference_tflops = inference_tflops.float().sum().item() / 1e12
-            rollout_metrics.update(
-                {
-                    "rollout_tflops": rollout_tflops,
-                    "inference_tflops": inference_tflops,
-                    "training_tflops": inference_tflops * 3,
-                }
-            )
-        return rollout_metrics
-
     def run_training(
         self,
         input_channel: Channel,
@@ -886,6 +853,11 @@ class MAFSDPActor(FSDPActor):
             )
 
         metrics_group = self.get_rollout_metrics_group(global_batch)
+        flops_calculator = (
+            self.flops_calculator
+            if self.cfg.actor.get("calculate_flops", False)
+            else None
+        )
         global_batch, rollout_metrics = prepare_actor_step_batch(
             global_batch,
             algorithm_cfg=self.cfg.algorithm,
@@ -899,8 +871,9 @@ class MAFSDPActor(FSDPActor):
             loss_scale_fns=self.loss_scale_fns,
             pack_traj=self.pack_traj,
             dp_balance_mode="none",
-            compute_metrics_fn=self._compute_rollout_metrics,
+            compute_metrics=(metrics_group is not None),
             metrics_group=metrics_group,
+            flops_calculator=flops_calculator,
             rollout_results=rollout_results,
             version=version,
             timer_ctx=self.worker_timer,

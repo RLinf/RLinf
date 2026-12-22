@@ -52,7 +52,6 @@ from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
 )
 from rlinf.utils.distributed import (
-    compute_unified_rollout_metrics,
     vocab_parallel_entropy_and_log_probs,
     vocab_parallel_log_probs_from_logits,
 )
@@ -65,7 +64,6 @@ from rlinf.utils.utils import (
     MicrobatchLossContext,
     clear_memory,
     configure_batch_sizes,
-    cpu_dict,
     cpu_weight_swap,
 )
 from rlinf.workers.actor.megatron_actor_worker import (
@@ -387,6 +385,11 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         fixed_ppo_targets = self._uses_critic_model()
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         rollout_metrics_group = self.get_rollout_metrics_group(batch)
+        flops_calculator = (
+            self.flops_calculator
+            if self.cfg.actor.get("calculate_flops", False)
+            else None
+        )
         batch, rollout_metrics = prepare_actor_step_batch(
             batch,
             algorithm_cfg=self.cfg.algorithm,
@@ -402,10 +405,9 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             pack_traj=self.pack_traj,
             dp_balance_mode="none",
             fixed_ppo_targets=fixed_ppo_targets,
-            compute_metrics_fn=lambda current: self._compute_rollout_metrics(
-                current, rollout_metrics_group
-            ),
+            compute_metrics=(rollout_metrics_group is not None),
             metrics_group=rollout_metrics_group,
+            flops_calculator=flops_calculator,
             rollout_results=rollout_results,
             version=version,
             timer_ctx=self.worker_timer,
@@ -459,38 +461,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             clear_memory()
 
         return rollout_metrics, training_metrics_list
-
-    def _compute_rollout_metrics(self, batch, rollout_metrics_compute_data_group):
-        if rollout_metrics_compute_data_group is None:
-            return None
-
-        rollout_metrics, total_prompt_lengths, total_decode_lengths = (
-            compute_unified_rollout_metrics(
-                batch,
-                data_parallel_group=rollout_metrics_compute_data_group,
-            )
-        )
-
-        rollout_metrics = cpu_dict(rollout_metrics)
-
-        if self.cfg.actor.get("calculate_flops", False):
-            rollout_tflops = self.flops_calculator.flops_generate(
-                total_prompt_lengths, total_decode_lengths
-            )
-            rollout_tflops = rollout_tflops.float().sum().item() / 1e12
-            inference_tflops = self.flops_calculator.flops_inference(
-                total_prompt_lengths + total_decode_lengths
-            )
-            inference_tflops = inference_tflops.float().sum().item() / 1e12
-
-            rollout_metrics.update(
-                {
-                    "rollout_tflops": rollout_tflops,
-                    "inference_tflops": inference_tflops,
-                    "training_tflops": inference_tflops * 3,  # factor
-                }
-            )
-        return rollout_metrics
 
     def run_inference(
         self,

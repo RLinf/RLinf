@@ -7795,6 +7795,56 @@ def _worker_normalize_and_metrics(rank: int, world_size: int, init_file: str):
             assert reinpp_metrics["total_num_sequence"] == 2.0
         else:
             assert reinpp_metrics is None
+
+        # Case 4: non-zero-based and gapped idx_to_traj must count only present
+        # trajectories (not max(idx_to_traj) + 1).
+        if rank == 0:
+            gapped_batch = {
+                "input_ids": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([0.8, 0.8]),
+                "is_end": torch.tensor([False, True]),
+                "idx_to_traj": [1, 1],
+            }
+        else:
+            gapped_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2]),
+                    torch.tensor([3, 4, 5]),
+                    torch.tensor([6, 7, 8]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                    torch.tensor([0.0, 2.0, 2.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([1, 2, 2], dtype=torch.int32),
+                "rewards": torch.tensor([1.0, 0.4, 0.4]),
+                "is_end": torch.tensor([True, False, True]),
+                "idx_to_traj": [0, 2, 2],
+            }
+        gapped_metrics, _, _ = compute_unified_rollout_metrics(
+            gapped_batch, data_parallel_group=pg
+        )
+        assert gapped_metrics["total_num_sequence"] == 5.0
+        assert gapped_metrics["avg_turns_per_traj"] == pytest.approx(5.0 / 3.0)
+        assert gapped_metrics["reward_scores_traj"] == pytest.approx(2.2 / 3.0)
+        assert gapped_metrics["reward_scores_turn"] == pytest.approx(3.4 / 5.0)
     finally:
         torch.distributed.destroy_process_group()
 
@@ -7933,6 +7983,162 @@ def _worker_balance_ragged_samples(rank: int, world_size: int, init_file: str):
         if rank == 1:
             assert balanced_single["input_ids"] == []
             assert "multi_modal_inputs" not in balanced_single
+
+        # group_level + dp_balance_mode="sample" must preserve uniform 1/B_global
+        # effective row weights across DP ranks when pre-balance counts differ.
+        from rlinf.algorithms.registry import get_loss_scales
+        from rlinf.utils.actor_batch_ops import prepare_actor_step_batch
+
+        batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
+        gl_cfg = OmegaConf.create(
+            {
+                "adv_type": "grpo",
+                "group_size": 2,
+                "n_minibatches": 1,
+                "normalize_advantages": False,
+                "use_valid_token_scale": False,
+            }
+        )
+        if rank == 0:
+            gl_lengths = [10, 8, 6, 6, 4, 4]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(6, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.ones(6, dtype=torch.bool),
+                "idx_to_traj": list(range(6)),
+            }
+        else:
+            gl_lengths = [12, 2]
+            gl_batch = {
+                "input_ids": [torch.arange(n, dtype=torch.long) for n in gl_lengths],
+                "response_mask": [
+                    torch.tensor([False] + [True] * (n - 1), dtype=torch.bool)
+                    for n in gl_lengths
+                ],
+                "advantages": [
+                    torch.tensor([0.0] + [1.0] * (n - 1), dtype=torch.float32)
+                    for n in gl_lengths
+                ],
+                "prompt_lengths": torch.ones(2, dtype=torch.int32),
+                "response_lengths": torch.tensor(
+                    [n - 1 for n in gl_lengths], dtype=torch.int32
+                ),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.ones(2, dtype=torch.bool),
+                "idx_to_traj": [0, 1],
+            }
+        gl_prepared, _ = prepare_actor_step_batch(
+            gl_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            dp_balance_mode="sample",
+        )
+        assert len(gl_prepared["input_ids"]) == 4
+        assert not any(key.startswith("extra:") for key in gl_prepared)
+        # B_global = 4 * 2 = 8; dp_world_size = 2; post_n = 4 =>
+        # effective weight (1 / dp_world_size) * (1 / post_n) * adv = 1 / 8 => adv == 1.0.
+        for adv_row, mask_row, scale_row in zip(
+            gl_prepared["advantages"],
+            gl_prepared["response_mask"],
+            gl_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            torch.testing.assert_close(eff_row, torch.ones_like(eff_row))
+
+        # Same check with pack_traj=True folding 6 -> 4 rows on rank 0 vs 2 -> 2 on rank 1.
+        if rank == 0:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([1, 2, 3]),
+                    torch.tensor([1, 2, 3, 4, 5, 6]),
+                    torch.tensor([10, 11, 12]),
+                    torch.tensor([10, 11, 12, 13, 14, 15]),
+                    torch.tensor([20, 21, 22]),
+                    torch.tensor([30, 31, 32]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, False, False, False, True, True]),
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 4, 1, 4, 1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2, 2, 2, 2, 2], dtype=torch.int32),
+                "rewards": torch.ones(6, dtype=torch.float32),
+                "is_end": torch.tensor([False, True, False, True, True, True]),
+                "idx_to_traj": [0, 0, 1, 1, 2, 3],
+            }
+        else:
+            fold_batch = {
+                "input_ids": [
+                    torch.tensor([40, 41, 42]),
+                    torch.tensor([50, 51, 52]),
+                ],
+                "response_mask": [
+                    torch.tensor([False, True, True]),
+                    torch.tensor([False, True, True]),
+                ],
+                "advantages": [
+                    torch.tensor([0.0, 1.0, 1.0]),
+                    torch.tensor([0.0, 1.0, 1.0]),
+                ],
+                "prompt_lengths": torch.tensor([1, 1], dtype=torch.int32),
+                "response_lengths": torch.tensor([2, 2], dtype=torch.int32),
+                "rewards": torch.ones(2, dtype=torch.float32),
+                "is_end": torch.tensor([True, True]),
+                "idx_to_traj": [0, 1],
+            }
+        fold_prepared, _ = prepare_actor_step_batch(
+            fold_batch,
+            algorithm_cfg=gl_cfg,
+            task_type="reasoning",
+            device="cpu",
+            dp_group=pg,
+            dp_world_size=2,
+            rollout_batch_size=4,
+            loss_scale_fns=get_loss_scales(["group_level"]),
+            pack_traj=True,
+            dp_balance_mode="sample",
+        )
+        assert len(fold_prepared["input_ids"]) == 3
+        # B_global = 8, dp_world_size = 2, post_n = 3 =>
+        # 1-turn row (2 valid tokens): adv * scale = 3 * 2 / 8 = 0.75 (weight 1/8);
+        # 2-turn folded row (4 valid tokens, 2 per turn): adv * scale = 1.5 (weight 2/8).
+        for adv_row, mask_row, scale_row in zip(
+            fold_prepared["advantages"],
+            fold_prepared["response_mask"],
+            fold_prepared["loss_scales"],
+        ):
+            eff_row = (adv_row * scale_row)[mask_row]
+            expected_val = 1.5 if int(mask_row.sum().item()) == 4 else 0.75
+            torch.testing.assert_close(eff_row, torch.full_like(eff_row, expected_val))
     finally:
         batch_ops_mod._exchange_chunked_all_to_all = orig_exchange
         torch.distributed.destroy_process_group()

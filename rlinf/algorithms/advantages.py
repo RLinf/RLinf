@@ -40,6 +40,7 @@ def _compute_gae_token_rows(
     """Compute GAE across complete single-turn or multi-turn ``TokenRows`` episodes."""
     if not loss_mask:
         return [], []
+    loss_mask = [mask.bool() for mask in loss_mask]
     if idx_to_traj is None:
         idx_to_traj = list(range(len(loss_mask)))
     device = loss_mask[0].device

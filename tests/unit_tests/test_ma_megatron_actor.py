@@ -3990,7 +3990,6 @@ def test_ma_megatron_run_training_pack_traj_valid_token_scale_reset(tmp_path):
                 "_training_setup",
                 "_gather_weights_among_dp",
                 "get_rollout_metrics_group",
-                "_compute_rollout_metrics",
             ):
                 setattr(actor, attr, _noop)
             actor._pad_ragged_rows = lambda b: b
@@ -5397,8 +5396,35 @@ def test_preprocess_ragged_seqs_padding_seqlen_matches_dense_and_roundtrips(
         assert torch.equal(got, expected)
 
     if padding is not None:
+        from rlinf.hybrid_engines.megatron import utils as mg_utils
+
         with pytest.raises(ValueError, match="smaller than aligned packed token count"):
             preprocess_ragged_seqs(rows, padding_seqlen=1)
-        if tp * cp > 1:
-            with pytest.raises(ValueError, match="must be divisible by tp \\* cp"):
-                preprocess_ragged_seqs(rows, padding_seqlen=15)
+        alignment = tp * cp * 2 if cp > 1 else tp
+        if alignment > 1:
+            misaligned = (
+                12 if (tp == 2 and cp == 2) else 15
+            )  # 12 % (tp*cp) == 0 but 12 % (tp*cp*2) != 0
+            with pytest.raises(ValueError, match="must be divisible by alignment"):
+                preprocess_ragged_seqs(rows, padding_seqlen=misaligned)
+
+        # Model-owned packing path (prepare_ragged_model_inputs -> prepare_full_model_inputs)
+        # must enforce identical padding_seqlen bounds and alignment checks.
+        monkeypatch.setattr(mg_utils, "model_packs_inputs", lambda _model: True)
+        dummy_model = object()
+        full_tokens, full_mask, full_positions, full_params = (
+            mg_utils.prepare_ragged_model_inputs(
+                rows, dummy_model, padding_seqlen=padding
+            )
+        )
+        assert full_positions is None
+        assert full_tokens.shape == full_mask.shape
+        assert full_params.cu_seqlens_q[-1].item() == padding * len(rows)
+        with pytest.raises(ValueError, match="smaller than aligned packed token count"):
+            mg_utils.prepare_ragged_model_inputs(rows, dummy_model, padding_seqlen=1)
+        if alignment > 1:
+            misaligned = 12 if (tp == 2 and cp == 2) else 15
+            with pytest.raises(ValueError, match="must be divisible by alignment"):
+                mg_utils.prepare_ragged_model_inputs(
+                    rows, dummy_model, padding_seqlen=misaligned
+                )

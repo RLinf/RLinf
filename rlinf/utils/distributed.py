@@ -339,7 +339,15 @@ def compute_unified_rollout_metrics(
     idx_to_traj = rollout_batch.get("idx_to_traj")
     if idx_to_traj is None:
         idx_to_traj = list(range(num_seq_local))
-    num_trajectories_local = (max(idx_to_traj) + 1) if idx_to_traj else 0
+    unique_trajs: dict[int, int] = {}
+    remapped_traj_indices: list[int] = []
+    for traj_idx in idx_to_traj:
+        slot = unique_trajs.get(traj_idx)
+        if slot is None:
+            slot = len(unique_trajs)
+            unique_trajs[traj_idx] = slot
+        remapped_traj_indices.append(slot)
+    num_trajectories_local = len(unique_trajs)
 
     if distributed:
         dp_world_size = torch.distributed.get_world_size(data_parallel_group)
@@ -368,9 +376,9 @@ def compute_unified_rollout_metrics(
         trajectory_counts = torch.zeros(
             num_trajectories_local, dtype=torch.long, device=device
         )
-        for turn_idx, traj_idx in enumerate(idx_to_traj):
-            trajectory_rewards[traj_idx] += reward_scores[turn_idx]
-            trajectory_counts[traj_idx] += 1
+        for turn_idx, traj_slot in enumerate(remapped_traj_indices):
+            trajectory_rewards[traj_slot] += reward_scores[turn_idx]
+            trajectory_counts[traj_slot] += 1
         trajectory_rewards = trajectory_rewards / trajectory_counts.clamp(min=1).float()
         sum_traj_rewards = trajectory_rewards.sum().detach().item()
     else:

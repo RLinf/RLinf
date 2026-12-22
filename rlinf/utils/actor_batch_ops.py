@@ -459,9 +459,6 @@ def prepare_actor_step_batch(
     fixed_ppo_targets: bool = False,
     compute_metrics: bool = False,
     metrics_group: Optional[torch.distributed.ProcessGroup] = None,
-    compute_metrics_fn: Optional[
-        Callable[[DynamicActorBatch], Optional[dict[str, Any]]]
-    ] = None,
     flops_calculator: Any = None,
     rollout_results: Optional[Sequence[DynamicRolloutResult]] = None,
     version: Optional[int] = None,
@@ -542,9 +539,7 @@ def prepare_actor_step_batch(
         )
 
     rollout_metrics: Optional[dict[str, Any]] = None
-    if compute_metrics_fn is not None:
-        rollout_metrics = compute_metrics_fn(batch)
-    elif compute_metrics:
+    if compute_metrics:
         metric_device = _collective_device(metrics_group, device)
         metrics, total_prompt_lengths, total_decode_lengths = (
             compute_unified_rollout_metrics(
@@ -580,17 +575,12 @@ def prepare_actor_step_batch(
                     "training_tflops": inference_tflops * 3,
                 }
             )
-
-    if rollout_results is not None and (
-        compute_metrics or compute_metrics_fn is not None
-    ):
-        staleness_metrics = compute_dp_staleness_metrics(
-            rollout_results, version, metrics_group
-        )
-        if staleness_metrics is not None:
-            if rollout_metrics is None:
-                rollout_metrics = {}
-            rollout_metrics.update(staleness_metrics)
+        if rollout_results is not None:
+            staleness_metrics = compute_dp_staleness_metrics(
+                rollout_results, version, metrics_group
+            )
+            if staleness_metrics is not None:
+                rollout_metrics.update(staleness_metrics)
 
     if fixed_ppo_targets and loss_scale_fns:
         raise ValueError(
@@ -638,11 +628,25 @@ def prepare_actor_step_batch(
             batch.pop(key, None)
 
     if dp_balance_mode == "sample" and dp_group is not None:
+        rescale_group_level = "group_level" in scale_context["folding_scale"]
+        if rescale_group_level:
+            pre_n = len(batch["input_ids"])
+            batch["extra:_pre_sample_balance_n"] = torch.full(
+                (pre_n,), float(pre_n), dtype=torch.float32
+            )
         balance_ctx = (
             timer_ctx("sample_dp_balance") if timer_ctx is not None else nullcontext()
         )
         with balance_ctx:
             batch = balance_ragged_samples(batch, dp_group)
+        if rescale_group_level:
+            pre_counts = batch.pop("extra:_pre_sample_balance_n")
+            post_n = len(batch["input_ids"])
+            if post_n > 0:
+                ratios = float(post_n) / pre_counts
+                batch["advantages"] = [
+                    row * ratio for row, ratio in zip(batch["advantages"], ratios)
+                ]
 
     return batch, rollout_metrics
 

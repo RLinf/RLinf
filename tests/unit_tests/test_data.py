@@ -9452,6 +9452,8 @@ def test_batch_resizing_iterator_ragged_dynamic_actor_batch():
         num_global_batches=1,
         forward_only=True,
     )
+    assert not hasattr(iterator, "batches")
+    assert iterator.get_all_batches() == {}
     iterator.register_global_batch_handler(lambda batch: batch)
 
     prefetched = iterator.prefetch_one_batch()
@@ -9638,6 +9640,40 @@ def test_unified_advantage_estimators_token_rows_match_dense():
     for a, b, c, d in zip(gae_adv, dyn_adv, gae_ret, dyn_ret):
         torch.testing.assert_close(a, b)
         torch.testing.assert_close(c, d)
+
+    # Integer 0/1 loss_mask rows must match boolean masks for gae and gae_dynamic.
+    mt_int_mask = [row.to(torch.int64) for row in mt_mask]
+    int_gae_adv, int_gae_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_int_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    int_dyn_adv, int_dyn_ret = calculate_adv_and_returns(
+        task_type="reasoning",
+        adv_type="gae_dynamic",
+        rewards=torch.tensor([1.0, 1.0]),
+        values=mt_values,
+        loss_mask=mt_int_mask,
+        idx_to_traj=[0, 0],
+        prompt_lengths=torch.tensor([1, 3]),
+        gamma=0.9,
+        gae_lambda=0.95,
+        normalize_advantages=True,
+    )
+    for a, b, c, d, e, f in zip(
+        gae_adv, int_gae_adv, int_dyn_adv, gae_ret, int_gae_ret, int_dyn_ret
+    ):
+        torch.testing.assert_close(a, b)
+        torch.testing.assert_close(a, c)
+        torch.testing.assert_close(d, e)
+        torch.testing.assert_close(d, f)
 
     # 4. Single valid token under raw normalize_advantages=True must not produce NaN.
     single_raw, _ = calculate_adv_and_returns(

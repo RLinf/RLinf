@@ -1787,7 +1787,6 @@ class BatchResizingIterator:
         self.global_batch_iter = iter([])
         self.prefetch_micro_batch = None
         self.global_batch_done = False
-        self.batches = []
         self._batch_groups: list[list[dict[str, Any]]] = []
         self.get_batch_fn_handler = None
         self.global_batch_handler: Optional[Callable] = None
@@ -1850,17 +1849,14 @@ class BatchResizingIterator:
     def get_all_batches(self):
         """Retrieve all the batches (merged) iterated after the last call to get_all_batches."""
         non_empty_groups = [group for group in self._batch_groups if group]
-        if non_empty_groups:
-            merged_groups = [
-                self._merge_batches(group, offset_traj_indices=False)
-                for group in non_empty_groups
-            ]
-            batch = self._merge_batches(merged_groups, offset_traj_indices=True)
-        else:
-            batch = self._merge_batches(self.batches, offset_traj_indices=False)
-        self.batches = []
         self._batch_groups = []
-        return batch
+        if not non_empty_groups:
+            return {}
+        merged_groups = [
+            self._merge_batches(group, offset_traj_indices=False)
+            for group in non_empty_groups
+        ]
+        return self._merge_batches(merged_groups, offset_traj_indices=True)
 
     def prefetch_one_batch(self):
         """Get the total sequence length, number of microbatches, and indices based on the batch information and dynamic batch sizing."""
@@ -1881,7 +1877,6 @@ class BatchResizingIterator:
             self.consumed_batch_size += get_batch_size(
                 micro_batch, self.batch_tensor_key
             )
-            self.batches.append(micro_batch)
             if not self._batch_groups:
                 self._batch_groups.append([])
             self._batch_groups[-1].append(micro_batch)

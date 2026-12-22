@@ -51,10 +51,10 @@ def preprocess_ragged_seqs(
                 f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
                 f"aligned packed token count ({offsets[-1]})."
             )
-        if total_tokens % (tp * cp) != 0:
+        if total_tokens % alignment != 0:
             raise ValueError(
                 f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
-                f"by tp * cp ({tp * cp})."
+                f"by alignment ({alignment})."
             )
     packed = rows[0].new_zeros((total_tokens // cp, *rows[0].shape[1:]))
     for row, start, length in zip(rows, offsets, lengths):
@@ -249,7 +249,19 @@ def prepare_full_model_inputs(
     tokens = tokens.masked_fill(columns >= lengths[:, None], 0)
     mask = columns < aligned[:, None]
     if padding_seqlen is not None:
-        extra = padding_seqlen * input_ids.shape[0] - int(aligned.sum())
+        total_tokens = padding_seqlen * input_ids.shape[0]
+        aligned_total = int(aligned.sum())
+        extra = total_tokens - aligned_total
+        if extra < 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) is smaller than "
+                f"aligned packed token count ({aligned_total})."
+            )
+        if extra % alignment != 0:
+            raise ValueError(
+                f"padding_seqlen * batch_size ({total_tokens}) must be divisible "
+                f"by alignment ({alignment})."
+            )
         if extra > 0:
             width = max(tokens.shape[1], extra)
             tokens = torch.nn.functional.pad(tokens, (0, width - tokens.shape[1]))
