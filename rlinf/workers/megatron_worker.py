@@ -14,7 +14,7 @@
 
 import time
 from functools import partial
-from typing import Callable, Optional, Sequence
+from typing import Optional, Sequence
 
 import torch
 import torch.distributed
@@ -93,13 +93,6 @@ from rlinf.workers.dynamic_scheduler.utils import (
     get_valid_dp_sizes,
 )
 
-try:
-    from params_resharding import resharding_init
-
-    HAVE_RESHARDING = True
-except ImportError:
-    HAVE_RESHARDING = False
-
 
 # base model for MegatronActor and MegatronCritic
 class MegatronWorker(MegatronModelManager, Worker):
@@ -119,6 +112,11 @@ class MegatronWorker(MegatronModelManager, Worker):
         self.role_cfg = role_cfg
         if role_cfg is None:
             raise ValueError(f"Role {role} is not defined in the configuration.")
+        self.placement_mode = placement._placement_mode
+        self.use_auto_scheduler = self.placement_mode == PlacementMode.AUTO
+        if self.use_auto_scheduler:
+            # ElasticMegatron must capture the empty parallel state before MPU initialization.
+            self._register_elastic_megatron()
         super().__init__(role_cfg)
         self.cfg = cfg
         self.inference_cfg = getattr(cfg, "_".join([role, "inference"]), None)
@@ -157,7 +155,6 @@ class MegatronWorker(MegatronModelManager, Worker):
 
         self.ref_policy_state_dict = None
         self.is_pipeline = self._use_streaming_pipeline(placement)
-        self.placement_mode = placement._placement_mode
         self.rollout_sync_mode = placement._rollout_sync_mode
         self.enable_dp_load_balance = self.role_cfg.get("enable_dp_load_balance", False)
         self.variable_seq_lengths = self.cfg.actor.model.variable_seq_lengths
@@ -202,7 +199,6 @@ class MegatronWorker(MegatronModelManager, Worker):
         return placement.is_pipeline
 
     def _init_auto_scheduler(self, role: str):
-        self.use_auto_scheduler = self.placement_mode == PlacementMode.AUTO
         self.use_pre_process_policy = (
             getattr(self.cfg.cluster, "use_pre_process_policy", False)
             and self.use_auto_scheduler
@@ -212,10 +208,6 @@ class MegatronWorker(MegatronModelManager, Worker):
             and self.use_pre_process_policy
         )
 
-        if self.use_auto_scheduler:
-            assert HAVE_RESHARDING, (
-                "params_resharding is not installed, resharding is not supported"
-            )
         if self.use_auto_scheduler and self._rank == 0:
             self.schedule_channel = self.connect_channel(
                 get_scheduler_channel(role, self._rank)
@@ -1025,21 +1017,21 @@ class MegatronWorker(MegatronModelManager, Worker):
         else:
             trained_batch_size = get_batch_size(batch)
 
-        max_data_parallel_group = parallel_state.get_data_parallel_group_elastic_max()
         max_data_parallel_ranks = torch.distributed.get_process_group_ranks(
-            max_data_parallel_group
+            self.max_data_parallel_group
         )
 
         rollout_metrics_dp_ranks_states = torch.tensor(
             [
                 (dp_rank == self._rank and trained_batch_size > 0)
                 for dp_rank in max_data_parallel_ranks
-            ]
-        ).cuda()
+            ],
+            device=self.torch_platform.current_device(),
+        )
         torch.distributed.all_reduce(
             rollout_metrics_dp_ranks_states,
             torch.distributed.ReduceOp.MAX,
-            group=max_data_parallel_group,
+            group=self.max_data_parallel_group,
         )
 
         rollout_metrics_dp_ranks_states = rollout_metrics_dp_ranks_states.tolist()
@@ -1074,14 +1066,32 @@ class MegatronWorker(MegatronModelManager, Worker):
                 f"run_training_pipeline: mbs={self.role_cfg.micro_batch_size}, gbs={self.role_cfg.global_batch_size}, dp={parallel_state.get_data_parallel_world_size()}, self.total_batch_size_per_dp={self.total_batch_size_per_dp}"
             )
 
-    def init_trainer_resharding(self, first_world_size: int = -1):
-        """Init resharding func."""
+    def _register_elastic_megatron(self) -> None:
         from megatron.core import __version__ as megatron_version
+        from megatron.core.enums import ModelType
+        from megatron.training.training import setup_model_and_optimizer
         from packaging import version
 
-        assert version.parse(megatron_version).minor == 11, (
-            "only megatron 0.11 is supported for online-resharding now"
+        if version.parse(megatron_version).release[:2] != (0, 11):
+            raise RuntimeError(
+                f"Dynamic scheduling requires Megatron-LM 0.11, found {megatron_version}."
+            )
+
+        from elastic_megatron import ElasticMegatronManager
+
+        ElasticMegatronManager.register(
+            setup_model_and_optimizer_func=partial(
+                setup_model_and_optimizer,
+                model_provider_func=self.model_provider_func,
+                model_type=ModelType.encoder_or_decoder,
+            ),
+            # RLinf feeds rollout batches directly to the actor.
+            train_valid_test_datasets_provider=None,
         )
+
+    def init_trainer_resharding(self, first_world_size: int = -1) -> None:
+        """Register the allowed actor sizes and switch to the initial placement."""
+        from elastic_megatron import ElasticMegatronManager
 
         args = get_args()
         args.rank = torch.distributed.get_rank()
@@ -1098,6 +1108,7 @@ class MegatronWorker(MegatronModelManager, Worker):
             "tensor_model_parallel_size": args.tensor_model_parallel_size,
             "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
             "context_parallel_size": args.context_parallel_size,
+            "sequence_parallel": args.sequence_parallel,
         }
 
         assert args.world_size == self.component_placement._cluster_num_gpus, (
@@ -1118,96 +1129,74 @@ class MegatronWorker(MegatronModelManager, Worker):
             assert world_size <= self.component_placement._cluster_num_gpus
 
             resharding_strategies.append(
-                {
-                    "world_size": world_size,
-                    "tensor_model_parallel_size": args.tensor_model_parallel_size,
-                    "pipeline_model_parallel_size": args.pipeline_model_parallel_size,
-                    "context_parallel_size": args.context_parallel_size,
-                }
+                {**self.default_parallel_strategy, "world_size": world_size}
             )
 
         assert resharding_strategies[0]["world_size"] == args.world_size
 
-        self.trainer_resharding_func: Callable = resharding_init(
+        self.elastic_megatron = ElasticMegatronManager(
+            parallel_strategy_list=resharding_strategies,
             model=self.model,
             optimizer=self.optimizer,
             opt_param_scheduler=self.lr_scheduler,
-            trainer_parallel_strategies=resharding_strategies,
-            offload_frist_strategy=False,
-            model_provider=self.model_provider_func,
-            _logger=self._logger,
+        )
+
+        # Ranks released mid-step still contribute to rollout metrics.
+        self.max_data_parallel_group = self.elastic_megatron.get_data_parallel_group(
+            resharding_strategies[0]
         )
 
         if first_world_size == -1:
             first_world_size = self.component_placement.actor_world_size
 
-        self.is_running = True
         self.apply_parallel_strategy({"world_size": first_world_size})
 
-    def apply_parallel_strategy(self, parallel_strategy):
-        """Apply specified training parallel strategy"""
+    def apply_parallel_strategy(self, parallel_strategy: dict[str, int]) -> None:
+        """Switch actor ranks and restore training state on the active ranks."""
 
         args = get_args()
         args.load = None
 
-        parallel_keys = [
-            "world_size",
-            "tensor_model_parallel_size",
-            "pipeline_model_parallel_size",
-            "context_parallel_size",
-        ]
         assert parallel_strategy.get("world_size") is not None, (
-            "Error : can't find world_size in parallel_strategy"
+            f"Expected a parallel strategy with world_size, got {parallel_strategy}"
         )
-        if parallel_strategy.get("context_parallel_size") is not None:
-            assert (
-                parallel_strategy["context_parallel_size"]
-                == self.default_parallel_strategy["context_parallel_size"]
-            ), "change context_parallel_size is not supported"
-
-        new_parallel_strategy = {}
-        for parallel_key in parallel_keys:
-            if parallel_strategy.get(parallel_key) is not None:
-                new_parallel_strategy[parallel_key] = parallel_strategy[parallel_key]
-            else:
-                new_parallel_strategy[parallel_key] = self.default_parallel_strategy[
-                    parallel_key
-                ]
+        new_parallel_strategy = {
+            **self.default_parallel_strategy,
+            "world_size": parallel_strategy["world_size"],
+        }
+        for key in self.default_parallel_strategy:
+            if parallel_strategy.get(key) is not None:
+                new_parallel_strategy[key] = parallel_strategy[key]
+        assert (
+            new_parallel_strategy["context_parallel_size"]
+            == self.default_parallel_strategy["context_parallel_size"]
+        ), "Changing context_parallel_size is not supported"
 
         if self._rank == 0:
             self.log_info(
-                f"[ElasticMegatron-Info] start resharing with new_parallel_strategy = {new_parallel_strategy}"
+                f"[ElasticMegatron-Info] start resharding with new_parallel_strategy = {new_parallel_strategy}"
             )
-        training_states, _ = self.trainer_resharding_func(
-            new_parallel_strategy=new_parallel_strategy
+        training_state = self.elastic_megatron.reshard(
+            new_parallel_strategy=new_parallel_strategy, logger=self._logger
         )
 
-        if training_states is not None:
-            self.model = training_states.model
-            self.optimizer = training_states.optimizer
-            self.lr_scheduler = training_states.opt_param_scheduler
-            self.is_running = True
-        else:
-            self.is_running = False
+        self.is_running = training_state is not None
+        if training_state is not None:
+            self.model = training_state.model
+            self.optimizer = training_state.optimizer
+            self.lr_scheduler = training_state.opt_param_scheduler
 
-    def broadcast_obj(self, obj):
-        parallel_state.global_barrier_by_gloo()
-        device = torch.cuda.current_device()
-
-        if self._rank == 0:
-            torch.distributed.broadcast_object_list(
-                [obj], src=0, device=device, group=torch.distributed.GroupMember.WORLD
-            )
-        else:
-            obj_list = [None]
-            torch.distributed.broadcast_object_list(
-                obj_list,
-                src=0,
-                device=device,
-                group=torch.distributed.GroupMember.WORLD,
-            )
-            obj = obj_list[0]
-        return obj
+    def broadcast_obj(self, obj: dict[str, int] | None) -> dict[str, int] | None:
+        """Broadcast the scheduler response to all ranks, including inactive ones."""
+        self.elastic_megatron.global_barrier_by_gloo()
+        response = [obj]
+        torch.distributed.broadcast_object_list(
+            response,
+            src=0,
+            device=self.torch_platform.current_device(),
+            group=torch.distributed.GroupMember.WORLD,
+        )
+        return response[0]
 
     # Inference
     def _setup_inference_weight_dst_ranks(self):

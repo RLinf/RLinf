@@ -5,10 +5,6 @@
 
 如需通用调度器层的运行期 worker 组扩缩容、动态加节点与故障容错能力，见 :doc:`elastic_scaling`。
 
-.. warning::
-
-   **旧版环境前置要求**：动态调度依赖独立的 **Megatron-LM 0.11** 分支与外部预编译重分片包（``params_resharding_release``），不兼容默认 ``rlinf install agentic`` 环境（安装 Megatron-LM 0.18）。可运行的参考配置见 ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml``\ （配好下方前置依赖后，运行 ``rlinf train qwen2.5-1.5b-grpo-megatron-dynamic`` 启动）。
-
 在线扩缩机制
 ------------
 
@@ -65,36 +61,19 @@
 前置依赖
 ^^^^^^^^
 
-.. warning::
-
-   在线扩缩目前需要独立的 **Megatron-LM 0.11** 环境，不兼容默认 ``rlinf install agentic`` 虚拟环境（默认安装 Megatron-LM 0.18）。
-
-1) 准备 Megatron-LM 在线扩缩依赖（编译产物）：
+动态调度需要 ElasticMegatron 和 NVIDIA 官方的 **Megatron-LM 0.11**。``rlinf install agentic`` 默认安装 Megatron-LM 0.18。在 RLinf 根目录运行以下命令，让 Python 优先加载 0.11 版本。
 
 .. code-block:: bash
 
-    WORKSPACE=YourWorkspace
-    cd $WORKSPACE
-    git clone https://github.com/i-Taozi/params_resharding_release.git
-    export PYTHONPATH=$PYTHONPATH:$WORKSPACE/params_resharding_release
+    git clone -b core_r0.11.0 https://github.com/NVIDIA/Megatron-LM.git ../Megatron-LM-011
+    git clone https://github.com/infinigence/ElasticMegatron.git ../ElasticMegatron
+    export PYTHONPATH="$PWD/../Megatron-LM-011:$PWD/../ElasticMegatron${PYTHONPATH:+:$PYTHONPATH}"
 
-该仓库提供 Megatron-LM 在线扩缩相关的编译产物。在线扩缩容相关源码即将开源。
-
-2) Megatron 版本要求为 0.11，请单独获取 0.11：
+在 ``examples/reasoning/config/math/qwen2.5-1.5b-grpo-megatron-dynamic.yaml`` 中填好模型和数据集路径，然后在同一终端启动训练。
 
 .. code-block:: bash
 
-    WORKSPACE=YourWorkspace
-    cd $WORKSPACE
-    git clone -b core_r0.11.0 https://github.com/NVIDIA/Megatron-LM.git
-    export PYTHONPATH=$PYTHONPATH:$WORKSPACE/Megatron-LM
-
-.. important::
-    如果你使用 ``torch >= 2.6.0``，Megatron-LM 0.11 可能会因默认的 ``torch.load`` 行为报错。请改用适配后的 Megatron-LM 0.11 分支：
-
-    .. code-block:: bash
-
-        git clone -b core_v0.11.0_rlinf https://github.com/RLinf/Megatron-LM.git
+    rlinf train qwen2.5-1.5b-grpo-megatron-dynamic
 
 配置示例
 ^^^^^^^^

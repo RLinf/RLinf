@@ -59,22 +59,21 @@ jobs:
           export MEGATRON_PATH=/workspace/dataset/Megatron-LM
           # One venv per engine: sglang and vllm pin the same kernel libraries to
           # different versions, so a shared venv breaks whichever is installed first.
-          # params_resharding_release only supports Python <= 3.11.
           pip install -U --pre rlinf-cli
-          rlinf install agentic --python 3.11.14 --engine sglang
-          rlinf install agentic --python 3.11.14 --venv .venv-vllm --engine vllm
+          rlinf install agentic --engine sglang
+          rlinf install agentic --venv .venv-vllm --engine vllm
 
       - name: Megatron SGLang
         timeout-minutes: 20
         run: |
-          export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
+          export PYTHONPATH=/workspace/dataset/Megatron-LM-011-main:/workspace/dataset/ElasticMegatron
           cd rlinf
           rlinf train tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-sgl.yaml
 
       - name: Megatron vLLM
         timeout-minutes: 20
         run: |
-          export PYTHONPATH=/workspace/dataset/Megatron-LM-011:/workspace/dataset/params_resharding_release
+          export PYTHONPATH=/workspace/dataset/Megatron-LM-011-main:/workspace/dataset/ElasticMegatron
           cd rlinf
           rlinf train --venv .venv-vllm tests/e2e_tests/dynamic_scheduler/qwen2.5-1.5b-grpo-dynamic-mg-vllm.yaml
 
