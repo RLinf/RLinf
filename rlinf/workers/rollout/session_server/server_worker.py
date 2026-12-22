@@ -171,74 +171,20 @@ class SessionServerWorker(Worker):
         cfg: DictConfig,
     ) -> Optional[PayloadDiskOffloadConfig]:
         """Parse optional ``session_server.disk_offload`` settings from ``cfg``."""
-        raw_offload_dir = OmegaConf.select(
-            cfg, "session_server.disk_offload.dir", default=None
-        )
-        if not isinstance(raw_offload_dir, str):
+        from rlinf.config import normalize_disk_offload_cfg
+
+        raw_offload = OmegaConf.select(cfg, "session_server.disk_offload", default=None)
+        normalized = normalize_disk_offload_cfg(raw_offload, validate_ranges=True)
+        if normalized["dir"] is None:
             return None
-        offload_dir = raw_offload_dir.strip()
-        if not offload_dir:
-            return None
-        defaults = PayloadDiskOffloadConfig(offload_dir=offload_dir)
-        shared_storage = OmegaConf.select(
-            cfg,
-            "session_server.disk_offload.shared_storage",
-            default=defaults.shared_storage,
-        )
-        if shared_storage is None:
-            resolved_shared = defaults.shared_storage
-        elif type(shared_storage) is bool:
-            resolved_shared = shared_storage
-        else:
-            raise ValueError(
-                "session_server.disk_offload.shared_storage must be a bool, "
-                f"found {shared_storage!r}."
-            )
-        max_memory_bytes = OmegaConf.select(
-            cfg,
-            "session_server.disk_offload.max_memory_bytes",
-            default=defaults.max_memory_bytes,
-        )
-        min_offload_bytes = OmegaConf.select(
-            cfg,
-            "session_server.disk_offload.min_offload_bytes",
-            default=defaults.min_offload_bytes,
-        )
-        max_disk_bytes = OmegaConf.select(
-            cfg,
-            "session_server.disk_offload.max_disk_bytes",
-            default=defaults.max_disk_bytes,
-        )
-        io_threads = OmegaConf.select(
-            cfg, "session_server.disk_offload.io_threads", default=defaults.io_threads
-        )
-        compression = OmegaConf.select(
-            cfg, "session_server.disk_offload.compression", default=defaults.compression
-        )
         return PayloadDiskOffloadConfig(
-            offload_dir=offload_dir,
-            shared_storage=resolved_shared,
-            max_memory_bytes=(
-                defaults.max_memory_bytes
-                if max_memory_bytes is None
-                else int(max_memory_bytes)
-            ),
-            min_offload_bytes=(
-                defaults.min_offload_bytes
-                if min_offload_bytes is None
-                else int(min_offload_bytes)
-            ),
-            max_disk_bytes=(
-                defaults.max_disk_bytes
-                if max_disk_bytes is None
-                else int(max_disk_bytes)
-            ),
-            io_threads=(defaults.io_threads if io_threads is None else int(io_threads)),
-            compression=(
-                defaults.compression
-                if compression is None
-                else str(compression).lower()
-            ),
+            offload_dir=normalized["dir"],
+            shared_storage=normalized["shared_storage"],
+            max_memory_bytes=normalized["max_memory_bytes"],
+            min_offload_bytes=normalized["min_offload_bytes"],
+            max_disk_bytes=normalized["max_disk_bytes"],
+            io_threads=normalized["io_threads"],
+            compression=normalized["compression"],
         )
 
     async def set_backend_endpoints(

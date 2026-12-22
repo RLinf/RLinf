@@ -331,7 +331,9 @@ class PayloadWriter:
         self._size_fn = size_fn or estimate_payload_bytes
         self._disk_store = disk_store
         self._approx_queued_bytes = 0
-        self._queued_refresh_task: Optional[asyncio.Task[int]] = None
+        self._queued_refresh_task: Optional[
+            asyncio.Task[tuple[Optional[int], Optional[BaseException]]]
+        ] = None
         self._pending_bytes = 0
         self._tasks: set[asyncio.Task] = set()
         self._last_error: Optional[BaseException] = None
@@ -392,8 +394,14 @@ class PayloadWriter:
             return estimated_bytes, None
         return estimated_bytes, task
 
-    async def _refresh_queued_bytes(self) -> int:
-        """Query exact live queued inline bytes across all payload channel shards."""
+    async def _refresh_queued_bytes(
+        self,
+    ) -> tuple[Optional[int], Optional[BaseException]]:
+        """Query exact live queued inline bytes across all payload channel shards.
+
+        Returns ``(queued_bytes, None)`` on success or ``(None, exc)`` on a
+        timeout or channel error without raising into ``emit_part()``.
+        """
         existing = self._queued_refresh_task
         if existing is not None and not existing.done():
             return await asyncio.shield(existing)
@@ -405,25 +413,50 @@ class PayloadWriter:
                 total += int(weight)
             return total
 
-        async def _run() -> int:
+        async def _run() -> tuple[Optional[int], Optional[BaseException]]:
             try:
                 queued_bytes = await asyncio.wait_for(
                     asyncio.to_thread(_sum_shards),
                     timeout=self._put_timeout_s,
                 )
-            except (PeerCommunicationError, RayActorError) as exc:
-                self._on_peer_failure(exc)
+            except asyncio.CancelledError:
                 raise
+            except (PeerCommunicationError, RayActorError) as exc:
+                if self._last_error is None:
+                    self._last_error = exc
+                logger.error(
+                    f"Payload queued_summary reached a failed channel peer ({exc!r})."
+                )
+                self._on_peer_failure(exc)
+                return None, exc
+            except TimeoutError as exc:
+                logger.warning(
+                    "Payload queued_summary timed out after "
+                    f"{self._put_timeout_s}s; offloading conservatively."
+                )
+                return None, exc
+            except BaseException as exc:
+                if self._last_error is None:
+                    self._last_error = exc
+                logger.error(f"Payload queued_summary failed ({exc!r}).")
+                return None, exc
             self._approx_queued_bytes = queued_bytes
-            return queued_bytes
+            return queued_bytes, None
 
-        task = asyncio.create_task(_run())
+        task: asyncio.Task[tuple[Optional[int], Optional[BaseException]]] = (
+            asyncio.create_task(_run())
+        )
         self._queued_refresh_task = task
-        try:
-            return await asyncio.shield(task)
-        finally:
-            if self._queued_refresh_task is task:
+        self._track(task)
+
+        def _clear_refresh(
+            done: asyncio.Task[tuple[Optional[int], Optional[BaseException]]],
+        ) -> None:
+            if self._queued_refresh_task is done:
                 self._queued_refresh_task = None
+
+        task.add_done_callback(_clear_refresh)
+        return await asyncio.shield(task)
 
     @staticmethod
     def _extract_offload_candidates(
@@ -466,8 +499,13 @@ class PayloadWriter:
 
     async def _should_offload_part(
         self, candidate_bytes: int, in_flight_inline_bytes: int
-    ) -> bool:
-        """Decide whether to offload ``candidate_bytes`` using lazy watermark refresh."""
+    ) -> Optional[bool]:
+        """Decide whether to offload ``candidate_bytes`` using lazy watermark refresh.
+
+        Returns ``True`` to offload, ``False`` to keep inline, or ``None`` when
+        refreshing queued bytes hit a non-timeout channel error and the caller
+        must void the group without emitting.
+        """
         store = self._disk_store
         if store is None or candidate_bytes <= 0:
             return False
@@ -481,7 +519,12 @@ class PayloadWriter:
             <= watermark
         ):
             return False
-        live_queued = await self._refresh_queued_bytes()
+        live_queued, refresh_error = await self._refresh_queued_bytes()
+        if refresh_error is not None:
+            if isinstance(refresh_error, TimeoutError):
+                return True
+            return None
+        assert live_queued is not None
         return (in_flight_inline_bytes + live_queued + candidate_bytes) > watermark
 
     async def _offload_and_put(
@@ -559,25 +602,30 @@ class PayloadWriter:
             candidates, candidate_bytes = self._extract_offload_candidates(
                 part, store.config.min_offload_bytes
             )
-            if candidates and await self._should_offload_part(
-                candidate_bytes, in_flight_inline_bytes
-            ):
-                if store.is_group_aborted(part.group_id):
-                    return 0, None
-                self._detach_offloaded_fields(part, set(candidates.keys()))
-                inline_bytes = _estimate_part_bytes(part) + len(candidates) * 192
-                total_transient = candidate_bytes + inline_bytes
-                self._pending_bytes += total_transient
-                task = asyncio.create_task(
-                    self._offload_and_put(
-                        shard, part, candidates, candidate_bytes, inline_bytes
-                    )
+            if candidates:
+                should_offload = await self._should_offload_part(
+                    candidate_bytes, in_flight_inline_bytes
                 )
-                self._track(task)
-                if self._pending_bytes > self._max_pending_bytes:
-                    await task
-                    return inline_bytes, None
-                return inline_bytes, task
+                if should_offload is None:
+                    await self._on_write_failure(payload_key_for(part.group_id))
+                    return 0, None
+                if should_offload:
+                    if store.is_group_aborted(part.group_id):
+                        return 0, None
+                    self._detach_offloaded_fields(part, set(candidates.keys()))
+                    inline_bytes = _estimate_part_bytes(part) + len(candidates) * 192
+                    total_transient = candidate_bytes + inline_bytes
+                    self._pending_bytes += total_transient
+                    task = asyncio.create_task(
+                        self._offload_and_put(
+                            shard, part, candidates, candidate_bytes, inline_bytes
+                        )
+                    )
+                    self._track(task)
+                    if self._pending_bytes > self._max_pending_bytes:
+                        await task
+                        return inline_bytes, None
+                    return inline_bytes, task
             if store.is_group_aborted(part.group_id):
                 return 0, None
 

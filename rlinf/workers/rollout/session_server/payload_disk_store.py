@@ -31,8 +31,9 @@ Two storage backends share the same binary layout:
   ``http://<host>:<port>/payload-blobs/<token>`` locators served from the
   session server's existing :class:`HTTPServer` return raw ``torch.Tensor``
   dicts so the actor's pooled :class:`HTTPClient` (``transport="auto"``)
-  automatically upgrades to shared memory or direct TCP with optional
-  compression and zero pickle.
+  automatically upgrades to shared memory or direct TCP with zero pickle
+  (on-disk storage optionally uses ``disk_offload.compression`` and is decoded
+  into raw tensors before transfer).
 """
 
 from __future__ import annotations
@@ -85,7 +86,8 @@ class BlobRef:
         offset: Byte offset inside the group's binary file.
         nbytes: Stored byte count on disk (compressed length when compressed).
         kind: Payload representation, either ``"bytes"`` or ``"tensor"``.
-        dtype: PyTorch dtype name (e.g. ``"uint8"``, ``"bfloat16"``) for tensors.
+        dtype: Wire dtype name from :class:`BinaryFrameCodec` (e.g. ``"u8"``,
+            ``"bf16"``) for tensors.
         shape: Tensor shape tuple for tensors, else ``None``.
         codec: Storage codec (``"raw"``, ``"lz4"``, or ``"zstd"``).
         raw_nbytes: Uncompressed byte count when ``codec != "raw"``, else ``None``.
@@ -191,37 +193,25 @@ def _split_http_locator(locator: str) -> tuple[str, str]:
 class _BlobCodecHelper:
     """Shared zero-copy dtype, file I/O, and compression helpers for offloaded blobs."""
 
-    DTYPE_BY_NAME: ClassVar[dict[str, torch.dtype]] = {
-        "bool": torch.bool,
-        "uint8": torch.uint8,
-        "int8": torch.int8,
-        "int16": torch.int16,
-        "int32": torch.int32,
-        "int64": torch.int64,
-        "float16": torch.float16,
-        "bfloat16": torch.bfloat16,
-        "float32": torch.float32,
-        "float64": torch.float64,
-    }
-    NAME_BY_DTYPE: ClassVar[dict[torch.dtype, str]] = {
-        dtype: name for name, dtype in DTYPE_BY_NAME.items()
-    }
-
     @classmethod
     def dtype_name(cls, dtype: torch.dtype) -> str:
-        name = cls.NAME_BY_DTYPE.get(dtype)
-        if name is None:
-            raise ValueError(
-                f"Unsupported tensor dtype for payload disk offloading: {dtype}."
-            )
-        return name
+        from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+        return BinaryFrameCodec.dtype_to_wire_name(dtype)
 
     @classmethod
     def resolve_dtype(cls, name: str) -> torch.dtype:
-        dtype = cls.DTYPE_BY_NAME.get(name)
-        if dtype is None:
-            raise ValueError(f"Unsupported offloaded tensor dtype name: {name!r}.")
-        return dtype
+        from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+        return BinaryFrameCodec.wire_name_to_dtype(name)
+
+    @classmethod
+    def tensor_to_byte_view(
+        cls, tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, memoryview]:
+        from rlinf.scheduler.transport.codec import BinaryFrameCodec
+
+        return BinaryFrameCodec.tensor_to_byte_view(tensor)
 
     @classmethod
     def create_codec_provider(
@@ -336,6 +326,14 @@ class _BlobCodecHelper:
         group_id: int,
     ) -> None:
         """Validate all requested keys and slice bounds before touching files."""
+        if slices:
+            selected_set = set(selected_keys)
+            for slice_key in slices:
+                if slice_key not in selected_set:
+                    raise KeyError(
+                        f"Slice key {slice_key!r} is not in requested keys for "
+                        f"offloaded group {group_id}."
+                    )
         for key in selected_keys:
             ref = entries.get(key)
             if ref is None:
@@ -573,6 +571,7 @@ class PayloadDiskStore:
         )
         self._state_lock = threading.Lock()
         self._active: dict[int, _ActiveGroupFile] = {}
+        self._sealing: dict[int, _ActiveGroupFile] = {}
         self._aborted: OrderedDict[int, None] = OrderedDict()
         self._served: dict[str, _ServedGroupEntry] = {}
         self._group_tokens: dict[int, str] = {}
@@ -623,56 +622,96 @@ class PayloadDiskStore:
                 self._active[group_id] = state
             return state
 
-    def _scan_dir_usage(self) -> tuple[int, int, set[str]]:
-        total = 0
-        count = 0
-        names: set[str] = set()
+    def _scan_dir_usage(self) -> dict[str, int]:
+        sizes: dict[str, int] = {}
         try:
             with os.scandir(self._root_dir) as entries:
                 for entry in entries:
                     if not entry.name.endswith(".rblob"):
                         continue
                     try:
-                        total += entry.stat(follow_symlinks=False).st_size
+                        sizes[entry.name] = entry.stat(follow_symlinks=False).st_size
                     except FileNotFoundError:
                         continue
-                    count += 1
-                    names.add(entry.name)
         except FileNotFoundError:
-            return 0, 0, set()
-        return total, count, names
+            return {}
+        return sizes
+
+    def _reconcile_shared_usage_locked(
+        self,
+        scanned_sizes: dict[str, int],
+        known_shared: list[tuple[int, tuple[str, int]]],
+    ) -> tuple[int, int]:
+        """Compute live shared-storage bytes and group count under ``_state_lock``.
+
+        Active and sealing files are excluded from ``scanned_sizes`` so bytes
+        written during concurrent ``pwrite_all()`` calls are never double-counted
+        against ``_reserved_disk_bytes`` or ``state.accounted_bytes``.
+        """
+        active_states = list(self._active.values()) + list(self._sealing.values())
+        active_names = {os.path.basename(state.path) for state in active_states}
+        sealed_bytes = 0
+        sealed_count = 0
+        for name, size in scanned_sizes.items():
+            if name not in active_names:
+                sealed_bytes += size
+                sealed_count += 1
+
+        known_gids = {gid for gid, _ in known_shared}
+        for gid, (path, _) in known_shared:
+            name = os.path.basename(path)
+            if name not in scanned_sizes and name not in active_names:
+                self._sealed_shared_paths.pop(gid, None)
+
+        # Include groups that finished sealing after scandir started and were
+        # therefore absent from scanned_sizes.
+        for gid, (path, total_nbytes) in self._sealed_shared_paths.items():
+            if gid not in known_gids:
+                name = os.path.basename(path)
+                if name not in scanned_sizes and name not in active_names:
+                    sealed_bytes += total_nbytes
+                    sealed_count += 1
+
+        active_bytes = sum(state.accounted_bytes for state in active_states)
+        live_bytes = sealed_bytes + active_bytes
+        live_files = sealed_count + len(active_states)
+        self._approx_disk_bytes = live_bytes
+        return live_bytes, live_files
 
     def _refresh_shared_usage_sync(self) -> tuple[int, int]:
         with self._state_lock:
             known_shared = list(self._sealed_shared_paths.items())
-        live_bytes, live_files, live_names = self._scan_dir_usage()
-        stale_group_ids = [
-            gid
-            for gid, (path, _) in known_shared
-            if os.path.basename(path) not in live_names
-        ]
+        scanned_sizes = self._scan_dir_usage()
         with self._state_lock:
-            self._approx_disk_bytes = live_bytes
-            for gid in stale_group_ids:
-                self._sealed_shared_paths.pop(gid, None)
-        return live_bytes, live_files
+            return self._reconcile_shared_usage_locked(scanned_sizes, known_shared)
 
     def _reserve_disk_quota(self, incoming_bytes: int) -> int:
         max_disk = self._config.max_disk_bytes
         if max_disk <= 0 or incoming_bytes <= 0:
             return 0
         with self._state_lock:
-            if (
+            projected = (
                 self._approx_disk_bytes + self._reserved_disk_bytes + incoming_bytes
-                <= max_disk
-            ):
+            )
+            if projected <= max_disk:
                 self._reserved_disk_bytes += incoming_bytes
                 return incoming_bytes
-        # Refresh exact live bytes from disk (actors may have unlinked shared
-        # files directly without notifying this server).
-        actual_bytes, _, _ = self._scan_dir_usage()
+            if not self._config.shared_storage:
+                raise OSError(
+                    f"Payload disk offload quota exceeded on server "
+                    f"{self._server_index}: {self._approx_disk_bytes} live + "
+                    f"{self._reserved_disk_bytes} reserved + {incoming_bytes} "
+                    f"incoming > max_disk_bytes={max_disk}."
+                )
+            known_shared = list(self._sealed_shared_paths.items())
+        # Shared storage: actors may have unlinked sealed files directly without
+        # notifying this server, so rescan sealed files while keeping active
+        # writes accounted via state.accounted_bytes + _reserved_disk_bytes.
+        scanned_sizes = self._scan_dir_usage()
         with self._state_lock:
-            self._approx_disk_bytes = actual_bytes
+            actual_bytes, _ = self._reconcile_shared_usage_locked(
+                scanned_sizes, known_shared
+            )
             projected = actual_bytes + self._reserved_disk_bytes + incoming_bytes
             if projected > max_disk:
                 raise OSError(
@@ -733,19 +772,16 @@ class PayloadDiskStore:
                                     f"Offloaded tensor {key!r} must live on CPU, "
                                     f"got device {value.device}."
                                 )
-                            contig = value.contiguous()
-                            dtype_name = _BlobCodecHelper.dtype_name(contig.dtype)
-                            shape = tuple(int(dim) for dim in contig.shape)
-                            u8_tensor = contig.reshape(-1).view(torch.uint8)
-                            raw_view = (
-                                memoryview(u8_tensor.numpy())
-                                if u8_tensor.numel() > 0
-                                else memoryview(b"")
+                            dtype_name = _BlobCodecHelper.dtype_name(value.dtype)
+                            shape = tuple(int(dim) for dim in value.shape)
+                            raw_owner, raw_view = _BlobCodecHelper.tensor_to_byte_view(
+                                value
                             )
                             kind: Literal["bytes", "tensor"] = "tensor"
                         else:
                             dtype_name = None
                             shape = None
+                            raw_owner = None
                             mv = memoryview(value)
                             raw_view = (
                                 mv.cast("B")
@@ -783,10 +819,11 @@ class PayloadDiskStore:
                             new_blob_count += 1
                         finally:
                             del owner
+                            del raw_owner
                 finally:
                     if written_total > 0 or new_blob_count > 0:
-                        state.accounted_bytes += written_total
                         with self._state_lock:
+                            state.accounted_bytes += written_total
                             self._approx_disk_bytes += written_total
                             self._offloaded_bytes_total += written_total
                             self._offloaded_blobs_count += new_blob_count
@@ -818,89 +855,103 @@ class PayloadDiskStore:
         """
         with self._state_lock:
             state = self._active.pop(group_id, None)
+            if state is not None:
+                self._sealing[group_id] = state
         if state is None:
             return None
 
-        with state.lock:
-            if state.aborted:
-                freed = self._close_and_unlink_active(state)
-                if freed > 0:
-                    with self._state_lock:
-                        self._approx_disk_bytes = max(
-                            0, self._approx_disk_bytes - freed
-                        )
-                return None
-            if state.fd is not None:
-                os.close(state.fd)
-                state.fd = None
-            state.sealed = True
-            if not state.entries:
-                freed = self._close_and_unlink_active(state)
-                if freed > 0:
-                    with self._state_lock:
-                        self._approx_disk_bytes = max(
-                            0, self._approx_disk_bytes - freed
-                        )
-                return None
-
-            total_nbytes = state.accounted_bytes
-            entries = dict(state.entries)
-            path = state.path
-
-            if not self._config.shared_storage:
-                try:
-                    if self._get_base_url is None:
-                        raise RuntimeError(
-                            "Local-disk payload disk offloading (shared_storage=False) "
-                            "requires get_base_url so actors can fetch blobs via HTTP."
-                        )
-                    base_url = self._get_base_url().rstrip("/")
-                except BaseException:
+        try:
+            with state.lock:
+                if state.aborted:
                     freed = self._close_and_unlink_active(state)
-                    if freed > 0:
-                        with self._state_lock:
+                    with self._state_lock:
+                        self._sealing.pop(group_id, None)
+                        if freed > 0:
                             self._approx_disk_bytes = max(
                                 0, self._approx_disk_bytes - freed
                             )
-                    raise
-                token = uuid.uuid4().hex
-                entry = _ServedGroupEntry(
-                    group_id=group_id,
-                    token=token,
-                    path=path,
-                    entries=entries,
-                    total_nbytes=total_nbytes,
-                )
-            else:
-                base_url = ""
-                token = ""
-                entry = None
-
-            cancelled = False
-            with self._state_lock:
-                if self._closed or group_id in self._aborted:
-                    cancelled = True
-                elif self._config.shared_storage:
-                    self._sealed_shared_paths[group_id] = (path, total_nbytes)
-                    # Bound tracking map in case actors unlink files directly.
-                    while len(self._sealed_shared_paths) > self.MAX_ABORTED_HISTORY:
-                        oldest_gid = next(iter(self._sealed_shared_paths))
-                        self._sealed_shared_paths.pop(oldest_gid, None)
-                    return Path(path).as_uri(), True
-                else:
-                    assert entry is not None
-                    self._served[token] = entry
-                    self._group_tokens[group_id] = token
-                    return f"{base_url}/payload-blobs/{token}", False
-
-            if cancelled:
-                freed = self._close_and_unlink_active(state)
-                if freed > 0:
+                    return None
+                if state.fd is not None:
+                    os.close(state.fd)
+                    state.fd = None
+                state.sealed = True
+                if not state.entries:
+                    freed = self._close_and_unlink_active(state)
                     with self._state_lock:
-                        self._approx_disk_bytes = max(
-                            0, self._approx_disk_bytes - freed
-                        )
-                return None
+                        self._sealing.pop(group_id, None)
+                        if freed > 0:
+                            self._approx_disk_bytes = max(
+                                0, self._approx_disk_bytes - freed
+                            )
+                    return None
+
+                total_nbytes = state.accounted_bytes
+                entries = dict(state.entries)
+                path = state.path
+
+                if not self._config.shared_storage:
+                    try:
+                        if self._get_base_url is None:
+                            raise RuntimeError(
+                                "Local-disk payload disk offloading "
+                                "(shared_storage=False) requires get_base_url so "
+                                "actors can fetch blobs via HTTP."
+                            )
+                        base_url = self._get_base_url().rstrip("/")
+                    except BaseException:
+                        freed = self._close_and_unlink_active(state)
+                        with self._state_lock:
+                            self._sealing.pop(group_id, None)
+                            if freed > 0:
+                                self._approx_disk_bytes = max(
+                                    0, self._approx_disk_bytes - freed
+                                )
+                        raise
+                    token = uuid.uuid4().hex
+                    entry = _ServedGroupEntry(
+                        group_id=group_id,
+                        token=token,
+                        path=path,
+                        entries=entries,
+                        total_nbytes=total_nbytes,
+                    )
+                else:
+                    base_url = ""
+                    token = ""
+                    entry = None
+
+                cancelled = False
+                with self._state_lock:
+                    if self._closed or group_id in self._aborted:
+                        cancelled = True
+                    elif self._config.shared_storage:
+                        self._sealing.pop(group_id, None)
+                        self._sealed_shared_paths[group_id] = (path, total_nbytes)
+                        # Bound tracking map in case actors unlink files directly.
+                        while len(self._sealed_shared_paths) > self.MAX_ABORTED_HISTORY:
+                            oldest_gid = next(iter(self._sealed_shared_paths))
+                            self._sealed_shared_paths.pop(oldest_gid, None)
+                        return Path(path).as_uri(), True
+                    else:
+                        assert entry is not None
+                        self._sealing.pop(group_id, None)
+                        self._served[token] = entry
+                        self._group_tokens[group_id] = token
+                        return f"{base_url}/payload-blobs/{token}", False
+
+                if cancelled:
+                    freed = self._close_and_unlink_active(state)
+                    with self._state_lock:
+                        self._sealing.pop(group_id, None)
+                        if freed > 0:
+                            self._approx_disk_bytes = max(
+                                0, self._approx_disk_bytes - freed
+                            )
+                    return None
+        finally:
+            with self._state_lock:
+                if self._sealing.get(group_id) is state:
+                    self._sealing.pop(group_id, None)
 
     async def seal_group(self, group_id: int) -> Optional[tuple[str, bool]]:
         """Seal ``group_id`` off the asyncio event loop."""
@@ -931,25 +982,36 @@ class PayloadDiskStore:
             while len(self._aborted) > self.MAX_ABORTED_HISTORY:
                 self._aborted.popitem(last=False)
             active_state = self._active.pop(group_id, None)
+            if active_state is not None:
+                self._sealing[group_id] = active_state
             token = self._group_tokens.pop(group_id, None)
             served_entry = self._served.pop(token, None) if token is not None else None
             shared_path = self._sealed_shared_paths.pop(group_id, None)
 
         freed_bytes = 0
-        if active_state is not None:
-            with active_state.lock:
-                active_state.aborted = True
-                freed_bytes += self._close_and_unlink_active(active_state)
-        if served_entry is not None:
-            if unlink_offload_file(served_entry.path):
-                freed_bytes += served_entry.total_nbytes
-        if shared_path is not None:
-            file_path, file_nbytes = shared_path
-            if unlink_offload_file(file_path):
-                freed_bytes += file_nbytes
-        if freed_bytes > 0:
+        try:
+            if active_state is not None:
+                with active_state.lock:
+                    active_state.aborted = True
+                    freed_bytes += self._close_and_unlink_active(active_state)
+            if served_entry is not None:
+                if unlink_offload_file(served_entry.path):
+                    freed_bytes += served_entry.total_nbytes
+            if shared_path is not None:
+                file_path, file_nbytes = shared_path
+                if unlink_offload_file(file_path):
+                    freed_bytes += file_nbytes
+        finally:
             with self._state_lock:
-                self._approx_disk_bytes = max(0, self._approx_disk_bytes - freed_bytes)
+                if (
+                    active_state is not None
+                    and self._sealing.get(group_id) is active_state
+                ):
+                    self._sealing.pop(group_id, None)
+                if freed_bytes > 0:
+                    self._approx_disk_bytes = max(
+                        0, self._approx_disk_bytes - freed_bytes
+                    )
 
     async def abort_group(self, group_id: int) -> None:
         """Abort ``group_id`` and unlink any offloaded file off the event loop."""
@@ -1065,7 +1127,9 @@ class PayloadDiskStore:
                 disk_bytes, active_groups = shared_usage
             else:
                 disk_bytes = self._approx_disk_bytes
-                active_groups = len(self._active) + len(self._served)
+                active_groups = (
+                    len(self._active) + len(self._sealing) + len(self._served)
+                )
             return {
                 "offloaded_bytes_total": self._offloaded_bytes_total,
                 "offloaded_blobs_count": self._offloaded_blobs_count,
@@ -1087,7 +1151,9 @@ class PayloadDiskStore:
                 disk_bytes, active_groups = shared_usage
             else:
                 disk_bytes = self._approx_disk_bytes
-                active_groups = len(self._active) + len(self._served)
+                active_groups = (
+                    len(self._active) + len(self._sealing) + len(self._served)
+                )
             return {
                 "offloaded_bytes": step_bytes,
                 "offloaded_blobs_count": step_blobs,
@@ -1099,19 +1165,28 @@ class PayloadDiskStore:
         """Asynchronously drain per-step counters and sample live gauges."""
         if self._config.shared_storage:
             with self._state_lock:
-                if self._closed:
-                    step_bytes = self._step_offloaded_bytes
-                    step_blobs = self._step_offloaded_blobs
-                    self._step_offloaded_bytes = 0
-                    self._step_offloaded_blobs = 0
-                    return {
-                        "offloaded_bytes": step_bytes,
-                        "offloaded_blobs_count": step_blobs,
-                        "offloaded_disk_bytes": 0,
-                        "offloaded_groups_active": 0,
-                    }
-            loop = asyncio.get_running_loop()
-            return await loop.run_in_executor(self._executor, self.collect_metrics_sync)
+                closed = self._closed
+            if not closed:
+                loop = asyncio.get_running_loop()
+                try:
+                    return await loop.run_in_executor(
+                        self._executor, self.collect_metrics_sync
+                    )
+                except RuntimeError:
+                    with self._state_lock:
+                        if not self._closed:
+                            raise
+            with self._state_lock:
+                step_bytes = self._step_offloaded_bytes
+                step_blobs = self._step_offloaded_blobs
+                self._step_offloaded_bytes = 0
+                self._step_offloaded_blobs = 0
+                return {
+                    "offloaded_bytes": step_bytes,
+                    "offloaded_blobs_count": step_blobs,
+                    "offloaded_disk_bytes": 0,
+                    "offloaded_groups_active": 0,
+                }
         return self.collect_metrics_sync()
 
     def close(self) -> None:
@@ -1120,8 +1195,9 @@ class PayloadDiskStore:
             if self._closed:
                 return
             self._closed = True
-            active_states = list(self._active.values())
+            active_states = list(self._active.values()) + list(self._sealing.values())
             self._active.clear()
+            self._sealing.clear()
             self._served.clear()
             self._group_tokens.clear()
             self._sealed_shared_paths.clear()

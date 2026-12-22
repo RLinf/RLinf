@@ -39,8 +39,8 @@ def register_blob_routes(
 
     The GET route returns a plain Python dict containing ``torch.Tensor`` leaves
     (not a ``web.Response``) so :class:`HTTPServer` streams blobs over the
-    binary tensor fast path (shared memory or direct TCP with optional
-    compression) when called from an RLinf :class:`HTTPClient`.
+    binary tensor fast path (shared memory or direct TCP, without extra HTTP
+    wire compression) when called from an RLinf :class:`HTTPClient`.
     """
 
     @server.get("/payload-blobs/{token}")

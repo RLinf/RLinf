@@ -1654,11 +1654,11 @@ class AgenticEntry:
         )
 
     def _in_flight_inline_bytes(self) -> int:
-        """Sum inline payload bytes across all active, unfinalized groups."""
+        """Sum inline payload bytes across active groups not yet settled on the channel."""
         return sum(
             group.payload_bytes
             for group in self._groups.values()
-            if group.discard_reason is None and not group.finalized
+            if group.discard_reason is None and not group.reported
         )
 
     async def _emit_part(self, session: _SessionState, part: PayloadPart) -> None:
@@ -2008,6 +2008,9 @@ class AgenticEntry:
             # and removed any container the part produced.
             await self._payload_writer.abort_group(group_id)
             return False
+        # The group's inline weight is now counted in the payload channel's
+        # queued summary and PayloadWriter._approx_queued_bytes.
+        group.payload_bytes = 0
         payload_channel = self._payload_writer.channel_for(group.payload_shard)
         metadata = GroupMetadata(
             group_id=group_id,
