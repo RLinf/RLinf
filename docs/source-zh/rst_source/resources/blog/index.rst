@@ -6,6 +6,12 @@
 .. grid:: 1 2 2 3
    :gutter: 2
 
+   .. grid-item-card:: 在 AMD Instinct 上训练 Fast-RUA
+      :link: fast_rua_grpo
+      :link-type: doc
+
+      用 GRPO 训练 4B 机器人规划器，并在 27B 回放中调度长轨迹。
+
    .. grid-item-card:: MUSA 复现 WoVR
       :link: musa_wovr
       :link-type: doc
@@ -52,6 +58,7 @@
    :hidden:
    :maxdepth: 1
 
+   在 AMD Instinct 上训练 Fast-RUA <fast_rua_grpo>
    MUSA 复现 WoVR <musa_wovr>
    WorldLoop 奖励模型 <worldloop_topreward>
    SGLang 集成 Cosmos3 <cosmos3_sft_and_sglang_evaluate>

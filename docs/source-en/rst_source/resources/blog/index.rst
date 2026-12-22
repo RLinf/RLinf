@@ -6,6 +6,12 @@ Explore RLinf engineering reports, system optimizations, and model integrations.
 .. grid:: 1 2 2 3
    :gutter: 2
 
+   .. grid-item-card:: Fast-RUA on AMD Instinct
+      :link: fast_rua_grpo
+      :link-type: doc
+
+      Train a 4B robot planner with GRPO and schedule long trajectories for 27B replay.
+
    .. grid-item-card:: MUSA × WoVR
       :link: musa_wovr
       :link-type: doc
@@ -52,6 +58,7 @@ Explore RLinf engineering reports, system optimizations, and model integrations.
    :hidden:
    :maxdepth: 1
 
+   Fast-RUA on AMD Instinct <fast_rua_grpo>
    MUSA × WoVR <musa_wovr>
    WorldLoop VLM Reward <worldloop_topreward>
    SGLang × Cosmos3 <cosmos3_sft_and_sglang_evaluate>
