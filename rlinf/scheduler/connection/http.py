@@ -100,12 +100,19 @@ def _is_msgpack_content_type(content_type: str) -> bool:
 
 
 def _set_header_ci(
-    headers: dict[str, str], name: str, value: str, *, overwrite: bool = False
+    headers: dict[str, str],
+    name: str,
+    value: str,
+    *,
+    overwrite: bool = False,
+    fallback: Mapping[str, str] | None = None,
 ) -> None:
     """Set HTTP header ``name`` case-insensitively without duplicate keys."""
     lower = name.lower()
     existing = [k for k in headers if k.lower() == lower]
-    if existing and not overwrite:
+    if not overwrite and (
+        existing or (fallback is not None and any(k.lower() == lower for k in fallback))
+    ):
         return
     for key in existing:
         del headers[key]
@@ -566,7 +573,7 @@ class HTTPServer:
         self._host = host
         self._port = port
         self._codec = BinaryFrameCodec(compression=compression)
-        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._send_ring: StagingRingBuffer | None = None
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: torch.device | None = None
@@ -1488,6 +1495,11 @@ class HTTPServer:
                     self._emit_conn_close(conn_id)
                 self._connection_tasks.pop(conn_id, None)
 
+    def _get_send_ring(self) -> StagingRingBuffer:
+        if self._send_ring is None:
+            self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        return self._send_ring
+
     def _register_route(
         self,
         method: str,
@@ -1607,7 +1619,7 @@ class HTTPServer:
             try:
                 with self._codec.encode_frame(
                     result,
-                    ring=self._send_ring,
+                    ring=self._get_send_ring(),
                     coalesce_threshold=self._coalesce_threshold_bytes,
                 ) as frame:
                     if frame.is_contiguous:
@@ -2389,7 +2401,7 @@ class HTTPClient:
         self._max_connections = (
             None if max_connections is None else int(max_connections)
         )
-        self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        self._send_ring: StagingRingBuffer | None = None
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
         self._explicit_device: torch.device | None = None
@@ -2945,8 +2957,13 @@ class HTTPClient:
                     f"Failed to reach {self._base_url} during transport negotiation: {exc}"
                 ) from exc
 
-    def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout | None:
-        return self._build_timeout(timeout_s) if timeout_s is not None else None
+    def _get_send_ring(self) -> StagingRingBuffer:
+        if self._send_ring is None:
+            self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
+        return self._send_ring
+
+    def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout:
+        return self._build_timeout(self._timeout_s if timeout_s is None else timeout_s)
 
     @staticmethod
     def _fail_pending(
@@ -3494,11 +3511,19 @@ class HTTPClient:
 
         if mode == "http-msgpack":
             mp_headers = dict(headers) if headers else {}
-            _set_header_ci(mp_headers, "Accept", HTTPServer.MSGPACK_CONTENT_TYPE)
+            _set_header_ci(
+                mp_headers,
+                "Accept",
+                HTTPServer.MSGPACK_CONTENT_TYPE,
+                fallback=self._headers,
+            )
             mp_body: bytes | None = None
             if verb == "POST" and data is not None:
                 _set_header_ci(
-                    mp_headers, "Content-Type", HTTPServer.MSGPACK_CONTENT_TYPE
+                    mp_headers,
+                    "Content-Type",
+                    HTTPServer.MSGPACK_CONTENT_TYPE,
+                    fallback=self._headers,
                 )
                 mp_body = msgpack.packb(data, use_bin_type=True)
             async with session.request(
@@ -3506,7 +3531,7 @@ class HTTPClient:
                 url,
                 data=mp_body,
                 params=str_params,
-                headers=mp_headers,
+                headers=mp_headers or None,
                 timeout=self._call_timeout(effective_call_timeout),
             ) as resp:
                 if resp.status >= 400:
@@ -3517,7 +3542,12 @@ class HTTPClient:
 
         # http-frame
         frame_headers = dict(headers) if headers else {}
-        _set_header_ci(frame_headers, "Accept", BinaryFrameCodec.CONTENT_TYPE)
+        _set_header_ci(
+            frame_headers,
+            "Accept",
+            BinaryFrameCodec.CONTENT_TYPE,
+            fallback=self._headers,
+        )
         body: bytes | None = None
         if verb == "POST":
             _set_header_ci(
@@ -3528,7 +3558,7 @@ class HTTPClient:
             )
             with self._codec.encode_frame(
                 data,
-                ring=self._send_ring,
+                ring=self._get_send_ring(),
                 coalesce_threshold=self._coalesce_threshold_bytes,
             ) as frame:
                 body = (

@@ -7470,9 +7470,12 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 self.wfile.write(b"teapot")
                 return
             if self.path == "/inspect_accept":
-                body = json.dumps({"accept": self.headers.get("Accept", "")}).encode(
-                    "utf-8"
-                )
+                body = json.dumps(
+                    {
+                        "accept": self.headers.get("Accept", ""),
+                        "content_type": self.headers.get("Content-Type", ""),
+                    }
+                ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -7543,7 +7546,7 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 assert resp.status == 200
                 assert resp.json() == {"raw": "hello", "hdr": "k-9"}
 
-            # Lowercase caller Accept/Content-Type headers must not be overwritten.
+            # Lowercase per-request and client-level headers must not be overwritten.
             for mode in ("http-msgpack", "http-frame"):
                 async with HTTPClient(base_url, transport=mode) as client:
                     res = await client.post(
@@ -7551,12 +7554,37 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                         {"x": 1},
                         headers={"accept": "application/json"},
                     )
-                    assert res == {"accept": "application/json"}
+                    assert res["accept"] == "application/json"
+
+            async with HTTPClient(
+                base_url,
+                transport="http-msgpack",
+                headers={
+                    "Accept": "application/x-msgpack",
+                    "Content-Type": "application/x-msgpack",
+                },
+            ) as mp_client:
+                res = await mp_client.post("/inspect_accept", {"x": 1})
+                assert res == {
+                    "accept": "application/x-msgpack",
+                    "content_type": "application/x-msgpack",
+                }
+                assert mp_client._send_ring is None
+
+            async with HTTPClient(
+                base_url,
+                transport="http-frame",
+                headers={"accept": "application/json"},
+            ) as frame_client:
+                res = await frame_client.post("/inspect_accept", {"x": 1})
+                assert res["accept"] == "application/json"
+                assert frame_client._send_ring is not None
 
             auto_async = HTTPClient(base_url, transport="auto")
             try:
                 resp = await auto_async.request("GET", "/health")
                 assert resp.status == 200
+                assert auto_async._send_ring is None
             finally:
                 await auto_async.close()
 
@@ -7745,6 +7773,29 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
             with pytest.raises(TimeoutError):
                 sc.request("GET", "/health", timeout_s=0.15)
             assert time.monotonic() - t0 < 1.0
+
+        # Client-level timeout_s and connect_timeout_s must remain active when
+        # per-request timeout_s is omitted (aiohttp treats explicit timeout=None as unbounded).
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health")
+            assert time.monotonic() - t0 < 1.0
+
+        with SyncHTTPClient(base_url, transport="http-msgpack", timeout_s=0.15) as sc:
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                sc.post("/health", {"ping": 1})
+            assert time.monotonic() - t0 < 1.0
+
+        unbounded = HTTPClient(base_url, timeout_s=None, connect_timeout_s=3.5)
+        try:
+            default_timeout = unbounded._call_timeout(None)
+            assert default_timeout.total is None
+            assert default_timeout.sock_connect == 3.5
+            assert unbounded._send_ring is None
+        finally:
+            unbounded.close_sync()
 
         for mode, expected_exc in (
             ("auto", TransportError),
