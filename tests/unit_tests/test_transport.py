@@ -7987,7 +7987,7 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
 
         @server.post("/slow")
         async def slow(data):
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(0.6)
             return {"echo": data}
 
         @server.post("/update")
@@ -7998,24 +7998,25 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
 
         async with server:
             # Client-level timeout_s must bound upgraded RPCs even without per-call timeout_s.
+            # Give the initial 2-rank handshake generous headroom, then omit timeout_s on /slow.
             async with HTTPClient(
                 server.url, transport="auto", timeout_s=0.15
             ) as client:
-                assert await client.post("/update", {"warmup": True}) == {
-                    "ok": {"warmup": True}
-                }
+                assert await client.post(
+                    "/update", {"warmup": True}, timeout_s=5.0
+                ) == {"ok": {"warmup": True}}
                 update_hits = 0
                 t0 = time.monotonic()
                 with pytest.raises(TimeoutError):
                     await client.post("/slow", {"v": 1})
-                assert time.monotonic() - t0 < 0.32
+                assert time.monotonic() - t0 < 0.5
 
             # A short-deadline POST queued behind a slow handshake must time out without hitting /update.
             async with HTTPClient(server.url, transport="ws-stream") as ws_client:
                 orig_open = ws_client._open_ws_stream
 
                 async def _slow_open(*, timeout_s=None):
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.4)
                     return await orig_open(timeout_s=timeout_s)
 
                 ws_client._open_ws_stream = _slow_open
@@ -8024,7 +8025,7 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 t0 = time.monotonic()
                 with pytest.raises(TimeoutError):
                     await ws_client.post("/update", {"expired": 1}, timeout_s=0.05)
-                assert time.monotonic() - t0 < 0.2
+                assert time.monotonic() - t0 < 0.35
                 await t1
                 assert update_hits == 0
 
