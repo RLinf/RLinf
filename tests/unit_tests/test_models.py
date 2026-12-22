@@ -2539,7 +2539,8 @@ def test_openpi_pi0_and_pi0rl_batch_invariant_gpu_parity(pi05, monkeypatch):
         cfg, num_steps=2, action_env_dim=7, action_chunk=4, rl_cfg=rl_cfg
     ).to(device="cuda")
     _init_nonzero_heads(pi0_rl)
-    pi0_rl.setup_transforms((), ())
+    pi0_rl._input_transform_fn = lambda sample: sample
+    pi0_rl._output_transform_fn = lambda sample: sample
     pi0_rl.to_bfloat16_for_selected_params("bfloat16")
     pi0_rl.eval()
     with torch.no_grad():
