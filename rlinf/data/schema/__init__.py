@@ -53,6 +53,7 @@ from rlinf.data.schema.reasoning_results import (
     GroupMetadata,
     PayloadRef,
     RolloutResult,
+    apply_group_invalid_tool_mask,
 )
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
     "GroupDelivery",
     "GroupMetadata",
     "PayloadRef",
+    "apply_group_invalid_tool_mask",
     "FinishReasonEnum",
     "RolloutRequest",
     "RolloutResult",

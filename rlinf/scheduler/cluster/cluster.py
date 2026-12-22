@@ -156,7 +156,23 @@ class Cluster:
             max_port_num (Optional[int]): Largest acceptable port. Use it for servers that
                 derive a second port from this one and would overflow past 65535.
         """
+        import random
         import socket
+
+        # Prefer ports outside Linux's ephemeral range (32768-60999) so outbound
+        # TCP connections opened concurrently by Ray/NCCL/HTTP workers cannot
+        # steal a port between acquire_free_port() and child-process bind().
+        low = 20000
+        high = 27999 if max_port_num is None else min(27999, max_port_num)
+        if low <= high:
+            for _ in range(256):
+                cand = random.randint(low, high)
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.bind(("", cand))
+                        return cand
+                except OSError:
+                    continue
 
         for _ in range(1000):
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -454,13 +470,17 @@ class Cluster:
         except ValueError:
             raise Cluster.NamespaceConflictError
 
-        def signal_handler(sig, frame):
-            # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
-            sys.stdout.flush()
-            sys.stderr.flush()
-            if self._distributed_log_collector is not None:
-                self._distributed_log_collector.stop()
+        signal.signal(signal.SIGUSR1, self._handle_worker_failure_signal)
 
+    def _handle_worker_failure_signal(self, sig, frame):
+        # Exit the main process if SIGUSR1 is received, which is sent by the worker group when an exception occurs.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        if self._distributed_log_collector is not None:
+            self._distributed_log_collector.stop()
+
+        alive_actors = []
+        try:
             with without_http_proxies():
                 alive_actors = list_actors(
                     filters=[
@@ -468,18 +488,29 @@ class Cluster:
                         ("RAY_NAMESPACE", "=", Cluster.NAMESPACE),
                     ]
                 )
-            for actor_state in alive_actors:
+        except Exception as exc:
+            self._logger.warning(
+                "Unable to query alive Ray actors during shutdown (%s); "
+                "continuing with ray.shutdown().",
+                exc,
+            )
+        for actor_state in alive_actors:
+            try:
                 actor = ray.get_actor(actor_state.name)
                 ray.kill(actor, no_restart=True)
+            except Exception as exc:
+                self._logger.debug(
+                    "Skipping actor %s during shutdown cleanup (%s).",
+                    getattr(actor_state, "name", "<unknown>"),
+                    exc,
+                )
 
-            if ray.is_initialized():
-                # Mimic ray's sleep before shutdown to ensure log messages are flushed
-                time.sleep(0.5)
-                ray.shutdown(_exiting_interpreter=True)
-            print("Exiting main process due to a failure upon worker execution.")
-            exit(-1)
-
-        signal.signal(signal.SIGUSR1, signal_handler)
+        if ray.is_initialized():
+            # Mimic ray's sleep before shutdown to ensure log messages are flushed
+            time.sleep(0.5)
+            ray.shutdown(_exiting_interpreter=True)
+        print("Exiting main process due to a failure upon worker execution.")
+        exit(-1)
 
     def _start_local_ray(self, ray_init_kwargs: dict[str, Any]):
         """Start a local Ray instance, retrying once if the node fails to come up.

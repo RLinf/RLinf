@@ -62,6 +62,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._worker_group_name = f"worker_group_{worker_cls.__name__}"
 
         self._workers: list[WorkerGroup.WorkerRank] = []
+        self._placements: list = []
         self._cluster = None
 
         self._group_size = None
@@ -87,6 +88,22 @@ class WorkerGroup(Generic[WorkerClsType]):
     def worker_info_list(self):
         """Get the list of workers in the group."""
         return self._workers
+
+    def get_node_rank(self, rank: int = 0) -> Optional[int]:
+        """Return the cluster node rank assigned to ``rank`` at launch time."""
+        placements = self._placements
+        if (
+            not placements
+            and self._placement_strategy is not None
+            and self._cluster is not None
+        ):
+            placements = self._placement_strategy.get_placement(
+                self._cluster, getattr(self, "_isolate_gpu", True)
+            )
+        for placement in placements:
+            if placement.rank == rank:
+                return int(placement.cluster_node_rank)
+        return None
 
     @classmethod
     def from_group_name(
@@ -150,6 +167,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         isolate_gpu: bool = True,
         catch_system_failure: Optional[bool] = None,
         disable_distributed_log: bool = False,
+        env_vars: Optional[dict[str, str]] = None,
     ) -> "WorkerGroup[WorkerClsType] | WorkerClsType":
         """Create a worker group with the specified cluster and options.
 
@@ -161,6 +179,7 @@ class WorkerGroup(Generic[WorkerClsType]):
             isolate_gpu (bool): Whether a worker should only see the GPUs that it's assigned via controlling CUDA_VISIBLE_DEVICES. Defaults to True.
             catch_system_failure (Optional[bool]): Whether to catch system exit and signals in the worker process. If None, the environment variable RLINF_CATCH_FAILURE will take effect, whose default value is True. If set, then it will override the environment variable.
             disable_distributed_log (bool): Whether to disable distributed log for the worker group.
+            env_vars (Optional[dict[str, str]]): Extra environment variables to inject into each worker process.
 
         Returns:
             WorkerGroup: An instance of WorkerGroup with the specified configuration.
@@ -173,6 +192,9 @@ class WorkerGroup(Generic[WorkerClsType]):
         self._catch_system_failure = catch_system_failure
         self._max_concurrency = max_concurrency
         self._disable_distributed_log = disable_distributed_log
+        self._extra_env_vars = (
+            {str(k): str(v) for k, v in env_vars.items()} if env_vars else None
+        )
         if self._catch_system_failure is None:
             self._catch_system_failure = (
                 Cluster.get_sys_env_var(ClusterEnvVar.CATCH_FAILURE, "0") == "1"
@@ -216,6 +238,7 @@ class WorkerGroup(Generic[WorkerClsType]):
                 ray.get(worker_info.worker._close.remote())
             ray.kill(worker_info.worker)
         self._workers.clear()
+        self._placements.clear()
         self._cluster = None
         self._placement_strategy = None
         self._execution_ranks = None
@@ -225,6 +248,7 @@ class WorkerGroup(Generic[WorkerClsType]):
         placements = self._placement_strategy.get_placement(
             self._cluster, self._isolate_gpu
         )
+        self._placements = list(placements)
         master_addr = next(
             self._cluster.get_node_ip(p.cluster_node_rank)
             for p in placements
@@ -271,6 +295,8 @@ class WorkerGroup(Generic[WorkerClsType]):
                     accelerator_type, placement.visible_accelerators
                 )
             )
+            if self._extra_env_vars:
+                env_vars.update(self._extra_env_vars)
 
             worker = self._cluster.allocate(
                 cls=self._worker_cls,

@@ -32,6 +32,7 @@ from sglang.srt.managers.io_struct import (
 from rlinf.utils.http_client import InferenceHTTPClient
 from rlinf.workers.rollout.backend import RlinfContext, RolloutBackend
 from rlinf.workers.rollout.sglang.process import SGLangServerProcess
+from rlinf.workers.rollout.sglang_server_args import resolve_extra_env
 from rlinf.workers.rollout.utils import RolloutEngineStats
 
 from . import Engine, io_struct
@@ -96,9 +97,13 @@ class SGLangEngineBackend(RolloutBackend):
             return_logprob=return_logprob,
         )
 
-    async def sync_weights(self, pause_mode: Optional[str] = None) -> None:
+    async def sync_weights(
+        self, pause_mode: Optional[str] = None, weight_version: Optional[int] = None
+    ) -> None:
         await self.engine.tokenizer_manager.sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=io_struct.SyncHFWeightInput(
+                pause_mode=pause_mode, weight_version=weight_version
+            )
         )
 
     async def offload(self, tags: Optional[list[str]] = None) -> None:
@@ -226,6 +231,38 @@ class SGLangServerBackend(RolloutBackend):
             return (None, None)
         return self._process.poll_child_failure()
 
+    def _build_server_extra_env(
+        self, *, session_server_enabled: bool
+    ) -> Optional[dict[str, str]]:
+        """Assemble environment overrides for spawned ``sglang.launch_server`` processes."""
+        from rlinf.config import rollout_aligns_multimodal_inputs
+
+        sglang_cfg = OmegaConf.select(
+            self._rlinf_ctx.cfg, "rollout.sglang", default=None
+        )
+        engine_keep_alive_s = (
+            self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
+            if session_server_enabled
+            else None
+        )
+        extra_env = (
+            resolve_extra_env(
+                sglang_cfg,
+                session_server_enabled=session_server_enabled,
+                engine_keep_alive_s=engine_keep_alive_s,
+            )
+            or {}
+        )
+        if rollout_aligns_multimodal_inputs(self._rlinf_ctx.cfg):
+            from rlinf.hybrid_engines.sglang.multimodal import (
+                EXTERNAL_MM_PROCESSOR_PACKAGE,
+            )
+
+            extra_env["SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE"] = (
+                EXTERNAL_MM_PROCESSOR_PACKAGE
+            )
+        return extra_env or None
+
     async def initialize(self) -> None:
         # Loopback unless the session server opens the data plane to
         # other nodes. advertise_host=None lets SGLangServerProcess
@@ -236,14 +273,6 @@ class SGLangServerBackend(RolloutBackend):
             )
         )
         server_args_kwargs = dict(self._server_args)
-        # The server's /server_info serializes ServerArgs to JSON and the
-        # router's registration reads it; torch.dtype objects fail that
-        # encoding. Hand the subprocess sglang's string dtype name (same
-        # choices as ServerArgs --dtype); None stays None.
-        if server_args_kwargs.get("dtype") is not None:
-            server_args_kwargs["dtype"] = str(server_args_kwargs["dtype"]).removeprefix(
-                "torch."
-            )
         # With the session server, the router's forwarding client holds
         # idle connections to the engines for 50 s (sgl-model-gateway
         # app_context.rs, hardcoded `.pool_idle_timeout(50s)` in
@@ -253,13 +282,9 @@ class SGLangServerBackend(RolloutBackend):
         # (ECONNRESET race); validate_session_server_cfg checks the
         # configured values. Without the session server, uvicorn's
         # default of 5 s stays.
-        extra_env = None
-        if session_server_enabled:
-            extra_env = {
-                "SGLANG_TIMEOUT_KEEP_ALIVE": str(
-                    self._rlinf_ctx.cfg.session_server.engine_keep_alive_s
-                )
-            }
+        extra_env = self._build_server_extra_env(
+            session_server_enabled=session_server_enabled
+        )
         self._process = SGLangServerProcess(
             server_args_kwargs=server_args_kwargs,
             acquire_free_port=self._acquire_free_port,
@@ -270,7 +295,7 @@ class SGLangServerBackend(RolloutBackend):
             bind_host="0.0.0.0" if session_server_enabled else "127.0.0.1",
             advertise_host=None if session_server_enabled else "127.0.0.1",
             apply_rlinf_patch=True,
-            extra_env=extra_env,
+            extra_env=extra_env or None,
             log_info=self._log_info,
             log_error=self._log_error,
         )
@@ -350,9 +375,13 @@ class SGLangServerBackend(RolloutBackend):
             image_data=image_data,
         )
 
-    async def sync_weights(self, pause_mode: Optional[str] = None) -> None:
+    async def sync_weights(
+        self, pause_mode: Optional[str] = None, weight_version: Optional[int] = None
+    ) -> None:
         await self.http_client.async_sync_hf_weight(
-            obj=io_struct.SyncHFWeightInput(pause_mode=pause_mode)
+            obj=io_struct.SyncHFWeightInput(
+                pause_mode=pause_mode, weight_version=weight_version
+            )
         )
 
     async def update_weight_version(self, version: int) -> None:

@@ -1,0 +1,95 @@
+# Stage 1 (Steps 1-65; max_steps: 80 ceiling, finalized at global_step_65 for Stage 2 handoff): Single-Arm 6-DoF Foundation + RoboPaint Stage 1 — 5-Env 80-GPU PEAR Async RL
+# Total: 64x H100 (8 rollout/training nodes, 32x TP=2 SGLang / TP=4 CP=2 DP=8 Megatron) + 16x H100 (2 env nodes)
+#
+# Unified conflict-free ports:
+#   libero=28561, robotwin=28562, robodojo=28563, robolab=28564,
+#   metaworld=28565, robopaint=28566, maniskill=28567, robouniverse=28568, robopaint_reward=28569
+#
+# Active environments & 128-group PEAR async non-stalling mix (12 strict-isolated RoboLab GPUs + 64g elasticity):
+# - robolab   (single Franka + Robotiq 2F-85, 640x360): min  2 / max 36 | inflight 10g ( 80s,  84 phys = 7/GPU x 12) | buf 64
+# - robopaint (Stage 1: 200 tasks, 512px, v4.1 reward): min 12 / max 26 | inflight 20g (160s, 168 phys = 84w/node)   | buf 36
+# - maniskill (22 clean tasks, 512x512):                min 16 / max 38 | inflight 32g (256s, 264 phys = 132w/node)  | buf 48
+# - libero    (agentview + wrist, 512x512):             min 20 / max 48 | inflight 48g (384s, 396 phys = 198w/node)  | buf 64
+# - metaworld (controlled weight, capped at 24):        min 14 / max 24 | inflight 24g (192s, 200 phys = 100w/node)  | buf 32
+# Totals: sum(min)=64 (64g elastic), sum(max)=172, sum(inflight)=134 (1072s), sum(buf)=244 <= 256, physical=1112
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - _self_
+
+cluster:
+  num_nodes: 8
+  component_placement:
+    actor: 0-63
+    rollout: 0-63
+    agentloop: 0-63
+    reward: 0-63
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage1-5env-80gpu
+  max_steps: 80
+
+data:
+  sampling_batch_size: 134
+
+env:
+  rpent: ${stage1_5env_80gpu_pools}
+
+stage1_5env_80gpu_pools:
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 16      # min floor: 2 groups x 8 episodes (PEAR async non-stalling floor; up to 36g max)
+    sampling_episodes: 80     # max inflight: 10 groups x 8 episodes (PEAR 1-slot + CUDA MPS, 84 phys = 7/GPU on 12 isolated GPUs)
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage1/train.jsonl
+    rollout_episodes: 96      # min floor: 12 groups x 8 episodes
+    sampling_episodes: 160    # max inflight: 20 groups x 8 episodes
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 128     # min floor: 16 groups x 8 episodes
+    sampling_episodes: 256    # max inflight: 32 groups x 8 episodes
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+    rollout_episodes: 160     # min floor: 20 groups x 8 episodes
+    sampling_episodes: 384    # max inflight: 48 groups x 8 episodes
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 112     # min floor: 14 groups x 8 episodes
+    sampling_episodes: 192    # max inflight: 24 groups x 8 episodes
+
+rollout_buffer:
+  max_inflight_groups: 134
+  max_buffered_groups: 256
+  min_groups_per_task:
+    robolab: 2
+    robopaint: 12
+    maniskill: 16
+    libero: 20
+    metaworld: 14
+  max_groups_per_task:
+    robolab: 36
+    robopaint: 26
+    maniskill: 38
+    libero: 48
+    metaworld: 24
+  max_inflight_per_task:
+    robolab: 10
+    robopaint: 20
+    maniskill: 32
+    libero: 48
+    metaworld: 24
+  max_buffered_per_task:
+    robolab: 64
+    robopaint: 36
+    maniskill: 48
+    libero: 64
+    metaworld: 32
+  difficulty_sampler:
+    enabled: false

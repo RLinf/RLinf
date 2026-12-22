@@ -21,7 +21,12 @@ from rlinf.algorithms.utils import apply_importance_sampling_correction, huber_l
 from rlinf.utils.metric_utils import (
     compute_critic_explained_variance_stats,
 )
-from rlinf.utils.utils import masked_mean, masked_mean_ratio, masked_reduce
+from rlinf.utils.utils import (
+    masked_mean,
+    masked_mean_ratio,
+    masked_reduce,
+    row_masked_mean_with_denom,
+)
 
 
 def compute_decoupled_ppo_actor_loss(
@@ -39,6 +44,7 @@ def compute_decoupled_ppo_actor_loss(
     loss_mask_ratio: Optional[torch.Tensor] = None,
     critic_warmup: Optional[bool] = False,
     behave_weight_threshold: Optional[float] = None,
+    denom_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """Compute actor loss for decoupled PPO with optional proximal policy anchor."""
@@ -111,7 +117,12 @@ def compute_decoupled_ppo_actor_loss(
         else loss_mask
     )
 
-    pg_loss = loss_agg_func(pg_loss * behav_weight, behav_mask, loss_mask_ratio)
+    if denom_mask is not None and loss_mask_ratio is None:
+        pg_loss = row_masked_mean_with_denom(
+            pg_loss * behav_weight, behav_mask, denom_mask=denom_mask
+        )
+    else:
+        pg_loss = loss_agg_func(pg_loss * behav_weight, behav_mask, loss_mask_ratio)
     if critic_warmup:
         pg_loss = torch.tensor(0.0, device=pg_loss.device)
 
@@ -186,6 +197,7 @@ def compute_ppo_actor_loss(
     log_logprob_diagnostics: bool = False,
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
+    denom_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -313,10 +325,18 @@ def compute_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(clip_mask)
 
-    metric_policy_loss_abs = loss_agg_func(
-        policy_loss.abs(), loss_mask, loss_mask_ratio
-    )
-    policy_loss = loss_agg_func(policy_loss, loss_mask, loss_mask_ratio)
+    if denom_mask is not None and loss_mask_ratio is None:
+        metric_policy_loss_abs = row_masked_mean_with_denom(
+            policy_loss.abs(), loss_mask, denom_mask=denom_mask
+        )
+        policy_loss = row_masked_mean_with_denom(
+            policy_loss, loss_mask, denom_mask=denom_mask
+        )
+    else:
+        metric_policy_loss_abs = loss_agg_func(
+            policy_loss.abs(), loss_mask, loss_mask_ratio
+        )
+        policy_loss = loss_agg_func(policy_loss, loss_mask, loss_mask_ratio)
 
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
     dual_clip_mask = (dual_clip_mask * loss_mask).bool()

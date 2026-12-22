@@ -43,6 +43,7 @@ class VersionedTrajectoryRecord:
     cross_version_calls: int
     reward: float
     token_weighted_version_start_sum: int
+    sampled_token_version_sum: int | None = None
 
 
 def compute_staleness_metrics(
@@ -112,10 +113,16 @@ def compute_staleness_metrics(
     # for contrast with the earliest-version based staleness above; with no
     # generated tokens it is undefined and left out, like the token ratios.
     if total_generated_tokens > 0:
-        token_weighted_version = (
-            sum(record.token_weighted_version_start_sum for record in records)
-            / total_generated_tokens
-        )
+        if all(record.sampled_token_version_sum is not None for record in records):
+            token_weighted_version = (
+                sum(record.sampled_token_version_sum for record in records)
+                / total_generated_tokens
+            )
+        else:
+            token_weighted_version = (
+                sum(record.token_weighted_version_start_sum for record in records)
+                / total_generated_tokens
+            )
         metrics["data_staleness/token_mean"] = version - token_weighted_version
     metrics["version_span/mean"] = sum(version_spans) / num_groups
     metrics["version_span/max"] = max(version_spans)
@@ -292,6 +299,45 @@ CRITIC_EXPLAINED_VARIANCE_STAT_KEYS = (
     CRITIC_EXPLAINED_VARIANCE_ERRORS_SQ_SUM_KEY,
 )
 
+ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY = "__weight__/actor/effective_tokens"
+ACTOR_WEIGHT_RAW_TOKENS_KEY = "__weight__/actor/raw_tokens"
+ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY = "__weight__/actor/diag_stat_tokens"
+
+ACTOR_EFFECTIVE_TOKEN_WEIGHTED_KEYS = (
+    "actor/ratio",
+    "actor/ratio_abs",
+    "actor/clipped_ratio",
+    "actor/dual_cliped_ratio",
+    "actor/approx_kl",
+    "actor/clip_fraction",
+    "actor/importance_sampling_weight",
+    "actor/entropy_loss",
+    "actor/proximal_ratio",
+    "actor/clipped_proximal_ratio",
+    "actor/dual_clip_fraction",
+    "actor/proximal_approx_kl",
+)
+ACTOR_RAW_TOKEN_WEIGHTED_KEYS = (
+    "actor/recomputed_logprob_abs_diff",
+    "actor/behav_approx_kl",
+    "actor/importance_sampling_clip_fraction",
+    "actor/importance_sampling_masked_fraction",
+    "actor/behav_clip_fraction",
+)
+ACTOR_DIAG_TOKEN_WEIGHTED_KEYS = (
+    "actor/logprob_delta_mean",
+    "actor/logprob_delta_abs",
+    "actor/logprob_new_mean",
+    "actor/logprob_old_mean",
+)
+ACTOR_TOKEN_WEIGHT_KEY_MAP: dict[str, str] = {
+    **dict.fromkeys(
+        ACTOR_EFFECTIVE_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_EFFECTIVE_TOKENS_KEY
+    ),
+    **dict.fromkeys(ACTOR_RAW_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_RAW_TOKENS_KEY),
+    **dict.fromkeys(ACTOR_DIAG_TOKEN_WEIGHTED_KEYS, ACTOR_WEIGHT_DIAG_STAT_TOKENS_KEY),
+}
+
 
 def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
     """Aggregate per-group agent metric dicts in one pass.
@@ -319,7 +365,9 @@ def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
         METRIC_SUM_PREFIX: sum,
         "__max__/": max,
         "__min__/": min,
-        "__mean__/": lambda x: sum(i[0] for i in x) / sum(i[1] for i in x),
+        "__mean__/": lambda x: (
+            sum(i[0] for i in x) / denom if (denom := sum(i[1] for i in x)) else 0.0
+        ),
     }
     for key in all_keys:
         for stat_key in stat_methods:
@@ -329,8 +377,11 @@ def aggregate_agent_metrics(metrics_list: list[dict]) -> dict:
         else:
             stat_key, real_key = None, None
         if stat_key is not None:
-            values = [metric_dict[key] for metric_dict in metrics_list]
-            aggregated[real_key] = stat_methods[stat_key](values)
+            values = [
+                metric_dict[key] for metric_dict in metrics_list if key in metric_dict
+            ]
+            if values:
+                aggregated[real_key] = stat_methods[stat_key](values)
 
     return aggregated
 

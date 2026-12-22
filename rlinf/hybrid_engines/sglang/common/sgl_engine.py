@@ -36,6 +36,7 @@ from .io_struct import (
     SyncHFWeightInput,
     TaskMethodInput,
 )
+from .mm_shm import supports_mm_shm_patch
 
 HAVE_TRITON_CACHE_MANAGER = True
 try:
@@ -135,4 +136,13 @@ Patcher.add_patch(
     "sglang.srt.managers.scheduler.run_scheduler_process",
     "rlinf.hybrid_engines.sglang.common.sgl_scheduler.run_scheduler_process",
 )
+if supports_mm_shm_patch():
+    Patcher.add_patch(
+        "sglang.srt.managers.mm_utils.wrap_shm_features",
+        "rlinf.hybrid_engines.sglang.common.mm_shm.wrap_shm_features",
+    )
+    Patcher.add_patch(
+        "sglang.srt.managers.mm_utils.unwrap_shm_features",
+        "rlinf.hybrid_engines.sglang.common.mm_shm.unwrap_shm_features",
+    )
 Patcher.apply()

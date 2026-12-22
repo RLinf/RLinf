@@ -16,6 +16,7 @@ import asyncio
 import contextvars
 import copy
 import json
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -38,6 +39,7 @@ from rlinf.data.schema.reasoning_results import (
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
+from rlinf.scheduler.channel.channel import DEFAULT_KEY
 from rlinf.utils.metric_utils import aggregate_agent_metrics
 from rlinf.utils.placement import ModelParallelComponentPlacement
 from rlinf.workers.agent.session_server_client import (
@@ -65,6 +67,8 @@ class AgentLoopOutput:
     response_mask: Optional[list[int]] = None
     """Log probabilities for the response tokens."""
     response_logprobs: Optional[list[float]] = None
+    response_weight_versions: Optional[list[int]] = None
+    response_images: Optional[dict[str, Any]] = None
     """Number of chat turns, including user, assistant, tool."""
     num_turns: int = 0
     """Whether the sequence ends."""
@@ -118,6 +122,11 @@ class AgentLoopWorker(Worker):
     Subclasses must implement the run_one_query method.
     """
 
+    rollout_request_key = DEFAULT_KEY
+    _generation_cohort_id: Optional[str] = None
+    session_server_client: Optional[SessionServerClient] = None
+    _verify_assembly: bool = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -125,6 +134,18 @@ class AgentLoopWorker(Worker):
     ):
         super().__init__()
         self.cfg = cfg
+        self._rollout_num_instances = placement.rollout_num_model_instances
+        if cfg.rollout.get("replica_affinity", False):
+            self.rollout_request_key = (
+                self._rank % placement.rollout_num_model_instances
+            )
+        self._traj_rollout_key: contextvars.ContextVar[Optional[int]] = (
+            contextvars.ContextVar("rlinf_traj_rollout_key", default=None)
+        )
+        n_inst = max(1, self._rollout_num_instances)
+        group_stride = max(1, int((cfg.get("algorithm") or {}).get("group_size", 1)))
+        self._replica_inflight: list[int] = [0] * n_inst
+        self._replica_rr_cursor: int = (self._rank * group_stride) % n_inst
         self.print_outputs = cfg.agentloop.print_outputs
         if cfg.runner.task_type == "reasoning_eval":
             self.return_logprobs = False
@@ -166,6 +187,46 @@ class AgentLoopWorker(Worker):
         self._idle_seconds = 0.0
         self._idle_window_start = None
         self._idle_since = None
+
+    def _ensure_replica_load_tracker(self) -> tuple[list[int], int]:
+        """Lazily initialize per-instance in-flight trajectory counts and staggered cursor."""
+        n_inst = max(1, int(getattr(self, "_rollout_num_instances", 1)))
+        inflight = getattr(self, "_replica_inflight", None)
+        if inflight is None or len(inflight) != n_inst:
+            inflight = [0] * n_inst
+            self._replica_inflight = inflight
+            rank = int(getattr(self, "_rank", 0) or 0)
+            cfg = getattr(self, "cfg", None) or {}
+            group_stride = max(
+                1, int((cfg.get("algorithm") or {}).get("group_size", 1))
+            )
+            self._replica_rr_cursor = (rank * group_stride) % n_inst
+        return inflight, int(getattr(self, "_replica_rr_cursor", 0))
+
+    def _acquire_traj_replica_key(self, used_in_group: set[int]) -> int:
+        """Select the least-inflight rollout instance (spreading siblings across instances)."""
+        inflight, cursor = self._ensure_replica_load_tracker()
+        n_inst = len(inflight)
+        prefer_unused = len(used_in_group) < n_inst
+        best_key = cursor % n_inst
+        best_score: Optional[tuple[int, int, int]] = None
+        for offset in range(n_inst):
+            cand = (cursor + offset) % n_inst
+            reused = 1 if (prefer_unused and cand in used_in_group) else 0
+            score = (inflight[cand], reused, offset)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_key = cand
+        inflight[best_key] += 1
+        used_in_group.add(best_key)
+        self._replica_rr_cursor = (best_key + 1) % n_inst
+        return best_key
+
+    def _release_traj_replica_key(self, key: int) -> None:
+        """Decrement the in-flight trajectory count for a finished or cancelled trajectory."""
+        inflight = getattr(self, "_replica_inflight", None)
+        if inflight is not None and 0 <= key < len(inflight):
+            inflight[key] = max(0, inflight[key] - 1)
 
     def init_worker(
         self,
@@ -218,41 +279,73 @@ class AgentLoopWorker(Worker):
         prompt_ids: list[int],
         sampling_params: Optional[dict] = None,
         rollout_name: Optional[str] = None,
+        image_data: Optional[list[bytes]] = None,
+        capture_images: Optional[dict] = None,
+        image_spans: Optional[list[tuple[int, int]] | list[list[int]]] = None,
     ):
-        if rollout_name is not None:
-            # Solid targets are frozen models outside the training loop;
-            # they never enter a session and produce no payload.
+        if rollout_name is not None and image_data is None:
             return await self._generate_on_solid_channel(
                 prompt_ids, sampling_params, rollout_name
             )
-        if self.session_server_client is not None:
+        if rollout_name is None and self.session_server_client is not None:
+            multimodal: dict[str, Any] = {}
+            if image_data is not None:
+                multimodal["image_data"] = image_data
+            if image_spans is not None:
+                multimodal["image_spans"] = image_spans
+            if multimodal and getattr(self, "_verify_assembly", False):
+                raise ValueError(
+                    "Aligned image inputs are not supported with session_server.verify_assembly=True."
+                )
             binding = self._session_binding.get()
-            assert binding is not None, (
-                "the session server transport is active but no session is "
-                "bound to this task; the group runner binds one per "
-                "trajectory"
+            assert binding is not None
+            return await self._generate_on_session(
+                binding, prompt_ids, sampling_params, **multimodal
             )
-            return await self._generate_on_session(binding, prompt_ids, sampling_params)
-        return await self._generate_on_channel(prompt_ids, sampling_params)
+        request: dict[str, Any] = {
+            "prompt_ids": prompt_ids,
+            "sampling_params": sampling_params,
+        }
+        if image_data:
+            request["image_data"] = image_data
+        if capture_images is not None:
+            request["capture_images"] = capture_images
+        return await self._generate_on_channel(request, rollout_name)
 
     async def _generate_on_channel(
-        self, prompt_ids: list[int], sampling_params: Optional[dict]
+        self, request: dict[str, Any], rollout_name: Optional[str] = None
     ):
         channel_key = uuid4().hex
-        await self.generate_input_channel.put(
-            {
-                "channel_key": channel_key,
-                "prompt_ids": prompt_ids,
-                "sampling_params": sampling_params,
-            },
-            async_op=True,
-        ).async_wait()
-        result = await self.generate_output_channel.get(
-            channel_key, async_op=True
-        ).async_wait()
+        request["channel_key"] = channel_key
+        if rollout_name is None:
+            input_channel = self.generate_input_channel
+            traj_key = self._traj_rollout_key.get()
+            request_key = traj_key if traj_key is not None else self.rollout_request_key
+        else:
+            input_channel = self.solid_generate_input_channels[rollout_name]
+            request_key = DEFAULT_KEY
+        oversampling = self._generation_cohort_id is not None
+        if oversampling:
+            request["cohort_id"] = self._generation_cohort_id
+
+        async def _exchange():
+            await input_channel.put(
+                request, key=request_key, async_op=True
+            ).async_wait()
+            return await self.generate_output_channel.get(
+                channel_key, async_op=True
+            ).async_wait()
+
+        if oversampling:
+            pending = asyncio.create_task(_exchange())
+            try:
+                result = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await pending
+                raise
+        else:
+            result = await _exchange()
         if isinstance(result, dict) and "error" in result:
-            # The rollout side failed to generate and reported back via the
-            # channel; fail loudly instead of continuing.
             raise RuntimeError(f"Rollout generate request failed: {result['error']}")
         return result
 
@@ -284,10 +377,15 @@ class AgentLoopWorker(Worker):
         binding: SessionBinding,
         prompt_ids: list[int],
         sampling_params: Optional[dict],
+        **multimodal: Any,
     ):
         try:
             result = await self.session_server_client.generate(
-                binding.group_id, binding.session_id, prompt_ids, sampling_params
+                binding.group_id,
+                binding.session_id,
+                prompt_ids,
+                sampling_params,
+                **multimodal,
             )
         except SessionDiscardedError as exc:
             # Same meaning as the channel path's error report: the group
@@ -295,6 +393,21 @@ class AgentLoopWorker(Worker):
             raise GroupDiscarded(exc.reason) from exc
         binding.record_turn(prompt_ids, result["output_ids"], sampling_params)
         return result
+
+    async def roll_back_session_turns(self) -> None:
+        """Abandon previously sampled session turns before retrying an episode."""
+        if self.session_server_client is None:
+            return
+        binding = self._session_binding.get()
+        if binding is None or not binding.active_turn_indices():
+            return
+        try:
+            await self.session_server_client.abandon_turns(
+                binding.group_id, binding.session_id
+            )
+        except SessionDiscardedError as exc:
+            raise GroupDiscarded(exc.reason) from exc
+        binding.abandoned_turns.update(range(len(binding.turns)))
 
     async def state_less_tool_call_with_channel(
         self,
@@ -759,16 +872,41 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             return await self._run_session_server_group(
                 input_ids, answer, group_size, group_id, task_name
             )
-        rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
-        # grpo group_size
-        for _ in range(group_size):
-            task = asyncio.create_task(
-                self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-            )
-            rollout_tasks.append(task)
+        use_traj_affinity = (
+            (self.cfg.get("rollout") or {}).get("replica_affinity", False)
+            and group_id is not None
+            and self._rollout_num_instances > 1
+        )
+        used_in_group: set[int] = set()
+
+        async def _run_traj(traj_idx: int) -> MultiAgentLoopOutput:
+            token = None
+            target_key: Optional[int] = None
+            try:
+                if use_traj_affinity:
+                    target_key = self._acquire_traj_replica_key(used_in_group)
+                    token = self._traj_rollout_key.set(target_key)
+                return await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+            finally:
+                if token is not None:
+                    self._traj_rollout_key.reset(token)
+                if target_key is not None:
+                    self._release_traj_replica_key(target_key)
+
+        rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = [
+            asyncio.create_task(_run_traj(traj_idx)) for traj_idx in range(group_size)
+        ]
 
         try:
-            task_results = await asyncio.gather(*rollout_tasks)
+            try:
+                task_results = await asyncio.gather(*rollout_tasks)
+            finally:
+                # Trajectories cannot outlive a failed or cancelled group.
+                pending = [task for task in rollout_tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
 
             # For eval mode, allow multiple samples (group_size=k) to compute pass@k and avg@k
             extra_fields = self.gen_extra_fields(task_results, answer)
@@ -780,15 +918,25 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
             await output_channel.put(rollout_result, async_op=True).async_wait()
         except GroupDiscarded as e:
+            # Clean up any on-disk replay images already written by sibling
+            # trajectories that completed before this group was discarded.
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            sibling_dirs = set()
+            for task in rollout_tasks:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    sibling_dirs.update(collect_result_replay_dirs(task.result()))
+            if sibling_dirs:
+                cleanup_replay_dirs(sibling_dirs)
             # Only this failure mode is per-group: record the discard and
             # let the group end normally. The remaining trajectories of
             # this group are pointless now; cancel them instead of
             # letting them finish generating and throwing the data away.
             if group_id is None:
                 raise
-            for task in rollout_tasks:
-                task.cancel()
-            await asyncio.gather(*rollout_tasks, return_exceptions=True)
             agent_metrics = {}
             await output_channel.put(
                 DiscardedGroup(group_id=group_id, reason=e.reason),
@@ -816,12 +964,54 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             f"buffer worker stamps on its requests; got group_id={group_id!r}, "
             f"task_name={task_name!r}"
         )
-        rollout_tasks = [
-            asyncio.create_task(
-                self._run_session_query(
-                    input_ids, answer, group_id, traj_index, task_name, group_size
-                )
+        session_cfg = self.cfg.get("session_server", None)
+        early_close = (
+            bool(
+                session_cfg.get("early_close_trajectories", False)
+                if session_cfg is not None
+                else False
             )
+            and not self._verify_assembly
+        )
+
+        async def _run_trajectory(
+            traj_index: int,
+        ) -> tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]:
+            binding, output, close_fields, reward = await self._run_session_query(
+                input_ids, answer, group_id, traj_index, task_name, group_size
+            )
+            closed_early = False
+            if early_close:
+                if output is None:
+                    traj_extra: Optional[dict] = dict(
+                        close_fields.get("extra_fields_train", {})
+                    )
+                else:
+                    traj_extra = self.get_session_trajectory_extra_fields(
+                        output, answer
+                    )
+                if traj_extra is not None:
+                    await self.session_server_client.close(
+                        group_id,
+                        binding.session_id,
+                        close_fields.get("kept_lens", {}),
+                        traj_extra,
+                        None,
+                        is_end=close_fields.get("is_end", {}),
+                        masked_turns=close_fields.get("masked_turns"),
+                        rewritten_turns=close_fields.get("rewritten_turns"),
+                    )
+                    await self.session_server_client.reward(
+                        group_id,
+                        binding.session_id,
+                        reward,
+                        task_reward=self._trajectory_task_reward(output),
+                    )
+                    closed_early = True
+            return binding, output, close_fields, reward, closed_early
+
+        rollout_tasks = [
+            asyncio.create_task(_run_trajectory(traj_index))
             for traj_index in range(group_size)
         ]
         try:
@@ -833,83 +1023,154 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             for task in rollout_tasks:
                 task.cancel()
             await asyncio.gather(*rollout_tasks, return_exceptions=True)
+            from rlinf.utils.image_replay import (
+                cleanup_replay_dirs,
+                collect_result_replay_dirs,
+            )
+
+            sibling_dirs = set()
+            for task in rollout_tasks:
+                if task.done() and not task.cancelled() and task.exception() is None:
+                    res_tuple = task.result()
+                    if isinstance(res_tuple, tuple) and len(res_tuple) >= 2:
+                        sibling_dirs.update(collect_result_replay_dirs(res_tuple[1]))
+            if sibling_dirs:
+                cleanup_replay_dirs(sibling_dirs)
             await self.session_server_client.abort(group_id, exc.reason)
             return {}
-        outputs = [output for _, output, _, _ in trajectories]
+        outputs = [output for _, output, _, _, _ in trajectories]
         agent_side = [output is not None for output in outputs]
         assert all(agent_side) or not any(agent_side), (
             "the trajectories of one group must all produce agent-side "
             f"outputs or none; got {agent_side}"
         )
-        if any(agent_side):
-            task_results = outputs
-            extra_turn, extra_traj, extra_group, extra_train = self.gen_extra_fields(
-                task_results, answer
-            )
-            assert extra_turn is None and extra_traj is None and extra_group is None, (
-                "the session server does not support turn / traj / group "
-                f"extra fields; got turn={extra_turn!r}, traj={extra_traj!r}, "
-                f"group={extra_group!r}"
-            )
-            verify_result = (
-                self._verify_reference(
-                    [(binding, output) for binding, output, _, _ in trajectories],
-                    (extra_turn, extra_traj, extra_group, extra_train),
+        all_closed_early = all(
+            closed_early for _, _, _, _, closed_early in trajectories
+        )
+        task_results = outputs if any(agent_side) else []
+        if not all_closed_early:
+            if any(agent_side):
+                self.prepare_session_group_close(trajectories, answer)
+                extra_turn, extra_traj, extra_group, extra_train = (
+                    self.gen_extra_fields(task_results, answer)
                 )
-                if self._verify_assembly
-                else None
-            )
-            # extra_train values run trajectory-major then turn order; each
-            # trajectory's close carries its own slice of every field.
-            traj_fields_slices: list[dict] = []
-            start = 0
-            for output in task_results:
-                end = start + len(output.single_turn_outputs)
-                traj_fields_slices.append(
-                    {
-                        name: values[start:end]
-                        for name, values in (extra_train or {}).items()
-                    }
+                assert (
+                    extra_turn is None and extra_traj is None and extra_group is None
+                ), (
+                    "the session server does not support turn / traj / group "
+                    f"extra fields; got turn={extra_turn!r}, traj={extra_traj!r}, "
+                    f"group={extra_group!r}"
                 )
-                start = end
-        else:
-            # An agent loop that runs its trajectories itself (over the
-            # chat completions endpoint, for example) produces no agent-side
-            # training data, so each trajectory declares its own training
-            # extra fields with its close fields instead.
-            assert not self._verify_assembly, (
-                "the assembly check needs agent-side outputs; an agent loop "
-                "that runs its own trajectories cannot provide the reference"
-            )
-            traj_fields_slices = [
-                dict(close_fields.get("extra_fields_train", {}))
-                for _, _, close_fields, _ in trajectories
-            ]
-            verify_result = None
-        try:
-            last_index = group_size - 1
-            for index, (binding, _, close_fields, reward) in enumerate(trajectories):
-                verify = verify_result if index == last_index else None
-                await self.session_server_client.close(
-                    group_id,
-                    binding.session_id,
-                    close_fields.get("kept_lens", {}),
-                    traj_fields_slices[index],
-                    verify,
-                    is_end=close_fields.get("is_end", {}),
+                verify_result = (
+                    self._verify_reference(
+                        [
+                            (binding, output)
+                            for binding, output, _, _, _ in trajectories
+                        ],
+                        (extra_turn, extra_traj, extra_group, extra_train),
+                    )
+                    if self._verify_assembly
+                    else None
                 )
-                await self.session_server_client.reward(
-                    group_id, binding.session_id, reward
+                # extra_train values run trajectory-major then turn order; each
+                # trajectory's close carries its own slice of every field.
+                traj_fields_slices: list[dict] = []
+                start = 0
+                for output in task_results:
+                    end = start + len(output.single_turn_outputs)
+                    traj_fields_slices.append(
+                        {
+                            name: values[start:end]
+                            for name, values in (extra_train or {}).items()
+                        }
+                    )
+                    start = end
+            else:
+                # An agent loop that runs its trajectories itself (over the
+                # chat completions endpoint, for example) produces no agent-side
+                # training data, so each trajectory declares its own training
+                # extra fields with its close fields instead.
+                assert not self._verify_assembly, (
+                    "the assembly check needs agent-side outputs; an agent loop "
+                    "that runs its own trajectories cannot provide the reference"
                 )
-        except SessionDiscardedError as exc:
-            # The group was voided server-side (a payload write failed
-            # after the last generate); its discard record is already with
-            # the buffer worker, so this side drops the group quietly.
-            self.log_warning(
-                f"Dropping group {group_id} at close/reward: the session "
-                f"server discarded it ({exc.reason})."
-            )
-            return {}
+                traj_fields_slices = [
+                    dict(close_fields.get("extra_fields_train", {}))
+                    for _, _, close_fields, _, _ in trajectories
+                ]
+                verify_result = None
+            try:
+                last_index = group_size - 1
+                for index, (
+                    binding,
+                    output,
+                    close_fields,
+                    reward,
+                    closed_early,
+                ) in enumerate(trajectories):
+                    if closed_early:
+                        continue
+                    verify = verify_result if index == last_index else None
+                    await self.session_server_client.close(
+                        group_id,
+                        binding.session_id,
+                        close_fields.get("kept_lens", {}),
+                        traj_fields_slices[index],
+                        verify,
+                        is_end=close_fields.get("is_end", {}),
+                        masked_turns=close_fields.get("masked_turns"),
+                        rewritten_turns=close_fields.get("rewritten_turns"),
+                    )
+                    await self.session_server_client.reward(
+                        group_id,
+                        binding.session_id,
+                        reward,
+                        task_reward=self._trajectory_task_reward(output),
+                    )
+            except SessionDiscardedError as exc:
+                # The group was voided server-side (a payload write failed
+                # after the last generate); its discard record is already with
+                # the buffer worker, so this side drops the group quietly.
+                self.log_warning(
+                    f"Dropping group {group_id} at close/reward: the session "
+                    f"server discarded it ({exc.reason})."
+                )
+                return {}
+        return (
+            self.get_session_group_metrics(task_results, answer)
+            if any(agent_side)
+            else {}
+        )
+
+    def prepare_session_group_close(
+        self,
+        trajectories: list[
+            tuple[SessionBinding, Optional[MultiAgentLoopOutput], dict, float, bool]
+        ],
+        answer: Any,
+    ) -> None:
+        """Hook for subclasses to adjust per-trajectory close fields using group outcomes."""
+        del trajectories, answer
+
+    def get_session_trajectory_extra_fields(
+        self, output: MultiAgentLoopOutput, answer: Any
+    ) -> Optional[dict]:
+        """Hook for subclasses whose per-trajectory ``extra_fields_train`` is independent.
+
+        Returning a dict enables early per-trajectory session close (when
+        ``session_server.early_close_trajectories`` is true and
+        ``verify_assembly`` is false) so finished trajectories release their
+        active-episode slots without waiting for sibling stragglers. Returning
+        ``None`` (the default) defers to group-level :meth:`gen_extra_fields`.
+        """
+        del output, answer
+        return None
+
+    def get_session_group_metrics(
+        self, task_results: list[MultiAgentLoopOutput], answer: Any
+    ) -> dict:
+        """Hook for subclasses to emit group-level metrics on the session path."""
+        del task_results, answer
         return {}
 
     async def _run_session_query(
@@ -966,13 +1227,36 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             ``algorithm.loss_scales`` includes ``agent_level``.
         """
         output = await self.run_one_query(copy.deepcopy(input_ids), answer=answer)
-        close_fields = {
-            "kept_lens": self._declared_kept_lens(binding, output),
+        outputs = output.single_turn_outputs
+        active_indices = binding.active_turn_indices()
+        kept_lens = self._declared_kept_lens(binding, output)
+        masked_turns = [
+            srv_idx
+            for srv_idx, turn_output in zip(active_indices, outputs)
+            if turn_output.response_mask is not None
+            and not any(turn_output.response_mask)
+        ]
+        rewritten_turns: list[int] = []
+        for local_idx in range(1, len(outputs)):
+            prev_chain = outputs[local_idx - 1].extra_fields.get("chain_id")
+            cur_chain = outputs[local_idx].extra_fields.get("chain_id")
+            if (
+                prev_chain is not None
+                and cur_chain is not None
+                and cur_chain != prev_chain
+            ):
+                rewritten_turns.append(active_indices[local_idx])
+        close_fields: dict[str, Any] = {
+            "kept_lens": kept_lens,
             "is_end": {
-                turn_index: turn_output.is_end
-                for turn_index, turn_output in enumerate(output.single_turn_outputs)
+                srv_idx: turn_output.is_end
+                for srv_idx, turn_output in zip(active_indices, outputs)
             },
         }
+        if masked_turns:
+            close_fields["masked_turns"] = masked_turns
+        if rewritten_turns:
+            close_fields["rewritten_turns"] = rewritten_turns
         return output, close_fields, self._trajectory_reward(output)
 
     def _declared_kept_lens(
@@ -986,31 +1270,45 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         slices the payload, instead of assembling wrong training data.
         """
         outputs = output.single_turn_outputs
-        assert len(outputs) == len(binding.turns), (
+        active_indices = binding.active_turn_indices()
+        assert len(outputs) == len(active_indices), (
             f"a trajectory closed with {len(outputs)} turn outputs after "
-            f"{len(binding.turns)} generate calls; the session server "
+            f"{len(active_indices)} active generate calls; the session server "
             "requires them to correspond one to one"
         )
         kept_lens: dict[int, int] = {}
-        for turn_index, (turn_output, record) in enumerate(zip(outputs, binding.turns)):
+        for turn_output, srv_idx in zip(outputs, active_indices):
+            record = binding.turns[srv_idx]
             if turn_output.extra_fields.get("not_training", False):
                 raise RuntimeError(
                     "the session server does not support not_training turns"
                 )
             assert turn_output.prompt_ids == record["input_ids"], (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported prompt ids {turn_output.prompt_ids!r} but sent "
                 f"{record['input_ids']!r} to generate"
             )
             kept = len(turn_output.response_ids)
             assert record["output_ids"][:kept] == turn_output.response_ids, (
-                f"turn {turn_index} of trajectory {binding.traj_index} "
+                f"turn {srv_idx} of trajectory {binding.traj_index} "
                 f"reported a response that is not a prefix of the engine's "
                 f"output; reported {kept} tokens, engine output starts "
                 f"{record['output_ids'][:kept]!r}"
             )
-            kept_lens[turn_index] = kept
+            kept_lens[srv_idx] = kept
         return kept_lens
+
+    def _trajectory_task_reward(
+        self, output: Optional[MultiAgentLoopOutput]
+    ) -> Optional[float]:
+        """Return unpenalized per-trajectory task reward if present on ``output``."""
+        if output is None or not output.extra_fields:
+            return None
+        raw = output.extra_fields.get("task_reward", None)
+        if raw is None or isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        return val if math.isfinite(val) else None
 
     def _trajectory_reward(self, output: MultiAgentLoopOutput) -> float:
         """The trajectory-level score, asserted uniform across its turns.
@@ -1043,6 +1341,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         ``caller_sampling_params`` over the config defaults.
         """
         task_results = [output for _, output in bindings_outputs]
+        for binding, _ in bindings_outputs:
+            assert not binding.abandoned_turns, (
+                "verify_assembly=True does not support abandoned retry turns"
+            )
         reference = self.get_rollout_result(task_results, *extra_fields)
         return {
             "result": {
@@ -1059,7 +1361,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             },
             "caller_sampling_params": {
                 binding.traj_index: [
-                    record["sampling_params"] for record in binding.turns
+                    binding.turns[idx]["sampling_params"]
+                    for idx in binding.active_turn_indices()
                 ]
                 for binding, _ in bindings_outputs
             },
@@ -1132,7 +1435,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                     extra_fields_traj[k].append(v)
         return extra_fields_turn, extra_fields_traj, None, {}
 
-    def post_process_metric(self, agent_metrics_list: list[dict]):
+    def post_process_metric(
+        self, agent_metrics_list: list[dict], *, gather_workers: bool = True
+    ):
         """Merge per-query metrics, including weighted stats across workers.
 
         Args:
@@ -1141,7 +1446,9 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         Returns:
             Aggregated metric dictionary on rank 0, or empty dict on no data.
         """
-        if self._world_size > 1:
+        if not gather_workers and self._rank != 0:
+            return None
+        if gather_workers and self._world_size > 1:
             if self._rank == 0:
                 for i in range(1, self._world_size):
                     recv_list = self.recv(self._group_name, i)
@@ -1190,8 +1497,10 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         rollout_logprobs = None
         if self.return_logprobs:
             rollout_logprobs = []
+        images = []
         is_end = []
         rewards = []
+        response_masks = []
         version_start = []
         version_end = []
 
@@ -1212,8 +1521,12 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         single_turn_output.response_ids
                     ), "response_logprobs should have the same length as response_ids"
                     rollout_logprobs.append(single_turn_output.response_logprobs)
+                images.append(getattr(single_turn_output, "response_images", None))
                 is_end.append(single_turn_output.is_end)
                 rewards.append(single_turn_output.reward_score)
+                response_masks.append(
+                    getattr(single_turn_output, "response_mask", None)
+                )
                 version_start.append(single_turn_output.version_start)
                 version_end.append(single_turn_output.version_end)
 
@@ -1238,8 +1551,15 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             response_lengths=response_lengths,
             input_ids=input_ids,
             rollout_logprobs=rollout_logprobs,
+            multi_modal_inputs=images if any(v is not None for v in images) else None,
             is_end=is_end,
             rewards=rewards,
+            response_mask=[
+                [1] * length if mask is None else mask
+                for mask, length in zip(response_masks, response_lengths)
+            ]
+            if any(mask is not None for mask in response_masks)
+            else None,
             version_start=version_start,
             version_end=version_end,
             extra_fields_turn=extra_fields_turn,

@@ -13,8 +13,9 @@
 # limitations under the License.
 
 import time
-from functools import partial
-from typing import Callable, Optional
+from contextlib import contextmanager, nullcontext
+from functools import cached_property, partial
+from typing import Callable, ContextManager, Iterator, Optional
 
 import torch
 import torch.distributed
@@ -51,6 +52,7 @@ from rlinf.scheduler.dynamic_scheduler.utils import (
 )
 from rlinf.scheduler.worker.routing import get_group_world_size
 from rlinf.utils.data_iter_utils import (
+    DEFAULT_FLOP_HIDDEN_COEFF,
     get_iterator_k_split,
     get_last_rank,
     get_reverse_idx,
@@ -59,13 +61,19 @@ from rlinf.utils.data_iter_utils import (
 )
 from rlinf.utils.distributed import (
     RolloutDataBalance,
+    _ShmBroadcastEnvelope,
     all_reduce_int,
     balance_rollout_groups,
     broadcast_tensor_within_pp,
+    close_and_unlink_shm,
     compute_rollout_metrics,
     masked_normalization,
+    open_shm_untracked,
+    pack_cpu_tensors_to_shm,
+    unpack_cpu_tensors_from_shm,
 )
 from rlinf.utils.metric_utils import (
+    ACTOR_TOKEN_WEIGHT_KEY_MAP,
     CRITIC_EXPLAINED_VARIANCE_KEY,
     CRITIC_EXPLAINED_VARIANCE_STAT_KEYS,
     compute_critic_explained_variance_from_stats,
@@ -151,6 +159,9 @@ class MegatronWorker(MegatronModelManager, Worker):
         # Actor configurations
         self.enable_dynamic_batch_size = self.cfg.runner.enable_dynamic_batch_size
         self.max_tokens_per_mbs = self.cfg.runner.max_tokens_per_mbs
+        self.logprob_max_tokens_per_mbs = self.cfg.runner.get(
+            "logprob_max_tokens_per_mbs", None
+        )
         self.offload_optimizer = self.role_cfg.offload_optimizer
         self.offload_weight = self.role_cfg.offload_weight
         self.offload_grad = self.role_cfg.offload_grad
@@ -170,15 +181,18 @@ class MegatronWorker(MegatronModelManager, Worker):
             and parallel_state.get_context_parallel_rank() == 0
             and parallel_state.get_pipeline_model_parallel_rank() == 0
         )
-        assert (
-            self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size
-        ) % parallel_state.get_data_parallel_world_size() == 0, (
-            f"rollout_batch_size * group_size must be divisible by {role} data parallel size."
+        dp_size = parallel_state.get_data_parallel_world_size()
+        dynamic_balanced = self.enable_dp_load_balance and bool(
+            self.cfg.get("agentloop", {}).get("is_dynamic_rollout_batch", False)
         )
+        if not dynamic_balanced:
+            assert (
+                self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size
+            ) % dp_size == 0, (
+                f"rollout_batch_size * group_size must be divisible by {role} data parallel size."
+            )
         self.total_batch_size_per_dp = (
-            self.cfg.data.rollout_batch_size
-            * self.cfg.algorithm.group_size
-            // parallel_state.get_data_parallel_world_size()
+            self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size // dp_size
         )
         self.do_down_sampling = (
             self.cfg.algorithm.get("down_sampling", False)
@@ -424,6 +438,97 @@ class MegatronWorker(MegatronModelManager, Worker):
         rollout_result = RolloutResult.merge_result_list(rollout_results)
         return batch, rollout_result, result_len, cliped_results, unfinished_result
 
+    def _mp_cp_global_ranks(self) -> tuple[list[int], list[int]]:
+        return (
+            list(getattr(parallel_state, "_MODEL_PARALLEL_GLOBAL_RANKS", None) or ()),
+            list(getattr(parallel_state, "_CONTEXT_PARALLEL_GLOBAL_RANKS", None) or ()),
+        )
+
+    def _bcast_mp_cp(self, payload, mp_ranks: list[int], cp_ranks: list[int]):
+        for ranks in (mp_ranks, cp_ranks):
+            if len(ranks) > 1:
+                payload = self.broadcast(payload, groups=[(self._group_name, ranks)])
+        return payload
+
+    def _ack_mp_cp(
+        self, local_ok: bool, mp_ranks: list[int], cp_ranks: list[int]
+    ) -> bool:
+        """Pure-CPU 2-hop reverse sync/AND-reduce from MP/CP peers to data-I/O rank."""
+        ok = bool(local_ok)
+        my_rank = getattr(self, "_rank", None)
+        for ranks in (cp_ranks, mp_ranks):
+            for src_r in ranks[1:]:
+                peer_ok = self.broadcast(
+                    ok if my_rank == src_r else None,
+                    groups=[(self._group_name, ranks)],
+                    src=(self._group_name, src_r),
+                )
+                ok = ok and bool(peer_ok)
+        return ok
+
+    def _can_use_shm_broadcast(self, mp_ranks: list[int], cp_ranks: list[int]) -> bool:
+        """Probe once whether all MP/CP peers share POSIX /dev/shm visibility."""
+        cached = getattr(self, "_shm_broadcast_capable", None)
+        if cached is not None:
+            return cached
+        import os
+        from multiprocessing.shared_memory import SharedMemory
+
+        probe, probe_info = None, None
+        if self.is_data_io_rank:
+            try:
+                probe = SharedMemory(create=True, size=1)
+                probe_info = (probe.name, os.getpid())
+            except OSError:
+                pass
+        try:
+            probe_info = self._bcast_mp_cp(probe_info, mp_ranks, cp_ranks)
+            if probe_info is None:
+                local_ok = False
+            elif self.is_data_io_rank:
+                local_ok = True
+            else:
+                try:
+                    open_shm_untracked(probe_info[0], sender_pid=probe_info[1]).close()
+                    local_ok = True
+                except OSError:
+                    local_ok = False
+            all_ok = self._ack_mp_cp(local_ok, mp_ranks, cp_ranks)
+        finally:
+            close_and_unlink_shm(probe)
+        capable = bool(
+            self._bcast_mp_cp(
+                all_ok if self.is_data_io_rank else None, mp_ranks, cp_ranks
+            )
+        )
+        self._shm_broadcast_capable = capable
+        return capable
+
+    def _broadcast_from_data_io(self, payload):
+        """Broadcast from DP data-I/O rank to MP/CP peers, via /dev/shm when co-located."""
+        mp_ranks, cp_ranks = self._mp_cp_global_ranks()
+        if len(mp_ranks) <= 1 and len(cp_ranks) <= 1:
+            return payload
+        if not self._can_use_shm_broadcast(mp_ranks, cp_ranks):
+            return self._bcast_mp_cp(payload, mp_ranks, cp_ranks)
+
+        shm, wire = (
+            pack_cpu_tensors_to_shm(payload) if self.is_data_io_rank else (None, None)
+        )
+        try:
+            wire = self._bcast_mp_cp(wire, mp_ranks, cp_ranks)
+            if isinstance(wire, _ShmBroadcastEnvelope):
+                result = (
+                    payload
+                    if self.is_data_io_rank
+                    else unpack_cpu_tensors_from_shm(wire)
+                )
+                self._ack_mp_cp(True, mp_ranks, cp_ranks)
+                return result
+            return payload if self.is_data_io_rank else wire
+        finally:
+            close_and_unlink_shm(shm)
+
     def put_result(self, result: RolloutResult, channel: Channel | list[Channel]):
         # consider the case that this megatron worker needs to
         # transfer data to multiple destinations through
@@ -446,6 +551,12 @@ class MegatronWorker(MegatronModelManager, Worker):
         else:
             return get_num_microbatches()
 
+    def data_iterator_context(
+        self, iterator: Iterator[dict]
+    ) -> ContextManager[Iterator[dict]]:
+        """Scope optional iterator resources to one forward/backward schedule."""
+        return nullcontext(self.make_data_iterator_list(iterator))
+
     def run_forward_backward(self, batch: dict[str, torch.Tensor], forward_only=True):
         """Run the forward and backward pass on the model.
 
@@ -456,13 +567,25 @@ class MegatronWorker(MegatronModelManager, Worker):
         clear_memory()
         if self.enable_dynamic_batch_size:
             # Enable dynamic batch sizing
+            flop_coeff = (
+                self._flop_hidden_coeff()
+                if hasattr(self, "_flop_hidden_coeff")
+                else DEFAULT_FLOP_HIDDEN_COEFF
+            )
+            mbs_token_limit = (
+                int(self.logprob_max_tokens_per_mbs)
+                if forward_only and getattr(self, "logprob_max_tokens_per_mbs", None)
+                else self.max_tokens_per_mbs
+            )
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=mbs_token_limit,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
+                    balance_by_flops=True,
+                    flop_hidden_coeff=flop_coeff,
                 )
             )
         else:
@@ -484,16 +607,17 @@ class MegatronWorker(MegatronModelManager, Worker):
                 else self.megatron_forward_backward_record
             )
             forward_backward_record.start()
-        forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
-            data_iterator=self.make_data_iterator_list(batch_iter),
-            model=self.model,
-            num_microbatches=num_microbatches,
-            forward_only=forward_only,
-            seq_length=total_seqlen,
-            micro_batch_size=1,
-            collect_non_loss_data=forward_only,
-        )
+        with self.data_iterator_context(batch_iter) as data_iterator:
+            forward_outputs = fwd_bwd_function(
+                forward_step_func=self.get_forward_step_func(),
+                data_iterator=data_iterator,
+                model=self.model,
+                num_microbatches=num_microbatches,
+                forward_only=forward_only,
+                seq_length=total_seqlen,
+                micro_batch_size=1,
+                collect_non_loss_data=forward_only,
+            )
         if self.use_profiler:
             forward_backward_record.stop()
             self.profiler.stop(forward_only=forward_only)
@@ -578,6 +702,8 @@ class MegatronWorker(MegatronModelManager, Worker):
                     key in keys for key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS
                 )
                 for key in keys:
+                    if key.startswith("__weight__/"):
+                        continue
                     if key in CRITIC_EXPLAINED_VARIANCE_STAT_KEYS:
                         explained_variance_stats[key] = torch.stack(
                             [loss_reduced[key] for loss_reduced in forward_outputs]
@@ -587,6 +713,28 @@ class MegatronWorker(MegatronModelManager, Worker):
                         key == CRITIC_EXPLAINED_VARIANCE_KEY
                         and has_explained_variance_stats
                     ):
+                        continue
+                    weight_key = ACTOR_TOKEN_WEIGHT_KEY_MAP.get(key)
+                    if weight_key is not None and weight_key in keys:
+                        vals = torch.stack(
+                            [
+                                loss_reduced[key].reshape(())
+                                for loss_reduced in forward_outputs
+                            ]
+                        )
+                        weights = torch.stack(
+                            [
+                                loss_reduced[weight_key].reshape(())
+                                for loss_reduced in forward_outputs
+                            ]
+                        )
+                        total_weight = weights.sum()
+                        weighted_mean = torch.where(
+                            total_weight > 0,
+                            (vals * weights).sum() / total_weight.clamp_min(1.0),
+                            torch.zeros_like(total_weight),
+                        )
+                        outputs[key] = weighted_mean.cpu().item()
                         continue
                     metric_mean = torch.stack(
                         [loss_reduced[key] for loss_reduced in forward_outputs]
@@ -612,21 +760,26 @@ class MegatronWorker(MegatronModelManager, Worker):
         Args:
             batch (Dict[str, torch.Tensor] | BatchResizingIterator): The input batch containing the data for the forward pass.
         """
+        import time as _time
+
         set_sync_funcs(self, forward_only=False)
         for model_chunk in self.model:
             model_chunk.zero_grad_buffer()
         self.optimizer.zero_grad()
 
+        _t0 = _time.perf_counter()
         if isinstance(batch, BatchResizingIterator):
             train_metrics = self.run_forward_backward_iterator(batch)
         else:
             train_metrics = self.run_forward_backward(batch, forward_only=False)
+        _t1 = _time.perf_counter()
         increment = (
             self.total_batch_size_per_dp
             * parallel_state.get_data_parallel_world_size()
             // self.cfg.algorithm.n_minibatches
         )
         success, grad_norm, num_zeros_in_grad, lr = self.optimizer_step(increment)
+        _t2 = _time.perf_counter()
 
         if self.trains_mtp:
             train_metrics[f"{self.role}/mtp_loss"] = collect_mtp_loss(
@@ -644,6 +797,8 @@ class MegatronWorker(MegatronModelManager, Worker):
         )
         train_metrics[f"{self.role}/lr"] = lr if lr is not None else float("nan")
         train_metrics[f"{self.role}/update_success"] = int(success)
+        train_metrics[f"{self.role}/phase/fwd_bwd_s"] = _t1 - _t0
+        train_metrics[f"{self.role}/phase/optim_step_s"] = _t2 - _t1
 
         return train_metrics
 
@@ -977,20 +1132,23 @@ class MegatronWorker(MegatronModelManager, Worker):
     def calc_num_microbatches(self):
         if not self.is_running:
             return
+        dp_size = parallel_state.get_data_parallel_world_size()
+        gbs = self.role_cfg.global_batch_size
+        denom = self.role_cfg.micro_batch_size * dp_size
+        if self.enable_dp_load_balance and gbs % denom != 0:
+            gbs = ((gbs + denom - 1) // denom) * denom
         configure_batch_sizes(
             rank=torch.distributed.get_rank(),
             mbs=self.role_cfg.micro_batch_size,
-            gbs=self.role_cfg.global_batch_size,
-            dp=parallel_state.get_data_parallel_world_size(),
+            gbs=gbs,
+            dp=dp_size,
         )
         self.total_batch_size_per_dp = (
-            self.cfg.data.rollout_batch_size
-            * self.cfg.algorithm.group_size
-            // parallel_state.get_data_parallel_world_size()
+            self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size // dp_size
         )
         if self._rank == 0:
             self.log_info(
-                f"run_training_pipeline: mbs={self.role_cfg.micro_batch_size}, gbs={self.role_cfg.global_batch_size}, dp={parallel_state.get_data_parallel_world_size()}, self.total_batch_size_per_dp={self.total_batch_size_per_dp}"
+                f"run_training_pipeline: mbs={self.role_cfg.micro_batch_size}, gbs={gbs}, dp={dp_size}, self.total_batch_size_per_dp={self.total_batch_size_per_dp}"
             )
 
     def init_trainer_resharding(self, first_world_size: int = -1):
@@ -1392,7 +1550,8 @@ class MegatronWorker(MegatronModelManager, Worker):
     def del_reshard_state_dict(self):
         if hasattr(self, "reshard_state_dict"):
             del self.reshard_state_dict
-            clear_memory()
+        # Streaming buckets also leave allocator and CUDA IPC cache to release.
+        clear_memory()
 
     def _compute_rollout_metrics(self, batch):
         rollout_metrics_compute_data_group = self.get_rollout_metrics_group(batch)
@@ -1432,6 +1591,65 @@ class MegatronWorker(MegatronModelManager, Worker):
 class DynamicMegatronBatchMixin:
     """Shared real-length group transport and microbatch scheduling."""
 
+    @cached_property
+    def multimodal_preparer(self):
+        from rlinf.utils.multimodal import MultimodalBatchPreparer
+
+        settings = self.role_cfg.get("multimodal") or {}
+        return MultimodalBatchPreparer(
+            self.cfg.rollout.model.model_path,
+            prefetch_batches=settings.get("prefetch_batches", 0),
+            prefetch_bytes=settings.get("prefetch_bytes", 0),
+        )
+
+    @contextmanager
+    def data_iterator_context(self, iterator):
+        settings = self.role_cfg.get("multimodal") or {}
+        if not settings.get("prefetch_batches", 0):
+            with super().data_iterator_context(iterator) as data:
+                yield data
+            return
+        with self.multimodal_preparer.iterator_context(iterator) as prepared:
+            yield self.make_data_iterator_list(prepared)
+
+    def ragged_model_inputs(self, batch, model, input_ids, position_ids, packed_params):
+        if "multi_modal_inputs" in batch:
+            from rlinf.config import rollout_aligns_multimodal_inputs
+            from rlinf.utils.multimodal import has_aligned_mm_token_type_ids
+
+            if has_aligned_mm_token_type_ids(
+                batch.get("multi_modal_inputs")
+            ) or rollout_aligns_multimodal_inputs(getattr(self, "cfg", None)):
+                from rlinf.hybrid_engines.megatron.multimodal_inputs import (
+                    ragged_multimodal_inputs,
+                    sanitize_literal_visual_tokens_context,
+                )
+
+                rows = (
+                    [row.to(input_ids.device) for row in batch["input_ids"]]
+                    if not torch.is_tensor(batch["input_ids"])
+                    else [batch["input_ids"].to(input_ids.device)]
+                )
+                return sanitize_literal_visual_tokens_context(
+                    model,
+                    ragged_multimodal_inputs(batch, model, rows, aligned_mode=True),
+                )
+            from rlinf.hybrid_engines.megatron.qwen_vl_inputs import (
+                ragged_qwen_vl_inputs,
+            )
+
+            return ragged_qwen_vl_inputs(
+                batch, self.multimodal_preparer, model, packed_params, input_ids.device
+            )
+        return nullcontext(
+            {
+                "input_ids": input_ids,
+                "position_ids": position_ids,
+                "attention_mask": None,
+                "packed_seq_params": packed_params,
+            }
+        )
+
     def _receive_rollout_result(
         self, channel: Channel
     ) -> RolloutResult | DynamicRolloutResult:
@@ -1442,6 +1660,12 @@ class DynamicMegatronBatchMixin:
         """
         return channel.get()
 
+    def _receive_rollout_results(
+        self, channel: Channel, count: int
+    ) -> list[RolloutResult | DynamicRolloutResult]:
+        """Fetch ``count`` rollout results from ``channel``."""
+        return [self._receive_rollout_result(channel) for _ in range(count)]
+
     def get_step_batch(
         self, channel: Channel
     ) -> tuple[DynamicActorBatch, list[DynamicRolloutResult]]:
@@ -1451,45 +1675,84 @@ class DynamicMegatronBatchMixin:
         Unlike get_batch, which receives one rollout result, this receives
         all of the step's groups and returns them as a list.
         """
-        count = (
-            self.cfg.data.rollout_batch_size
-            // parallel_state.get_data_parallel_world_size()
-        )
+        groups = self.cfg.data.rollout_batch_size
+        dp_size = parallel_state.get_data_parallel_world_size()
+        dp_rank = parallel_state.get_data_parallel_rank()
+        count, remainder = divmod(groups, dp_size)
+        if not count or (remainder and not self.enable_dp_load_balance):
+            raise ValueError(
+                f"rollout_batch_size={groups} must divide evenly across {dp_size} data-parallel ranks"
+            )
+        local_count = count + (1 if dp_rank < remainder else 0)
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = [self._receive_rollout_result(channel) for _ in range(count)]
+            results = self._receive_rollout_results(channel, local_count)
             if not channel.is_local:
                 for result in results:
                     result.extra_fields_train["source_dp"] = [
                         parallel_state.get_data_parallel_rank()
                     ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
+            if (
+                not channel.is_local
+                and self.enable_dp_load_balance
+                and getattr(self, "_balance_groups_in_get_step_batch", True)
+            ):
                 with self.worker_timer("ragged_dp_balance"):
                     results = balance_rollout_groups(
                         results, parallel_state.get_data_parallel_group()
                     )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
-                results = self.broadcast(
-                    results,
-                    groups=[
-                        (self._group_name, parallel_state._MODEL_PARALLEL_GLOBAL_RANKS)
-                    ],
-                )
-                results = self.broadcast(
-                    results,
-                    groups=[
-                        (
-                            self._group_name,
-                            parallel_state._CONTEXT_PARALLEL_GLOBAL_RANKS,
-                        )
-                    ],
-                )
+                results = self._broadcast_from_data_io(results)
         batch = DynamicRolloutResult.merge_batches(
             [result.to_actor_batch() for result in results],
             self.cfg.algorithm.group_size,
         )
         return batch, results
+
+    def _flop_hidden_coeff(self) -> int:
+        """Estimate linear-to-quadratic crossover ``a`` in ``a * S + S^2``.
+
+        For dense causal Transformers, per-layer dense FLOPs scale as
+        ``2 * h * (4 * h + 3 * ffn) * S`` while causal attention scales as
+        ``2 * q_dim * S^2``, giving ``a = h * (4 * h + 3 * ffn) / q_dim``.
+        Hybrid linear-attention models (e.g. Qwen3.5/3.8 3:1 GDN + FullAttn)
+        have sparser full-attention layers, scaling ``a`` proportionally so
+        quadratic cost is not over-weighted relative to linear MLP/GDN layers.
+        """
+        tc = getattr(self, "transformer_config", None)
+        if tc is None:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        h = int(getattr(tc, "hidden_size", 0) or 0)
+        ffn = int(getattr(tc, "ffn_hidden_size", 0) or 0)
+        n_heads = int(getattr(tc, "num_attention_heads", 0) or 0)
+        kv_ch = int(getattr(tc, "kv_channels", 0) or 0)
+        q_dim = (n_heads * kv_ch) if (n_heads > 0 and kv_ch > 0) else h
+        if h <= 0 or q_dim <= 0:
+            return DEFAULT_FLOP_HIDDEN_COEFF
+        if ffn <= 0:
+            ffn = 4 * h
+        base_a = (h * (4 * h + 3 * ffn)) / q_dim
+        is_hybrid = bool(
+            getattr(tc, "linear_num_value_heads", None)
+            or getattr(tc, "linear_attention_freq", None)
+            or str(
+                getattr(getattr(self, "cfg", None), "actor", {})
+                .get("model", {})
+                .get("model_type", "")
+            )
+            == "qwen3_5"
+        )
+        if is_hybrid:
+            freq = int(getattr(tc, "linear_attention_freq", 4) or 4)
+            base_a *= max(freq, 1)
+        return max(int(base_a), 1)
+
+    def _dummy_row_len(self) -> int:
+        cp_size = parallel_state.get_context_parallel_world_size()
+        if cp_size <= 1:
+            return 1
+        return parallel_state.get_tensor_model_parallel_world_size() * cp_size * 2
 
     def _pad_ragged_rows(self, batch: DynamicActorBatch) -> DynamicActorBatch:
         """Align every column with the minibatch and microbatch schedule."""
@@ -1498,6 +1761,7 @@ class DynamicMegatronBatchMixin:
             self.num_train_steps * self.role_cfg.micro_batch_size,
             parallel_state.get_data_parallel_group(),
             self.torch_platform.current_device(),
+            min_row_len=self._dummy_row_len(),
         )
 
     def _get_num_microbatches(
@@ -1532,6 +1796,7 @@ class DynamicMegatronBatchMixin:
                 divisor,
                 parallel_state.get_data_parallel_group(),
                 self.torch_platform.current_device(),
+                min_row_len=self._dummy_row_len(),
             )
         if self.enable_dynamic_batch_size:
             alignment = parallel_state.get_tensor_model_parallel_world_size() * (
@@ -1539,12 +1804,17 @@ class DynamicMegatronBatchMixin:
                 if parallel_state.get_context_parallel_world_size() > 1
                 else 1
             )
+            mbs_token_limit = (
+                int(self.logprob_max_tokens_per_mbs)
+                if forward_only and getattr(self, "logprob_max_tokens_per_mbs", None)
+                else self.max_tokens_per_mbs
+            )
             batch_iter, total_seqlen, num_microbatches, self.dbs_indices = (
                 split_dynamic_batch_size(
                     batch=batch,
                     cp_world_size=parallel_state.get_context_parallel_world_size(),
                     vpp_world_size=parallel_state.get_virtual_pipeline_model_parallel_world_size(),
-                    max_tokens_per_mbs=self.max_tokens_per_mbs,
+                    max_tokens_per_mbs=mbs_token_limit,
                     microbatch_group_size_per_vp_stage=self.transformer_config.microbatch_group_size_per_vp_stage,
                     seq_len_effective=(
                         (
@@ -1555,6 +1825,8 @@ class DynamicMegatronBatchMixin:
                         // alignment
                         * alignment
                     ),
+                    balance_by_flops=True,
+                    flop_hidden_coeff=self._flop_hidden_coeff(),
                 )
             )
         else:
@@ -1578,16 +1850,17 @@ class DynamicMegatronBatchMixin:
                 else self.megatron_forward_backward_record
             )
             forward_backward_record.start()
-        forward_outputs = fwd_bwd_function(
-            forward_step_func=self.get_forward_step_func(),
-            data_iterator=self.make_data_iterator_list(batch_iter),
-            model=self.model,
-            num_microbatches=num_microbatches,
-            forward_only=forward_only,
-            seq_length=total_seqlen,
-            micro_batch_size=1,
-            collect_non_loss_data=forward_only,
-        )
+        with self.data_iterator_context(batch_iter) as data_iterator:
+            forward_outputs = fwd_bwd_function(
+                forward_step_func=self.get_forward_step_func(),
+                data_iterator=data_iterator,
+                model=self.model,
+                num_microbatches=num_microbatches,
+                forward_only=forward_only,
+                seq_length=total_seqlen,
+                micro_batch_size=1,
+                collect_non_loss_data=forward_only,
+            )
         if self.use_profiler:
             forward_backward_record.stop()
             self.profiler.stop(forward_only=forward_only)

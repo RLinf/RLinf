@@ -1,0 +1,27 @@
+# @package _global_
+# Legacy Channel path fallback on top of train_qwen3.8_27b_rpent_async_base.yaml.
+# Select via CLI override: rpent_infra=channel_legacy
+# Uses attention_backend=auto, NCCL_NVLS_ENABLE=0, and expandable_segments:False
+# (respecting caller env vars) so fallback works seamlessly on both cu12 and cu13.
+rollout:
+  env_vars:
+    PYTORCH_ALLOC_CONF: ${oc.env:PYTORCH_ALLOC_CONF,expandable_segments:False}
+    PYTORCH_CUDA_ALLOC_CONF: ${oc.env:PYTORCH_CUDA_ALLOC_CONF,expandable_segments:False}
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: ${oc.env:RLINF_PATH_ENV_MERGE_MODE,override}
+
+agentloop:
+  env_vars:
+    PYTORCH_ALLOC_CONF: ${oc.env:PYTORCH_ALLOC_CONF,expandable_segments:False}
+    PYTORCH_CUDA_ALLOC_CONF: ${oc.env:PYTORCH_CUDA_ALLOC_CONF,expandable_segments:False}
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: ${oc.env:RLINF_PATH_ENV_MERGE_MODE,override}
+
+actor:
+  model:
+    attention_backend: auto
+  env_vars:
+    PYTORCH_ALLOC_CONF: ${oc.env:PYTORCH_ALLOC_CONF,expandable_segments:False}
+    PYTORCH_CUDA_ALLOC_CONF: ${oc.env:PYTORCH_CUDA_ALLOC_CONF,expandable_segments:False}
+    NCCL_NVLS_ENABLE: "0"
+    RLINF_PATH_ENV_MERGE_MODE: ${oc.env:RLINF_PATH_ENV_MERGE_MODE,override}

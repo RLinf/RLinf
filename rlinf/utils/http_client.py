@@ -293,7 +293,15 @@ class InferenceHTTPClient:
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
         if image_data is not None:
-            body["image_data"] = image_data
+
+            def _encode_image(value):
+                if isinstance(value, bytes):
+                    return base64.b64encode(value).decode("ascii")
+                if isinstance(value, list):
+                    return [_encode_image(item) for item in value]
+                return value
+
+            body["image_data"] = _encode_image(image_data)
         return body
 
     def post(
@@ -374,6 +382,9 @@ class InferenceHTTPClient:
                         f" (after {retries + 1} attempt(s); prior error: {last_error})"
                     )
                 raise RuntimeError(f"POST {url} failed: {detail}")
+            if not resp.content:
+                # Some SGLang control endpoints return an empty 200 body.
+                return {}
             if msgpack:
                 if "msgpack" not in resp.headers.get("content-type", "").lower():
                     raise RuntimeError(

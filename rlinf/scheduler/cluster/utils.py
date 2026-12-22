@@ -584,7 +584,11 @@ def pack_dataclass_tensors(obj: Any) -> tuple[Any, list[torch.Tensor]]:
         if isinstance(value, dict):
             return {key: pack(item) for key, item in value.items()}
         if isinstance(value, list):
-            return [pack(item) for item in value]
+            # Token IDs and logprobs dominate rollout payloads; skip scalar recursion.
+            return [
+                item if type(item) is int or type(item) is float else pack(item)
+                for item in value
+            ]
         if isinstance(value, tuple):
             return tuple(pack(item) for item in value)
         return value
@@ -608,7 +612,10 @@ def unpack_dataclass_tensors(skeleton: Any, tensors: list[torch.Tensor]) -> Any:
         if isinstance(value, dict):
             return {key: unpack(item) for key, item in value.items()}
         if isinstance(value, list):
-            return [unpack(item) for item in value]
+            return [
+                item if type(item) is int or type(item) is float else unpack(item)
+                for item in value
+            ]
         if isinstance(value, tuple):
             return tuple(unpack(item) for item in value)
         return value
@@ -696,13 +703,30 @@ def resolve_colocation_node_rank(*specs: Any) -> Optional[int]:
         The node rank to place on, or None if no spec names a launched group.
     """
     from ..manager import WorkerAddress, WorkerManager
+    from ..worker import WorkerGroup
 
     for spec in specs:
         if spec is None:
             continue
-        # Groups are looked up by name whether they arrive as objects or strings:
-        # a group's own worker list holds ranks and actor handles, not placements.
-        for group_name in resolve_group_names(spec):
+        items = [spec] if isinstance(spec, (str, WorkerGroup)) else list(spec)
+        for item in items:
+            if isinstance(item, WorkerGroup):
+                # Prefer launch-time placement when available on the WorkerGroup:
+                # remote Ray actor __init__ registers with WorkerManager
+                # asynchronously, so querying WorkerManager immediately after
+                # launch() can race and miss the group's node rank.
+                get_node_rank = getattr(item, "get_node_rank", None)
+                if callable(get_node_rank):
+                    node_rank = get_node_rank(0)
+                    if node_rank is not None:
+                        return node_rank
+                group_name = item.worker_group_name
+            elif isinstance(item, str):
+                group_name = item
+            else:
+                raise TypeError(
+                    f"Expected a WorkerGroup or a group name, got {type(item)}."
+                )
             worker_info = WorkerManager.get_proxy().get_worker_info(
                 WorkerAddress(root_group_name=group_name, ranks=0)
             )

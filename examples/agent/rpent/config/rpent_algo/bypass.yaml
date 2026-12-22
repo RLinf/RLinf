@@ -1,0 +1,10 @@
+# @package _global_
+# Bypass baseline: skips logprob recomputation and uses SGLang rollout_logprobs directly
+# as pi_old with a single minibatch (n_minibatches=1). Switch via `rpent_algo=bypass`.
+algorithm:
+  recompute_logprobs: false
+  importance_sampling_fix: false
+  importance_sampling_clip: 2.0
+  importance_sampling_mask_low: null
+  importance_sampling_mask_high: null
+  n_minibatches: 1

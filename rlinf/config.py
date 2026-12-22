@@ -19,12 +19,14 @@ import math
 import os
 from dataclasses import asdict
 from enum import Enum
+from importlib.metadata import version
 from typing import TYPE_CHECKING, Callable, ClassVar, Optional
 
 import torch
 import torch.nn.functional as F
 from omegaconf import OmegaConf, open_dict
 from omegaconf.dictconfig import DictConfig
+from packaging.version import Version
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
@@ -99,6 +101,7 @@ SupportedModel.QWEN2_5_VL = SupportedModel.register("qwen2.5_vl", force=True)
 SupportedModel.QWEN3 = SupportedModel.register("qwen3", force=True)
 SupportedModel.QWEN3_5 = SupportedModel.register("qwen3_5", force=True)
 SupportedModel.QWEN3_VL = SupportedModel.register("qwen3_vl", force=True)
+SupportedModel.QWEN3_5 = SupportedModel.register("qwen3_5", force=True)
 SupportedModel.QWEN3_MOE = SupportedModel.register("qwen3_moe", force=True)
 SupportedModel.OPENVLA = SupportedModel.register("openvla", force=True)
 SupportedModel.OPENVLA_OFT = SupportedModel.register("openvla_oft", force=True)
@@ -325,6 +328,29 @@ def _inherit_rollout_model_path(
                 rollout_model.model_path = actor_model_path
 
 
+def align_multimodal_inputs_enabled(cfg: DictConfig | dict | None) -> bool:
+    """Read the opt-in flag for aligned multi-turn multimodal rollout/training."""
+    if cfg is None:
+        return False
+    key = "align_multimodal_inputs"
+    enabled = cfg.get(key, False)
+    if type(enabled) is not bool:
+        raise ValueError(f"rollout.sglang.{key} must be a boolean, got {enabled!r}.")
+    return enabled
+
+
+def rollout_aligns_multimodal_inputs(cfg: DictConfig | dict | None) -> bool:
+    """Whether the rollout config enables aligned multi-turn multimodal inputs."""
+    if cfg is None:
+        return False
+    rollout = cfg.get("rollout")
+    if rollout is None:
+        return False
+    if rollout.get("rollout_backend", "sglang") != "sglang":
+        return False
+    return align_multimodal_inputs_enabled(rollout.get("sglang"))
+
+
 def _validate_megatron_mtp_cfg(cfg: DictConfig) -> None:
     if cfg.model.get("model_type") != SupportedModel.QWEN3_5.value:
         return
@@ -369,6 +395,10 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
             f"backend_type=server; the server backend is only implemented for "
             f"the default serving worker (leave serving_mode unset)."
         )
+        if cfg.get("env", None) is not None:
+            from rlinf.workers.rollout.sglang_server_args import validate_env
+
+            validate_env(cfg.get("env", None), backend_type=backend_type)
         return cfg
 
     def validate_vllm_cfg(cfg):
@@ -433,22 +463,22 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "Qwen3.5 does not support an external draft checkpoint; "
                     f"expected {cfg.model.model_path!r}, got {draft_path!r}."
                 )
-                if not load_mtp:
-                    assert algorithm is None and draft_path is None, (
-                        "Qwen3.5 speculative decoding requires load_mtp=True; "
-                        f"got algorithm={algorithm!r}, draft={draft_path!r}."
-                    )
-                if load_mtp:
-                    assert algorithm is None or algorithm.upper() in (
+                spec_enabled = (
+                    algorithm is not None and str(algorithm).upper() != "NONE"
+                )
+                if load_mtp or spec_enabled:
+                    assert algorithm is None or str(algorithm).upper() in (
                         "NEXTN",
                         "EAGLE",
                     ), (
-                        "actor.model.load_mtp=True requires NEXTN or its EAGLE "
+                        "Qwen3.5 speculative decoding requires NEXTN or its EAGLE "
                         f"alias, got speculative_algorithm={algorithm!r}."
                     )
-                    mamba_strategy = cfg.sglang.get("mamba_scheduler_strategy")
-                    if mamba_strategy is None:
-                        mamba_strategy = "no_buffer"
+                    mamba_strategy = (
+                        cfg.sglang.get("mamba_scheduler_strategy")
+                        or cfg.sglang.get("mamba_radix_cache_strategy")
+                        or "no_buffer"
+                    )
                     defaults = {
                         "speculative_algorithm": "NEXTN",
                         "speculative_draft_model_path": cfg.model.model_path,
@@ -460,6 +490,17 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     for name, value in defaults.items():
                         if cfg.sglang.get(name) is None:
                             cfg.sglang[name] = value
+                    if (
+                        not load_mtp
+                        and mamba_strategy == "no_buffer"
+                        and not cfg.sglang.get("disable_radix_cache", False)
+                    ):
+                        raise ValueError(
+                            "Inference-only MTP (actor.model.load_mtp=False) with prefix "
+                            "caching enabled requires mamba_scheduler_strategy='extra_buffer' "
+                            "(or mamba_radix_cache_strategy='extra_buffer') to avoid severe "
+                            "throughput degradation on hybrid Mamba/GDN models."
+                        )
 
         else:
             if qwen_megatron and load_mtp:
@@ -550,6 +591,7 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         or "Qwen3VLForConditionalGeneration" in hf_config.architectures
         or "Qwen3VLMoeForConditionalGeneration" in hf_config.architectures
         or "Qwen3_5ForConditionalGeneration" in hf_config.architectures
+        or "Qwen3_5ForCausalLM" in hf_config.architectures
     ):
         qk_layernorm = True
     else:
@@ -591,6 +633,18 @@ def validate_model_cfg_by_hf_config(cfg, hf_model_path, hf_config=None):
         )
         if cfg.model.head_dim is not None:
             cfg.model.kv_channels = cfg.model.head_dim
+        if model_type == "qwen3_5":
+            cfg.model.attention_output_gate = getattr(
+                hf_config, "attn_output_gate", True
+            )
+            for key in (
+                "linear_conv_kernel_dim",
+                "linear_key_head_dim",
+                "linear_value_head_dim",
+                "linear_num_key_heads",
+                "linear_num_value_heads",
+            ):
+                cfg.model[key] = getattr(hf_config, key)
 
         # MoE model
         cfg.model.num_moe_experts = getattr(hf_config, "num_experts", None)
@@ -1898,6 +1952,24 @@ def validate_embodied_cfg(cfg):
                     "algorithm.importance_sampling_fix=True, "
                     f"got {importance_sampling_clip!r}."
                 )
+                mask_low = algorithm_cfg.get("importance_sampling_mask_low", None)
+                mask_high = algorithm_cfg.get("importance_sampling_mask_high", None)
+                if mask_low is not None:
+                    assert mask_low > 0, (
+                        "Expected a positive algorithm.importance_sampling_mask_low, "
+                        f"got {mask_low!r}."
+                    )
+                if mask_high is not None:
+                    assert mask_high > 0, (
+                        "Expected a positive algorithm.importance_sampling_mask_high, "
+                        f"got {mask_high!r}."
+                    )
+                if mask_low is not None and mask_high is not None:
+                    assert mask_low < mask_high, (
+                        "Expected algorithm.importance_sampling_mask_low < "
+                        "algorithm.importance_sampling_mask_high, "
+                        f"got {mask_low!r} and {mask_high!r}."
+                    )
                 assert algorithm_cfg.get("recompute_logprobs", False), (
                     "Expected algorithm.recompute_logprobs=True with "
                     "algorithm.importance_sampling_fix=True, got "
@@ -2459,10 +2531,361 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        if cfg.algorithm.get("importance_sampling_fix", False):
+            mask_low = cfg.algorithm.get("importance_sampling_mask_low", None)
+            mask_high = cfg.algorithm.get("importance_sampling_mask_high", None)
+            if mask_low is not None:
+                assert mask_low > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_low, "
+                    f"got {mask_low!r}."
+                )
+            if mask_high is not None:
+                assert mask_high > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_high, "
+                    f"got {mask_high!r}."
+                )
+            if mask_low is not None and mask_high is not None:
+                assert mask_low < mask_high, (
+                    "Expected algorithm.importance_sampling_mask_low < "
+                    "algorithm.importance_sampling_mask_high, "
+                    f"got {mask_low!r} and {mask_high!r}."
+                )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
         )
+    return cfg
+
+
+def _uses_rpent_episode_budgets(cfg: DictConfig) -> bool:
+    pools = OmegaConf.select(cfg, "env.rpent")
+    limits = cfg.get("rollout_buffer") or {}
+    return bool(
+        pools
+        and OmegaConf.select(cfg, "runner.async_mode", default=False)
+        and limits.get("max_inflight_groups") is None
+        and not limits.get("max_inflight_per_task")
+        and all(pool.get("sampling_episodes") is not None for pool in pools.values())
+    )
+
+
+def _validate_async_agent_cfg(
+    cfg: DictConfig,
+    component_placement: ModelParallelComponentPlacement,
+    *,
+    label: str = "Async agent",
+) -> None:
+    """Validate collocated or disaggregated async agentic RL requirements."""
+    if not (component_placement.is_disaggregated or component_placement.is_collocated):
+        raise ValueError(
+            f"{label} training requires collocated or disaggregated placement, found "
+            f"{component_placement.placement_mode.name}."
+        )
+    if cfg.actor.training_backend != "megatron":
+        raise ValueError(f"{label} training currently requires a Megatron actor.")
+    if (
+        cfg.algorithm.recompute_logprobs
+        and OmegaConf.select(cfg, "session_server.enable", default=False)
+        and not component_placement.is_collocated
+    ):
+        raise ValueError(
+            f"{label} disaggregated training with session_server.enable=True requires "
+            "recompute_logprobs=False."
+        )
+    if component_placement.is_collocated:
+        for role in (
+            ("actor", "critic")
+            if cfg.get("critic", None) is not None
+            and cfg.critic.get("use_critic_model", False)
+            else ("actor",)
+        ):
+            if not all(
+                cfg[role].get(key, False)
+                for key in ("offload_weight", "offload_grad", "offload_optimizer")
+            ):
+                raise ValueError(
+                    f"Shared async training requires {role} weight, gradient and optimizer offload."
+                )
+    # Deliberately no setdefault for backend_type: this runs after
+    # validate_sglang_cfg, and filling a default here would bypass its
+    # mutual-exclusion check between serving_mode and the server backend.
+    rollout_backend = cfg.rollout.get("rollout_backend", None)
+    backend_type = OmegaConf.select(
+        cfg, "rollout.sglang.backend_type", default="engine"
+    )
+    if rollout_backend != "sglang" or backend_type != "server":
+        raise ValueError(
+            f"{label} training requires "
+            "rollout.rollout_backend: sglang with "
+            "rollout.sglang.backend_type: server: the weight sync "
+            "pauses and resumes generation through the SGLang server "
+            f"HTTP interface. Found rollout.rollout_backend="
+            f"{rollout_backend!r} and rollout.sglang.backend_type="
+            f"{backend_type!r}."
+        )
+    if component_placement.is_collocated:
+        sglang_version = version("sglang")
+        if Version(sglang_version) < Version("0.5.12"):
+            raise ValueError(
+                "Collocated async training requires SGLang >= 0.5.12 for "
+                f"request retraction and memory release; found {sglang_version}."
+            )
+    if cfg.algorithm.get("staleness_threshold", None) is not None:
+        raise ValueError(
+            f"algorithm.staleness_threshold is the embodied async "
+            f"runner's admission setting and is not used by async agent "
+            f"training (found {cfg.algorithm.staleness_threshold}). "
+            "Configure rollout_buffer capacity separately from agentloop."
+            "max_actor_accept_staleness. Remove the field."
+        )
+    task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
+    if task_name is None:
+        raise ValueError(
+            "agentloop.task_name is required in async training: it keys "
+            "the rollout buffer's per-task state and is stamped on "
+            "every rollout request. Set it to the agent task's name "
+            "(e.g. 'searchr1' or 'rpent')."
+        )
+    max_actor_accept_staleness = OmegaConf.select(
+        cfg, "agentloop.max_actor_accept_staleness", default=None
+    )
+    if max_actor_accept_staleness is not None and (max_actor_accept_staleness < 0):
+        raise ValueError(
+            f"agentloop.max_actor_accept_staleness must be >= 0, found "
+            f"{max_actor_accept_staleness}: a negative value would drop "
+            "every group as stale."
+        )
+    # Defaults are set here once; the async runner and the rollout
+    # buffer read the fields without further fallbacks.
+    with open_dict(cfg):
+        if cfg.rollout.get("pause_mode", None) is None:
+            cfg.rollout.pause_mode = "retract"
+        rollout_batch_size = cfg.data.get("rollout_batch_size", None)
+        max_running_requests = cfg.rollout.get("max_running_requests", None)
+        if cfg.get("rollout_buffer", None) is None:
+            cfg.rollout_buffer = {}
+        if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
+            if rollout_batch_size is not None:
+                cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
+        if _uses_rpent_episode_budgets(cfg):
+            # Do not turn the engine request count back into a group limit.
+            cfg.rollout_buffer.max_inflight_groups = None
+        elif cfg.rollout_buffer.get("max_inflight_groups") is None:
+            if rollout_batch_size is not None and max_running_requests is not None:
+                group_size = cfg.algorithm.group_size
+                num_instances = component_placement.rollout_num_model_instances
+                cfg.rollout_buffer.max_inflight_groups = math.ceil(
+                    max_running_requests * num_instances * 1.2 / group_size
+                )
+            else:
+                raise ValueError(
+                    "rollout_buffer.max_inflight_groups is not set and cannot "
+                    "be derived. Set rollout.max_running_requests or "
+                    "rollout_buffer.max_inflight_groups."
+                )
+        if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
+            if rollout_batch_size is not None:
+                cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
+    group_cap = cfg.rollout_buffer.max_inflight_groups
+    if group_cap is not None and group_cap < 1:
+        raise ValueError(
+            f"rollout_buffer.max_inflight_groups must be >= 1, found "
+            f"{cfg.rollout_buffer.max_inflight_groups}."
+        )
+    group_size = int(cfg.algorithm.get("group_size", 1))
+    max_inflight_episodes = cfg.rollout_buffer.get("max_inflight_episodes", None)
+    if max_inflight_episodes is not None:
+        if isinstance(max_inflight_episodes, bool) or not isinstance(
+            max_inflight_episodes, int
+        ):
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes must be an int or null, "
+                f"found {max_inflight_episodes!r}."
+            )
+        if max_inflight_episodes < group_size:
+            raise ValueError(
+                f"rollout_buffer.max_inflight_episodes ({max_inflight_episodes}) "
+                f"must be >= algorithm.group_size ({group_size})."
+            )
+    raw_ep_per_task = cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+    if raw_ep_per_task is not None:
+        if not isinstance(raw_ep_per_task, (dict, DictConfig)):
+            raise ValueError(
+                "rollout_buffer.max_inflight_episodes_per_task must be a mapping "
+                f"of task -> int, found {type(raw_ep_per_task).__name__}."
+            )
+        for task_k, ep_cap in raw_ep_per_task.items():
+            if isinstance(ep_cap, bool) or not isinstance(ep_cap, int):
+                raise ValueError(
+                    f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}] "
+                    f"must be an int, found {ep_cap!r}."
+                )
+            if ep_cap < group_size:
+                raise ValueError(
+                    f"rollout_buffer.max_inflight_episodes_per_task[{task_k!r}]="
+                    f"{ep_cap} must be >= algorithm.group_size ({group_size})."
+                )
+    rollout_batch_size = cfg.data.get("rollout_batch_size", None)
+    if rollout_batch_size is not None and (
+        cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
+    ):
+        raise ValueError(
+            f"rollout_buffer.max_buffered_groups "
+            f"({cfg.rollout_buffer.max_buffered_groups}) must be >= "
+            f"data.rollout_batch_size ({rollout_batch_size}): a smaller "
+            "buffer can never hold a full training batch."
+        )
+    if cfg.rollout_buffer.max_dropped_groups_per_step < 1:
+        raise ValueError(
+            f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
+            f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
+        )
+    raw_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", None)
+    if raw_ready_factor is not None:
+        if (
+            isinstance(raw_ready_factor, bool)
+            or not isinstance(raw_ready_factor, (int, float))
+            or not math.isfinite(float(raw_ready_factor))
+            or float(raw_ready_factor) < 1.0
+        ):
+            raise ValueError(
+                "rollout_buffer.max_ready_buffer_factor must be a finite number >= 1.0, "
+                f"found {raw_ready_factor!r}."
+            )
+    if (
+        max_actor_accept_staleness is not None
+        and rollout_batch_size is not None
+        and max_actor_accept_staleness
+        < math.ceil(cfg.rollout_buffer.max_buffered_groups / rollout_batch_size)
+    ):
+        logging.warning(
+            f"agentloop.max_actor_accept_staleness "
+            f"({max_actor_accept_staleness}) is below the buffer's "
+            f"depth in steps (rollout_buffer.max_buffered_groups "
+            f"{cfg.rollout_buffer.max_buffered_groups} / "
+            f"data.rollout_batch_size {rollout_batch_size}). When "
+            "training is the bottleneck, the oldest buffered groups "
+            "have waited about that many steps and will be dropped "
+            "as stale, wasting the generate compute behind them; the "
+            "actor only waits for new groups when so many are dropped "
+            "that the buffer cannot fill a batch. Raise "
+            "max_actor_accept_staleness or lower max_buffered_groups."
+        )
+    down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
+    if down_sampling_cfg.get("do_down_sampling", False):
+        down_sampling_config = down_sampling_cfg.get("down_sampling_config", None) or {}
+        if not down_sampling_config.get("reject_equal_reward", False):
+            raise ValueError(
+                "Async runs support only reject_equal_reward under "
+                "algorithm.down_sampling.down_sampling_config: group "
+                "filtering runs in the RolloutBufferWorker and "
+                "within-group down sampling is not implemented there."
+            )
+        unsupported = {
+            key: value
+            for key, value in down_sampling_config.items()
+            if key != "reject_equal_reward" and value
+        }
+        if unsupported:
+            raise ValueError(
+                f"Async runs support only reject_equal_reward under "
+                f"algorithm.down_sampling.down_sampling_config; found "
+                f"enabled options {sorted(unsupported.keys())}. Group "
+                "filtering runs in the RolloutBufferWorker and "
+                "within-group down sampling is not implemented there."
+            )
+        if cfg.runner.get("max_steps", -1) < 0:
+            raise ValueError(
+                "algorithm.down_sampling.down_sampling_config."
+                "reject_equal_reward requires an explicit "
+                "runner.max_steps: dropped groups consume prompts "
+                "faster than steps, so the epoch-derived step count "
+                "is wrong."
+            )
+    if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
+        raise ValueError(
+            f"rollout.pause_mode must be one of in_place/retract/drain, "
+            f"found {cfg.rollout.pause_mode!r}."
+        )
+    if component_placement.is_collocated and cfg.rollout.pause_mode != "retract":
+        raise ValueError(
+            "Shared async training requires rollout.pause_mode=retract to release GPU memory without finishing all trajectories."
+        )
+    if cfg.data.get("rollout_batch_size", None) is not None:
+        actor_dp_size = component_placement.actor_dp_size
+        allow_uneven_dp = (
+            cfg.actor.get("enable_dp_load_balance", False)
+            and OmegaConf.select(
+                cfg, "agentloop.is_dynamic_rollout_batch", default=False
+            )
+            and cfg.data.rollout_batch_size >= actor_dp_size
+        )
+        if not allow_uneven_dp and cfg.data.rollout_batch_size % actor_dp_size != 0:
+            raise ValueError(
+                f"data.rollout_batch_size ({cfg.data.rollout_batch_size}) "
+                f"must be divisible by the actor data-parallel size "
+                f"({actor_dp_size}) unless actor.enable_dp_load_balance and "
+                "agentloop.is_dynamic_rollout_batch are enabled with "
+                "rollout_batch_size >= actor_dp_size."
+            )
+    if cfg.rollout.pause_mode == "in_place":
+        logging.warning(
+            "rollout.pause_mode=in_place keeps the prefix cache across "
+            "weight syncs, so later requests reuse prefix KV computed "
+            "with older weights; this staleness is not reflected in "
+            "version_start/version_end. retract is recommended for "
+            "training."
+        )
+
+
+def validate_rpent_async_cfg(cfg: DictConfig) -> DictConfig:
+    """Validate RPent and async agentic RL requirements for non-SearchR1 tasks."""
+    is_rpent = bool(
+        OmegaConf.select(cfg, "env.rpent", default=None)
+        or OmegaConf.select(cfg, "tools.rpent", default=None)
+    )
+    if is_rpent:
+        loss_scales = list(
+            OmegaConf.select(cfg, "algorithm.loss_scales", default=[]) or []
+        )
+        if "turn_level" in loss_scales and OmegaConf.select(
+            cfg, "algorithm.use_valid_token_scale", default=False
+        ):
+            raise ValueError(
+                "RPent configs cannot combine algorithm.loss_scales=['turn_level'] with "
+                "algorithm.use_valid_token_scale=True (causes double normalization under "
+                "compaction chains). Use Trajectory-Mean GRPO: "
+                "loss_scales=['group_level', 'agent_level', 'turn_level'] with "
+                "use_valid_token_scale=False."
+            )
+        max_turns_per_env = OmegaConf.select(
+            cfg, "agentloop.max_turns_per_env", default=None
+        )
+        if max_turns_per_env is not None:
+            if not isinstance(max_turns_per_env, (dict, DictConfig)):
+                raise ValueError(
+                    "agentloop.max_turns_per_env must be a mapping of env_name -> "
+                    f"positive int, got {type(max_turns_per_env).__name__}."
+                )
+            for env_name, env_turns in max_turns_per_env.items():
+                if (
+                    not isinstance(env_turns, int)
+                    or isinstance(env_turns, bool)
+                    or env_turns <= 0
+                ):
+                    raise ValueError(
+                        f"agentloop.max_turns_per_env[{env_name!r}] must be a "
+                        f"positive int, got {env_turns!r}."
+                    )
+    if not cfg.runner.get("async_mode", False):
+        return cfg
+    if cfg.runner.get("synchronous", True):
+        raise ValueError("runner.async_mode=True requires runner.synchronous=False.")
+    reward_cfg = cfg.get("reward", None)
+    if reward_cfg is not None and reward_cfg.get("reward_type", None) == "searchr1":
+        return cfg
+    component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    _validate_async_agent_cfg(cfg, component_placement, label="RPent async")
     return cfg
 
 
@@ -2601,193 +3024,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 "placement unless actor.training_backend is megatron."
             )
     if cfg.runner.get("async_mode", False):
-        if not component_placement.is_disaggregated:
-            raise ValueError(
-                "SearchR1 async training requires the actor and the rollout "
-                "to be deployed on separate GPUs (disaggregated placement); "
-                "the current placement mode is "
-                f"{component_placement.placement_mode.name}."
-            )
-        # Deliberately no setdefault for backend_type: this runs after
-        # validate_sglang_cfg, and filling a default here would bypass its
-        # mutual-exclusion check between serving_mode and the server backend.
-        rollout_backend = cfg.rollout.get("rollout_backend", None)
-        backend_type = OmegaConf.select(
-            cfg, "rollout.sglang.backend_type", default="engine"
-        )
-        if rollout_backend != "sglang" or backend_type != "server":
-            raise ValueError(
-                "SearchR1 async training requires "
-                "rollout.rollout_backend: sglang with "
-                "rollout.sglang.backend_type: server: the weight sync "
-                "pauses and resumes generation through the SGLang server "
-                f"HTTP interface. Found rollout.rollout_backend="
-                f"{rollout_backend!r} and rollout.sglang.backend_type="
-                f"{backend_type!r}."
-            )
-        if cfg.algorithm.get("staleness_threshold", None) is not None:
-            raise ValueError(
-                f"algorithm.staleness_threshold is the embodied async "
-                f"runner's admission setting and is not used by async agent "
-                f"training (found {cfg.algorithm.staleness_threshold}). "
-                "Admission is controlled by rollout_buffer."
-                "max_inflight_groups and rollout_buffer.max_buffered_groups; "
-                "how stale training data may be is bounded by "
-                "rollout_buffer.max_buffered_groups and agentloop."
-                "max_actor_accept_staleness. Remove the field."
-            )
-        task_name = OmegaConf.select(cfg, "agentloop.task_name", default=None)
-        if task_name is None:
-            raise ValueError(
-                "agentloop.task_name is required in async training: it keys "
-                "the rollout buffer's per-task state and is stamped on "
-                "every rollout request. Set it to the agent task's name "
-                "(e.g. 'searchr1')."
-            )
-        max_actor_accept_staleness = OmegaConf.select(
-            cfg, "agentloop.max_actor_accept_staleness", default=None
-        )
-        if max_actor_accept_staleness is not None and (max_actor_accept_staleness < 0):
-            raise ValueError(
-                f"agentloop.max_actor_accept_staleness must be >= 0, found "
-                f"{max_actor_accept_staleness}: a negative value would drop "
-                "every group as stale."
-            )
-        # Defaults are set here once; the async runner and the rollout
-        # buffer read the fields without further fallbacks.
-        with open_dict(cfg):
-            if cfg.rollout.get("pause_mode", None) is None:
-                cfg.rollout.pause_mode = "retract"
-            rollout_batch_size = cfg.data.get("rollout_batch_size", None)
-            max_running_requests = cfg.rollout.get("max_running_requests", None)
-            if cfg.get("rollout_buffer", None) is None:
-                cfg.rollout_buffer = {}
-            if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
-                if rollout_batch_size is not None:
-                    cfg.rollout_buffer.max_dropped_groups_per_step = (
-                        10 * rollout_batch_size
-                    )
-            if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-                if rollout_batch_size is not None and max_running_requests is not None:
-                    group_size = cfg.algorithm.group_size
-                    num_instances = component_placement.rollout_num_model_instances
-                    # In-flight groups' trajectories run at about 1.2x the
-                    # engine capacity: the margin covers in-flight groups
-                    # whose trajectories are waiting on tools or on the
-                    # group's slowest member.
-                    cfg.rollout_buffer.max_inflight_groups = math.ceil(
-                        max_running_requests * num_instances * 1.2 / group_size
-                    )
-            if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
-                if rollout_batch_size is not None:
-                    cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
-        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-            raise ValueError(
-                "rollout_buffer.max_inflight_groups is not set and cannot "
-                "be derived: async training derives it from "
-                "rollout.max_running_requests. Set rollout."
-                "max_running_requests or rollout_buffer.max_inflight_groups."
-            )
-        if cfg.rollout_buffer.max_inflight_groups < 1:
-            raise ValueError(
-                f"rollout_buffer.max_inflight_groups must be >= 1, found "
-                f"{cfg.rollout_buffer.max_inflight_groups}."
-            )
-        rollout_batch_size = cfg.data.get("rollout_batch_size", None)
-        if rollout_batch_size is not None and (
-            cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
-        ):
-            raise ValueError(
-                f"rollout_buffer.max_buffered_groups "
-                f"({cfg.rollout_buffer.max_buffered_groups}) must be >= "
-                f"data.rollout_batch_size ({rollout_batch_size}): a smaller "
-                "buffer can never hold a full training batch."
-            )
-        if cfg.rollout_buffer.max_dropped_groups_per_step < 1:
-            raise ValueError(
-                f"rollout_buffer.max_dropped_groups_per_step must be >= 1, "
-                f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
-            )
-        if (
-            max_actor_accept_staleness is not None
-            and rollout_batch_size is not None
-            and max_actor_accept_staleness
-            < math.ceil(cfg.rollout_buffer.max_buffered_groups / rollout_batch_size)
-        ):
-            # When the actor is the bottleneck, the oldest buffered group
-            # has waited about max_buffered_groups / rollout_batch_size
-            # steps; a stricter staleness cap would systematically drop it
-            # and waste the generate compute behind it.
-            logging.warning(
-                f"agentloop.max_actor_accept_staleness "
-                f"({max_actor_accept_staleness}) is below the buffer's "
-                f"depth in steps (rollout_buffer.max_buffered_groups "
-                f"{cfg.rollout_buffer.max_buffered_groups} / "
-                f"data.rollout_batch_size {rollout_batch_size}). When "
-                "training is the bottleneck, the oldest buffered groups "
-                "have waited about that many steps and will be dropped "
-                "as stale, wasting the generate compute behind them; the "
-                "actor only waits for new groups when so many are dropped "
-                "that the buffer cannot fill a batch. Raise "
-                "max_actor_accept_staleness or lower max_buffered_groups."
-            )
-        down_sampling_cfg = cfg.algorithm.get("down_sampling", None) or {}
-        if down_sampling_cfg.get("do_down_sampling", False):
-            down_sampling_config = (
-                down_sampling_cfg.get("down_sampling_config", None) or {}
-            )
-            if not down_sampling_config.get("reject_equal_reward", False):
-                raise ValueError(
-                    "Async runs support only reject_equal_reward under "
-                    "algorithm.down_sampling.down_sampling_config: group "
-                    "filtering runs in the RolloutBufferWorker and "
-                    "within-group down sampling is not implemented there."
-                )
-            unsupported = {
-                key: value
-                for key, value in down_sampling_config.items()
-                if key != "reject_equal_reward" and value
-            }
-            if unsupported:
-                raise ValueError(
-                    f"Async runs support only reject_equal_reward under "
-                    f"algorithm.down_sampling.down_sampling_config; found "
-                    f"enabled options {sorted(unsupported.keys())}. Group "
-                    "filtering runs in the RolloutBufferWorker and "
-                    "within-group down sampling is not implemented there."
-                )
-            if cfg.runner.get("max_steps", -1) < 0:
-                raise ValueError(
-                    "algorithm.down_sampling.down_sampling_config."
-                    "reject_equal_reward requires an explicit "
-                    "runner.max_steps: dropped groups consume prompts "
-                    "faster than steps, so the epoch-derived step count "
-                    "is wrong."
-                )
-        if cfg.rollout.pause_mode not in ("in_place", "retract", "drain"):
-            raise ValueError(
-                f"rollout.pause_mode must be one of in_place/retract/drain, "
-                f"found {cfg.rollout.pause_mode!r}."
-            )
-        if cfg.data.get("rollout_batch_size", None) is not None:
-            actor_dp_size = component_placement.actor_dp_size
-            if cfg.data.rollout_batch_size % actor_dp_size != 0:
-                raise ValueError(
-                    f"data.rollout_batch_size ({cfg.data.rollout_batch_size}) "
-                    f"must be divisible by the actor data-parallel size "
-                    f"({actor_dp_size}): each DP rank takes "
-                    f"rollout_batch_size // {actor_dp_size} groups per step, "
-                    "and a remainder would leave groups behind in "
-                    "rollout_channel to be picked up by the next step."
-                )
-        if cfg.rollout.pause_mode == "in_place":
-            logging.warning(
-                "rollout.pause_mode=in_place keeps the prefix cache across "
-                "weight syncs, so later requests reuse prefix KV computed "
-                "with older weights; this staleness is not reflected in "
-                "version_start/version_end. retract is recommended for "
-                "training."
-            )
+        _validate_async_agent_cfg(cfg, component_placement, label="SearchR1 async")
     return cfg
 
 
@@ -2837,6 +3074,41 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             if task_settings.get("generate_timeout_s", None) is None:
                 task_settings.generate_timeout_s = session_cfg.generate_timeout_s
         session_cfg.verify_assembly = bool(session_cfg.get("verify_assembly", False))
+        session_cfg.fold_continuous_turns = bool(
+            session_cfg.get("fold_continuous_turns", False)
+        )
+        session_cfg.routing_granularity = str(
+            session_cfg.get("routing_granularity", "group")
+        )
+        session_cfg.minimum_output_tokens = int(
+            session_cfg.get("minimum_output_tokens", 0)
+        )
+        active_ep_slots_configured = (
+            _uses_rpent_episode_budgets(cfg)
+            or OmegaConf.select(cfg, "rollout_buffer.max_inflight_episodes") is not None
+            or bool(
+                OmegaConf.select(
+                    cfg, "rollout_buffer.max_inflight_episodes_per_task", default=None
+                )
+            )
+        )
+        default_early_close = bool(
+            session_cfg.enable
+            and active_ep_slots_configured
+            and not session_cfg.verify_assembly
+        )
+        if session_cfg.get("early_close_trajectories", None) is None:
+            session_cfg.early_close_trajectories = default_early_close
+        else:
+            session_cfg.early_close_trajectories = bool(
+                session_cfg.early_close_trajectories
+            )
+        if session_cfg.get("notify_trajectory_finished", None) is None:
+            session_cfg.notify_trajectory_finished = default_early_close
+        else:
+            session_cfg.notify_trajectory_finished = bool(
+                session_cfg.notify_trajectory_finished
+            )
         # Checked before the conversion: dict() of anything else raises a
         # TypeError naming the call, not the config key.
         chat_template_kwargs = session_cfg.get("chat_template_kwargs", None)
@@ -2852,13 +3124,28 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         return cfg
 
     reward_cfg = cfg.get("reward", None)
-    reward_type = (
-        reward_cfg.get("reward_type", None) if reward_cfg is not None else None
-    )
-    if reward_type != "searchr1":
+    if reward_cfg is not None and reward_cfg.get("use_reward_model", False):
         raise ValueError(
-            f"session_server.enable requires reward.reward_type 'searchr1', "
-            f"found {reward_type!r}."
+            "session_server.enable does not support reward.use_reward_model=True."
+        )
+    if cfg.session_server.routing_granularity not in (
+        "group",
+        "half_group",
+        "trajectory",
+    ):
+        raise ValueError(
+            "session_server.routing_granularity must be 'group', 'half_group', or "
+            f"'trajectory', found {cfg.session_server.routing_granularity!r}."
+        )
+    if cfg.session_server.minimum_output_tokens < 0:
+        raise ValueError(
+            "session_server.minimum_output_tokens must be >= 0, found "
+            f"{cfg.session_server.minimum_output_tokens}."
+        )
+    if cfg.session_server.verify_assembly and cfg.session_server.fold_continuous_turns:
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.fold_continuous_turns=True."
         )
     if not cfg.runner.get("async_mode", False):
         raise ValueError(
@@ -2991,6 +3278,15 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             "reuse an idle connection the engine's uvicorn has already "
             "closed (an ECONNRESET race)."
         )
+    sglang_cfg = OmegaConf.select(cfg, "rollout.sglang", default=None)
+    if sglang_cfg is not None:
+        from rlinf.workers.rollout.sglang_server_args import validate_env
+
+        validate_env(
+            sglang_cfg.get("env", None),
+            backend_type=sglang_cfg.get("backend_type", "engine"),
+            session_server_enabled=True,
+        )
     try:
         import sglang_router  # noqa: F401
     except ImportError:
@@ -3005,6 +3301,18 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             f"{cfg.session_server.payload_shards}."
         )
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
+    if getattr(component_placement, "is_collocated", False) and (
+        min(generate_timeouts) < 1800.0
+        or float(cfg.rollout.router.request_timeout_secs) < 1800.0
+    ):
+        raise ValueError(
+            "Collocated async training with session_server.enable=True requires "
+            "session_server.generate_timeout_s (and every per_task timeout) >= 1800 "
+            "and rollout.router.request_timeout_secs >= 1800 so in-flight HTTP "
+            "/generate requests survive pause/offload, actor training, and weight sync "
+            f"(found min(generate_timeouts)={min(generate_timeouts)}, "
+            f"request_timeout_secs={cfg.rollout.router.request_timeout_secs})."
+        )
     if component_placement.rollout_num_model_instances == 1:
         logging.warning(
             "session_server.enable with a single rollout instance: the "
@@ -3082,6 +3390,25 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        if cfg.algorithm.get("importance_sampling_fix", False):
+            mask_low = cfg.algorithm.get("importance_sampling_mask_low", None)
+            mask_high = cfg.algorithm.get("importance_sampling_mask_high", None)
+            if mask_low is not None:
+                assert mask_low > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_low, "
+                    f"got {mask_low!r}."
+                )
+            if mask_high is not None:
+                assert mask_high > 0, (
+                    "Expected a positive algorithm.importance_sampling_mask_high, "
+                    f"got {mask_high!r}."
+                )
+            if mask_low is not None and mask_high is not None:
+                assert mask_low < mask_high, (
+                    "Expected algorithm.importance_sampling_mask_low < "
+                    "algorithm.importance_sampling_mask_high, "
+                    f"got {mask_low!r} and {mask_high!r}."
+                )
 
         cfg.rollout = validate_rollout_cfg(
             cfg.rollout, cfg.algorithm, cfg.get("actor", None)
@@ -3269,6 +3596,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
 
     if cfg.runner.task_type == "reasoning":
         cfg = validate_searchr1_cfg(cfg)
+        cfg = validate_rpent_async_cfg(cfg)
 
     cfg = validate_session_server_cfg(cfg)
     return cfg
@@ -3472,6 +3800,11 @@ def build_transformer_config(cfg) -> "TransformerConfig":
                 model_parallel_config, field.name
             )
 
+    if isinstance(transformer_config_dict.get("attention_backend"), str):
+        from megatron.core.transformer.enums import AttnBackend
+
+        backend = transformer_config_dict["attention_backend"]
+        transformer_config_dict["attention_backend"] = AttnBackend[backend]
     transformer_config = TransformerConfig(**transformer_config_dict)
 
     # pass mcore customization configs directly to mcore
@@ -3542,3 +3875,29 @@ def _build_model_parallel_config(cfg: DictConfig) -> "ModelParallelConfig":
     model_parallel_config = ModelParallelConfig(**mp_config_dict)
 
     return model_parallel_config
+
+
+def release_image_replay_enabled(rollout: DictConfig | dict | None) -> bool:
+    """Whether SGLang uses the RLinf external Qwen-VL image-capture processor."""
+    return (
+        rollout is not None
+        and (rollout.get("env_vars") or {}).get("SGLANG_EXTERNAL_MM_PROCESSOR_PACKAGE")
+        == "rlinf.hybrid_engines.sglang.multimodal"
+    )
+
+
+def sampling_batch_size(cfg: DictConfig) -> int:
+    """Return the candidate batch size (oversampling >= rollout_batch_size in sync mode)."""
+    effective = cfg.data.rollout_batch_size
+    candidates = cfg.data.get("sampling_batch_size", effective)
+    async_mode = bool(OmegaConf.select(cfg, "runner.async_mode", default=False))
+    min_candidates = 1 if async_mode else effective
+    if type(candidates) is not int or candidates < min_candidates:
+        if async_mode:
+            raise ValueError(
+                f"data.sampling_batch_size must be an int >= 1 in async_mode, got {candidates!r}"
+            )
+        raise ValueError(
+            f"data.sampling_batch_size must be an int >= rollout_batch_size={effective}, got {candidates!r}"
+        )
+    return candidates

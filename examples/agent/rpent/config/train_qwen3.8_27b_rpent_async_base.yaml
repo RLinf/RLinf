@@ -1,0 +1,147 @@
+# Shared base config for Qwen3.8-27B RPent Collocated Async RL across all Stages & Scales.
+#
+# Algorithm mode is switchable with 1 CLI flag via the `rpent_algo` Hydra config group:
+#   - default (`rpent_algo=tis`):    3-Policy TIS + IcePop [0.2, 5.0] + n_minibatches=2
+#   - baseline (`rpent_algo=bypass`): Bypass (no recompute, rollout_logprobs, n_minibatches=1)
+defaults:
+  - train_qwen3.5_4b_rpent_grpo
+  - rpent_algo: tis
+  - _self_
+
+runner:
+  synchronous: false
+  async_mode: true
+  max_epochs: 100
+  save_interval: 10
+  seq_length: 65536
+  max_tokens_per_mbs: 32768
+
+algorithm:
+  group_size: 8
+  shuffle_rollout: true
+  grpo_normalize_std: false    # Dr.GRPO: A_i = R_i - mean(R_group), no std division
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false
+  down_sampling:
+    do_down_sampling: true
+    down_sampling_config:
+      reject_equal_reward: true
+  sampling_params:
+    max_new_tokens: 8192
+
+data:
+  rollout_batch_size: 128
+
+rollout_buffer:
+  max_dropped_groups_per_step: 256        # infra/runtime error circuit breaker only
+  max_equal_reward_drops_per_step: 512    # surplus throttle without hard crash
+  difficulty_sampler:
+    enabled: false
+    ema_alpha: 0.3
+    frontier_low: 0.10
+    frontier_high: 0.85
+    frontier_weight: 1.0
+    stretch_weight: 0.45
+    mastered_weight: 0.15
+    cold_zero_weight: 0.10
+    cold_zero_threshold: 3
+    max_cooldown_steps: 16
+
+agentloop:
+  task_name: rpent
+  max_actor_accept_staleness: 4
+  max_scored_tokens: 32768
+  max_turns: 40
+  max_turns_per_env:
+    robouniverse: 50
+    robodojo: 60
+    robopaint: 80
+  max_output_retries: 1
+  protocol_penalty: null
+  interrupt_turn_on_timeout: false        # never cancel in-flight SGLang generation during collocated Megatron pauses
+  mask_truncated_turn: false              # keep truncated turns in loss for -0.1 penalty
+  process_reward_envs:
+    - robodojo
+    - robolab
+  process_reward_cap: 0.5
+  length_penalty_soft_tokens: 3072
+  length_penalty_max_tokens: 8192
+  length_penalty_coef: 0.15
+  truncation_penalty: -0.1
+  history_compaction:
+    keep_messages: 6
+    keep_recent_images: 2
+    keep_recent_thinking: 2
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    NO_PROXY: ${oc.env:NO_PROXY,'127.0.0.1,localhost'}
+
+tools:
+  rpent:
+    store_images_on_disk: true  # persist BF16 pixel_refs on shared FS (cleaned per step) to avoid ChannelWorker Gloo/pickle bottleneck
+    sleep_sim_pools_during_training: false
+    max_actions_per_call: 4
+    max_parallel_read_calls: 1
+    image_size: null  # null => unified per-env defaults (512x512 / 512x384 / 640x360)
+
+rollout:
+  gpu_memory_utilization: 0.85
+  pause_mode: retract
+  enforce_eager: false
+  validate_weight_first_sync: true
+  model:
+    model_path: ${oc.env:RPENT_MODEL_PATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/models/Qwen3.8-27B}
+  sglang:
+    torch_compile_max_bs: 64
+    context_length: 65536
+    mamba_full_memory_ratio: 0.65
+  tensor_parallel_size: 4
+  max_running_requests: 64
+  cuda_graph_max_bs: 64
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+
+actor:
+  model:
+    tensor_model_parallel_size: 4
+    context_parallel_size: 2
+    freeze_vision_model: true
+    freeze_vision_projection: true
+  optim:
+    optimizer_cpu_offload: true
+    optimizer_offload_fraction: 1.0
+    use_precision_aware_optimizer: true
+  lr_sched:
+    lr_decay_iters: 280
+  megatron:
+    ckpt_convertor:
+      model: Qwen3.5-27B
+  env_vars:
+    PYTHONPATH: ${oc.env:RPENT_PYTHONPATH,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RLinf:${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/repos/RPent:/opt/venv/reason/Megatron-LM}
+    TMPDIR: ${oc.env:TMPDIR,/tmp}
+    TRITON_CACHE_DIR: ${oc.env:TRITON_CACHE_DIR,/tmp/triton}
+    NCCL_SOCKET_IFNAME: ${oc.env:NCCL_SOCKET_IFNAME,eth0}
+    GLOO_SOCKET_IFNAME: ${oc.env:GLOO_SOCKET_IFNAME,eth0}
+    NCCL_IB_HCA: ${oc.env:NCCL_IB_HCA,null}
+    NCCL_IB_GID_INDEX: ${oc.env:NCCL_IB_GID_INDEX,null}
+    NCCL_CROSS_NIC: ${oc.env:NCCL_CROSS_NIC,null}
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    PYTORCH_ALLOC_CONF: expandable_segments:True
+    PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True

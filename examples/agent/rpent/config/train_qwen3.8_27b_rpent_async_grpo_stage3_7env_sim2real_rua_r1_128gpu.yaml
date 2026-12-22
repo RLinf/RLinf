@@ -1,0 +1,124 @@
+# RUA-R1 Stage 3 (Steps 121-140, 20 steps resumed from global_step_120):
+# Sim2Real Hardening + RoboPaint S2+S3 — 7-Env 176-GPU (128 RL + 48 symmetric Env GPUs across 6 full-health nodes) Async RL
+#
+# Preserves 100% of the harness-v2-rl training recipe & task mixture:
+#   - Single-tool protocol (`max_parallel_read_calls: 1`, `max_output_retries: 1`, `protocol_penalty: null`)
+#   - Dynamic 48k compaction (`keep=6/2/2`, `preserve_opening_images=true`)
+#   - Length penalty (`soft=3072, max=8192, coef=0.15`), truncation_penalty=-0.1
+#   - Sampling (`T=1.0, top_p=1.0, top_k=-1, max_new_tokens=8192`), constant `lr=1.0e-6`
+#   - Exact 7-Env Stage 3 task quotas (`robolab, robotwin, robodojo, robopaint, maniskill, libero, metaworld`)
+#     leaving `robouniverse` and `LIBERO-PRO` 4-perturbation suites 100% Zero-Shot unseen.
+#
+# Launch simulator pools on 6x 8-GPU env nodes (`henv_1,5,6,7,8,9`, 3+2+3 strict physical GPU isolation = 1,704 workers) with:
+#   - RPENT_SIM2REAL_CONFIG=stage3             (camera-local right-multiplied 3D back-proj bias + wrist <12cm blind zone + 50/50 clean mix; RoboPaint exempt)
+#   - RPENT_ROBOLAB_RANDOMIZE_SHOULDER=1       (robolab pool + router: 50/50 left/right shoulder camera)
+defaults:
+  - train_qwen3.8_27b_rpent_async_base
+  - rpent_infra: sgl0522_session_mtp
+  - _self_
+
+cluster:
+  num_nodes: 16
+  component_placement:
+    actor: 0-127
+    rollout: 0-127
+    agentloop: 0-127
+    reward: 0-127
+
+runner:
+  experiment_name: rpent-qwen3.8-27b-async-grpo-stage3-7env-sim2real-rua-r1-128gpu
+  max_steps: 140
+  save_interval: 5
+
+actor:
+  optim:
+    lr: 1.0e-06
+  lr_sched:
+    max_lr: 1.0e-06
+    min_lr: 0.0
+    lr_decay_style: constant
+    lr_decay_iters: 500
+
+data:
+  rollout_batch_size: 128
+  sampling_batch_size: 191
+
+tools:
+  rpent:
+    open_timeout_s: 600
+
+env:
+  rpent: ${stage3_7env_sim2real_rua_r1_128gpu_pools}
+
+stage3_7env_sim2real_rua_r1_128gpu_pools:
+  robolab:
+    endpoint: ${oc.env:ROBOLAB_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28564}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robolab/train.jsonl
+    rollout_episodes: 16      # min floor: 2 groups x 8 episodes
+    sampling_episodes: 168    # 21 groups x 8 <= 180 physical workers (30w/node x 6 nodes, GPUs [0,1,2])
+  robotwin:
+    endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28562}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+    rollout_episodes: 80      # min floor: 10 groups x 8 episodes
+    sampling_episodes: 264    # 33 groups x 8 <= 288 physical workers (48w/node x 6 nodes, GPUs [5,6,7])
+  robodojo:
+    endpoint: ${oc.env:ROBODOJO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28563}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robodojo/train.jsonl
+    rollout_episodes: 8       # min floor: 1 group x 8 episodes
+    sampling_episodes: 112    # 14 groups x 8 <= 120 physical workers (20w/node x 6 nodes, GPUs [3,4])
+  robopaint:
+    endpoint: ${oc.env:ROBOPAINT_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28566}
+    train_data_paths:
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage2/train.jsonl
+      - ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robopaint/stage3/train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups x 8 episodes
+    sampling_episodes: 192    # 24 groups x 8 <= 216 physical workers (36w/node x 6 nodes, GPUs [5,6,7])
+    max_actions_per_call: 16
+    max_episode_steps: 32
+    image_size: 512
+  maniskill:
+    endpoint: ${oc.env:MANISKILL_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28567}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/maniskill/train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups x 8 episodes
+    sampling_episodes: 264    # 33 groups x 8 <= 288 physical workers (48w/node x 6 nodes, GPUs [5,6,7])
+  libero:
+    endpoint: ${oc.env:LIBERO_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28561}
+    train_data_paths:
+      - ${oc.env:LIBERO_STD_SEEDS0_39_JSONL,${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/standard_4suites_seeds0_39.jsonl}
+    rollout_episodes: 96      # min floor: 12 groups x 8 episodes
+    sampling_episodes: 400    # 50 groups x 8 <= 432 physical workers (72w/node x 6 nodes, GPUs [5,6,7])
+  metaworld:
+    endpoint: ${oc.env:METAWORLD_POOL_URL,http://${oc.env:RPENT_ENV_HOST,127.0.0.1}:28565}
+    train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/metaworld/ml45-train.jsonl
+    rollout_episodes: 64      # min floor: 8 groups x 8 episodes
+    sampling_episodes: 128    # 16 groups x 8 <= 180 physical workers (30w/node x 6 nodes, GPUs [5,6,7])
+
+rollout_buffer:
+  max_buffered_groups: 512
+  max_ready_buffer_factor: 1.3
+  min_groups_per_task:
+    robolab: 2
+    robotwin: 10
+    robodojo: 1
+    robopaint: 8
+    maniskill: 8
+    libero: 12
+    metaworld: 8
+  max_groups_per_task:
+    robolab: 36
+    robotwin: 30
+    robodojo: 22
+    robopaint: 24
+    maniskill: 28
+    libero: 48
+    metaworld: 8
+  max_buffered_per_task:
+    robolab: 72
+    robotwin: 64
+    robodojo: 48
+    robopaint: 52
+    maniskill: 58
+    libero: 96
+    metaworld: 24
+  difficulty_sampler:
+    enabled: true

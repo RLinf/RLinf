@@ -1,0 +1,12 @@
+# @package _global_
+# Collocated Async 3-Policy Decoupled TIS + IcePop bilateral mask (default).
+# Recomputes pi_recomp(theta_t) in-place (weights-only forward) before grad/optimizer
+# onload, masks out-of-band [0.2, 5.0] tokens from loss_mask, and scales advantages
+# by min(w, 2.0).detach().
+algorithm:
+  recompute_logprobs: true
+  importance_sampling_fix: true
+  importance_sampling_clip: 2.0
+  importance_sampling_mask_low: 0.2
+  importance_sampling_mask_high: 5.0
+  n_minibatches: 2

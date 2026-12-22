@@ -52,6 +52,31 @@ _FIELD_NAME_TO_FLAG = {
 
 _VALID_ROUTER_FIELDS: Optional[set[str]] = None  # lazily populated
 
+# Default glibc malloc tuning for the Rust `sglang_router` child process.
+# `sglang_router` links against system glibc malloc (`malloc@GLIBC_2.2.5`) on
+# Linux. Under multi-MiB multimodal `/generate` payloads across high-core-count
+# Tokio worker threads, glibc's default per-thread arena scaling (8 * nproc) and
+# dynamic mmap threshold (up to 32 MiB) retain hundreds of 64 MiB non-main heap
+# segments, causing monotonic RSS growth. Bounding arenas and pinning mmap/trim
+# thresholds to 128 KiB ensures transient multi-MiB request buffers use
+# `mmap`/`munmap` and return memory to the OS immediately. Explicit user
+# overrides in `os.environ` are preserved.
+_ROUTER_DEFAULT_MALLOC_ENV: dict[str, str] = {
+    "MALLOC_ARENA_MAX": "4",
+    "MALLOC_MMAP_THRESHOLD_": "131072",
+    "MALLOC_TRIM_THRESHOLD_": "131072",
+}
+
+
+def _build_router_subprocess_env(
+    base_env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Build the environment dict for the ``sglang_router`` subprocess."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key, value in _ROUTER_DEFAULT_MALLOC_ENV.items():
+        env.setdefault(key, value)
+    return env
+
 
 def _get_router_args():
     """Lazily import and return ``sglang_router.router_args.RouterArgs``"""
@@ -169,6 +194,13 @@ class SGLangRouterWorker(Worker):
         # `port: null` in the config must also grab a free port, and the
         # grab must only happen when no usable port was configured.
         self._port = router_cfg.pop("port", None) or self.acquire_free_port()
+        # Reserve an unused metrics port when unset so sglang_router does not
+        # collide on its default port 29000 across shared nodes or multi-job runs.
+        if (
+            "prometheus_port" in _valid_router_fields()
+            and router_cfg.get("prometheus_port") is None
+        ):
+            router_cfg["prometheus_port"] = self.acquire_free_port()
         # RLinf-side selector of whether a router runs at all; not a
         # RouterArgs field, so it never reaches the CLI.
         router_cfg.pop("type", None)
@@ -228,6 +260,7 @@ class SGLangRouterWorker(Worker):
 
             self._proc = subprocess.Popen(
                 cmd,
+                env=_build_router_subprocess_env(),
                 start_new_session=True,
                 preexec_fn=_arm_parent_death_signal,
             )
@@ -421,7 +454,7 @@ class SGLangRouterWorker(Worker):
         (already removed / never registered through this worker).
         """
         assert self._router_url is not None, "init_router() has not been called."
-        worker_id = self._registered.pop(server_url, None)
+        worker_id = self._registered.get(server_url)
         if worker_id is None:
             return {}
         self.log_info(
@@ -433,8 +466,10 @@ class SGLangRouterWorker(Worker):
             proxies={"http": None, "https": None},
         )
         if resp.status_code == 404:
+            self._registered.pop(server_url)
             return {}
         resp.raise_for_status()
+        self._registered.pop(server_url)
         return resp.json() if resp.content else {}
 
     # ------------------------------------------------------------------

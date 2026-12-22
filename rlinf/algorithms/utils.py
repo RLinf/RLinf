@@ -58,11 +58,70 @@ def apply_importance_sampling_correction(
         raise ValueError(f"Expected a positive importance_sampling_clip, got {clip}.")
 
     log_ratio = recomputed_logprobs - rollout_logprobs
-    importance_weight = log_ratio.exp()
+    importance_weight = log_ratio.clamp(-20.0, 20.0).exp()
     corrected_advantages = (
         advantages * torch.clamp(importance_weight, max=clip).detach()
     )
     return corrected_advantages, importance_weight, log_ratio
+
+
+def compute_tis_icepop_correction(
+    advantages: torch.Tensor,
+    recomputed_logprobs: torch.Tensor,
+    rollout_logprobs: torch.Tensor,
+    mask: torch.Tensor,
+    clip: float,
+    mask_low: Optional[float] = None,
+    mask_high: Optional[float] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute Truncated Importance Sampling (TIS) with optional IcePop bilateral mask.
+
+    Computes ``w = exp(clamp(recomputed - rollout, -20, 20))`` over ``mask`` tokens:
+    - Tokens with ``w < mask_low`` or ``w > mask_high`` are dropped from
+      ``effective_mask`` (excluding them from the PPO token-mean denominator,
+      entropy/KL losses, and ``actor/ratio``).
+    - Surviving tokens scale ``advantages`` by ``min(w, clip).detach()``.
+
+    Returns:
+        ``(corrected_advantages, effective_mask, weights, raw_log_ratio, in_band)``.
+    """
+    if recomputed_logprobs.shape != rollout_logprobs.shape:
+        raise ValueError(
+            "Expected recomputed_logprobs and rollout_logprobs to have the same "
+            f"shape, got {tuple(recomputed_logprobs.shape)} and "
+            f"{tuple(rollout_logprobs.shape)}."
+        )
+    if clip <= 0:
+        raise ValueError(f"Expected a positive importance_sampling_clip, got {clip}.")
+    if mask_low is not None and mask_low <= 0:
+        raise ValueError(
+            f"Expected a positive importance_sampling_mask_low, got {mask_low}."
+        )
+    if mask_high is not None and mask_high <= 0:
+        raise ValueError(
+            f"Expected a positive importance_sampling_mask_high, got {mask_high}."
+        )
+    if mask_low is not None and mask_high is not None and mask_low >= mask_high:
+        raise ValueError(
+            "Expected importance_sampling_mask_low < importance_sampling_mask_high, "
+            f"got {mask_low} and {mask_high}."
+        )
+
+    mask_bool = mask.to(dtype=torch.bool)
+    raw_log_ratio = (recomputed_logprobs - rollout_logprobs).masked_fill(
+        ~mask_bool, 0.0
+    )
+    weights = raw_log_ratio.clamp(-20.0, 20.0).exp()
+
+    in_band = torch.ones_like(mask_bool, dtype=torch.bool)
+    if mask_low is not None:
+        in_band &= weights >= mask_low
+    if mask_high is not None:
+        in_band &= weights <= mask_high
+    effective_mask = mask_bool & in_band
+
+    corrected_advantages = advantages * torch.clamp(weights, max=clip).detach()
+    return corrected_advantages, effective_mask, weights, raw_log_ratio, in_band
 
 
 def huber_loss(error: torch.Tensor, delta: float) -> torch.Tensor:

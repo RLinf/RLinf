@@ -23,6 +23,7 @@ itself.
 
 import asyncio
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -74,6 +75,12 @@ class SessionBinding:
     session_id: str
     # One record per generate call, in turn order.
     turns: list[dict[str, Any]] = field(default_factory=list)
+    # Server turn indexes invalidated before an episode-level retry.
+    abandoned_turns: set[int] = field(default_factory=set)
+
+    def active_turn_indices(self) -> list[int]:
+        """Return server-side turn indexes excluding abandoned retry attempts."""
+        return [i for i in range(len(self.turns)) if i not in self.abandoned_turns]
 
     def record_turn(
         self,
@@ -170,6 +177,8 @@ class SessionServerClient:
         session_id: str,
         input_ids: list[int],
         sampling_params: Optional[dict] = None,
+        image_data: Optional[list[Any]] = None,
+        image_spans: Optional[Sequence[Sequence[int]]] = None,
     ) -> dict:
         """Run one generate call; returns the server's response dict.
 
@@ -180,6 +189,17 @@ class SessionServerClient:
         body: dict[str, Any] = {"input_ids": input_ids}
         if sampling_params is not None:
             body["sampling_params"] = sampling_params
+        if image_spans is not None:
+            body["image_spans"] = [list(span) for span in image_spans]
+        if image_data:
+            import base64
+
+            body["image_data"] = [
+                base64.b64encode(bytes(item)).decode("ascii")
+                if isinstance(item, (bytes, bytearray))
+                else item
+                for item in image_data
+            ]
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/generate",
@@ -188,6 +208,15 @@ class SessionServerClient:
         )
         resp.setdefault("logprobs", None)
         return resp
+
+    async def abandon_turns(self, group_id: int, session_id: str) -> None:
+        """Mark all turns recorded so far on this session as non-training before retry."""
+        await self._checked_post(
+            group_id,
+            f"/sessions/{session_id}/abandon_turns",
+            {},
+            retry_connect_errors=True,
+        )
 
     async def close(
         self,
@@ -198,11 +227,17 @@ class SessionServerClient:
         verify_result: Optional[dict] = None,
         *,
         is_end: Optional[dict[int, bool]] = None,
+        masked_turns: Optional[list[int]] = None,
+        rewritten_turns: Optional[list[int]] = None,
     ) -> None:
         """Declare the trajectory's verdict; it produces no more tokens."""
         body: dict[str, Any] = {"kept_lens": kept_lens}
         if is_end:
             body["is_end"] = is_end
+        if masked_turns:
+            body["masked_turns"] = list(masked_turns)
+        if rewritten_turns:
+            body["rewritten_turns"] = list(rewritten_turns)
         if extra_fields_train:
             body["verdict"] = {"extra_fields_train": extra_fields_train}
         if verify_result is not None:
@@ -214,12 +249,22 @@ class SessionServerClient:
             retry_connect_errors=True,
         )
 
-    async def reward(self, group_id: int, session_id: str, reward: float) -> bool:
+    async def reward(
+        self,
+        group_id: int,
+        session_id: str,
+        reward: float,
+        *,
+        task_reward: Optional[float] = None,
+    ) -> bool:
         """Report the trajectory's score; returns whether the group is complete."""
+        body: dict[str, Any] = {"reward": reward}
+        if task_reward is not None:
+            body["task_reward"] = float(task_reward)
         resp = await self._checked_post(
             group_id,
             f"/sessions/{session_id}/reward",
-            {"reward": reward},
+            body,
             retry_connect_errors=True,
         )
         return bool(resp.get("group_complete", False))

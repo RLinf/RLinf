@@ -38,13 +38,19 @@ def get_libero_type() -> str:
     return os.environ.get("LIBERO_TYPE", "standard").lower()
 
 
-libero_type = get_libero_type()
+_DEFAULT_LIBERO_TYPE = get_libero_type()
+libero_type = _DEFAULT_LIBERO_TYPE
 
 
 def import_libero_module(module_name: str) -> ModuleType:
-    """Import a LIBERO module using the selected variant's fallback order."""
-    if libero_type in ("pro", "plus"):
-        variant = f"libero{libero_type}"
+    """Import a LIBERO module using the dynamically selected variant's fallback order."""
+    current_type = (
+        str(libero_type).lower()
+        if libero_type != _DEFAULT_LIBERO_TYPE
+        else get_libero_type()
+    )
+    if current_type in ("pro", "plus"):
+        variant = f"libero{current_type}"
         packages = (f"{variant}.{variant}", "libero.libero")
     else:
         packages = ("libero.libero", "liberopro.liberopro", "liberoplus.liberoplus")
@@ -57,9 +63,9 @@ def import_libero_module(module_name: str) -> ModuleType:
                 raise ImportError(
                     f"Cannot import LIBERO {module_name}; tried {', '.join(packages)}."
                 ) from error
-            if libero_type in ("pro", "plus"):
+            if current_type in ("pro", "plus"):
                 get_logger().warning(
-                    f"LIBERO_TYPE={libero_type}: failed to import "
+                    f"LIBERO_TYPE={current_type}: failed to import "
                     f"{package}.{module_name} ({error}); falling back to libero.libero."
                 )
 
