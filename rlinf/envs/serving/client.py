@@ -38,7 +38,6 @@ import inspect
 import logging
 import threading
 import uuid
-import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, TypedDict, TypeVar, cast, overload
@@ -229,7 +228,7 @@ class EnvClient(Generic[EnvT]):
         self._root_client: EnvClient[Any] = (
             self if root_owner or root_client is None else root_client
         )
-        self._child_views: weakref.WeakSet[EnvClient[Any]] = weakref.WeakSet()
+        self._child_views: set[EnvClient[Any]] = set()
         self._indexed_views: dict[int, EnvClient[EnvT]] = {}
         self._parent_view: EnvClient[Any] | None = None
         self._parent_view_index: int | None = None
@@ -1001,11 +1000,16 @@ class EnvClient(Generic[EnvT]):
         effective_timeout = (
             self._timeout_s if timeout_s is _DEFAULT_TIMEOUT else timeout_s
         )
+        http = self._require_target_http()
+        prev_lease_active = self._lease_active
+        if self._local_env_index is not None and not prev_lease_active:
+            self._lease_active = True
+            self._ensure_heartbeat_running()
         try:
-            reply = await self._require_target_http().post(
-                path, req_payload, timeout_s=effective_timeout
-            )
+            reply = await http.post(path, req_payload, timeout_s=effective_timeout)
         except RPCError as exc:
+            if not prev_lease_active:
+                self._lease_active = False
             if exc.status == STOPPED_HTTP_STATUS:
                 raise KeyboardInterrupt(str(exc)) from None
             raise

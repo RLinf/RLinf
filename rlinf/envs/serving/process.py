@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import ctypes
 import json
 import os
 import shutil
@@ -197,24 +196,6 @@ class IsolatedVenvProcess:
         finally:
             shutil.rmtree(spec_dir, ignore_errors=True)
 
-    @staticmethod
-    def _bind_parent_death_signal(parent_pid: int) -> bool:
-        """Arm Linux ``PR_SET_PDEATHSIG(SIGTERM)`` and report whether ``parent_pid`` is alive."""
-        if sys.platform == "linux":
-            try:
-                libc = ctypes.CDLL(None)
-                # 1 is PR_SET_PDEATHSIG from <linux/prctl.h>.
-                libc.prctl(
-                    ctypes.c_int(1),
-                    ctypes.c_ulong(int(signal.SIGTERM)),
-                    ctypes.c_ulong(0),
-                    ctypes.c_ulong(0),
-                    ctypes.c_ulong(0),
-                )
-            except (OSError, AttributeError):
-                pass
-        return os.getppid() == parent_pid
-
     def terminate_sync(self) -> None:
         """Idempotently terminate the isolated process group and close its pipes."""
         proc = self.proc
@@ -228,14 +209,12 @@ class IsolatedVenvProcess:
             try:
                 proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                with contextlib.suppress(OSError):
-                    ProcessGroupMixin.terminate_pgid(pgid)
+                ProcessGroupMixin.terminate_pgid(pgid)
                 with contextlib.suppress(Exception):
                     proc.wait(timeout=2.0)
         # Reap any surviving grandchildren left in the isolated process group
         # (e.g., non-daemon ProcessSandbox workers or native helper subprocesses).
-        with contextlib.suppress(OSError):
-            ProcessGroupMixin.terminate_pgid(pgid)
+        ProcessGroupMixin.terminate_pgid(pgid)
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 with contextlib.suppress(Exception):
@@ -253,8 +232,11 @@ class IsolatedVenvProcess:
                 spec_path.parent.rmdir()
         raw_parent_pid = spec.get("parent_pid")
         parent_pid = int(raw_parent_pid) if raw_parent_pid is not None else None
-        if parent_pid is not None and not cls._bind_parent_death_signal(parent_pid):
-            return 0
+        parent_watch: threading.Event | None = None
+        if parent_pid is not None:
+            parent_watch = ProcessGroupMixin.watch_parent_death(parent_pid)
+            if parent_watch is None:
+                return 0
         ready_file = spec.get("ready_file")
         ready_path = Path(ready_file) if ready_file else None
 
@@ -341,6 +323,8 @@ class IsolatedVenvProcess:
         try:
             return asyncio.run(_main())
         finally:
+            if parent_watch is not None:
+                parent_watch.set()
             if (
                 parent_pid is not None
                 and os.getppid() != parent_pid

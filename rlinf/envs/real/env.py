@@ -15,9 +15,10 @@
 import copy
 import os
 import pathlib
+import threading
 import time
 from functools import partial
-from typing import Any, Mapping, Optional, OrderedDict, Union
+from typing import Any, ClassVar, Mapping, Optional, OrderedDict, Union
 
 import gymnasium as gym
 import numpy as np
@@ -49,6 +50,9 @@ ChunkStepResult = tuple[list[Observation], Tensor, Tensor, Tensor, list[EnvInfos
 
 
 class RealWorldEnv(gym.Env):
+    _realworld_setup_lock: ClassVar[threading.Lock] = threading.Lock()
+    _realworld_setup_done: ClassVar[bool] = False
+
     def __init__(
         self,
         cfg: DictConfig,
@@ -82,6 +86,7 @@ class RealWorldEnv(gym.Env):
             self.override_cfg.get("manual_episode_control_only", False)
         )
 
+        self._ensure_realworld_setup()
         self._init_env()
 
         self._is_start = True
@@ -111,6 +116,16 @@ class RealWorldEnv(gym.Env):
             env_cfg=self.cfg,
         )
         return env
+
+    @classmethod
+    def _ensure_realworld_setup(cls) -> None:
+        if cls._realworld_setup_done:
+            return
+        with cls._realworld_setup_lock:
+            if cls._realworld_setup_done:
+                return
+            cls.realworld_setup()
+            cls._realworld_setup_done = True
 
     @staticmethod
     def realworld_setup() -> None:

@@ -27,6 +27,7 @@ import os
 import pickle
 import signal
 import sys
+import threading
 import time
 import traceback
 from collections.abc import Callable, Iterable, Sequence
@@ -35,6 +36,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
+from ..sandbox.base import ProcessGroupMixin
 from .config import OffloadMode, ProcessConfig, StartMethod
 
 if TYPE_CHECKING:
@@ -155,14 +157,6 @@ class _ProcessWorker:
     }
 
     @staticmethod
-    def terminate_process_group(pid: int | None) -> None:
-        """Reap any surviving helper processes in a worker's own session group."""
-        if pid is None:
-            return
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.killpg(pid, signal.SIGKILL)
-
-    @staticmethod
     def register_hang_dump_signal_handler() -> None:
         """Enable faulthandler and bind SIGUSR1 so timed-out children dump thread tracebacks."""
         target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
@@ -236,12 +230,16 @@ class _ProcessWorker:
         process_cfg: ProcessConfig | None = None,
         send_metadata: bool = False,
         default_num_envs: int = 1,
+        device: str | None = None,
+        parent_pid: int | None = None,
     ) -> None:
         self._conn = child_conn
         self._env_fn_box = env_fn_box
         self._process_cfg = process_cfg
         self._send_metadata = send_metadata
         self._default_num_envs = default_num_envs
+        self._device = device
+        self._parent_pid = parent_pid
         self._env: Any = None
         self._closed = False
         self._async_runner = _SyncAsyncRunner(owner="ProcessWorker")
@@ -254,6 +252,8 @@ class _ProcessWorker:
         process_cfg: ProcessConfig | None = None,
         send_metadata: bool = False,
         default_num_envs: int = 1,
+        device: str | None = None,
+        parent_pid: int | None = None,
     ) -> None:
         """Multiprocessing target spawning a :class:`_ProcessWorker` event loop."""
         # Close parent-end sockets inherited across fork() so parent close/death
@@ -266,6 +266,8 @@ class _ProcessWorker:
             process_cfg=process_cfg,
             send_metadata=send_metadata,
             default_num_envs=default_num_envs,
+            device=device,
+            parent_pid=parent_pid,
         ).serve()
 
     @staticmethod
@@ -356,6 +358,7 @@ class _ProcessWorker:
             "has_cooperative_stop": bool(meta.get("supports_cooperative_stop", False))
             or callable(_EnvInspector.resolve_method(self._env, "request_stop")),
             "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
+            "has_custom_hold": _EnvInspector.has_custom_hold(self._env),
             "physical": _EnvInspector.is_physical(self._env),
             "hooks": hooks,
             "reset_has_var_kw": reset_has_var_kw,
@@ -368,6 +371,21 @@ class _ProcessWorker:
         """Construct the hosted env and serve connection RPC requests until close or EOF."""
         with contextlib.suppress(OSError):
             os.setsid()
+        parent_watch: threading.Event | None = None
+        if self._parent_pid is not None:
+            expect_direct = (
+                self._process_cfg is None
+                or self._process_cfg.start_method != StartMethod.FORKSERVER
+            )
+            parent_watch = ProcessGroupMixin.watch_parent_death(
+                self._parent_pid,
+                kill_group=True,
+                expect_direct_parent=expect_direct,
+            )
+            if parent_watch is None:
+                if os.getpgrp() == os.getpid():
+                    ProcessGroupMixin.terminate_pgid(os.getpid())
+                return
         self.register_hang_dump_signal_handler()
         try:
             from rlinf.utils.omega_resolver import omegaconf_register
@@ -378,9 +396,14 @@ class _ProcessWorker:
 
         try:
             # Phase 1: apply process tuning (thread caps, CPU affinity, env vars),
-            # construct the env on the child's main thread, and signal readiness.
+            # bind any requested accelerator device, construct the env on the
+            # child's main thread, and signal readiness.
             if self._process_cfg is not None:
                 self._process_cfg.apply_in_child(before_init=True)
+            if self._device is not None:
+                from ..serving.inspector import _EnvInspector
+
+                _EnvInspector.set_thread_device(self._device)
             self._env = self._env_fn_box.unwrap()()
             if self._process_cfg is not None:
                 self._process_cfg.apply_in_child(before_init=False)
@@ -424,6 +447,8 @@ class _ProcessWorker:
                     ("fatal", (type(exc).__name__, str(exc), traceback.format_exc()))
                 )
         finally:
+            if parent_watch is not None:
+                parent_watch.set()
             if self._env is not None and not self._closed:
                 self.close_env(
                     self._env,
@@ -738,6 +763,10 @@ class _ProcessPool(Generic[EnvT]):
                         _CloudpickleBox(fn),
                         inherited_parent_conns,
                         self._process_cfg,
+                        False,
+                        1,
+                        None,
+                        os.getpid(),
                     ),
                     daemon=self._process_cfg.daemon,
                 )
@@ -1085,7 +1114,7 @@ class _ProcessPool(Generic[EnvT]):
                     with contextlib.suppress(Exception):
                         proc.join(timeout=max(0.0, kill_deadline - time.monotonic()))
             for proc in procs:
-                _ProcessWorker.terminate_process_group(proc.pid)
+                ProcessGroupMixin.terminate_pgid(proc.pid)
             for conn, proc in zip(conns, procs):
                 peer_dead = (not graceful) or interrupted or (proc.exitcode != 0)
                 with contextlib.suppress(Exception):

@@ -217,6 +217,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
 .. code-block:: python
 
+   import torch
    from rlinf.envs import BatchVectorEnv, ProcessConfig, VectorEnv
 
 
@@ -234,7 +235,14 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
            return self.env.reset(seed=seed, options=options, env_ids=env_ids)
 
        def step(self, actions):
-           return self.env.step(actions)
+           obs, rewards, terminated, truncated, info = self.env.step(actions)
+           return (
+               obs,
+               torch.as_tensor(rewards, dtype=torch.float32),
+               torch.as_tensor(terminated, dtype=torch.bool),
+               torch.as_tensor(truncated, dtype=torch.bool),
+               info,
+           )
 
        def close(self) -> None:
            self.env.close()

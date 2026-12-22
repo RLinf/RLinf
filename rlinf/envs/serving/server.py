@@ -1267,6 +1267,7 @@ class EnvServer(Generic[EnvT]):
                     lease=host_lease,
                     default_num_envs=entry.num_envs,
                     cfg=self._env_cfg,
+                    device=entry.device,
                 )
             else:
                 build_fut = entry.submit_sync(raw_build_fn)
@@ -1457,15 +1458,16 @@ class EnvServer(Generic[EnvT]):
         entry.is_forked = False
 
         env_layers = entry.env_layers
+        is_physical = entry.env is not None and (
+            self._manifest.physical
+            or _EnvInspector.is_physical(entry.env, layers=env_layers)
+        )
         env_to_hold = (
             entry.env
             if (
                 hold_physical
-                and entry.env is not None
-                and (
-                    self._manifest.physical
-                    or _EnvInspector.is_physical(entry.env, layers=env_layers)
-                )
+                and is_physical
+                and _EnvInspector.has_custom_hold(entry.env, layers=env_layers)
             )
             else None
         )
@@ -1529,7 +1531,32 @@ class EnvServer(Generic[EnvT]):
         entry = self._envs[record.env_index]
         if entry.owner_lease_id != lease_id:
             return 0, []
-        should_close_env = entry.exec_sandbox is not None or entry.is_forked
+        proc_env = (
+            _EnvInspector.find_process_env(entry.env, layers=entry.env_layers)
+            if entry.env is not None
+            else None
+        )
+        is_physical = entry.env is not None and (
+            self._manifest.physical
+            or _EnvInspector.is_physical(entry.env, layers=entry.env_layers)
+        )
+        # Retire on lease end whenever the instance cannot safely stay warm:
+        # exec sandboxes, forked branches, faulted/closed ProcessEnvs, or physical
+        # environments that are mid-RPC or lack a custom hold() implementation.
+        should_close_env = (
+            entry.exec_sandbox is not None
+            or entry.is_forked
+            or (proc_env is not None and (proc_env.is_faulted or proc_env.is_closed))
+            or (
+                is_physical
+                and (
+                    entry.inflight_ops > 0
+                    or not _EnvInspector.has_custom_hold(
+                        entry.env, layers=entry.env_layers
+                    )
+                )
+            )
+        )
         td = self._detach_env_locked(
             entry,
             close_env=should_close_env,
@@ -1578,6 +1605,40 @@ class EnvServer(Generic[EnvT]):
                 if collect_errors is not None:
                     collect_errors.append(exc)
 
+    async def _retire_warm_env(
+        self,
+        entry: _HostedEnv,
+        *,
+        expected_env: Any,
+        collect_errors: list[BaseException] | None = None,
+    ) -> None:
+        """Detach and close a warm instance that failed teardown safety hooks."""
+        retired_env: Any | None = None
+        retired_layers: tuple[Any, ...] = ()
+        retired_host_sb: Sandbox | None = None
+        async with self._lease_lock:
+            if entry.env is expected_env:
+                retired_env = entry.env
+                retired_layers = entry.env_layers
+                entry.env = None
+                entry.env_layers = ()
+                entry.paused = False
+                if entry.sandbox is not None and entry.sandbox_mode is SandboxMode.HOST:
+                    retired_host_sb = entry.sandbox
+                    entry.sandbox = None
+                    entry.sandbox_mode = SandboxMode.NONE
+                    entry.sandbox_caps = None
+        if retired_env is not None:
+            await self._close_detached_env(
+                entry,
+                retired_env,
+                layers=retired_layers,
+                collect_errors=collect_errors,
+            )
+        if retired_host_sb is not None:
+            with contextlib.suppress(Exception):
+                await retired_host_sb.close()
+
     async def _run_env_teardown(
         self,
         td: _EnvTeardown,
@@ -1586,106 +1647,76 @@ class EnvServer(Generic[EnvT]):
     ) -> None:
         """Run detached env teardown outside ``_lease_lock``, then clear ``releasing``."""
         try:
+            # Phase 1: interrupt any active RPC on a closing env before hold/close.
+            if td.env_to_close is not None and td.entry.inflight_ops > 0:
+                stop_fn = _EnvInspector.resolve_method(
+                    td.env_to_close, "request_stop", layers=td.env_layers
+                )
+                if callable(stop_fn):
+                    with contextlib.suppress(Exception):
+                        await td.entry.call(stop_fn, out_of_band=True)
+
+            # Phase 2: run out-of-band hold before close, or quiescent warm hooks.
             retire_warm_env = False
-            if td.env_to_hold is not None:
-                # Run out-of-band so a wedged step()/reset() on entry.executor
-                # never blocks physical hold() or unrelated instances.
-                try:
-                    await self._invoke_env_hook(
-                        td.entry,
-                        td.env_to_hold,
-                        "hold",
-                        out_of_band=True,
-                        layers=td.env_layers,
-                    )
-                except Exception:
+            if td.env_to_close is not None:
+                if td.env_to_hold is not None:
+                    try:
+                        await self._invoke_env_hook(
+                            td.entry,
+                            td.env_to_hold,
+                            "hold",
+                            out_of_band=True,
+                            layers=td.env_layers,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "EnvServer(%s) env[%d].hold() failed before close",
+                            self.name,
+                            td.entry.env_index,
+                            exc_info=True,
+                        )
+            elif td.env_to_hold is not None or td.env_to_release is not None:
+                if not await td.entry.wait_inflight_idle(timeout_s=5.0):
                     logger.warning(
-                        "EnvServer(%s) env[%d].hold() failed out-of-band; "
-                        "draining active RPC before retry or retirement",
-                        self.name,
-                        td.entry.env_index,
-                        exc_info=True,
-                    )
-                    if td.env_to_close is None:
-                        drained = await td.entry.wait_inflight_idle(timeout_s=5.0)
-                        if drained and not self._closed:
-                            try:
-                                await self._invoke_env_hook(
-                                    td.entry,
-                                    td.env_to_hold,
-                                    "hold",
-                                    layers=td.env_layers,
-                                )
-                            except Exception:
-                                logger.warning(
-                                    "EnvServer(%s) env[%d].hold() retry failed; "
-                                    "retiring environment instance",
-                                    self.name,
-                                    td.entry.env_index,
-                                    exc_info=True,
-                                )
-                                retire_warm_env = True
-                        else:
-                            retire_warm_env = True
-            if not retire_warm_env and td.env_to_release is not None:
-                # Drain any active RPC on this slot before running warm-slot cleanup.
-                drained = await td.entry.wait_inflight_idle(timeout_s=5.0)
-                if not drained:
-                    logger.warning(
-                        "EnvServer(%s) env[%d] did not drain within 5.0s before "
-                        "on_release(); retiring environment instance",
+                        "EnvServer(%s) env[%d] did not drain within 5.0s; "
+                        "retiring environment instance",
                         self.name,
                         td.entry.env_index,
                     )
                     retire_warm_env = True
                 elif not self._closed:
-                    try:
-                        await self._invoke_env_hook(
-                            td.entry,
-                            td.env_to_release,
-                            "on_release",
-                            layers=td.env_layers,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "EnvServer(%s) env[%d].on_release() failed; "
-                            "retiring environment instance",
-                            self.name,
-                            td.entry.env_index,
-                            exc_info=True,
-                        )
-                        retire_warm_env = True
-            if retire_warm_env and td.env_to_close is None:
-                # Fail closed: never return an un-held or uncleaned warm instance to the pool.
-                retired_env: Any | None = None
-                retired_layers: tuple[Any, ...] = ()
-                retired_host_sb: Sandbox | None = None
-                expected_env = td.env_to_hold or td.env_to_release
-                async with self._lease_lock:
-                    if td.entry.env is expected_env:
-                        retired_env = td.entry.env
-                        retired_layers = td.entry.env_layers
-                        td.entry.env = None
-                        td.entry.env_layers = ()
-                        td.entry.paused = False
-                        if (
-                            td.entry.sandbox is not None
-                            and td.entry.sandbox_mode is SandboxMode.HOST
-                        ):
-                            retired_host_sb = td.entry.sandbox
-                            td.entry.sandbox = None
-                            td.entry.sandbox_mode = SandboxMode.NONE
-                            td.entry.sandbox_caps = None
-                if retired_env is not None:
-                    await self._close_detached_env(
-                        td.entry,
-                        retired_env,
-                        layers=retired_layers,
-                        collect_errors=collect_errors,
-                    )
-                if retired_host_sb is not None:
-                    with contextlib.suppress(Exception):
-                        await retired_host_sb.close()
+                    for hook_name, hook_env in (
+                        ("hold", td.env_to_hold),
+                        ("on_release", td.env_to_release),
+                    ):
+                        if hook_env is None:
+                            continue
+                        try:
+                            await self._invoke_env_hook(
+                                td.entry,
+                                hook_env,
+                                hook_name,
+                                layers=td.env_layers,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "EnvServer(%s) env[%d].%s() failed; "
+                                "retiring environment instance",
+                                self.name,
+                                td.entry.env_index,
+                                hook_name,
+                                exc_info=True,
+                            )
+                            retire_warm_env = True
+                            break
+
+            # Phase 3: close retired or detached environments and recycle/close sandboxes.
+            if retire_warm_env:
+                await self._retire_warm_env(
+                    td.entry,
+                    expected_env=td.env_to_hold or td.env_to_release,
+                    collect_errors=collect_errors,
+                )
             if td.env_to_close is not None:
                 await self._close_detached_env(
                     td.entry,
@@ -2105,26 +2136,41 @@ class EnvServer(Generic[EnvT]):
                     existing_sb_caps = entry.sandbox_caps
                     existing_sb_task = entry.sandbox_task
 
-                replace_sb = existing_sb is not None and (
-                    (
-                        self._sandbox_requires_task_start
-                        and (existing_sb_task or {}) != req_task
+                existing_proc_env = (
+                    _EnvInspector.find_process_env(
+                        existing_env, layers=existing_env_layers
                     )
-                    or (
-                        existing_sb_mode is SandboxMode.INJECT
-                        and not existing_sb.is_recyclable()
+                    if existing_env is not None
+                    else None
+                )
+                replace_runtime = (
+                    existing_proc_env is not None
+                    and (existing_proc_env.is_faulted or existing_proc_env.is_closed)
+                ) or (
+                    existing_sb is not None
+                    and (
+                        (
+                            self._sandbox_requires_task_start
+                            and (existing_sb_task or {}) != req_task
+                        )
+                        or (
+                            existing_sb_mode is SandboxMode.INJECT
+                            and not existing_sb.is_recyclable()
+                        )
                     )
                 )
                 prep = await self._prepare_env_runtime(
                     entry,
                     task=task_dict,
-                    existing_env=None if replace_sb else existing_env,
-                    existing_env_layers=() if replace_sb else existing_env_layers,
-                    existing_sandbox=None if replace_sb else existing_sb,
+                    existing_env=None if replace_runtime else existing_env,
+                    existing_env_layers=() if replace_runtime else existing_env_layers,
+                    existing_sandbox=None if replace_runtime else existing_sb,
                     existing_sandbox_mode=(
-                        SandboxMode.NONE if replace_sb else existing_sb_mode
+                        SandboxMode.NONE if replace_runtime else existing_sb_mode
                     ),
-                    existing_sandbox_caps=(None if replace_sb else existing_sb_caps),
+                    existing_sandbox_caps=(
+                        None if replace_runtime else existing_sb_caps
+                    ),
                 )
                 if prep.created_env or prep.created_sandbox:
                     displaced_env: Any | None = None
@@ -2394,15 +2440,10 @@ class EnvServer(Generic[EnvT]):
                 )
 
             branch_specs: list[tuple[str, int, _HostedEnv]] = []
-            committed_leases: set[str] = set()
+            prepared_branches: list[tuple[str, int, _HostedEnv, _PreparedRuntime]] = []
             inflight_branches: list[_HostedEnv] = []
 
-            def _release_branch_inflight(target: _HostedEnv | None = None) -> None:
-                if target is not None:
-                    if target in inflight_branches:
-                        inflight_branches.remove(target)
-                        target.end_inflight()
-                    return
+            def _release_branch_inflight() -> None:
                 while inflight_branches:
                     inflight_branches.pop().end_inflight()
 
@@ -2499,7 +2540,8 @@ class EnvServer(Generic[EnvT]):
                             layers=parent_env_layers,
                         )
 
-                    branches_out: list[dict[str, Any]] = []
+                    # Phase 1: construct and hydrate every branch before publishing any lease
+                    # so slow load_state() calls cannot expire earlier branches before return.
                     for b_lease_id, b_gen, b_entry in branch_specs:
                         b_sb: Sandbox | None = None
                         b_sb_mode: SandboxMode = SandboxMode.NONE
@@ -2548,43 +2590,84 @@ class EnvServer(Generic[EnvT]):
                                 sandbox=b_sb,
                             )
                             raise
-
-                        # Atomically verify both branch and parent leases before committing.
-                        displaced_env: Any | None = None
-                        displaced_layers: tuple[Any, ...] = ()
-                        displaced_sb: Sandbox | None = None
-                        async with self._lease_lock:
-                            cur_parent = self._leases.get(lease_id)
-                            still_valid = (
-                                not self._closed
-                                and b_entry.owner_lease_id == b_lease_id
-                                and cur_parent is not None
-                                and cur_parent.generation == parent_gen
-                                and parent_entry.owner_lease_id == lease_id
+                        prepared_branches.append(
+                            (
+                                b_lease_id,
+                                b_gen,
+                                b_entry,
+                                _PreparedRuntime(
+                                    env=b_env,
+                                    env_layers=b_env_layers,
+                                    sandbox=b_sb,
+                                    sandbox_mode=b_sb_mode,
+                                    sandbox_caps=b_sb_caps,
+                                    created_env=True,
+                                    created_sandbox=b_sb is not None,
+                                ),
                             )
-                            if still_valid:
-                                assert cur_parent is not None
+                        )
+
+                    # Phase 2: publish all branches atomically with one fresh heartbeat timestamp.
+                    displaced_runtimes: list[
+                        tuple[_HostedEnv, Any | None, tuple[Any, ...], Sandbox | None]
+                    ] = []
+                    branches_out: list[dict[str, Any]] = []
+                    async with self._lease_lock:
+                        cur_parent = self._leases.get(lease_id)
+                        still_valid = (
+                            not self._closed
+                            and cur_parent is not None
+                            and cur_parent.generation == parent_gen
+                            and parent_entry.owner_lease_id == lease_id
+                            and all(
+                                b_entry.owner_lease_id == b_lease_id
+                                for b_lease_id, _, b_entry, _ in prepared_branches
+                            )
+                        )
+                        if still_valid:
+                            assert cur_parent is not None
+                            commit_ts = time.monotonic()
+                            cur_parent.last_heartbeat = commit_ts
+                            for (
+                                b_lease_id,
+                                b_gen,
+                                b_entry,
+                                b_rt,
+                            ) in prepared_branches:
                                 (
                                     displaced_env,
                                     displaced_layers,
                                     displaced_sb,
                                 ) = self._commit_env_runtime_locked(
                                     b_entry,
-                                    env_obj=b_env,
-                                    env_layers=b_env_layers,
+                                    env_obj=b_rt.env,
+                                    env_layers=b_rt.env_layers,
                                     set_env=True,
-                                    sandbox=b_sb,
-                                    sandbox_mode=b_sb_mode,
-                                    sandbox_caps=b_sb_caps,
+                                    sandbox=b_rt.sandbox,
+                                    sandbox_mode=b_rt.sandbox_mode,
+                                    sandbox_caps=b_rt.sandbox_caps,
                                     set_sandbox=True,
                                     sandbox_task=parent_options,
                                     update_meta=False,
                                 )
+                                if (
+                                    displaced_env is not None
+                                    or displaced_sb is not None
+                                ):
+                                    displaced_runtimes.append(
+                                        (
+                                            b_entry,
+                                            displaced_env,
+                                            displaced_layers,
+                                            displaced_sb,
+                                        )
+                                    )
                                 self._leases[b_lease_id] = _LeaseRecord(
                                     lease_id=b_lease_id,
                                     env_index=b_entry.env_index,
                                     generation=b_gen,
                                     group_id=cur_parent.group_id,
+                                    last_heartbeat=commit_ts,
                                 )
                                 b_entry.is_forked = True
                                 b_entry.step_count = parent_step_count
@@ -2593,52 +2676,69 @@ class EnvServer(Generic[EnvT]):
                                     if parent_options is not None
                                     else None
                                 )
-                                committed_leases.add(b_lease_id)
-                                _release_branch_inflight(b_entry)
-                        if displaced_env is not None or displaced_sb is not None:
-                            await self._close_uncommitted_runtime(
-                                b_entry,
-                                env_obj=displaced_env,
-                                env_layers=displaced_layers,
-                                sandbox=displaced_sb,
-                            )
-                        if not still_valid:
-                            await self._close_uncommitted_runtime(
-                                b_entry,
-                                env_obj=b_env,
-                                env_layers=b_env_layers,
-                                sandbox=b_sb,
-                            )
-                            raise RPCError(
-                                409,
-                                f"Lease {lease_id!r} or branch {b_lease_id!r} was cancelled "
-                                "or expired during fork.",
-                            )
-
-                        branches_out.append(
-                            {
-                                "lease_id": b_lease_id,
-                                "env_index": b_entry.env_index,
-                                "num_envs": b_entry.num_envs,
-                            }
+                                branches_out.append(
+                                    {
+                                        "lease_id": b_lease_id,
+                                        "env_index": b_entry.env_index,
+                                        "num_envs": b_entry.num_envs,
+                                    }
+                                )
+                            prepared_branches.clear()
+                            _release_branch_inflight()
+                    if not still_valid:
+                        raise RPCError(
+                            409,
+                            f"Lease {lease_id!r} was cancelled or expired during fork.",
                         )
             except BaseException:
-                rb_work: list[_EnvTeardown] = []
+                for _, _, b_entry, b_rt in prepared_branches:
+                    await self._close_uncommitted_runtime(
+                        b_entry,
+                        env_obj=b_rt.env,
+                        env_layers=b_rt.env_layers,
+                        sandbox=b_rt.sandbox,
+                    )
+                prepared_branches.clear()
                 async with self._lease_lock:
-                    for b_lid, b_gen, b_entry in branch_specs:
-                        if b_lid in committed_leases:
+                    for b_lid, _, b_entry in branch_specs:
+                        if b_entry.owner_lease_id == b_lid:
+                            b_entry.owner_lease_id = None
+                    _release_branch_inflight()
+                raise
+            finally:
+                _release_branch_inflight()
+
+            # Phase 3 (post-commit): close any displaced warm runtimes outside the
+            # pre-commit rollback handler; if cancelled before returning, roll back
+            # the newly committed branch leases cleanly.
+            if displaced_runtimes:
+                close_tasks = [
+                    asyncio.create_task(
+                        self._close_uncommitted_runtime(
+                            d_entry,
+                            env_obj=d_env,
+                            env_layers=d_layers,
+                            sandbox=d_sb,
+                        )
+                    )
+                    for d_entry, d_env, d_layers, d_sb in displaced_runtimes
+                ]
+                for task in close_tasks:
+                    self._pending_teardowns.add(task)
+                    task.add_done_callback(self._pending_teardowns.discard)
+                try:
+                    await asyncio.gather(*(asyncio.shield(t) for t in close_tasks))
+                except BaseException:
+                    rb_work: list[_EnvTeardown] = []
+                    async with self._lease_lock:
+                        for b_lid, b_gen, _ in branch_specs:
                             cur = self._leases.get(b_lid)
                             if cur is not None and cur.generation == b_gen:
                                 _, work = self._detach_lease_locked(b_lid)
                                 rb_work.extend(work)
-                        elif b_entry.owner_lease_id == b_lid:
-                            b_entry.owner_lease_id = None
-                    _release_branch_inflight()
-                if rb_work:
-                    await self._finalize_detached_envs(rb_work)
-                raise
-            finally:
-                _release_branch_inflight()
+                    if rb_work:
+                        await asyncio.shield(self._finalize_detached_envs(rb_work))
+                    raise
 
             return {"branches": branches_out}
 

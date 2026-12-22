@@ -63,8 +63,6 @@ def load_tasks() -> None:
     _loaded = True
     for module in _ROBOT_PACKAGES:
         importlib.import_module(module, __name__)
-    env_module = importlib.import_module(".env", __name__)
-    env_module.RealWorldEnv.realworld_setup()
 
 
 @register_env("real", batched=True, lazy=True, physical=True)

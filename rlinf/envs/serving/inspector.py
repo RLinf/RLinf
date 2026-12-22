@@ -186,21 +186,34 @@ class _EnvInspector:
 
     @staticmethod
     def set_thread_device(device: Any) -> None:
-        """Bind the env affinity thread to ``device`` when PyTorch is already loaded."""
-        if device is None or "torch" not in sys.modules:
+        """Bind the current thread to ``device`` when it names an indexed accelerator."""
+        if device is None:
             return
-        torch_mod = sys.modules["torch"]
+        dev_str = str(device).strip()
+        if not dev_str or ":" not in dev_str or dev_str.startswith("cpu:"):
+            return
+        dev_type, _, raw_idx = dev_str.partition(":")
         try:
-            dev = torch_mod.device(device)
-        except Exception:
+            dev_index = int(raw_idx)
+        except ValueError:
             return
-        if dev.type == "cpu" or dev.index is None:
-            return
-        platform = getattr(torch_mod, dev.type, None)
+        torch_mod = sys.modules.get("torch")
+        if torch_mod is None:
+            try:
+                import torch as torch_mod
+            except ImportError:
+                return
+        platform = getattr(torch_mod, dev_type, None)
+        if platform is None:
+            with contextlib.suppress(Exception):
+                from rlinf.scheduler.worker.worker import Worker
+
+                if Worker.torch_device_type == dev_type:
+                    platform = Worker.torch_platform
         set_dev = getattr(platform, "set_device", None)
         if callable(set_dev):
             with contextlib.suppress(Exception):
-                set_dev(dev.index)
+                set_dev(dev_index)
 
     @classmethod
     def collect_class_methods(cls, cls_obj: type[Any]) -> set[str]:
@@ -399,6 +412,20 @@ class _EnvInspector:
             return bool(owner.has_custom_on_release)
         raw_fn = getattr(release_fn, "__func__", release_fn)
         return raw_fn not in (Env.on_release, VectorEnv.on_release)
+
+    @classmethod
+    def has_custom_hold(
+        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
+    ) -> bool:
+        """Return True iff ``env_obj`` overrides the default ``hold`` hook."""
+        hold_fn = cls.resolve_method(env_obj, "hold", layers=layers)
+        if not callable(hold_fn):
+            return False
+        owner = getattr(hold_fn, "__self__", None)
+        if owner is not None and cls._is_process_env(owner):
+            return bool(owner.has_custom_hold)
+        raw_fn = getattr(hold_fn, "__func__", hold_fn)
+        return raw_fn not in (Env.hold, VectorEnv.hold)
 
     @classmethod
     def is_physical(cls, env_obj: Any, *, layers: Sequence[Any] | None = None) -> bool:

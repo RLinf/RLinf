@@ -23,7 +23,9 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
@@ -282,12 +284,73 @@ class ProcessGroupMixin:
     """Helpers for launching and reaping process groups cleanly."""
 
     @staticmethod
-    def terminate_pgid(pgid: int) -> None:
+    def terminate_pgid(pgid: int | None) -> None:
         """Terminate an entire process group directly by ``pgid`` (idempotent)."""
-        try:
+        if pgid is None:
+            return
+        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             os.killpg(pgid, signal.SIGKILL)
+
+    @staticmethod
+    def _pid_dead(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
         except ProcessLookupError:
-            pass
+            return True
+        except PermissionError:
+            return False
+        if sys.platform == "linux":
+            try:
+                stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat_text.rsplit(")", 1)[1].strip().split()[0] in {"Z", "X"}:
+                    return True
+            except OSError:
+                return True
+        return False
+
+    @classmethod
+    def watch_parent_death(
+        cls,
+        parent_pid: int,
+        *,
+        kill_group: bool = False,
+        expect_direct_parent: bool = True,
+        poll_interval_s: float = 0.2,
+    ) -> threading.Event | None:
+        """Watch ``parent_pid`` and terminate self (or own process group) if it exits.
+
+        Returns a stop event to set on normal exit, or ``None`` if ``parent_pid``
+        is already gone and the caller should exit immediately.
+        """
+        initial_ppid = os.getppid()
+
+        def _is_parent_dead() -> bool:
+            if expect_direct_parent:
+                return os.getppid() != parent_pid
+            return os.getppid() != initial_ppid or cls._pid_dead(parent_pid)
+
+        if _is_parent_dead():
+            return None
+
+        stop_evt = threading.Event()
+
+        def _watchdog() -> None:
+            while not stop_evt.wait(poll_interval_s):
+                if _is_parent_dead():
+                    if kill_group:
+                        if os.getpgrp() == os.getpid():
+                            cls.terminate_pgid(os.getpid())
+                        os._exit(1)
+                    with contextlib.suppress(OSError):
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    return
+
+        threading.Thread(
+            target=_watchdog,
+            name="rlinf-parent-watch",
+            daemon=True,
+        ).start()
+        return stop_evt
 
     @staticmethod
     async def run_subprocess_exec(
@@ -575,9 +638,10 @@ class Sandbox(ABC):
         lease: LeaseSpec | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
+        device: Any = None,
     ) -> Any:
         """Host a Python :class:`Env` or :class:`VectorEnv` inside this sandbox (optional)."""
-        del env_fn, manifest, lease, default_num_envs, cfg
+        del env_fn, manifest, lease, default_num_envs, cfg, device
         raise NotImplementedError(
             f"Sandbox {self.sandbox_name!r} does not support host_env()."
         )

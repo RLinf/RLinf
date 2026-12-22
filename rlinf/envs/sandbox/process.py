@@ -162,6 +162,7 @@ class ProcessSandbox(Sandbox):
         lease: LeaseSpec | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
+        device: Any = None,
     ) -> Any:
         """Launch ``env_fn`` inside a dedicated child process and return its handle."""
         from ..process.host import ProcessEnv
@@ -185,6 +186,7 @@ class ProcessSandbox(Sandbox):
             process=effective_cfg,
             default_num_envs=default_num_envs,
             cfg=cfg,
+            device=device,
         )
         self._hosted_env = hosted
         self._started = True

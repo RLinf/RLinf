@@ -217,6 +217,7 @@ When wrapping a single-scene CPU simulator for Hydra training configs, compose `
 
 .. code-block:: python
 
+   import torch
    from rlinf.envs import BatchVectorEnv, ProcessConfig, VectorEnv
 
 
@@ -234,7 +235,14 @@ When wrapping a single-scene CPU simulator for Hydra training configs, compose `
            return self.env.reset(seed=seed, options=options, env_ids=env_ids)
 
        def step(self, actions):
-           return self.env.step(actions)
+           obs, rewards, terminated, truncated, info = self.env.step(actions)
+           return (
+               obs,
+               torch.as_tensor(rewards, dtype=torch.float32),
+               torch.as_tensor(terminated, dtype=torch.bool),
+               torch.as_tensor(truncated, dtype=torch.bool),
+               info,
+           )
 
        def close(self) -> None:
            self.env.close()

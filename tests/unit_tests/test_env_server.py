@@ -5574,6 +5574,9 @@ def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context
             assert not self.active_step, "on_release overlapped an in-flight step()"
             events.append("on_release")
 
+        async def close(self) -> None:
+            events.append("close")
+
     # Plain Env (NO custom on_release) must ALSO block slot reuse while an op is in flight.
     plain_started = asyncio.Event()
     plain_release = asyncio.Event()
@@ -5625,15 +5628,21 @@ def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context
                     await root[0]._invoke_rpc("on_release", (), {})
                 assert rpc_err.value.status == 404
 
-                # Start a blocked step() on slot 0, then release its lease concurrently.
+                # Releasing an idle physical slot runs hold -> on_release and keeps it warm.
+                events.clear()
+                assert await root[1].release() == 1
+                assert events == ["hold", "on_release"]
+                assert srv._envs[1].env is not None
+
+                # Start a blocked step() on physical slot 0, then release its lease concurrently.
                 events.clear()
                 step_task = asyncio.create_task(root[0].step("wait"))
                 await asyncio.wait_for(step_started.wait(), timeout=2.0)
                 rel_task = asyncio.create_task(root[0].release())
                 await asyncio.sleep(0.05)
 
-                # While step() is in flight, hold() has run, on_release() has NOT overlapped,
-                # and another client cannot claim slot 0 yet (409).
+                # While step() is in flight, hold() has run out-of-band, on_release() has NOT
+                # overlapped, and another client cannot claim slot 0 yet (409).
                 assert "hold" in events
                 assert "on_release" not in events
                 async with srv.client() as c_other:
@@ -5644,14 +5653,16 @@ def test_env_lifecycle_on_release_static_spec_inflight_guard_and_session_context
                 allow_step_finish.set()
                 await asyncio.wait_for(step_task, timeout=2.0)
                 await asyncio.wait_for(rel_task, timeout=2.0)
+                # Mid-RPC physical release retires (closes) the instance rather than reusing it warm.
                 assert events == [
                     "step_start:wait",
                     "hold",
                     "step_end:wait",
-                    "on_release",
+                    "close",
                 ]
+                assert srv._envs[0].env is None
 
-                # Now slot 0 is cleanly free for a new client.
+                # Now slot 0 is cleanly free and recreates a fresh instance for the next client.
                 async with srv.client() as c_new:
                     o_new, _ = await c_new[0].reset(seed=5)
                     assert o_new["seed"] == 5
@@ -6245,8 +6256,9 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
             lease: LeaseSpec | None = None,
             default_num_envs: int = 1,
             cfg: Any = None,
+            device: Any = None,
         ) -> Any:
-            del default_num_envs, cfg
+            del default_num_envs, cfg, device
             resolved = self._resolve_lease(manifest, lease)
             self.instance_id = resolved.lease_id
             self._started = True
@@ -9152,7 +9164,7 @@ def test_review_f1_to_f8_physical_teardown_reset_lease_struct_pgid_container_chu
             lines = hook_log.read_text(encoding="utf-8").strip().splitlines()
             assert lines == [f"{pid1}:hold", f"{pid1}:on_release"]
 
-            # 1b. 0.6s step -> out-of-band hold hits 200ms lock timeout, drains, retries hold + on_release.
+            # 1b. Mid-step release on physical ProcessSandbox retires immediately (fresh PID next).
             hook_log.write_text("", encoding="utf-8")
             async with srv.client() as c2:
                 obs2, _ = await c2.reset()
@@ -9162,23 +9174,25 @@ def test_review_f1_to_f8_physical_teardown_reset_lease_struct_pgid_container_chu
                 await c2.release()
                 with contextlib.suppress(Exception):
                     await step_task
-            lines = hook_log.read_text(encoding="utf-8").strip().splitlines()
-            assert lines == [f"{pid1}:hold", f"{pid1}:on_release"]
-
-            # 1c. Stuck 6s step (> 5s drain) -> fail-closed retires instance so next client gets a fresh PID.
-            hook_log.write_text("", encoding="utf-8")
+            assert srv._envs[0].env is None
             async with srv.client() as c3:
                 obs3, _ = await c3.reset()
-                assert obs3["pid"] == pid1
-                stuck_task = asyncio.create_task(c3.step(6.0))
+                pid2 = obs3["pid"]
+                assert pid2 != pid1
+
+            # 1c. Stuck 6s step also retires immediately so next client gets a fresh PID.
+            async with srv.client() as c4:
+                obs4, _ = await c4.reset()
+                assert obs4["pid"] == pid2
+                stuck_task = asyncio.create_task(c4.step(6.0))
                 await asyncio.sleep(0.1)
-                await c3.release()
+                await c4.release()
                 with contextlib.suppress(Exception):
                     await stuck_task
             assert srv._envs[0].env is None
-            async with srv.client() as c4:
-                obs4, _ = await c4.reset()
-                assert obs4["pid"] != pid1
+            async with srv.client() as c5:
+                obs5, _ = await c5.reset()
+                assert obs5["pid"] != pid2
 
         # F2: Timed-out initial reset is released on close(), and short TTL stays alive via heartbeat during initial reset.
         class _SlowResetEnv(Env):
@@ -9249,5 +9263,467 @@ def test_review_f1_to_f8_physical_teardown_reset_lease_struct_pgid_container_chu
             assert rewards.shape == (4, 2)
             assert terms.shape == (4, 2)
             assert truncs.shape == (4, 2)
+
+    asyncio.run(_run_async())
+
+
+class _CrashingProcessEnv(Env):
+    """Child env that exits with code 47 on demand to exercise faulted-slot retirement."""
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        return {"pid": os.getpid()}, {}
+
+    def step(self, action: Any):
+        if action == "crash":
+            os._exit(47)
+        return {"pid": os.getpid(), "a": action}, 0.0, False, False, {}
+
+
+class _DeviceProbeProcessEnv(Env):
+    """Child env reporting current accelerator device across spawn and respawn."""
+
+    def __init__(self, *, cfg: Any = None) -> None:
+        del cfg
+        self.val = 0
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del options
+        self.val = int(seed or 0)
+        return self._state_obs(), {}
+
+    def _state_obs(self) -> dict[str, Any]:
+        import torch
+
+        cur_dev = (
+            int(torch.cuda.current_device()) if torch.cuda.is_available() else None
+        )
+        return {"pid": os.getpid(), "val": self.val, "cuda_dev": cur_dev}
+
+    def step(self, action: Any):
+        self.val += int(action)
+        return self._state_obs(), 0.0, False, False, {}
+
+    def get_state(self) -> bytes:
+        return json.dumps({"val": self.val}).encode("utf-8")
+
+    def load_state(self, state: bytes) -> None:
+        self.val = int(json.loads(state.decode("utf-8"))["val"])
+
+
+class _AsyncChunkVectorEnv(VectorEnv):
+    """Batched VectorEnv with async def step() inheriting default chunk_step()."""
+
+    def __init__(self, *, num_envs: int = 4, **_kwargs: Any) -> None:
+        self.num_envs = int(num_envs)
+        self.pos = torch.zeros(self.num_envs, 2, dtype=torch.float32)
+
+    async def reset(
+        self, *, seed: int | None = None, options: Any = None, env_ids: Any = None
+    ):
+        del seed, options, env_ids
+        self.pos = torch.zeros(self.num_envs, 2, dtype=torch.float32)
+        return {"states": self.pos.clone()}, {}
+
+    async def step(self, actions: Any):
+        act = torch.as_tensor(actions, dtype=torch.float32)
+        self.pos = self.pos + act
+        rewards = torch.ones(self.num_envs, dtype=torch.float32)
+        terminated = torch.zeros(self.num_envs, dtype=torch.bool)
+        truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+        return {"states": self.pos.clone()}, rewards, terminated, truncated, {}
+
+
+class _DocGridGoalEnv(Env):
+    """Single-instance env matching docs/source-*/extending/new_env.rst."""
+
+    def __init__(self) -> None:
+        self.pos = 0
+
+    def reset(self, *, seed: int | None = None, options: Any = None):
+        del seed, options
+        self.pos = 0
+        return {"pos": self.pos}, {}
+
+    def step(self, action: Any):
+        self.pos += int(action)
+        done = self.pos >= 4
+        return {"pos": self.pos}, (1.0 if done else 0.0), done, False, {}
+
+
+class _DocMultiGridSimulator(VectorEnv):
+    """Batched wrapper matching the documented BatchVectorEnv + torch.as_tensor pattern."""
+
+    def __init__(self, cfg: Any = None, num_envs: int = 4, **_kwargs: Any) -> None:
+        self.num_envs = int(num_envs)
+        self.device = "cpu"
+        self.env = BatchVectorEnv(
+            _DocGridGoalEnv,
+            num_envs=self.num_envs,
+            in_process=True,
+            process=ProcessConfig.from_cfg(cfg),
+        )
+
+    def reset(
+        self, *, seed: int | None = None, options: Any = None, env_ids: Any = None
+    ):
+        return self.env.reset(seed=seed, options=options, env_ids=env_ids)
+
+    def step(self, actions: Any):
+        obs, rewards, terminated, truncated, info = self.env.step(actions)
+        return (
+            obs,
+            torch.as_tensor(rewards, dtype=torch.float32),
+            torch.as_tensor(terminated, dtype=torch.bool),
+            torch.as_tensor(truncated, dtype=torch.bool),
+            info,
+        )
+
+    def close(self) -> None:
+        self.env.close()
+
+
+def test_review_r6_invariants_physical_real_device_lease_fork_fault_watchdog_and_async_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F1-F10 invariants: physical VectorEnv hold/retire, side-effect-free real resolve_plan, ProcessSandbox device binding, pre-reset op timeout release, dropped fork GC release, atomic fork TTL, faulted ProcessEnv recovery, nested watchdog reaping, async chunk_step, and documented MultiGridSimulator tensors."""
+    import contextlib
+    import gc
+    import shlex
+    import signal
+
+    from rlinf.envs.install.installer import EnvInstaller
+    from rlinf.envs.real import env as real_env_mod
+    from rlinf.envs.real import load_tasks
+
+    def _pid_alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        if sys.platform == "linux":
+            try:
+                stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                if stat.rsplit(")", 1)[1].strip().split()[0] in {"Z", "X"}:
+                    return False
+            except OSError:
+                return False
+        return True
+
+    # F2: Resolving/loading real env metadata does not trigger RealWorldEnv.realworld_setup().
+    setup_calls: list[str] = []
+    monkeypatch.setattr(
+        real_env_mod.RealWorldEnv,
+        "realworld_setup",
+        staticmethod(lambda: setup_calls.append("called")),
+    )
+    import rlinf.envs.real as real_pkg
+
+    monkeypatch.setattr(real_pkg, "_loaded", False)
+    load_tasks()
+    plan = EnvInstaller().resolve_plan("real")
+    assert plan is not None
+    assert setup_calls == []
+    monkeypatch.undo()
+
+    # F1: Default VectorEnv.hold() raises NotImplementedError for physical=True, and EnvServer retires it on release.
+    class _PhysicalVecNoHold(VectorEnv):
+        physical = True
+
+        def __init__(self, *, num_envs: int = 1, **_kwargs: Any) -> None:
+            self.num_envs = int(num_envs)
+            self.closed = False
+
+        def reset(self, *, seed=None, options=None, env_ids=None):
+            del seed, options, env_ids
+            return {"ok": True}, {}
+
+        def step(self, actions: Any):
+            return {"a": actions}, 0.0, False, False, {}
+
+        def close(self) -> None:
+            self.closed = True
+
+    with pytest.raises(NotImplementedError):
+        _PhysicalVecNoHold().hold()
+
+    async def _run_async() -> None:
+        # F1a: Physical VectorEnv without custom hold() is closed/retired on release, never reused warm.
+        async with EnvServer(_PhysicalVecNoHold, num_envs=1) as srv_no_hold:
+            async with srv_no_hold.client() as c1:
+                await c1.reset()
+                inst1 = srv_no_hold._envs[0].env
+                assert inst1 is not None
+            assert srv_no_hold._envs[0].env is None
+            assert inst1.closed is True
+
+        # F1b: In-process physical VectorEnv released mid-step retires instead of keeping an un-held instance warm.
+        mid_events: list[str] = []
+
+        class _MidStepPhysicalVec(VectorEnv):
+            physical = True
+
+            def __init__(self, *, num_envs: int = 1, **_kwargs: Any) -> None:
+                self.num_envs = int(num_envs)
+                self.instance_tag = object()
+
+            def reset(self, *, seed=None, options=None, env_ids=None):
+                del seed, options, env_ids
+                return {"ok": True}, {}
+
+            def step(self, actions: Any):
+                del actions
+                time.sleep(0.35)
+                mid_events.append("action")
+                return {"ok": True}, 0.0, False, False, {}
+
+            def hold(self) -> None:
+                mid_events.append("hold")
+
+            def close(self) -> None:
+                mid_events.append("close")
+
+        async with EnvServer(_MidStepPhysicalVec, num_envs=1) as srv_mid:
+            async with srv_mid.client() as c1:
+                await c1.reset()
+                first_inst = srv_mid._envs[0].env
+                step_task = asyncio.create_task(c1.step(1))
+                await asyncio.sleep(0.05)
+                await c1.release()
+                with contextlib.suppress(Exception):
+                    await step_task
+            assert srv_mid._envs[0].env is None
+            assert mid_events[-1] == "close"
+            async with srv_mid.client() as c2:
+                await c2.reset()
+                assert srv_mid._envs[0].env is not first_inst
+
+        # F3: ProcessSandbox receives and preserves EnvServer's device across spawn and offload/onload respawn.
+        target_dev = (
+            "cuda:1"
+            if torch.cuda.is_available() and torch.cuda.device_count() >= 2
+            else ("cuda:0" if torch.cuda.is_available() else "cpu")
+        )
+        async with EnvServer(
+            _DeviceProbeProcessEnv,
+            num_envs=1,
+            device=target_dev,
+            sandbox=ProcessSandbox(offload="process_respawn"),
+        ) as srv_dev:
+            async with srv_dev.client() as c_dev:
+                obs_a, _ = await c_dev.reset(seed=7)
+                proc_env = srv_dev._envs[0].env
+                assert proc_env._device == target_dev
+                if target_dev.startswith("cuda:"):
+                    expected_idx = int(target_dev.split(":")[1])
+                    assert obs_a["cuda_dev"] == expected_idx
+                await c_dev.offload()
+                await c_dev.onload()
+                obs_b, *_ = await c_dev.step(3)
+                assert obs_b["val"] == 10
+                assert obs_b["pid"] != obs_a["pid"]
+                if target_dev.startswith("cuda:"):
+                    assert obs_b["cuda_dev"] == int(target_dev.split(":")[1])
+
+        # F4: Timed-out pre-reset op on indexed client[0] still releases auto-claimed lease on close().
+        class _SlowPreResetOpEnv(VectorEnv):
+            def __init__(self, *, num_envs: int = 1, **_kwargs: Any) -> None:
+                self.num_envs = int(num_envs)
+
+            def reset(self, *, seed=None, options=None, env_ids=None):
+                del seed, options, env_ids
+                return {"ok": True}, {}
+
+            def step(self, actions: Any):
+                del actions
+                time.sleep(0.5)
+                return {"ok": True}, 0.0, False, False, {}
+
+        async with EnvServer(_SlowPreResetOpEnv, num_envs=1) as srv_pre:
+            async with EnvClient(
+                srv_pre.url, transport="http-json", timeout_s=0.15
+            ) as c_pre:
+                with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                    await c_pre[0].step(1)
+            assert (await srv_pre.client().health())["active_envs"] == 0
+
+        # F5: Dropped fork branch handles are strongly tracked so root.close() releases them after GC.
+        async with EnvServer(CounterEnv, num_envs=2) as srv_gc:
+            async with srv_gc.client() as c_root:
+                await c_root.reset(seed=1)
+                await c_root.fork(1)  # Intentionally drop returned branch list.
+                gc.collect()
+                assert (await c_root.health())["active_envs"] == 2
+            assert (await srv_gc.client().health())["active_envs"] == 0
+
+        # F6: Slow fork(2) publishes all branches atomically after load_state() so branch 0 never expires mid-fork.
+        class _SlowForkStateEnv(Env):
+            def __init__(self) -> None:
+                self.val = 0
+
+            def reset(self, *, seed=None, options=None):
+                del options
+                self.val = int(seed or 0)
+                return {"val": self.val}, {}
+
+            def step(self, action: Any):
+                self.val += int(action)
+                return {"val": self.val}, 0.0, False, False, {}
+
+            def get_state(self) -> bytes:
+                return json.dumps({"val": self.val}).encode("utf-8")
+
+            def load_state(self, state: bytes) -> None:
+                time.sleep(0.25)
+                self.val = int(json.loads(state.decode("utf-8"))["val"])
+
+        async with EnvServer(_SlowForkStateEnv, num_envs=3, lease_ttl_s=0.35) as srv_fk:
+            async with srv_fk.client() as c_fk:
+                await c_fk.reset(seed=5)
+                b0, b1 = await c_fk.fork(2)
+                o0, *_ = await b0.step(1)
+                o1, *_ = await b1.step(2)
+                assert o0 == {"val": 6}
+                assert o1 == {"val": 7}
+                await b0.close()
+                await b1.close()
+
+        # F7: Crashed ProcessEnv (exit 47) is retired on release AND replaced cleanly on same-lease reset.
+        async with EnvServer(
+            _CrashingProcessEnv, num_envs=1, sandbox=ProcessSandbox()
+        ) as srv_crash:
+            async with srv_crash.client() as c_crash1:
+                o_before, _ = await c_crash1.reset()
+                pid_before = o_before["pid"]
+                with pytest.raises(RPCError):
+                    await c_crash1.step("crash")
+            assert srv_crash._envs[0].env is None
+            async with srv_crash.client() as c_crash2:
+                o_after, _ = await c_crash2.reset()
+                pid_after = o_after["pid"]
+                assert pid_after != pid_before
+                with pytest.raises(RPCError):
+                    await c_crash2.step("crash")
+                o_same_lease, _ = await c_crash2.reset()
+                assert o_same_lease["pid"] != pid_after
+
+        # F8: Abruptly killing IsolatedVenvProcess reaps nested ProcessSandbox _ProcessWorker and its helper.
+        wrapper_py = tmp_path / "r6_alt_python.sh"
+        wrapper_py.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n',
+            encoding="utf-8",
+        )
+        wrapper_py.chmod(0o755)
+        nested_helper_file = tmp_path / "nested_helper.pid"
+        nested_worker_file = tmp_path / "nested_worker.pid"
+        nested_env_mod = tmp_path / "r6_nested_env.py"
+        nested_env_mod.write_text(
+            "import os, pathlib, subprocess, sys, time\n"
+            "from rlinf.envs.env import Env\n"
+            "from rlinf.envs.registry import register_env\n"
+            "@register_env('r6_nested_watchdog_env', batched=False)\n"
+            "class NestedWatchdogEnv(Env):\n"
+            "    def __init__(self, *, cfg=None):\n"
+            "        self.cfg = cfg or {}\n"
+            "        self._helper = None\n"
+            "    def reset(self, *, seed=None, options=None):\n"
+            "        del seed, options\n"
+            "        pathlib.Path(self.cfg['worker_pid_file']).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "        self._helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "        pathlib.Path(self.cfg['helper_pid_file']).write_text(str(self._helper.pid), encoding='utf-8')\n"
+            "        return {'pid': os.getpid()}, {}\n"
+            "    def step(self, action):\n"
+            "        time.sleep(float(action))\n"
+            "        return {'ok': True}, 0.0, False, False, {}\n",
+            encoding="utf-8",
+        )
+        prev_ext = os.environ.get("RLINF_EXT_MODULE")
+        prev_pp = os.environ.get("PYTHONPATH")
+        monkeypatch.setenv("RLINF_EXT_MODULE", "r6_nested_env")
+        monkeypatch.setenv(
+            "PYTHONPATH",
+            f"{tmp_path}:{REPO_ROOT}:{REPO_ROOT / 'tests' / 'unit_tests'}"
+            + (f":{prev_pp}" if prev_pp else ""),
+        )
+        monkeypatch.syspath_prepend(str(tmp_path))
+        import importlib
+
+        importlib.import_module("r6_nested_env")
+        iso_srv = EnvServer.from_name(
+            "r6_nested_watchdog_env",
+            num_envs=1,
+            sandbox=ProcessSandbox(),
+            python=str(wrapper_py),
+            env_cfg={
+                "worker_pid_file": str(nested_worker_file),
+                "helper_pid_file": str(nested_helper_file),
+            },
+        )
+        worker_pid: int | None = None
+        helper_pid: int | None = None
+        try:
+            await iso_srv.start()
+            async with iso_srv.client() as c_iso:
+                await c_iso.reset()
+                worker_pid = int(nested_worker_file.read_text(encoding="utf-8").strip())
+                helper_pid = int(nested_helper_file.read_text(encoding="utf-8").strip())
+                assert _pid_alive(worker_pid) and _pid_alive(helper_pid)
+                step_task = asyncio.create_task(c_iso.step(15.0))
+                await asyncio.sleep(0.15)
+                assert (
+                    iso_srv._isolated_proc is not None
+                    and iso_srv._isolated_proc.proc is not None
+                )
+                # Simulate abrupt SIGKILL of the isolated EnvServer process.
+                os.kill(iso_srv._isolated_proc.proc.pid, signal.SIGKILL)
+                iso_srv._isolated_proc.proc.wait(timeout=5.0)
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(step_task, timeout=3.0)
+            deadline = time.monotonic() + 4.0
+            while (
+                _pid_alive(worker_pid) or _pid_alive(helper_pid)
+            ) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not _pid_alive(worker_pid)
+            assert not _pid_alive(helper_pid)
+        finally:
+            await iso_srv.close()
+            for pid in (worker_pid, helper_pid):
+                if pid is not None and _pid_alive(pid):
+                    with contextlib.suppress(OSError):
+                        os.kill(pid, signal.SIGKILL)
+            EnvRegistry.unregister("r6_nested_watchdog_env")
+            sys.modules.pop("r6_nested_env", None)
+            if prev_ext is None:
+                monkeypatch.delenv("RLINF_EXT_MODULE", raising=False)
+
+        # F9: Default VectorEnv.chunk_step() awaits async def step() cleanly.
+        async with EnvClient.launch(
+            _AsyncChunkVectorEnv, batched=True, num_envs=4
+        ) as c_async_chunk:
+            obs0, _ = await c_async_chunk.reset()
+            assert obs0["states"].shape == (4, 2)
+            obs_list, rewards, terms, truncs, infos = await c_async_chunk.chunk_step(
+                torch.ones(4, 2, 2)
+            )
+            assert len(obs_list) == 2 and len(infos) == 2
+            assert rewards.shape == (4, 2)
+            assert torch.logical_or(terms, truncs).shape == (4, 2)
+
+        # F10: Documented MultiGridSimulator returns batched tensors compatible with EnvWorker.
+        async with EnvClient.launch(
+            _DocMultiGridSimulator, batched=True, num_envs=4
+        ) as c_doc_grid:
+            await c_doc_grid.reset()
+            obs_list, rewards, terms, truncs, infos = await c_doc_grid.chunk_step(
+                torch.ones(4, 2, dtype=torch.int64)
+            )
+            assert len(obs_list) == 2 and len(infos) == 2
+            assert isinstance(rewards, torch.Tensor) and rewards.shape == (4, 2)
+            assert isinstance(terms, torch.Tensor) and terms.shape == (4, 2)
+            assert isinstance(truncs, torch.Tensor) and truncs.shape == (4, 2)
+            assert torch.logical_or(terms, truncs).shape == (4, 2)
 
     asyncio.run(_run_async())

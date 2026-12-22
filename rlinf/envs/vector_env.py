@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import inspect
 import numbers
 import operator
 import sys
@@ -97,13 +98,22 @@ class VectorEnv(ABC):
             raise ValueError(
                 f"Expected positive chunk length in chunk_actions, got {chunk_len}."
             )
+        first = self.step(step_slices[0])
+        if inspect.isawaitable(first):
+            return self._finish_async_chunk_step(first, step_slices[1:])
+        results = [first]
+        for step_actions in step_slices[1:]:
+            results.append(self.step(step_actions))
+        return self._pack_chunk_steps(results)
+
+    @classmethod
+    def _pack_chunk_steps(cls, step_results: list[Any]) -> Any:
         obs_list: list[Any] = []
         rewards: list[Any] = []
         terminations: list[Any] = []
         truncations: list[Any] = []
         infos_list: list[Any] = []
-        for step_actions in step_slices:
-            obs, reward, terminated, truncated, info = self.step(step_actions)
+        for obs, reward, terminated, truncated, info in step_results:
             obs_list.append(obs)
             rewards.append(reward)
             terminations.append(terminated)
@@ -111,11 +121,20 @@ class VectorEnv(ABC):
             infos_list.append(info)
         return (
             obs_list,
-            self._stack_chunk_values(rewards),
-            self._stack_chunk_values(terminations),
-            self._stack_chunk_values(truncations),
+            cls._stack_chunk_values(rewards),
+            cls._stack_chunk_values(terminations),
+            cls._stack_chunk_values(truncations),
             infos_list,
         )
+
+    async def _finish_async_chunk_step(
+        self, first_awaitable: Awaitable[Any], rest_slices: list[Any]
+    ) -> Any:
+        results = [await first_awaitable]
+        for step_actions in rest_slices:
+            res = self.step(step_actions)
+            results.append(await res if inspect.isawaitable(res) else res)
+        return self._pack_chunk_steps(results)
 
     def prepare_actions(self, raw_chunk_actions: Any, context: ActionContext) -> Any:
         """Adapt raw policy action chunks into this environment's action format."""
@@ -129,6 +148,10 @@ class VectorEnv(ABC):
 
     def hold(self) -> None | Awaitable[None]:
         """Put physical hardware in a safe idle state when a lease expires or shuts down."""
+        if self.physical:
+            raise NotImplementedError(
+                f"Physical environment {type(self).__name__} must implement hold()."
+            )
         return None
 
     def on_release(self) -> None | Awaitable[None]:

@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from rlinf.scheduler.connection import LocalConnection
 
+from ..sandbox.base import ProcessGroupMixin
 from .config import OffloadMode, ProcessConfig, StartMethod
 from .worker import _CloudpickleBox, _ProcessWorker
 
@@ -63,6 +65,7 @@ class ProcessEnv(Generic[EnvT]):
         daemon: bool | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
+        device: Any = None,
     ) -> None:
         if not callable(env_fn):
             raise TypeError(
@@ -83,6 +86,7 @@ class ProcessEnv(Generic[EnvT]):
         self._process_cfg: ProcessConfig = resolved_cfg
         self._rpc_timeout_s: float | None = resolved_cfg.rpc_timeout_s
         self._default_num_envs = int(default_num_envs)
+        self._device: str | None = str(device) if device is not None else None
         self.cfg = cfg
 
         # Lock hierarchy: _rpc_lock serializes active RPCs; _state_lock is a short
@@ -105,6 +109,7 @@ class ProcessEnv(Generic[EnvT]):
             "spec": {},
         }
         self._remote_has_custom_on_release: bool = False
+        self._remote_has_custom_hold: bool = False
         self._remote_physical: bool = False
         self._remote_hooks: frozenset[str] = frozenset()
         self._reset_has_var_kw: bool = True
@@ -150,6 +155,12 @@ class ProcessEnv(Generic[EnvT]):
             return self._closed
 
     @property
+    def is_faulted(self) -> bool:
+        """Whether the child process faulted due to crash, disconnect, or timeout."""
+        with self._state_lock:
+            return self._faulted_reason is not None
+
+    @property
     def is_alive(self) -> bool:
         """Whether the backing child process is currently running."""
         with self._state_lock:
@@ -172,6 +183,11 @@ class ProcessEnv(Generic[EnvT]):
     def has_custom_on_release(self) -> bool:
         """Whether the child environment overrides :meth:`Env.on_release`."""
         return self._remote_has_custom_on_release
+
+    @property
+    def has_custom_hold(self) -> bool:
+        """Whether the child environment overrides :meth:`Env.hold`."""
+        return self._remote_has_custom_hold
 
     @property
     def physical(self) -> bool:
@@ -247,6 +263,8 @@ class ProcessEnv(Generic[EnvT]):
                 self._process_cfg,
                 True,
                 self._default_num_envs,
+                self._device,
+                os.getpid(),
             ),
             daemon=self._process_cfg.daemon,
         )
@@ -301,6 +319,9 @@ class ProcessEnv(Generic[EnvT]):
                 self._remote_methods = frozenset(payload.get("methods") or ())
                 self._remote_has_custom_on_release = bool(
                     payload.get("has_custom_on_release", False)
+                )
+                self._remote_has_custom_hold = bool(
+                    payload.get("has_custom_hold", False)
                 )
                 self._remote_physical = bool(payload.get("physical", False))
                 self._remote_hooks = frozenset(payload.get("hooks") or ())
@@ -678,7 +699,7 @@ class ProcessEnv(Generic[EnvT]):
                 proc.kill()
             with contextlib.suppress(Exception):
                 proc.join(timeout=1.0)
-        _ProcessWorker.terminate_process_group(pid)
+        ProcessGroupMixin.terminate_pgid(pid)
         if conn is not None:
             peer_dead = (not graceful) or (proc is not None and proc.exitcode != 0)
             drained = False
