@@ -278,6 +278,7 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "aggregation", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
 )
@@ -1617,6 +1618,7 @@ def _run_redirected_entrypoint(tmp_path, outcome):
     )
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     result = _run_redirected_entrypoint(tmp_path, "return")
 
@@ -1624,6 +1626,7 @@ def test_redirected_entrypoint_exits_zero_and_keeps_its_log(tmp_path):
     assert "entrypoint ran" in (tmp_path / "exp" / "log" / "main.log").read_text()
 
 
+@pytest.mark.cpu_only
 def test_redirected_entrypoint_failure_is_not_reported_as_success(tmp_path):
     # Hydra catches the exception and calls sys.exit(1) itself, so the failure
     # never reaches sys.excepthook.
@@ -2837,6 +2840,7 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -2926,6 +2930,7 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     ("counts", "num_groups"),
     [
@@ -3081,6 +3086,7 @@ def _source_weights_process(rank, redistribute, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("redistribute", [False, True])
 def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistribute):
     mp.spawn(
@@ -3275,6 +3281,7 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     mp.spawn(
@@ -3378,6 +3385,7 @@ def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
     mp.spawn(
@@ -3530,6 +3538,7 @@ class TestMegatronModelConfig:
                 validate_megatron_cfg(actor)
                 validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("backend", ["sglang", "vllm"])
     @pytest.mark.parametrize("actor_present", [False, True])
@@ -3585,6 +3594,7 @@ class TestMegatronModelConfig:
         if actor_present:
             assert OmegaConf.to_container(result.actor) == original_actor
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("task", ["sft", "reasoning"])
     @pytest.mark.parametrize("explicit_null", [False, True])
@@ -3728,6 +3738,7 @@ class TestMegatronModelConfig:
             assert result.model.model_type == model_type
             assert result.megatron.get("mbridge", False) is bool(mbridge)
 
+    @pytest.mark.cpu_only
     @pytest.mark.placement
     @pytest.mark.parametrize("explicit_type", [False, True])
     @pytest.mark.parametrize(
@@ -4100,6 +4111,7 @@ def _run_kl_probe(rank, init_file):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_update_kl_probe_dp(tmp_path):
     mp.spawn(
         _run_kl_probe,
@@ -6347,6 +6359,7 @@ def _all_reduce_dict_gloo_avg_process(rank: int, init_file: str):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     # 2-rank Gloo: AVG is emulated via SUM / world_size without touching Worker.torch_platform.
     mp.spawn(

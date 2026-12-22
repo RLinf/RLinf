@@ -805,12 +805,12 @@ jobs:
               - 'rlinf/workers/sft/fsdp_steam_sft_worker.py'
               - 'rlinf/models/embodiment/mlp_policy/**'
               - '.github/workflows/unit-tests.yml'
+              - 'tests/unit_tests/pytest.ini'
             unit_accel: &unit_accel
               - 'tests/conftest.py'
               - 'tests/unit_tests/test_channel.py'
               - 'tests/unit_tests/test_cluster_config.py'
               - 'tests/unit_tests/test_comm.py'
-              - 'tests/unit_tests/test_env_server.py'
               - 'tests/unit_tests/test_fsdp.py'
               - 'tests/unit_tests/test_models.py'
               - 'tests/unit_tests/test_retriever.py'

@@ -502,6 +502,7 @@ def _check_fp32_master_fsdp2_checkpoint(
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("reshard_after_forward", [True, False])
 def test_fp32_master_adamw_fsdp2_checkpoint_on_two_cpu_ranks(
     tmp_path, reshard_after_forward
@@ -2122,6 +2123,7 @@ def _check_dagger_lerobot_ranks(rank, root):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_dagger_lerobot_distributed_metrics_and_checkpoint_failure(tmp_path):
     _spawn_with_timeout(_check_dagger_lerobot_ranks, args=(tmp_path,), nprocs=2)
 
@@ -2388,6 +2390,7 @@ def _multi_turn_fsdp_uneven_inference(rank, dynamic, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_multi_turn_fsdp_inference_aligns_uneven_dp_forwards(tmp_path, dynamic):
     _spawn_with_timeout(
@@ -2869,6 +2872,7 @@ def _prefix_async_uneven_replay(rank, rendezvous):
         worker.replay_service.replay_buffer.close()
 
 
+@pytest.mark.cpu_only
 def test_prefix_async_replay_drains_without_rank_collectives(tmp_path):
     _spawn_with_timeout(
         _prefix_async_uneven_replay,
@@ -3101,6 +3105,7 @@ def _ema_reshard_worker(rank, world_size, rendezvous, ckpt_dir, mode, expected_w
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_ema_checkpoint_reshard_across_world_sizes(tmp_path):
     ckpt_2_to_1 = str(tmp_path / "ema_reshard_2_to_1")
     # Save on 2 ranks (FSDP2 sharded DTensor), load on 1 rank (scale-down reshard).
@@ -5466,6 +5471,7 @@ def _fsdp2_muon_dcp_worker(rank, world_size, rendezvous, ckpt_dir, mode):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp2_muon_dcp_checkpoint_reshard_and_offload_multi_rank(tmp_path):
     ckpt_dir = str(tmp_path / "muon_dcp_ckpt")
     _spawn_with_timeout(
@@ -8037,6 +8043,7 @@ def _check_fsdp_cross_dp_dynamic_batch_parity(rank: int, init_file: str, ref_pat
             dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_fsdp_actor_dynamic_batch_cross_dp_rank_parity(tmp_path, monkeypatch):
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
     from rlinf.workers.actor.fsdp_actor_worker import compute_rollout_train_kl
@@ -9182,6 +9189,7 @@ def _ma_fsdp2_multimodal_visual_sync_worker(rank, dynamic, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_ma_fsdp2_multimodal_visual_sync_no_deadlock(tmp_path, dynamic):
     """Multi-rank FSDP2 VLM forward+backward succeeds when rank 0 runs an image
@@ -9520,6 +9528,7 @@ def _ma_fsdp2_mixed_image_video_sync_worker(rank, rendezvous):
         dist.destroy_process_group()
 
 
+@pytest.mark.cpu_only
 def test_ma_fsdp2_multimodal_mixed_image_video_sync_no_deadlock(tmp_path):
     """FSDP2 visual sync matches collective counts when rank 0 has both image
     and video (2 visual calls) while rank 1 has image-only (1 visual call)."""

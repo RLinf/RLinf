@@ -386,6 +386,7 @@ def test_staging_ring_buffer_wraparound_out_of_order_and_saturation():
     s3.release()
 
 
+@pytest.mark.cpu_only
 def test_init_false_dataclass_and_zero_ray_aiohttp_layering():
     """Unregistered init=False dataclasses round-trip and transport/connection stay Ray/aiohttp-free."""
     codec = BinaryFrameCodec()
@@ -622,6 +623,7 @@ def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkey
     asyncio.run(_run())
 
 
+@pytest.mark.cpu_only
 def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
     """Abrupt RLinf client exit cleans up its server Connection without hanging."""
     server_script = tmp_path / "srv.py"
@@ -706,6 +708,7 @@ def test_http_server_recovers_after_abrupt_client_crash(tmp_path):
             srv_proc.wait(timeout=5)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
     """Verify zero-Gloo CPUTensorGroup for 2-rank P2P (small+SHM+async) and 3-rank broadcast."""
     child_code = "\n".join(
@@ -783,6 +786,7 @@ def test_cpu_tensor_group_p2p_shm_and_binomial_broadcast(tmp_path):
             _cleanup_procs(procs)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_bidirectional_stress_all_dtypes_and_4rank_broadcast(tmp_path):
     """Stress real multi-process CPUTensorGroup across concurrent P2P, 4-rank broadcast, and forced TCP."""
     child_code = "\n".join(
@@ -904,6 +908,7 @@ def test_cpu_tensor_group_bidirectional_stress_all_dtypes_and_4rank_broadcast(tm
             _cleanup_procs(procs)
 
 
+@pytest.mark.cpu_only
 def test_cpu_tensor_group_peer_crash_propagates_error_without_hanging(tmp_path):
     """Abrupt peer exit must fail pending async recv work promptly."""
     child_code = "\n".join(
@@ -1201,6 +1206,7 @@ class _HTTPClientWorker(Worker):
             await self.close_all_http()
 
 
+@pytest.mark.cpu_only
 @pytest.mark.placement
 def test_worker_first_class_http_server_and_client_discovery():
     """Workers create/register/connect/close HTTP servers through first-class Worker APIs."""
@@ -3272,6 +3278,7 @@ def test_wave10_host_id_shm_mount_and_auto_transport_fast_fallback(monkeypatch):
     asyncio.run(_check_fast_fallback())
 
 
+@pytest.mark.cpu_only
 def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp_path):
     """SHMBufferPool.attach across spawned children emits zero resource_tracker KeyErrors; nested structured NumPy dtypes round-trip."""
     # M4: Parent creates SHMBufferPool, spawned child attaches & reads & closes,
@@ -3356,6 +3363,7 @@ def test_wave12_shm_spawn_resource_tracker_and_nested_structured_numpy_dtype(tmp
         )
 
 
+@pytest.mark.cpu_only
 def test_http_zero_torch_and_zero_ray_standalone_and_mixed_peers(tmp_path):
     """HTTPServer/HTTPClient/BinaryFrameCodec run without torch/ray/numpy and interoperate with PyTorch peers."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
