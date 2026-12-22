@@ -156,9 +156,10 @@ class Env(ABC):
     """Single-instance environment contract hosted by :class:`EnvServer`.
 
     Subclasses implement :meth:`reset` and :meth:`step`. Set ``physical = True``
-    on hardware-backed tasks so the server retires the instance on lease end
-    (calling ``request_stop()`` if implemented and waiting for active calls to
-    finish before :meth:`close`) rather than keeping it warm for another lease.
+    on hardware-backed tasks so the server hosts them in-process (rejecting
+    ``ProcessSandbox``) and retires the instance on lease end (calling
+    ``request_stop()`` if implemented and waiting for active calls to exit
+    before :meth:`close`) rather than keeping it warm for another lease.
     """
 
     physical: ClassVar[bool] = False

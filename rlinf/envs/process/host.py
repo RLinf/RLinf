@@ -119,7 +119,6 @@ class ProcessEnv(Generic[EnvT]):
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        self._remote_physical: bool = False
         self._remote_hooks: frozenset[str] = frozenset()
         self._reset_has_var_kw: bool = True
         self._reset_params: frozenset[str] = frozenset()
@@ -231,8 +230,8 @@ class ProcessEnv(Generic[EnvT]):
 
     @property
     def physical(self) -> bool:
-        """Whether the child environment controls physical hardware."""
-        return self._remote_physical
+        """Whether the child environment controls physical hardware (always ``False``)."""
+        return False
 
     def supports_hook(self, name: str) -> bool:
         """Return whether the child environment defines an optional server hook."""
@@ -358,8 +357,13 @@ class ProcessEnv(Generic[EnvT]):
                         "in ProcessEnv: ProcessEnv serializes RPCs on one worker thread "
                         "and cannot deliver out-of-band request_stop() calls."
                     )
+                if payload.get("physical", False):
+                    raise ValueError(
+                        "Cannot host a physical environment (physical=True) in ProcessEnv: "
+                        "busy teardown terminates the child process without running close(). "
+                        "Run physical environments in-process instead."
+                    )
                 self._remote_methods = frozenset(payload.get("methods") or ())
-                self._remote_physical = bool(payload.get("physical", False))
                 self._remote_hooks = frozenset(payload.get("hooks") or ())
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
                 self._reset_params = frozenset(payload.get("reset_params") or ())

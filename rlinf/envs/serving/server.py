@@ -1295,8 +1295,21 @@ class EnvServer(Generic[EnvT]):
         mode = _EnvInspector.resolve_sandbox_mode(
             self._manifest.name, factory, sb, caps
         )
+        is_physical = self._manifest.physical or _EnvInspector.is_physical(
+            _EnvInspector.unwrap_factory(factory)
+        )
+        if is_physical and mode is SandboxMode.HOST and isinstance(sb, ProcessSandbox):
+            raise ValueError(
+                f"Cannot host physical environment {self._manifest.name!r} inside "
+                "ProcessSandbox: busy teardown terminates the child process without "
+                "running close(). Run physical environments in-process instead."
+            )
         if sb is None:
-            if enable_offload and _EnvInspector.supports_state_offload(factory):
+            if (
+                not is_physical
+                and enable_offload
+                and _EnvInspector.supports_state_offload(factory)
+            ):
                 auto_sb = (
                     ProcessSandbox.from_process_config(proc_cfg)
                     if proc_cfg is not None

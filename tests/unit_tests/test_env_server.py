@@ -5275,9 +5275,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
 
 
 class _SubprocessLifecycleEnv(Env):
-    """Top-level Env for testing ProcessEnv / EnvServer(process=True) across spawn."""
-
-    physical = True
+    """Top-level Env for testing ProcessEnv / EnvServer(sandbox=ProcessSandbox()) across spawn."""
 
     def __init__(self, *, seed_offset: int = 0, fail_close: bool = False) -> None:
         self.seed_offset = int(seed_offset)
@@ -5315,7 +5313,7 @@ def test_process_env_lifecycle_error_propagation_nonblocking_close_and_timeout()
     """ProcessEnv forwards RPCs, filters reset kwargs, propagates errors, and force-kills hung children."""
     with ProcessEnv(_SubprocessLifecycleEnv) as penv:
         assert penv.is_alive and penv.is_healthy and not penv.is_closed
-        assert penv.physical is True
+        assert penv.physical is False
         assert penv.reset_signature_info == (False, frozenset({"seed"}))
         child_pid = penv.get_pid()
         assert child_pid != os.getpid()
@@ -5407,8 +5405,8 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
                 assert res.exit_code == 0 and res.stdout == "venv+injected"
 
         # Mode A (hosted in ProcessSandbox): each hosted instance gets its own child process,
-        # preserves static_spec, filters reset kwargs, retires physical envs via close(),
-        # and shuts down promptly even if a child call is hung.
+        # preserves static_spec, filters reset kwargs, stays warm on release (and spawns a
+        # fresh child after explicit close_env()), and shuts down promptly if a child call hangs.
         async with EnvServer(
             _SubprocessLifecycleEnv,
             num_envs=2,
@@ -5427,8 +5425,11 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
                 assert info0["seed_offset"] == 0 and info1["seed_offset"] == 1
                 assert obs0["pos"] == 10 and obs1["pos"] == 11
 
-                # Releasing physical subprocess instance retires it so next reset spawns a fresh child.
+                # Releasing a non-physical subprocess env keeps it warm; close_env() retires it.
                 await root[0].release()
+                obs0_warm, _ = await root[0].reset(seed=1)
+                assert obs0_warm["pid"] == obs0["pid"]
+                await root[0].close_env()
                 obs0_next, _ = await root[0].reset(seed=1)
                 assert obs0_next["pid"] != obs0["pid"]
 
@@ -7730,7 +7731,7 @@ def test_batched_flag_process_is_start_daemon_preserve_and_narrow_exports() -> N
 
 
 class _MarkerPhysicalEnv(Env):
-    """Physical env writing hold markers to disk so in-process and subprocess hold() are observable."""
+    """Physical env writing close markers to disk for in-process retirement tests."""
 
     physical = True
 
@@ -7905,15 +7906,13 @@ def test_physical_hold_paused_state_partial_factory_and_caller_registration(
             EnvRegistry.unregister("unit_lazy_phys_env")
 
         p_proc = tmp_path / "close_proc.txt"
-        async with EnvServer(
-            functools.partial(_MarkerPhysicalEnv, str(p_proc)),
-            sandbox=ProcessSandbox(),
-        ) as srv:
-            async with srv.client() as c:
-                await c.reset()
-                await c.release()
-                assert p_proc.read_text(encoding="utf-8").splitlines() == ["close"]
-        assert p_proc.read_text(encoding="utf-8").splitlines() == ["close"]
+        with pytest.raises(ValueError, match="Cannot host physical environment"):
+            EnvServer(
+                functools.partial(_MarkerPhysicalEnv, str(p_proc)),
+                sandbox=ProcessSandbox(),
+            )
+        with pytest.raises(ValueError, match="Cannot host a physical environment"):
+            ProcessEnv(functools.partial(_MarkerPhysicalEnv, str(p_proc)))
 
         # 4. NF3: paused_envs excludes uninitialized slots, clears on ProcessEnv auto-onload,
         #    and clears when a paused sandbox is replaced on task change.
@@ -9147,54 +9146,77 @@ def test_review_f1_to_f8_physical_teardown_reset_lease_struct_pgid_container_chu
     assert parsed_serve.lease_ttl_s == 45.0
 
     async def _run_async() -> None:
-        # F1: Physical ProcessSandbox env always retires via close() on idle release,
-        # mid-step release, or stuck step (never reused warm across leases).
+        # F1: ProcessSandbox/ProcessEnv reject physical=True environments so busy teardown
+        # never SIGKILLs physical hardware mid-step without close(); in-process physical
+        # environments with cooperative request_stop() abort active steps before close()
+        # across release(), close_env(), and cancel_group().
         hook_log = tmp_path / "phys_hooks.log"
-        async with EnvServer(
-            _PhysicalProcessHookEnv,
-            num_envs=1,
-            sandbox=ProcessSandbox(),
-            env_cfg={"log_path": str(hook_log)},
-        ) as srv:
-            # 1a. Idle release -> graceful close(), retired (fresh PID next).
-            async with srv.client() as c1:
-                obs1, _ = await c1.reset()
-                pid1 = obs1["pid"]
-            assert srv._envs[0].env is None
-            lines = hook_log.read_text(encoding="utf-8").strip().splitlines()
-            assert lines == [f"{pid1}:close"]
+        with pytest.raises(ValueError, match="Cannot host physical environment"):
+            EnvServer(
+                _PhysicalProcessHookEnv,
+                num_envs=1,
+                sandbox=ProcessSandbox(),
+                env_cfg={"log_path": str(hook_log)},
+            )
+        with pytest.raises(ValueError, match="Cannot host a physical environment"):
+            ProcessEnv(
+                functools.partial(_PhysicalProcessHookEnv, {"log_path": str(hook_log)})
+            )
 
-            # 1b. Mid-step release on physical ProcessSandbox retires immediately (fresh PID next).
-            hook_log.write_text("", encoding="utf-8")
-            async with srv.client() as c2:
-                obs2, _ = await c2.reset()
-                pid2 = obs2["pid"]
-                assert pid2 != pid1
-                step_task = asyncio.create_task(c2.step(0.6))
-                await asyncio.sleep(0.1)
-                await c2.release()
-                with contextlib.suppress(Exception):
-                    await step_task
-            assert srv._envs[0].env is None
-            async with srv.client() as c3:
-                obs3, _ = await c3.reset()
-                pid3 = obs3["pid"]
-                assert pid3 != pid2
+        coop_events: list[str] = []
+        coop_started = threading.Event()
 
-            # 1c. Stuck 6s step also retires immediately so next client gets a fresh PID.
-            async with srv.client() as c4:
-                obs4, _ = await c4.reset()
-                pid4 = obs4["pid"]
-                assert pid4 != pid3
-                stuck_task = asyncio.create_task(c4.step(6.0))
-                await asyncio.sleep(0.1)
-                await c4.release()
-                with contextlib.suppress(Exception):
-                    await stuck_task
-            assert srv._envs[0].env is None
-            async with srv.client() as c5:
-                obs5, _ = await c5.reset()
-                assert obs5["pid"] != pid4
+        class _CoopPhysicalEnv(Env):
+            physical = True
+
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+
+            def reset(self, *, seed: int | None = None, options: Any = None):
+                del seed, options
+                self._stop.clear()
+                return {"ok": True}, {}
+
+            def step(self, action: Any):
+                del action
+                coop_events.append("step_start")
+                coop_started.set()
+                if self._stop.wait(timeout=5.0):
+                    coop_events.append("step_aborted")
+                    raise InterruptedError("stopped cooperatively")
+                coop_events.append("step_completed")
+                return {"ok": True}, 0.0, False, False, {}
+
+            def request_stop(self) -> None:
+                coop_events.append("request_stop")
+                self._stop.set()
+
+            def close(self) -> None:
+                coop_events.append("close")
+
+        async with EnvServer(_CoopPhysicalEnv, num_envs=1) as phys_srv:
+            for trigger in ("release", "close_env", "cancel_group"):
+                coop_events.clear()
+                coop_started.clear()
+                async with phys_srv.client() as c_phys, phys_srv.client() as c_adm:
+                    await c_phys.reset(group_id="g-phys")
+                    step_t = asyncio.create_task(c_phys.step(1))
+                    await asyncio.to_thread(coop_started.wait, 5.0)
+                    if trigger == "release":
+                        await c_phys.release()
+                    elif trigger == "close_env":
+                        await c_phys.close_env()
+                    else:
+                        assert await c_adm.cancel_group("g-phys") == 1
+                    with contextlib.suppress(Exception):
+                        await step_t
+                assert phys_srv._envs[0].env is None
+                assert coop_events == [
+                    "step_start",
+                    "request_stop",
+                    "step_aborted",
+                    "close",
+                ], f"Unexpected cooperative stop sequence for {trigger}: {coop_events}"
 
         # F2: Timed-out initial reset is released on close(), and short TTL stays alive via heartbeat during initial reset.
         class _SlowResetEnv(Env):

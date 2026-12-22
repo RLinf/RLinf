@@ -118,7 +118,7 @@
 结合沙箱运行不可信代码（注入模式）
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-bench），在 ``__init__`` 中声明 ``sandbox: Sandbox``。``EnvServer`` 会为每个活跃实例启动隔离的工作区或容器沙箱（例如 ``LocalSandbox`` 或 ``ContainerSandbox``）并注入构造函数。评测逻辑与隐藏测试集保留在可信的服务端侧，沙箱内的命令无法访问或篡改它们：
+Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-bench），在 ``__init__`` 中声明 ``sandbox: Sandbox``。服务端会为每个活跃实例启动隔离沙箱（例如 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``）并注入构造函数。评测逻辑与隐藏测试集保留在可信的服务端侧，沙箱内的命令无法访问或篡改它们：
 
 .. code-block:: python
 
@@ -601,7 +601,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 
    .. tab-item:: 注入沙箱 Env
 
-      无需 GPU、PyTorch 或 Ray，验证 ``Env(sandbox=...)`` 的隔离文件写入、命令执行、评测与工作区分叉：
+      无需 GPU、PyTorch 或 Ray，验证 ``Env(sandbox=...)`` 的工作区文件写入、命令执行、评测与分叉。此本地快速验证使用 ``LocalSandbox`` 仅运行可信命令；不可信代码请改用 ``NonoSandbox``、``BwrapSandbox`` 或 ``ContainerSandbox``：
 
       .. code-block:: bash
 

@@ -118,7 +118,7 @@ Because this environment does not declare a ``sandbox`` parameter, ``EnvServer``
 Running Inside a Sandbox (Injected Sandbox)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-When an agent runs untrusted shell commands or modifies files (for example a coding benchmark or SWE-bench), declare ``sandbox: Sandbox`` on ``__init__``. ``EnvServer`` starts an isolated workspace or container sandbox (such as ``LocalSandbox`` or ``ContainerSandbox``) per active instance and injects it into your environment. Your grading logic and hidden test suites stay outside the sandbox on the trusted server side, so untrusted agent commands cannot tamper with them:
+When an agent runs untrusted shell commands or modifies files (for example a coding benchmark or SWE-bench), declare ``sandbox: Sandbox`` on ``__init__``. The server starts an isolated sandbox (such as ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox``) per active instance and injects it into your environment. Your grading logic and hidden test suites stay outside the sandbox on the trusted server side, so untrusted agent commands cannot tamper with them:
 
 .. code-block:: python
 
@@ -601,7 +601,7 @@ Verify your environment locally on CPU before launching a Ray job:
 
    .. tab-item:: Injected Sandbox Env
 
-      Verify an ``Env(sandbox=...)`` coding task with isolated file writes, command execution, grading, and workspace branching without GPU, PyTorch, or Ray:
+      Verify an ``Env(sandbox=...)`` coding task with workspace file writes, command execution, grading, and branching without GPU, PyTorch, or Ray. This quick local check uses ``LocalSandbox`` for trusted commands only; use ``NonoSandbox``, ``BwrapSandbox``, or ``ContainerSandbox`` for untrusted code:
 
       .. code-block:: bash
 
