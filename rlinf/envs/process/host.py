@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import multiprocessing
+import multiprocessing.util
 import os
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -62,6 +63,7 @@ class ProcessEnv(Generic[EnvT]):
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
         default_num_envs: int = 1,
         cfg: Any = None,
@@ -79,6 +81,7 @@ class ProcessEnv(Generic[EnvT]):
             num_threads=num_threads,
             cpu_affinity=cpu_affinity,
             env_vars=env_vars,
+            cwd=cwd,
             daemon=daemon,
         )
 
@@ -96,10 +99,18 @@ class ProcessEnv(Generic[EnvT]):
         self._state_lock = threading.Lock()
         self._conn: LocalConnection | None = None
         self._proc: BaseProcess | None = None
+        self._live_handles: list[Any] = [None, None]
         self._saved_state: bytes | None = None
         self._offloaded: bool = False
         self._closed: bool = False
         self._faulted_reason: str | None = None
+        # Run before multiprocessing._exit_function joins non-daemon children.
+        self._exit_finalizer = multiprocessing.util.Finalize(
+            self,
+            self._finalize_child_handles,
+            args=(self._state_lock, self._live_handles),
+            exitpriority=0,
+        )
 
         self._remote_methods: frozenset[str] = frozenset()
         self._remote_meta: dict[str, Any] = {
@@ -108,8 +119,6 @@ class ProcessEnv(Generic[EnvT]):
             "supports_cooperative_stop": False,
             "spec": {},
         }
-        self._remote_has_custom_on_release: bool = False
-        self._remote_has_custom_hold: bool = False
         self._remote_physical: bool = False
         self._remote_hooks: frozenset[str] = frozenset()
         self._reset_has_var_kw: bool = True
@@ -120,6 +129,34 @@ class ProcessEnv(Generic[EnvT]):
         self._pending_is_start: bool | None = None
 
         self._spawn()
+
+    @staticmethod
+    def _finalize_child_handles(
+        state_lock: threading.Lock,
+        live_handles: list[Any],
+    ) -> None:
+        with state_lock:
+            conn: LocalConnection | None = live_handles[0]
+            proc: BaseProcess | None = live_handles[1]
+            live_handles[0] = None
+            live_handles[1] = None
+        if conn is None and proc is None:
+            return
+        pid = proc.pid if proc is not None else None
+        if proc is not None and proc.is_alive():
+            with contextlib.suppress(Exception):
+                proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.join(timeout=1.0)
+        if proc is not None and proc.is_alive():
+            with contextlib.suppress(Exception):
+                proc.kill()
+            with contextlib.suppress(Exception):
+                proc.join(timeout=0.5)
+        ProcessGroupMixin.terminate_pgid(pid)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close(peer_dead=True)
 
     @property
     def process_config(self) -> ProcessConfig:
@@ -167,6 +204,19 @@ class ProcessEnv(Generic[EnvT]):
             return self._proc is not None and self._proc.is_alive()
 
     @property
+    def is_healthy(self) -> bool:
+        """Whether this host is open, unfaulted, and either offloaded or backed by a live child."""
+        with self._state_lock:
+            return (
+                not self._closed
+                and self._faulted_reason is None
+                and (
+                    self._offloaded
+                    or (self._proc is not None and self._proc.is_alive())
+                )
+            )
+
+    @property
     def remote_methods(self) -> frozenset[str]:
         """Public RPC method names exported by the child environment."""
         methods = set(self._remote_methods)
@@ -178,16 +228,6 @@ class ProcessEnv(Generic[EnvT]):
     def remote_meta(self) -> dict[str, Any]:
         """Static metadata captured from the child environment on startup."""
         return dict(self._remote_meta)
-
-    @property
-    def has_custom_on_release(self) -> bool:
-        """Whether the child environment overrides :meth:`Env.on_release`."""
-        return self._remote_has_custom_on_release
-
-    @property
-    def has_custom_hold(self) -> bool:
-        """Whether the child environment overrides :meth:`Env.hold`."""
-        return self._remote_has_custom_hold
 
     @property
     def physical(self) -> bool:
@@ -285,6 +325,8 @@ class ProcessEnv(Generic[EnvT]):
                 closed_during_spawn = False
                 self._conn = parent_conn
                 self._proc = proc
+                self._live_handles[0] = parent_conn
+                self._live_handles[1] = proc
         if closed_during_spawn:
             with contextlib.suppress(Exception):
                 proc.terminate()
@@ -317,12 +359,6 @@ class ProcessEnv(Generic[EnvT]):
                         "and cannot deliver out-of-band request_stop() calls."
                     )
                 self._remote_methods = frozenset(payload.get("methods") or ())
-                self._remote_has_custom_on_release = bool(
-                    payload.get("has_custom_on_release", False)
-                )
-                self._remote_has_custom_hold = bool(
-                    payload.get("has_custom_hold", False)
-                )
                 self._remote_physical = bool(payload.get("physical", False))
                 self._remote_hooks = frozenset(payload.get("hooks") or ())
                 self._reset_has_var_kw = bool(payload.get("reset_has_var_kw", True))
@@ -492,22 +528,13 @@ class ProcessEnv(Generic[EnvT]):
         payload: Any,
         *,
         method_name: str,
-        lock_timeout_s: float | None = None,
     ) -> Any:
-        if lock_timeout_s is None:
-            self._rpc_lock.acquire()
-        elif not self._rpc_lock.acquire(timeout=lock_timeout_s):
-            raise TimeoutError(
-                f"ProcessEnv is busy in another RPC; timed out acquiring lock for {method_name}()."
-            )
-        try:
+        with self._rpc_lock:
             with self._state_lock:
                 is_offloaded = self._offloaded
             if is_offloaded:
                 self._onload_locked()
             return self._send_op_locked(op, payload, method_name=method_name)
-        finally:
-            self._rpc_lock.release()
 
     def call(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
         """Invoke ``method_name(*args, **kwargs)`` on the child environment."""
@@ -531,16 +558,6 @@ class ProcessEnv(Generic[EnvT]):
     def step(self, *args: Any, **kwargs: Any) -> Any:
         """Forward ``step()`` to the child environment."""
         return self.call("step", *args, **kwargs)
-
-    def on_release(self) -> Any:
-        """Forward ``on_release()`` to the child environment."""
-        return self.call("on_release")
-
-    def hold(self) -> Any:
-        """Forward ``hold()`` to the child environment without stalling behind a hung RPC."""
-        return self._send_op(
-            "call", ("hold", (), {}), method_name="hold", lock_timeout_s=0.2
-        )
 
     def offload(self, *args: Any, keep_state: bool | None = None, **kwargs: Any) -> Any:
         """Snapshot state (optional) and terminate the child process to release memory.
@@ -659,6 +676,8 @@ class ProcessEnv(Generic[EnvT]):
             proc = self._proc
             self._conn = None
             self._proc = None
+            self._live_handles[0] = None
+            self._live_handles[1] = None
         if conn is None and proc is None:
             return
 
@@ -732,6 +751,7 @@ class ProcessEnv(Generic[EnvT]):
             self._offloaded = False
             self._faulted_reason = None
         self._terminate(graceful=True)
+        self._exit_finalizer.cancel()
 
     def __enter__(self) -> ProcessEnv[EnvT]:
         return self

@@ -66,8 +66,8 @@ class LocalConnection:
     non-CPU accelerator tensors transfer via :class:`AccelPlane` IPC handles.
     """
 
-    # Wire header: [1B mode][1B flags/ack_kind][2B pool_name_len][4B nbytes][8B shm_offset]
-    _HEADER_STRUCT: ClassVar[struct.Struct] = struct.Struct("<BBHIQ")
+    # Wire header: [1B mode][1B flags/ack_kind][2B pool_name_len][8B nbytes][8B shm_offset]
+    _HEADER_STRUCT: ClassVar[struct.Struct] = struct.Struct("<BBHQQ")
     _MODE_INLINE: ClassVar[int] = 1
     _MODE_SHM: ClassVar[int] = 2
     _MODE_ACK: ClassVar[int] = 3
@@ -83,7 +83,7 @@ class LocalConnection:
     _ACK_IPC_FRAME: ClassVar[bytes] = _HEADER_STRUCT.pack(_MODE_ACK, _ACK_IPC, 0, 0, 0)
 
     _SOCK_BUF_BYTES: ClassVar[int] = 4 * 1024 * 1024
-    _MAX_FRAME_BYTES: ClassVar[int] = 256 * 1024 * 1024
+    _MAX_FRAME_BYTES: ClassVar[int] = 4 * 1024 * 1024 * 1024
     _MAX_IOV_BATCH: ClassVar[int] = 64
     _SHM_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024
     _MIN_SHM_POOL_BYTES: ClassVar[int] = 2 * 1024 * 1024
@@ -112,7 +112,9 @@ class LocalConnection:
         self._sock: socket.socket | None = sock
         self._is_owner_end = is_owner_end
         self._closed = False
-        self._codec = BinaryFrameCodec(compression="none")
+        self._codec = BinaryFrameCodec(
+            compression="none", max_decompressed_bytes=self._MAX_FRAME_BYTES
+        )
         self._send_shm_box: list[SHMBufferPool | None] = [None]
         self._recv_shm_box: list[SHMBufferPool | None] = [None]
         self._sent_pool_name: str | None = None
@@ -312,10 +314,10 @@ class LocalConnection:
             return sock
 
     def _alloc_recv_buffer(self, nbytes: int) -> bytearray | np.ndarray:
-        """Allocate a writable receive buffer, reusing idle pre-faulted arrays for large frames."""
+        """Allocate a writable receive buffer, reusing idle pre-faulted arrays for medium frames."""
         if _np is None or nbytes < self._SHM_THRESHOLD_BYTES:
             return bytearray(nbytes)
-        if _IDLE_BUCKET_REFCOUNT is None:
+        if _IDLE_BUCKET_REFCOUNT is None or nbytes > self._MAX_SHM_POOL_BYTES:
             return _np.empty(nbytes, dtype=_np.uint8)
         cap = 1 << (nbytes - 1).bit_length()
         with self._lock:
@@ -498,7 +500,7 @@ class LocalConnection:
         deadline: float | None = None,
         allow_idle_timeout: bool = True,
     ) -> tuple[int, Any]:
-        # Phase 1: read fixed 16-byte frame header and short-circuit ACK frames.
+        # Phase 1: read fixed 20-byte frame header and short-circuit ACK frames.
         self._recv_exact_into(
             sock,
             self._hdr_mv,

@@ -230,6 +230,8 @@ class EnvClient(Generic[EnvT]):
         )
         self._child_views: set[EnvClient[Any]] = set()
         self._indexed_views: dict[int, EnvClient[EnvT]] = {}
+        self._pending_branch_leases: dict[str, str] = {}
+        self._own_pending_branch_leases: set[str] = set()
         self._parent_view: EnvClient[Any] | None = None
         self._parent_view_index: int | None = None
 
@@ -1097,9 +1099,64 @@ class EnvClient(Generic[EnvT]):
         reply = await self._post_lease_op("/evaluate", payload)
         return EvalResult.from_dict(reply)
 
+    async def _release_pending_branch_leases(
+        self, branch_ids: Sequence[str] | None = None
+    ) -> None:
+        """Best-effort release of unconfirmed fork branch leases tracked on the root client."""
+        pending = self._root_client._pending_branch_leases
+        targets = (
+            [(lid, pending[lid]) for lid in branch_ids if lid in pending]
+            if branch_ids is not None
+            else list(pending.items())
+        )
+        for b_lease_id, target_url in targets:
+            http = self._shared_clients.get(target_url.rstrip("/"))
+            if http is None:
+                pending.pop(b_lease_id, None)
+                self._own_pending_branch_leases.discard(b_lease_id)
+                continue
+            try:
+                await asyncio.shield(
+                    http.post(
+                        "/release",
+                        {"lease_id": b_lease_id},
+                        timeout_s=15.0,
+                    )
+                )
+            except BaseException:
+                continue
+            pending.pop(b_lease_id, None)
+            self._own_pending_branch_leases.discard(b_lease_id)
+
     async def fork(self, n: int) -> list[EnvClient[EnvT]]:
         """Fork the current episode state/workspace into ``n`` independent clients."""
-        reply = await self._post_lease_op("/fork", {"n": int(n)})
+        count = int(n)
+        await self.connect()
+        branch_lease_ids = (
+            [f"fork-{uuid.uuid4().hex[:12]}" for _ in range(count)] if count > 0 else []
+        )
+        target_url = (self._bound_url or self.url).rstrip("/")
+        pending = self._root_client._pending_branch_leases
+        for b_lid in branch_lease_ids:
+            pending[b_lid] = target_url
+            self._own_pending_branch_leases.add(b_lid)
+        try:
+            reply = await self._post_lease_op(
+                "/fork",
+                {"n": count, "branch_lease_ids": branch_lease_ids},
+            )
+        except RPCError:
+            for b_lid in branch_lease_ids:
+                pending.pop(b_lid, None)
+                self._own_pending_branch_leases.discard(b_lid)
+            raise
+        except BaseException:
+            await self._release_pending_branch_leases(branch_lease_ids)
+            raise
+        for b_lid in branch_lease_ids:
+            pending.pop(b_lid, None)
+            self._own_pending_branch_leases.discard(b_lid)
+
         fallback_url = (self._bound_url or self.url).rstrip("/")
         table_by_key = {
             (str(e["url"]).rstrip("/"), int(e["env_index"])): e for e in self._env_table
@@ -1259,8 +1316,15 @@ class EnvClient(Generic[EnvT]):
                         await child.close()
                 self._child_views.clear()
                 self._indexed_views.clear()
+                with contextlib.suppress(Exception):
+                    await self._release_pending_branch_leases()
                 await self._cleanup_owned_resources()
             else:
+                if self._own_pending_branch_leases:
+                    with contextlib.suppress(Exception):
+                        await self._release_pending_branch_leases(
+                            list(self._own_pending_branch_leases)
+                        )
                 self._detach_from_parent()
 
     def __getattr__(self, name: str) -> Any:
@@ -1343,7 +1407,14 @@ class EnvClient(Generic[EnvT]):
                     await child.close()
             self._child_views.clear()
             self._indexed_views.clear()
+            with contextlib.suppress(Exception):
+                await self._release_pending_branch_leases()
         else:
+            if self._own_pending_branch_leases:
+                with contextlib.suppress(Exception):
+                    await self._release_pending_branch_leases(
+                        list(self._own_pending_branch_leases)
+                    )
             self._detach_from_parent()
 
         if self._lease_active:

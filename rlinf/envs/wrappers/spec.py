@@ -16,12 +16,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import functools
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal, overload
+from typing import Any
 
 from ..manifest import EnvManifest, cfg_get, import_target, to_plain_data
 
@@ -209,53 +208,6 @@ def normalize_wrappers(
             f"Expected a sequence of wrappers, got {type(wrappers).__name__}."
         )
     return tuple(WrapperSpec.from_value(item) for item in wrappers)
-
-
-@overload
-def apply_wrappers(
-    env: Any,
-    wrappers: Sequence[WrapperSpec],
-    ctx: WrapperContext | None = None,
-    *,
-    return_layers: Literal[False] = False,
-) -> Any: ...
-
-
-@overload
-def apply_wrappers(
-    env: Any,
-    wrappers: Sequence[WrapperSpec],
-    ctx: WrapperContext | None = None,
-    *,
-    return_layers: Literal[True],
-) -> tuple[Any, tuple[Any, ...]]: ...
-
-
-def apply_wrappers(
-    env: Any,
-    wrappers: Sequence[WrapperSpec],
-    ctx: WrapperContext | None = None,
-    *,
-    return_layers: bool = False,
-) -> Any:
-    """Wrap ``env`` through ``wrappers`` in order (innermost first, outermost last)."""
-    wrapped = env
-    built: list[Any] = []
-    try:
-        for spec in wrappers:
-            wrapped = spec.apply(wrapped, ctx=ctx)
-            built.append(wrapped)
-    except BaseException:
-        for layer in reversed([env, *built]):
-            close_fn = getattr(layer, "close", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    close_fn()
-                break
-        raise
-    if return_layers:
-        return wrapped, tuple(reversed([env, *built]))
-    return wrapped
 
 
 def build_wrappers_from_cfg(

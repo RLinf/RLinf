@@ -183,5 +183,9 @@ class BwrapSandbox(LocalWorkspaceSandbox):
         if env:
             merged_env.update(env)
         return await self.run_subprocess_exec(
-            argv, cwd=self.workdir, env=merged_env, timeout_s=timeout_s
+            argv,
+            cwd=self.workdir,
+            env=merged_env,
+            timeout_s=timeout_s,
+            active_procs=self._active_procs,
         )

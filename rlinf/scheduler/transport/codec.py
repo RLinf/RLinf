@@ -312,7 +312,9 @@ class _BlobSlabReader:
             or offset < 0
             or stored_nbytes < 0
             or raw_nbytes < 0
-            or raw_nbytes > self._codec.max_decompressed_bytes
+            or (
+                codec_name != "none" and raw_nbytes > self._codec.max_decompressed_bytes
+            )
             or offset + stored_nbytes > self.payload_len
         ):
             raise ValueError(

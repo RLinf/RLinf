@@ -359,6 +359,7 @@ class ProcessGroupMixin:
         cwd: Path,
         env: dict[str, str],
         timeout_s: float | None = None,
+        active_procs: set[asyncio.subprocess.Process] | None = None,
     ) -> ExecResult:
         """Run ``argv`` in a new session so timeouts and cancellations kill the whole tree."""
         loop = asyncio.get_running_loop()
@@ -371,6 +372,8 @@ class ProcessGroupMixin:
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
         )
+        if active_procs is not None:
+            active_procs.add(proc)
         timed_out = False
         try:
             if timeout_s is not None:
@@ -389,6 +392,9 @@ class ProcessGroupMixin:
             ProcessGroupMixin.terminate_pgid(proc.pid)
             await proc.wait()
             raise
+        finally:
+            if active_procs is not None:
+                active_procs.discard(proc)
         duration_s = loop.time() - start
         return ExecResult(
             exit_code=exit_code,
@@ -397,6 +403,25 @@ class ProcessGroupMixin:
             timed_out=timed_out,
             duration_s=duration_s,
         )
+
+    @staticmethod
+    async def terminate_active_procs(
+        active_procs: set[asyncio.subprocess.Process],
+        *,
+        wait_timeout_s: float = 5.0,
+    ) -> int:
+        """Kill all tracked command process groups and await exit; return count signalled."""
+        procs = list(active_procs)
+        signalled = 0
+        for proc in procs:
+            if proc.returncode is None:
+                ProcessGroupMixin.terminate_pgid(proc.pid)
+                signalled += 1
+        for proc in procs:
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=wait_timeout_s)
+        return signalled
 
 
 class Sandbox(ABC):
@@ -678,6 +703,10 @@ class Sandbox(ABC):
     async def health(self) -> bool:
         """Return whether the sandbox is alive and accepting operations."""
 
+    async def terminate_active_execs(self) -> None:
+        """Terminate and reap any commands currently running inside this sandbox."""
+        return None
+
     async def reset(self) -> None:
         """Clear transient episode state so warm recycling never leaks data."""
         raise NotImplementedError(
@@ -707,6 +736,7 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         super().__init__(**kwargs)
         self._runtime_env: dict[str, str] = {}
         self._owns_workdir: bool = False
+        self._active_procs: set[asyncio.subprocess.Process] = set()
 
     async def start(
         self: _LocalWorkspaceSelfT,
@@ -763,7 +793,11 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         if env:
             merged_env.update(env)
         return await self.run_subprocess_exec(
-            argv, cwd=run_cwd, env=merged_env, timeout_s=timeout_s
+            argv,
+            cwd=run_cwd,
+            env=merged_env,
+            timeout_s=timeout_s,
+            active_procs=self._active_procs,
         )
 
     async def put_file(self, rel_path: str, content: bytes) -> None:
@@ -782,13 +816,18 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
     async def health(self) -> bool:
         return self._alive and self.workdir is not None and self.workdir.is_dir()
 
+    async def terminate_active_execs(self) -> None:
+        await self.terminate_active_procs(self._active_procs)
+
     async def reset(self) -> None:
         self._require_alive()
         assert self.workdir is not None
+        await self.terminate_active_execs()
         CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def close(self) -> None:
         self._alive = False
+        await self.terminate_active_execs()
         if self._owns_workdir and self.workdir is not None:
             self.remove_workspace(self.workdir)
         self._owns_workdir = False

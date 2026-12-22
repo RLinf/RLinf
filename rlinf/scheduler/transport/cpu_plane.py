@@ -86,7 +86,7 @@ class SocketStreamIO:
     """Shared blocking socket I/O and host-identity helpers for CPU transport."""
 
     SOCK_BUF_BYTES: ClassVar[int] = 4 * 1024 * 1024
-    MAX_FRAME_BYTES: ClassVar[int] = 256 * 1024 * 1024
+    MAX_FRAME_BYTES: ClassVar[int] = 4 * 1024 * 1024 * 1024
     MAX_IOV_BATCH: ClassVar[int] = 64
 
     @staticmethod

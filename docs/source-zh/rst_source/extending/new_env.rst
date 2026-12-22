@@ -63,9 +63,6 @@
    * - ``get_state()`` / ``load_state()``
      - 可选
      - 保存与恢复环境状态，用于分支采样（``fork``）或子进程重启显存卸载。
-   * - ``on_release()``
-     - 可选
-     - 客户端释放复用实例时清理本轮状态。
    * - ``static_spec(cfg)``
      - 可选
      - 返回静态元信息（如接口 schema），供客户端在首次 ``reset`` 前读取。
@@ -290,6 +287,9 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
    * - ``get_state()`` / ``load_state()``
      - 可选
      - 与训练 worker 共享 GPU 时序列化并恢复模拟器状态。
+   * - ``update_reset_state_ids()``
+     - 可选
+     - 在两次采样之间推进重置状态序列（``VectorEnv`` 默认为空实现）。
 
 已有的 ``gym.Env`` 封装只要满足上述契约并以 ``batched=True`` 注册，同样可以直接接入。若模拟器需要独立的操作系统进程（如 IsaacLab 的 ``AppLauncher`` 或主线程渲染），环境类本身保持为普通 ``VectorEnv`` 即可，在注册或配置中指定 ``sandbox="process"`` 便由服务端托管，无需在模拟器里自建子进程。
 
@@ -321,6 +321,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
            self.num_envs = num_envs
            self.seed = cfg.seed + seed_offset
            self.max_episode_steps = cfg.max_episode_steps
+           self.auto_reset = bool(getattr(cfg, "auto_reset", False))
            self.device = torch.device("cpu")
            self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
 
@@ -336,13 +337,19 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
        def reset(self, *, seed=None, options=None, env_ids=None):
            if seed is not None:
                self._generator.manual_seed(seed)
-           self.pos.zero_()
-           self.target = (
-               torch.rand(self.num_envs, 2, generator=self._generator, device=self.device)
+           if env_ids is None:
+               ids = torch.arange(self.num_envs, device=self.device)
+           else:
+               ids = torch.as_tensor(
+                   env_ids, dtype=torch.long, device=self.device
+               ).reshape(-1)
+           self.pos[ids] = 0.0
+           self.target[ids] = (
+               torch.rand(len(ids), 2, generator=self._generator, device=self.device)
                * 2.0
                - 1.0
            )
-           self.elapsed_steps.zero_()
+           self.elapsed_steps[ids] = 0
            return self._get_obs(), {}
 
        def step(self, actions: torch.Tensor | np.ndarray):
@@ -356,8 +363,16 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
            reward = -dist
            terminated = dist < 0.05
            truncated = self.elapsed_steps >= self.max_episode_steps
+           obs = self._get_obs()
            info = {"distance": dist, "success": terminated}
-           return self._get_obs(), reward, terminated, truncated, info
+           if self.auto_reset:
+               done_ids = torch.nonzero(terminated | truncated, as_tuple=False).squeeze(
+                   -1
+               )
+               if done_ids.numel() > 0:
+                   info["final_observation"] = {k: v.clone() for k, v in obs.items()}
+                   obs, _ = self.reset(env_ids=done_ids)
+           return obs, reward, terminated, truncated, info
 
 .. dropdown:: 可选：GPU 状态卸载（``get_state`` 与 ``load_state``）
 

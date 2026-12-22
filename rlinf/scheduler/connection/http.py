@@ -206,7 +206,8 @@ class HTTPServer:
     JSON_TAGGED_HEADER: ClassVar[str] = "X-RLinf-JSON-Tagged"
     RPC_ERROR_HEADER: ClassVar[str] = "X-RLinf-RPC-Error"
 
-    _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 256 * 1024 * 1024
+    # 2 GiB - 1: fits aiohttp's Cython WebSocketReader 32-bit unsigned int limit.
+    _DEFAULT_CLIENT_MAX_SIZE: ClassVar[int] = 2 * 1024 * 1024 * 1024 - 1
     _DEFAULT_STAGING_RING_BYTES: ClassVar[int] = 4 * 1024 * 1024
     _DEFAULT_COALESCE_THRESHOLD_BYTES: ClassVar[int] = 256 * 1024
     _DEFAULT_DIRECT_THRESHOLD_BYTES: ClassVar[int] = 64 * 1024

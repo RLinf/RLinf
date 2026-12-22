@@ -90,9 +90,7 @@ class _EnvInspector:
     """Stateless helpers for env MRO inspection, wrapping, device normalization, and serialization."""
 
     EXCLUDED_RPC_METHODS: ClassVar[frozenset[str]] = (
-        RESERVED_CLIENT_NAMES
-        | _GYM_WRAPPER_INTROSPECTION_METHODS
-        | {"on_release", "static_spec"}
+        RESERVED_CLIENT_NAMES | _GYM_WRAPPER_INTROSPECTION_METHODS | {"static_spec"}
     )
     # Local Python scatter/gather helpers on BatchVectorEnv; never exposed over /rpc.
     EXCLUDED_BATCH_METHODS: ClassVar[frozenset[str]] = frozenset(
@@ -363,7 +361,7 @@ class _EnvInspector:
         """Resolve the outermost callable ``method_name`` along ``env_obj``'s chain."""
         for target in cls.walk_chain(env_obj, layers=layers):
             if cls._is_process_env(target):
-                if method_name in ("reset", "step", "on_release", "hold", "close"):
+                if method_name in ("reset", "step", "close"):
                     return getattr(target, method_name)
                 if method_name in target._SERVER_HOOKS:
                     return (
@@ -398,34 +396,6 @@ class _EnvInspector:
                 if callable(val):
                     return val
         return None
-
-    @classmethod
-    def has_custom_on_release(
-        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
-    ) -> bool:
-        """Return True iff ``env_obj`` overrides the default no-op ``on_release`` hook."""
-        release_fn = cls.resolve_method(env_obj, "on_release", layers=layers)
-        if not callable(release_fn):
-            return False
-        owner = getattr(release_fn, "__self__", None)
-        if owner is not None and cls._is_process_env(owner):
-            return bool(owner.has_custom_on_release)
-        raw_fn = getattr(release_fn, "__func__", release_fn)
-        return raw_fn not in (Env.on_release, VectorEnv.on_release)
-
-    @classmethod
-    def has_custom_hold(
-        cls, env_obj: Any, *, layers: Sequence[Any] | None = None
-    ) -> bool:
-        """Return True iff ``env_obj`` overrides the default ``hold`` hook."""
-        hold_fn = cls.resolve_method(env_obj, "hold", layers=layers)
-        if not callable(hold_fn):
-            return False
-        owner = getattr(hold_fn, "__self__", None)
-        if owner is not None and cls._is_process_env(owner):
-            return bool(owner.has_custom_hold)
-        raw_fn = getattr(hold_fn, "__func__", hold_fn)
-        return raw_fn not in (Env.hold, VectorEnv.hold)
 
     @classmethod
     def is_physical(cls, env_obj: Any, *, layers: Sequence[Any] | None = None) -> bool:

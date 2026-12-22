@@ -88,6 +88,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._paused: bool = False
         self._tainted: bool = False
         self._executed: bool = False
+        self._active_procs: set[asyncio.subprocess.Process] = set()
 
     def is_recyclable(self) -> bool:
         """Executed or paused containers must not be recycled into the warm standby pool."""
@@ -338,12 +339,17 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
             cwd_in_container=cwd_in_container,
             env=env,
         )
-        res = await self.run_subprocess_exec(
-            argv,
-            cwd=self.workdir,
-            env=dict(os.environ),
-            timeout_s=timeout_s,
-        )
+        try:
+            res = await self.run_subprocess_exec(
+                argv,
+                cwd=self.workdir,
+                env=dict(os.environ),
+                timeout_s=timeout_s,
+                active_procs=self._active_procs,
+            )
+        except asyncio.CancelledError:
+            self._tainted = True
+            raise
         if res.timed_out:
             self._tainted = True
         return res
@@ -381,9 +387,14 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         )
         return rc == 0 and stdout.strip().lower() == "true false"
 
+    async def terminate_active_execs(self) -> None:
+        if await self.terminate_active_procs(self._active_procs) > 0:
+            self._tainted = True
+
     async def reset(self) -> None:
         self._require_alive()
         assert self.workdir is not None
+        await self.terminate_active_execs()
         CoWWorkspaceMixin.clear_directory(self.workdir)
 
     async def pause(self) -> None:
@@ -420,6 +431,7 @@ class ContainerSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self._alive = False
         self._paused = False
         self._tainted = False
+        await self.terminate_active_execs()
         cid = self.container_id
         self.container_id = None
         if cid is not None and self._cli:

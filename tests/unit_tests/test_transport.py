@@ -8217,3 +8217,49 @@ def test_standalone_sync_connection_does_not_leak_pinned_transports():
     gc.collect()
     assert t_ref() is None
     assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+
+def test_local_connection_and_process_env_support_large_payloads_above_256mib():
+    """Verify >256 MiB CPU arrays and offload bytes succeed without pinning huge recv caches."""
+    import threading
+
+    from rlinf.scheduler.connection import LocalConnection
+
+    # 1. LocalConnection transfers a ~281 MiB RGB-batch-sized array (32*10*480*640*3? 294,912,000 B)
+    #    cleanly over inline UDS streaming without retaining a >128 MiB recv cache entry.
+    payload_bytes = 294_912_000
+    arr = np.empty(payload_bytes, dtype=np.uint8)
+    arr[0] = 7
+    arr[payload_bytes // 2] = 42
+    arr[-1] = 99
+
+    parent, child = LocalConnection.pair()
+    received: list[Any] = []
+    send_err: list[BaseException] = []
+
+    def _sender() -> None:
+        try:
+            child.send({"rgb": arr}, timeout=30.0)
+        except BaseException as exc:
+            send_err.append(exc)
+
+    t = threading.Thread(target=_sender, daemon=True)
+    t.start()
+    try:
+        msg = parent.recv(timeout=30.0)
+        received.append(msg)
+        t.join(timeout=30.0)
+        assert not send_err, f"Unexpected send error: {send_err[0]!r}"
+        got = received[0]["rgb"]
+        assert isinstance(got, np.ndarray)
+        assert got.nbytes == payload_bytes
+        assert int(got[0]) == 7
+        assert int(got[payload_bytes // 2]) == 42
+        assert int(got[-1]) == 99
+        # Oversized (>128 MiB) recv buffers must not be cached in _recv_buf_cache.
+        assert all(
+            cap <= LocalConnection._MAX_SHM_POOL_BYTES for cap in parent._recv_buf_cache
+        )
+    finally:
+        parent.close()
+        child.close()

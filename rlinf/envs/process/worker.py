@@ -21,6 +21,7 @@ import faulthandler
 import inspect
 import logging
 import multiprocessing
+import multiprocessing.util
 import numbers
 import operator
 import os
@@ -357,8 +358,6 @@ class _ProcessWorker:
             "meta": meta,
             "has_cooperative_stop": bool(meta.get("supports_cooperative_stop", False))
             or callable(_EnvInspector.resolve_method(self._env, "request_stop")),
-            "has_custom_on_release": _EnvInspector.has_custom_on_release(self._env),
-            "has_custom_hold": _EnvInspector.has_custom_hold(self._env),
             "physical": _EnvInspector.is_physical(self._env),
             "hooks": hooks,
             "reset_has_var_kw": reset_has_var_kw,
@@ -530,12 +529,50 @@ class _ProcessPool(Generic[EnvT]):
         self._async_runner = _SyncAsyncRunner(owner="BatchVectorEnv(in_process=True)")
         self._conns: list[LocalConnection] = []
         self._procs: list[BaseProcess] = []
+        self._live_handles: list[Any] = [[], []]
         self._saved_states: list[bytes] | None = None
         self._offloaded: bool = False
         self._faulted_reason: str | None = None
         self._closed: bool = False
+        # Run before multiprocessing._exit_function joins non-daemon children.
+        self._exit_finalizer = multiprocessing.util.Finalize(
+            self,
+            self._finalize_worker_handles,
+            args=(self._live_handles,),
+            exitpriority=0,
+        )
 
         self._spawn_all()
+
+    @staticmethod
+    def _finalize_worker_handles(live_handles: list[Any]) -> None:
+        conns: list[LocalConnection] = list(live_handles[0])
+        procs: list[BaseProcess] = list(live_handles[1])
+        live_handles[0] = []
+        live_handles[1] = []
+        for proc in procs:
+            if proc.is_alive():
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+        term_deadline = time.monotonic() + 1.0
+        for proc in procs:
+            if proc.is_alive():
+                with contextlib.suppress(Exception):
+                    proc.join(timeout=max(0.0, term_deadline - time.monotonic()))
+        for proc in procs:
+            if proc.is_alive():
+                with contextlib.suppress(Exception):
+                    proc.kill()
+        kill_deadline = time.monotonic() + 0.5
+        for proc in procs:
+            if proc.is_alive():
+                with contextlib.suppress(Exception):
+                    proc.join(timeout=max(0.0, kill_deadline - time.monotonic()))
+        for proc in procs:
+            ProcessGroupMixin.terminate_pgid(proc.pid)
+        for conn in conns:
+            with contextlib.suppress(Exception):
+                conn.close(peer_dead=True)
 
     def __len__(self) -> int:
         return len(self._env_fns)
@@ -799,10 +836,14 @@ class _ProcessPool(Generic[EnvT]):
 
             self._conns = conns
             self._procs = procs
+            self._live_handles[0] = conns
+            self._live_handles[1] = procs
         except BaseException:
             if not self._conns and conns:
                 self._conns = conns
                 self._procs = procs
+                self._live_handles[0] = conns
+                self._live_handles[1] = procs
                 self._shutdown_workers(graceful=False)
             raise
 
@@ -1069,6 +1110,8 @@ class _ProcessPool(Generic[EnvT]):
         procs = self._procs
         self._conns = []
         self._procs = []
+        self._live_handles[0] = []
+        self._live_handles[1] = []
 
         interrupted = False
         try:
@@ -1128,3 +1171,4 @@ class _ProcessPool(Generic[EnvT]):
         self._offloaded = False
         self._faulted_reason = None
         self._shutdown_workers(graceful=True)
+        self._exit_finalizer.cancel()

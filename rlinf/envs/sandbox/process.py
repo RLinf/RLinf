@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, ClassVar, TypeVar
@@ -50,7 +51,8 @@ class ProcessSandbox(Sandbox):
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
-        daemon: bool = True,
+        cwd: str | os.PathLike[str] | None = None,
+        daemon: bool = False,
     ) -> None:
         super().__init__(env_vars=env_vars)
         self._process_cfg = ProcessConfig(
@@ -60,6 +62,7 @@ class ProcessSandbox(Sandbox):
             num_threads=num_threads,
             cpu_affinity=(tuple(cpu_affinity) if cpu_affinity is not None else None),
             env_vars=dict(self.env_vars),
+            cwd=os.fspath(cwd) if cwd is not None else None,
             daemon=daemon,
         )
         self._hosted_env: Any = None
@@ -91,6 +94,10 @@ class ProcessSandbox(Sandbox):
         return self._process_cfg.cpu_affinity
 
     @property
+    def cwd(self) -> str | None:
+        return self._process_cfg.cwd
+
+    @property
     def daemon(self) -> bool:
         return self._process_cfg.daemon
 
@@ -104,6 +111,7 @@ class ProcessSandbox(Sandbox):
             num_threads=cfg.num_threads,
             cpu_affinity=cfg.cpu_affinity,
             env_vars=cfg.env_vars,
+            cwd=cfg.cwd,
             daemon=cfg.daemon,
         )
 
@@ -210,11 +218,7 @@ class ProcessSandbox(Sandbox):
         if not self._alive:
             return False
         if self._hosted_env is not None:
-            return (
-                not self._hosted_env.is_closed
-                and not self._hosted_env.is_faulted
-                and (self._hosted_env.is_offloaded or self._hosted_env.is_alive)
-            )
+            return bool(self._hosted_env.is_healthy)
         return True
 
     async def pause(self) -> None:

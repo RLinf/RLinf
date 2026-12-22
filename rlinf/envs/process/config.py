@@ -89,7 +89,10 @@ class ProcessConfig:
             ``os.sched_setaffinity`` on platforms that support it.
         env_vars: Extra environment variables set in each child process before
             constructing the hosted environment.
-        daemon: Whether worker subprocesses are spawned as daemon processes.
+        cwd: Optional working directory applied via ``os.chdir`` in the child
+            process before constructing the hosted environment.
+        daemon: Whether worker subprocesses are spawned as daemon processes
+            (defaults to ``False`` so hosted environments may spawn child workers).
     """
 
     _THREAD_ENV_KEYS: ClassVar[tuple[str, ...]] = (
@@ -107,6 +110,7 @@ class ProcessConfig:
             "num_threads",
             "cpu_affinity",
             "env_vars",
+            "cwd",
             "daemon",
         }
     )
@@ -117,7 +121,8 @@ class ProcessConfig:
     num_threads: int | None = None
     cpu_affinity: tuple[int, ...] | None = None
     env_vars: dict[str, str] = field(default_factory=dict)
-    daemon: bool = True
+    cwd: str | None = None
+    daemon: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "start_method", StartMethod.parse(self.start_method))
@@ -187,6 +192,20 @@ class ProcessConfig:
             {str(k): str(v) for k, v in self.env_vars.items()},
         )
 
+        if self.cwd is not None:
+            if isinstance(self.cwd, os.PathLike):
+                cwd_str = os.fspath(self.cwd)
+            elif isinstance(self.cwd, str):
+                cwd_str = self.cwd
+            else:
+                raise TypeError(
+                    f"Expected str, PathLike, or None for cwd, "
+                    f"got {type(self.cwd).__name__} ({self.cwd!r})."
+                )
+            if not isinstance(cwd_str, str) or not cwd_str.strip():
+                raise ValueError(f"Expected non-empty path for cwd, got {self.cwd!r}.")
+            object.__setattr__(self, "cwd", cwd_str)
+
         if not isinstance(self.daemon, bool):
             raise TypeError(
                 f"Expected bool for daemon, got {type(self.daemon).__name__} ({self.daemon!r})."
@@ -207,6 +226,8 @@ class ProcessConfig:
             data["cpu_affinity"] = list(self.cpu_affinity)
         if self.env_vars:
             data["env_vars"] = dict(self.env_vars)
+        if self.cwd is not None:
+            data["cwd"] = self.cwd
         return data
 
     @classmethod
@@ -231,7 +252,8 @@ class ProcessConfig:
             num_threads=data.get("num_threads"),
             cpu_affinity=raw_aff,
             env_vars={} if raw_env is None else raw_env,
-            daemon=data.get("daemon", True),
+            cwd=data.get("cwd"),
+            daemon=data.get("daemon", False),
         )
 
     @classmethod
@@ -245,6 +267,7 @@ class ProcessConfig:
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
         path: str = "process",
     ) -> ProcessConfig:
@@ -275,6 +298,8 @@ class ProcessConfig:
             merged_env = dict(base_cfg.env_vars)
             merged_env.update({str(k): str(v) for k, v in env_vars.items()})
             overrides["env_vars"] = merged_env
+        if cwd is not None:
+            overrides["cwd"] = cwd
         if daemon is not None:
             overrides["daemon"] = daemon
         return replace(base_cfg, **overrides) if overrides else base_cfg
@@ -318,8 +343,10 @@ class ProcessConfig:
         return cls.parse(raw, path=path)
 
     def apply_in_child(self, *, before_init: bool) -> None:
-        """Apply configured env vars, thread caps, and CPU affinity inside a child process."""
+        """Apply configured working directory, env vars, thread caps, and CPU affinity in a child."""
         if before_init:
+            if self.cwd is not None:
+                os.chdir(self.cwd)
             if self.num_threads is not None:
                 thread_str = str(self.num_threads)
                 for key in self._THREAD_ENV_KEYS:

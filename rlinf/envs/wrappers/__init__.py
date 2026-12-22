@@ -23,7 +23,6 @@ from .spec import (
     WrapperContext,
     WrapperLike,
     WrapperSpec,
-    apply_wrappers,
     build_wrappers_from_cfg,
     normalize_wrappers,
 )
@@ -46,7 +45,6 @@ __all__ = [
     "WrapperContext",
     "WrapperLike",
     "WrapperSpec",
-    "apply_wrappers",
     "build_wrappers_from_cfg",
     "normalize_wrappers",
 ]

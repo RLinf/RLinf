@@ -156,8 +156,9 @@ class Env(ABC):
     """Single-instance environment contract hosted by :class:`EnvServer`.
 
     Subclasses implement :meth:`reset` and :meth:`step`. Set ``physical = True``
-    on hardware-backed tasks and override :meth:`hold` so the owning server puts
-    the robot into a safe state on timeouts, faults, or lease expiry.
+    on hardware-backed tasks so the server retires the instance on lease end
+    (calling ``request_stop()`` if implemented and waiting for active calls to
+    finish before :meth:`close`) rather than keeping it warm for another lease.
     """
 
     physical: ClassVar[bool] = False
@@ -185,29 +186,11 @@ class Env(ABC):
         """Adapt raw policy action chunks into this environment's action format."""
         return context.to_numpy(raw_chunk_actions)
 
-    def hold(self) -> None | Awaitable[None]:
-        """Move a physical environment into a safe holding state on abort or fault."""
-        if self.physical:
-            raise NotImplementedError(
-                f"Physical environment {type(self).__name__} must implement hold()."
-            )
-        return None
-
     @classmethod
     def static_spec(cls, cfg: Any = None) -> dict[str, Any]:
         """Return pre-instantiation metadata advertised on ``GET /health``."""
         del cfg
         return {}
-
-    def on_release(self) -> None | Awaitable[None]:
-        """Clean up active episode state when a lease ends while keeping the instance warm.
-
-        Invoked by :class:`EnvServer` outside the lease lock when a lease is
-        released, expired, or cancelled without calling :meth:`close`. Always
-        runs after :meth:`hold` for physical environments; implementations must
-        be idempotent and may be either regular functions or ``async def``.
-        """
-        return None
 
     def close(self) -> None | Awaitable[None]:
         """Release any resources owned by this environment instance."""

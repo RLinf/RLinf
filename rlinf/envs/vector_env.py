@@ -19,6 +19,7 @@ from __future__ import annotations
 import inspect
 import numbers
 import operator
+import os
 import sys
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
@@ -146,16 +147,8 @@ class VectorEnv(ABC):
         del cfg
         return {}
 
-    def hold(self) -> None | Awaitable[None]:
-        """Put physical hardware in a safe idle state when a lease expires or shuts down."""
-        if self.physical:
-            raise NotImplementedError(
-                f"Physical environment {type(self).__name__} must implement hold()."
-            )
-        return None
-
-    def on_release(self) -> None | Awaitable[None]:
-        """Clean up active episode state when a lease ends while keeping the instance warm."""
+    def update_reset_state_ids(self) -> None:
+        """Advance reset state schedule between rollouts (optional no-op by default)."""
         return None
 
     def close(self) -> None | Awaitable[None]:
@@ -237,6 +230,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
     ) -> None: ...
 
@@ -254,6 +248,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
     ) -> None: ...
 
@@ -270,6 +265,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
         num_threads: int | None = None,
         cpu_affinity: Sequence[int] | None = None,
         env_vars: Mapping[str, str] | None = None,
+        cwd: str | os.PathLike[str] | None = None,
         daemon: bool | None = None,
     ) -> None:
         """Create a parallel :class:`BatchVectorEnv` from one factory or ``N`` factories."""
@@ -310,6 +306,7 @@ class BatchVectorEnv(VectorEnv, Generic[EnvT]):
             num_threads=num_threads,
             cpu_affinity=cpu_affinity,
             env_vars=env_vars,
+            cwd=cwd,
             daemon=daemon,
         )
 

@@ -63,9 +63,6 @@ Interfaces to Implement
    * - ``get_state()`` / ``load_state()``
      - Optional
      - Snapshot and restore episode state for branching (``fork``) or child-process respawn offload.
-   * - ``on_release()``
-     - Optional
-     - Clean up per-episode state when a client releases a reused instance.
    * - ``static_spec(cfg)``
      - Optional
      - Return static metadata (such as schemas) that clients read on connect, before the first ``reset``.
@@ -290,6 +287,9 @@ Interfaces to Implement
    * - ``get_state()`` / ``load_state()``
      - Optional
      - Serialize and restore simulator state when sharing GPUs with training workers.
+   * - ``update_reset_state_ids()``
+     - Optional
+     - Advance reset state schedules between rollouts (defaults to a no-op on ``VectorEnv``).
 
 Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``batched=True``. If a batched simulator needs an isolated OS process (for example IsaacLab's ``AppLauncher`` or main-thread rendering), keep the class itself a plain ``VectorEnv`` and select ``sandbox="process"`` in registration or config—you do not need subprocess boilerplate inside your simulator class.
 
@@ -321,6 +321,7 @@ The example below implements a complete 2D point-reaching simulator on CPU using
            self.num_envs = num_envs
            self.seed = cfg.seed + seed_offset
            self.max_episode_steps = cfg.max_episode_steps
+           self.auto_reset = bool(getattr(cfg, "auto_reset", False))
            self.device = torch.device("cpu")
            self._generator = torch.Generator(device=self.device).manual_seed(self.seed)
 
@@ -336,13 +337,19 @@ The example below implements a complete 2D point-reaching simulator on CPU using
        def reset(self, *, seed=None, options=None, env_ids=None):
            if seed is not None:
                self._generator.manual_seed(seed)
-           self.pos.zero_()
-           self.target = (
-               torch.rand(self.num_envs, 2, generator=self._generator, device=self.device)
+           if env_ids is None:
+               ids = torch.arange(self.num_envs, device=self.device)
+           else:
+               ids = torch.as_tensor(
+                   env_ids, dtype=torch.long, device=self.device
+               ).reshape(-1)
+           self.pos[ids] = 0.0
+           self.target[ids] = (
+               torch.rand(len(ids), 2, generator=self._generator, device=self.device)
                * 2.0
                - 1.0
            )
-           self.elapsed_steps.zero_()
+           self.elapsed_steps[ids] = 0
            return self._get_obs(), {}
 
        def step(self, actions: torch.Tensor | np.ndarray):
@@ -356,8 +363,16 @@ The example below implements a complete 2D point-reaching simulator on CPU using
            reward = -dist
            terminated = dist < 0.05
            truncated = self.elapsed_steps >= self.max_episode_steps
+           obs = self._get_obs()
            info = {"distance": dist, "success": terminated}
-           return self._get_obs(), reward, terminated, truncated, info
+           if self.auto_reset:
+               done_ids = torch.nonzero(terminated | truncated, as_tuple=False).squeeze(
+                   -1
+               )
+               if done_ids.numel() > 0:
+                   info["final_observation"] = {k: v.clone() for k, v in obs.items()}
+                   obs, _ = self.reset(env_ids=done_ids)
+           return obs, reward, terminated, truncated, info
 
 .. dropdown:: Optional GPU state offload (``get_state`` and ``load_state``)
 
