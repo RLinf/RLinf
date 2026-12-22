@@ -144,7 +144,7 @@ class SGLangWorker(Worker):
         # Set in init_worker(); declared here so RPC methods can check it.
         self._backend = None
         self._backend_type: Optional[str] = None
-        # Weight version of this instance (advanced training step count).
+        # Weight version loaded by this instance.
         self._weight_version: int = 0
         self._is_offloaded: bool = False
         self._fully_offloaded: bool = False
@@ -849,9 +849,8 @@ class SGLangWorker(Worker):
         """Synchronize weights from actor to the SGLang engine or server.
 
         Args:
-            version: Weight version supplied by the runner (asynchronous SRT).
-                When None, uses the version returned by the backend (embodied)
-                or keeps the current version (synchronous SRT).
+            version: Weight version supplied by the asynchronous SRT runner.
+                Embodied servers must report the version loaded by this sync.
 
         Returns:
             The current weight version on entry ranks, or None on non-entry
@@ -868,7 +867,15 @@ class SGLangWorker(Worker):
         if defer_embodied_resume:
             self._is_offloaded = False
             self._fully_offloaded = False
-        if isinstance(result, dict) and "version" in result:
+            # A cached version cannot confirm the current publication.
+            loaded_version = result.get("version") if isinstance(result, dict) else None
+            if type(loaded_version) is not int:
+                raise RuntimeError(
+                    "Expected an integer weight version from the embodied SGLang "
+                    f"server, got {loaded_version!r}"
+                )
+            self._weight_version = loaded_version
+        elif isinstance(result, dict) and "version" in result:
             self._weight_version = int(result["version"])
         elif version is not None:
             self._weight_version = version

@@ -4195,6 +4195,55 @@ def test_get_rollout_backend_worker_returns_sglang_worker_for_embodied():
         get_rollout_backend_worker(bad_cfg)
 
 
+@pytest.mark.parametrize(
+    "reply",
+    [
+        None,
+        {"status": "ok"},
+        {"version": None},
+        {"version": True},
+        {"version": 2.9},
+        {"version": "2"},
+    ],
+)
+def test_embodied_sglang_requires_fresh_integer_version(reply):
+    from rlinf.runners.embodied_runner import EmbodiedRunner
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    worker = SGLangWorker.__new__(SGLangWorker)
+    worker.weight_reload = "sync"
+    worker._server_type = "embodied"
+    worker._is_model_instance_entry = True
+    worker._pause_mode = None
+    worker._weight_version = 0
+    worker._backend = SimpleNamespace(
+        sync_weights=AsyncMock(side_effect=[{"version": 2}, reply, {"version": 3}])
+    )
+    sync = inspect.unwrap(SGLangWorker.sync_model_from_actor)
+
+    runner = EmbodiedRunner.__new__(EmbodiedRunner)
+    runner._publication_version = 0
+    runner.actor = MagicMock()
+    runner.session_server = MagicMock()
+    runner.rollout = SimpleNamespace(
+        worker_info_list=[0],
+        sync_model_from_actor=lambda: SimpleNamespace(
+            wait=lambda: [asyncio.run(sync(worker))]
+        ),
+    )
+
+    # A mismatched first reply leaves the next expected version in the worker cache.
+    with pytest.raises(RuntimeError, match="Expected weight version 1"):
+        runner.update_rollout_weights()
+    with pytest.raises(RuntimeError, match="integer weight version"):
+        runner.update_rollout_weights()
+    runner.session_server.set_loaded_versions.assert_not_called()
+    assert worker._weight_version == 2
+
+    runner.update_rollout_weights()
+    runner.session_server.set_loaded_versions.assert_called_once_with({0: 3})
+
+
 def test_sglang_worker_embodied_train_and_eval_lifecycle(monkeypatch):
     import sys
     from types import ModuleType, SimpleNamespace
