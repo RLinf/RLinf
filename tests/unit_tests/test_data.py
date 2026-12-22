@@ -9301,3 +9301,252 @@ def test_dynamic_rollout_result_multimodal_merge_split_and_batch(monkeypatch):
         for t in padded_empty["response_mask"]
     )
     assert padded_empty["multi_modal_inputs"] == [None, None]
+
+
+# --- Flux3 Action SFT data loader ------------------------------------------
+
+
+def _flux3_fake_dataset_cfg(tmp_path, monkeypatch):
+    from dataclasses import asdict, dataclass
+
+    @dataclass
+    class DataPosition:
+        epoch: int = 0
+        batches_consumed: int = 0
+        world_size: int = 1
+        num_workers: int = 1
+        windows_per_rank: int = 1
+
+        def to_dict(self):
+            return asdict(self)
+
+        @classmethod
+        def from_dict(cls, data):
+            return cls(**data)
+
+        def matches(self, *, world_size, num_workers, windows_per_rank):
+            return (
+                self.world_size,
+                self.num_workers,
+                self.windows_per_rank,
+            ) == (world_size, num_workers, windows_per_rank)
+
+    class WindowDataset(torch.utils.data.IterableDataset):
+        def __init__(
+            self,
+            manifest,
+            source_root,
+            rows_path,
+            *,
+            seed,
+            epoch=0,
+            rank=0,
+            world_size=1,
+            num_workers=1,
+            windows_per_rank=1,
+            skip_batches=0,
+            grad_accumulation=1,
+            decoder="ffmpeg",
+            frame_hw=(8, 8),
+            visits_per_epoch=1,
+            split="train",
+            n_obs_steps=None,
+        ):
+            self.manifest = manifest
+            self.source_root = source_root
+            self.rows_path = rows_path
+            self.seed = seed
+            self.epoch = epoch
+            self.rank = rank
+            self.world_size = world_size
+            self.num_workers = num_workers
+            self.windows_per_rank = windows_per_rank
+            self.skip_batches = skip_batches
+            self.grad_accumulation = grad_accumulation
+            self.decoder = decoder
+            self.frame_hw = frame_hw
+            self.visits_per_epoch = visits_per_epoch
+            self.split = split
+            self.n_obs_steps = n_obs_steps
+            self.n_positions = 12
+            self.batches_per_rank = self.n_positions // windows_per_rank
+
+        def __iter__(self):
+            info = torch.utils.data.get_worker_info()
+            worker_id = info.id if info is not None else 0
+            workers = info.num_workers if info is not None else 1
+            if workers != self.num_workers:
+                raise RuntimeError(
+                    f"expected {self.num_workers} workers, got {workers}"
+                )
+            order = list(range(self.n_positions))
+            random.Random(f"{self.seed}:{self.epoch}:{self.rank}").shuffle(order)
+            start = self.skip_batches * self.windows_per_rank
+            for index, position in enumerate(order[start:]):
+                if index % workers != worker_id:
+                    continue
+                yield {
+                    "index": torch.tensor(position),
+                    "state": torch.full((2,), float(position)),
+                    "task": f"task-{position}",
+                }
+
+    def load_manifest(path):
+        return json.loads(Path(path).read_text())
+
+    def collate_windows(items):
+        return {
+            "index": torch.stack([item["index"] for item in items]),
+            "state": torch.stack([item["state"] for item in items]),
+            "task": [item["task"] for item in items],
+        }
+
+    training_data = ModuleType("flux_action.training.data")
+    training_data.DataPosition = DataPosition
+    training_data.WindowDataset = WindowDataset
+    training_data.load_manifest = load_manifest
+    training_data.collate_windows = collate_windows
+    index_module = ModuleType("flux_action.data.droid.index")
+    index_module.ROWS_FILENAME = "rows.f32.npy"
+    video_module = ModuleType("flux_action.data.droid.video")
+    video_module.FRAME_HW = (360, 640)
+    for name in (
+        "flux_action",
+        "flux_action.data",
+        "flux_action.data.droid",
+        "flux_action.training",
+    ):
+        module = ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    for module in (training_data, index_module, video_module):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    index_dir = tmp_path / "flux-index"
+    index_dir.mkdir()
+    (index_dir / "manifest.json").write_text(
+        json.dumps({"episodes": [0, 1], "marker": "v1"})
+    )
+    cfg = OmegaConf.create(
+        {
+            "actor": {
+                "global_batch_size": 2,
+                "micro_batch_size": 2,
+                "seed": 7,
+            },
+            "data": {
+                "flux3_action": {
+                    "decoder": "ffmpeg",
+                    "frame_hw": [8, 8],
+                    "n_obs_steps": None,
+                    "source_root": str(tmp_path / "videos"),
+                    "visits_per_epoch": 1,
+                },
+                "num_workers": 0,
+                "prefetch_factor": 2,
+            },
+        }
+    )
+    return cfg, index_dir
+
+
+def _flux3_batch_indices(batch):
+    return batch["index"].tolist()
+
+
+def test_flux3_action_sft_dataloader_checkpoints_next_unconsumed_batch(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torchdata")
+    from torchdata.stateful_dataloader import StatefulDataLoader
+
+    from rlinf.data.datasets.common.epoch import forward_set_epoch
+    from rlinf.data.datasets.flux3_action import build_flux3_sft_dataloader
+
+    cfg, index_dir = _flux3_fake_dataset_cfg(tmp_path, monkeypatch)
+    reference_loader, info = build_flux3_sft_dataloader(cfg, 1, 0, [str(index_dir)])
+    assert isinstance(reference_loader, StatefulDataLoader)
+    assert len(reference_loader) == info["num_batches"] == 6
+    assert info["num_samples"] == 12
+    reference = []
+    for epoch in range(2):
+        forward_set_epoch(reference_loader, epoch)
+        reference.append([_flux3_batch_indices(batch) for batch in reference_loader])
+    assert reference[0] != reference[1]
+
+    interrupted, _ = build_flux3_sft_dataloader(cfg, 1, 0, str(index_dir))
+    forward_set_epoch(interrupted, 1)
+    iterator = iter(interrupted)
+    consumed = [_flux3_batch_indices(next(iterator)) for _ in range(2)]
+    state = interrupted.state_dict()
+    assert state["position"]["epoch"] == 1
+    assert state["position"]["batches_consumed"] == 2
+
+    resumed, _ = build_flux3_sft_dataloader(cfg, 1, 0, str(index_dir))
+    forward_set_epoch(resumed, 1)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(123)
+        rng_before = torch.get_rng_state()
+        resumed.load_state_dict(state)
+        remaining = [_flux3_batch_indices(batch) for batch in resumed]
+        torch.testing.assert_close(torch.get_rng_state(), rng_before)
+    assert consumed + remaining == reference[1]
+    assert resumed.state_dict()["position"]["batches_consumed"] == 6
+    forward_set_epoch(resumed, 2)
+    assert resumed.state_dict()["position"] == {
+        "epoch": 2,
+        "batches_consumed": 0,
+        "world_size": 1,
+        "num_workers": 1,
+        "windows_per_rank": 2,
+    }
+
+
+def test_flux3_action_sft_dataloader_rejects_topology_and_data_contract_changes(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.flux3_action import build_flux3_sft_dataloader
+
+    cfg, index_dir = _flux3_fake_dataset_cfg(tmp_path, monkeypatch)
+    loader, _ = build_flux3_sft_dataloader(cfg, 1, 0, str(index_dir))
+    iterator = iter(loader)
+    next(iterator)
+    state = loader.state_dict()
+
+    bad_topology = copy.deepcopy(state)
+    bad_topology["position"]["world_size"] = 2
+    resumed, _ = build_flux3_sft_dataloader(cfg, 1, 0, str(index_dir))
+    with pytest.raises(ValueError, match="data topology differs"):
+        resumed.load_state_dict(bad_topology)
+
+    bad_contract = copy.deepcopy(state)
+    bad_contract["data_contract"] = "different"
+    with pytest.raises(ValueError, match="data contract differs"):
+        resumed.load_state_dict(bad_contract)
+
+
+def test_flux3_action_sft_loader_counts_returned_batches_not_prefetch(
+    tmp_path, monkeypatch
+):
+    pytest.importorskip("torchdata")
+    from rlinf.data.datasets.flux3_action import build_flux3_sft_dataloader
+
+    cfg, index_dir = _flux3_fake_dataset_cfg(tmp_path, monkeypatch)
+    loader, _ = build_flux3_sft_dataloader(cfg, 1, 0, str(index_dir))
+    prefetched = []
+
+    def prefetching_iterator():
+        prefetched.extend(
+            [
+                {"index": torch.tensor([0])},
+                {"index": torch.tensor([1])},
+            ]
+        )
+        yield from prefetched
+        yield {"index": torch.tensor([2])}
+
+    iterator = loader._count_yielded(prefetching_iterator())
+    assert _flux3_batch_indices(next(iterator)) == [0]
+    assert len(prefetched) == 2
+    assert loader.state_dict()["position"]["batches_consumed"] == 1

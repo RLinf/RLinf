@@ -1,0 +1,21 @@
+# Native Flux Action policy with LIBERO end-effector commands.
+# The native package must already match this action space and chunk length.
+model_type: flux3_action
+checkpoint_format: native
+precision: bf16
+load_to_device: false
+is_lora: false
+ema_enabled: false
+
+num_action_chunks: 32
+action_dim: 7
+rotation: axisangle
+gripper: pm1
+state_input: libero
+camera_sources: [main_images, wrist_images]
+prompt_bytes: 512
+
+num_inference_steps: 30
+nft_num_steps: 4
+noise_level: 0.5
+seed: 42

@@ -223,6 +223,38 @@
 
 VLM SFT 配置改用 ``rlinf train <config_name>``。短程试跑通过后，再按需调大 ``global_batch_size`` 并开启 ``save_interval``。
 
+内置 FLUX 3 Action 示例
+~~~~~~~~~~~~~~~~~~~~~~~
+
+仓库提供了直接使用 ``FSDPVlaSftWorker`` 的 FLUX 3 Action 配置，无须新增 worker 子类。适配器支持 NVIDIA GPU 和原生、未量化的 ``JointSingleSeq`` checkpoint。安装器默认选择 Python 3.12，并将 ``black-forest-labs/flux-action`` 固定到提交 ``9dfd562a51a7d6f47be732bbbdd33260ae3fe786``。
+
+.. code-block:: bash
+
+   pip install rlinf-cli
+   rlinf install embodied --model flux3_action
+   rlinf train examples/sft/config/libero_sft_flux3_action.yaml
+
+启动前，设置以下字段：
+
+.. list-table::
+   :header-rows: 1
+   :widths: 34 66
+
+   * - 字段
+     - 设置
+   * - ``actor.model.model_path``
+     - 原生策略目录或 Hugging Face 仓库 ID。
+   * - ``data.train_data_paths``
+     - 包含 ``manifest.json`` 和 ``rows.f32.npy`` 的 flux-action 索引目录。
+   * - ``data.flux3_action.source_root``
+     - 原始 LeRobot 或 DROID 视频根目录。
+   * - ``data.flux3_action.n_obs_steps``
+     - 使用 history profile 的 checkpoint 时，设为其原生观测步数。
+
+LIBERO 配置要求 checkpoint 已在 LIBERO 末端执行器动作上训练，并与 ``examples/embodiment/config/model/flux3_action.yaml`` 声明的旋转和夹爪格式一致。关节空间的 DROID 或 SO-101 导出权重需要先在目标 embodiment 数据上 SFT，截断动作通道不能完成动作语义转换。示例采用 FSDP2、BF16 参数、FP32 梯度归约和完整权重 checkpoint。断点续训会保存模型、优化器、RNG 和逻辑数据位置。恢复时，world size、worker 数量和窗口拓扑必须与保存时一致。
+
+模型权重和数据集不随 RLinf 分发。上游代码、权重和数据集分别适用各自的许可证，下载或使用前需要逐一确认。
+
 4. 在本地 CPU 上验证
 --------------------
 

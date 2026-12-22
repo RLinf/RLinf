@@ -1,0 +1,58 @@
+defaults:
+  - env/libero_spatial@env.eval
+  - model/flux3_action@rollout.model
+  - _self_
+  - override hydra/job_logging: stdout
+
+hydra:
+  run:
+    dir: .
+  output_subdir: null
+  searchpath:
+    - file://${oc.env:EMBODIED_PATH}/config/
+
+cluster:
+  num_nodes: 1
+  component_placement:
+    env,rollout: all
+
+runner:
+  task_type: embodied_eval
+  logger:
+    log_path: "../results"
+    project_name: rlinf
+    experiment_name: "libero_spatial_eval_flux3_action_hf"
+    logger_backends: ["tensorboard"]
+  max_epochs: 1
+  only_eval: true
+  val_check_interval: -1
+  save_interval: -1
+  resume_dir: null
+  # The selected native package already contains its fine-tuned weights.
+  ckpt_path: null
+
+env:
+  group_name: "EnvGroup"
+  eval:
+    rollout_epoch: 1
+    total_num_envs: 128
+    auto_reset: true
+    ignore_terminations: true
+    max_episode_steps: 480
+    max_steps_per_rollout_epoch: 1920
+    group_size: 1
+    use_fixed_reset_state_ids: true
+    use_ordered_reset_state_ids: true
+    is_eval: true
+    video_cfg:
+      save_video: true
+      video_base_dir: ${runner.logger.log_path}/video/eval
+
+rollout:
+  group_name: "RolloutGroup"
+  rollout_backend: "huggingface"
+  enable_offload: false
+  pipeline_stage_num: 1
+  model:
+    model_path: /path/to/flux3-libero-sft-native
+    checkpoint_format: native

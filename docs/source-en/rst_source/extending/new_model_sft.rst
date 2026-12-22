@@ -223,6 +223,38 @@ Launch training with the SFT runner script (export ``RLINF_EXT_MODULE`` first wh
 
 Use ``rlinf train <config_name>`` for VLM SFT configs. Once a short run completes cleanly, increase ``global_batch_size`` and set ``save_interval``.
 
+Built-in FLUX 3 Action Example
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The repository includes a FLUX 3 Action configuration that uses ``FSDPVlaSftWorker`` directly, so this model does not need a new worker subclass. The adapter supports NVIDIA GPUs and native, unquantized ``JointSingleSeq`` checkpoints. Its installer selects Python 3.12 by default and pins ``black-forest-labs/flux-action`` to commit ``9dfd562a51a7d6f47be732bbbdd33260ae3fe786``.
+
+.. code-block:: bash
+
+   pip install rlinf-cli
+   rlinf install embodied --model flux3_action
+   rlinf train examples/sft/config/libero_sft_flux3_action.yaml
+
+Set these fields before launching:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 32 68
+
+   * - Field
+     - Setting
+   * - ``actor.model.model_path``
+     - Native policy directory or Hugging Face repo ID.
+   * - ``data.train_data_paths``
+     - Flux-action index directory containing ``manifest.json`` and ``rows.f32.npy``.
+   * - ``data.flux3_action.source_root``
+     - Original LeRobot or DROID video root.
+   * - ``data.flux3_action.n_obs_steps``
+     - Native observation count required by history-profile checkpoints.
+
+The LIBERO configuration expects a checkpoint trained for LIBERO end-effector commands with the rotation and gripper layout declared in ``examples/embodiment/config/model/flux3_action.yaml``. A joint-space DROID or SO-101 export requires target-embodiment SFT; truncating action channels does not convert its action semantics. The example uses FSDP2, BF16 parameters, FP32 gradient reduction, and full-weight checkpoints. Resume preserves the model, optimizer, RNG, and logical dataloader position, and requires the same world size, worker count, and window topology.
+
+Model weights and datasets are not distributed with RLinf. The upstream code, weights, and datasets have separate licenses; review each one before downloading or using the assets.
+
 4. Verify Locally on CPU
 ------------------------
 

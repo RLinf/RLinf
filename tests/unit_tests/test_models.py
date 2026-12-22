@@ -11219,3 +11219,619 @@ def test_arx5_sft_eval_configs_agree(monkeypatch):
     DualARX5Config(**OmegaConf.to_container(hardware, resolve=True))
     assert evaluation.env.eval.total_num_envs == 1
     assert evaluation.cluster.component_placement.rollout == 0
+
+
+# --- Flux3 Action adapter ---------------------------------------------------
+
+
+class _Flux3NativeDiT(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.tensor(1.5))
+
+    def forward(self, x_video, x_action, **kwargs):
+        del kwargs
+        return {
+            "x_video": torch.zeros_like(x_video),
+            "x_action": x_action * self.weight,
+        }
+
+
+class _Flux3Frozen:
+    """Mirror the upstream eval-only VAE/text-encoder holder that ``modules()`` yields."""
+
+    def __init__(self):
+        self.video_vae = torch.nn.Identity()
+        self.text_encoder = torch.nn.Identity()
+
+    def modules(self):
+        yield self.video_vae
+        yield self.text_encoder
+
+
+class _Flux3NativePolicy(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.dit = _Flux3NativeDiT()
+        self.frozen = _Flux3Frozen()
+        self.config = SimpleNamespace(
+            action_dim=3,
+            action_scale=2.0,
+            camera_keys=("camera_0",),
+            chunk_size=2,
+            fps=2.0,
+            inference_profile="default",
+            latent_hw=(1, 2),
+            modality="action",
+            n_obs_steps=1,
+            num_inference_steps=30,
+            quantization=None,
+            sampler_shift=None,
+            text_fixed_length=None,
+            video_position_fps=2.0,
+            window_frames=2,
+        )
+        self.compute_dtype = None
+        self.inference_batch = None
+        self.target_inputs = None
+        self.modality = self.config.modality
+
+    @property
+    def device(self):
+        return self.dit.weight.device
+
+    def _cast_inputs(self, packed):
+        return packed
+
+    def set_compute_dtype(self, dtype):
+        self.compute_dtype = dtype
+
+    def set_text_encoder_offload(self, enabled):
+        self.offload_text_encoder = enabled
+        self.frozen.text_encoder.to("cpu" if enabled else self.device)
+
+    def prepare(self, batch):
+        return {"batch": batch}
+
+    def forward(self, batch, prepared):
+        assert prepared["batch"] is batch
+        action = batch["action"].float()
+        loss = (action * self.dit.weight).square().mean()
+        return loss, {
+            "video_mse": self.dit.weight * 2,
+            "action_mse": self.dit.weight * 3,
+            "n_valid_windows": action.shape[0],
+        }
+
+    def predict_action_chunk(self, batch):
+        self.eval()
+        self.inference_batch = batch
+        state = batch["state"]
+        return torch.linspace(
+            -0.5,
+            0.5,
+            state.shape[0] * self.config.chunk_size * self.config.action_dim,
+            device=state.device,
+        ).reshape(state.shape[0], self.config.chunk_size, self.config.action_dim)
+
+    def actions_from_targets(self, targets, reference):
+        self.target_inputs = (targets, reference)
+        return targets
+
+    def _state(self, batch):
+        return batch["state"]
+
+    def _action_reference(self, batch):
+        return batch["command_history"][:, -1]
+
+
+def _flux3_model_cfg(**overrides):
+    cfg = {
+        "action_dim": 3,
+        "camera_sources": ["camera_0"],
+        "gripper": "pm1",
+        "num_action_chunks": 2,
+        "prompt_bytes": 64,
+        "rotation": "none",
+        "seed": 17,
+        "state_input": "native",
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def _flux3_env_obs(batch_size=2):
+    return {
+        "camera_0": torch.arange(batch_size * 2 * 3 * 3, dtype=torch.uint8).reshape(
+            batch_size, 2, 3, 3
+        ),
+        "state": torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]], dtype=torch.float32)[
+            :batch_size
+        ],
+        "task_descriptions": ["pick cup", "place cup"][:batch_size],
+    }
+
+
+def _install_flux3_stream_stubs(monkeypatch):
+    for name in (
+        "flux_action",
+        "flux_action.models",
+        "flux_action.processing",
+    ):
+        module = ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+
+    positional = ModuleType("flux_action.models.positional")
+    positional.times_to_ids = lambda times: times
+
+    def batched_prc_vid(video, ids):
+        batch, channels, frames, height, width = video.shape
+        tokens = video.permute(0, 2, 3, 4, 1).reshape(
+            batch, frames * height * width, channels
+        )
+        return tokens, ids
+
+    def batched_prc_action(action, ids):
+        return action.transpose(1, 2).contiguous(), ids
+
+    positional.batched_prc_vid = batched_prc_vid
+    positional.batched_prc_action = batched_prc_action
+    monkeypatch.setitem(sys.modules, positional.__name__, positional)
+
+    text_encoder = ModuleType("flux_action.models.text_encoder")
+    text_encoder.VEC_DIM = 0
+    monkeypatch.setitem(sys.modules, text_encoder.__name__, text_encoder)
+
+    packing = ModuleType("flux_action.processing.packing")
+    packing.LATENT_CHANNELS = 2
+    packing.latent_frames = lambda frames: frames
+    packing.video_time_ids = lambda frames, history, batch_size, fps: torch.zeros(
+        batch_size, frames
+    )
+    packing.default_action_times = lambda batch_size, chunk_size, fps: (
+        torch.arange(chunk_size).float().div(fps)[None].expand(batch_size, -1)
+    )
+    packing.pack_windows = lambda kwargs, contexts, vec_dim: (kwargs, None)
+    packing.rational_time_shift = lambda t, shift: shift * t / (1.0 + (shift - 1.0) * t)
+    monkeypatch.setitem(sys.modules, packing.__name__, packing)
+
+
+def test_flux3_action_codec_history_roundtrip_and_validation():
+    from rlinf.models.embodiment.flux3_action.codec import (
+        Flux3ActionCodec,
+        decode_prompts,
+        encode_prompts,
+    )
+
+    native_cfg = SimpleNamespace(
+        action_dim=7,
+        camera_keys=("main", "wrist"),
+        chunk_size=3,
+        fps=10.0,
+        inference_profile="history",
+        n_obs_steps=2,
+    )
+    codec = Flux3ActionCodec(
+        native_cfg,
+        {
+            "action_dim": 7,
+            "camera_sources": ["main_images", "wrist_images"],
+            "gripper": "pm1",
+            "num_action_chunks": 3,
+            "prompt_bytes": 64,
+            "rotation": "axisangle",
+            "state_input": "libero",
+        },
+    )
+    state = torch.zeros(2, 2, 8)
+    state[..., :6] = torch.tensor([0.1, 0.2, 0.3, 0.01, -0.02, 0.03])
+    state[..., 6] = 0.04
+    commands = torch.linspace(-0.2, 0.2, 2 * 2 * 7).reshape(2, 2, 7)
+    images = torch.arange(2 * 2 * 2 * 3 * 3, dtype=torch.uint8).reshape(2, 2, 2, 3, 3)
+    env_obs = {
+        "command_history": commands,
+        "main_images": images,
+        "wrist_images": images.flip(-1),
+        "state": state,
+        "task_descriptions": ["拿起杯子", "place cup"],
+    }
+    encoded = codec.encode(env_obs)
+    assert encoded["images"].shape == (2, 2, 2, 2, 3, 3)
+    assert encoded["state"].shape == (2, 2, 7)
+    assert decode_prompts(encoded["prompts"]) == env_obs["task_descriptions"]
+    torch.testing.assert_close(encoded["command_history"], commands)
+    torch.testing.assert_close(encoded["state"][..., :6], state[..., :6])
+    torch.testing.assert_close(encoded["state"][..., -1], torch.zeros(2, 2))
+
+    native = codec.native_batch(encoded)
+    assert native["task"] == env_obs["task_descriptions"]
+    assert native["main"].shape == (2, 2, 3, 2, 3)
+    torch.testing.assert_close(native["command_history"], commands)
+    replayed = codec.replay_observations(native, encoded["prompts"])
+    torch.testing.assert_close(replayed["images"], encoded["images"])
+    torch.testing.assert_close(replayed["state"], encoded["state"])
+    torch.testing.assert_close(replayed["command_history"], commands)
+    restored = codec.native_batch(replayed)
+    torch.testing.assert_close(restored["main"], native["main"])
+    torch.testing.assert_close(restored["wrist"], native["wrist"])
+
+    native_actions = torch.linspace(-0.4, 0.4, 2 * 2 * 7).reshape(2, 2, 7)
+    env_actions = codec.actions_to_env(native_actions)
+    assert env_actions.shape == (2, 3, 7)
+    torch.testing.assert_close(env_actions[:, :2], native_actions)
+    torch.testing.assert_close(env_actions[:, 2], native_actions[:, 1])
+
+    missing_history = dict(env_obs)
+    del missing_history["command_history"]
+    with pytest.raises(ValueError, match="require command_history"):
+        codec.encode(missing_history)
+    with pytest.raises(ValueError, match="match the state history shape"):
+        codec.encode({**env_obs, "command_history": commands[:, :1]})
+    with pytest.raises(ValueError, match="prompt needs"):
+        encode_prompts(["too long"], width=3)
+    with pytest.raises(ValueError, match="cannot change action width"):
+        Flux3ActionCodec(
+            SimpleNamespace(**{**vars(native_cfg), "action_dim": 8}),
+            {"rotation": "none", "action_dim": 7, "state_input": "native"},
+        )
+
+
+def test_flux3_action_sft_eval_and_mode_contracts():
+    from rlinf.models.embodiment.flux3_action.policy import Flux3ActionPolicy
+
+    native = _Flux3NativePolicy()
+    policy = Flux3ActionPolicy(native, model_cfg=_flux3_model_cfg())
+    native.train()
+    actions, info = policy.predict_action_batch(_flux3_env_obs(), mode="eval")
+    assert actions.shape == (2, 2, 3)
+    assert native.training
+    assert info["prev_logprobs"].shape == (2, 2, 3)
+    assert info["prev_values"] is None
+    assert info["forward_inputs"]["action"].shape == (2, 6)
+    assert "nft_x0" not in info["forward_inputs"]
+    torch.testing.assert_close(actions.reshape(2, -1), info["forward_inputs"]["action"])
+    with pytest.raises(ValueError, match="expected 'eval' or 'train'"):
+        policy.predict_action_batch(_flux3_env_obs(), mode="other")
+
+    batch = {
+        "action": torch.arange(12, dtype=torch.float32).reshape(2, 2, 3),
+        "episode_index": torch.tensor([4, 5]),
+        "images.camera_0": torch.zeros(2, 2, 3, 2, 3, dtype=torch.uint8),
+        "start": torch.tensor([8, 9]),
+        "state": torch.ones(2, 3),
+        "task": ["pick cup", "place cup"],
+        "window_seed": torch.tensor([10, 11]),
+    }
+    output = policy(forward_type=ForwardType.SFT, data=batch)
+    assert output["n_valid_windows"] == 2
+    assert output["loss"].requires_grad
+    assert not output["loss_video"].requires_grad
+    assert not output["loss_action"].requires_grad
+    torch.testing.assert_close(output["loss_video"], torch.tensor(3.0))
+    torch.testing.assert_close(output["loss_action"], torch.tensor(4.5))
+    output["loss"].backward()
+    assert native.dit.weight.grad is not None
+    assert torch.count_nonzero(native.dit.weight.grad) == 1
+
+
+def test_flux3_action_train_rollout_and_nft_replay_contract(monkeypatch):
+    _install_flux3_stream_stubs(monkeypatch)
+    from rlinf.models.embodiment.flux3_action.policy import Flux3ActionPolicy
+
+    native = _Flux3NativePolicy()
+    policy = Flux3ActionPolicy(
+        native,
+        model_cfg=_flux3_model_cfg(),
+        nft_num_steps=2,
+        noise_level=0.5,
+    )
+
+    def conditioning(batch):
+        batch_size = batch["state"].shape[0]
+        return {
+            "x_video_cond": torch.zeros(batch_size, 1, 2),
+            "x_action_cond": torch.zeros(batch_size, 1, 3),
+        }, []
+
+    calls = []
+
+    def joint_velocity(
+        video,
+        action,
+        timesteps,
+        video_ids,
+        action_ids,
+        conditioning_inputs,
+        contexts,
+    ):
+        del video_ids, action_ids, conditioning_inputs, contexts
+        calls.append(
+            {
+                "video": video.detach().clone(),
+                "action": action.detach().clone(),
+                "timesteps": timesteps.detach().clone(),
+            }
+        )
+        return torch.zeros_like(video), action * native.dit.weight
+
+    monkeypatch.setattr(policy, "_conditioning", conditioning)
+    monkeypatch.setattr(policy, "_joint_velocity", joint_velocity)
+    env_obs = _flux3_env_obs()
+    actions, info = policy.predict_action_batch(env_obs, mode="train")
+    forward_inputs = info["forward_inputs"]
+    expected_joint, video_width, _ = policy._joint_shape(2)
+    initial_video, initial_action, _, _, expected_noise = policy._initial_streams(
+        2, policy.device
+    )
+    torch.testing.assert_close(
+        expected_noise,
+        torch.cat([initial_video.flatten(1), initial_action.flatten(1)], dim=1),
+    )
+    assert forward_inputs["nft_joint_x0"].shape == expected_joint
+    assert forward_inputs["nft_joint_noise"].shape == expected_joint
+    torch.testing.assert_close(forward_inputs["nft_joint_noise"], expected_noise)
+    torch.testing.assert_close(
+        forward_inputs["nft_joint_x0"][:, video_width:],
+        forward_inputs["nft_x0"].reshape(2, -1),
+    )
+    torch.testing.assert_close(actions, forward_inputs["nft_x0"] / 2.0)
+    torch.testing.assert_close(forward_inputs["action"], actions.reshape(2, -1))
+    torch.testing.assert_close(forward_inputs["nft_noise_level"], torch.full((2,), 0.5))
+    assert forward_inputs["images"].shape[:3] == (2, 1, 1)
+    assert forward_inputs["prompts"].shape == (2, 64)
+    assert forward_inputs["state"].shape == (2, 3)
+    targets, reference = native.target_inputs
+    torch.testing.assert_close(targets, forward_inputs["nft_x0"] / 2.0)
+    torch.testing.assert_close(reference, forward_inputs["state"])
+    assert len(calls) == 2
+
+    x_t = torch.linspace(-0.7, 0.9, 12).reshape(2, 2, 3)
+    timesteps = torch.tensor([0.25, 0.75])
+    output = policy(
+        forward_type=ForwardType.NFT,
+        forward_inputs=forward_inputs,
+        nft_inputs={"x_t": x_t, "timesteps": timesteps},
+        compute_values=False,
+    )
+    expected_video = (
+        (1 - timesteps[:, None]) * forward_inputs["nft_joint_x0"][:, :video_width]
+        + timesteps[:, None] * forward_inputs["nft_joint_noise"][:, :video_width]
+    ).reshape(2, 2, 2)
+    torch.testing.assert_close(calls[-1]["video"], expected_video)
+    torch.testing.assert_close(calls[-1]["action"], x_t)
+    torch.testing.assert_close(calls[-1]["timesteps"], timesteps)
+    assert output["v_theta"].shape == (2, 2, 3)
+    (output["v_theta"].square().mean()).backward()
+    assert native.dit.weight.grad is not None
+    assert torch.count_nonzero(native.dit.weight.grad) == 1
+
+    with pytest.raises(
+        ValueError, match=r"timesteps must be finite values in \[0, 1\]"
+    ):
+        policy.nft_forward(
+            forward_inputs,
+            {"x_t": x_t, "timesteps": torch.tensor([0.5, 1.5])},
+        )
+    with pytest.raises(ValueError, match="joint endpoint/noise"):
+        policy.nft_forward(
+            {**forward_inputs, "nft_joint_x0": forward_inputs["nft_joint_x0"][:, :1]},
+            {"x_t": x_t, "timesteps": timesteps},
+        )
+    with pytest.raises(ValueError, match="endpoint action slice"):
+        policy.nft_forward(
+            {**forward_inputs, "nft_x0": forward_inputs["nft_x0"] + 1.0},
+            {"x_t": x_t, "timesteps": timesteps},
+        )
+
+
+def test_flux3_action_train_rollout_follows_sampler_shift(monkeypatch):
+    _install_flux3_stream_stubs(monkeypatch)
+    from rlinf.models.embodiment.flux3_action.policy import Flux3ActionPolicy
+
+    native = _Flux3NativePolicy()
+    policy = Flux3ActionPolicy(
+        native, model_cfg=_flux3_model_cfg(), nft_num_steps=2, noise_level=0.5
+    )
+
+    def conditioning(batch):
+        batch_size = batch["state"].shape[0]
+        return {
+            "x_video_cond": torch.zeros(batch_size, 1, 2),
+            "x_action_cond": torch.zeros(batch_size, 1, 3),
+        }, []
+
+    timesteps = []
+
+    def joint_velocity(
+        video, action, t, video_ids, action_ids, conditioning_inputs, contexts
+    ):
+        del video_ids, action_ids, conditioning_inputs, contexts
+        timesteps.append(t.detach().clone())
+        return torch.zeros_like(video), torch.zeros_like(action)
+
+    monkeypatch.setattr(policy, "_conditioning", conditioning)
+    monkeypatch.setattr(policy, "_joint_velocity", joint_velocity)
+
+    policy.predict_action_batch(_flux3_env_obs(), mode="train")
+    torch.testing.assert_close(timesteps[0], torch.tensor([1.0, 1.0]))
+    torch.testing.assert_close(timesteps[1], torch.tensor([0.5, 0.5]))
+
+    timesteps.clear()
+    native.config.sampler_shift = 5.0
+    policy.predict_action_batch(_flux3_env_obs(), mode="train")
+    grid = torch.tensor([1.0, 0.5, 0.0])
+    shifted = 5.0 * grid / (1.0 + 4.0 * grid)
+    torch.testing.assert_close(timesteps[0], shifted[0].expand(2))
+    torch.testing.assert_close(timesteps[1], shifted[1].expand(2))
+
+    native.config.sampler_shift = 0.0
+    with pytest.raises(ValueError, match="sampler_shift must be finite and positive"):
+        policy.predict_action_batch(_flux3_env_obs(), mode="train")
+
+
+def test_flux3_action_velocity_parity_uses_complete_replay_contract(monkeypatch):
+    _install_flux3_stream_stubs(monkeypatch)
+    from rlinf.models.embodiment.flux3_action.policy import Flux3ActionPolicy
+    from toolkits.standalone_eval_scripts.flux3_action.parity import _velocity_parity
+
+    native = _Flux3NativePolicy()
+    policy = Flux3ActionPolicy(native, model_cfg=_flux3_model_cfg())
+
+    def conditioning(batch):
+        batch_size = batch["state"].shape[0]
+        return {
+            "x_video_cond": torch.zeros(batch_size, 1, 2),
+            "x_action_cond": torch.zeros(batch_size, 1, 3),
+        }, []
+
+    monkeypatch.setattr(policy, "_conditioning", conditioning)
+    args = SimpleNamespace(device="cpu", seed=17, rtol=0.0, atol=0.0)
+    report = _velocity_parity(policy, native, _flux3_env_obs(), args)
+    assert report == {
+        "velocity_max_abs": 0.0,
+        "joint_width": 10,
+        "timestep": 0.25,
+    }
+
+
+def test_flux3_action_builder_registration_and_checkpoint_errors(tmp_path, monkeypatch):
+    transformer = ModuleType("flux_action.models.transformer")
+
+    class JointSingleSeq(_Flux3NativeDiT):
+        pass
+
+    transformer.JointSingleSeq = JointSingleSeq
+    for name in ("flux_action", "flux_action.models"):
+        module = ModuleType(name)
+        module.__path__ = []
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setitem(sys.modules, transformer.__name__, transformer)
+
+    from rlinf.models.embodiment.flux3_action import checkpoint as checkpoint_module
+
+    native = _Flux3NativePolicy()
+    native.dit = JointSingleSeq()
+    monkeypatch.setattr(
+        checkpoint_module, "load_flux3_checkpoint", lambda *args, **kwargs: native
+    )
+    cfg = OmegaConf.create(
+        {
+            **_flux3_model_cfg(),
+            "checkpoint_format": "native",
+            "is_lora": False,
+            "load_to_device": False,
+            "model_path": str(tmp_path),
+            "model_type": "flux3_action",
+            "nft_num_steps": 3,
+            "noise_level": 0.25,
+            "num_inference_steps": 7,
+            "precision": "fp32",
+        }
+    )
+    model = get_model(cfg)
+    assert model.config.num_steps == 3
+    assert model.noise_level == pytest.approx(0.25)
+    assert model.flux.config.num_inference_steps == 7
+    assert model.flux.compute_dtype == torch.float32
+    assert "flux.dit.weight" in model.state_dict()
+
+
+def test_flux3_action_checkpoint_preserves_upstream_errors_and_rejects_fp8(
+    tmp_path, monkeypatch
+):
+    policy_module = ModuleType("flux_action.policy")
+
+    class FailingLoader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            raise KeyError("missing tensor")
+
+    policy_module.FluxActionPolicy = FailingLoader
+    monkeypatch.setitem(sys.modules, "flux_action", ModuleType("flux_action"))
+    monkeypatch.setitem(sys.modules, policy_module.__name__, policy_module)
+    from rlinf.models.embodiment.flux3_action.checkpoint import (
+        load_flux3_checkpoint,
+    )
+
+    weight_file = tmp_path / "weights.pt"
+    weight_file.write_text("not a directory")
+    with pytest.raises(ValueError, match="native policy directory"):
+        load_flux3_checkpoint(str(weight_file))
+
+    with pytest.raises(RuntimeError, match="Failed to load Flux3") as exc_info:
+        load_flux3_checkpoint(str(tmp_path))
+    assert isinstance(exc_info.value.__cause__, KeyError)
+
+    class QuantizedLoader:
+        @staticmethod
+        def from_pretrained(*args, **kwargs):
+            return SimpleNamespace(config=SimpleNamespace(quantization="fp8r"))
+
+    policy_module.FluxActionPolicy = QuantizedLoader
+    with pytest.raises(ValueError, match="unquantized JointSingleSeq"):
+        load_flux3_checkpoint(str(tmp_path))
+
+
+def test_flux3_action_hf_rollout_passes_train_and_eval_modes():
+    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
+    from rlinf.workers.rollout.hf import huggingface_worker as hf_mod
+
+    class RolloutModel:
+        def __init__(self):
+            self.modes = []
+
+        def predict_action_batch(self, env_obs, **kwargs):
+            del env_obs
+            self.modes.append(kwargs["mode"])
+            return torch.zeros(1, 2, 3), {"forward_inputs": {}}
+
+    worker = hf_mod.MultiStepRolloutWorker.__new__(hf_mod.MultiStepRolloutWorker)
+    worker.model_cfg = OmegaConf.create({"model_type": "flux3_action"})
+    worker.hf_model = RolloutModel()
+    worker.expert_model = None
+    worker.enable_dagger = False
+    worker.algorithm_cfg = OmegaConf.create({})
+    worker._train_sampling_params = {}
+    worker._eval_sampling_params = {}
+    worker._accelerator_type = AcceleratorType.NO_ACCEL
+    worker._timer_metrics = {}
+    worker.predict({}, mode="train")
+    worker.predict({}, mode="eval")
+    assert worker.hf_model.modes == ["train", "eval"]
+
+
+def test_flux3_action_configs_compose(monkeypatch):
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "examples/sft/config")
+    ):
+        sft = compose(config_name="libero_sft_flux3_action")
+    assert sft.actor.model.model_type == "flux3_action"
+    assert sft.actor.fsdp_config.strategy == "fsdp2"
+    assert sft.actor.fsdp_config.save_full_model_weights
+    assert sft.data.flux3_action.frame_hw == [360, 640]
+
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "examples/embodiment/config")
+    ):
+        nft = compose(config_name="libero_spatial_nft_flux3_action_hf")
+    assert nft.actor.model.model_type == "flux3_action"
+    assert nft.actor.model.nft_num_steps == 4
+    assert nft.algorithm.loss_type == "embodied_nft"
+    assert nft.algorithm.adv_type == "grpo"
+    assert nft.rollout.rollout_backend == "huggingface"
+    assert nft.env.train.max_episode_steps % nft.actor.model.num_action_chunks == 0
+
+    with initialize_config_dir(
+        version_base=None, config_dir=str(root / "evaluations/libero")
+    ):
+        evaluation = compose(config_name="libero_spatial_flux3_action_eval_hf")
+    assert evaluation.runner.only_eval
+    assert evaluation.rollout.model.model_type == "flux3_action"
+    assert evaluation.rollout.model.checkpoint_format == "native"
+    assert evaluation.rollout.rollout_backend == "huggingface"

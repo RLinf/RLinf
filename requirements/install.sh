@@ -147,7 +147,7 @@ else
 fi
 SUPPORTED_TARGETS=("embodied" "agentic" "docs")
 SUPPORTED_ENGINES=("sglang" "vllm" "phyai")
-SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion")
+SUPPORTED_MODELS=("openvla" "openvla-oft" "openpi" "psi0" "pi0_fast" "gr00t" "gr00t_n1d6" "gr00t_n1d7" "dexbotic" "starvla" "lingbotvla" "lingbotvlav2" "dreamzero" "fastwam" "cosmos3" "flux3_action" "openwam" "qwen3_vl" "abot_m0" "molmoact2" "evo1" "diffusion")
 SUPPORTED_ENVS=("behavior" "maniskill_libero" "libero" "metaworld" "calvin" "isaaclab" "robocasa" "robocasa365" "franka" "franka-ros" "frankasim" "robotwin" "robodojo" "habitat" "opensora" "wan" "genesis" "geniesim" "xsquare_turtle2" "liberopro" "liberoplus" "roboverse" "embodichain" "d4rl" "mujoco_warp" "dosw1" "gim_arm" "so101" "lekiwi" "piper" "arx5" "ur5e" "yam" "dummy" "polaris" "supermimic" "simple" "robolab" "dexjoco")
 
 #=======================Utility Functions=======================
@@ -3679,6 +3679,49 @@ install_cosmos3_model() {
     fi
 }
 
+install_flux3_action_deps() {
+    local flux_action_path
+    flux_action_path=$(clone_or_reuse_repo FLUX_ACTION_PATH "$VENV_DIR/flux-action" "${GITHUB_PREFIX}https://github.com/black-forest-labs/flux-action.git" -b main)
+    if [ -z "${FLUX_ACTION_PATH:-}" ]; then
+        git -C "$flux_action_path" checkout 9dfd562a51a7d6f47be732bbbdd33260ae3fe786 >&2
+    fi
+
+    uv pip install -r "$SCRIPT_DIR/embodied/models/flux3_action.txt"
+    uv pip install -e "$flux_action_path" --no-deps
+    install_natten
+}
+
+install_flux3_action_model() {
+    # Upstream falls back to generic PyTorch ops (SDPA, torch neighborhood
+    # attention) on non-CUDA devices, so Ascend runs without NATTEN or flash-attn.
+    if [ "$PLATFORM" != "nvidia" ] && [ "$PLATFORM" != "ascend" ]; then
+        echo "Flux3 Action supports platform=nvidia or platform=ascend, got platform=${PLATFORM}." >&2
+        exit 1
+    fi
+    if [ "$USER_SET_PYTHON" -eq 0 ]; then
+        PYTHON_VERSION="3.12"
+    fi
+
+    case "$ENV_NAME" in
+        libero)
+            create_and_sync_venv
+            install_common_embodied_deps
+            install_libero_env
+            ;;
+        "")
+            create_and_sync_venv
+            install_common_embodied_deps
+            ;;
+        *)
+            echo "Environment '$ENV_NAME' is not supported for Flux3 Action model." >&2
+            exit 1
+            ;;
+    esac
+
+    install_flux3_action_deps
+    install_flash_attn
+}
+
 install_openwam_deps() {
     local openwam_path
     openwam_path=$(clone_or_reuse_repo OPENWAM_PATH "$VENV_DIR/openwam" "${GITHUB_PREFIX}https://github.com/OpenWAM-Official/OpenWAM.git")
@@ -5262,7 +5305,7 @@ main() {
                     echo "Unknown environment: $ENV_NAME. Supported environments: ${SUPPORTED_ENVS[*]}" >&2
                     exit 1
                 fi
-            elif [[ "$MODEL" != "dreamzero" && "$MODEL" != "fastwam" && "$MODEL" != "diffusion" ]]; then
+            elif [[ "$MODEL" != "dreamzero" && "$MODEL" != "fastwam" && "$MODEL" != "flux3_action" && "$MODEL" != "diffusion" ]]; then
                 echo "--env must be specified when target=embodied." >&2
                 exit 1
             fi
@@ -5318,6 +5361,9 @@ main() {
                     ;;
                 cosmos3)
                     install_cosmos3_model
+                    ;;
+                flux3_action)
+                    install_flux3_action_model
                     ;;
                 openwam)
                     install_openwam_model

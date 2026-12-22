@@ -119,10 +119,25 @@ def normalize_device(device: torch.device | str | None) -> torch.device:
     return device if isinstance(device, torch.device) else torch.device(device)
 
 
+_PARAM_NAME_WRAPPER_SEGMENTS = ("_checkpoint_wrapped_module.", "_orig_mod.")
+
+
+def _canonical_param_name(name: str) -> str:
+    """Drop wrapper segments that ``get_model_state_dict`` canonicalizes away.
+
+    Activation checkpointing wraps modules as ``_checkpoint_wrapped_module`` and
+    ``torch.compile`` renames the root ``_orig_mod``; FSDP's ``_get_fqns`` strips
+    both, so the names collected here must match or weight sync keys diverge.
+    """
+    for segment in _PARAM_NAME_WRAPPER_SEGMENTS:
+        name = name.replace(segment, "")
+    return name
+
+
 def collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
     """Collect trainable parameters and persistent buffers for selective sync."""
     trainable_param_names = [
-        name
+        _canonical_param_name(name)
         for name, param in module.named_parameters(remove_duplicate=False)
         if param.requires_grad
     ]
@@ -140,7 +155,7 @@ def collect_param_names_need_sync(module: torch.nn.Module) -> list[str]:
             full_name = (
                 buffer_name if not module_name else f"{module_name}.{buffer_name}"
             )
-            persistent_buffer_names.append(full_name)
+            persistent_buffer_names.append(_canonical_param_name(full_name))
 
     return trainable_param_names + persistent_buffer_names
 

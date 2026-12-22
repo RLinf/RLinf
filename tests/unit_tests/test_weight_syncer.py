@@ -133,6 +133,26 @@ class _TiedParamWeightSyncModel(torch.nn.Module):
         )
 
 
+class _ModuleHolder(torch.nn.Module):
+    """Hold a child under an attribute name, as checkpoint wrappers do."""
+
+    def __init__(self, attr: str, child: torch.nn.Module):
+        super().__init__()
+        setattr(self, attr, child)
+
+
+class _CheckpointWrappedWeightSyncModel(torch.nn.Module):
+    """Mirror activation checkpointing's ``_checkpoint_wrapped_module`` renaming."""
+
+    def __init__(self):
+        super().__init__()
+        inner = torch.nn.Module()
+        inner.q_proj = torch.nn.Linear(4, 4, bias=False)
+        inner.scale = torch.nn.Parameter(torch.ones(4, dtype=torch.float32))
+        inner.register_buffer("persistent_buf", torch.tensor([1.0]))
+        self.block = _ModuleHolder("_checkpoint_wrapped_module", inner)
+
+
 class _InMemoryTransport:
     def __init__(self):
         self._queue: list[object] = []
@@ -261,6 +281,22 @@ def test_collect_param_names_need_sync_keeps_tied_aliases_and_persistent_buffers
         "persistent_buf",
         "persistent_buf_alias",
     ]
+
+
+def test_collect_param_names_need_sync_strips_checkpoint_wrapper_prefixes():
+    model = _CheckpointWrappedWeightSyncModel()
+
+    names = collect_param_names_need_sync(model)
+
+    assert all(
+        "_checkpoint_wrapped_module" not in name and "_orig_mod." not in name
+        for name in names
+    )
+    assert set(names) == {
+        "block.scale",
+        "block.q_proj.weight",
+        "block.persistent_buf",
+    }
 
 
 async def _init_patch_syncers(

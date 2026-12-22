@@ -374,6 +374,11 @@ def _register_builtin_models():
 
         return get_model(cfg, torch_dtype)
 
+    def _build_flux3_action(cfg: DictConfig, torch_dtype):
+        from rlinf.models.embodiment.flux3_action import get_model
+
+        return get_model(cfg, torch_dtype)
+
     def _build_openwam(cfg: DictConfig, torch_dtype):
         from rlinf.models.embodiment.openwam import get_model
 
@@ -557,6 +562,12 @@ def _register_builtin_models():
     register_model(
         SupportedModel.COSMOS3.value,
         _build_cosmos3,
+        category="embodied",
+        force=True,
+    )
+    register_model(
+        SupportedModel.FLUX3_ACTION.value,
+        _build_flux3_action,
         category="embodied",
         force=True,
     )
