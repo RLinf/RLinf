@@ -6949,6 +6949,639 @@ def test_validate_score_centering_cfg(monkeypatch):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
 
 
+class TestSGLangServerArgsConfig:
+    """CPU-only tests for rollout.sglang validation, env resolution, and ServerArgs helpers."""
+
+    @pytest.mark.parametrize(
+        "sglang_options,with_actor,error_pattern",
+        [
+            ({"host": "0.0.0.0"}, False, "RLinf-managed field 'host'"),
+            ({"pp_size": 2}, False, "RLinf-managed field 'pp_size'"),
+            ({"api_key": "secret"}, False, "RLinf-managed field 'api_key'"),
+            ({"tp_size": 4}, False, "configure 'rollout.tensor_parallel_size' instead"),
+            (
+                {"cuda_graph_max_bs_decode": 64},
+                False,
+                "configure 'rollout.cuda_graph_max_bs' instead",
+            ),
+            (
+                {"backend_type": "engine", "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                False,
+                "only supported with rollout.sglang.backend_type='server'",
+            ),
+            (
+                {"backend_type": "server", "env": {"SGLANG_MM_PRECOMPUTE_HASH": 1}},
+                False,
+                "must be a string",
+            ),
+            (
+                {"backend_type": "server", "env": {"CUDA_VISIBLE_DEVICES": "1"}},
+                False,
+                "scheduler-managed device visibility variable 'CUDA_VISIBLE_DEVICES'",
+            ),
+            (
+                {"backend_type": "server", "env": {"ASCEND_RT_VISIBLE_DEVICES": "0"}},
+                False,
+                "scheduler-managed device visibility variable 'ASCEND_RT_VISIBLE_DEVICES'",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": 0.9,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_acc": 0.8,
+                },
+                True,
+                "speculative_accept_threshold_acc == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_accept_threshold_single": True,
+                },
+                True,
+                "speculative_accept_threshold_single == 1.0",
+            ),
+            (
+                {
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "DUMMY",
+                },
+                True,
+                "speculative_draft_load_format='dummy'",
+            ),
+            ({"attn_cp_size": 2}, True, "attn_cp_size > 1 is not supported"),
+        ],
+    )
+    def test_validate_rollout_cfg_rejects_invalid_sglang_and_rl_options(
+        self, sglang_options, with_actor, error_pattern
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = (
+            OmegaConf.create(
+                {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+            )
+            if with_actor
+            else None
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": sglang_options,
+                "return_logprobs": True,
+            }
+        )
+        with pytest.raises(ValueError, match=error_pattern):
+            validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+
+    def test_validate_rollout_cfg_accepts_passthrough_worker_http_eval_and_rejects_embodied(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_rollout_cfg
+
+        actor = OmegaConf.create(
+            {"training_backend": "fsdp", "model": {"model_type": "qwen2.5"}}
+        )
+        rollout = OmegaConf.create(
+            {
+                "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                "sglang": {
+                    "backend_type": "server",
+                    "kv_cache_dtype": "fp8_e4m3",
+                    "attn_cp_size": 1,
+                    "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+                },
+                "return_logprobs": True,
+            }
+        )
+        result = validate_rollout_cfg(rollout, OmegaConf.create({}), actor)
+        assert result.sglang.kv_cache_dtype == "fp8_e4m3"
+        assert result.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "serving_mode": "worker_http",
+                        "backend_type": "engine",
+                    },
+                    "return_logprobs": True,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+        with pytest.raises(AssertionError, match="serving_mode"):
+            validate_rollout_cfg(
+                OmegaConf.create(
+                    {
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"serving_mode": "embodied"},
+                        "return_logprobs": False,
+                    }
+                ),
+                OmegaConf.create({}),
+            )
+
+        validate_rollout_cfg(
+            OmegaConf.create(
+                {
+                    "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                    "sglang": {
+                        "speculative_algorithm": "NEXTN",
+                        "speculative_accept_threshold_single": 0.9,
+                        "attn_cp_size": 2,
+                    },
+                    "return_logprobs": False,
+                }
+            ),
+            OmegaConf.create({}),
+        )
+
+    def test_validate_reasoning_cfg_searchr1_ppo_defaults_server_before_env_check(
+        self,
+    ):
+        from omegaconf import OmegaConf
+
+        from rlinf.config import validate_reasoning_cfg
+
+        def _make_cfg(
+            *,
+            synchronous: bool = True,
+            actor_backend: str = "megatron",
+            critic_backend: str = "megatron",
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {"seq_length": 2048, "synchronous": synchronous},
+                    "data": {"rollout_batch_size": 4, "max_prompt_length": 512},
+                    "algorithm": {
+                        "group_size": 1,
+                        "recompute_logprobs": False,
+                    },
+                    "reward": {"reward_type": "searchr1"},
+                    "actor": {
+                        "training_backend": actor_backend,
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "critic": {
+                        "use_critic_model": True,
+                        "training_backend": critic_backend,
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "sglang": {"env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"}},
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        validated = validate_reasoning_cfg(_make_cfg())
+        assert validated.rollout.sglang.backend_type == "server"
+        assert validated.rollout.sglang.env.SGLANG_MM_PRECOMPUTE_HASH == "1"
+
+        # Non-synchronous or non-Megatron critic configs must not silently
+        # rewrite backend_type to 'server'.
+        for overrides in (
+            {"synchronous": False},
+            {"critic_backend": "fsdp"},
+            {"actor_backend": "fsdp"},
+        ):
+            with pytest.raises(ValueError, match="backend_type='server'"):
+                validate_reasoning_cfg(_make_cfg(**overrides))
+
+    def test_validate_cfg_offload_draft_backup_uses_component_placement(
+        self, monkeypatch
+    ):
+        from omegaconf import OmegaConf
+        from test_placement import create_fake_cluster
+
+        import rlinf.config as cfg_mod
+
+        monkeypatch.setattr(cfg_mod, "validate_fsdp_cfg", lambda actor: actor)
+
+        def _make_cfg(
+            component_placement,
+            *,
+            auto_scheduler: bool = False,
+            enforce_eager: bool = False,
+            extra_sglang: dict | None = None,
+        ):
+            return OmegaConf.create(
+                {
+                    "runner": {
+                        "task_type": "reasoning",
+                        "seq_length": 2048,
+                        "logger": {
+                            "log_path": "/tmp/rlinf-test",
+                            "experiment_name": "sglang-spec-placement",
+                        },
+                    },
+                    "cluster": {
+                        "num_nodes": 1,
+                        "auto_scheduler": auto_scheduler,
+                        "component_placement": component_placement,
+                    },
+                    "data": {"rollout_batch_size": 8, "max_prompt_length": 512},
+                    "algorithm": {
+                        "adv_type": "grpo",
+                        "group_size": 2,
+                        "recompute_logprobs": False,
+                    },
+                    "actor": {
+                        "training_backend": "fsdp",
+                        "model": {"model_type": "qwen2.5"},
+                    },
+                    "rollout": {
+                        "rollout_backend": "sglang",
+                        "model": {"model_type": "qwen2.5", "model_path": "/unused"},
+                        "enforce_eager": enforce_eager,
+                        "sglang": {
+                            "backend_type": "server",
+                            "speculative_algorithm": "EAGLE3",
+                            "enable_draft_weights_cpu_backup": False,
+                            **(extra_sglang or {}),
+                        },
+                        "return_logprobs": True,
+                    },
+                }
+            )
+
+        cluster_8gpu = create_fake_cluster(num_nodes=1, accelerators_per_node=8)
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_8gpu)
+
+        # Equivalent collocated spellings ("0-3" vs "0,1,2,3"), AUTO mode, and
+        # multi-engine subset overlap all offload and must reject disabling
+        # enable_draft_weights_cpu_backup.
+        for placement, auto_scheduler in (
+            ({"actor": "0-3", "rollout": "0,1,2,3"}, False),
+            ({"actor": "0-3", "rollout": "4-7"}, True),
+            ({"actor": "0-7", "rollout": "0-3", "rollout_1": "4-7"}, False),
+        ):
+            with pytest.raises(
+                ValueError, match="cannot disable enable_draft_weights_cpu_backup"
+            ):
+                cfg_mod.validate_cfg(
+                    _make_cfg(placement, auto_scheduler=auto_scheduler)
+                )
+
+        # Disaggregated placement (including comma-merged component keys) does
+        # not offload and accepts explicit enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor": "0-3", "rollout,reward": "4-7"}))
+
+        # Collocated runs with enforce_eager=True or enable_weights_cpu_backup=True
+        # also accept enable_draft_weights_cpu_backup=False.
+        cfg_mod.validate_cfg(_make_cfg({"actor,rollout": "0-3"}, enforce_eager=True))
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {"actor,rollout": "0-3"},
+                extra_sglang={"enable_weights_cpu_backup": True},
+            )
+        )
+
+        # Disaggregated placement across separate node_groups (same local ranks
+        # 0-3 on different nodes) is physically disjoint and accepted.
+        cluster_2node = create_fake_cluster(
+            num_nodes=2,
+            accelerators_per_node=4,
+            extra_group_mapping={"train": [0], "gen": [1]},
+        )
+        monkeypatch.setattr(cfg_mod, "Cluster", lambda *a, **kw: cluster_2node)
+        cfg_mod.validate_cfg(
+            _make_cfg(
+                {
+                    "actor": {"node_group": "train", "placement": "0-3"},
+                    "rollout": {"node_group": "gen", "placement": "0-3"},
+                }
+            )
+        )
+
+    def test_resolve_extra_env_and_session_keep_alive_conflict(self):
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.rollout.sglang.server_args import (
+            resolve_extra_env,
+            validate_env,
+        )
+
+        sglang_cfg = OmegaConf.create(
+            {
+                "backend_type": "server",
+                "env": {"SGLANG_MM_PRECOMPUTE_HASH": "1"},
+            }
+        )
+        assert resolve_extra_env(sglang_cfg) == {"SGLANG_MM_PRECOMPUTE_HASH": "1"}
+        assert resolve_extra_env(OmegaConf.create({"backend_type": "server"})) is None
+
+        # Explicit user REQUEST_TIMEOUT takes precedence over session_server default.
+        resolved = resolve_extra_env(
+            OmegaConf.create(
+                {
+                    "backend_type": "server",
+                    "env": {"REQUEST_TIMEOUT": "90"},
+                }
+            ),
+            server_type="srt",
+            session_server_enabled=True,
+            engine_keep_alive_s=120,
+            use_media_urls=True,
+        )
+        assert resolved["REQUEST_TIMEOUT"] == "90"
+        assert resolved["SGLANG_TIMEOUT_KEEP_ALIVE"] == "120"
+
+        with pytest.raises(ValueError, match="SGLANG_TIMEOUT_KEEP_ALIVE"):
+            validate_env(
+                {"SGLANG_TIMEOUT_KEEP_ALIVE": "90"},
+                backend_type="server",
+                session_server_enabled=True,
+            )
+
+        with pytest.raises(
+            ValueError,
+            match="scheduler-managed device visibility variable 'HIP_VISIBLE_DEVICES'",
+        ):
+            validate_env({"HIP_VISIBLE_DEVICES": "0"}, backend_type="server")
+
+    def test_build_server_args_edge_cases(self):
+        from rlinf.workers.rollout.sglang.server_args import build_server_args
+
+        fields = {
+            "model_path",
+            "dtype",
+            "load_format",
+            "cuda_graph_max_bs",
+            "enable_memory_saver",
+            "attn_cp_size",
+            "speculative_algorithm",
+            "speculative_draft_load_format",
+            "speculative_token_map",
+            "speculative_accept_threshold_single",
+            "enable_weights_cpu_backup",
+            "enable_draft_weights_cpu_backup",
+            "moe_a2a_backend",
+            "log_level",
+        }
+        logs: list[str] = []
+        base = {
+            "model_path": "/unused",
+            "dtype": "torch.bfloat16",
+            "load_format": "dummy",
+            "cuda_graph_max_bs": 32,
+            "enable_memory_saver": True,
+        }
+
+        with pytest.raises(ValueError, match="valid_fields must be non-empty"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={},
+                valid_fields=set(),
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+        # Precision=None omits dtype rather than passing dtype=None so SGLang
+        # keeps its native 'auto' default.
+        none_dtype = build_server_args(
+            derived_args={**base, "dtype": None},
+            sglang_cfg={},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert "dtype" not in none_dtype
+
+        # Context parallelism (attn_cp_size > 1) and mixed-case dummy draft
+        # formats are rejected during RL weight sync, while eval permits
+        # approximate acceptance thresholds and attn_cp_size > 1.
+        with pytest.raises(ValueError, match="attn_cp_size > 1 is not supported"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"attn_cp_size": 2},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        with pytest.raises(ValueError, match="speculative_draft_load_format='dummy'"):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "NEXTN",
+                    "speculative_draft_load_format": "Dummy",
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=False,
+                log_info=logs.append,
+            )
+        eval_args = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={
+                "attn_cp_size": 2,
+                "speculative_algorithm": "NEXTN",
+                "speculative_accept_threshold_single": 0.9,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert eval_args["attn_cp_size"] == 2
+        assert eval_args["speculative_accept_threshold_single"] == 0.9
+
+        # EAGLE + speculative_token_map keeps load_format='auto' even when
+        # speculative_draft_load_format is explicitly configured.
+        for extra_opts in ({}, {"speculative_draft_load_format": "auto"}):
+            eagle_map = build_server_args(
+                derived_args=base,
+                sglang_cfg={
+                    "speculative_algorithm": "EAGLE",
+                    "speculative_token_map": "/unused/frspec.pt",
+                    **extra_opts,
+                },
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert eagle_map["load_format"] == "auto"
+            assert eagle_map["enable_draft_weights_cpu_backup"] is True
+            assert "moe_a2a_backend" not in eagle_map
+            assert eagle_map["dtype"] == "bfloat16"
+
+        # NGRAM has no draft weights; blank/"NONE" disables speculative decoding
+        # and strips the field so SGLang does not see a non-None sentinel string.
+        for alg in ("NGRAM", "", "  ", "NONE", "none"):
+            res = build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": alg},
+                valid_fields=fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+            assert res["load_format"] == "dummy"
+            if alg == "NGRAM":
+                assert res["speculative_algorithm"] == "NGRAM"
+            else:
+                assert "speculative_algorithm" not in res
+            assert "speculative_draft_load_format" not in res
+            assert "enable_draft_weights_cpu_backup" not in res
+
+        # Collocated weight_reload='cpu' still offloads and needs draft CPU backup;
+        # explicit enable_weights_cpu_backup=True satisfies draft preservation.
+        cpu_reload = build_server_args(
+            derived_args={**base, "load_format": "auto"},
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=False,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert cpu_reload["enable_draft_weights_cpu_backup"] is True
+        weights_backup = build_server_args(
+            derived_args=base,
+            sglang_cfg={
+                "speculative_algorithm": "NEXTN",
+                "enable_weights_cpu_backup": True,
+                "enable_draft_weights_cpu_backup": False,
+            },
+            valid_fields=fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=True,
+            log_info=logs.append,
+        )
+        assert weights_backup["enable_weights_cpu_backup"] is True
+        assert weights_backup["enable_draft_weights_cpu_backup"] is False
+
+        # Missing enable_draft_weights_cpu_backup fails only when offloading.
+        legacy_fields = set(fields)
+        legacy_fields.discard("enable_draft_weights_cpu_backup")
+        disagg = build_server_args(
+            derived_args=base,
+            sglang_cfg={"speculative_algorithm": "NEXTN"},
+            valid_fields=legacy_fields,
+            sync_mtp=False,
+            is_rl_weight_sync=True,
+            will_offload=False,
+            log_info=logs.append,
+        )
+        assert disagg["speculative_draft_load_format"] == "auto"
+        assert "enable_draft_weights_cpu_backup" not in disagg
+        with pytest.raises(
+            ValueError, match="requires enable_draft_weights_cpu_backup"
+        ):
+            build_server_args(
+                derived_args=base,
+                sglang_cfg={"speculative_algorithm": "NEXTN"},
+                valid_fields=legacy_fields,
+                sync_mtp=False,
+                is_rl_weight_sync=True,
+                will_offload=True,
+                log_info=logs.append,
+            )
+
+    def test_run_sglang_server_extra_env_overrides_inherited_env(self, monkeypatch):
+        import os
+        import sys
+        import types
+
+        from rlinf.workers.rollout.sglang import process as process_mod
+
+        monkeypatch.setenv("SGLANG_MM_PRECOMPUTE_HASH", "0")
+        monkeypatch.setenv("SGLANG_TIMEOUT_KEEP_ALIVE", "5")
+        monkeypatch.setattr(process_mod.os, "setpgrp", lambda: None)
+        monkeypatch.setattr(process_mod, "_watch_parent", lambda _pid: None)
+
+        captured_env: dict[str, str] = {}
+
+        class _FakeServerArgs:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        def _fake_launch_server(server_args, pipe_finish_writer=None):
+            captured_env["SGLANG_MM_PRECOMPUTE_HASH"] = os.environ[
+                "SGLANG_MM_PRECOMPUTE_HASH"
+            ]
+            captured_env["SGLANG_TIMEOUT_KEEP_ALIVE"] = os.environ[
+                "SGLANG_TIMEOUT_KEEP_ALIVE"
+            ]
+            if pipe_finish_writer is not None:
+                pipe_finish_writer.send("ready")
+
+        fake_sglang = types.ModuleType("sglang")
+        fake_srt = types.ModuleType("sglang.srt")
+        fake_entrypoints = types.ModuleType("sglang.srt.entrypoints")
+        fake_http_server = types.ModuleType("sglang.srt.entrypoints.http_server")
+        fake_http_server.launch_server = _fake_launch_server
+        fake_http_server.app = SimpleNamespace(
+            state=SimpleNamespace(reward_video_support=True)
+        )
+        fake_server_args_mod = types.ModuleType("sglang.srt.server_args")
+        fake_server_args_mod.ServerArgs = _FakeServerArgs
+
+        for mod_name, mod_obj in (
+            ("sglang", fake_sglang),
+            ("sglang.srt", fake_srt),
+            ("sglang.srt.entrypoints", fake_entrypoints),
+            ("sglang.srt.entrypoints.http_server", fake_http_server),
+            ("sglang.srt.server_args", fake_server_args_mod),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+        sent: list[object] = []
+
+        class _FakePipe:
+            def send(self, msg):
+                sent.append(msg)
+
+            def close(self):
+                pass
+
+        process_mod._run_sglang_server(
+            server_type="srt",
+            server_args_kwargs={"model_path": "/unused"},
+            dist_port=0,
+            ready_pipe=_FakePipe(),
+            apply_rlinf_patch=False,
+            dist_init_addr=None,
+            extra_env={
+                "SGLANG_MM_PRECOMPUTE_HASH": "1",
+                "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+            },
+            parent_pid=os.getpid(),
+        )
+        assert captured_env == {
+            "SGLANG_MM_PRECOMPUTE_HASH": "1",
+            "SGLANG_TIMEOUT_KEEP_ALIVE": "120",
+        }
+        assert sent == ["ready"]
+
+
 def _npu_ray_exit_bomb_worker(rank: int, marker_path: str) -> None:
     import atexit
     import types
