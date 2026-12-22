@@ -171,7 +171,7 @@ LingbotVLA 1.0 与 2.0 安装的 Python 包都叫 ``lingbotvla``，需要各自�
 
       actor 的优化器每次更新使用的全局批次包含 256 个动作块样本（``actor.global_batch_size: 256``）。
 
-      RLinf 为 22 个 RoboTwin 任务提供了种子列表，其中不含 ``hanging_mug``。保留 ``seeds_path: null`` 即可自动使用随机种子。
+      RLinf 为 22 个 RoboTwin 任务提供了种子列表，其中不含 ``hanging_mug``，因此该配置将 ``seeds_path`` 设为 ``null`` 以使用随机种子。
 
       .. code-block:: bash
 

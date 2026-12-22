@@ -52,8 +52,7 @@ env:
     is_eval: true
     # Parent directory of RoboTwin's assets/ (override per host).
     assets_path: "/path/to/robotwin_assets"
-    # null uses the seed lists shipped in rlinf/envs/sim/robotwin/seeds.
-    seeds_path: null
+    seeds_path: ${oc.env:REPO_PATH}/rlinf/envs/sim/robotwin/seeds/eval_seeds.json
     center_crop: false
     video_cfg:
       save_video: true

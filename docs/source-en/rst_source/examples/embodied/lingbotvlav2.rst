@@ -186,7 +186,7 @@ LingbotVLA 1.0 and 2.0 both install a Python package named ``lingbotvla``, so ea
       samples (``actor.global_batch_size: 256``).
 
       RLinf bundles seed lists for 22 RoboTwin tasks. Since ``hanging_mug``
-      has no bundled list, leaving ``seeds_path: null`` selects random seeds.
+      has no bundled list, the config sets ``seeds_path: null`` to use random seeds.
 
       .. code-block:: bash
 

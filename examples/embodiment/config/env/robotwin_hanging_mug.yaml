@@ -18,8 +18,7 @@ max_episode_steps: 900
 is_eval: False
 
 assets_path: "/path/to/robotwin_assets"
-# hanging_mug is not one of the bundled RoboTwin seed tasks; null falls back
-# to random seeds.
+# hanging_mug is not in the bundled RoboTwin seed lists; null uses random seeds.
 seeds_path: null
 
 video_cfg:
