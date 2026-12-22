@@ -8148,3 +8148,72 @@ def test_http_default_unbounded_timeout_across_transports():
     sync_cli = SyncHTTPClient("http://127.0.0.1:1")
     assert sync_cli._client._timeout_s is None
     sync_cli.close()
+
+
+def test_standalone_sync_connection_does_not_leak_pinned_transports():
+    """Direct sync ops on start_work_queues=False Connections must not leak TLS pins."""
+    import gc
+    import threading
+    import weakref
+
+    from rlinf.scheduler import Connection, ConnectionSpec, PeerSpec
+    from rlinf.scheduler.connection.connection import _ACTIVE_WORK_CTX
+
+    assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+    port, (st0, st1) = _make_tcp_stores(2, timeout_s=20)
+    spec = ConnectionSpec(
+        name=f"pin_leak_{port}",
+        peers=(
+            PeerSpec(rank=0, name="r0", ip="127.0.0.1"),
+            PeerSpec(rank=1, name="r1", ip="127.0.0.1"),
+        ),
+        master_addr="127.0.0.1",
+        master_port=port,
+    )
+    conns: list[Any] = [None, None]
+    t0 = threading.Thread(
+        target=lambda: conns.__setitem__(
+            0, Connection(spec, rank=0, store=st0, start_work_queues=False)
+        )
+    )
+    t1 = threading.Thread(
+        target=lambda: conns.__setitem__(
+            1, Connection(spec, rank=1, store=st1, start_work_queues=False)
+        )
+    )
+    t0.start()
+    t1.start()
+    t0.join(timeout=15)
+    t1.join(timeout=15)
+    c0, c1 = conns
+    assert c0 is not None and c1 is not None
+    conns.clear()
+
+    received: list[Any] = []
+    recv_thread = threading.Thread(
+        target=lambda peer=c1: received.append(peer.recv(async_op=False))
+    )
+    recv_thread.start()
+    try:
+        c0.send({"hello": 1}, async_op=False)
+        recv_thread.join(timeout=10)
+        assert received == [{"hello": 1}]
+        assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+        # Scoped _bind_active_work still pins during the block and clears on exit.
+        with c0._bind_active_work(None):
+            c0._ensure_initialized()
+            assert _ACTIVE_WORK_CTX.pinned_transports is not None
+            assert _ACTIVE_WORK_CTX.pinned_transports.get(id(c0)) is c0._transport
+        assert _ACTIVE_WORK_CTX.pinned_transports is None
+
+        t_ref = weakref.ref(c0._transport)
+    finally:
+        c0.close()
+        c1.close()
+
+    del c0, c1, recv_thread
+    gc.collect()
+    assert t_ref() is None
+    assert _ACTIVE_WORK_CTX.pinned_transports is None
