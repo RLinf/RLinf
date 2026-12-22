@@ -7716,3 +7716,62 @@ def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
             )
 
     asyncio.run(_run())
+
+
+def test_http_client_normalizes_timeout_errors(monkeypatch):
+    """HTTPClient normalizes non-TimeoutError asyncio timeouts (Python 3.10) to TimeoutError/TransportError."""
+    import socket
+
+    from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
+
+    # 1. Live stalled TCP listener: request() raises TimeoutError and auto negotiation raises TransportError.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(8)
+    port = sock.getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=0.15) as sc:
+            with pytest.raises(TimeoutError):
+                sc.request("GET", "/health", timeout_s=0.15)
+
+        with SyncHTTPClient(base_url, transport="auto", timeout_s=0.15) as auto_sc:
+            with pytest.raises(TransportError):
+                auto_sc.get("/health", timeout_s=0.15)
+    finally:
+        sock.close()
+
+    # 2. Simulate Python 3.10 where asyncio.TimeoutError is not a subclass of TimeoutError.
+    class _Py310AsyncioTimeout(Exception):
+        pass
+
+    monkeypatch.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeout)
+
+    async def _run_py310_sim() -> None:
+        async with HTTPClient(base_url, transport="http-json") as client:
+            session = await client._ensure_session()
+
+            def _raise_timeout(*args, **kwargs):
+                del args, kwargs
+                raise _Py310AsyncioTimeout("stalled")
+
+            monkeypatch.setattr(session, "request", _raise_timeout)
+            with pytest.raises(TimeoutError):
+                await client.request("GET", "/health", timeout_s=0.1)
+            client._json_tagged = False
+            with pytest.raises(TimeoutError):
+                await client.get("/health", timeout_s=0.1)
+
+        async with HTTPClient(base_url, transport="auto") as auto_client:
+
+            async def _probe_timeout(session):
+                del session
+                raise _Py310AsyncioTimeout("probe stalled")
+
+            monkeypatch.setattr(
+                auto_client, "_probe_rlinf_transport_info", _probe_timeout
+            )
+            with pytest.raises(TransportError):
+                await auto_client.get("/health", timeout_s=0.1)
+
+    asyncio.run(_run_py310_sim())

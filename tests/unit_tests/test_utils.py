@@ -1255,6 +1255,68 @@ def test_msgpack_codec_rejects_unsupported_dtypes():
     }
 
 
+def test_inference_http_client_concurrent_sync_init_shares_single_client():
+    import json
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from rlinf.utils.http_client import InferenceHTTPClient
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"ok": True}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    before_loop_threads = {
+        t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+    }
+    try:
+        client = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        created: list[object] = []
+        orig_build = client._build_http_client
+
+        def _counting_build():
+            inst = orig_build()
+            created.append(inst)
+            return inst
+
+        client._build_http_client = _counting_build
+        barrier = threading.Barrier(8)
+
+        def _worker(idx: int) -> dict:
+            barrier.wait()
+            return client.post("/generate", {"idx": idx})
+
+        try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                results = list(pool.map(_worker, range(8)))
+            assert results == [{"ok": True}] * 8
+            assert len(created) == 1
+        finally:
+            client.close()
+
+        after_loop_threads = {
+            t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
+        }
+        assert after_loop_threads - before_loop_threads == set()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_inference_http_client_msgpack_path_does_not_import_sglang(monkeypatch):
     import asyncio
     import json

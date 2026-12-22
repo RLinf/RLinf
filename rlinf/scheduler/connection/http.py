@@ -2834,7 +2834,12 @@ class HTTPClient:
                         session = await self._ensure_session()
                         try:
                             info = await self._probe_rlinf_transport_info(session)
-                        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                        except (
+                            aiohttp.ClientError,
+                            asyncio.TimeoutError,
+                            TimeoutError,
+                            OSError,
+                        ) as exc:
                             raise TransportError(
                                 f"Failed to reach {self._base_url} during transport probe: {exc}"
                             ) from exc
@@ -2884,7 +2889,12 @@ class HTTPClient:
                 self._json_tagged = False
                 self._negotiated_transport = "http-json"
                 return "http-json"
-            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            except (
+                aiohttp.ClientError,
+                asyncio.TimeoutError,
+                TimeoutError,
+                OSError,
+            ) as exc:
                 # Server is unreachable/transiently down: do NOT permanently latch
                 # http-json so the next request retries full negotiation.
                 raise TransportError(
@@ -3181,9 +3191,15 @@ class HTTPClient:
             req_kwargs["data"] = data
         if json is not None:
             req_kwargs["json"] = json
-        async with session.request(verb, url, **req_kwargs) as resp:
-            body = await resp.read()
-            return HTTPResponse(status=resp.status, headers=resp.headers, body=body)
+        try:
+            async with session.request(verb, url, **req_kwargs) as resp:
+                body = await resp.read()
+                return HTTPResponse(status=resp.status, headers=resp.headers, body=body)
+        except asyncio.TimeoutError as exc:
+            # On Python 3.10, asyncio.TimeoutError is not a subclass of TimeoutError.
+            if not isinstance(exc, TimeoutError):
+                raise TimeoutError(f"HTTP {verb} {url} timed out") from exc
+            raise
 
     @staticmethod
     async def _raise_http_error(
@@ -3234,6 +3250,33 @@ class HTTPClient:
         return await resp.read()
 
     async def _request(
+        self,
+        method: str,
+        path: str,
+        data: Any = None,
+        *,
+        params: dict[str, Any] | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout_s: float | None = None,
+    ) -> Any:
+        try:
+            return await self._request_impl(
+                method,
+                path,
+                data,
+                params=params,
+                headers=headers,
+                timeout_s=timeout_s,
+            )
+        except asyncio.TimeoutError as exc:
+            # On Python 3.10, asyncio.TimeoutError is not a subclass of TimeoutError.
+            if not isinstance(exc, TimeoutError):
+                raise TimeoutError(
+                    f"HTTP {method.upper()} {self._base_url}{path} timed out"
+                ) from exc
+            raise
+
+    async def _request_impl(
         self,
         method: str,
         path: str,

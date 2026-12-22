@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -105,6 +106,7 @@ class InferenceHTTPClient:
         self.keepalive_timeout = keepalive_timeout
         self._async_http: Optional[HTTPClient] = None
         self._sync_http: Optional[SyncHTTPClient] = None
+        self._client_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Sync API
@@ -260,35 +262,39 @@ class InferenceHTTPClient:
         )
 
     def _get_async_client(self) -> HTTPClient:
-        if self._async_http is None or self._async_http.closed:
-            self._async_http = self._build_http_client()
-        return self._async_http
+        with self._client_lock:
+            if self._async_http is None or self._async_http.closed:
+                self._async_http = self._build_http_client()
+            return self._async_http
 
     def _get_sync_client(self) -> SyncHTTPClient:
-        if self._sync_http is None or self._sync_http.closed:
-            self._sync_http = self._build_http_client().sync()
-        return self._sync_http
+        with self._client_lock:
+            if self._sync_http is None or self._sync_http.closed:
+                self._sync_http = self._build_http_client().sync()
+            return self._sync_http
 
     def close(self) -> None:
         """Close any underlying HTTP clients synchronously."""
-        if self._sync_http is not None:
+        with self._client_lock:
             sync_http = self._sync_http
-            self._sync_http = None
-            sync_http.close()
-        if self._async_http is not None:
             async_http = self._async_http
+            self._sync_http = None
             self._async_http = None
+        if sync_http is not None:
+            sync_http.close()
+        if async_http is not None:
             async_http.close_sync()
 
     async def aclose(self) -> None:
         """Close any underlying HTTP clients asynchronously."""
-        if self._async_http is not None:
-            async_http = self._async_http
-            self._async_http = None
-            await async_http.close()
-        if self._sync_http is not None:
+        with self._client_lock:
             sync_http = self._sync_http
+            async_http = self._async_http
             self._sync_http = None
+            self._async_http = None
+        if async_http is not None:
+            await async_http.close()
+        if sync_http is not None:
             sync_http.close()
 
     def __enter__(self) -> InferenceHTTPClient:
