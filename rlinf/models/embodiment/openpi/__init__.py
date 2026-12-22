@@ -78,10 +78,32 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
 
     from omegaconf import OmegaConf
 
+    if OmegaConf.select(cfg, "is_lora", default=False):
+        raise NotImplementedError(
+            "PEFT LoRA (is_lora=True) is not supported for model_type='openpi' "
+            "on RLinf's PyTorch Pi0 backbone."
+        )
+
     from rlinf.models.embodiment.openpi.pi0 import Pi0
     from rlinf.models.embodiment.openpi.pi0_config import Pi0Config
 
     model_cfg = cfg.openpi
+    batch_invariant_ops = model_cfg.get("batch_invariant_ops", False)
+    if not isinstance(batch_invariant_ops, bool):
+        raise ValueError(
+            f"Expected a boolean for openpi.batch_invariant_ops, got {batch_invariant_ops!r}."
+        )
+    if batch_invariant_ops:
+        from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+            validate_batch_invariant_support,
+        )
+
+        validate_batch_invariant_support()
+        if bool(OmegaConf.select(cfg, "is_lora", default=False)):
+            logger.warning(
+                "openpi: is_lora=True wraps matched layers with standard nn.Linear "
+                "LoRA adapters, which are not batch-invariant."
+            )
     set_torch_compile(
         bool(OmegaConf.select(model_cfg, "torch_compile", default=True))
         and inductor_available()
@@ -133,6 +155,7 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
         "action_expert_variant": str(model_cfg.action_expert_variant),
         "dtype": _pi0_dtype_name(embed_dtype),
         "pcd": False,
+        "batch_invariant_ops": batch_invariant_ops,
         "pytorch_numerics": bool(
             OmegaConf.select(model_cfg, "pytorch_numerics", default=False)
         ),
@@ -309,10 +332,39 @@ def get_model(cfg: Any, torch_dtype: Any = None) -> Any:
             dsrl_cfg=dsrl_cfg,
         )
         _install_transforms(model, cfg, config_name)
+    elif task == "cfg":
+        from rlinf.models.embodiment.openpi.tasks.cfg import Pi0CFG, Pi0CFGConfig
+
+        config_name = _require_config_name(model_cfg, task)
+        cfg_task_cfg = Pi0CFGConfig(
+            cfgrl_guidance_scale=float(
+                OmegaConf.select(model_cfg, "cfgrl_guidance_scale", default=1.0)
+            ),
+            unconditional_prob=float(
+                OmegaConf.select(model_cfg, "unconditional_prob", default=0.3)
+            ),
+            guidance_type=str(
+                OmegaConf.select(model_cfg, "guidance_type", default="positive")
+            ),
+            positive_only_conditional=bool(
+                OmegaConf.select(model_cfg, "positive_only_conditional", default=False)
+            ),
+            train_expert_only=bool(
+                OmegaConf.select(model_cfg, "train_expert_only", default=False)
+            ),
+        )
+        model = Pi0CFG(
+            pi0_config,
+            **runtime,
+            config_name=config_name,
+            state_indices=OmegaConf.select(model_cfg, "state_indices", default=None),
+            cfg_cfg=cfg_task_cfg,
+        )
+        _install_transforms(model, cfg, config_name)
     else:
         raise ValueError(
             f"actor.model.openpi.task={task!r} is not supported; "
-            "use 'eval', 'sft', 'rl', 'dagger', or 'dsrl'."
+            "use 'eval', 'sft', 'rl', 'dagger', 'dsrl', or 'cfg'."
         )
 
     if full_weights_path is not None:
@@ -362,6 +414,15 @@ def _freeze_after_load(model, task: str) -> None:
             frozen = model.freeze_vlm()
             logger.info(
                 "openpi[rl]: train_expert_only=True; froze %d parameter "
+                "tensors (SigLIP + gemma expert-0) after weight load",
+                frozen,
+            )
+        return
+    if task == "cfg":
+        if model.cfg_cfg.train_expert_only:
+            frozen = model.freeze_vlm()
+            logger.info(
+                "openpi[cfg]: train_expert_only=True; froze %d parameter "
                 "tensors (SigLIP + gemma expert-0) after weight load",
                 frozen,
             )
@@ -502,8 +563,9 @@ def validate_env_cfg(model_cfg: Any, env_name: str, env_model_cfg: Any) -> None:
 
     raw_task = OmegaConf.select(model_cfg, "openpi.task", default="sft")
     task = str(raw_task).lower() if raw_task is not None else "sft"
-    assert task in ("rl", "eval"), (
-        f"model.envs is only supported for OpenPI task 'rl' or 'eval', got {task!r}."
+    assert task in ("rl", "eval", "cfg"), (
+        f"model.envs is only supported for OpenPI task 'rl', 'eval', or 'cfg', "
+        f"got {task!r}."
     )
     assert not bool(
         OmegaConf.select(model_cfg, "openpi.short_memory", default=False)

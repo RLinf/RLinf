@@ -145,6 +145,7 @@ def _cleanup_procs(procs: list[subprocess.Popen]) -> None:
             p.wait(timeout=5)
 
 
+@pytest.mark.cpu_only
 def test_binary_frame_codec_roundtrip_all_dtypes_and_edge_shapes():
     codec = BinaryFrameCodec()
     non_contig = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
@@ -462,6 +463,7 @@ def test_connection_manager_epoch_and_endpoint_registry():
     assert mgr.get_http_endpoint("svc_a") is None
 
 
+@pytest.mark.cpu_only
 def test_http_server_client_all_transports_proxy_bypass_and_external_json(monkeypatch):
     """Test HTTPServer + HTTPClient across connection, ws-stream, http-frame, http-json, and external JSON server."""
     import aiohttp

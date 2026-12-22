@@ -19,6 +19,7 @@ import gc
 import logging
 import os
 import socket
+import sys
 import time
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
@@ -74,11 +75,30 @@ def free_port() -> str:
         return str(probe.getsockname()[1])
 
 
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
 def _spawn_with_timeout(
     fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
 ) -> None:
     """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
-    ctx = torch.multiprocessing.spawn(fn, args=args, nprocs=nprocs, join=False)
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
     deadline = time.monotonic() + timeout_s
     while True:
         remaining = deadline - time.monotonic()

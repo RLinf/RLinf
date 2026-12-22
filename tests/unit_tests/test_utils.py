@@ -19,11 +19,14 @@ from __future__ import annotations
 import copy
 import importlib.util
 import inspect
+import logging
 import math
 import os
+import signal
 import subprocess
 import sys
 import textwrap
+import time
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -32,7 +35,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
-import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
@@ -64,6 +66,55 @@ from rlinf.utils.metric_utils import (
 from rlinf.utils.torch_functionals import batch_pad_to_fixed_len
 from rlinf.utils.utils import masked_mean
 from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+
+def _run_spawn_target(rank: int, fn, args) -> None:
+    """Invoke a spawned worker target and guard against NPU/Ray exit deadlocks."""
+    fn(rank, *args)
+    if "torch_npu" in sys.modules and "ray._raylet" in sys.modules:
+        ray_mod = sys.modules.get("ray")
+        if (
+            ray_mod is not None
+            and hasattr(ray_mod, "is_initialized")
+            and ray_mod.is_initialized()
+        ):
+            ray_mod.shutdown(_exiting_interpreter=True)
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+
+
+def _spawn_with_timeout(
+    fn, *, args=(), nprocs: int = 1, timeout_s: float = 120.0
+) -> None:
+    """Run ``torch.multiprocessing.spawn`` with a bounded wall-clock deadline."""
+    ctx = torch.multiprocessing.spawn(
+        _run_spawn_target, args=(fn, args), nprocs=nprocs, join=False
+    )
+    deadline = time.monotonic() + timeout_s
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            alive = [
+                (i, p.pid, p.exitcode)
+                for i, p in enumerate(ctx.processes)
+                if p.is_alive()
+            ]
+            for p in ctx.processes:
+                if p.is_alive():
+                    p.terminate()
+            for p in ctx.processes:
+                p.join(timeout=5)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=5)
+            raise TimeoutError(
+                f"Spawned worker {fn.__name__} timed out after {timeout_s:.0f}s "
+                f"(still alive: {alive})."
+            )
+        if ctx.join(timeout=min(remaining, 1.0)):
+            return
 
 
 @pytest.mark.parametrize("left_pad", [False, True])
@@ -286,11 +337,10 @@ def _ppo_empty_rank_process(rank, counts, aggregation, init_file):
 def test_ppo_empty_rank_preserves_distributed_gradients_and_metrics(
     tmp_path, counts, aggregation
 ):
-    mp.spawn(
+    _spawn_with_timeout(
         _ppo_empty_rank_process,
         args=(counts, aggregation, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -2858,11 +2908,10 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
     ],
 )
 def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_process,
         args=(counts, num_groups, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -2941,11 +2990,10 @@ def _balance_groups_chunked_process(rank, counts, num_groups, chunk_bytes, init_
     ],
 )
 def test_balance_complete_rollout_groups_chunked(tmp_path, counts, num_groups):
-    mp.spawn(
+    _spawn_with_timeout(
         _balance_groups_chunked_process,
         args=(counts, num_groups, 128, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
-        join=True,
     )
 
 
@@ -3089,11 +3137,10 @@ def _source_weights_process(rank, redistribute, init_file):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("redistribute", [False, True])
 def test_source_dp_loss_weights_survive_uneven_redistribution(tmp_path, redistribute):
-    mp.spawn(
+    _spawn_with_timeout(
         _source_weights_process,
         args=(redistribute, str(tmp_path / "rendezvous")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3284,11 +3331,10 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -3388,11 +3434,10 @@ def _empty_static_rollout_metrics_process(rank, empty_rank, init_file):
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("empty_rank", [0, 1])
 def test_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
-    mp.spawn(
+    _spawn_with_timeout(
         _empty_static_rollout_metrics_process,
         args=(empty_rank, str(tmp_path / "empty-static-metrics")),
         nprocs=2,
-        join=True,
     )
 
 
@@ -4113,7 +4158,7 @@ def _run_kl_probe(rank, init_file):
 
 @pytest.mark.cpu_only
 def test_update_kl_probe_dp(tmp_path):
-    mp.spawn(
+    _spawn_with_timeout(
         _run_kl_probe,
         args=(tmp_path / "ppo-kl-probe",),
         nprocs=2,
@@ -6362,11 +6407,10 @@ def _all_reduce_dict_gloo_avg_process(rank: int, init_file: str):
 @pytest.mark.cpu_only
 def test_all_reduce_dict_emulates_avg_on_gloo(tmp_path):
     # 2-rank Gloo: AVG is emulated via SUM / world_size without touching Worker.torch_platform.
-    mp.spawn(
+    _spawn_with_timeout(
         _all_reduce_dict_gloo_avg_process,
         args=(str(tmp_path / "gloo_avg_pg"),),
         nprocs=2,
-        join=True,
     )
 
 
@@ -6903,3 +6947,36 @@ def test_validate_score_centering_cfg(monkeypatch):
                 ValueError, match="SearchR1 requires rollout.return_logprobs"
             ):
                 cfg_mod.validate_searchr1_cfg(_make_searchr1_cfg(**bad_kwargs))
+
+
+def _npu_ray_exit_bomb_worker(rank: int, marker_path: str) -> None:
+    import atexit
+    import types
+
+    sys.modules["torch_npu"] = types.ModuleType("torch_npu")
+    sys.modules["ray._raylet"] = types.ModuleType("ray._raylet")
+    atexit.register(lambda: os.kill(os.getpid(), signal.SIGSEGV))
+    Path(marker_path).write_text(f"rank-{rank}-ok", encoding="utf-8")
+
+
+def _failing_spawn_worker(rank: int) -> None:
+    raise ValueError(f"boom-{rank}")
+
+
+def _hanging_spawn_worker(rank: int) -> None:
+    del rank
+    time.sleep(60)
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGSEGV"), reason="POSIX SIGSEGV required")
+def test_spawn_with_timeout_guards_npu_ray_exit_and_enforces_deadline(tmp_path: Path):
+    """_spawn_with_timeout skips NPU/Ray exit races, propagates errors, and enforces deadlines."""
+    marker = tmp_path / "ok.txt"
+    _spawn_with_timeout(_npu_ray_exit_bomb_worker, args=(str(marker),), nprocs=1)
+    assert marker.read_text(encoding="utf-8") == "rank-0-ok"
+
+    with pytest.raises(Exception, match="boom-0"):
+        _spawn_with_timeout(_failing_spawn_worker, nprocs=1, timeout_s=30.0)
+
+    with pytest.raises(TimeoutError, match="_hanging_spawn_worker"):
+        _spawn_with_timeout(_hanging_spawn_worker, nprocs=1, timeout_s=1.5)

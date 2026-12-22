@@ -177,6 +177,16 @@ class Pi0RL(EnvIO, Pi0):
                 noise_scheduler_type="learn",
             )
 
+        if config.batch_invariant_ops:
+            from rlinf.models.embodiment.openpi.modules.batch_invariant import (
+                replace_linear_modules,
+            )
+
+            if rl_cfg.add_value_head:
+                replace_linear_modules(self.value_head)
+            if rl_cfg.noise_method == "flow_noise":
+                replace_linear_modules(self.noise_head)
+
         self._mark_fsdp_wrap_names()
 
     def train(self, mode: bool = True) -> Pi0RL:
