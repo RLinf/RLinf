@@ -6,7 +6,7 @@
 如何开启
 --------
 
-在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 必须放在不同的 GPU 上，因为两者同时运行；rollout 必须使用 SGLang server 后端，因为权重同步要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
+在 agentic 配置上打开异步，只需要一个 runner 开关，外加两条部署要求：actor 和 rollout 既可以放在不同的 GPU 上（分离部署，生成与训练同时重叠），也可以共享同一组 GPU（共卡部署，训练阶段暂停并卸载 rollout）；两种模式下 rollout 都必须使用 SGLang server 后端，因为权重同步与共卡卸载需要通过 server 的 HTTP 接口暂停和恢复生成。以同步的 Search-R1 配置为基础，需要改的是下面几行：
 
 .. code-block:: yaml
 
@@ -126,6 +126,43 @@ Staleness
 
 默认使用 ``retract``，原因与多轮 rollout 有关。``in_place`` 模式下，引擎在有请求运行时无法清空 cache，同步前开始、同步后继续的请求会拿旧版本的前缀 KV cache 配新权重继续生成，而调度器完全看不到这部分数据有多旧。``retract`` 让每个请求多做一次 re-prefill，换来的是每个请求都有明确的版本边界。
 
+共卡、Episode 级准入与多任务模式
+--------------------------------
+
+GPU 资源紧张，或外部工具与仿真器耗时远高于训练耗时，把 actor 和 rollout 拆到不同卡上会让一半算力闲置。共卡异步模式让 actor 与 rollout 共享同一批 GPU：buffer 凑齐并派发完整批次后，runner 会先暂停 ``SessionServer`` 转发、停靠在途 SGLang 请求并卸载 rollout 显存，随后执行 actor 更新、同步新权重，并恢复停靠的请求继续生成。
+
+在长周期多轮任务里，组内最慢的一条轨迹容易长期占着整组的并发槽位。此时可以改用活跃轨迹上限（``rollout_buffer.max_inflight_episodes`` 或 ``max_inflight_episodes_per_task``）替代按整组限流：每条轨迹一结束就立即归还 1 个槽位，空出 ``group_size`` 个槽位即可补投新组；同时打开 ``session_server.early_close_trajectories: True``，单条轨迹完成后立刻关闭会话并记录奖励，不必等组内较慢的轨迹。
+
+混合训练多个异构任务时，传入暴露 ``task_datasets`` 的数据集（或任务名到数据集的映射），再配置各任务的批次下限与上限（``min_groups_per_task``、``max_groups_per_task``、``max_buffered_per_task``）。buffer 会优先为未达下限的任务预留槽位，防止快任务挤占慢任务；开启 ``rollout_buffer.difficulty_sampler`` 后，还会按子任务在线成功率优先采样前沿难度，并对连续奖励全相等的 prompt 做指数退避冷却。
+
+.. dropdown:: 共卡、Episode 级准入与多任务附加配置项
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 40 22 38
+
+      * - 配置项
+        - 默认值
+        - 作用
+      * - ``rollout_buffer.max_inflight_episodes``
+        - 不设置
+        - 全局活跃未完成轨迹上限（可替代 ``max_inflight_groups``）
+      * - ``rollout_buffer.max_inflight_episodes_per_task``
+        - ``{}``
+        - 按任务限制活跃轨迹数，对应监控指标 ``rollout/buffer/admission_wait_episode_limit``
+      * - ``rollout_buffer.min_groups_per_task`` / ``max_groups_per_task``
+        - ``{}``
+        - 单次交付训练批次中各任务的最小与最大组数
+      * - ``rollout_buffer.max_buffered_per_task`` / ``max_ready_buffer_factor``
+        - ``{}`` / ``1.3``
+        - 单任务总缓冲上限与就绪缓冲制动系数，防止快任务积压
+      * - ``rollout_buffer.difficulty_sampler.enabled``
+        - ``False``
+        - 开启前沿难度加权采样与同奖励 prompt 退避冷却
+      * - ``session_server.early_close_trajectories``
+        - ``False``
+        - 单条轨迹完成即关闭会话并提交奖励，不等整组结束
+
 异步解决不了什么
 ----------------
 
@@ -134,4 +171,4 @@ Staleness
 限制
 ----
 
-异步 Agent RL 需要 Megatron 或 FSDP actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离部署的 placement。训练时不做 off-policy 修正，rollout 返回的 logprob 直接作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界，让训练数据与当前 policy 保持接近。
+异步 Agent RL 需要 Megatron 或 FSDP actor、多轮 agent loop、SGLang server 后端，以及 actor 与 rollout 分离或共卡部署的 placement。默认不做 off-policy 修正，直接使用 rollout 返回的 logprob 作为 PPO 的 old logprob，因此要靠前面介绍的 staleness 上界让训练数据与当前 policy 保持接近；使用 Megatron 动态批 actor 时，可开启 ``algorithm.importance_sampling_fix: True``、正数 ``algorithm.importance_sampling_clip`` 与 ``algorithm.recompute_logprobs: True`` 原地修正 off-policy 偏差（详见 :doc:`agentic_config`）。

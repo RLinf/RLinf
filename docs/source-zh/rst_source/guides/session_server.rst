@@ -215,6 +215,8 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
      - 队列中待拉取的数据。``payload_queued_groups`` 应与 ``rollout/buffer/size`` 基本一致，差值持续扩大说明存在未释放数据。
    * - ``chat_reasoning_responses``、``chat_tool_call_responses``、``chat_tool_call_parse_failed``
      - 解析出推理内容、工具调用及解析失败的 chat completions 响应数。
+   * - ``chat_prefix_initial``、``chat_prefix_reused``、``chat_prefix_history_changed``、``chat_prefix_tools_changed``、``chat_prefix_template_reset``
+     - ``/v1/chat/completions`` 每轮构造 prompt 的路径分布：首轮渲染、增量复用历史 token、因历史或工具定义变化触发重渲染，以及模板不支持增量时的全量回退。
 
 配置与限制
 ~~~~~~~~~~
@@ -297,6 +299,15 @@ Runner 会关闭会话并上报奖励。多轮图文对话会合成一条训练�
       * - ``merge_continuous_turns``
         - ``"auto"``
         - 将连续扩展前缀的多轮对话合并为一条训练序列：``"auto"`` 仅合并多模态轨迹，``True`` 合并所有连续轮次，``False`` 按轮次拆分训练。
+      * - ``max_scored_tokens``
+        - ``null``
+        - 可选的正整数上限，限制单条合并训练段内累计保留的回复 token 数；超出时自动开启新训练段，控制超长多轮轨迹的 Actor 显存占用。
+      * - ``strict_chat_prefix``
+        - ``False``
+        - 是否在复用历史 token 前严格校验完整消息历史（含 ``reasoning_content`` 增删、工具定义与参数键顺序、以及仅追加 ``user``/``tool`` 消息）；使用上下文压缩或历史改写的 Agent 建议开启。
+      * - ``minimum_output_tokens``
+        - ``0``
+        - 转发 ``/v1/chat/completions`` 请求前，在 ``runner.seq_length`` 内至少预留的可生成 token 空间；剩余空间不足时提前返回 ``context_length_exceeded``，便于 Agent 立即压缩历史而非浪费一次空转推理。
       * - ``suppress_visual_special_tokens``
         - ``False``
         - 采样时对视觉特殊 token 施加 ``-100.0`` logit bias（与 ``algorithm.score_centering: true`` 及 ``session_server.verify_assembly: true`` 不兼容）。

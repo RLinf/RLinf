@@ -22,7 +22,10 @@ from megatron.training.training import unwrap_model
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
-from rlinf.algorithms.loss_scales import restore_source_dp_normalization
+from rlinf.algorithms.loss_scales import (
+    align_finalized_minibatch_scale,
+    restore_source_dp_normalization,
+)
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
     get_loss_scales,
@@ -35,6 +38,7 @@ from rlinf.algorithms.utils import (
 )
 from rlinf.data.schema.actor_batch import (
     DynamicActorBatch,
+    partition_group_minibatches,
 )
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
@@ -88,6 +92,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
     ):
         super().__init__(cfg, placement)
         self._init_auto_scheduler(role)
+        self._train_step_counter = 0
         # Set by run_training for the duration of get_step_batch and read by
         # _receive_rollout_result.
         self._payload_channels: Optional[list[Channel]] = None
@@ -95,10 +100,6 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._mm_image_cache: dict[Any, Any] = {}
         self.is_dynamic_rollout_batch = self.cfg.agentloop.is_dynamic_rollout_batch
         assert self.is_dynamic_rollout_batch
-        if self.cfg.algorithm.get("importance_sampling_fix", False):
-            raise ValueError(
-                "importance_sampling_fix is not supported for dynamic rollout batch"
-            )
         self.placement = placement
 
         assert self.placement_mode in [
@@ -314,10 +315,21 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
                 advantages = batch["advantages"]
                 advantages *= batch["loss_scales"]
-                # Prefer recomputed_logprobs, fallback to rollout_logprobs
-                old_logprobs = batch.get("recomputed_logprobs")
-                if old_logprobs is None:
-                    old_logprobs = batch["rollout_logprobs"]
+                # Prefer recomputed_logprobs, fallback to rollout_logprobs.
+                recomputed_logprobs = batch.get("recomputed_logprobs")
+                rollout_logprobs = batch.get("rollout_logprobs")
+                if self.cfg.algorithm.get("importance_sampling_fix", False) and (
+                    recomputed_logprobs is None or rollout_logprobs is None
+                ):
+                    raise ValueError(
+                        "importance_sampling_fix=True requires both "
+                        "rollout_logprobs and recomputed_logprobs."
+                    )
+                old_logprobs = (
+                    recomputed_logprobs
+                    if recomputed_logprobs is not None
+                    else rollout_logprobs
+                )
                 ref_logprobs = None
                 if "ref_logprobs" in batch:
                     ref_logprobs = batch["ref_logprobs"]
@@ -400,6 +412,42 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             batch, rollout_results = self.get_step_batch(input_channel)
         finally:
             self._payload_channels = None
+        need_ref_logprobs = (
+            self.kl_beta > 0 or self.cfg.algorithm.get("reinpp_kl_beta", 0.0) > 0
+        ) and "ref_logprobs" not in batch
+        if (
+            self.cfg.algorithm.get("recompute_logprobs", False)
+            and "recomputed_logprobs" not in batch
+        ):
+            # In-place weights-only dynamic-batch recomputation before grad and
+            # optimizer offload/onload so peak GPU memory stays bounded and
+            # multimodal inputs need not be re-serialized over a separate RPC.
+            if self.is_running:
+                with self.device_lock:
+                    self.onload_model_weights_and_grad(load_grad=False)
+            infer_keys = (
+                "input_ids",
+                "attention_mask",
+                "position_ids",
+                "response_mask",
+                "prompt_lengths",
+                "response_lengths",
+                "multi_modal_inputs",
+            )
+            infer_batch = {key: batch[key] for key in infer_keys if key in batch}
+            with self.worker_timer("run_training"):
+                batch["recomputed_logprobs"] = self.inference_step(infer_batch)
+                if need_ref_logprobs:
+                    assert self.ref_policy_state_dict is not None, (
+                        "ref_policy_state_dict must be set to compute ref_logprobs"
+                    )
+                    with cpu_weight_swap(
+                        self.model[0],
+                        self.ref_policy_state_dict,
+                        self.offload_model_buffer,
+                    ):
+                        batch["ref_logprobs"] = self.inference_step(infer_batch)
+            clear_memory()
         fixed_ppo_targets = self._uses_critic_model()
         assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
@@ -452,7 +500,33 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             if fixed_ppo_targets or use_valid_token_scale:
                 # Uniform token-weighted objectives weight action tokens equally across folded turns.
                 batch["loss_scales"] = [mask.float() for mask in batch["response_mask"]]
-        self._restore_source_normalization(batch, scale_context)
+        idx_to_traj = list(batch.get("idx_to_traj", []))
+        group_size = int(self.cfg.algorithm.get("group_size", 1))
+        dp_world_size = parallel_state.get_data_parallel_world_size()
+        dp_group = parallel_state.get_data_parallel_group()
+        use_group_split = (
+            self.num_train_steps > 1
+            and len(idx_to_traj) == len(batch["input_ids"])
+            and len({int(t) // max(group_size, 1) for t in idx_to_traj})
+            >= self.num_train_steps
+        )
+        if (
+            dp_group is not None
+            and torch.distributed.is_initialized()
+            and dp_world_size > 1
+        ):
+            agree = torch.tensor(
+                1 if use_group_split else 0,
+                dtype=torch.int32,
+                device=self.torch_platform.current_device(),
+            )
+            torch.distributed.all_reduce(
+                agree, op=torch.distributed.ReduceOp.MIN, group=dp_group
+            )
+            use_group_split = bool(agree.item())
+
+        if not use_group_split:
+            self._restore_source_normalization(batch, scale_context)
         for key in list(batch.keys()):
             if key == "idx_to_traj" or key.startswith("extra:"):
                 batch.pop(key, None)
@@ -462,14 +536,47 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._load_weight_and_optimizer()
         self._training_setup()
 
-        batch = self._pad_ragged_rows(batch)
-
-        global_batches = get_iterator_k_split(
-            batch,
-            num_splits=self.num_train_steps,
-            shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
-            shuffle_seed=self.cfg.actor.seed,
-        )
+        if use_group_split:
+            dp_rank = parallel_state.get_data_parallel_rank()
+            step_seed = (
+                int(self.cfg.actor.seed)
+                + int(version if version is not None else self._train_step_counter)
+                * 1009
+                + dp_rank
+            )
+            self._train_step_counter += 1
+            global_batches, mb_traj_counts = partition_group_minibatches(
+                batch,
+                idx_to_traj=idx_to_traj,
+                group_size=group_size,
+                num_splits=self.num_train_steps,
+                shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+                shuffle_seed=step_seed,
+                micro_batch_size=self.role_cfg.micro_batch_size,
+                dp_group=dp_group,
+                device=self.torch_platform.current_device(),
+                min_row_len=self._dummy_row_len(),
+                return_traj_counts=True,
+            )
+            if not use_valid_token_scale:
+                global_batches = [
+                    align_finalized_minibatch_scale(
+                        gb,
+                        real_local_trajs=real_cnt,
+                        scale_context=scale_context,
+                        dp_group=dp_group,
+                        device=self.torch_platform.current_device(),
+                    )
+                    for gb, real_cnt in zip(global_batches, mb_traj_counts, strict=True)
+                ]
+        else:
+            batch = self._pad_ragged_rows(batch)
+            global_batches = get_iterator_k_split(
+                batch,
+                num_splits=self.num_train_steps,
+                shuffle=self.cfg.algorithm.get("shuffle_rollout", True),
+                shuffle_seed=self.cfg.actor.seed,
+            )
 
         if self.use_profiler:
             self.profiler.init_fwd_bwd_schedule(self.cfg.algorithm.n_minibatches)

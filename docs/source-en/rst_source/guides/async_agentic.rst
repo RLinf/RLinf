@@ -13,11 +13,13 @@ Turning It On
 -------------
 
 Asynchronous training is a runner switch on top of an agentic configuration,
-plus two requirements on how the job is deployed. The actor and the rollout
-must sit on separate GPUs, because both run at the same time, and the rollout
-must use the SGLang server backend, because the weight sync pauses and resumes
-generation through the server's HTTP routes. Starting from a synchronous
-Search-R1 configuration, these are the lines that change:
+plus two requirements on how the job is deployed. Actor and rollout can sit on
+separate GPUs (disaggregated placement, where generation and training overlap)
+or share the same GPUs (collocated placement, where rollout pauses and offloads
+during each actor step). In both modes, the rollout must use the SGLang server
+backend, because weight sync and collocated offload pause and resume generation
+through the server's HTTP routes. Starting from a synchronous Search-R1
+configuration, these are the lines that change:
 
 .. code-block:: yaml
 
@@ -245,6 +247,62 @@ old-version prefix KV cache against the new weights, and that staleness is
 invisible to the scheduler. ``retract`` pays a re-prefill per request and in
 exchange gives every request a clear version boundary.
 
+Collocated, Episode, and Multi-Task Modes
+-----------------------------------------
+
+When GPU capacity is tight or external tools and simulators dominate step time,
+assigning separate GPUs to actor and rollout leaves half the cluster idle.
+Collocated async placement lets actor and rollout share the same GPU ranks:
+once the rollout buffer dispatches a full batch, the runner gates new
+``SessionServer`` forwards, parks in-flight SGLang requests, offloads rollout
+memory, runs the actor step, syncs updated weights, and restores the parked
+requests.
+
+For long-horizon multi-turn tasks where one slow trajectory would otherwise
+hold a whole group's simulator slots, you can also cap concurrency by active
+trajectories (``rollout_buffer.max_inflight_episodes`` or
+``max_inflight_episodes_per_task``) instead of whole groups. Each finished
+trajectory releases its episode slot immediately so the buffer can admit a new
+group as soon as ``group_size`` slots are free; setting
+``session_server.early_close_trajectories: True`` further closes and records
+each trajectory as it finishes rather than waiting for slower siblings.
+
+When training across multiple heterogeneous tasks, supply a mapping or dataset
+exposing ``task_datasets`` together with per-task batch floors and caps
+(``min_groups_per_task``, ``max_groups_per_task``, ``max_buffered_per_task``).
+The buffer reserves slots for tasks still below their minimum so faster tasks
+cannot starve slower ones, and optionally enables an online
+``rollout_buffer.difficulty_sampler`` to prioritize frontier subtasks and cool
+down repeated equal-reward prompts.
+
+.. dropdown:: Additional collocated, episode-level, and multi-task settings
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 40 22 38
+
+      * - Setting
+        - Default
+        - What it controls
+      * - ``rollout_buffer.max_inflight_episodes``
+        - unset
+        - Global cap on active unfinished trajectories (alternative to ``max_inflight_groups``)
+      * - ``rollout_buffer.max_inflight_episodes_per_task``
+        - ``{}``
+        - Per-task active trajectory caps; watch ``rollout/buffer/admission_wait_episode_limit``
+      * - ``rollout_buffer.min_groups_per_task`` / ``max_groups_per_task``
+        - ``{}``
+        - Per-task group floor and ceiling in each released training batch
+      * - ``rollout_buffer.max_buffered_per_task`` / ``max_ready_buffer_factor``
+        - ``{}`` / ``1.3``
+        - Per-task total buffer cap and ready-buffer brake preventing fast-task pileup
+      * - ``rollout_buffer.difficulty_sampler.enabled``
+        - ``False``
+        - Enables frontier-weighted subtask sampling and equal-reward prompt cooldown
+      * - ``session_server.early_close_trajectories``
+        - ``False``
+        - Closes and rewards each trajectory immediately on completion instead of at group end
+
 What Asynchrony Cannot Fix
 --------------------------
 
@@ -260,7 +318,12 @@ Limitations
 -----------
 
 Asynchronous agentic RL requires a Megatron or FSDP actor, the multi-turn
-agent loop, the SGLang server backend, and a disaggregated placement of
-actor and rollout. There is no off-policy
-correction: the rollout logprob is used directly as the PPO old logprob, so
-the staleness bounds above keep the training data close to the current policy.
+agent loop, the SGLang server backend, and either a disaggregated or collocated
+placement of actor and rollout. By default, the rollout logprob is used directly as the
+PPO old logprob without off-policy correction, so the staleness bounds above
+keep the training data close to the current policy. With a Megatron
+dynamic-batch actor, you can additionally enable
+``algorithm.importance_sampling_fix: True`` with a positive
+``algorithm.importance_sampling_clip`` and
+``algorithm.recompute_logprobs: True`` for in-place off-policy correction
+(see :doc:`agentic_config`).

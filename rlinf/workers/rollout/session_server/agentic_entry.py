@@ -51,6 +51,7 @@ from rlinf.workers.rollout.session_server.chat_completions import (
     ChatCheckpoint,
     ChatCompletions,
     ChatConversation,
+    ChatPrefixStatus,
     probe_visual_template,
 )
 from rlinf.workers.rollout.session_server.media_store import (
@@ -329,6 +330,12 @@ class AgenticEntry:
             else DEFAULT_MAX_MEDIA_STORE_BYTES
         )
         self._chat_template_kwargs = dict(session_server_cfg.chat_template_kwargs)
+        self._strict_chat_prefix = bool(
+            session_server_cfg.get("strict_chat_prefix", False)
+        )
+        self._minimum_output_tokens = int(
+            session_server_cfg.get("minimum_output_tokens", 0) or 0
+        )
         self._suppress_visual_special_tokens = bool(
             session_server_cfg.get("suppress_visual_special_tokens", False)
         )
@@ -365,8 +372,15 @@ class AgenticEntry:
         self._next_payload_shard = 0
         self._reported_groups: dict[int, tuple[str, ...]] = {}
         self._reported_sessions: dict[str, int] = {}
+        # Forwarding gate for collocated pause/offload cycles: while cleared,
+        # new /generate calls wait before touching the engine or starting the
+        # generate_timeout_s clock.
+        self._forwarding = asyncio.Event()
+        self._forwarding.set()
+        self._forwarding_stopped = False
 
         for key in (
+            *(f"session_server/chat_prefix_{s.value}" for s in ChatPrefixStatus),
             "session_server/chat_tool_call_parse_failed",
             "session_server/chat_tool_call_responses",
             "session_server/chat_reasoning_responses",
@@ -495,6 +509,7 @@ class AgenticEntry:
                 chat_template_kwargs=dict(self._chat_template_kwargs),
             ),
             os.path.basename(str(model_path)),
+            strict_chat_prefix=self._strict_chat_prefix,
         )
         logger.info(
             "Session server %d chat entry ready (family %s)",
@@ -1117,6 +1132,13 @@ class AgenticEntry:
 
         turn_committed = False
         try:
+            try:
+                await self._wait_for_forwarding()
+            except Exception as exc:
+                return None, (503, str(exc))
+            latest_version_start = self._get_min_loaded_version()
+            if latest_version_start is not None:
+                version_start = latest_version_start
             if group.discard_reason is not None:
                 return None, (410, f"group {session.group_id} was discarded")
             try:
@@ -1360,6 +1382,25 @@ class AgenticEntry:
                 await asyncio.sleep(0.5 * (attempt + 1))
         return await self._post_generate(body, headers, routing_key, timeout_s)
 
+    def set_forwarding(self, enabled: bool) -> None:
+        """Open or close the forwarding gate for collocated engine pauses."""
+        if enabled:
+            self._forwarding.set()
+        else:
+            self._forwarding.clear()
+
+    def stop_forwarding(self) -> None:
+        """Unblock any requests parked at the forwarding gate during shutdown."""
+        self._forwarding_stopped = True
+        self._forwarding.set()
+
+    async def _wait_for_forwarding(self) -> None:
+        """Block until forwarding is open; raise if the server is stopping."""
+        if not self._forwarding.is_set():
+            await self._forwarding.wait()
+        if self._forwarding_stopped:
+            raise RuntimeError("session server stopped while forwarding was paused")
+
     async def _post_generate(
         self,
         body: dict,
@@ -1368,6 +1409,7 @@ class AgenticEntry:
         timeout_s: float,
     ) -> dict:
         """One /generate POST, with the forward-time metrics accounted."""
+        await self._wait_for_forwarding()
         started = asyncio.get_running_loop().time()
         client = self._select_backend_client(routing_key)
         result = await client.async_post(
@@ -1478,11 +1520,24 @@ class AgenticEntry:
             # leaves, and a prompt that does not fit is refused before
             # anything is recorded.
             max_len = self._session_max_len(session)
-            if prompt_len >= max_len:
+            min_output = self._minimum_output_tokens
+            if prompt_len >= max_len or (
+                min_output > 0 and prompt_len + min_output > max_len
+            ):
+                if min_output > 0 and prompt_len < max_len:
+                    detail = (
+                        f"the prompt has {prompt_len} tokens, "
+                        f"leaving fewer than minimum_output_tokens={min_output} "
+                        f"within training sequence length {max_len}"
+                    )
+                else:
+                    detail = (
+                        f"the prompt has {prompt_len} tokens and "
+                        f"the training sequence length is {max_len}"
+                    )
                 return self._openai_error(
                     400,
-                    f"the prompt has {prompt_len} tokens and the "
-                    f"training sequence length is {max_len}",
+                    detail,
                     "context_length_exceeded",
                 )
             overrides = self._chat_entry.sampling_overrides(body)
@@ -1497,6 +1552,7 @@ class AgenticEntry:
                     overrides["stop_token_ids"] = list(default_stop_ids)
             if rendered.rollback:
                 self._roll_back_last_turn(session)
+            logical_turn_index = len(session.turns) - len(session.not_training_turns)
             # Captured before the forward: this is where a later retry of
             # this request rolls back to.
             checkpoint = ChatCheckpoint(
@@ -1510,6 +1566,11 @@ class AgenticEntry:
                     list(session.last_image_hashes)
                     if session.last_image_hashes
                     else None
+                ),
+                client_echoed_reasoning=(
+                    session.chat.client_echoed_reasoning
+                    if session.chat is not None
+                    else False
                 ),
             )
             result, error = await self._generate_core(
@@ -1537,7 +1598,11 @@ class AgenticEntry:
                 rendered.input_ids,
                 tools,
                 body.get("tool_choice") or "auto",
+                turn_index=logical_turn_index,
             )
+            self._metrics[
+                f"session_server/chat_prefix_{rendered.prefix_status.value}"
+            ] += 1
             if parsed.has_reasoning:
                 self._metrics["session_server/chat_reasoning_responses"] += 1
             if parsed.has_tool_calls:
@@ -1551,6 +1616,7 @@ class AgenticEntry:
                 image_hashes=(
                     list(rendered.image_hashes) if rendered.image_hashes else None
                 ),
+                client_echoed_reasoning=rendered.client_echoed_reasoning,
             )
             response = self._chat_entry.response_body(
                 body, parsed, result, rendered.input_ids
@@ -1640,6 +1706,7 @@ class AgenticEntry:
                 if checkpoint.last_image_hashes
                 else None
             ),
+            client_echoed_reasoning=checkpoint.client_echoed_reasoning,
         )
         session.last_input = (
             None if checkpoint.last_input is None else list(checkpoint.last_input)

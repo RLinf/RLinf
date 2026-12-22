@@ -134,11 +134,12 @@ Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <
 
 .. dropdown:: Prefix token reuse & rejected request parameters
 
-   To preserve exact engine tokens and KV-cache hits, the Session Server reuses stored tokens from previous turns (including ``reasoning_content`` even if the client strips it):
+   To preserve exact engine tokens and KV-cache hits, the Session Server reuses stored tokens from previous turns whenever the incoming messages extend the stored prefix:
 
-   - **Continue:** Appends only newly rendered user/tool messages to stored tokens (with ``clear_thinking: true``, a new user turn triggers a full re-render).
+   - **Continue:** Appends only newly rendered user/tool messages to stored tokens (with ``clear_thinking: true``, a new user turn triggers a full re-render). Clients that never echo ``reasoning_content`` continue reusing stored tokens; once a client echoes reasoning in the session—or when ``session_server.strict_chat_prefix: true``—stripping or editing earlier reasoning breaks prefix reuse so compacted histories re-render faithfully.
    - **Retry:** Repeating the previous request rolls back the abandoned turn (kept in payload, excluded from training).
-   - **Rewrite:** Modifying earlier messages re-renders in full, increments ``prefix_rewritten``, and trains normally.
+   - **Rewrite:** Modifying earlier messages (including ``tool_call_id``, tool ``name``, exact JSON scalar types, or image order) re-renders in full, increments ``prefix_rewritten`` (and the corresponding ``chat_prefix_*`` counter in :ref:`Metrics to Watch <session-server-metrics>`), and trains as a new segment.
+   - **Preserve truncation:** Set ``preserve_finish_reason: true`` in the request body to receive ``finish_reason: "length"`` when generation hits the token limit even if a tool call was parsed before truncation.
 
    Unsupported OpenAI request options return HTTP 400:
 
@@ -158,6 +159,8 @@ Monitor training under ``rollout/session_server/`` (see :ref:`Metrics to Watch <
         - Any value (unsupported)
       * - ``chat_template_kwargs``
         - Different from configured values
+      * - ``preserve_finish_reason``
+        - Non-boolean value (must be ``true``, ``false``, or omitted)
       * - ``image_url``
         - ``http`` / ``https`` URLs (use base64 ``data:`` URLs)
       * - ``messages``

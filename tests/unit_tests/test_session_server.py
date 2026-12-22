@@ -11595,3 +11595,913 @@ class TestMultimodalChatAndSegmentFolding:
             ).image_placeholder_id
             is None
         )
+
+
+class TestRewrittenChatHistoryAndTruncation:
+    """Regression suite for rewritten chat history, truncation, and caps."""
+
+    @staticmethod
+    def _make_chat(strict: bool = False):
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCompletions,
+        )
+
+        class _StubTokenizer:
+            unk_token_id = None
+            all_special_ids = [10, 11, 12]
+            _markers = {
+                "<|vision_start|>": 10,
+                "<|image_pad|>": 11,
+                "<|vision_end|>": 12,
+            }
+
+            def convert_tokens_to_ids(self, token: str):
+                return self._markers.get(token)
+
+            def encode(self, text: str, add_special_tokens: bool = False):
+                return [ord(c) + 1000 for c in text]
+
+            def apply_chat_template(
+                self,
+                messages,
+                tools=None,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+                **kwargs,
+            ):
+                ids = [1]
+                for m in messages:
+                    ids.append(50)
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") in (
+                                "image",
+                                "image_url",
+                            ):
+                                ids.extend([10, 11, 12])
+                return ids
+
+        class _StubAgentic:
+            reasoning_parser = None
+            tool_call_parser = None
+            reasoning_end_token_id = None
+            chat_template_kwargs = {}
+
+            def __init__(self):
+                self.tokenizer = _StubTokenizer()
+
+            def apply_chat_template(
+                self,
+                messages,
+                tools=None,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=False,
+            ):
+                ids = [1]
+                for m in messages:
+                    ids.append(50)
+                    content = m.get("content")
+                    if isinstance(content, list):
+                        for part in content:
+                            if isinstance(part, dict) and part.get("type") in (
+                                "image",
+                                "image_url",
+                            ):
+                                ids.extend([10, 11, 12])
+                    if m.get("reasoning_content"):
+                        ids.append(999)
+                    if m.get("tool_call_id"):
+                        ids.append(200 + sum(ord(c) for c in m["tool_call_id"]) % 97)
+                    if m.get("tool_calls"):
+                        ids.append(
+                            300
+                            + sum(
+                                ord(c)
+                                for c in json.dumps(m["tool_calls"], sort_keys=True)
+                            )
+                            % 97
+                        )
+                if tools:
+                    ids.append(400 + len(json.dumps(tools)))
+                return ids
+
+            def build_native_tool_response(self, prefix_ids, suffix_messages):
+                return list(prefix_ids) + [500] * len(suffix_messages)
+
+        return ChatCompletions(_StubAgentic(), "qwen3.5", strict_chat_prefix=strict)
+
+    @staticmethod
+    def _build_six_turn_history():
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "view_env",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"step": {"type": "integer"}},
+                    },
+                },
+            }
+        ]
+        msgs = [{"role": "user", "content": "start"}]
+        for i in range(6):
+            msgs.append(
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": f"thought_{i}",
+                    "tool_calls": [
+                        {
+                            "id": f"call_{i}_0",
+                            "type": "function",
+                            "function": {
+                                "name": "view_env",
+                                "arguments": '{"step": 1}',
+                            },
+                        }
+                    ],
+                }
+            )
+            msgs.append(
+                {"role": "tool", "tool_call_id": f"call_{i}_0", "content": f"obs_{i}"}
+            )
+        return msgs, tools
+
+    def test_compacting_6_thoughts_to_2_rerenders_in_both_default_and_strict(self):
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatConversation,
+            ChatPrefixStatus,
+        )
+
+        msgs, tools = self._build_six_turn_history()
+        stored = msgs[:-1]
+
+        for strict in (False, True):
+            chat = self._make_chat(strict=strict)
+            last_tokens = chat._tokenizer.apply_chat_template(stored, tools=tools)
+            assert last_tokens.count(999) == 6
+            conv = ChatConversation(
+                messages=list(stored),
+                tools=tools,
+                checkpoint=None,
+                client_echoed_reasoning=True,
+            )
+
+            # Normal append reuses TITO prefix and preserves all 6 thoughts.
+            normal = chat.render(conv, last_tokens, msgs, tools)
+            assert normal.prefix_status is ChatPrefixStatus.REUSED
+            assert normal.input_ids[: len(last_tokens)] == last_tokens
+            assert normal.input_ids.count(999) == 6
+
+            # Compacting 6 -> 2 thoughts MUST break prefix and re-render with only 2 thoughts.
+            compacted = []
+            for idx, m in enumerate(msgs):
+                if m["role"] == "assistant" and idx < len(msgs) - 4:
+                    compacted.append(
+                        {k: v for k, v in m.items() if k != "reasoning_content"}
+                    )
+                else:
+                    compacted.append(m)
+            rewritten = chat.render(conv, last_tokens, compacted, tools)
+            assert rewritten.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+            assert rewritten.input_ids.count(999) == 2
+
+    def test_ordinary_openai_client_omitting_reasoning_stays_compatible(self):
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatConversation,
+            ChatPrefixStatus,
+        )
+
+        # Standard OpenAI client that NEVER sends reasoning_content keeps TITO reuse.
+        chat_default = self._make_chat(strict=False)
+        stored = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok", "reasoning_content": "secret"},
+        ]
+        last_tokens = chat_default._tokenizer.apply_chat_template(stored)
+        conv = ChatConversation(
+            messages=stored,
+            tools=None,
+            checkpoint=None,
+            client_echoed_reasoning=False,
+        )
+        req_without_reasoning = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ]
+        r_compat = chat_default.render(conv, last_tokens, req_without_reasoning, None)
+        assert r_compat.prefix_status is ChatPrefixStatus.REUSED
+        assert r_compat.input_ids[: len(last_tokens)] == last_tokens
+        assert r_compat.client_echoed_reasoning is False
+
+        # Once a client HAS echoed reasoning on an earlier turn, stripping ALL reasoning
+        # later (keep_recent_thinking=0) is detected as a rewrite even in default mode.
+        conv_echoed = ChatConversation(
+            messages=stored,
+            tools=None,
+            checkpoint=None,
+            client_echoed_reasoning=True,
+        )
+        r_stripped_all = chat_default.render(
+            conv_echoed, last_tokens, req_without_reasoning, None
+        )
+        assert r_stripped_all.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+        assert r_stripped_all.input_ids.count(999) == 0
+
+        # Explicit strict_chat_prefix=True rejects missing reasoning even on turn 2.
+        chat_strict = self._make_chat(strict=True)
+        r_strict = chat_strict.render(conv, last_tokens, req_without_reasoning, None)
+        assert r_strict.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+        assert r_strict.input_ids.count(999) == 0
+
+    def test_tool_call_id_and_json_type_and_tools_and_rollback_checks(self):
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatCheckpoint,
+            ChatConversation,
+            ChatPrefixStatus,
+        )
+
+        msgs, tools = self._build_six_turn_history()
+        stored = msgs[:-1]
+        chat = self._make_chat(strict=False)
+        last_tokens = chat._tokenizer.apply_chat_template(stored, tools=tools)
+        conv = ChatConversation(
+            messages=list(stored),
+            tools=tools,
+            checkpoint=ChatCheckpoint(
+                messages=list(stored[:-2]),
+                last_input=chat._tokenizer.apply_chat_template(
+                    stored[:-2], tools=tools
+                ),
+                last_output=[77],
+                tools=tools,
+                client_echoed_reasoning=True,
+            ),
+            client_echoed_reasoning=True,
+        )
+
+        # Swapping tool_call_id must re-render.
+        swapped = [dict(m) for m in msgs]
+        swapped[2]["tool_call_id"] = "call_999_0"
+        assert (
+            chat.render(conv, last_tokens, swapped, tools).prefix_status
+            is ChatPrefixStatus.HISTORY_CHANGED
+        )
+
+        # Changing int 1 -> bool True in tool arguments must re-render.
+        typed = [dict(m) for m in msgs]
+        typed[1] = {
+            **typed[1],
+            "tool_calls": [
+                {
+                    "id": "call_0_0",
+                    "type": "function",
+                    "function": {"name": "view_env", "arguments": '{"step": true}'},
+                }
+            ],
+        }
+        assert (
+            chat.render(conv, last_tokens, typed, tools).prefix_status
+            is ChatPrefixStatus.HISTORY_CHANGED
+        )
+
+        # Changing tool definitions reports TOOLS_CHANGED and re-renders.
+        other_tools = [
+            {**tools[0], "function": {**tools[0]["function"], "name": "move"}}
+        ]
+        assert (
+            chat.render(conv, last_tokens, msgs, other_tools).prefix_status
+            is ChatPrefixStatus.TOOLS_CHANGED
+        )
+
+        # Exact retry rolls back cleanly and reuses checkpoint tokens.
+        retry_req = list(stored[:-1])
+        r_retry = chat.render(conv, last_tokens, retry_req, tools)
+        assert r_retry.rollback is True
+        assert r_retry.prefix_status is ChatPrefixStatus.REUSED
+
+        # Retry whose history stripped an earlier thought must NOT roll back into stale prefix.
+        rewritten_retry = [dict(m) for m in stored[:-1]]
+        rewritten_retry[1] = {
+            k: v for k, v in rewritten_retry[1].items() if k != "reasoning_content"
+        }
+        r_bad_retry = chat.render(conv, last_tokens, rewritten_retry, tools)
+        assert r_bad_retry.rollback is False
+        assert r_bad_retry.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+
+    def test_preserve_finish_reason_on_truncated_tool_call(self):
+        from rlinf.workers.rollout.session_server.chat_completions import ParsedMessage
+
+        chat = self._make_chat(strict=True)
+        parsed = ParsedMessage(
+            message={
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "call_0_0"}],
+            },
+            has_tool_calls=True,
+        )
+        truncated_result = {
+            "output_ids": [1, 2, 3],
+            "finish_reason": {"type": "length"},
+        }
+
+        default_resp = chat.response_body({}, parsed, truncated_result, [10, 11])
+        assert default_resp["choices"][0]["finish_reason"] == "tool_calls"
+
+        preserved_resp = chat.response_body(
+            {"preserve_finish_reason": True}, parsed, truncated_result, [10, 11]
+        )
+        assert preserved_resp["choices"][0]["finish_reason"] == "length"
+        assert preserved_resp["usage"]["prompt_tokens"] == 2
+        assert preserved_resp["usage"]["total_tokens"] == 5
+
+        # Multimodal engine-reported expanded prompt_tokens overrides compact len(input_ids).
+        mm_result = {**truncated_result, "prompt_tokens": 514}
+        mm_resp = chat.response_body(
+            {"preserve_finish_reason": True}, parsed, mm_result, [10, 11]
+        )
+        assert mm_resp["usage"]["prompt_tokens"] == 514
+        assert mm_resp["usage"]["total_tokens"] == 517
+
+    def test_minimum_output_tokens_and_max_scored_tokens_assembly(self):
+        from rlinf.config import validate_session_server_cfg
+        from rlinf.workers.rollout.session_server.agentic_entry import AgenticEntry
+        from rlinf.workers.rollout.session_server.assembly import (
+            assemble_group_payload,
+        )
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            PayloadPart,
+        )
+
+        validated = validate_session_server_cfg(
+            OmegaConf.create(
+                {
+                    "session_server": {
+                        "enable": False,
+                        "strict_chat_prefix": True,
+                        "minimum_output_tokens": 8192,
+                        "max_scored_tokens": 32768,
+                    }
+                }
+            )
+        )
+        assert validated.session_server.strict_chat_prefix is True
+        assert validated.session_server.minimum_output_tokens == 8192
+        assert validated.session_server.max_scored_tokens == 32768
+
+        with pytest.raises(ValueError, match="minimum_output_tokens"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {"session_server": {"enable": False, "minimum_output_tokens": -1}}
+                )
+            )
+        with pytest.raises(ValueError, match="max_scored_tokens"):
+            validate_session_server_cfg(
+                OmegaConf.create(
+                    {"session_server": {"enable": False, "max_scored_tokens": 0}}
+                )
+            )
+
+        # AgenticEntry.chat_completions rejects prompts leaving < minimum_output_tokens
+        # BEFORE forwarding to the backend engine.
+        cfg = OmegaConf.create(
+            {
+                "runner": {"seq_length": 16},
+                "algorithm": {"group_size": 1},
+                "rollout": {
+                    "return_logprobs": True,
+                    "model": {"model_path": "stub"},
+                    "router": {"max_idle_secs": 60},
+                },
+                "session_server": {
+                    "enable": True,
+                    "verify_assembly": False,
+                    "per_task": {},
+                    "chat_template_kwargs": {},
+                    "strict_chat_prefix": True,
+                    "minimum_output_tokens": 10,
+                },
+            }
+        )
+        forwarded = []
+
+        async def _fake_forward(body, routing_key, task_name):
+            forwarded.append(body)
+            return {
+                "text": "done",
+                "output_ids": [9, 10],
+                "meta_info": {
+                    "weight_version": 0,
+                    "finish_reason": {"type": "stop"},
+                    "output_token_logprobs": [[-0.1, 9], [-0.2, 10]],
+                },
+            }
+
+        entry = AgenticEntry(
+            cfg,
+            rank=0,
+            select_backend_client=lambda _: None,
+            get_min_loaded_version=lambda: 0,
+            record_forward=lambda *_: None,
+            fail_serving=lambda *_: None,
+            metrics={},
+            sampling_params={"max_new_tokens": 10},
+        )
+        entry._chat_entry = self._make_chat(strict=True)
+        entry._forward_generate = _fake_forward
+        entry._payload_writer = PayloadWriter(
+            [_FakePayloadChannel(_FakePutWork())],
+            max_pending_bytes=1024 * 1024,
+            put_timeout_s=5.0,
+            on_write_failure=lambda *_: asyncio.sleep(0),
+            on_peer_failure=lambda *_: None,
+        )
+
+        async def _run_min_room_check():
+            created = await entry.create_session(
+                {"group_id": 1, "traj_index": 0, "group_size": 1, "task_name": "t"}
+            )
+            sid = created.content["session_id"]
+            # 7 messages -> prompt length 8 tokens -> 8 + 10 > 16 -> rejected with 400.
+            resp = await entry.chat_completions(
+                sid,
+                {"messages": [{"role": "user", "content": f"m{i}"} for i in range(7)]},
+            )
+            assert resp.status_code == 400
+            assert resp.content["error"]["code"] == "context_length_exceeded"
+            assert "minimum_output_tokens" in resp.content["error"]["message"]
+            assert forwarded == []
+
+            # A short prompt (2 tokens + 10 <= 16) succeeds and records prefix metrics.
+            ok = await entry.chat_completions(
+                sid,
+                {"messages": [{"role": "user", "content": "hi"}]},
+            )
+            assert ok.status_code == 200
+            assert entry._metrics["session_server/chat_prefix_initial"] == 1
+            assert len(forwarded) == 1
+
+            # Expanded multimodal prompt tokens are counted against minimum_output_tokens.
+            import base64
+            import io
+
+            from PIL import Image
+
+            buf = io.BytesIO()
+            Image.new("RGB", (84, 84), (10, 20, 30)).save(buf, format="PNG")
+            img_url = "data:image/png;base64," + base64.b64encode(
+                buf.getvalue()
+            ).decode("ascii")
+            from rlinf.utils.multimodal import build_image_token_estimator
+
+            entry._image_token_estimator = build_image_token_estimator(
+                {
+                    "image_processor_type": "Qwen2VLImageProcessor",
+                    "patch_size": 14,
+                    "merge_size": 2,
+                    "min_pixels": 28 * 28,
+                    "max_pixels": 28 * 28 * 1280,
+                }
+            )
+            mm_resp = await entry.chat_completions(
+                sid,
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": img_url}},
+                                {"type": "text", "text": "hi"},
+                            ],
+                        }
+                    ]
+                },
+            )
+            assert mm_resp.status_code == 400
+            assert mm_resp.content["error"]["code"] == "context_length_exceeded"
+            assert "minimum_output_tokens" in mm_resp.content["error"]["message"]
+            assert len(forwarded) == 1
+
+        asyncio.run(_run_min_room_check())
+
+        # max_scored_tokens splits continuous turns without replaying images.
+        p0 = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[1, 2],
+            output_ids=[3, 4, 5],
+            logprobs=[-0.1, -0.2, -0.3],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        p1 = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[1, 2, 3, 4, 5, 6],
+            output_ids=[7, 8, 9],
+            logprobs=[-0.4, -0.5, -0.6],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        fin = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=0,
+            weight_version=0,
+            finish_reason={},
+            last=True,
+            verdicts={
+                0: {
+                    "kept_lens": {0: 3, 1: 3},
+                    "continues_prev": {0: False, 1: True},
+                    "is_end": {0: False, 1: True},
+                    "extra_fields_train": {"idx_to_sub_traj": [0, 0]},
+                }
+            },
+            rewards=[1.0],
+        )
+        payload = GroupPayload(group_id=1, parts=[p0, p1, fin])
+        merged = assemble_group_payload(
+            payload, return_logprobs=True, merge_continuous_turns=True
+        )
+        assert merged.num_sequence == 1
+        capped = assemble_group_payload(
+            payload,
+            return_logprobs=True,
+            merge_continuous_turns=True,
+            max_scored_tokens=4,
+        )
+        assert capped.num_sequence == 2
+        assert [sum(m) for m in capped.response_mask] == [3, 3]
+        assert capped.extra_fields_train == {"idx_to_sub_traj": [0, 0]}
+
+        # Delta-encoded continuous turns (prefix_len) also reconstruct exact
+        # full prompts when max_scored_tokens starts a new segment.
+        p1_delta = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[6],
+            prefix_len=5,
+            output_ids=[7, 8, 9],
+            logprobs=[-0.4, -0.5, -0.6],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        capped_delta = assemble_group_payload(
+            GroupPayload(group_id=1, parts=[p0, p1_delta, fin]),
+            return_logprobs=True,
+            merge_continuous_turns=True,
+            max_scored_tokens=4,
+        )
+        assert capped_delta.num_sequence == 2
+        assert capped_delta.input_ids == capped.input_ids
+        assert capped_delta.response_mask == capped.response_mask
+        assert capped_delta.rollout_logprobs == capped.rollout_logprobs
+
+        # Non-bool preserve_finish_reason is rejected at request validation.
+        chat = self._make_chat(strict=False)
+        err = chat.check_request(
+            {
+                "messages": [{"role": "user", "content": "hi"}],
+                "preserve_finish_reason": "true",
+            },
+            {},
+        )
+        assert err is not None and "preserve_finish_reason" in err
+
+    def test_image_reorder_breaks_prefix_and_metrics_count_prefix_statuses(self):
+        import base64
+        import io
+
+        from PIL import Image
+
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatConversation,
+            ChatPrefixStatus,
+        )
+
+        def _png_url(rgb):
+            buf = io.BytesIO()
+            Image.new("RGB", (32, 32), rgb).save(buf, format="PNG")
+            return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+
+        chat = self._make_chat(strict=True)
+        u1, u2 = _png_url((255, 0, 0)), _png_url((0, 255, 0))
+        m0 = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": u1}},
+                    {"type": "image_url", "image_url": {"url": u2}},
+                ],
+            }
+        ]
+        r0 = chat.render(None, [], m0, tools=None)
+        assert r0.prefix_status is ChatPrefixStatus.INITIAL
+        conv = ChatConversation(
+            messages=[*r0.messages, {"role": "assistant", "content": "ok"}],
+            tools=None,
+            checkpoint=None,
+            image_hashes=r0.image_hashes,
+        )
+        # Reordering the two images in the earlier user message must re-render.
+        swapped_imgs = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": u2}},
+                    {"type": "image_url", "image_url": {"url": u1}},
+                ],
+            },
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "next"},
+        ]
+        r1 = chat.render(conv, r0.input_ids + [42], swapped_imgs, tools=None)
+        assert r1.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+        assert r1.image_hashes == list(reversed(r0.image_hashes))
+
+    def test_stripped_assistant_whitespace_preserves_tito_prefix_under_strict_mode(
+        self,
+    ):
+        """SGLang parser newline residue around </think> and <tool_call> matches
+        clients (such as RPent) that .strip() assistant content on echo, while
+        still re-rendering when assistant text is genuinely edited.
+        """
+        from rlinf.workers.rollout.session_server.chat_completions import (
+            ChatConversation,
+            ChatPrefixStatus,
+        )
+
+        chat = self._make_chat(strict=True)
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "view_env",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        m0 = [{"role": "user", "content": "pick bowl"}]
+        r0 = chat.render(None, [], m0, tools=tools)
+        calls = [
+            {
+                "id": "call_0_0",
+                "type": "function",
+                "function": {"name": "view_env", "arguments": "{}"},
+            }
+        ]
+
+        # Case 1: SGLang saved "\n\n" between </think> and <tool_call>, client echoes None.
+        conv_ws = ChatConversation(
+            messages=[
+                *r0.messages,
+                {
+                    "role": "assistant",
+                    "content": "\n\n",
+                    "reasoning_content": "Let me check wrist.\n",
+                    "tool_calls": calls,
+                },
+            ],
+            tools=tools,
+            checkpoint=None,
+            client_echoed_reasoning=True,
+        )
+        req_ws = [
+            *m0,
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "Let me check wrist.",
+                "tool_calls": calls,
+            },
+            {"role": "tool", "tool_call_id": "call_0_0", "content": '{"step":1}'},
+        ]
+        r1 = chat.render(conv_ws, r0.input_ids + [91, 92], req_ws, tools=tools)
+        assert r1.prefix_status is ChatPrefixStatus.REUSED
+        assert r1.input_ids[: len(r0.input_ids) + 2] == r0.input_ids + [91, 92]
+
+        # Case 2: SGLang saved "\n\nChecking wrist.\n", client echoes stripped text.
+        conv_text = ChatConversation(
+            messages=[
+                *r0.messages,
+                {
+                    "role": "assistant",
+                    "content": "\n\nChecking wrist.\n",
+                    "reasoning_content": "think",
+                    "tool_calls": calls,
+                },
+            ],
+            tools=tools,
+            checkpoint=None,
+            client_echoed_reasoning=True,
+        )
+        req_text = [
+            *m0,
+            {
+                "role": "assistant",
+                "content": "Checking wrist.",
+                "reasoning_content": "think",
+                "tool_calls": calls,
+            },
+            {"role": "tool", "tool_call_id": "call_0_0", "content": '{"step":1}'},
+        ]
+        r2 = chat.render(conv_text, r0.input_ids + [93, 94], req_text, tools=tools)
+        assert r2.prefix_status is ChatPrefixStatus.REUSED
+
+        # Case 3: Genuine assistant content rewrite/deletion still triggers HISTORY_CHANGED.
+        req_edited = [
+            *m0,
+            {
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "think",
+                "tool_calls": calls,
+            },
+            {"role": "tool", "tool_call_id": "call_0_0", "content": '{"step":1}'},
+        ]
+        r3 = chat.render(conv_text, r0.input_ids + [93, 94], req_edited, tools=tools)
+        assert r3.prefix_status is ChatPrefixStatus.HISTORY_CHANGED
+
+    def test_kept_lens_zero_masks_middle_and_terminal_turns_continuously(self):
+        from rlinf.workers.rollout.session_server.assembly import (
+            assemble_group_payload,
+        )
+        from rlinf.workers.rollout.session_server.payload import (
+            GroupPayload,
+            PayloadPart,
+        )
+        from rlinf.workers.rollout.session_server.turns import (
+            TurnRecord,
+            classify_turns,
+            kept_len,
+        )
+
+        # 3-turn chat session where middle turn 1 is masked via kept_lens={1: 0}.
+        turns = [
+            TurnRecord(input_len=2, output_len=2),
+            TurnRecord(input_len=5, lcp=4, output_len=3),
+            TurnRecord(input_len=9, lcp=8, output_len=2),
+        ]
+        kept = [kept_len(i, turns, {1: 0}) for i in range(3)]
+        assert kept == [2, 0, 2]
+        continues, counts = classify_turns(turns, kept, set(), "chat", 0, 1)
+        assert continues == [False, True, True]
+        assert counts.continuous == 2 and counts.rewritten == 0
+
+        p0 = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[1, 2],
+            output_ids=[3, 4],
+            logprobs=[-0.1, -0.2],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        p1_full = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[1, 2, 3, 4, 5],
+            output_ids=[6, 7, 8],
+            logprobs=[-0.3, -0.4, -0.5],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        p2_full = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=2,
+            input_ids=[1, 2, 3, 4, 5, 6, 7, 8, 9],
+            output_ids=[10, 11],
+            logprobs=[-0.6, -0.7],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        fin = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=0,
+            weight_version=0,
+            finish_reason={},
+            last=True,
+            verdicts={
+                0: {
+                    "kept_lens": {0: 2, 1: 0, 2: 2},
+                    "continues_prev": {0: False, 1: True, 2: True},
+                    "is_end": {0: False, 1: False, 2: True},
+                    "extra_fields_train": {"idx_to_sub_traj": [0, 0, 0]},
+                }
+            },
+            rewards=[1.0],
+        )
+        merged = assemble_group_payload(
+            GroupPayload(group_id=1, parts=[p0, p1_full, p2_full, fin]),
+            return_logprobs=True,
+            merge_continuous_turns=True,
+        )
+        assert merged.num_sequence == 1
+        assert merged.input_ids == [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]]
+        assert merged.prompt_lengths == [2]
+        assert merged.response_lengths == [9]
+        # Turn 0 output [3,4]=True; tool delta [5]=False; masked turn 1 [6,7,8]=False;
+        # tool delta [9]=False; turn 2 output [10,11]=True.
+        assert merged.response_mask == [
+            [False, False, True, True, False, False, False, False, False, True, True]
+        ]
+        assert merged.rollout_logprobs == [
+            [-0.1, -0.2, 0.0, 0.0, 0.0, 0.0, 0.0, -0.6, -0.7]
+        ]
+
+        # Delta-encoded continuous turns produce identical sequence, mask, and logprobs.
+        p1_delta = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=1,
+            input_ids=[5],
+            prefix_len=4,
+            output_ids=[6, 7, 8],
+            logprobs=[-0.3, -0.4, -0.5],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        p2_delta = PayloadPart(
+            group_id=1,
+            traj_index=0,
+            turn_index=2,
+            input_ids=[9],
+            prefix_len=8,
+            output_ids=[10, 11],
+            logprobs=[-0.6, -0.7],
+            version_start=0,
+            weight_version=0,
+            finish_reason={"type": "stop"},
+        )
+        merged_delta = assemble_group_payload(
+            GroupPayload(group_id=1, parts=[p0, p1_delta, p2_delta, fin]),
+            return_logprobs=True,
+            merge_continuous_turns=True,
+        )
+        assert merged_delta.input_ids == merged.input_ids
+        assert merged_delta.response_mask == merged.response_mask
+        assert merged_delta.rollout_logprobs == merged.rollout_logprobs
+
+        # Single-turn masked episode (kept_lens={0: 0}) assembles cleanly with 0 scored tokens.
+        fin_single = PayloadPart(
+            group_id=2,
+            traj_index=0,
+            turn_index=0,
+            input_ids=[],
+            output_ids=[],
+            logprobs=None,
+            version_start=0,
+            weight_version=0,
+            finish_reason={},
+            last=True,
+            verdicts={
+                0: {
+                    "kept_lens": {0: 0},
+                    "continues_prev": {0: False},
+                    "is_end": {0: True},
+                    "extra_fields_train": {"idx_to_sub_traj": [0]},
+                }
+            },
+            rewards=[0.0],
+        )
+        single = assemble_group_payload(
+            GroupPayload(group_id=2, parts=[p0, fin_single]),
+            return_logprobs=True,
+            merge_continuous_turns=True,
+        )
+        assert single.num_sequence == 1
+        assert single.input_ids == [[1, 2]]
+        assert single.prompt_lengths == [2]
+        assert single.response_lengths == [0]
+        assert single.response_mask == [[False, False]]
+        assert single.rollout_logprobs == [[]]

@@ -1667,3 +1667,360 @@ def test_prefilter_rollout_metrics_handle_none_rewards():
     assert metrics["raw_rollout_reward_mean"] == pytest.approx(1.4)
     assert metrics["group_equal_reward_rate"] == pytest.approx(0.5)
     assert metrics["group_mixed_rate"] == pytest.approx(0.5)
+
+
+class _TaggedDataset(Dataset):
+    """Dataset exposing explicit generic subtask keys for DifficultySampler."""
+
+    def __init__(self, subtask_keys: list[str]):
+        self._keys = list(subtask_keys)
+
+    def get_subtask_keys(self) -> list[str]:
+        return list(self._keys)
+
+    def __len__(self):
+        return len(self._keys)
+
+    def __getitem__(self, idx):
+        return DatasetItem(
+            prompt=torch.tensor([idx, idx + 1], dtype=torch.long),
+            length=2,
+            answer=f"ans_{self._keys[idx]}_{idx}",
+            idx=idx,
+            meta={"subtask_key": self._keys[idx]},
+        )
+
+
+class TestEpisodeAndMultiTaskScheduling:
+    """Active-episode refill, multi-task quotas, DifficultySampler, and collocated dispatch."""
+
+    def test_active_episode_refill_and_unshaped_sampling_scores(self):
+        from rlinf.data.schema import TrajectoryFinished
+
+        cfg = OmegaConf.create(
+            {
+                "data": {
+                    "rollout_batch_size": 2,
+                    "shuffle": False,
+                    "num_workers": 0,
+                    "seed": 1,
+                    "max_prompt_length": 8,
+                },
+                "runner": {"seq_length": 16},
+                "algorithm": {"group_size": 4, "max_num_gen_batches": 1},
+                "agentloop": {"task_name": "env_a"},
+                "rollout_buffer": {
+                    "max_inflight_groups": None,
+                    "max_inflight_episodes": 6,
+                    "max_buffered_groups": 8,
+                    "max_dropped_groups_per_step": 100,
+                    "difficulty_sampler": {"enabled": True},
+                },
+            }
+        )
+        ds = _TaggedDataset(["st_a", "st_a", "st_b", "st_b"])
+        buf = RolloutBuffer(cfg, ds)
+
+        # Issuing 1 group consumes 4 episodes; 2 remaining < group_size(4) -> blocked.
+        g0, _ = buf.issue_group(0, "env_a")
+        assert buf.active_episodes() == 4
+        assert buf._admission_block_reason() == "episode_limit"
+
+        # Finishing 2 trajectories frees 2 slots -> 2 active -> 2 + 4 <= 6 -> unblocked!
+        assert buf.record_trajectory_finished(g0, 0, sampling_score=1.0) is True
+        assert buf.record_trajectory_finished(g0, 0, sampling_score=1.0) is False
+        assert buf.record_trajectory_finished(g0, 1, sampling_score=0.0) is True
+        assert buf.active_episodes() == 2
+        assert buf._admission_block_reason() is None
+
+        # Finish remaining 2 trajectories and record result with shaped rewards.
+        buf.record_trajectory_finished(g0, 2, sampling_score=1.0)
+        buf.record_trajectory_finished(g0, 3, sampling_score=0.0)
+        meta = GroupMetadata(
+            group_id=g0,
+            task_name="env_a",
+            rewards=[0.85, -0.1, 0.85, -0.1],
+            earliest_version=0,
+            completion_version=0,
+            num_gen_tokens=40,
+            num_generate_calls=4,
+        )
+        buf.record_result(None, meta)
+        assert buf.active_episodes() == 0
+        # DifficultySampler received unshaped sampling_score mean = 0.5, not shaped 0.375.
+        assert buf.single_sampler._task_ema["st_a"] == pytest.approx(0.5)
+        metrics = buf.get_step_metrics()
+        assert metrics["ipw_unbiased_task_reward"] == pytest.approx(0.5)
+        assert TrajectoryFinished(group_id=g0, traj_index=0).sampling_score is None
+
+    def test_multi_task_quotas_reserve_floors_and_apply_brakes(self):
+        cfg = OmegaConf.create(
+            {
+                "data": {
+                    "rollout_batch_size": 4,
+                    "shuffle": False,
+                    "num_workers": 0,
+                    "seed": 1,
+                    "max_prompt_length": 8,
+                },
+                "runner": {"seq_length": 16},
+                "algorithm": {"group_size": 2, "max_num_gen_batches": 1},
+                "agentloop": {"task_name": "mixed"},
+                "rollout_buffer": {
+                    "max_inflight_groups": None,
+                    "max_buffered_groups": 6,
+                    "max_dropped_groups_per_step": 100,
+                    "max_ready_buffer_factor": 1.0,
+                    "min_groups_per_task": {"fast": 1, "slow": 2},
+                    "max_groups_per_task": {"fast": 2, "slow": 3},
+                    "max_inflight_episodes_per_task": {"fast": 6, "slow": 6},
+                    "max_buffered_per_task": {"fast": 4, "slow": 4},
+                },
+            }
+        )
+        task_ds = {
+            "fast": _TaggedDataset(["f0", "f1", "f2", "f3"]),
+            "slow": _TaggedDataset(["s0", "s1", "s2", "s3"]),
+        }
+        buf = RolloutBuffer(cfg, task_ds)
+
+        # Tier 0 covers floors first (slow has deficit 2, fast has deficit 1).
+        picked = [buf.select_next_task()[0]]
+        buf.issue_group(0, picked[-1])
+        picked.append(buf.select_next_task()[0])
+        buf.issue_group(1, picked[-1])
+        picked.append(buf.select_next_task()[0])
+        buf.issue_group(2, picked[-1])
+        assert picked.count("slow") == 2
+        assert picked.count("fast") == 1
+
+        # Complete fast's group and a surplus fast group -> fast reaches ready cap 2.
+        # Buffer still cannot release until slow's floor (2) is buffered.
+        for gid in list(buf.group_tasks):
+            if buf.group_tasks[gid] == "fast":
+                buf.record_result(None, _result(gid, task_name="fast").group_metadata())
+        g_fast2, _ = buf.issue_group(1, "fast")
+        buf.record_result(None, _result(g_fast2, task_name="fast").group_metadata())
+        assert buf.can_release() is False
+        # Ready-buffer brake prevents fast (buf=2 >= ceil(2*1.0)) from hoarding more.
+        next_task, _ = buf.select_next_task()
+        assert next_task != "fast"
+
+        # Complete both slow groups -> buffer can release with floors + cap respected.
+        for gid in list(buf.group_tasks):
+            if buf.group_tasks[gid] == "slow":
+                buf.record_result(None, _result(gid, task_name="slow").group_metadata())
+        assert buf.can_release() is True
+        entries = buf.release_groups()
+        assert len(entries) == 4
+        tasks_released = [meta.task_name for meta, _ in entries]
+        assert tasks_released.count("slow") == 2
+        assert tasks_released.count("fast") == 2
+
+    def test_difficulty_sampler_buckets_cooldown_and_curriculum_checkpoint(self):
+        from rlinf.workers.rollout_buffer.difficulty_sampler import (
+            DifficultySampler,
+            DifficultySamplerConfig,
+        )
+
+        cfg = DifficultySamplerConfig(
+            enabled=True,
+            ema_alpha=0.5,
+            frontier_low=0.10,
+            frontier_high=0.85,
+            frontier_weight=1.0,
+            stretch_weight=0.45,
+            mastered_weight=0.15,
+            cold_zero_weight=0.10,
+            cold_zero_threshold=3,
+            max_cooldown_steps=4,
+        )
+        ds = _TaggedDataset(["frontier_t", "mastered_t", "cold_t"])
+        sampler = DifficultySampler(ds, cfg, seed=7)
+
+        # Record outcomes placing each subtask into its respective bucket.
+        sampler.record_outcome(0, [0.0, 1.0], current_step=0)
+        sampler.record_outcome(1, [1.0, 1.0], current_step=0)
+        for step in range(3):
+            sampler.record_outcome(2, [0.0, 0.0], current_step=step)
+
+        assert sampler.sample_weight(0) == pytest.approx(1.0)
+        assert sampler.sample_weight(1) == pytest.approx(0.15)
+        assert sampler.sample_weight(2) == pytest.approx(0.10)
+        # Sample 2 hit 3 consecutive all-zero drops at step 2 -> cooled until step 3.
+        assert sampler._sample_cooldown_until[2] == 3
+        drawn_while_cooled = {sampler.sample_index(current_step=2) for _ in range(30)}
+        assert 2 not in drawn_while_cooled
+
+        # Checkpoint round-trip across a curriculum transition that retires cold_t.
+        saved = sampler.state_dict()
+        ds_stage2 = _TaggedDataset(["frontier_t", "mastered_t", "new_t"])
+        restored = DifficultySampler(ds_stage2, cfg, seed=7)
+        restored.load_state_dict(saved)
+        assert set(restored._task_ema.keys()) == {"frontier_t", "mastered_t"}
+        assert "cold_t" not in restored._task_ema
+        # Shifted curriculum drops raw integer index cooldowns safely.
+        assert restored._sample_cooldown_until == {}
+
+    def test_release_batch_wait_for_dispatch_and_v2_checkpoint_roundtrip(self):
+        async def run():
+            cfg = OmegaConf.create(
+                {
+                    "data": {
+                        "rollout_batch_size": 2,
+                        "shuffle": False,
+                        "num_workers": 0,
+                        "seed": 1,
+                        "max_prompt_length": 8,
+                    },
+                    "runner": {"seq_length": 16},
+                    "algorithm": {"group_size": 2, "max_num_gen_batches": 1},
+                    "agentloop": {"task_name": "mixed"},
+                    "rollout_buffer": {
+                        "max_inflight_groups": 4,
+                        "max_buffered_groups": 6,
+                        "max_dropped_groups_per_step": 100,
+                        "min_groups_per_task": {"a": 1, "b": 1},
+                        "difficulty_sampler": {"enabled": True},
+                    },
+                }
+            )
+            task_ds = {
+                "a": _TaggedDataset(["a0", "a1"]),
+                "b": _TaggedDataset(["b0", "b1"]),
+            }
+            with mock.patch.object(Worker, "__init__", return_value=None):
+                worker = RolloutBufferWorker(cfg, task_ds)
+            worker.log_info = mock.MagicMock()
+            worker.log_warning = mock.MagicMock()
+
+            dl_ch = _QueueChannel()
+            out_ch = _QueueChannel()
+            rollout_ch = _QueueChannel()
+            resident = asyncio.create_task(
+                worker.run_continuously(out_ch, dl_ch, rollout_ch)
+            )
+            try:
+                req0 = await asyncio.wait_for(dl_ch._queue.get(), timeout=5)
+                req1 = await asyncio.wait_for(dl_ch._queue.get(), timeout=5)
+                waiter = asyncio.create_task(
+                    worker.release_batch(version=0, wait_for_dispatch=True)
+                )
+                await asyncio.sleep(0.05)
+                assert not waiter.done()
+
+                out_ch.put(
+                    _result(
+                        req0.group_ids[0],
+                        rewards=[0.0, 1.0],
+                        task_name=req0.task_names[0],
+                    )
+                )
+                out_ch.put(
+                    _result(
+                        req1.group_ids[0],
+                        rewards=[1.0, 0.0],
+                        task_name=req1.task_names[0],
+                    )
+                )
+                await asyncio.wait_for(waiter, timeout=5)
+
+                dispatched = [
+                    await asyncio.wait_for(rollout_ch._queue.get(), timeout=5)
+                    for _ in range(2)
+                ]
+                assert len(dispatched) == 2
+
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    await worker.save_checkpoint(tmp_dir)
+                    with mock.patch.object(Worker, "__init__", return_value=None):
+                        reloaded = RolloutBufferWorker(cfg, task_ds)
+                    reloaded.log_warning = mock.MagicMock()
+                    await reloaded.load_checkpoint(tmp_dir, start_step=1)
+                    assert reloaded.buffer.release_step == 1
+                    assert (
+                        reloaded.buffer.task_samplers["a"]._task_ema
+                        == worker.buffer.task_samplers["a"]._task_ema
+                    )
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_equal_reward_drops_do_not_trip_hard_drop_limit(self):
+        buf = _BufferFixture.make(rollout_batch_size=2)
+        for gid in range(5):
+            buf.issue_group(gid, None)
+            buf.drop_group(
+                gid,
+                "equal_reward",
+                max_dropped=2,
+                already_buffered=False,
+                rewards=[0.0, 0.0],
+            )
+        assert buf.get_step_metrics()["dropped_equal_reward"] == 5
+
+    def test_partial_finish_group_discard_and_late_notifications_preserve_active_budget(
+        self,
+    ):
+        cfg = OmegaConf.create(
+            {
+                "data": {
+                    "rollout_batch_size": 2,
+                    "shuffle": False,
+                    "num_workers": 0,
+                    "seed": 1,
+                    "max_prompt_length": 8,
+                },
+                "runner": {"seq_length": 16},
+                "algorithm": {"group_size": 4, "max_num_gen_batches": 1},
+                "agentloop": {"task_name": "mixed"},
+                "rollout_buffer": {
+                    "max_inflight_episodes": 8,
+                    "max_inflight_episodes_per_task": {"a": 8},
+                    "max_buffered_groups": 4,
+                    "max_dropped_groups_per_step": 10,
+                    "difficulty_sampler": {"enabled": True},
+                },
+            }
+        )
+        buf = RolloutBuffer(cfg, {"a": _TaggedDataset(["a0", "a1"])})
+        g0, _ = buf.issue_group(0, "a")
+        g1, _ = buf.issue_group(1, "a")
+        assert buf.active_episodes() == 8
+        assert buf._admission_block_reason() == "episode_limit"
+
+        # Two trajectories of g0 finish early; duplicate notification is idempotent.
+        assert buf.record_trajectory_finished(g0, 0, sampling_score=1.0) is True
+        assert buf.record_trajectory_finished(g0, 0, sampling_score=1.0) is False
+        assert buf.record_trajectory_finished(g0, 1, sampling_score=0.0) is True
+        assert buf.active_episodes() == 6
+
+        # g0 is discarded mid-flight: only g0's remaining 2 slots release; g1 keeps 4.
+        buf.drop_group(
+            g0,
+            "env_setup",
+            max_dropped=5,
+            already_buffered=False,
+        )
+        assert buf.active_episodes() == 4
+        # Infrastructure discard must not pollute DifficultySampler EMA with partial scores.
+        assert buf.task_samplers["a"]._task_ema == {}
+
+        # Late notifications for discarded g0 must not steal g1's active slots.
+        assert buf.record_trajectory_finished(g0, 2, sampling_score=0.0) is False
+        assert buf.record_trajectory_finished(g0, 0, sampling_score=1.0) is False
+        assert buf.active_episodes() == 4
+        # Free budget = 4 == group_size, so a replacement group can now be admitted.
+        assert buf.select_next_task() == ("a", None)
+
+        # Finish g1 normally and confirm late duplicate after completion is a no-op.
+        for idx in range(4):
+            assert buf.record_trajectory_finished(g1, idx, sampling_score=1.0) is True
+        assert buf.active_episodes() == 0
+        buf.record_result(
+            None, _result(g1, rewards=[1.0] * 4, task_name="a").group_metadata()
+        )
+        assert buf.record_trajectory_finished(g1, 3, sampling_score=1.0) is False
+        assert buf.active_episodes() == 0

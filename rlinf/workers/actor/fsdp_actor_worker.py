@@ -713,8 +713,12 @@ class FSDPActor(FSDPModelManager, Worker):
                 mbs_metrics_data["actor/rollout_train_kl"] = rollout_train_kl.detach()
         if loss_ctx is not None:
             loss = loss_ctx.scale_loss_and_metrics(loss, mbs_metrics_data, loss_mask)
-            if loss_ctx.weight_token_metrics:
-                attach_token_weighted_metrics(mbs_metrics_data, loss_mask)
+        attach_token_weighted_metrics(
+            mbs_metrics_data,
+            loss_mask
+            if loss_ctx is not None and loss_ctx.weight_token_metrics
+            else None,
+        )
 
         # scale loss for gradient accumulation and backprop
         final_loss_metric = loss.detach()

@@ -229,6 +229,11 @@ class SessionServerWorker(Worker):
         """Record the weight versions every serving instance has loaded."""
         self._loaded_versions = [int(version) for version in versions.values()]
 
+    async def set_forwarding(self, enabled: bool) -> None:
+        """Pause or resume forwarding new /generate requests to the rollout router."""
+        if self._agentic_entry is not None:
+            self._agentic_entry.set_forwarding(bool(enabled))
+
     def min_loaded_version(self) -> Optional[int]:
         """Return the lowest loaded weight version across serving instances."""
         return min(self._loaded_versions) if self._loaded_versions else None
@@ -754,6 +759,8 @@ class SessionServerWorker(Worker):
     async def stop(self) -> None:
         """Stop all serving loops, payload writers, and backend clients with error isolation."""
         self._stopping = True
+        if self._agentic_entry is not None:
+            self._agentic_entry.stop_forwarding()
         first_error: Optional[BaseException] = None
 
         if self._channel_server_task is not None:

@@ -1,0 +1,35 @@
+# Minimal two-environment RPent R1 training config (LIBERO + RoboTwin, Qwen3.5-4B).
+defaults:
+  - train_qwen3.5_4b_rpent_libero
+  - _self_
+
+runner:
+  experiment_name: rpent-qwen3.5-4b-r1-libero-robotwin
+
+data:
+  rollout_batch_size: 8
+
+env:
+  rpent:
+    libero:
+      endpoint: ${oc.env:LIBERO_POOL_URL,http://127.0.0.1:28561}
+      train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/libero/train.jsonl
+      rollout_episodes: 32
+      sampling_episodes: 64
+    robotwin:
+      endpoint: ${oc.env:ROBOTWIN_POOL_URL,http://127.0.0.1:28562}
+      train_data_paths: ${oc.env:RPENT_DATA_ROOT,${oc.env:RPENT_ROOT,/path/to/rpent_ppo}/data}/robotwin/train.jsonl
+      rollout_episodes: 32
+      sampling_episodes: 64
+
+rollout_buffer:
+  max_buffered_groups: 32
+  min_groups_per_task:
+    libero: 4
+    robotwin: 4
+  max_groups_per_task:
+    libero: 6
+    robotwin: 6
+  max_buffered_per_task:
+    libero: 16
+    robotwin: 16

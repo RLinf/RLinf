@@ -902,6 +902,21 @@ class DiscardedGroup:
 
 
 @dataclass(kw_only=True)
+class TrajectoryFinished:
+    """Signal that one trajectory of an in-flight group has finished.
+
+    Sent onto ``agent_output_channel`` as soon as a trajectory completes so the
+    rollout buffer can release its active-episode slot immediately (before
+    slower sibling trajectories finish) and optionally record an unshaped
+    ``sampling_score`` for difficulty-aware sampling.
+    """
+
+    group_id: int
+    traj_index: int
+    sampling_score: Optional[float] = None
+
+
+@dataclass(kw_only=True)
 class GroupDelivery:
     """Message the rollout buffer puts on the actor's channel when the
     session server is enabled.
@@ -1454,8 +1469,11 @@ class DynamicRolloutResult:
         packed_batch["idx_to_traj"] = new_idx_to_traj
         num_sequence_after = len(new_idx_to_traj)
         folding_scale = context.get("folding_scale", [])
-        if "group_level" in folding_scale:
+        if "group_level" in folding_scale and num_sequence > 0:
             ratio = num_sequence_after / num_sequence
+            context["applied_loss_scale"] = (
+                context.get("applied_loss_scale", 1.0) * ratio
+            )
             packed_batch["loss_scales"] = [
                 row * ratio for row in packed_batch["loss_scales"]
             ]

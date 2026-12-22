@@ -14,6 +14,7 @@ runner
   runner:
     enable_dynamic_batch_size: False
     max_tokens_per_mbs: 2048
+    logprob_max_tokens_per_mbs: null
 
 .. list-table::
    :header-rows: 1
@@ -25,6 +26,8 @@ runner
      - 开启按序列长度动态打包微批（支持 Megatron actor/critic 与 FSDP actor）。
    * - ``runner.max_tokens_per_mbs``
      - 开启动态批后，单个微批允许打包的最大 token 数。
+   * - ``runner.logprob_max_tokens_per_mbs``
+     - 仅前向重算对数概率时的单微批最大 token 数（仅 Megatron 后端；无需保存反传激活，可高于 ``runner.max_tokens_per_mbs``，``null`` 时沿用后者）。
 
 .. dropdown:: Loss 权重选择与配置约束
 
@@ -47,6 +50,12 @@ algorithm
 
     recompute_logprobs: True
     shuffle_rollout: False
+    grpo_normalize_std: True
+
+    importance_sampling_fix: False
+    importance_sampling_clip: null
+    importance_sampling_mask_low: null
+    importance_sampling_mask_high: null
 
     clip_ratio_low: null
     clip_ratio_high: null
@@ -71,6 +80,14 @@ algorithm
      - 在训练引擎中重新计算对数概率，而非信任 rollout 引擎的取值。
    * - ``algorithm.shuffle_rollout``
      - 在优化步之前对 rollout 样本进行打乱。
+   * - ``algorithm.grpo_normalize_std``
+     - 在 ``adv_type: grpo_dynamic`` 下是否除以组内标准差（默认 ``True``；设为 ``False`` 即 Dr.GRPO，仅减组均值）。
+   * - ``algorithm.importance_sampling_fix``
+     - 按截断后的重要性权重（``p_actor / p_rollout``）对 Advantage 加权，修正 off-policy 或 rollout 与训练的数值偏差（需同时开启 ``recompute_logprobs`` 并设置正数 ``importance_sampling_clip``；会自动开启 ``rollout.return_logprobs``）。
+   * - ``algorithm.importance_sampling_clip``
+     - 开启 ``algorithm.importance_sampling_fix`` 时，重要性权重（``p_actor / p_rollout``）的截断上限。
+   * - ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high``
+     - 作用于未截断 ``p_actor / p_rollout`` 的可选上下界（需开启 ``importance_sampling_fix: True``，支持单侧为 ``null``）；超出区间的 token 在 Policy Loss 分子中置零，同时保留原始分母。
    * - ``algorithm.clip_ratio_low`` / ``clip_ratio_high``
      - 非对称 PPO 裁剪界；``null`` 时回退到 ``ratio_clip_eps``\ （见 :doc:`basic_config`）。
    * - ``algorithm.sampling_params.max_new_tokens``
@@ -81,6 +98,14 @@ algorithm
 共享的损失/优势相关键（``loss_type``、``adv_type``、``kl_beta``、
 ``ratio_clip_eps``、``group_size``、``sampling_params.temperature`` 等）在
 :doc:`basic_config` 中说明。
+
+.. dropdown:: Off-Policy 修正与多 Minibatch 切分
+
+   异步训练或 rollout 与训练引擎存在数值差异时，采样分布会偏离 actor 当前权重。同时启用 ``importance_sampling_fix`` 与 ``recompute_logprobs`` 后，会在训练前重算旧 policy 对数概率（异步训练等未预计算场景下由 actor 原地重算，同步训练仍沿用独立的 inference 阶段），再按截断后的重要性权重和可选双边区间稳定更新。
+
+   - **后端支持**：在动态变长多轮 rollout 场景（``agentloop.is_dynamic_rollout_batch: True``）下，``algorithm.importance_sampling_fix: True`` 仅支持 Megatron actor（``actor.training_backend: megatron``）。
+   - **按组切分 minibatch**：``algorithm.n_minibatches > 1`` 且各 DP rank 上组数不少于 ``n_minibatches`` 时，Megatron 会把同一 GRPO 组及同一轨迹拆分出的多段样本保留在同一个 minibatch 内，并保持各轨迹权重一致。
+   - **监控指标**：可在 :doc:`../reference/metrics` 查看 ``train/actor/importance_sampling_*``、``train/actor/behav_approx_kl`` 与 ``train/actor/recomputed_logprob_abs_diff`` 的排障说明。
 
 rollout
 ---------------
@@ -175,6 +200,38 @@ rollout
      - 在 SGLang 内启用 ``torch.compile``。
    * - ``rollout.sglang.torch_compile_max_bs``
      - 可使用 ``torch.compile`` 的最大批大小。
+
+.. dropdown:: 投机解码（MTP）
+
+   在带有原生 Multi-Token Prediction（MTP）头的模型（如 ``model_type: qwen3_5`` 对应的 Qwen3.5 / Qwen3.8 系列）上开启 SGLang 投机解码，可直接用 checkpoint 自带的 MTP 权重加速 rollout。在 ``qwen3_5`` 搭配 Megatron 后端时，保持 ``actor.model.load_mtp: False`` 可仅在 rollout 侧使用冻结 MTP 权重，不在 Megatron 中加载或训练 MTP 层；设为 ``True`` 时，Megatron actor 会同步训练并更新 rollout 侧的 MTP 层。
+
+   .. code:: yaml
+
+     actor:
+       model:
+         load_mtp: False
+
+     rollout:
+       sglang:
+         speculative_algorithm: NEXTN
+         speculative_num_steps: 3
+         speculative_eagle_topk: 1
+         speculative_num_draft_tokens: 4
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 66
+
+      * - 参数
+        - 说明
+      * - ``rollout.sglang.speculative_algorithm``
+        - 投机解码算法（``qwen3_5`` 搭配 Megatron 时支持 ``NEXTN`` 或别名 ``EAGLE``；其他模型直接透传给 SGLang；``null`` 表示关闭）。
+      * - ``rollout.sglang.speculative_draft_model_path``
+        - draft 模型路径；``qwen3_5`` 搭配 Megatron 开启投机解码时默认与 ``rollout.model.model_path`` 一致，不支持外部 draft 权重，且需同时设置 ``speculative_algorithm``；其他模型及 FSDP 后端支持外部 draft 路径。
+      * - ``rollout.sglang.speculative_num_steps`` / ``speculative_eagle_topk`` / ``speculative_num_draft_tokens``
+        - SGLang draft 参数（``qwen3_5`` 搭配 Megatron 时 RLinf 默认 ``1`` / ``1`` / ``2``，其余场景沿用 SGLang 默认值）：依次为每轮 draft 步数、每步 top-k 候选数与单次验证预测的 draft token 总数。
+      * - ``actor.model.load_mtp``
+        - 在 ``qwen3_5`` 搭配 Megatron 时是否加载、训练 MTP 层并同步至 rollout（默认 ``False`` 仅使用冻结 MTP 权重；共卡启用 CUDA 图卸载时需 SGLang 支持 ``enable_draft_weights_cpu_backup`` 或开启 ``enable_weights_cpu_backup: True``）。
 
 **vLLM 后端（``rollout.vllm``）：**
 

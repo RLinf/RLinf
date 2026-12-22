@@ -10,7 +10,7 @@ RLinf logs scalar metrics through :doc:`MetricLogger <../guides/logger>` under f
 ``train/``
 ----------
 
-Policy and value optimization statistics logged every actor update (on-policy PPO / GRPO).
+Policy and value optimization statistics logged every actor update (PPO / GRPO, including off-policy importance-sampling correction).
 
 .. list-table::
    :header-rows: 1
@@ -22,6 +22,9 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/approx_kl``
      - Approximate KL divergence between old and updated policy.
      - Spikes above ``0.05``–``0.1`` indicate overly aggressive updates; lower learning rate or clip bounds.
+   * - ``train/actor/behav_approx_kl``
+     - Approximate KL divergence between the rollout behavior policy and the actor's recomputed old policy (when ``algorithm.importance_sampling_fix`` is ``True``; see *Async PPO Staleness* below for Async PPO).
+     - Sustained high values signal large staleness or rollout-actor precision mismatch.
    * - ``train/actor/clip_fraction``
      - Fraction of tokens or actions whose importance ratio was clipped.
      - Sustained values above ``0.3`` mean the policy is moving too fast per epoch.
@@ -43,6 +46,15 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/grad_norm``
      - Actor gradient norm before clipping.
      - Repeated spikes or ``NaN`` point to numerical instability or bad reward scaling.
+   * - ``train/actor/importance_sampling_clip_fraction``
+     - Fraction of valid tokens or actions whose actor-to-rollout importance weight (``p_actor / p_rollout``) hit ``algorithm.importance_sampling_clip``.
+     - A rising clip fraction indicates growing policy staleness or inference mismatch.
+   * - ``train/actor/importance_sampling_masked_fraction``
+     - Fraction of valid tokens or actions excluded by ``algorithm.importance_sampling_mask_low`` / ``importance_sampling_mask_high``.
+     - High values reduce effective batch size; check rollout staleness or widen the mask bounds.
+   * - ``train/actor/importance_sampling_weight``
+     - Mean actor-to-rollout importance weight (``p_actor / p_rollout``) across unmasked valid tokens or actions (when ``algorithm.importance_sampling_fix`` is ``True``).
+     - Should stay near ``1.0``; persistent drift indicates systematic rollout-actor divergence.
    * - ``train/actor/kl_stop/first_kl``
      - Mean conditional KL on the probe batch after the first optimizer step of the round (when ``algorithm.kl_stop.enabled`` is ``true``).
      - Values already above ``algorithm.kl_stop.target_kl`` mean a single optimizer step exceeds the target; lower actor learning rate or raise ``target_kl``.
@@ -67,6 +79,9 @@ Policy and value optimization statistics logged every actor update (on-policy PP
    * - ``train/actor/policy_loss``
      - PPO / GRPO policy gradient objective.
      - Can oscillate; judge progress by reward and ``env/success_once`` rather than loss alone.
+   * - ``train/actor/recomputed_logprob_abs_diff``
+     - Mean absolute difference between rollout log-probabilities and actor recomputed log-probabilities (when ``algorithm.importance_sampling_fix`` is ``True``).
+     - Large spikes point to weight-sync lag, tokenization mismatch, or inference-training precision differences.
    * - ``train/critic/value_loss``
      - Huber value-function loss.
      - Should decrease steadily early in training; flat or exploding loss hurts advantage quality.
@@ -254,7 +269,7 @@ Logged by ``compute_decoupled_ppo_actor_loss`` during :doc:`Async PPO <algorithm
 Reasoning and Agentic
 ---------------------
 
-Logged by reasoning and agentic runners (``reasoning_runner.py``, ``agent_runner.py``, ``async_agent_runner.py``):
+Logged by reasoning and agentic runners:
 
 .. list-table::
    :header-rows: 1
@@ -264,7 +279,7 @@ Logged by reasoning and agentic runners (``reasoning_runner.py``, ``agent_runner
      - Meaning
      - What to watch
    * - ``actor/training/*`` / ``critic/training/*``
-     - Per-minibatch actor and critic training metrics (losses, KL, clip fraction, grad norm).
+     - Per-minibatch actor and critic training metrics from ``reasoning_runner.py`` (losses, KL, clip fraction, grad norm); ``agent_runner.py`` and ``async_agent_runner.py`` log these under ``train/actor/*`` above.
      - Same stability checks as ``train/actor/*`` and ``train/critic/*`` above.
    * - ``rollout/equal_reward_group_ratio`` / ``rollout/zero_reward_group_ratio``
      - Fraction of prompt groups with identical or all-zero rewards.

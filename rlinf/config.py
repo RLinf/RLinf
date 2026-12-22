@@ -458,19 +458,19 @@ def validate_rollout_cfg(cfg, algorithm_cfg, actor_cfg=None):
                     "Qwen3.5 does not support an external draft checkpoint; "
                     f"expected {cfg.model.model_path!r}, got {draft_path!r}."
                 )
-                if not load_mtp:
-                    assert algorithm is None and draft_path is None, (
-                        "Qwen3.5 speculative decoding requires load_mtp=True; "
-                        f"got algorithm={algorithm!r}, draft={draft_path!r}."
+                assert algorithm is None or (
+                    isinstance(algorithm, str)
+                    and algorithm.upper() in ("NEXTN", "EAGLE")
+                ), (
+                    "Qwen3.5 speculative decoding supports only NEXTN or "
+                    f"its EAGLE alias, got speculative_algorithm={algorithm!r}."
+                )
+                if not load_mtp and algorithm is None:
+                    assert draft_path is None, (
+                        "speculative_draft_model_path cannot be set without "
+                        f"speculative_algorithm; got draft={draft_path!r}."
                     )
-                if load_mtp:
-                    assert algorithm is None or algorithm.upper() in (
-                        "NEXTN",
-                        "EAGLE",
-                    ), (
-                        "actor.model.load_mtp=True requires NEXTN or its EAGLE "
-                        f"alias, got speculative_algorithm={algorithm!r}."
-                    )
+                if load_mtp or algorithm is not None:
                     mamba_strategy = cfg.sglang.get(
                         "mamba_scheduler_strategy"
                     ) or cfg.sglang.get("mamba_radix_cache_strategy")
@@ -1247,6 +1247,15 @@ def validate_megatron_cfg(cfg: DictConfig) -> DictConfig:
         )
         cfg.optim.use_precision_aware_optimizer = cfg.optim.get(
             "use_precision_aware_optimizer", False
+        )
+        enable_pin = bool(cfg.optim.get("optimizer_enable_pin", False))
+        pin_cpu_grads = cfg.optim.get("pin_cpu_grads", None)
+        pin_cpu_params = cfg.optim.get("pin_cpu_params", None)
+        cfg.optim.pin_cpu_grads = (
+            enable_pin if pin_cpu_grads is None else bool(pin_cpu_grads)
+        )
+        cfg.optim.pin_cpu_params = (
+            enable_pin if pin_cpu_params is None else bool(pin_cpu_params)
         )
 
         # learning rate
@@ -3376,12 +3385,16 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
+        _validate_grpo_normalize_std_cfg(cfg.algorithm)
         _validate_importance_sampling_cfg(
             cfg.algorithm,
             is_dynamic_rollout_batch=bool(
                 OmegaConf.select(
                     cfg, "agentloop.is_dynamic_rollout_batch", default=False
                 )
+            ),
+            training_backend=OmegaConf.select(
+                cfg, "actor.training_backend", default=None
             ),
         )
         _validate_ppo_clip_cfg(cfg.algorithm)
@@ -3448,11 +3461,6 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
                 f"requires a dynamic advantage estimator in {expected}, "
                 f"got {adv_type!r}."
             )
-        if cfg.algorithm.get("importance_sampling_fix", False):
-            raise ValueError(
-                "Dynamic rollout batch multi-agent actors do not support "
-                "algorithm.importance_sampling_fix=True."
-            )
     _validate_agentic_tokenizer_cfg(cfg)
     reward_cfg = cfg.get("reward", None)
     if reward_cfg is None or reward_cfg.get("reward_type", None) != "searchr1":
@@ -3465,7 +3473,16 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
     recompute = bool(cfg.algorithm.recompute_logprobs)
     return_lp = bool(cfg.rollout.get("return_logprobs", False))
     allow_no_logprobs = _is_ma_fsdp_reinforce(cfg) and not recompute and not return_lp
-    if not allow_no_logprobs and return_lp != (not recompute):
+    allow_both_logprobs = (
+        bool(cfg.algorithm.get("importance_sampling_fix", False))
+        and recompute
+        and return_lp
+    )
+    if (
+        not allow_no_logprobs
+        and not allow_both_logprobs
+        and return_lp != (not recompute)
+    ):
         raise ValueError(
             "SearchR1 requires rollout.return_logprobs == "
             "not algorithm.recompute_logprobs "
@@ -3574,11 +3591,10 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         )
 
     component_placement = ModelParallelComponentPlacement(cfg, Cluster())
-    if not component_placement.is_disaggregated:
+    if not (component_placement.is_disaggregated or component_placement.is_collocated):
         raise ValueError(
-            "Async agent training requires the actor and the rollout "
-            "to be deployed on separate GPUs (disaggregated placement); "
-            "the current placement mode is "
+            "Async agent training requires disaggregated or collocated "
+            "placement for actor and rollout; the current placement mode is "
             f"{component_placement.placement_mode.name}."
         )
     # Deliberately no setdefault for backend_type: this runs after
@@ -3638,7 +3654,15 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
-        if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+        has_episode_cap = cfg.rollout_buffer.get(
+            "max_inflight_episodes", None
+        ) is not None or bool(
+            cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+        )
+        if (
+            cfg.rollout_buffer.get("max_inflight_groups", None) is None
+            and not has_episode_cap
+        ):
             if rollout_batch_size is not None and max_running_requests is not None:
                 group_size = cfg.algorithm.group_size
                 num_instances = component_placement.rollout_num_model_instances
@@ -3652,17 +3676,35 @@ def validate_async_agent_cfg(cfg: DictConfig) -> DictConfig:
         if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
             if rollout_batch_size is not None:
                 cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
-    if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
+    has_episode_cap = cfg.rollout_buffer.get(
+        "max_inflight_episodes", None
+    ) is not None or bool(
+        cfg.rollout_buffer.get("max_inflight_episodes_per_task", None)
+    )
+    if (
+        cfg.rollout_buffer.get("max_inflight_groups", None) is None
+        and not has_episode_cap
+    ):
         raise ValueError(
             "rollout_buffer.max_inflight_groups is not set and cannot "
             "be derived: async training derives it from "
             "rollout.max_running_requests. Set rollout."
-            "max_running_requests or rollout_buffer.max_inflight_groups."
+            "max_running_requests, rollout_buffer.max_inflight_groups, "
+            "or rollout_buffer.max_inflight_episodes[_per_task]."
         )
-    if cfg.rollout_buffer.max_inflight_groups < 1:
+    if (
+        cfg.rollout_buffer.get("max_inflight_groups", None) is not None
+        and cfg.rollout_buffer.max_inflight_groups < 1
+    ):
         raise ValueError(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
+        )
+    max_ready_factor = cfg.rollout_buffer.get("max_ready_buffer_factor", 1.3)
+    if isinstance(max_ready_factor, bool) or float(max_ready_factor) < 1.0:
+        raise ValueError(
+            f"rollout_buffer.max_ready_buffer_factor must be >= 1.0, found "
+            f"{max_ready_factor!r}."
         )
     rollout_batch_size = cfg.data.get("rollout_batch_size", None)
     if rollout_batch_size is not None and (
@@ -4169,6 +4211,13 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         session_cfg.payload_shards = _coerce_cfg_int(
             session_cfg, "payload_shards", 1, path="session_server"
         )
+        raw_early_close = session_cfg.get("early_close_trajectories", False)
+        if type(raw_early_close) is not bool:
+            raise ValueError(
+                "session_server.early_close_trajectories must be a bool, "
+                f"found {raw_early_close!r}."
+            )
+        session_cfg.early_close_trajectories = raw_early_close
         session_cfg.payload_put_timeout_s = _coerce_cfg_float(
             session_cfg, "payload_put_timeout_s", 300.0, path="session_server"
         )
@@ -4185,6 +4234,32 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 f"found {merge_turns!r}."
             )
         session_cfg.merge_continuous_turns = merge_turns
+        raw_max_scored = session_cfg.get("max_scored_tokens", None)
+        if raw_max_scored is not None:
+            raw_max_scored = _coerce_cfg_int(
+                session_cfg, "max_scored_tokens", 1, path="session_server"
+            )
+            if raw_max_scored < 1:
+                raise ValueError(
+                    "session_server.max_scored_tokens must be >= 1 or None, "
+                    f"found {raw_max_scored!r}."
+                )
+        session_cfg.max_scored_tokens = raw_max_scored
+        raw_strict_prefix = session_cfg.get("strict_chat_prefix", False)
+        if type(raw_strict_prefix) is not bool:
+            raise ValueError(
+                "session_server.strict_chat_prefix must be a bool, "
+                f"found {raw_strict_prefix!r}."
+            )
+        session_cfg.strict_chat_prefix = raw_strict_prefix
+        session_cfg.minimum_output_tokens = _coerce_cfg_int(
+            session_cfg, "minimum_output_tokens", 0, path="session_server"
+        )
+        if session_cfg.minimum_output_tokens < 0:
+            raise ValueError(
+                "session_server.minimum_output_tokens must be >= 0, "
+                f"found {session_cfg.minimum_output_tokens!r}."
+            )
         suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
         if type(suppress_visual) is not bool:
             raise ValueError(
@@ -4682,7 +4757,18 @@ def validate_coding_online_rl_cfg(cfg: DictConfig) -> DictConfig:
             cfg.algorithm.recompute_logprobs
             or cfg.algorithm.get("importance_sampling_fix", False)
         )
-        _validate_importance_sampling_cfg(cfg.algorithm)
+        _validate_grpo_normalize_std_cfg(cfg.algorithm)
+        _validate_importance_sampling_cfg(
+            cfg.algorithm,
+            is_dynamic_rollout_batch=bool(
+                OmegaConf.select(
+                    cfg, "agentloop.is_dynamic_rollout_batch", default=False
+                )
+            ),
+            training_backend=OmegaConf.select(
+                cfg, "actor.training_backend", default=None
+            ),
+        )
         _validate_ppo_clip_cfg(cfg.algorithm)
 
         cfg.rollout = validate_rollout_cfg(
@@ -4771,16 +4857,64 @@ def _get_policy_loss_spec(loss_type: Optional[str]):
     return get_policy_loss_spec(loss_type)
 
 
-def _validate_importance_sampling_cfg(
-    algorithm_cfg: DictConfig, *, is_dynamic_rollout_batch: bool = False
-) -> None:
-    """Validate ``algorithm.importance_sampling_fix`` requirements."""
-    if not algorithm_cfg.get("importance_sampling_fix", False):
+def _validate_logprob_max_tokens_per_mbs(cfg: DictConfig) -> None:
+    """Validate ``runner.logprob_max_tokens_per_mbs`` (Megatron backend only)."""
+    cap = OmegaConf.select(cfg, "runner.logprob_max_tokens_per_mbs", default=None)
+    if cap is None:
         return
-    if is_dynamic_rollout_batch:
+    if type(cap) is not int or cap <= 0:
         raise ValueError(
-            "Dynamic rollout batch multi-agent actors do not support "
-            "algorithm.importance_sampling_fix=True."
+            "runner.logprob_max_tokens_per_mbs must be a positive integer or None, "
+            f"got {cap!r}."
+        )
+    training_backend = OmegaConf.select(cfg, "actor.training_backend", default=None)
+    if training_backend != "megatron":
+        raise ValueError(
+            "runner.logprob_max_tokens_per_mbs is only supported with "
+            f"actor.training_backend='megatron', got {training_backend!r}."
+        )
+
+
+def _validate_grpo_normalize_std_cfg(algorithm_cfg: DictConfig) -> None:
+    """Validate ``algorithm.grpo_normalize_std`` (Dr.GRPO toggle)."""
+    grpo_norm_std = algorithm_cfg.get("grpo_normalize_std", None)
+    if grpo_norm_std is None:
+        return
+    if type(grpo_norm_std) is not bool:
+        raise ValueError(
+            f"algorithm.grpo_normalize_std must be a bool, got {grpo_norm_std!r}."
+        )
+    if grpo_norm_std is False:
+        adv_type = algorithm_cfg.get("adv_type", None)
+        if not isinstance(adv_type, str) or adv_type.lower() != "grpo_dynamic":
+            raise ValueError(
+                "algorithm.grpo_normalize_std=False is only supported with "
+                f"algorithm.adv_type='grpo_dynamic', got {adv_type!r}."
+            )
+
+
+def _validate_importance_sampling_cfg(
+    algorithm_cfg: DictConfig,
+    *,
+    is_dynamic_rollout_batch: bool = False,
+    training_backend: Optional[str] = None,
+) -> None:
+    """Validate ``algorithm.importance_sampling_fix`` and IcePop mask bounds."""
+    mask_low = algorithm_cfg.get("importance_sampling_mask_low", None)
+    mask_high = algorithm_cfg.get("importance_sampling_mask_high", None)
+    if not algorithm_cfg.get("importance_sampling_fix", False):
+        if mask_low is not None or mask_high is not None:
+            raise ValueError(
+                "algorithm.importance_sampling_mask_low and "
+                "algorithm.importance_sampling_mask_high require "
+                "algorithm.importance_sampling_fix=True."
+            )
+        return
+    if is_dynamic_rollout_batch and training_backend != "megatron":
+        raise ValueError(
+            "Dynamic rollout batch multi-agent actors only support "
+            "algorithm.importance_sampling_fix=True with "
+            "actor.training_backend='megatron'."
         )
     loss_type = algorithm_cfg.get("loss_type", None)
     loss_spec = _get_policy_loss_spec(loss_type)
@@ -4801,6 +4935,28 @@ def _validate_importance_sampling_cfg(
         "algorithm.importance_sampling_fix=True, "
         f"got {importance_sampling_clip!r}."
     )
+    for field_name, bound in (
+        ("importance_sampling_mask_low", mask_low),
+        ("importance_sampling_mask_high", mask_high),
+    ):
+        if bound is not None and (
+            isinstance(bound, bool)
+            or not isinstance(bound, (int, float))
+            or not math.isfinite(bound)
+            or bound <= 0
+        ):
+            raise ValueError(
+                f"Expected a positive finite algorithm.{field_name}, got {bound!r}."
+            )
+    if (
+        mask_low is not None
+        and mask_high is not None
+        and float(mask_low) > float(mask_high)
+    ):
+        raise ValueError(
+            f"algorithm.importance_sampling_mask_low ({mask_low}) must be <= "
+            f"algorithm.importance_sampling_mask_high ({mask_high})."
+        )
     assert algorithm_cfg.get("recompute_logprobs", False), (
         "Expected algorithm.recompute_logprobs=True with "
         "algorithm.importance_sampling_fix=True, got "
@@ -4960,6 +5116,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.runner.task_type!r}."
             )
     _validate_lm_head_chunk_size(cfg)
+    _validate_logprob_max_tokens_per_mbs(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
             raise ValueError(
@@ -5018,6 +5175,7 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
                 f"got {cfg.algorithm.group_size}."
             )
         if cfg.runner.task_type != "offline" and cfg.get("algorithm", None) is not None:
+            _validate_grpo_normalize_std_cfg(cfg.algorithm)
             _validate_loss_agg_cfg(
                 cfg.algorithm,
                 cfg.get("critic", None),

@@ -1,0 +1,15 @@
+# @package _global_
+# 3-Policy decoupled TIS + IcePop bilateral filter + Dr.GRPO over 2 minibatches.
+algorithm:
+  recompute_logprobs: true
+  importance_sampling_fix: true
+  importance_sampling_clip: 2.0
+  importance_sampling_mask_low: 0.2
+  importance_sampling_mask_high: 5.0
+  grpo_normalize_std: false
+  n_minibatches: 2
+  loss_scales:
+    - group_level
+    - agent_level
+    - turn_level
+  use_valid_token_scale: false

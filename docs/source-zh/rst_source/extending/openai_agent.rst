@@ -134,11 +134,12 @@
 
 .. dropdown:: 前缀 Token 复用机制与拒绝参数
 
-   为保持与引擎输出完全一致的 token 并命中前缀缓存，Session Server 会复用已存的历史 token（即使客户端丢弃了 ``reasoning_content`` 也可继续）：
+   为保持与引擎输出完全一致的 token 并命中前缀缓存，新请求延续上一轮前缀时，Session Server 会直接复用已存的历史 token：
 
-   - **接续：** 仅渲染新增的 user/tool 消息并拼接到历史 token 后（若 ``clear_thinking: true``，新增 user 消息会触发整段重渲染）。
+   - **接续：** 仅渲染新增的 user/tool 消息并拼接到历史 token 后（若 ``clear_thinking: true``，新增 user 消息会触发整段重渲染）。从未回传过 ``reasoning_content`` 的普通客户端仍可正常复用；一旦客户端在同一会话中回传过推理内容，或开启了 ``session_server.strict_chat_prefix: true``，删减或修改早期推理内容就会断开前缀并完整重渲染，确保压缩后的上下文如实送给模型。
    - **重发：** 重复发送上一轮请求时自动回退上一轮（放弃的轮次留在 payload 中，不参与训练）。
-   - **改写：** 修改历史消息时整段重渲染，计入 ``prefix_rewritten`` 并正常训练。
+   - **改写：** 修改历史消息（包括 ``tool_call_id``、工具 ``name``、JSON 标量类型或图片顺序）时整段重渲染，计入 ``prefix_rewritten``\ （以及 :ref:`监控指标 <session-server-metrics>` 中对应的 ``chat_prefix_*`` 计数），并开启新的训练段。
+   - **保留截断原因：** 在请求体中传入 ``preserve_finish_reason: true``，可在输出撞到长度上限时保留 ``finish_reason: "length"``，避免被截断前解析出的工具调用覆盖。
 
    以下不受支持的 OpenAI 请求参数会返回 HTTP 400：
 
@@ -158,6 +159,8 @@
         - 任何取值（暂不支持）
       * - ``chat_template_kwargs``
         - 与配置值不一致
+      * - ``preserve_finish_reason``
+        - 非布尔值（仅允许 ``true``、``false`` 或省略）
       * - ``image_url``
         - 使用 ``http`` / ``https`` 链接（仅支持 Base64 ``data:`` 链接）
       * - ``messages``

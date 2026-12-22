@@ -308,6 +308,7 @@ def compute_grpo_turn_advantages(
     group_size: int,
     idx_to_traj: list[int],
     advantage_mode: str = "turn",
+    grpo_normalize_std: bool = True,
 ) -> torch.Tensor:
     """Normalize turn rewards within complete question groups."""
     num_sequence = len(idx_to_traj)
@@ -355,10 +356,12 @@ def compute_grpo_turn_advantages(
             dim=-1, keepdim=True
         )  # [num_questions, 1]
 
-        # Step 4: normalize within each question group.
-        normalized_trajectory_rewards = (
-            trajectory_rewards_grouped - per_question_mean
-        ) / (per_question_std + 1e-6)  # [num_questions, group_size]
+        # Step 4: normalize within each question group (Dr.GRPO skips std division).
+        centered = trajectory_rewards_grouped - per_question_mean
+        if grpo_normalize_std:
+            normalized_trajectory_rewards = centered / (per_question_std + 1e-6)
+        else:
+            normalized_trajectory_rewards = centered  # [num_questions, group_size]
 
         # Step 5: flatten back to [num_trajectories].
         normalized_trajectory_rewards = normalized_trajectory_rewards.view(-1)
@@ -384,10 +387,12 @@ def compute_grpo_turn_advantages(
             question_mean = question_turn_rewards.mean()
             question_std = question_turn_rewards.std()
 
-            # Step 4: normalize turn rewards within the question.
-            normalized_question_rewards = (question_turn_rewards - question_mean) / (
-                question_std + 1e-6
-            )
+            # Step 4: normalize turn rewards within the question (Dr.GRPO skips std division).
+            centered = question_turn_rewards - question_mean
+            if grpo_normalize_std:
+                normalized_question_rewards = centered / (question_std + 1e-6)
+            else:
+                normalized_question_rewards = centered
 
             # Step 5: write normalized turn-level advantages back.
             turn_advantages[question_mask] = normalized_question_rewards
@@ -407,6 +412,7 @@ def compute_grpo_dynamic_advantages(
     group_size: int,
     idx_to_traj: list[int],
     advantage_mode: str = "turn",  # "trajectory" or "turn"
+    grpo_normalize_std: bool = True,
     **kwargs,
 ) -> tuple[TokenRows, None]:
     """
@@ -441,7 +447,11 @@ def compute_grpo_dynamic_advantages(
         advantages: TokenRows in the input row order, masked at absolute token positions
     """
     turn_advantages = compute_grpo_turn_advantages(
-        rewards, group_size, idx_to_traj, advantage_mode
+        rewards,
+        group_size,
+        idx_to_traj,
+        advantage_mode,
+        grpo_normalize_std=grpo_normalize_std,
     )
 
     return [

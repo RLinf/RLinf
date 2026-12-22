@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Callable, Optional
 
 import torch
@@ -23,6 +24,7 @@ from rlinf.algorithms.utils import (
     resolve_clip_ratio_c,
 )
 from rlinf.utils.metric_utils import (
+    EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY,
     compute_critic_explained_variance_stats,
 )
 from rlinf.utils.utils import masked_mean, masked_mean_ratio, masked_reduce
@@ -206,6 +208,8 @@ def compute_ppo_actor_loss(
     rollout_logprobs: Optional[torch.Tensor] = None,
     importance_sampling_clip: Optional[float] = None,
     importance_sampling_fix: Optional[bool] = None,
+    importance_sampling_mask_low: Optional[float] = None,
+    importance_sampling_mask_high: Optional[float] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -275,6 +279,8 @@ def compute_ppo_actor_loss(
         "advantages must be float32 to keep numerical stability"
     )
 
+    raw_mask = loss_mask.bool()
+    effective_mask = raw_mask
     importance_sampling_metrics = {}
     if apply_importance_sampling:
         if rollout_logprobs is None:
@@ -294,7 +300,29 @@ def compute_ppo_actor_loss(
                 f"shape, got {tuple(old_logprobs.shape)} and "
                 f"{tuple(rollout_logprobs.shape)}."
             )
-        importance_sampling_mask = loss_mask.bool()
+        for bound_name, bound_value in (
+            ("importance_sampling_mask_low", importance_sampling_mask_low),
+            ("importance_sampling_mask_high", importance_sampling_mask_high),
+        ):
+            if bound_value is not None and (
+                isinstance(bound_value, bool)
+                or not isinstance(bound_value, (int, float))
+                or not math.isfinite(bound_value)
+                or bound_value <= 0
+            ):
+                raise ValueError(
+                    f"{bound_name} must be positive and finite, got {bound_value!r}."
+                )
+        if (
+            importance_sampling_mask_low is not None
+            and importance_sampling_mask_high is not None
+            and importance_sampling_mask_low > importance_sampling_mask_high
+        ):
+            raise ValueError(
+                f"importance_sampling_mask_low ({importance_sampling_mask_low}) "
+                f"must be <= importance_sampling_mask_high ({importance_sampling_mask_high})."
+            )
+        importance_sampling_mask = raw_mask
         if importance_sampling_mask.shape != old_logprobs.shape:
             importance_sampling_mask = torch.broadcast_to(
                 importance_sampling_mask, old_logprobs.shape
@@ -312,6 +340,24 @@ def compute_ppo_actor_loss(
             )
         )
 
+        # Optional IcePop bilateral filtering: drop out-of-band tokens from
+        # the loss numerator while preserving the pre-filter raw_mask denominator.
+        in_band = torch.ones_like(importance_sampling_mask, dtype=torch.bool)
+        if importance_sampling_mask_low is not None:
+            in_band = in_band & (
+                importance_sampling_weight >= float(importance_sampling_mask_low)
+            )
+        if importance_sampling_mask_high is not None:
+            in_band = in_band & (
+                importance_sampling_weight <= float(importance_sampling_mask_high)
+            )
+        effective_is_mask = importance_sampling_mask & in_band
+        if (
+            importance_sampling_mask_low is not None
+            or importance_sampling_mask_high is not None
+        ):
+            effective_mask = effective_is_mask
+
         valid_weight = torch.where(
             importance_sampling_mask, importance_sampling_weight.detach(), 0.0
         )
@@ -325,7 +371,7 @@ def compute_ppo_actor_loss(
         )
         importance_sampling_metrics = {
             "actor/importance_sampling_weight": masked_mean(
-                valid_weight, importance_sampling_mask
+                valid_weight, effective_is_mask
             ),
             "actor/importance_sampling_weight_max": max_weight,
             "actor/importance_sampling_clip_fraction": masked_mean(
@@ -339,15 +385,22 @@ def compute_ppo_actor_loss(
                 valid_log_ratio.abs(), importance_sampling_mask
             ),
         }
+        if (
+            importance_sampling_mask_low is not None
+            or importance_sampling_mask_high is not None
+        ):
+            importance_sampling_metrics["actor/importance_sampling_masked_fraction"] = (
+                masked_mean((~in_band).float(), importance_sampling_mask)
+            )
 
     # For numerical stability.
     raw_log_ratio = logprobs - old_logprobs
-    log_ratio = torch.where(loss_mask, raw_log_ratio, 0.0)
+    log_ratio = torch.where(effective_mask, raw_log_ratio, 0.0)
     if clip_log_ratio_min is not None:
         log_ratio = torch.clamp(log_ratio, min=clip_log_ratio_min)
     if clip_log_ratio_max is not None:
         log_ratio = torch.clamp(log_ratio, max=clip_log_ratio_max)
-    ratio = torch.where(loss_mask, torch.exp(log_ratio), 0)
+    ratio = torch.where(effective_mask, torch.exp(log_ratio), 0)
 
     clipped_ratio = torch.clamp(ratio, 1.0 - clip_ratio_low, 1.0 + clip_ratio_high)
     policy_loss1 = -advantages * ratio
@@ -363,6 +416,9 @@ def compute_ppo_actor_loss(
     else:
         dual_clip_mask = torch.zeros_like(clip_mask)
 
+    if effective_mask is not raw_mask:
+        policy_loss = torch.where(effective_mask, policy_loss, 0.0)
+
     metric_policy_loss_abs = _aggregate_loss(
         policy_loss.abs(), loss_mask, loss_agg_func, loss_mask_ratio
     )
@@ -371,7 +427,7 @@ def compute_ppo_actor_loss(
     )
 
     clip_mask = policy_loss1.detach() < policy_loss2.detach()
-    dual_clip_mask = (dual_clip_mask * loss_mask).bool()
+    dual_clip_mask = (dual_clip_mask * effective_mask).bool()
 
     dual_cliped_ratio = torch.where(dual_clip_mask, ratio, 0)
 
@@ -384,9 +440,9 @@ def compute_ppo_actor_loss(
     # by the un-broadcast mask count would inflate the per-element metrics by
     # action_dim (issue #1471). `masked_mean` divides by the mask's own sum, so
     # expanding the mask makes numerator and denominator span the same elements.
-    loss_mask_for_metrics = loss_mask
-    if len(ratio.shape) > 2 and loss_mask.shape[-1] == 1 and ratio.shape[-1] > 1:
-        loss_mask_for_metrics = loss_mask.expand_as(ratio)
+    loss_mask_for_metrics = effective_mask
+    if len(ratio.shape) > 2 and effective_mask.shape[-1] == 1 and ratio.shape[-1] > 1:
+        loss_mask_for_metrics = effective_mask.expand_as(ratio)
 
     clip_fraction = masked_mean(clip_mask.float(), loss_mask_for_metrics)
     approx_kl = -masked_mean(log_ratio.detach(), loss_mask_for_metrics)
@@ -462,6 +518,10 @@ def compute_ppo_actor_loss(
                 }
             )
     metrics_data.update(importance_sampling_metrics)
+    if effective_mask is not raw_mask:
+        metrics_data[EFFECTIVE_TOKEN_METRIC_WEIGHT_KEY] = (
+            loss_mask_for_metrics.sum().to(dtype=torch.float32)
+        )
     return policy_loss, metrics_data
 
 

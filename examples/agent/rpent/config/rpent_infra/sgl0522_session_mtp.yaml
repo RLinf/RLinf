@@ -1,0 +1,71 @@
+# @package _global_
+# SGLang 0.5.22 + native SessionServer + inference-only NEXTN MTP.
+rollout:
+  rollout_backend: sglang
+  return_logprobs: true
+  pause_mode: retract
+  sglang:
+    backend_type: server
+    tool_call_parser: qwen3_coder
+    context_length: 65536
+    speculative_algorithm: NEXTN
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4
+    speculative_attention_mode: decode
+    mamba_scheduler_strategy: extra_buffer
+    mamba_radix_cache_strategy: extra_buffer
+    mamba_full_memory_ratio: 1.3
+    decode_log_interval: 200
+    env:
+      SGLANG_ENABLE_SPEC_V2: "1"
+      SGLANG_MM_PRECOMPUTE_HASH: "1"
+      SGLANG_MM_BUFFER_SIZE_MB: "0"
+  router:
+    type: sglang
+    policy: manual
+    assignment_mode: min_load
+    disable_retries: true
+    disable_health_check: true
+    request_timeout_secs: 3600
+    max_idle_secs: 600
+    max_concurrent_requests: -1
+    log_level: warn
+
+session_server:
+  enable: true
+  group_name: SessionServer
+  host: 0.0.0.0
+  port: 8030
+  num_servers: 16
+  payload_shards: 4
+  strict_chat_prefix: true
+  minimum_output_tokens: 8192
+  max_scored_tokens: 32768
+  early_close_trajectories: true
+  merge_continuous_turns: true
+  verify_assembly: false
+  max_pending_payload_bytes: 4294967296
+  payload_put_timeout_s: 600.0
+  generate_timeout_s: 3600.0
+  keep_alive_s: 15
+
+actor:
+  enable_dp_load_balance: true
+  model:
+    load_mtp: false
+    lm_head_chunk_size: 4096
+    mcore_customization_config:
+      attention_backend: fused
+    persist_layer_norm: true
+    bias_activation_fusion: true
+    bias_dropout_fusion: true
+    masked_softmax_fusion: true
+    apply_rope_fusion: false
+    gradient_accumulation_fusion: true
+  optim:
+    overlap_grad_reduce: true
+    overlap_param_gather: true
+    optimizer_enable_pin: true
+  megatron:
+    ddp_pad_buckets_for_high_nccl_busbw: true

@@ -290,6 +290,14 @@ class SGLangWorker(Worker):
         server_args_fields = _get_server_args_fields(ServerArgs)
         use_cudagraph = not self._cfg_rollout.enforce_eager
 
+        raw_spec_alg = self._cfg_rollout.sglang.get("speculative_algorithm")
+        spec_alg = (
+            raw_spec_alg.strip().upper() if isinstance(raw_spec_alg, str) else None
+        )
+        has_draft_weights = spec_alg not in (None, "", "NONE", "NGRAM")
+        independent_draft = has_draft_weights and not self._cfg_rollout.get(
+            "sync_mtp", False
+        )
         load_format = "dummy"  # dummy means randomize init weight
         if self.weight_reload == "sync":
             validate_weight_first_sync = self._cfg_rollout.get(
@@ -299,10 +307,6 @@ class SGLangWorker(Worker):
                 # validate_weight_first_sync compare hf weights with megatron weights,
                 # and if resume_dir is enabled, hf weights can't equal to megatron's.
                 validate_weight_first_sync = False
-            independent_draft = (
-                self._cfg_rollout.sglang.get("speculative_algorithm") is not None
-                and not self._cfg_rollout.sync_mtp
-            )
             # SGLang shares load_format between target and draft runners.
             if (
                 self._cfg_rollout.validate_weight
@@ -333,8 +337,48 @@ class SGLangWorker(Worker):
                 "max_mamba_cache_size",
                 "mm_preprocess_cache_size_mb",
                 "trust_mm_content_hashes",
+                "enable_weights_cpu_backup",
+                "enable_draft_weights_cpu_backup",
             ) or name.startswith(("speculative_", "mamba_")):
                 version_dependent_args[name] = value
+        weights_cpu_backup = (
+            bool(version_dependent_args.get("enable_weights_cpu_backup", False))
+            and "enable_weights_cpu_backup" in server_args_fields
+        )
+        will_offload = self._placement.is_collocated or self._placement.is_auto
+        if (
+            will_offload
+            and self.weight_reload in ("sync", "cpu")
+            and independent_draft
+            and use_cudagraph
+            and not weights_cpu_backup
+        ):
+            draft_cpu_backup = version_dependent_args.get(
+                "enable_draft_weights_cpu_backup"
+            )
+            if draft_cpu_backup is False:
+                raise ValueError(
+                    "Speculative decoding with enable_memory_saver=True and "
+                    "rollout.sync_mtp=False cannot disable "
+                    "enable_draft_weights_cpu_backup unless "
+                    "enable_weights_cpu_backup=True; release/resume would "
+                    "lose unsynced draft weights."
+                )
+            if "enable_draft_weights_cpu_backup" not in server_args_fields:
+                raise ValueError(
+                    "Speculative decoding with enable_memory_saver=True and "
+                    "rollout.sync_mtp=False requires "
+                    "enable_draft_weights_cpu_backup support in SGLang so "
+                    "draft weights survive release/resume."
+                )
+            if not draft_cpu_backup:
+                version_dependent_args["enable_draft_weights_cpu_backup"] = True
+                self.log_on_first_rank(
+                    "Speculative decoding with enable_memory_saver=True and "
+                    "rollout.sync_mtp=False: enabling "
+                    "enable_draft_weights_cpu_backup=True to preserve "
+                    "unsynced draft weights across release/resume."
+                )
         session_cfg = self._cfg.get("session_server", None)
         cache_mb = self._cfg_rollout.sglang.get("mm_preprocess_cache_size_mb", None)
         if (
@@ -671,7 +715,9 @@ class SGLangWorker(Worker):
                 if self.weight_reload == "sync":
                     if self._cfg_rollout.validate_weight:
                         await self._validate_weight_at_first()
-                    if self._placement.is_collocated:
+                    if self._placement.is_collocated and not (
+                        self._session_server_enabled and self._backend_type == "server"
+                    ):
                         await self.offload_engine()
                     if self._use_auto_scheduler:
                         asyncio.create_task(self._scheduler.main_loop())

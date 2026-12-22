@@ -2383,21 +2383,40 @@ class TestSearchr1AsyncAdmissionCfg:
         ):
             return cfg_mod.validate_async_agent_cfg(cfg)
 
-    def test_collocated_placement_is_rejected(self):
-        """Async training requires the actor and rollout on separate GPUs."""
+    def test_collocated_placement_is_accepted(self):
+        """Async training accepts both disaggregated and collocated placement."""
         import rlinf.config as cfg_mod
 
         placement = MagicMock()
         placement.is_collocated = True
         placement.is_disaggregated = False
         placement.placement_mode = PlacementMode.COLLOCATED
+        placement.actor_dp_size = 4
+        placement.rollout_num_model_instances = 2
         with (
             mock.patch.object(cfg_mod, "Cluster"),
             mock.patch.object(
                 cfg_mod, "ModelParallelComponentPlacement", return_value=placement
             ),
         ):
-            with pytest.raises(ValueError, match="disaggregated placement.*COLLOCATED"):
+            validated = cfg_mod.validate_async_agent_cfg(self._make_cfg())
+            assert validated.rollout_buffer.max_inflight_groups >= 1
+
+    def test_hybrid_placement_is_rejected(self):
+        """Partially overlapping hybrid placement is rejected for async training."""
+        import rlinf.config as cfg_mod
+
+        placement = MagicMock()
+        placement.is_collocated = False
+        placement.is_disaggregated = False
+        placement.placement_mode = PlacementMode.HYBRID
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
+        ):
+            with pytest.raises(ValueError, match="disaggregated or collocated.*HYBRID"):
                 cfg_mod.validate_async_agent_cfg(self._make_cfg())
 
     def test_non_searchr1_async_task_fills_rollout_buffer_defaults(self):
