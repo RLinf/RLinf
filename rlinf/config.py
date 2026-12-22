@@ -2213,6 +2213,13 @@ def validate_embodied_cfg(cfg):
         validate_openwam_eval_cfg(cfg)
 
     _validate_rollout_precision_cfg(cfg, model_type, only_eval)
+    if not only_eval and (
+        algorithm_cfg.get("kl_clip_target") is not None
+        or algorithm_cfg.get("kl_stop") is not None
+    ):
+        from rlinf.models import validate_model_kl_cfg
+
+        validate_model_kl_cfg(cfg, model_type, only_eval=only_eval)
     validate_env_policy_fields(cfg, model_cfg)
     validate_model_envs(cfg, model_cfg)
     for index, adapter in enumerate(model_cfg.get("merged_loras", None) or []):
@@ -2315,97 +2322,6 @@ def validate_embodied_cfg(cfg):
                 "Expected actor.fsdp_config.mixed_precision.cast_forward_inputs="
                 "false for LingBot-VLA V2, which keeps its SDE samples in fp32."
             )
-
-    if not only_eval:
-        raw_kl_stop = algorithm_cfg.get("kl_stop")
-        if raw_kl_stop is not None and not isinstance(raw_kl_stop, Mapping):
-            raise ValueError(
-                f"Expected mapping for algorithm.kl_stop, got {raw_kl_stop!r}."
-            )
-        kl_stop = raw_kl_stop or {}
-        unknown_keys = sorted(
-            set(kl_stop.keys()) - {"enabled", "target_kl", "cache_prefix"}
-        )
-        if unknown_keys:
-            raise ValueError(
-                "Unexpected keys in algorithm.kl_stop: "
-                f"{unknown_keys}; expected only "
-                "['cache_prefix', 'enabled', 'target_kl']."
-            )
-        kl_stop_enabled = kl_stop.get("enabled", False)
-        if not isinstance(kl_stop_enabled, bool):
-            raise ValueError(
-                f"Expected boolean algorithm.kl_stop.enabled, got {kl_stop_enabled!r}."
-            )
-        if kl_stop_enabled:
-            cache_prefix = kl_stop.get("cache_prefix", False)
-            if not isinstance(cache_prefix, bool):
-                raise ValueError(
-                    "Expected boolean algorithm.kl_stop.cache_prefix, "
-                    f"got {cache_prefix!r}."
-                )
-            target_kl = kl_stop.get("target_kl")
-            if type(target_kl) not in (int, float) or not 0 < target_kl < float("inf"):
-                raise ValueError(
-                    "Expected a finite positive algorithm.kl_stop.target_kl, "
-                    f"got {target_kl!r}."
-                )
-            raw_algorithm_envs = algorithm_cfg.get("envs")
-            if raw_algorithm_envs is not None and not isinstance(
-                raw_algorithm_envs, Mapping
-            ):
-                raise ValueError(
-                    f"Expected mapping for algorithm.envs, got {raw_algorithm_envs!r}."
-                )
-            env_algo_cfgs = [algorithm_cfg]
-            for env_name, env_overrides in (raw_algorithm_envs or {}).items():
-                if not isinstance(env_overrides, Mapping):
-                    raise ValueError(
-                        f"Expected mapping for algorithm.envs.{env_name}, "
-                        f"got {env_overrides!r}."
-                    )
-                env_algo_cfgs.append(env_overrides)
-            openpi_cfg = model_cfg.get("openpi")
-            has_openpi_cfg = isinstance(openpi_cfg, Mapping)
-            noise_level = openpi_cfg.get("noise_level", 0) if has_openpi_cfg else None
-            update_epoch = algorithm_cfg.get("update_epoch", 1)
-            task = openpi_cfg.get("task") if has_openpi_cfg else None
-            algo_modes_valid = all(
-                env_cfg.get("loss_type", algorithm_cfg.get("loss_type"))
-                in ("actor", "actor_critic")
-                and env_cfg.get("logprob_type", algorithm_cfg.get("logprob_type"))
-                == "chunk_level"
-                and env_cfg.get("reward_type", algorithm_cfg.get("reward_type"))
-                == "chunk_level"
-                for env_cfg in env_algo_cfgs
-            )
-            if not (
-                model_type == SupportedModel.OPENPI
-                and has_openpi_cfg
-                and isinstance(task, str)
-                and task.lower() == "rl"
-                and not openpi_cfg.get("is_nft", False)
-                and openpi_cfg.get("noise_method") == "flow_sde"
-                and type(noise_level) in (int, float)
-                and 0 < noise_level < float("inf")
-                and not openpi_cfg.get("joint_logprob", False)
-                and algo_modes_valid
-                and type(update_epoch) is int
-                and update_epoch >= 1
-                and not cfg.runner.get("use_training_pipeline", False)
-                and cfg.actor.training_backend == "fsdp"
-            ):
-                raise ValueError(
-                    "algorithm.kl_stop requires synchronous FSDP OpenPI "
-                    "PPO or GRPO (is_nft=False) with chunk-level rewards and "
-                    "logprobs, at least one update epoch, and single-step "
-                    "flow_sde with positive noise."
-                )
-            if cache_prefix and not openpi_cfg.get("train_expert_only", False):
-                raise ValueError(
-                    "algorithm.kl_stop.cache_prefix requires "
-                    "actor.model.openpi.train_expert_only=True."
-                )
 
     if not only_eval and cfg.get("algorithm", None) is not None:
         from rlinf.data.schema.embodied_types import resolve_bootstrap_type
@@ -4460,6 +4376,20 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
             512 * 1024 * 1024,
             path="session_server",
         )
+        merge_turns = session_cfg.get("merge_continuous_turns", "auto")
+        if merge_turns != "auto" and type(merge_turns) is not bool:
+            raise ValueError(
+                "session_server.merge_continuous_turns must be 'auto' or a bool, "
+                f"found {merge_turns!r}."
+            )
+        session_cfg.merge_continuous_turns = merge_turns
+        suppress_visual = session_cfg.get("suppress_visual_special_tokens", False)
+        if type(suppress_visual) is not bool:
+            raise ValueError(
+                "session_server.suppress_visual_special_tokens must be a bool, "
+                f"found {suppress_visual!r}."
+            )
+        session_cfg.suppress_visual_special_tokens = suppress_visual
         session_cfg.generate_timeout_s = _coerce_cfg_float(
             session_cfg, "generate_timeout_s", 600.0, path="session_server"
         )
@@ -4524,6 +4454,16 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
                 session_cfg,
                 "max_media_store_bytes",
                 8 * 1024**3,
+                path="session_server",
+            )
+        default_image_cache_bytes = 2 * 1024**3
+        if "max_image_cache_bytes" not in session_cfg:
+            session_cfg.max_image_cache_bytes = default_image_cache_bytes
+        elif session_cfg.max_image_cache_bytes is not None:
+            session_cfg.max_image_cache_bytes = _coerce_cfg_int(
+                session_cfg,
+                "max_image_cache_bytes",
+                default_image_cache_bytes,
                 path="session_server",
             )
         # Checked before the conversion: dict() of anything else raises a
@@ -4618,6 +4558,23 @@ def validate_session_server_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "session_server.max_media_store_bytes must be a positive int "
             f"or None, found {cfg.session_server.max_media_store_bytes!r}."
+        )
+    if (
+        cfg.session_server.max_image_cache_bytes is not None
+        and cfg.session_server.max_image_cache_bytes < 0
+    ):
+        raise ValueError(
+            "session_server.max_image_cache_bytes must be a non-negative int "
+            f"or None, found {cfg.session_server.max_image_cache_bytes!r}."
+        )
+    if (
+        cfg.session_server.verify_assembly
+        and cfg.session_server.suppress_visual_special_tokens
+    ):
+        raise ValueError(
+            "session_server.verify_assembly=True cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True: visual token "
+            "suppression injects logit_bias into forwarded sampling_params."
         )
     if (
         cfg.session_server.max_concurrent_requests is not None
@@ -4841,6 +4798,16 @@ def validate_score_centering_cfg(cfg: DictConfig) -> DictConfig:
         raise ValueError(
             "algorithm.score_centering=True requires "
             f"session_server.topk_log_probs > 0, found {topk_log_probs!r}."
+        )
+    if bool(
+        OmegaConf.select(
+            cfg, "session_server.suppress_visual_special_tokens", default=False
+        )
+    ):
+        raise ValueError(
+            "algorithm.score_centering=True requires full-support sampling "
+            "and cannot be combined with "
+            "session_server.suppress_visual_special_tokens=True."
         )
     return cfg
 
@@ -5173,6 +5140,23 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         distributed_log_dir=cfg.runner.per_worker_log_path,
     )
 
+    only_eval = cfg.runner.get("only_eval", False) or cfg.runner.task_type in {
+        "embodied_eval",
+        "reasoning_eval",
+    }
+    algorithm_cfg = cfg.get("algorithm", None) or {}
+    if not only_eval and cfg.runner.task_type != "embodied":
+        if algorithm_cfg.get("kl_clip_target") is not None:
+            raise ValueError(
+                "algorithm.kl_clip_target is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
+        raw_kl_stop = algorithm_cfg.get("kl_stop")
+        if isinstance(raw_kl_stop, Mapping) and raw_kl_stop.get("enabled", False):
+            raise ValueError(
+                "algorithm.kl_stop is only supported for runner.task_type='embodied', "
+                f"got {cfg.runner.task_type!r}."
+            )
     _validate_lm_head_chunk_size(cfg)
     if cfg.runner.task_type not in ("embodied", "embodied_eval", "offline"):
         if _parse_rollout_match_actor_precision(cfg):
@@ -5202,7 +5186,6 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
         )
         _resolve_megatron_model_type(cfg.actor.model, actor_hf_config)
         _validate_megatron_mtp_cfg(cfg.actor)
-
     if cfg.runner.task_type == "embodied":
         cfg = validate_embodied_cfg(cfg)
     elif cfg.runner.task_type == "embodied_eval":

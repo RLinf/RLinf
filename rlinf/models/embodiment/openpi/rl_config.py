@@ -40,6 +40,7 @@ class Pi0RLConfig:
     train_expert_only: bool = False
     is_nft: bool = False
     rl_mode: str = "default"
+    collect_kl_stats: bool = False
     config_name: str = ""
 
     def __post_init__(self) -> None:
@@ -92,6 +93,7 @@ class Pi0RLConfig:
             train_expert_only=bool(model_cfg.get("train_expert_only", False)),
             is_nft=bool(model_cfg.get("is_nft", False)),
             rl_mode=str(model_cfg.get("rl_mode", "default")),
+            collect_kl_stats=bool(model_cfg.get("_collect_kl_stats", False)),
             config_name=str(model_cfg.get("config_name", "")),
         )
 

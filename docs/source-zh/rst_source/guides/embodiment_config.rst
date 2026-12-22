@@ -123,6 +123,8 @@ algorithm
      - 重要性比值的 PPO 上/下裁剪界（非对称裁剪）。
    * - ``algorithm.clip_ratio_c``
      - PPO 的 dual-clip 边界常数（``null`` 或省略表示禁用；设为大于 ``1.0`` 的有限数值，如 ``3.0``，即可启用）。
+   * - ``algorithm.kl_clip_target``
+     - 同步 FSDP OpenPI PPO/GRPO 中按动作块条件 KL 收紧概率比 clip 范围的目标值（``null`` 或省略表示禁用；命令行需加 ``+``，如 ``+algorithm.kl_clip_target=0.05``）。详见 :ref:`按 KL 收紧概率比的 clip 范围 <kl-adaptive-clip-bounds>`。
    * - ``algorithm.value_clip``
      - 价值函数裁剪阈值（PPO 价值损失）。
    * - ``algorithm.huber_delta``

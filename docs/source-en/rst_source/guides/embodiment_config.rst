@@ -135,6 +135,11 @@ algorithm
    * - ``algorithm.clip_ratio_c``
      - Dual-clip constant for the pessimistic PPO bound (``null`` or omitted disables
        dual-clip; set a finite number ``> 1.0``, e.g. ``3.0``, to enable it).
+   * - ``algorithm.kl_clip_target``
+     - Target per-chunk conditional KL for tightening PPO/GRPO ratio clip bounds in
+       synchronous FSDP OpenPI training (``null`` or omitted disables; pass
+       ``+algorithm.kl_clip_target=0.05`` on the CLI). See
+       :ref:`KL-Adaptive Clip Bounds <kl-adaptive-clip-bounds>`.
    * - ``algorithm.value_clip``
      - Value-function clipping threshold (PPO value loss).
    * - ``algorithm.huber_delta``

@@ -12,7 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .accelerators import Accelerator, AcceleratorType, AcceleratorUtil, ProfileConfig
+from .accelerators import (
+    Accelerator,
+    AcceleratorType,
+    AcceleratorUtil,
+    DeviceIpcRuntime,
+    ProfileConfig,
+)
 from .hardware import (
     Hardware,
     HardwareConfig,
@@ -25,6 +31,7 @@ __all__ = [
     "AcceleratorUtil",
     "Accelerator",
     "AcceleratorType",
+    "DeviceIpcRuntime",
     "ProfileConfig",
     "Hardware",
     "HardwareConfig",

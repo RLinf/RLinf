@@ -3214,3 +3214,162 @@ class _IsolatedHttpDeviceWorker(Worker):
             self._srv_thread.join(timeout=5)
             self._srv_loop.close()
             self._srv = None
+
+
+def test_find_free_port_avoids_ephemeral_range_and_respects_max_port():
+    """Cluster.find_free_port samples outside ip_local_port_range and ignores global random.seed."""
+    import random
+
+    eph_lo, eph_hi = Cluster._get_ephemeral_port_range()
+    ports: list[int] = []
+    for _ in range(30):
+        random.seed(0)
+        port = Cluster.find_free_port()
+        assert Cluster.PORT_MIN <= port <= Cluster.PORT_MAX
+        assert not (eph_lo <= port <= eph_hi), (
+            f"Expected port outside ephemeral range [{eph_lo}, {eph_hi}], got {port}"
+        )
+        assert port not in Cluster.RESERVED_PORTS
+        ports.append(port)
+    # SystemRandom must not collapse to one deterministic port under random.seed(0).
+    assert len(set(ports)) > 1
+
+    bounded = Cluster.find_free_port(max_port_num=25000)
+    assert Cluster.PORT_MIN <= bounded <= 25000
+
+    with pytest.raises(ValueError, match="max_port_num"):
+        Cluster.find_free_port(max_port_num=512)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux abstract AF_UNIX port lock")
+def test_port_lock_abstract_unix_socket_cross_process_and_exit_release():
+    """PortLock enforces netns-wide mutual exclusion without blocking TCP bind and frees on SIGKILL."""
+    import socket
+    import subprocess
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from rlinf.scheduler.worker.lock import PortLock
+
+    worker = object.__new__(Worker)
+    lock = PortLock(worker)
+    try:
+        port = Cluster.find_free_port()
+        assert lock.acquire(port) is True
+        # Re-acquiring the same port in the same process fails atomically.
+        assert lock.acquire(port) is False
+
+        # Holding the AF_UNIX abstract lock must NOT prevent TCP / TCPStore from binding port.
+        store = dist.TCPStore(
+            "127.0.0.1",
+            port,
+            1,
+            is_master=True,
+            timeout=timedelta(seconds=5),
+            wait_for_workers=False,
+        )
+        assert store.port == port
+        del store
+
+        # A second independent process in the same netns is rejected while lock is held.
+        probe_code = (
+            "from rlinf.scheduler.worker.lock import PortLock; "
+            "from rlinf.scheduler.worker.worker import Worker; "
+            f"lk = PortLock(object.__new__(Worker)); "
+            f"ok = lk.acquire({port}); "
+            "lk.close(); "
+            "print('ACQUIRED' if ok else 'BUSY')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert proc.stdout.strip() == "BUSY"
+
+        # Explicit release frees the abstract lock immediately.
+        lock.release(port)
+        proc2 = subprocess.run(
+            [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        assert proc2.stdout.strip() == "ACQUIRED"
+
+        # If an unrelated AF_INET socket already owns a port, acquire() returns False
+        # without leaking its abstract AF_UNIX socket.
+        busy_port = Cluster.find_free_port()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("", busy_port))
+            holder.listen(1)
+            assert lock.acquire(busy_port) is False
+        assert lock.acquire(busy_port) is True
+        lock.release(busy_port)
+
+        # Killing a child holder with SIGKILL immediately releases the kernel lock.
+        kill_port = Cluster.find_free_port()
+        holder_code = (
+            "import time; "
+            "from rlinf.scheduler.worker.lock import PortLock; "
+            "from rlinf.scheduler.worker.worker import Worker; "
+            f"lk = PortLock(object.__new__(Worker)); "
+            f"assert lk.acquire({kill_port}); "
+            "print('READY', flush=True); "
+            "time.sleep(60)"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", holder_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert child.stdout is not None
+            assert child.stdout.readline().strip() == "READY"
+            assert lock.acquire(kill_port) is False
+            child.kill()
+            child.wait(timeout=10)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+        assert lock.acquire(kill_port) is True
+        lock.release(kill_port)
+
+        # Forked children must drop inherited abstract lock fds so closing the
+        # parent's PortLock frees the port even while the child is still alive.
+        fork_port = Cluster.find_free_port()
+        assert lock.acquire(fork_port) is True
+        r_fd, w_fd = os.pipe()
+        ready_r, ready_w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(w_fd)
+            os.close(ready_r)
+            os.write(ready_w, b"1")
+            os.close(ready_w)
+            os.read(r_fd, 1)
+            os.close(r_fd)
+            os._exit(0)
+        os.close(r_fd)
+        os.close(ready_w)
+        try:
+            assert os.read(ready_r, 1) == b"1"
+            os.close(ready_r)
+            lock.release(fork_port)
+            lock2 = PortLock(worker)
+            try:
+                assert lock2.acquire(fork_port) is True
+            finally:
+                lock2.close()
+        finally:
+            os.write(w_fd, b"x")
+            os.close(w_fd)
+            os.waitpid(pid, 0)
+    finally:
+        lock.close()
