@@ -150,6 +150,12 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
             "role": role,
         }
 
+    def stop(self):
+        """Stop the agent loop and close any external LLM judge HTTP client."""
+        super().stop()
+        if self.sgl_client is not None:
+            self.sgl_client.close()
+
     async def _call_judge_api(self, messages: list[dict]) -> Optional[str]:
         """Query the external SGLang judge endpoint with fixed-interval retries."""
         assert self.sgl_client is not None

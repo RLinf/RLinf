@@ -38,7 +38,14 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Generator,
+    Mapping,
+)
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from typing import (
@@ -117,6 +124,72 @@ def _set_header_ci(
     for key in existing:
         del headers[key]
     headers[name] = value
+
+
+def _extract_error_text(raw: bytes, content_type: str, fallback: str = "") -> str:
+    """Decode an HTTP error body without failing on binary MessagePack payloads."""
+    if not raw:
+        return fallback
+    ct = content_type.split(";", 1)[0].strip().lower()
+    if _is_msgpack_content_type(ct):
+        try:
+            parsed = msgpack.unpackb(raw, raw=False, strict_map_key=False)
+            if isinstance(parsed, dict) and "error" in parsed:
+                return str(parsed["error"])
+            return str(parsed)
+        except Exception:
+            return raw.decode("utf-8", errors="replace")
+    text = raw.decode("utf-8", errors="replace")
+    if ct == "application/json" or ct.endswith("+json"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and "error" in parsed:
+                return str(parsed["error"])
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return text
+
+
+def _remaining_or_timeout(deadline: float | None, timeout_msg: str) -> float | None:
+    """Return positive remaining seconds before ``deadline`` or raise ``TimeoutError``."""
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(timeout_msg)
+    return remaining
+
+
+@contextlib.asynccontextmanager
+async def _acquire_lock(
+    lock: asyncio.Lock,
+    deadline: float | None,
+    timeout_msg: str,
+) -> AsyncIterator[None]:
+    """Acquire an ``asyncio.Lock`` within ``deadline`` without leaking ownership."""
+    if deadline is None:
+        await lock.acquire()
+    else:
+        remaining = _remaining_or_timeout(deadline, timeout_msg)
+        acquire_task = asyncio.ensure_future(lock.acquire())
+        try:
+            await asyncio.wait_for(asyncio.shield(acquire_task), timeout=remaining)
+        except BaseException as exc:
+            if acquire_task.done() and not acquire_task.cancelled():
+                if acquire_task.exception() is None and acquire_task.result():
+                    lock.release()
+            else:
+                acquire_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    if await acquire_task:
+                        lock.release()
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+                raise TimeoutError(timeout_msg) from exc
+            raise
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 _AdaptedRouteHandler = Callable[[Any, dict[str, str]], Awaitable[Any]]
@@ -869,15 +942,9 @@ class HTTPServer:
                 else b""
             )
             if result.status >= 400:
-                text = raw.decode("utf-8", errors="replace") if raw else result.reason
-                err_msg = text
-                if raw and (result.content_type or "").lower() == "application/json":
-                    try:
-                        parsed = json.loads(text)
-                        if isinstance(parsed, dict) and "error" in parsed:
-                            err_msg = str(parsed["error"])
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                err_msg = _extract_error_text(
+                    raw, result.content_type or "", result.reason or ""
+                )
                 return {"__err__": err_msg, "__status__": int(result.status)}
             ct = (result.content_type or "").lower()
             if _is_msgpack_content_type(ct):
@@ -2313,13 +2380,30 @@ class SyncHTTPClient:
 class _ClientHandles:
     """Mutable transport handles owned by an HTTPClient without back-references."""
 
-    __slots__ = ("session", "conn", "ws_stream", "conn_detach_reader")
+    __slots__ = (
+        "client_id",
+        "trace_lock",
+        "close_trace_emitted",
+        "session",
+        "conn",
+        "ws_stream",
+        "conn_detach_reader",
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, client_id: str) -> None:
+        self.client_id = client_id
+        self.trace_lock = threading.Lock()
+        self.close_trace_emitted = False
         self.session: aiohttp.ClientSession | None = None
         self.conn: Connection | None = None
         self.ws_stream: WebSocketStream | None = None
         self.conn_detach_reader: Callable[[], None] | None = None
+
+    def emit_close_trace(self) -> None:
+        with self.trace_lock:
+            if not self.close_trace_emitted:
+                emit_scheduler_trace("http_client_close", client_id=self.client_id)
+                self.close_trace_emitted = True
 
 
 class HTTPClient:
@@ -2418,7 +2502,8 @@ class HTTPClient:
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
         self._headers = dict(headers) if headers else {}
 
-        self._handles = _ClientHandles()
+        self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        self._handles = _ClientHandles(self._client_id)
         self._conn_id: str | None = None
         self._conn_lock: asyncio.Lock | None = None
         self._conn_req_counter = itertools.count(1)
@@ -2431,11 +2516,8 @@ class HTTPClient:
         self._negotiate_lock: asyncio.Lock | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
-        self._close_trace_emitted = False
         self._close_task: asyncio.Task[None] | None = None
-        self._trace_lock = threading.Lock()
         self._abort_event = threading.Event()
-        self._client_id = f"http-cli-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         emit_scheduler_trace("http_client_open", client_id=self._client_id)
 
         self._sync_loop: asyncio.AbstractEventLoop | None = None
@@ -2462,6 +2544,10 @@ class HTTPClient:
     def closed(self) -> bool:
         """Return whether this client has been closed."""
         return self._closed
+
+    @property
+    def _close_trace_emitted(self) -> bool:
+        return self._handles.close_trace_emitted
 
     @property
     def _session(self) -> aiohttp.ClientSession | None:
@@ -2650,10 +2736,13 @@ class HTTPClient:
             self._build_client_peer_spec, local_device=effective_device
         )
         url = f"{self._base_url}{HTTPServer.HANDSHAKE_PATH}"
+        post_timeout = _remaining_or_timeout(
+            deadline, f"HTTP POST {url} timed out during connection handshake"
+        )
         async with session.post(
             url,
             json={"client_peer": client_peer.to_wire_dict()},
-            timeout=self._build_timeout(max(0.001, deadline - time.monotonic())),
+            timeout=self._build_timeout(post_timeout),
         ) as resp:
             if resp.status != 200:
                 text = await resp.text()
@@ -2667,7 +2756,10 @@ class HTTPClient:
         spec = ConnectionSpec.from_wire_dict(data["spec"])
         parsed = urlsplit(self._base_url)
         connect_host = parsed.hostname or spec.master_addr
-        remaining = max(0.001, deadline - time.monotonic())
+        remaining = _remaining_or_timeout(
+            deadline, f"Connection handshake to {self._base_url} timed out"
+        )
+        assert remaining is not None
         effective_timeout = self._effective_timeout_s()
         timeout = timedelta(seconds=min(remaining, 15.0))
         hs_cancel = threading.Event()
@@ -2850,34 +2942,38 @@ class HTTPClient:
         negotiate_lock, conn_lock, ws_lock = self._ensure_locks()
         budget_s = timeout_s if timeout_s is not None else self._effective_timeout_s()
         deadline = time.monotonic() + budget_s
+        timeout_msg = f"Timed out negotiating transport with {self._base_url}"
 
         def _remaining() -> float:
             return deadline - time.monotonic()
 
         if self._negotiated_transport is not None:
             if self._negotiated_transport == "connection" and self._conn is None:
-                async with conn_lock:
+                async with _acquire_lock(conn_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._conn is None:
-                        await self._open_connection(timeout_s=max(0.001, _remaining()))
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_connection(timeout_s=rem)
             elif self._negotiated_transport == "ws-stream" and self._ws_stream is None:
-                async with ws_lock:
+                async with _acquire_lock(ws_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._ws_stream is None:
-                        await self._open_ws_stream(timeout_s=max(0.001, _remaining()))
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_ws_stream(timeout_s=rem)
             elif (
                 self._negotiated_transport == "http-json" and self._json_tagged is None
             ):
-                async with negotiate_lock:
+                async with _acquire_lock(negotiate_lock, deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
                     if self._json_tagged is None:
                         session = await self._ensure_session()
                         try:
+                            rem = _remaining_or_timeout(deadline, timeout_msg)
                             info = await self._probe_rlinf_transport_info(
-                                session, timeout_s=max(0.001, _remaining())
+                                session, timeout_s=rem
                             )
                         except (
                             aiohttp.ClientError,
@@ -2902,15 +2998,16 @@ class HTTPClient:
         # 3) Single-request binary HTTP frames (http-frame).
         # 4) Plain JSON (http-json) only if the server replied over HTTP
         #    without RLinf metadata; transient network errors stay retryable.
-        async with negotiate_lock:
+        async with _acquire_lock(negotiate_lock, deadline, timeout_msg):
             if self._closed:
                 raise RuntimeError("HTTPClient has been closed.")
             if self._negotiated_transport is not None:
                 return self._negotiated_transport
             if HTTPServer._has_torch():
                 try:
-                    async with conn_lock:
-                        await self._open_connection(timeout_s=max(0.001, _remaining()))
+                    async with _acquire_lock(conn_lock, deadline, timeout_msg):
+                        rem = _remaining_or_timeout(deadline, timeout_msg)
+                        await self._open_connection(timeout_s=rem)
                     self._negotiated_transport = "connection"
                     return "connection"
                 except Exception as exc:
@@ -2921,8 +3018,9 @@ class HTTPClient:
                             f"Failed to reach {self._base_url} during transport negotiation: {exc}"
                         ) from exc
             try:
-                async with ws_lock:
-                    await self._open_ws_stream(timeout_s=max(0.001, _remaining()))
+                async with _acquire_lock(ws_lock, deadline, timeout_msg):
+                    rem = _remaining_or_timeout(deadline, timeout_msg)
+                    await self._open_ws_stream(timeout_s=rem)
                 self._negotiated_transport = "ws-stream"
                 return "ws-stream"
             except Exception as exc:
@@ -2934,9 +3032,8 @@ class HTTPClient:
                     ) from exc
             session = await self._ensure_session()
             try:
-                info = await self._probe_rlinf_transport_info(
-                    session, timeout_s=max(0.001, _remaining())
-                )
+                rem = _remaining_or_timeout(deadline, timeout_msg)
+                info = await self._probe_rlinf_transport_info(session, timeout_s=rem)
                 if info is not None and "http-frame" in info["protocols"]:
                     self._negotiated_transport = "http-frame"
                     return "http-frame"
@@ -3234,17 +3331,17 @@ class HTTPClient:
         inspect status codes or retry without pinning a pooled connection.
         """
         verb = method.upper()
-        explicit_params = (
-            {str(k): str(v) for k, v in params.items()} if params is not None else None
-        )
-        clean_path, merged_params = HTTPServer._split_path_and_query(
-            path, explicit_params
-        )
-        str_params = merged_params if merged_params else None
+        url = f"{self._base_url}{path}"
+        req_params: list[tuple[str, str]] | None = None
+        if params is not None:
+            parts = urlsplit(path)
+            merged_pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+            merged_pairs.extend((str(k), str(v)) for k, v in params.items())
+            url = f"{self._base_url}{parts.path or '/'}"
+            req_params = merged_pairs or None
         session = await self._ensure_session()
-        url = f"{self._base_url}{clean_path}"
         req_kwargs: dict[str, Any] = {
-            "params": str_params,
+            "params": req_params,
             "headers": dict(headers) if headers is not None else None,
             "timeout": self._call_timeout(timeout_s),
         }
@@ -3270,17 +3367,14 @@ class HTTPClient:
         verb: str,
         url: str,
     ) -> None:
-        text = await resp.text()
+        raw = await resp.read()
+        err_text = _extract_error_text(raw, resp.content_type or "", resp.reason or "")
         if resp.headers.get(HTTPServer.RPC_ERROR_HEADER) == "1":
-            try:
-                err_msg = str(json.loads(text).get("error", text))
-            except (json.JSONDecodeError, AttributeError, TypeError):
-                err_msg = text
-            raise RPCError(resp.status, err_msg)
+            raise RPCError(resp.status, err_text)
         raise TransportError(
-            f"{label} {verb} {url} failed ({resp.status}): {text}",
+            f"{label} {verb} {url} failed ({resp.status}): {err_text}",
             status=resp.status,
-            body=text,
+            body=err_text,
         )
 
     async def _decode_http_response(
@@ -3355,8 +3449,14 @@ class HTTPClient:
             path, explicit_params
         )
         str_params = merged_params if merged_params else None
-        call_deadline = time.monotonic() + timeout_s if timeout_s is not None else None
-        mode = await self._ensure_transport(timeout_s=timeout_s)
+        effective_timeout_s = self._timeout_s if timeout_s is None else timeout_s
+        call_deadline = (
+            time.monotonic() + effective_timeout_s
+            if effective_timeout_s is not None
+            else None
+        )
+        timeout_msg = f"HTTP {verb} {self._base_url}{clean_path} timed out"
+        mode = await self._ensure_transport(timeout_s=effective_timeout_s)
 
         if mode in ("connection", "ws-stream"):
             if headers:
@@ -3380,10 +3480,10 @@ class HTTPClient:
                 req_id = next(self._conn_req_counter)
                 envelope["__id__"] = req_id
                 fut: asyncio.Future[Any] = loop.create_future()
-                deadline = call_deadline
-                async with conn_lock:
+                async with _acquire_lock(conn_lock, call_deadline, timeout_msg):
                     if self._closed:
                         raise RuntimeError("HTTPClient has been closed.")
+                    rem = _remaining_or_timeout(call_deadline, timeout_msg)
                     conn = self._conn
                     if (
                         conn is None
@@ -3392,22 +3492,14 @@ class HTTPClient:
                     ):
                         if conn is not None:
                             await self._reset_broken_connection()
-                        conn = await self._open_connection(
-                            timeout_s=(
-                                max(0.001, deadline - time.monotonic())
-                                if deadline is not None
-                                else None
-                            )
-                        )
+                        conn = await self._open_connection(timeout_s=rem)
+                    rem = _remaining_or_timeout(call_deadline, timeout_msg)
                     self._conn_pending[req_id] = fut
                     try:
                         if not conn.try_send_inline(envelope):
                             send_coro = asyncio.to_thread(conn.send, envelope)
-                            if deadline is not None:
-                                await asyncio.wait_for(
-                                    send_coro,
-                                    timeout=max(0.001, deadline - time.monotonic()),
-                                )
+                            if rem is not None:
+                                await asyncio.wait_for(send_coro, timeout=rem)
                             else:
                                 await send_coro
                     except BaseException:
@@ -3415,11 +3507,10 @@ class HTTPClient:
                         await self._reset_broken_connection()
                         raise
                 try:
+                    rem = _remaining_or_timeout(call_deadline, timeout_msg)
                     reply = (
-                        await asyncio.wait_for(
-                            fut, timeout=max(0.001, deadline - time.monotonic())
-                        )
-                        if deadline is not None
+                        await asyncio.wait_for(fut, timeout=rem)
+                        if rem is not None
                         else await fut
                     )
                 except BaseException:
@@ -3431,10 +3522,10 @@ class HTTPClient:
             req_id = next(self._ws_req_counter)
             envelope["__id__"] = req_id
             fut = loop.create_future()
-            deadline = call_deadline
-            async with ws_lock:
+            async with _acquire_lock(ws_lock, call_deadline, timeout_msg):
                 if self._closed:
                     raise RuntimeError("HTTPClient has been closed.")
+                rem = _remaining_or_timeout(call_deadline, timeout_msg)
                 ws_stream = self._ws_stream
                 if (
                     ws_stream is None
@@ -3443,20 +3534,12 @@ class HTTPClient:
                 ):
                     if ws_stream is not None:
                         await self._reset_broken_ws_stream()
-                    ws_stream = await self._open_ws_stream(
-                        timeout_s=(
-                            max(0.001, deadline - time.monotonic())
-                            if deadline is not None
-                            else None
-                        )
-                    )
+                    ws_stream = await self._open_ws_stream(timeout_s=rem)
+                rem = _remaining_or_timeout(call_deadline, timeout_msg)
                 self._ws_pending[req_id] = fut
                 try:
-                    if deadline is not None:
-                        await asyncio.wait_for(
-                            ws_stream.send(envelope),
-                            timeout=max(0.001, deadline - time.monotonic()),
-                        )
+                    if rem is not None:
+                        await asyncio.wait_for(ws_stream.send(envelope), timeout=rem)
                     else:
                         await ws_stream.send(envelope)
                 except BaseException:
@@ -3464,11 +3547,10 @@ class HTTPClient:
                     await self._reset_broken_ws_stream()
                     raise
             try:
+                rem = _remaining_or_timeout(call_deadline, timeout_msg)
                 reply = (
-                    await asyncio.wait_for(
-                        fut, timeout=max(0.001, deadline - time.monotonic())
-                    )
-                    if deadline is not None
+                    await asyncio.wait_for(fut, timeout=rem)
+                    if rem is not None
                     else await fut
                 )
             except BaseException:
@@ -3478,13 +3560,7 @@ class HTTPClient:
 
         session = await self._ensure_session()
         url = f"{self._base_url}{clean_path}"
-        if call_deadline is not None:
-            remaining_call = call_deadline - time.monotonic()
-            if remaining_call <= 0:
-                raise TimeoutError(f"HTTP {verb} {url} timed out")
-            effective_call_timeout: float | None = remaining_call
-        else:
-            effective_call_timeout = None
+        effective_call_timeout = _remaining_or_timeout(call_deadline, timeout_msg)
 
         if mode == "http-json":
             tagged = bool(self._json_tagged)
@@ -3629,10 +3705,7 @@ class HTTPClient:
         return _WebSocketConnectContext(self, path)
 
     def _finalize_client_close_trace(self) -> None:
-        with self._trace_lock:
-            if not self._close_trace_emitted:
-                emit_scheduler_trace("http_client_close", client_id=self._client_id)
-                self._close_trace_emitted = True
+        self._handles.emit_close_trace()
 
     @staticmethod
     def _close_session_sync(session: aiohttp.ClientSession) -> None:
@@ -3716,6 +3789,7 @@ class HTTPClient:
                     )
             with contextlib.suppress(Exception):
                 loop.run_until_complete(loop.shutdown_asyncgens())
+            handles.emit_close_trace()
 
     async def _shutdown_sync_loop(
         self, running_loop: asyncio.AbstractEventLoop

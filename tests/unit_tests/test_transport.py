@@ -7431,7 +7431,7 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen_paths.append(f"GET {self.path}")
-            if self.path == "/health":
+            if self.path == "/health" or self.path.startswith("/health?"):
                 body = json.dumps({"status": "ok"}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -7461,6 +7461,14 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 self.send_header("Content-Length", str(len(reply)))
                 self.end_headers()
                 self.wfile.write(reply)
+                return
+            if self.path == "/err_msgpack":
+                body = msgpack.packb({"error": "busy"}, use_bin_type=True)
+                self.send_response(503)
+                self.send_header("Content-Type", "application/msgpack")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
                 return
             if self.path == "/err":
                 self.send_response(418)
@@ -7570,6 +7578,10 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                     "content_type": "application/x-msgpack",
                 }
                 assert mp_client._send_ring is None
+                with pytest.raises(TransportError) as mp_err:
+                    await mp_client.post("/err_msgpack", {"x": 1})
+                assert mp_err.value.status == 503
+                assert "busy" in mp_err.value.body
 
             async with HTTPClient(
                 base_url,
@@ -7585,6 +7597,13 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
                 resp = await auto_async.request("GET", "/health")
                 assert resp.status == 200
                 assert auto_async._send_ring is None
+                # Repeated query parameters must be preserved in raw request().
+                resp_q = await auto_async.request("GET", "/health?tag=one&tag=two")
+                assert resp_q.status == 200
+                resp_q2 = await auto_async.request(
+                    "GET", "/health?tag=one&tag=two", params={"extra": "3"}
+                )
+                assert resp_q2.status == 200
             finally:
                 await auto_async.close()
 
@@ -7592,7 +7611,10 @@ def test_http_client_raw_request_and_per_request_headers(monkeypatch):
         assert not any(HTTPServer.TRANSPORT_INFO_PATH in p for p in seen_paths)
         assert set(seen_paths) == {
             "GET /health",
+            "GET /health?tag=one&tag=two",
+            "GET /health?tag=one&tag=two&extra=3",
             "POST /err",
+            "POST /err_msgpack",
             "POST /frame",
             "POST /echo",
             "POST /inspect_accept",
@@ -7606,7 +7628,12 @@ def test_http_client_and_server_standard_msgpack():
     """HTTPServer and HTTPClient support standard application/msgpack requests and responses."""
     from aiohttp import web
 
-    from rlinf.scheduler import HTTPClient, HTTPServer, RPCError, SyncHTTPClient
+    from rlinf.scheduler import (
+        HTTPClient,
+        HTTPServer,
+        RPCError,
+        SyncHTTPClient,
+    )
 
     async def _run() -> None:
         server = HTTPServer(host="127.0.0.1", port=0)
@@ -7626,6 +7653,15 @@ def test_http_client_and_server_standard_msgpack():
                 body=msgpack.packb(
                     [{"prompt": data["prompt"], 0: b"blob"}], use_bin_type=True
                 ),
+                content_type="application/msgpack",
+            )
+
+        @server.post("/msgpack_error")
+        def msgpack_error(data):
+            del data
+            return web.Response(
+                status=422,
+                body=msgpack.packb({"error": "busy"}, use_bin_type=True),
                 content_type="application/msgpack",
             )
 
@@ -7660,6 +7696,20 @@ def test_http_client_and_server_standard_msgpack():
                                 {"prompt": "hdr"},
                                 headers={"X-Auth": "secret"},
                             )
+
+            # Binary MessagePack error bodies must preserve HTTP status without UnicodeDecodeError.
+            for mode in (
+                "http-msgpack",
+                "http-json",
+                "http-frame",
+                "ws-stream",
+                "auto",
+            ):
+                async with HTTPClient(server.url, transport=mode) as client:
+                    with pytest.raises(RPCError) as err:
+                        await client.post("/msgpack_error", {"x": 1})
+                    assert err.value.status == 422
+                    assert "busy" in err.value.message
 
             # SyncHTTPClient with http-msgpack, raw HTTPResponse.msgpack(), and close_sync()
             def _sync_calls() -> None:
@@ -7711,6 +7761,7 @@ def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
                 client = SyncHTTPClient(server.url, transport=mode)
                 assert client.post("/ping", {"v": mode}) == {"pong": mode}
                 inner = client._client
+                handles = inner._handles
                 client_ref = weakref.ref(inner)
                 loop = inner._sync_loop
                 thread = inner._sync_thread
@@ -7727,6 +7778,7 @@ def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
                 )
                 assert loop.is_closed()
                 assert session.closed
+                assert handles.close_trace_emitted
 
             with (
                 caplog.at_level(logging.ERROR, logger="asyncio"),
@@ -7847,3 +7899,56 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
                 await auto_client.get("/health", timeout_s=0.1)
 
     asyncio.run(_run_py310_sim())
+
+    # 3. Upgraded RPC honors client-level timeout_s and rejects expired requests waiting on locks
+    #    before sending them to the server.
+    async def _run_deadline_checks() -> None:
+        from rlinf.scheduler import HTTPServer
+
+        update_hits = 0
+        server = HTTPServer(host="127.0.0.1", port=0)
+
+        @server.post("/slow")
+        async def slow(data):
+            await asyncio.sleep(0.35)
+            return {"echo": data}
+
+        @server.post("/update")
+        def update(data):
+            nonlocal update_hits
+            update_hits += 1
+            return {"ok": data}
+
+        async with server:
+            # Client-level timeout_s must bound upgraded RPCs even without per-call timeout_s.
+            async with HTTPClient(
+                server.url, transport="auto", timeout_s=0.15
+            ) as client:
+                assert await client.post("/update", {"warmup": True}) == {
+                    "ok": {"warmup": True}
+                }
+                update_hits = 0
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await client.post("/slow", {"v": 1})
+                assert time.monotonic() - t0 < 0.32
+
+            # A short-deadline POST queued behind a slow handshake must time out without hitting /update.
+            async with HTTPClient(server.url, transport="ws-stream") as ws_client:
+                orig_open = ws_client._open_ws_stream
+
+                async def _slow_open(*, timeout_s=None):
+                    await asyncio.sleep(0.3)
+                    return await orig_open(timeout_s=timeout_s)
+
+                ws_client._open_ws_stream = _slow_open
+                t1 = asyncio.create_task(ws_client.post("/slow", {"first": 1}))
+                await asyncio.sleep(0.02)
+                t0 = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await ws_client.post("/update", {"expired": 1}, timeout_s=0.05)
+                assert time.monotonic() - t0 < 0.2
+                await t1
+                assert update_hits == 0
+
+    asyncio.run(_run_deadline_checks())

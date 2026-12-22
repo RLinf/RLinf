@@ -1003,6 +1003,7 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
         http_worker._stacklevel = 1
         http_worker.is_running = False
         ws_agent = WideSeekR1AgentLoopWorker.__new__(WideSeekR1AgentLoopWorker)
+        ws_agent._agentloop_task = None
         ws_agent.llm_type = "qwen3-judge"
         ws_agent.sgl_client = InferenceHTTPClient(f"http://127.0.0.1:{port}")
         try:
@@ -1023,8 +1024,12 @@ def test_agent_http_clients_use_pooled_http_client(monkeypatch):
                 [{"role": "user", "content": "score"}]
             )
             assert chat_reply == "qwen3-judge:score"
+            judge_client = ws_agent.sgl_client._async_http
+            assert judge_client is not None
+            ws_agent.stop()
+            await asyncio.sleep(0)
+            assert judge_client.closed
         finally:
-            await ws_agent.sgl_client.aclose()
             await search_r1.aclose()
             await wideseek.aclose()
             http_worker.stop_server()
