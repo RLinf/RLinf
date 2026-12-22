@@ -1021,14 +1021,20 @@ class FSDPModelManager:
                 if name.startswith("model.language_model."):
                     name = "model." + name[21:]
 
-            model_bucket[name] = val
             elem_size = (
                 dtype.itemsize
                 if dtype is not None and val.is_floating_point()
                 else val.element_size()
             )
             # DTensor.numel() already reports the global element count.
-            current_capacity += val.numel() * elem_size
+            tensor_bytes = val.numel() * elem_size
+            if model_bucket and current_capacity + tensor_bytes > bucket_capacity:
+                model_bucket_list.append(model_bucket)
+                current_capacity = 0
+                model_bucket = {}
+
+            model_bucket[name] = val
+            current_capacity += tensor_bytes
 
             if current_capacity >= bucket_capacity:
                 model_bucket_list.append(model_bucket)

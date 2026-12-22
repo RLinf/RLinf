@@ -6922,31 +6922,100 @@ def _materialize_tensors_gloo_worker(rank: int, world_size: int, store_path: str
         )
         assert set(buckets[0].keys()) == {"w0", "w1"}
 
-        # Exercise BucketWeightSyncer's iter_named_tensor_buckets with real DTensors.
+        # Verify flush-before-overflow isolates an oversized tensor into its own bucket.
+        src_huge = torch.randn(25, 4, dtype=torch.float32)  # 200 B in fp16
+        dt_huge = distribute_tensor(src_huge, mesh_1d, [Shard(0)])
+        isolated = mgr.divide_model_to_bucket(
+            {"small0": dt_even_d0, "huge": dt_huge, "small1": dt_even_d0},
+            dtype=torch.float16,
+        )
+        assert [list(b.keys()) for b in isolated] == [
+            ["small0"],
+            ["huge"],
+            ["small1"],
+        ]
+
+        # Verify large Shard(0) direct path (even + uneven) and bounded recv_buf sub-chunking.
+        import rlinf.utils.utils as utils_mod
+
+        orig_direct = utils_mod._COALESCE_DIRECT_BYTES
+        orig_max_recv = utils_mod._COALESCE_MAX_RECV_BYTES
+        # 48 B threshold: dt_even_d0 (48 B) and dt_huge (200 B, uneven 25/3) take direct path;
+        # remaining Shard tensors split across bounded 48 B recv_buf sub-batches.
+        utils_mod._COALESCE_DIRECT_BYTES = 48
+        utils_mod._COALESCE_MAX_RECV_BYTES = 48
+        gather_calls = 0
+        dist.all_gather_into_tensor = _counting_all_gather
+        try:
+            mixed_inputs = [dt_even_d0, dt_huge, dt_uneven_d0, dt_tiny_d0, dt_even_d1]
+            mixed_dtypes = [torch.float16] * len(mixed_inputs)
+            mixed_out = materialize_tensors(mixed_inputs, dtypes=mixed_dtypes)
+            mixed_discard = materialize_tensors(
+                mixed_inputs, dtypes=mixed_dtypes, discard_output=True
+            )
+        finally:
+            dist.all_gather_into_tensor = orig_all_gather
+            utils_mod._COALESCE_DIRECT_BYTES = orig_direct
+            utils_mod._COALESCE_MAX_RECV_BYTES = orig_max_recv
+
+        # 2 direct gathers + >=2 bounded coalesced sub-batches (x2 for discard_output=True).
+        assert gather_calls >= 8, (
+            f"Expected direct + sub-batched gathers >= 8, got {gather_calls}"
+        )
+        assert mixed_discard == [None] * len(mixed_inputs)
+        for idx, (got, exp) in enumerate(
+            zip(
+                mixed_out,
+                [
+                    src_even_d0.to(torch.float16),
+                    src_huge.to(torch.float16),
+                    src_uneven_d0.to(torch.float16),
+                    src_tiny_d0.to(torch.float16),
+                    src_even_d1.to(torch.float16),
+                ],
+            )
+        ):
+            assert got.is_contiguous(), f"Direct/sub-batch output {idx} not contiguous"
+            assert got.shape == exp.shape and got.dtype == exp.dtype
+            assert torch.equal(got, exp), f"Direct/sub-batch mismatch at index {idx}"
+
+        # Exercise BucketWeightSyncer's iter_named_tensor_buckets with real DTensors
+        # including flush-before-overflow bucket isolation.
         bucketed = {}
         dt_items = [
             ("even_d0", dt_even_d0),
+            ("huge", dt_huge),
             ("uneven_d0", dt_uneven_d0),
             ("even_d1", dt_even_d1),
             ("int_d0", dt_int_d0),
             ("repl", dt_repl),
         ]
+        yielded_key_groups = []
         for b in iter_named_tensor_buckets(
             dt_items,
             version=7,
-            bucket_size=64,
+            bucket_size=100,
             bucket_device="cpu",
             dtype_resolver=lambda _k, dt: (
                 torch.float16 if dt.is_floating_point else dt
             ),
         ):
-            for k, v in b.items():
-                if k not in (
+            payload_keys = [
+                k
+                for k in b
+                if k
+                not in (
                     BucketWeightSyncer._TOTAL_BUCKETS_KEY,
                     BucketWeightSyncer._SYNCER_VERSION_KEY,
-                ):
-                    bucketed[k] = v
+                )
+            ]
+            yielded_key_groups.append(payload_keys)
+            for k in payload_keys:
+                bucketed[k] = b[k]
+        assert yielded_key_groups[0] == ["even_d0"]
+        assert yielded_key_groups[1] == ["huge"]
         assert torch.equal(bucketed["even_d0"], src_even_d0.to(torch.float16))
+        assert torch.equal(bucketed["huge"], src_huge.to(torch.float16))
         assert torch.equal(bucketed["uneven_d0"], src_uneven_d0.to(torch.float16))
         assert torch.equal(bucketed["even_d1"], src_even_d1.to(torch.float16))
         assert torch.equal(bucketed["int_d0"], src_int_d0)

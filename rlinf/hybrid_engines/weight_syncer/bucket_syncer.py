@@ -73,14 +73,19 @@ def iter_named_tensor_buckets(
             if dtype_resolver is not None
             else value.dtype
         )
+        tensor_bytes = value.numel() * dtype_size(transport_dtype)
+        if prepared_items and currently_hold + tensor_bytes > bucket_size:
+            bucket_plan.append(prepared_items)
+            prepared_items = []
+            currently_hold = 0
         prepared_items.append((key, value, transport_dtype))
-        currently_hold += value.numel() * dtype_size(transport_dtype)
+        currently_hold += tensor_bytes
         if currently_hold >= bucket_size:
             bucket_plan.append(prepared_items)
             prepared_items = []
             currently_hold = 0
 
-    if currently_hold > 0:
+    if prepared_items:
         bucket_plan.append(prepared_items)
         prepared_items = []
         currently_hold = 0
