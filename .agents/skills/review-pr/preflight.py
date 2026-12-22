@@ -127,6 +127,40 @@ def _elif_chain_len(node: ast.If) -> int:
     return depth
 
 
+def _max_nesting_depth(node: ast.AST, depth: int = 0) -> int:
+    """Return the maximum control-flow nesting depth inside ``node``."""
+    best = depth
+    elif_id = (
+        id(node.orelse[0])
+        if (
+            isinstance(node, ast.If)
+            and len(node.orelse) == 1
+            and isinstance(node.orelse[0], ast.If)
+        )
+        else -1
+    )
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        is_branch = isinstance(
+            child,
+            (
+                ast.If,
+                ast.For,
+                ast.AsyncFor,
+                ast.While,
+                ast.Try,
+                ast.With,
+                ast.AsyncWith,
+            ),
+        )
+        next_depth = depth + 1 if (is_branch and id(child) != elif_id) else depth
+        child_best = _max_nesting_depth(child, next_depth)
+        if child_best > best:
+            best = child_best
+    return best
+
+
 def _is_mutable_literal(node: ast.AST | None) -> bool:
     if isinstance(node, (ast.Dict, ast.List, ast.Set)):
         return True
@@ -184,6 +218,9 @@ def _scan_design_structure(
         bypass_kwargs = 0
         daemon_threads = 0
         max_class_locks = 0
+        max_func_lines = 0
+        max_nesting = 0
+        hot_func = ""
 
         for stmt in tree.body:
             if isinstance(stmt, ast.ClassDef):
@@ -197,8 +234,30 @@ def _scan_design_structure(
                                 and sub.func.attr in ("Lock", "RLock", "Condition")
                             ):
                                 class_locks += 1
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        end_ln = item.end_lineno or item.lineno
+                        fn_lines = end_ln - item.lineno + 1
+                        fn_nest = _max_nesting_depth(item)
+                        if fn_lines > max_func_lines or (
+                            fn_lines == max_func_lines and fn_nest > max_nesting
+                        ):
+                            max_func_lines = max(max_func_lines, fn_lines)
+                            hot_func = f"{stmt.name}.{item.name}"
+                        if fn_nest > max_nesting:
+                            max_nesting = fn_nest
                 if class_locks > max_class_locks:
                     max_class_locks = class_locks
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_ln = stmt.end_lineno or stmt.lineno
+                fn_lines = end_ln - stmt.lineno + 1
+                fn_nest = _max_nesting_depth(stmt)
+                if fn_lines > max_func_lines or (
+                    fn_lines == max_func_lines and fn_nest > max_nesting
+                ):
+                    max_func_lines = max(max_func_lines, fn_lines)
+                    hot_func = stmt.name
+                if fn_nest > max_nesting:
+                    max_nesting = fn_nest
 
         for node in ast.walk(tree):
             if isinstance(node, ast.If):
@@ -242,6 +301,7 @@ def _scan_design_structure(
                 ):
                     defensive_guards += 1
 
+        num_lines = len(source.splitlines())
         flags: list[str] = []
         is_util = bool(UTILITY_PATH_RE.search(path))
         if not is_util and top_funcs >= 5 and top_funcs > top_classes * 3:
@@ -262,12 +322,18 @@ def _scan_design_structure(
             flags.append("bypass-kwargs")
         if daemon_threads >= 3:
             flags.append("daemon-thread-sprawl")
+        if num_lines >= 1200:
+            flags.append("monolith-file")
+        if max_func_lines >= 100:
+            flags.append("long-method")
+        if max_nesting >= 5:
+            flags.append("deep-nesting")
 
         if flags:
             signals.append(
                 {
                     "path": path,
-                    "lines": len(source.splitlines()),
+                    "lines": num_lines,
                     "classes": top_classes,
                     "top_funcs": top_funcs,
                     "globals": total_globals,
@@ -279,10 +345,80 @@ def _scan_design_structure(
                     "max_class_locks": max_class_locks,
                     "bypass_kwargs": bypass_kwargs,
                     "daemon_threads": daemon_threads,
+                    "max_func_lines": max_func_lines,
+                    "max_nesting": max_nesting,
+                    "hot_func": hot_func,
                     "flags": flags,
                 }
             )
     return signals
+
+
+def _scan_churn_hotspots(
+    repo_root: Path, merge_base: str, head: str, pr_files: set[str]
+) -> list[dict[str, object]]:
+    """Flag product Python files repeatedly touched by fix commits on the PR branch."""
+    out = _git(
+        repo_root,
+        "log",
+        "--no-merges",
+        "--format=__COMMIT__\t%H\t%s",
+        "--numstat",
+        f"{merge_base}..{head}",
+        check=False,
+    )
+    if not out.strip():
+        return []
+    stats: dict[str, dict[str, int]] = {}
+    is_fix = False
+    for raw in out.splitlines():
+        if raw.startswith("__COMMIT__\t"):
+            parts = raw.split("\t", 2)
+            subject = parts[2] if len(parts) >= 3 else ""
+            is_fix = bool(re.match(r"^(?:fix\b|revert\b)", subject, re.IGNORECASE))
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 3:
+            continue
+        ins, dels, path = parts[0], parts[1], parts[-1]
+        if (
+            path not in pr_files
+            or not path.endswith(".py")
+            or path.startswith(("tests/", ".agents/", "docs/"))
+        ):
+            continue
+        rec = stats.setdefault(
+            path, {"commits": 0, "fix_commits": 0, "added": 0, "deleted": 0}
+        )
+        rec["commits"] += 1
+        if is_fix:
+            rec["fix_commits"] += 1
+        if ins.isdigit():
+            rec["added"] += int(ins)
+        if dels.isdigit():
+            rec["deleted"] += int(dels)
+
+    hotspots = [
+        {
+            "path": path,
+            "commits": rec["commits"],
+            "fix_commits": rec["fix_commits"],
+            "net_lines": rec["added"] - rec["deleted"],
+            "added": rec["added"],
+            "deleted": rec["deleted"],
+        }
+        for path, rec in stats.items()
+        if rec["fix_commits"] >= 2 or rec["commits"] >= 4
+    ]
+    hotspots.sort(
+        key=lambda x: (
+            -int(x["fix_commits"]),  # type: ignore[arg-type]
+            -int(x["commits"]),  # type: ignore[arg-type]
+            -int(x["net_lines"]),  # type: ignore[arg-type]
+            str(x["path"]),
+        )
+    )
+    return hotspots[:10]
 
 
 HUNK_HEADER_RE = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
@@ -720,6 +856,7 @@ def build_brief(
     history = _recent_history(repo_root, merge_base, core_for_history, limit=12)
     changed_py = [f for f in changed_files if f.endswith(".py")]
     design_signals = _scan_design_structure(repo_root, head, changed_py)
+    churn_hotspots = _scan_churn_hotspots(repo_root, merge_base, head, pr_files)
     added_attr_probes = _scan_added_attr_probes(repo_root, diff_start, head, changed_py)
     tooling_signals = _scan_tooling_signals(repo_root, diff_start, head, changed_files)
     docs_signals = _scan_docs_signals(repo_root, head, changed_files)
@@ -745,6 +882,7 @@ def build_brief(
         "needs_blind_pass": needs_blind_pass,
         "partitions": {k: sorted(v) for k, v in partitions.items() if v},
         "design_signals": design_signals,
+        "churn_hotspots": churn_hotspots,
         "added_attr_probes": added_attr_probes,
         "tooling_signals": tooling_signals,
         "docs_signals": docs_signals,
@@ -785,7 +923,22 @@ def _render_text(brief: dict[str, object]) -> str:
                 f"defensive_guards={sig['defensive_guards']}, "
                 f"locks={sig['max_class_locks']}, "
                 f"bypass_kwargs={sig['bypass_kwargs']}, "
-                f"daemon_threads={sig['daemon_threads']} -> [{flags}]"
+                f"daemon_threads={sig['daemon_threads']}, "
+                f"max_fn={sig['max_func_lines']}L ({sig['hot_func']}), "
+                f"max_nest={sig['max_nesting']} -> [{flags}]"
+            )
+
+    churn_hotspots: list[dict[str, object]] = brief.get("churn_hotspots", [])  # type: ignore[assignment]
+    if churn_hotspots:
+        lines.append("")
+        lines.append(
+            f"Churn hotspots ({len(churn_hotspots)} repeatedly patched product file(s) — step back and check design):"
+        )
+        for item in churn_hotspots:
+            lines.append(
+                f"  - {item['path']}: {item['commits']} PR commits "
+                f"({item['fix_commits']} fix), net {int(item['net_lines']):+d}L "  # type: ignore[arg-type]
+                f"(+{item['added']}/-{item['deleted']})"
             )
 
     added_attr_probes: list[dict[str, object]] = brief.get("added_attr_probes", [])  # type: ignore[assignment]

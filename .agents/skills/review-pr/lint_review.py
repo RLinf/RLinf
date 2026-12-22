@@ -95,6 +95,7 @@ PAYLOAD_KEYS = {"commit_id", "event", "body", "comments"}
 COMMENT_KEYS = {"path", "line", "side", "start_line", "start_side", "body"}
 MAX_COMMENT_PROSE = 1000
 MAX_MINOR_FINDINGS = 5
+MAX_CORRECTNESS_PER_FILE_WITHOUT_DESIGN = 3
 MAX_REPRO_BULLET = 300
 
 
@@ -472,6 +473,28 @@ class ReviewLinter:
                 "body",
                 f"review lists {minor_count} minor findings; merge or drop low-value nitpicks so major issues stay in focus",
             )
+        correctness_by_file: dict[str, int] = {}
+        design_files: set[str] = set()
+        for row in rows:
+            loc_match = self.LOCATION.search(row.location)
+            if not loc_match:
+                continue
+            loc_path = loc_match[1]
+            if row.category == "correctness":
+                correctness_by_file[loc_path] = correctness_by_file.get(loc_path, 0) + 1
+            elif row.category == "design":
+                design_files.add(loc_path)
+        for loc_path, count in sorted(correctness_by_file.items()):
+            if (
+                count >= MAX_CORRECTNESS_PER_FILE_WITHOUT_DESIGN
+                and loc_path not in design_files
+            ):
+                self.warn(
+                    "body",
+                    f"{count} correctness findings target `{loc_path}` with no design finding; "
+                    "check whether they share a root-cause lifecycle, ownership, or edge-mode "
+                    "issue that should be simplified or merged into one design finding",
+                )
         starts = sorted(s.n for s in sections.values())
         next_start = {
             start: starts[i + 1] - 1 if i + 1 < len(starts) else len(raw_lines)
