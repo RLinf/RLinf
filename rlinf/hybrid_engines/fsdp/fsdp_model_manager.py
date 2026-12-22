@@ -37,9 +37,12 @@ except ImportError:
         AutoModelForVision2Seq = None
 
 from rlinf.config import (
+    SUPPORTED_FSDP_SHARDING_STRATEGIES,
+    SUPPORTED_FSDP_STRATEGIES,
     SupportedModel,
     torch_dtype_from_precision,
     validate_gradient_checkpointing_ratio,
+    validate_hybrid_shard_config,
 )
 from rlinf.hybrid_engines.fsdp import (
     FSDP,
@@ -120,18 +123,33 @@ class FSDPModelManager:
         if cfg.get("tokenizer", {}).get("tokenizer_model", None) is not None:
             self.tokenizer = hf_tokenizer(cfg.tokenizer.tokenizer_model)
 
-        fsdp_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
-        mesh_sharding = (
-            str(self._cfg.fsdp_config.get("sharding_strategy", "full_shard"))
-            .strip()
-            .lower()
-            .replace("-", "_")
-            if fsdp_strategy == "fsdp2"
-            else "full_shard"
+        raw_strategy = self._cfg.fsdp_config.get("strategy", "fsdp")
+        raw_sharding = self._cfg.fsdp_config.get("sharding_strategy", "full_shard")
+        strategy = str(raw_strategy).lower()
+        sharding_strategy = str(raw_sharding).lower()
+        if strategy not in SUPPORTED_FSDP_STRATEGIES:
+            raise ValueError(
+                f"Unknown fsdp_config.strategy {raw_strategy!r}. "
+                f"Expected one of {list(SUPPORTED_FSDP_STRATEGIES)}."
+            )
+        if sharding_strategy not in SUPPORTED_FSDP_SHARDING_STRATEGIES:
+            raise ValueError(
+                f"Unknown fsdp_config.sharding_strategy {raw_sharding!r}. "
+                f"Expected one of {list(SUPPORTED_FSDP_SHARDING_STRATEGIES)}."
+            )
+        hybrid_shard_size = self._cfg.fsdp_config.get("hybrid_shard_size")
+        validate_hybrid_shard_config(
+            sharding_strategy=sharding_strategy,
+            hybrid_shard_size=hybrid_shard_size,
+            world_size=world_size,
         )
-        self._device_mesh = create_device_mesh(
-            world_size, sharding_strategy=mesh_sharding
-        )
+        if sharding_strategy == "hybrid_shard":
+            shard_size = hybrid_shard_size
+        elif strategy == "fsdp2" and sharding_strategy == "no_shard":
+            shard_size = 1
+        else:
+            shard_size = None
+        self._device_mesh = create_device_mesh(world_size, shard_size=shard_size)
         self._dp_group = gradient_reduction_group(self._device_mesh)
 
         self._strategy = FSDPStrategyBase.create(
