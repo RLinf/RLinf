@@ -10509,7 +10509,7 @@ class TestMultimodalChatAndSegmentFolding:
             router_client=_StubBackend(),
             detokenize=False,
             model={"model_path": str(model_dir)},
-            agentic_tokenizer="qwen",
+            agentic_tokenizer="default",
         )
         assert text_entry._chat_entry is not None
         assert text_entry._image_placeholder_id is None
@@ -10520,7 +10520,7 @@ class TestMultimodalChatAndSegmentFolding:
             router_client=_StubBackend(),
             detokenize=False,
             model={"model_path": str(model_dir)},
-            agentic_tokenizer="qwen",
+            agentic_tokenizer="default",
         )
         assert vlm_entry._chat_entry is not None
         assert vlm_entry._image_placeholder_id == 11
