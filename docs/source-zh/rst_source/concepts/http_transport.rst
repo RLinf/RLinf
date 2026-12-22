@@ -19,7 +19,7 @@ RLinf 的做法是对外保持标准 HTTP，底层自动换更快的通道。服
    :widths: 24 24 52
 
    * - 运行环境
-     - 自动使用的传输方式
+     - 传输方式
      - 数据如何传输
    * - 同机同卡 GPU
      - ``connection``\ （CUDA IPC）
@@ -37,7 +37,7 @@ RLinf 的做法是对外保持标准 HTTP，底层自动换更快的通道。服
      - ``ws-stream`` / ``http-frame``
      - 留在同一个 HTTP 端口上，用二进制帧收发数据，可选 LZ4 或 Zstd 压缩。
    * - 外部 MessagePack HTTP 服务
-     - ``http-msgpack``
+     - ``http-msgpack``\ （显式指定）
      - 标准 ``application/msgpack`` 收发（任意 HTTP 模式收到 MessagePack 响应头时均自动解码）。
    * - 外部 HTTP 服务或 ``curl``
      - ``http-json``

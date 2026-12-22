@@ -7625,6 +7625,13 @@ def test_http_client_and_server_standard_msgpack():
                         "/json_to_msgpack", {"prompt": f"pick-{mode}"}
                     )
                     assert out == [{"prompt": f"pick-{mode}", 0: b"blob"}]
+                    if mode in ("ws-stream", "auto"):
+                        with pytest.raises(ValueError, match="Per-request headers"):
+                            await client.post(
+                                "/json_to_msgpack",
+                                {"prompt": "hdr"},
+                                headers={"X-Auth": "secret"},
+                            )
 
             # SyncHTTPClient with http-msgpack, raw HTTPResponse.msgpack(), and close_sync()
             def _sync_calls() -> None:
@@ -7721,23 +7728,37 @@ def test_unclosed_sync_http_client_gc_closes_session_and_loop(caplog):
 def test_http_client_normalizes_timeout_errors(monkeypatch):
     """HTTPClient normalizes non-TimeoutError asyncio timeouts (Python 3.10) to TimeoutError/TransportError."""
     import socket
+    import time
 
     from rlinf.scheduler import HTTPClient, SyncHTTPClient, TransportError
 
-    # 1. Live stalled TCP listener: request() raises TimeoutError and auto negotiation raises TransportError.
+    # 1. Live stalled TCP listener: request() raises TimeoutError and negotiation honors
+    # per-call timeout_s even when the client was constructed with timeout_s=None.
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     sock.listen(8)
     port = sock.getsockname()[1]
     base_url = f"http://127.0.0.1:{port}"
     try:
-        with SyncHTTPClient(base_url, transport="http-json", timeout_s=0.15) as sc:
+        with SyncHTTPClient(base_url, transport="http-json", timeout_s=None) as sc:
+            t0 = time.monotonic()
             with pytest.raises(TimeoutError):
                 sc.request("GET", "/health", timeout_s=0.15)
+            assert time.monotonic() - t0 < 1.0
 
-        with SyncHTTPClient(base_url, transport="auto", timeout_s=0.15) as auto_sc:
-            with pytest.raises(TransportError):
-                auto_sc.get("/health", timeout_s=0.15)
+        for mode, expected_exc in (
+            ("auto", TransportError),
+            ("http-json", TransportError),
+            ("ws-stream", TimeoutError),
+            ("connection", TimeoutError),
+        ):
+            with SyncHTTPClient(base_url, transport=mode, timeout_s=None) as sc:
+                t0 = time.monotonic()
+                with pytest.raises(expected_exc):
+                    sc.get("/health", timeout_s=0.15)
+                assert time.monotonic() - t0 < 1.0, (
+                    f"Negotiation in mode={mode!r} with timeout_s=None exceeded per-call budget"
+                )
     finally:
         sock.close()
 
@@ -7764,8 +7785,8 @@ def test_http_client_normalizes_timeout_errors(monkeypatch):
 
         async with HTTPClient(base_url, transport="auto") as auto_client:
 
-            async def _probe_timeout(session):
-                del session
+            async def _probe_timeout(session, *, timeout_s=None):
+                del session, timeout_s
                 raise _Py310AsyncioTimeout("probe stalled")
 
             monkeypatch.setattr(

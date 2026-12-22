@@ -37,7 +37,7 @@ With the default ``transport="auto"``, the client picks the transport that fits 
      - ``ws-stream`` or ``http-frame``
      - Traffic stays on the HTTP port using binary frames with optional LZ4 or Zstd compression.
    * - External MessagePack HTTP service
-     - ``http-msgpack``
+     - ``http-msgpack`` (explicit)
      - Standard ``application/msgpack`` requests and responses (auto-decoded on any HTTP response with a MessagePack content type).
    * - External HTTP server or ``curl``
      - ``http-json``

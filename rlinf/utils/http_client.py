@@ -280,10 +280,12 @@ class InferenceHTTPClient:
             async_http = self._async_http
             self._sync_http = None
             self._async_http = None
-        if sync_http is not None:
-            sync_http.close()
-        if async_http is not None:
-            async_http.close_sync()
+        try:
+            if sync_http is not None:
+                sync_http.close()
+        finally:
+            if async_http is not None:
+                async_http.close_sync()
 
     async def aclose(self) -> None:
         """Close any underlying HTTP clients asynchronously."""
@@ -292,10 +294,12 @@ class InferenceHTTPClient:
             async_http = self._async_http
             self._sync_http = None
             self._async_http = None
-        if async_http is not None:
-            await async_http.close()
-        if sync_http is not None:
-            sync_http.close()
+        try:
+            if async_http is not None:
+                await async_http.close()
+        finally:
+            if sync_http is not None:
+                sync_http.close()
 
     def __enter__(self) -> InferenceHTTPClient:
         return self
@@ -525,7 +529,7 @@ class InferenceHTTPClient:
                     headers=request_headers or None,
                     timeout_s=timeout_s,
                 )
-            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError):
+            except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError):
                 if is_last:
                     raise
                 if retry_backoff_s > 0:

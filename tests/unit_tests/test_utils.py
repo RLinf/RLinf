@@ -1312,6 +1312,21 @@ def test_inference_http_client_concurrent_sync_init_shares_single_client():
             t.ident for t in threading.enumerate() if t.name == "rlinf-http-client-loop"
         }
         assert after_loop_threads - before_loop_threads == set()
+
+        # Closing still tears down the second client if the first close raises.
+        client2 = InferenceHTTPClient(f"http://127.0.0.1:{server.server_port}")
+        assert client2.post("/generate", {"idx": 0}) == {"ok": True}
+        async_client = client2._get_async_client()
+        orig_sync_close = client2._sync_http.close
+
+        def _failing_sync_close():
+            orig_sync_close()
+            raise RuntimeError("boom")
+
+        client2._sync_http.close = _failing_sync_close
+        with pytest.raises(RuntimeError, match="boom"):
+            client2.close()
+        assert async_client.closed
     finally:
         server.shutdown()
         server.server_close()
