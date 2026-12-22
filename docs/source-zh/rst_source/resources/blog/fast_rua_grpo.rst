@@ -87,7 +87,7 @@ RLinf 如何把多轮交互变成一次策略更新
 
 **仅调整排布就解决了这批轨迹的 OOM。** 在保留策略熵计算和梯度累积的条件下，六张卡完成了全部 24 条轨迹、471,749 个 token 的前反向计算。
 
-**另一项独立优化是按需计算策略熵。** 对于不使用熵正则、也不记录熵指标的配置，训练端可以跳过熵计算和结果填充，省去随序列长度和词表大小增长的中间张量。我们为 RLinf 的 MA-FSDP 路径实现了这一开关，并用 CPU 回归测试覆盖了关闭分支。
+**按需计算策略熵。** `RLinf PR #2149 <https://github.com/RLinf/RLinf/pull/2149>`__ 提出一项独立的 MA-FSDP 优化：训练不使用熵正则、也不记录熵指标时，跳过熵计算和结果填充，省去随序列长度和词表大小增长的中间张量。上面的 27B 回放保留了熵计算。
 
 MI325X 的大显存为最长的一次交互提供了空间，调度策略则让它避开梯度累积后的显存高峰。4B 已完成从采样、权重更新到独立评测的全流程；27B 的结果覆盖固定批次的前向与反向计算，尚未包含优化器更新和新权重采样。
 
@@ -100,12 +100,8 @@ MI325X 的大显存为最长的一次交互提供了空间，调度策略则让�
 
 **面向部署：机器人什么时候值得再看一眼？** 抓住把手后，多看一眼可能让规划器及时发现夹爪打滑，也可能只是重复确认。把感知和推理的时间成本纳入训练与评测，目标是让机器人在相同的实际操作时间内，首次尝试就能完成更多任务。
 
-6. 运行 4B 配方
---------------------------------
-
-1. **准备模型和环境。** 下载 `Fast-RUA-4B-SFT 权重 <https://huggingface.co/Haodong082399/Fast-RUA-4B-SFT>`__\ ，按 `Fast-RUA 安装说明 <https://github.com/roboterax/Fast-RUA/tree/76cde4285fe89b47512dc12028fde914704b1dfa/harness/scripts/setup>`__ 准备隔离的工具执行环境、LIBERO 仿真资产和 SAM3 服务。
-2. **配置训练。** 参考 `RLinf <https://github.com/RLinf/RLinf>`__ 和\ `配方安装说明 <https://github.com/ZJLi2013/RLinf-Hub/blob/5b8bfc1c6c5b7c0112c093c6d2c0d2859d6b981f/envs/fast_rua/README.zh-CN.md>`__\ ，在 `grpo.yaml <https://github.com/ZJLi2013/RLinf-Hub/blob/5b8bfc1c6c5b7c0112c093c6d2c0d2859d6b981f/envs/fast_rua/configs/grpo.yaml>`__ 中核对分组、上下文长度与更新次数。
-3. **启动短程验证。** 按说明设置设备和环境变量，在仿真环境运行 ``python -m fast_rua.episode``\ ，再在训练环境运行 ``python -m fast_rua.train``\ 。草稿默认运行三次更新，先检查训练端参数是否变化、采样响应是否使用新版本权重。
+6. Fast-RUA-4B 训练配方
+------------------------------------
 
 这份 `RLinf-Hub 配方草稿 <https://github.com/RLinf/RLinf-Hub/pull/26>`__\ 已通过离线测试，公开启动入口仍需端到端验证。
 

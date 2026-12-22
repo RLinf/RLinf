@@ -87,7 +87,7 @@ We allocated six GPUs to FSDP2, one to SGLang and one to SAM3. To compare schedu
 
 **Reordering alone resolved the out-of-memory failure for this batch.** With entropy and gradient accumulation enabled, all 24 trajectories completed forward and backward passes, totaling 471,749 tokens.
 
-**Compute entropy only when requested.** As a separate optimization, the MA-FSDP actor can skip entropy computation and padding when neither regularization nor logging requires entropy. This avoids intermediates that grow with sequence length and vocabulary size. CPU regression tests cover the disabled path.
+**Compute entropy only when requested.** `RLinf PR #2149 <https://github.com/RLinf/RLinf/pull/2149>`__ proposes a separate change to MA-FSDP. When neither regularization nor logging requires entropy, the actor skips entropy computation and padding, avoiding intermediate tensors that grow with sequence length and vocabulary size. The 27B replay above kept entropy enabled.
 
 Per-device memory made room for the longest interaction. Scheduling kept that interaction away from the memory peak caused by accumulated gradients. The 4B run included rollout, policy updates and evaluation. The 27B replay covered forward and backward passes on a fixed batch, without an optimizer step or rollout from updated weights.
 
@@ -100,12 +100,8 @@ This recipe covers Stage 2 of Fast-RUA training: learning from outcomes in simul
 
 **When is another look worth the time?** A new image may reveal that the gripper is slipping, or confirm what the planner already knows. Accounting for perception and inference time in training and evaluation could help a robot complete more tasks on its first attempt within a fixed time budget.
 
-6. Getting started with the 4B recipe
--------------------------------------
-
-1. **Prepare the model and environment.** Download `Fast-RUA-4B-SFT <https://huggingface.co/Haodong082399/Fast-RUA-4B-SFT>`__. Follow the `Fast-RUA setup instructions <https://github.com/roboterax/Fast-RUA/tree/76cde4285fe89b47512dc12028fde914704b1dfa/harness/scripts/setup>`__ to prepare an isolated tool environment, LIBERO assets and a SAM3 service.
-2. **Configure training.** Follow the `RLinf <https://github.com/RLinf/RLinf>`__ and `recipe setup instructions <https://github.com/ZJLi2013/RLinf-Hub/blob/5b8bfc1c6c5b7c0112c093c6d2c0d2859d6b981f/envs/fast_rua/README.md>`__. Check group size, context length and update count in `grpo.yaml <https://github.com/ZJLi2013/RLinf-Hub/blob/5b8bfc1c6c5b7c0112c093c6d2c0d2859d6b981f/envs/fast_rua/configs/grpo.yaml>`__.
-3. **Run a short check.** After setting the environment variables and GPU assignments, start ``python -m fast_rua.episode`` in the simulator environment and ``python -m fast_rua.train`` in the training environment. The draft defaults to three updates. Check for changes in actor parameters and new weight versions in generation responses.
+6. Fast-RUA-4B training recipe
+------------------------------------
 
 The `RLinf-Hub recipe draft <https://github.com/RLinf/RLinf-Hub/pull/26>`__ has passed offline tests. Its public launcher still needs an end-to-end run.
 
