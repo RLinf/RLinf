@@ -54,11 +54,14 @@ external checkpoint download required):
 
    rlinf train maniskill_ppo_mlp_mps
 
-For a VLA workload, pass ``actor.model.model_path`` as a CLI override:
+For a VLA workload, set ``actor.model.model_path`` in
+``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` (replacing the
+default ``/path/to/model/RLinf-Pi05-ManiSkill-25Main-SFT`` placeholder with your
+local checkpoint directory), then launch:
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps actor.model.model_path=/path/to/RLinf-Pi05-ManiSkill-25Main-SFT
+   rlinf train maniskill_ppo_openpi_pi05_mps
 
 To enable automatic MPS tuning on another colocated ManiSkill config (see
 :doc:`Embodied Training Configuration <embodiment_config>`), add:
@@ -131,6 +134,10 @@ Override fields under ``mps.auto_tuning`` to adjust the measurement budget:
 Compatibility and Constraints
 -----------------------------
 
+- Managed MPS (``mps.enabled: true``) only supports synchronous embodied
+  training (``examples/embodiment/train_embodied_agent.py``). Asynchronous
+  training, offline RL, and standalone evaluation entry points reject
+  ``mps.enabled: true`` during config validation.
 - Subprocess or CPU simulators (such as LIBERO, CALVIN, or Habitat) do not
   create a CUDA context inside the env worker process and time out during MPS
   attachment verification.

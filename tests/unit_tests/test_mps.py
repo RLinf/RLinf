@@ -29,6 +29,7 @@ from types import SimpleNamespace
 import pytest
 from omegaconf import OmegaConf
 
+from rlinf.config import validate_cfg
 from rlinf.scheduler.cluster.cluster import Cluster, ClusterEnvVar
 from rlinf.scheduler.hardware.accelerators.accelerator import (
     AcceleratorType,
@@ -671,6 +672,10 @@ def test_validate_tuning_guards(config):
             validate_tuning(
                 clone(**{"cluster.component_placement": placement, quota_key: 80})
             )
+
+    # Direct validate_cfg callers (async/offline/eval entry points) reject mps.enabled=True.
+    with pytest.raises(ValueError, match="train_embodied_agent.py"):
+        validate_cfg(clone())
 
 
 def test_probe_ignores_visible_mask_and_long_paths(

@@ -38,11 +38,11 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 
    rlinf train maniskill_ppo_mlp_mps
 
-对于 VLA 任务，通过命令行覆盖 ``actor.model.model_path`` 直接运行：
+对于 VLA 任务，先在 ``examples/embodiment/config/maniskill_ppo_openpi_pi05_mps.yaml`` 中修改 ``actor.model.model_path``，将默认占位路径 ``/path/to/model/RLinf-Pi05-ManiSkill-25Main-SFT`` 替换为本地权重目录，再运行：
 
 .. code-block:: bash
 
-   rlinf train maniskill_ppo_openpi_pi05_mps actor.model.model_path=/path/to/RLinf-Pi05-ManiSkill-25Main-SFT
+   rlinf train maniskill_ppo_openpi_pi05_mps
 
 如需在其他同卡 ManiSkill 配置中启用自动调优（参见 :doc:`具身训练配置 <embodiment_config>`），添加以下字段：
 
@@ -109,6 +109,7 @@ RLinf 可在训练前为 env 和 rollout worker 自动选择配额：先通过�
 兼容性与限制
 ------------
 
+- 受管理的 MPS（``mps.enabled: true``）仅支持同步具身训练入口（``examples/embodiment/train_embodied_agent.py``）；异步训练、离线强化学习与独立评测入口会在配置校验阶段直接拒绝 ``mps.enabled: true``。
 - 使用子进程或 CPU 仿真器（如 LIBERO、CALVIN、Habitat）时，env worker 进程内不会创建 CUDA 上下文，会在 MPS 接入校验阶段超时。
 - 自动调优要求所分配的 GPU 同构、env 与 rollout 的 placement 相同、单环境 ``env.train`` 配置、rollout 至少有两个 pipeline stage，且使用基于 HuggingFace 后端的标准同步具身训练 rollout。
 - 使用 ``runner.use_training_pipeline``、异构多环境（``env.train.envs``）、reward model、ART、ReFL、SuperMimic、RLT、prefix off-policy 训练或其他进程内 CUDA rollout 后端（如 PhyAI engine）时请改用固定配额；子进程 rollout 后端（如 SGLang）暂不支持。

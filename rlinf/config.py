@@ -4917,6 +4917,12 @@ def _validate_ppo_clip_cfg(algorithm_cfg: DictConfig) -> None:
 def validate_cfg(cfg: DictConfig) -> DictConfig:
     load_user_extension_module()
     OmegaConf.set_struct(cfg, True)
+    if bool((cfg.get("mps") or {}).get("enabled", False)):
+        raise ValueError(
+            "mps.enabled=True is only supported by synchronous embodied training "
+            "(examples/embodiment/train_embodied_agent.py). Disable mps.enabled "
+            "for other entry points."
+        )
 
     with open_dict(cfg):
         cfg.runner.per_worker_log = cfg.runner.get("per_worker_log", False)

@@ -620,7 +620,7 @@ for applicability, runnable recipes, tuning parameters, and constraints.
    * - Parameter
      - Description
    * - ``enabled``
-     - Enable managed NVIDIA MPS before training (default ``false``).
+     - Enable managed NVIDIA MPS before synchronous embodied training (``examples/embodiment/train_embodied_agent.py`` only; default ``false``).
    * - ``env_percentage``
      - Optional fixed SM percentage cap (1-100) for env workers; omit both caps for auto-tuning.
    * - ``rollout_percentage``
