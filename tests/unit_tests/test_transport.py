@@ -5653,7 +5653,12 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
 
     # 2. Full Connection P2P round-trip using persistent double-buffered slabs
     #    (slab size shrunk to 4 KB to exercise multi-chunk ping-pong wraparound).
-    def _run_pair(fake_lib: _FakeAscendCLLib, expect_disabled: bool) -> None:
+    def _run_pair(
+        fake_lib: _FakeAscendCLLib,
+        expect_disabled: bool,
+        *,
+        native_ipc: bool = False,
+    ) -> None:
         rt = AscendIpcRuntime(
             fake_lib,
             stream_provider=lambda _d: 1,
@@ -5669,8 +5674,22 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             mp.setattr(
                 AcceleratorUtil,
                 "supports_tensor_ipc",
-                staticmethod(lambda _t: False),
+                staticmethod(lambda _t: native_ipc),
             )
+            if native_ipc:
+                from rlinf.scheduler.transport.accel_plane import AccelPlane
+
+                mp.setattr(
+                    AccelPlane,
+                    "pack_ipc_tensor",
+                    staticmethod(
+                        lambda _t: (_ for _ in ()).throw(
+                            AssertionError(
+                                "native tensor IPC must not preempt DeviceIpcRuntime"
+                            )
+                        )
+                    ),
+                )
 
             port, pair_stores = _make_tcp_stores(2, timeout_s=20)
 
@@ -5783,6 +5802,17 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
                         assert torch.equal(got, exp)
 
                 assert (
+                    conns[0]._get_ready_transport().supports_native_tensor_ipc is False
+                )
+                assert (
+                    conns[0]
+                    ._get_ready_transport()
+                    .preferred_slab_bytes(
+                        torch.device("privateuseone:0"), same_device_ipc=True
+                    )
+                    == 4096
+                )
+                assert (
                     conns[0]._get_ready_transport().device_ipc_slab_disabled
                     is expect_disabled
                 )
@@ -5809,7 +5839,45 @@ def test_ascend_device_ipc_runtime_slab_transfer_fallback_and_teardown(monkeypat
             assert len(fake_lib.imported) == 0
 
     _run_pair(_FakeAscendCLLib(fail_import=False), expect_disabled=False)
+    _run_pair(
+        _FakeAscendCLLib(fail_import=False),
+        expect_disabled=False,
+        native_ipc=True,
+    )
     _run_pair(_FakeAscendCLLib(fail_import=True), expect_disabled=True)
+
+    # Native per-tensor IPC remains the fallback when no DeviceIpcRuntime is available.
+    fallback_spec = ConnectionSpec(
+        name="native_ipc_fallback_probe",
+        peers=(
+            PeerSpec(
+                rank=0,
+                name="np0",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+            PeerSpec(
+                rank=1,
+                name="np1",
+                ip="127.0.0.1",
+                accelerator_type=AcceleratorType.NPU,
+            ),
+        ),
+        master_addr="127.0.0.1",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            AcceleratorUtil, "get_device_ipc_runtime", staticmethod(lambda _t: None)
+        )
+        mp.setattr(
+            AcceleratorUtil, "supports_tensor_ipc", staticmethod(lambda _t: True)
+        )
+        assert (
+            Transport(
+                rank=0, num_channels=1, spec=fallback_spec
+            ).supports_native_tensor_ipc
+            is True
+        )
 
     # 2a. Per-lane fallback isolation: OOM on a second lane (rank 1 -> rank 0)
     #     must fall back only that lane to CPU-SHM while the established lane
