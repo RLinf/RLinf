@@ -38,6 +38,7 @@ from rlinf.cli.launcher import VenvResolver
 from ..env import ShardConfig
 from ..install.manifest import EnvManifest
 from ..sandbox import SandboxRegistry
+from ..wrappers.spec import WrapperSpec
 from .inspector import _EnvInspector
 
 
@@ -254,6 +255,11 @@ class IsolatedVenvProcess:
             )
             raw_ttl = spec.get("lease_ttl_s")
             lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
+            raw_wrappers = spec.get("wrappers")
+            wrappers = [
+                WrapperSpec.from_dict(item)
+                for item in (raw_wrappers if isinstance(raw_wrappers, Sequence) else ())
+            ]
             server = EnvServer.from_manifest(
                 manifest,
                 num_envs=num_envs,
@@ -271,8 +277,9 @@ class IsolatedVenvProcess:
                     seed_offset=int(spec["seed_offset"]),
                     total_num_processes=int(spec["total_num_processes"]),
                     worker_info=worker_info,
-                    wrapper_cfg=spec.get("wrapper_cfg"),
+                    rank=int(spec.get("rank", 0)),
                 ),
+                wrappers=wrappers,
             )
             stop_event = asyncio.Event()
             loop = asyncio.get_running_loop()
@@ -297,10 +304,15 @@ class IsolatedVenvProcess:
                     },
                 )
             if spec.get("announce_banner"):
+                wrappers_part = (
+                    f", wrappers=[{', '.join(server.wrappers)}]"
+                    if server.wrappers
+                    else ""
+                )
                 sys.stdout.write(
                     f"Serving env={server.name} (num_envs={server.num_envs}, "
-                    f"instances={len(server)}, warm={server.warm_count}) "
-                    f"at {server.url}\n"
+                    f"instances={len(server)}, warm={server.warm_count}"
+                    f"{wrappers_part}) at {server.url}\n"
                 )
                 sys.stdout.flush()
             try:

@@ -25,7 +25,6 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -35,7 +34,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 __all__ = ["WorldModelEnv", "load_world_model", "register_backend"]
 
 
-@register_env("world_model", mode=EnvMode.VECTOR, lazy=True)
+@register_env("world_model", batched=True, lazy=True)
 def load_world_model(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`WorldModelEnv`."""
     from rlinf.envs.sim.world_model.env import WorldModelEnv

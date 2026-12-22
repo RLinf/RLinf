@@ -283,7 +283,7 @@ Interfaces to Implement
      - Optional
      - Serialize and restore simulator state when sharing GPUs with training workers.
 
-Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``mode=EnvMode.VECTOR``. If a batched simulator needs an isolated OS process (for example IsaacLab's ``AppLauncher`` or main-thread rendering), keep the class itself a plain ``VectorEnv`` and select ``sandbox="process"`` in registration or config—you do not need subprocess boilerplate inside your simulator class.
+Existing ``gym.Env`` simulator wrappers also work as long as they follow this contract and register with ``batched=True``. If a batched simulator needs an isolated OS process (for example IsaacLab's ``AppLauncher`` or main-thread rendering), keep the class itself a plain ``VectorEnv`` and select ``sandbox="process"`` in registration or config—you do not need subprocess boilerplate inside your simulator class.
 
 Implementation Example
 ~~~~~~~~~~~~~~~~~~~~~~
@@ -437,24 +437,24 @@ Choose the registration level that matches how you use RLinf:
 Out-of-Tree Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~
 
-Decorate your class with ``@register_env`` using ``EnvMode.SESSION`` for single-instance tasks or ``EnvMode.VECTOR`` for batched simulators.
+Decorate your class with ``@register_env``. RLinf infers ``batched=True`` automatically for ``VectorEnv`` subclasses and ``batched=False`` for ``Env`` subclasses.
 
 To set a default sandbox (hosting or injected), pass ``sandbox="process"`` or an injected sandbox name such as ``"nono"`` (see :doc:`../guides/env_server`):
 
 .. code-block:: python
 
-   from rlinf.envs import EnvMode, register_env
+   from rlinf.envs import register_env
 
 
-   @register_env("grid_goal", mode=EnvMode.SESSION)
+   @register_env("grid_goal")
    class GridGoalEnv(Env):
        ...
 
-   @register_env("code_check", mode=EnvMode.SESSION, sandbox="nono")
+   @register_env("code_check", sandbox="nono")
    class CodeCheckEnv(Env):
        ...
 
-   @register_env("point_reach", mode=EnvMode.VECTOR)
+   @register_env("point_reach")
    class PointReachEnv(VectorEnv):
        ...
 
@@ -467,7 +467,6 @@ Because Ray workers run in separate processes, make your environment discoverabl
   .. code-block:: yaml
 
      name: grid_goal
-     mode: session
      loader: "my_pkg.grid_env:GridGoalEnv"
      deps:
        - "numpy>=1.26"
@@ -476,15 +475,15 @@ Because Ray workers run in separate processes, make your environment discoverabl
 Built-In Simulator Registration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-In-tree simulators use the same ``@register_env`` decorator inside their own ``rlinf/envs/sim/<name>/__init__.py``—no central registry file needs editing. Pass ``lazy=True`` on a deferred loader function so optional simulator dependencies load only when selected, and pass ``sandbox="process"`` only if the simulator requires a dedicated child process by default (such as IsaacLab):
+In-tree simulators use the same ``@register_env`` decorator inside their own ``rlinf/envs/sim/<name>/__init__.py``—no central registry file needs editing. Pass ``batched=True, lazy=True`` on a deferred loader function so optional simulator dependencies load only when selected, and pass ``sandbox="process"`` only if the simulator requires a dedicated child process by default (such as IsaacLab):
 
 .. code-block:: python
 
    # rlinf/envs/sim/point_reach/__init__.py
-   from rlinf.envs import EnvMode, register_env
+   from rlinf.envs import register_env
 
 
-   @register_env("point_reach", mode=EnvMode.VECTOR, lazy=True)
+   @register_env("point_reach", batched=True, lazy=True)
    def load_point_reach(_env_cfg=None):
        from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
 

@@ -21,7 +21,7 @@ import pathlib
 import pkgutil
 from typing import Any
 
-from rlinf.envs.env import EnvConfigPolicy, EnvMode
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 _TASKS_IMPORTED = False
@@ -82,7 +82,7 @@ def configure_maniskill_env(
 
 @register_env(
     "maniskill",
-    mode=EnvMode.VECTOR,
+    batched=True,
     lazy=True,
     config_policy=EnvConfigPolicy(validate=configure_maniskill_env),
 )
@@ -96,7 +96,7 @@ def load_maniskill(_env_cfg: Any = None) -> type[Any]:
 
 @register_env(
     "maniskill_rlt",
-    mode=EnvMode.VECTOR,
+    batched=True,
     lazy=True,
     config_policy=EnvConfigPolicy(supports_offload=False),
 )

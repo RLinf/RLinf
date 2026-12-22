@@ -48,6 +48,17 @@ class IsolationLevel(str, Enum):
         return self.value
 
 
+class SandboxMode(str, Enum):
+    """How :class:`EnvServer` pairs a :class:`Sandbox` with an environment."""
+
+    NONE = "none"
+    HOST = "host"
+    INJECT = "inject"
+
+    def __str__(self) -> str:
+        return self.value
+
+
 _SandboxSelfT = TypeVar("_SandboxSelfT", bound="Sandbox")
 
 

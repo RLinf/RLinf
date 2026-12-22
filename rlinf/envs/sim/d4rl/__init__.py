@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv
 
 
-@register_env("d4rl", mode=EnvMode.VECTOR, lazy=True)
+@register_env("d4rl", batched=True, lazy=True)
 def load_d4rl(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`D4RLEnv`."""
     from rlinf.envs.sim.d4rl.d4rl_env import D4RLEnv

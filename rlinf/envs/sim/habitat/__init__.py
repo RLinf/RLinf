@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from .habitat_env import HabitatEnv
 
 
-@register_env("habitat", mode=EnvMode.VECTOR, lazy=True)
+@register_env("habitat", batched=True, lazy=True)
 def load_habitat(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`HabitatEnv`."""
     from rlinf.envs.sim.habitat.habitat_env import HabitatEnv

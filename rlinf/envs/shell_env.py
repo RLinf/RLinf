@@ -19,12 +19,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .env import Env, EnvMode
+from .env import Env
 from .registry import register_env
 from .sandbox.base import ExecResult, Sandbox
 
 
-@register_env("shell", mode=EnvMode.SESSION, sandbox="nono", network=False)
+@register_env("shell", sandbox="nono", network=False)
 class ShellEnv(Env):
     """Minimal shell-command environment executing actions inside a :class:`Sandbox`.
 

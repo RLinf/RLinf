@@ -30,7 +30,7 @@ from typing import Any, ClassVar, TypeVar
 
 from rlinf.utils.ext_module import load_user_extension_module
 
-from .env import EnvConfigPolicy, EnvMode
+from .env import EnvConfigPolicy
 from .install.manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 logger = logging.getLogger(__name__)
@@ -232,7 +232,7 @@ class EnvRegistry:
             # metadata (e.g. deps/sandbox/python); inherit omitted runtime fields.
             overrides: dict[str, Any] = {}
             for field_name in (
-                "mode",
+                "batched",
                 "loader",
                 "physical",
             ):
@@ -329,7 +329,7 @@ class EnvRegistry:
 def register_env(
     name: str,
     *,
-    mode: EnvMode | str = EnvMode.SESSION,
+    batched: bool | None = None,
     lazy: bool = False,
     sandbox: str | None = None,
     physical: bool = False,
@@ -346,15 +346,31 @@ def register_env(
 ) -> Callable[[EnvClsT], EnvClsT]:
     """Decorator registering an environment class, factory, or lazy loader in :class:`EnvRegistry`.
 
-    Set ``lazy=True`` when decorating a deferred class loader ``(env_cfg) -> env_cls``
-    so optional dependencies are imported only when the environment is instantiated.
+    When decorating a class directly (``lazy=False``) and ``batched`` is omitted,
+    ``batched`` is inferred as ``True`` for :class:`VectorEnv` subclasses and
+    ``False`` otherwise. Set ``lazy=True`` when decorating a deferred class loader
+    ``(env_cfg) -> env_cls`` so optional dependencies load only on instantiation.
     """
+    if batched is not None and not isinstance(batched, bool):
+        raise TypeError(
+            f"Expected register_env(..., batched=...) to be bool or None, got "
+            f"{type(batched).__name__} ({batched!r})."
+        )
 
     def _decorator(target: EnvClsT) -> EnvClsT:
-        loader: Any = LazyEnvLoader(target) if lazy else target
+        target_obj: Any = target
+        if batched is not None:
+            resolved_batched = batched
+        elif not lazy and isinstance(target_obj, type):
+            from .vector_env import VectorEnv
+
+            resolved_batched = issubclass(target_obj, VectorEnv)
+        else:
+            resolved_batched = False
+        loader: Any = LazyEnvLoader(target_obj) if lazy else target_obj
         manifest = EnvManifest(
             name=name,
-            mode=EnvMode(mode),
+            batched=resolved_batched,
             sandbox=sandbox,
             loader=loader,
             physical=physical,

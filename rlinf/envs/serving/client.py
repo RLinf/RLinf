@@ -48,6 +48,7 @@ from rlinf.scheduler.transport.codec import CompressionCodec
 
 from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
 from ..sandbox import ExecResult, Sandbox
+from ..wrappers.spec import WrapperLike
 from .inspector import RESERVED_CLIENT_NAMES, STOPPED_HTTP_STATUS, _EnvInspector
 from .server import EnvServer
 
@@ -194,6 +195,7 @@ class EnvClient(Generic[EnvT]):
         lease_active: bool,
         endpoints: dict[str, str] | None,
         server_lease_ttl_s: float | None = None,
+        wrappers: Sequence[str] | None = None,
     ) -> None:
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
@@ -230,6 +232,7 @@ class EnvClient(Generic[EnvT]):
             list(env_table) if env_table is not None else []
         )
         self._methods: frozenset[str] = methods if methods is not None else frozenset()
+        self._wrappers: tuple[str, ...] = tuple(wrappers) if wrappers else ()
         self._meta: dict[str, Any] = dict(meta) if meta is not None else {}
         self._bound_url: str | None = bound_url
         self._local_env_index: int | None = local_env_index
@@ -317,6 +320,7 @@ class EnvClient(Generic[EnvT]):
             lease_active=lease_active,
             endpoints=endpoints,
             server_lease_ttl_s=parent._server_lease_ttl_s,
+            wrappers=parent._wrappers,
         )
         return inst
 
@@ -338,6 +342,7 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
@@ -362,6 +367,7 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
@@ -386,6 +392,7 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
@@ -409,6 +416,7 @@ class EnvClient(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
@@ -436,6 +444,7 @@ class EnvClient(Generic[EnvT]):
                 device=device,
                 lease_ttl_s=lease_ttl_s,
                 shard=shard,
+                wrappers=wrappers,
             )
         else:
             server = EnvServer(
@@ -454,6 +463,7 @@ class EnvClient(Generic[EnvT]):
                 device=device,
                 lease_ttl_s=lease_ttl_s,
                 shard=shard,
+                wrappers=wrappers,
             )
         return cls._from_managed_server(
             server,
@@ -521,6 +531,15 @@ class EnvClient(Generic[EnvT]):
     def methods(self) -> frozenset[str]:
         """Whitelisted public methods advertised by the target :class:`EnvServer`."""
         return self._methods
+
+    @property
+    def wrappers(self) -> tuple[str, ...]:
+        """Ordered server-side wrapper names (innermost to outermost)."""
+        if self._discovered:
+            return self._wrappers
+        if self._managed_server is not None:
+            return self._managed_server.wrappers
+        return self._wrappers
 
     @property
     def num_envs(self) -> int:
@@ -709,6 +728,7 @@ class EnvClient(Generic[EnvT]):
 
                 all_envs: list[EnvEndpointInfo] = []
                 methods: set[str] = set()
+                wrappers: tuple[str, ...] = ()
                 meta: dict[str, Any] = {}
                 env_name = ""
                 discovered_lease_ttl: float | None = None
@@ -740,6 +760,9 @@ class EnvClient(Generic[EnvT]):
                     if shard_env_name:
                         env_name = shard_env_name
                     methods.update(info.get("methods") or ())
+                    raw_wrappers = info.get("wrappers")
+                    if isinstance(raw_wrappers, list) and not wrappers:
+                        wrappers = tuple(str(w) for w in raw_wrappers)
                     if isinstance(info.get("meta"), Mapping):
                         meta.update(info["meta"])
                     raw_envs = info.get("envs")
@@ -784,6 +807,7 @@ class EnvClient(Generic[EnvT]):
                 )
                 self._env_table = all_envs
                 self._methods = frozenset(methods)
+                self._wrappers = wrappers
                 self._meta = meta
                 self._server_lease_ttl_s = discovered_lease_ttl
                 if self._requested_env_index is not None:
@@ -1580,6 +1604,10 @@ class SyncEnvClient(Generic[EnvT]):
     @property
     def methods(self) -> frozenset[str]:
         return self._client.methods
+
+    @property
+    def wrappers(self) -> tuple[str, ...]:
+        return self._client.wrappers
 
     @property
     def num_envs(self) -> int:

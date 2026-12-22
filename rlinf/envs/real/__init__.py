@@ -26,7 +26,6 @@ registers that robot's tasks on its own.
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -68,7 +67,7 @@ def load_tasks() -> None:
     env_module.RealWorldEnv.realworld_setup()
 
 
-@register_env("real", mode=EnvMode.VECTOR, lazy=True, physical=True)
+@register_env("real", batched=True, lazy=True, physical=True)
 def load_real(_env_cfg: Any = None) -> type[Any]:
     """Lazily load :class:`RealWorldEnv` and register all robot tasks."""
     load_tasks()

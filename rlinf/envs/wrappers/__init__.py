@@ -12,8 +12,52 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from rlinf.envs.wrappers.collect_episode import CollectEpisode
-from rlinf.envs.wrappers.insert_delay import InsertDelay
-from rlinf.envs.wrappers.record_video import RecordVideo
+"""Environment wrappers and generic wrapper composition helpers."""
 
-__all__ = ["CollectEpisode", "InsertDelay", "RecordVideo"]
+from __future__ import annotations
+
+import importlib
+from typing import TYPE_CHECKING, Any
+
+from .spec import (
+    WrapperContext,
+    WrapperLike,
+    WrapperSpec,
+    apply_wrappers,
+    build_wrappers_from_cfg,
+    normalize_wrappers,
+)
+
+if TYPE_CHECKING:
+    from .collect_episode import CollectEpisode
+    from .insert_delay import InsertDelay
+    from .record_video import RecordVideo
+
+_LAZY_EXPORTS: dict[str, str] = {
+    "CollectEpisode": ".collect_episode",
+    "InsertDelay": ".insert_delay",
+    "RecordVideo": ".record_video",
+}
+
+__all__ = [
+    "CollectEpisode",
+    "InsertDelay",
+    "RecordVideo",
+    "WrapperContext",
+    "WrapperLike",
+    "WrapperSpec",
+    "apply_wrappers",
+    "build_wrappers_from_cfg",
+    "normalize_wrappers",
+]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve optional heavy wrapper classes lazily so pure-Python serving stays lightweight."""
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module = importlib.import_module(mod_name, __name__)
+    value = getattr(module, name)
+    globals()[name] = value
+    return value

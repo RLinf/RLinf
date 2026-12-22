@@ -19,11 +19,10 @@ from __future__ import annotations
 from importlib import import_module
 from typing import Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 
-@register_env("diffusion", mode=EnvMode.VECTOR, lazy=True)
+@register_env("diffusion", batched=True, lazy=True)
 def load_diffusion(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`GenerationEnv`."""
     from rlinf.envs.sim.diffusion.generation_env import GenerationEnv

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
@@ -33,7 +32,7 @@ def _get_registered_tasks() -> dict[str, type[Any]]:
     }
 
 
-@register_env("isaaclab", mode=EnvMode.VECTOR, lazy=True, sandbox="process")
+@register_env("isaaclab", batched=True, lazy=True, sandbox="process")
 def load_isaaclab(env_cfg: Any = None) -> type[Any]:
     """Resolve an IsaacLab task class from ``env_cfg.init_params.id``."""
     tasks = __getattr__("REGISTER_ISAACLAB_ENVS")

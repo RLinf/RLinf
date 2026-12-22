@@ -26,6 +26,7 @@ from .base import (
     ProcessGroupMixin,
     Sandbox,
     SandboxCapabilities,
+    SandboxMode,
 )
 from .bwrap import BwrapSandbox
 from .container import ContainerSandbox
@@ -49,5 +50,6 @@ __all__ = [
     "ProcessSandbox",
     "Sandbox",
     "SandboxCapabilities",
+    "SandboxMode",
     "SandboxRegistry",
 ]

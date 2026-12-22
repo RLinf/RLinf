@@ -18,13 +18,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.envs.env import EnvConfigPolicy, EnvMode
+from rlinf.envs.env import EnvConfigPolicy
 from rlinf.envs.registry import register_env
 
 
 @register_env(
     "libero",
-    mode=EnvMode.VECTOR,
+    batched=True,
     lazy=True,
     config_policy=EnvConfigPolicy(skip_intermediate_renders_default=False),
 )

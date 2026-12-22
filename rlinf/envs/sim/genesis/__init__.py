@@ -18,11 +18,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 
-@register_env("genesis", mode=EnvMode.VECTOR, lazy=True)
+@register_env("genesis", batched=True, lazy=True)
 def load_genesis(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`GenesisEnv`."""
     from rlinf.envs.sim.genesis.genesis_env import GenesisEnv

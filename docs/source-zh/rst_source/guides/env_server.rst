@@ -63,6 +63,10 @@
 
 对于内部已自行管理多进程池的单场景 CPU 模拟器（如 LIBERO、CALVIN、RoboCasa），无需再套一层 ``process`` 沙箱；要调整内部工作进程的线程数、绑核或 RPC 超时，直接在该环境块下配置 ``process`` 选项即可。
 
+如需挂载自定义服务端 wrapper（位于 ``process`` 沙箱外侧，卸载重启子进程时可保留状态），可在环境块下通过 ``wrappers`` 列表声明目标类与参数，或在 Python 中传给 ``EnvClient.launch``。
+
+具身配置中的 ``video_cfg``、``data_collection`` 与 ``delay_sampler`` 开启时会自动转为对应 wrapper。通过 ``rlinf env serve`` 启动的常驻服务默认不附加 wrapper，实际挂载的 wrapper 会打印在启动日志并暴露在 ``client.wrappers`` 中。
+
 如需接入已启动的常驻环境服务，将 ``env.train.endpoint``\ （或 ``env.eval.endpoint``）设为对应 HTTP 地址。跨节点带宽受限时，可将 ``env.train.transport_compression`` 设为 ``lz4`` 或 ``zstd``。
 
 运行常驻环境服务

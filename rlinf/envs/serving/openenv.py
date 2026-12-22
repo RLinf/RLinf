@@ -24,7 +24,6 @@ import yaml
 
 from rlinf.scheduler.connection.http import HTTPClient
 
-from ..env import EnvMode
 from ..install.manifest import EnvManifest
 from ..shell_env import ShellEnv
 
@@ -95,7 +94,6 @@ class OpenEnvAdapter:
         env_vars = {str(k): str(v) for k, v in (raw.get("env") or {}).items()}
         return EnvManifest(
             name=name,
-            mode=EnvMode.SESSION,
             sandbox="container",
             loader=raw.get("loader") or ShellEnv,
             image=str(image) if image else None,

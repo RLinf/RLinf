@@ -2886,7 +2886,7 @@ def test_cli_env_install_doctor_list_remove_and_install_dir(tmp_path):
     manifest_dir = tmp_path / "my_env_pkg"
     manifest_dir.mkdir()
     (manifest_dir / "manifest.yaml").write_text(
-        "name: cli_demo_env\nmode: session\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+        "name: cli_demo_env\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
         encoding="utf-8",
     )
 

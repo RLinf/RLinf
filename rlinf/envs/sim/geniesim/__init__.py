@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv
 
 
-@register_env("geniesim", mode=EnvMode.VECTOR, lazy=True)
+@register_env("geniesim", batched=True, lazy=True)
 def load_geniesim(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`GenieSimEnv`."""
     from rlinf.envs.sim.geniesim.geniesim_env import GenieSimEnv

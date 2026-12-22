@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv
 
 
-@register_env("embodichain", mode=EnvMode.VECTOR, lazy=True)
+@register_env("embodichain", batched=True, lazy=True)
 def load_embodichain(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`EmbodiChainEnv`."""
     from rlinf.envs.sim.embodichain.embodichain_env import EmbodiChainEnv

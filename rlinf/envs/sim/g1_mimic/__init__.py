@@ -22,11 +22,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 
-@register_env("g1_mimic", mode=EnvMode.VECTOR, lazy=True)
+@register_env("g1_mimic", batched=True, lazy=True)
 def load_g1_mimic(env_cfg: Any = None) -> type[Any]:
     """Resolve training or evaluation G1Mimic environment class."""
     if env_cfg is not None and env_cfg.get("eval_tasks", None):

@@ -30,7 +30,6 @@ if TYPE_CHECKING:
         ActionContext,
         Env,
         EnvConfigPolicy,
-        EnvMode,
         EnvPhase,
         EvalResult,
         ShardConfig,
@@ -66,6 +65,7 @@ if TYPE_CHECKING:
         ProcessSandbox,
         Sandbox,
         SandboxCapabilities,
+        SandboxMode,
         SandboxRegistry,
     )
     from .serving import (
@@ -80,6 +80,12 @@ if TYPE_CHECKING:
     )
     from .shell_env import ShellEnv
     from .vector_env import BatchVectorEnv, VectorEnv
+    from .wrappers import (
+        WrapperContext,
+        WrapperLike,
+        WrapperSpec,
+        build_wrappers_from_cfg,
+    )
 
 
 _LAZY_EXPORTS: dict[str, str] = {
@@ -88,7 +94,6 @@ _LAZY_EXPORTS: dict[str, str] = {
     "BatchVectorEnv": ".vector_env",
     "Env": ".env",
     "EnvConfigPolicy": ".env",
-    "EnvMode": ".env",
     "EnvPhase": ".env",
     "EvalResult": ".env",
     "ShardConfig": ".env",
@@ -135,7 +140,13 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ProcessSandbox": ".sandbox",
     "Sandbox": ".sandbox",
     "SandboxCapabilities": ".sandbox",
+    "SandboxMode": ".sandbox",
     "SandboxRegistry": ".sandbox",
+    # wrappers
+    "WrapperContext": ".wrappers",
+    "WrapperLike": ".wrappers",
+    "WrapperSpec": ".wrappers",
+    "build_wrappers_from_cfg": ".wrappers",
 }
 
 __all__ = [
@@ -151,7 +162,6 @@ __all__ = [
     "EnvInstallPlan",
     "EnvInstaller",
     "EnvManifest",
-    "EnvMode",
     "EnvPhase",
     "EnvRegistry",
     "EnvRegistryStore",
@@ -174,6 +184,7 @@ __all__ = [
     "ResourceSpec",
     "Sandbox",
     "SandboxCapabilities",
+    "SandboxMode",
     "SandboxRegistry",
     "ShardConfig",
     "ShellEnv",
@@ -183,6 +194,10 @@ __all__ = [
     "ToolSchema",
     "VectorEnv",
     "VerifyReport",
+    "WrapperContext",
+    "WrapperLike",
+    "WrapperSpec",
+    "build_wrappers_from_cfg",
     "per_env",
     "register_env",
 ]

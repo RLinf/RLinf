@@ -91,7 +91,7 @@ Each extension point is a registry or an enum. Register the component, select it
 | Policy loss | `@register_policy_loss(name)` in `rlinf/algorithms/registry.py` | `algorithm.loss_type` | `rlinf/algorithms/losses.py` |
 | Rule-based reward | `register_reward(name, cls)` in `rlinf/algorithms/rewards/__init__.py` | `reward.reward_type` | existing rewards in `rlinf/algorithms/rewards/` |
 | Model | `register_model(model_type, builder, category=...)` in `rlinf/models/__init__.py`; embodied policies subclass `BasePolicy` | `model.model_type` | `extending/new_model_fsdp.rst`, `extending/new_model_megatron.rst` |
-| Simulator | `@register_env(name, mode=EnvMode.VECTOR, lazy=True)` in `rlinf/envs/sim/<name>/__init__.py` (auto-discovered by `EnvRegistry`, same API as out-of-tree plugins); optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
+| Simulator | `@register_env(name, batched=True, lazy=True)` in `rlinf/envs/sim/<name>/__init__.py` (auto-discovered by `EnvRegistry`, same API as out-of-tree plugins); optional `prepare_actions(raw_chunk_actions, context)` on the env class | `env.train.env_type`, `env.eval.env_type` | `extending/new_env.rst` |
 | Robot or real-world task | `rlinf/robotics/` and `rlinf/envs/real/`, with fakes in `tests/robot_mocks/` | `env_type: real` | `extending/new_robot.rst`, `extending/new_task.rst` |
 | Task family | a runner in `rlinf/runners/` and an entry script in `examples/` | entry script | `concepts/execution_flow.rst` |
 

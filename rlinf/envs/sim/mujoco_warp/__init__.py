@@ -18,11 +18,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 
-@register_env("mujoco_warp", mode=EnvMode.VECTOR, lazy=True)
+@register_env("mujoco_warp", batched=True, lazy=True)
 def load_mujoco_warp(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`MujocoWarpEnv`."""
     from rlinf.envs.sim.mujoco_warp.mujoco_warp_env import MujocoWarpEnv

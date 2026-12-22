@@ -24,7 +24,7 @@ import asyncio
 import contextlib
 import threading
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from rlinf.scheduler import NodePlacementStrategy, Worker
@@ -33,6 +33,7 @@ from rlinf.scheduler.transport.cpu_plane import SocketStreamIO
 
 from ..install.manifest import EnvManifest
 from ..sandbox import SandboxRegistry
+from ..wrappers.spec import WrapperSpec
 
 
 class EnvServerShardWorker(Worker):
@@ -60,7 +61,7 @@ class EnvServerShardWorker(Worker):
             else int(raw_num_envs)
         )
         envs_per_shard = len(
-            EnvServer.normalize_env_sizes(manifest.mode, shard_num_envs)
+            EnvServer.normalize_env_sizes(manifest.batched, shard_num_envs)
         )
         total_shards = self._world_size
         base_seed_offset = int(spec["seed_offset"]) + self._rank * envs_per_shard
@@ -80,15 +81,11 @@ class EnvServerShardWorker(Worker):
             if spec.get("device") is not None
             else (self._resolve_http_local_device() if self.has_accelerator else None)
         )
-        raw_wrapper_cfg = spec.get("wrapper_cfg")
-        wrapper_cfg = (
-            {
-                **raw_wrapper_cfg,
-                "rank": raw_wrapper_cfg.get("rank", self._rank),
-            }
-            if isinstance(raw_wrapper_cfg, Mapping)
-            else None
-        )
+        raw_wrappers = spec.get("wrappers")
+        wrappers = [
+            WrapperSpec.from_dict(item)
+            for item in (raw_wrappers if isinstance(raw_wrappers, Sequence) else ())
+        ]
         raw_ttl = spec.get("lease_ttl_s")
         lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
         server = EnvServer.from_manifest(
@@ -108,8 +105,9 @@ class EnvServerShardWorker(Worker):
                 seed_offset=base_seed_offset,
                 total_num_processes=total_procs,
                 worker_info=self.worker_info,
-                wrapper_cfg=wrapper_cfg,
+                rank=self._rank,
             ),
+            wrappers=wrappers,
         )
         loop = asyncio.new_event_loop()
         ready = threading.Event()
@@ -207,7 +205,8 @@ class ClusterShardManager:
         self,
         *,
         env_name: str,
-        mode: str,
+        batched: bool,
+        wrappers: Sequence[str] = (),
         shard_spec: dict[str, Any],
         cluster: Any,
         placement: Any,
@@ -298,7 +297,7 @@ class ClusterShardManager:
                 return {
                     "status": "ok",
                     "env_name": env_name,
-                    "mode": mode,
+                    "batched": batched,
                     "num_envs": total_num_envs,
                     "env_sizes": list(env_sizes),
                     "capacity": len(all_envs),
@@ -306,6 +305,7 @@ class ClusterShardManager:
                     "warm_count": warm_total,
                     "envs": list(all_envs),
                     "methods": sorted(methods_union),
+                    "wrappers": list(wrappers),
                     "meta": dict(merged_meta),
                     "phase": reported_phase,
                     "lease_ttl_s": shard_spec.get("lease_ttl_s"),

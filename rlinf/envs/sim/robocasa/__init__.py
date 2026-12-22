@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv
 
 
-@register_env("robocasa", mode=EnvMode.VECTOR, lazy=True)
+@register_env("robocasa", batched=True, lazy=True)
 def load_robocasa(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`RobocasaEnv`."""
     from rlinf.envs.sim.robocasa.robocasa_env import RobocasaEnv

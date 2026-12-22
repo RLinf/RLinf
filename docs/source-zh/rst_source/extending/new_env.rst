@@ -283,7 +283,7 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
      - 可选
      - 与训练 worker 共享 GPU 时序列化并恢复模拟器状态。
 
-已有的 ``gym.Env`` 封装只要满足上述契约并以 ``mode=EnvMode.VECTOR`` 注册，同样可以直接接入。若模拟器需要独立的操作系统进程（如 IsaacLab 的 ``AppLauncher`` 或主线程渲染），环境类本身保持为普通 ``VectorEnv`` 即可，在注册或配置中指定 ``sandbox="process"`` 便由服务端托管，无需在模拟器里自建子进程。
+已有的 ``gym.Env`` 封装只要满足上述契约并以 ``batched=True`` 注册，同样可以直接接入。若模拟器需要独立的操作系统进程（如 IsaacLab 的 ``AppLauncher`` 或主线程渲染），环境类本身保持为普通 ``VectorEnv`` 即可，在注册或配置中指定 ``sandbox="process"`` 便由服务端托管，无需在模拟器里自建子进程。
 
 实现示例
 ~~~~~~~~
@@ -437,24 +437,24 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 仓库外注册
 ~~~~~~~~~~
 
-用 ``@register_env`` 装饰环境类：单实例任务传 ``EnvMode.SESSION``，批量模拟器传 ``EnvMode.VECTOR``。
+使用 ``@register_env`` 装饰环境类即可。RLinf 会自动为 ``VectorEnv`` 子类推断 ``batched=True``，为 ``Env`` 子类推断 ``batched=False``。
 
 需要指定默认托管或注入沙箱时，传入 ``sandbox="process"`` 或注入沙箱名（如 ``"nono"``，参见 :doc:`../guides/env_server`）：
 
 .. code-block:: python
 
-   from rlinf.envs import EnvMode, register_env
+   from rlinf.envs import register_env
 
 
-   @register_env("grid_goal", mode=EnvMode.SESSION)
+   @register_env("grid_goal")
    class GridGoalEnv(Env):
        ...
 
-   @register_env("code_check", mode=EnvMode.SESSION, sandbox="nono")
+   @register_env("code_check", sandbox="nono")
    class CodeCheckEnv(Env):
        ...
 
-   @register_env("point_reach", mode=EnvMode.VECTOR)
+   @register_env("point_reach")
    class PointReachEnv(VectorEnv):
        ...
 
@@ -467,7 +467,6 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
   .. code-block:: yaml
 
      name: grid_goal
-     mode: session
      loader: "my_pkg.grid_env:GridGoalEnv"
      deps:
        - "numpy>=1.26"
@@ -476,15 +475,15 @@ Agent 需要执行不可信命令或编辑文件时（如代码评测或 SWE-ben
 内置模拟器注册
 ~~~~~~~~~~~~~~
 
-仓库内模拟器使用完全相同的 ``@register_env`` 装饰器，直接写在各自目录的 ``rlinf/envs/sim/<name>/__init__.py`` 中，无需修改任何中心注册文件。在延迟加载函数上加 ``lazy=True``，即可确保可选模拟器依赖仅在真正选用时导入；仅在模拟器默认需要独立子进程（如 IsaacLab）时传入 ``sandbox="process"``：
+仓库内模拟器使用完全相同的 ``@register_env`` 装饰器，直接写在各自目录的 ``rlinf/envs/sim/<name>/__init__.py`` 中，无需修改任何中心注册文件。在延迟加载函数上加 ``batched=True, lazy=True``，即可确保可选模拟器依赖仅在真正选用时导入；仅在模拟器默认需要独立子进程（如 IsaacLab）时传入 ``sandbox="process"``：
 
 .. code-block:: python
 
    # rlinf/envs/sim/point_reach/__init__.py
-   from rlinf.envs import EnvMode, register_env
+   from rlinf.envs import register_env
 
 
-   @register_env("point_reach", mode=EnvMode.VECTOR, lazy=True)
+   @register_env("point_reach", batched=True, lazy=True)
    def load_point_reach(_env_cfg=None):
        from rlinf.envs.sim.point_reach.point_reach_env import PointReachEnv
 

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
@@ -27,7 +26,7 @@ if TYPE_CHECKING:
     from .frankasim_env import FrankaSimEnv
 
 
-@register_env("frankasim", mode=EnvMode.VECTOR, lazy=True)
+@register_env("frankasim", batched=True, lazy=True)
 def load_frankasim(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`FrankaSimEnv`."""
     from rlinf.envs.sim.frankasim.frankasim_env import FrankaSimEnv

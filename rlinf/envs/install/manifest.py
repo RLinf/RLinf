@@ -25,8 +25,6 @@ from typing import Any, ClassVar
 
 import yaml
 
-from ..env import EnvMode
-
 
 @dataclass(frozen=True)
 class LazyEnvLoader:
@@ -109,7 +107,8 @@ class EnvManifest:
 
     Attributes:
         name: Unique environment name (e.g. ``"maniskill"``, ``"shell"``).
-        mode: Native interaction style (:attr:`EnvMode.VECTOR` or :attr:`EnvMode.SESSION`).
+        batched: Whether one environment instance natively manages multiple
+            parallel environments (such as a :class:`VectorEnv` simulator).
         sandbox: Optional default sandbox type name (e.g. ``"process"``, ``"local"``,
             ``"nono"``, ``"bwrap"``, ``"container"``), or ``None`` for unsandboxed
             in-process execution.
@@ -131,7 +130,7 @@ class EnvManifest:
     )
 
     name: str
-    mode: EnvMode = EnvMode.SESSION
+    batched: bool = False
     sandbox: str | None = None
     loader: EnvLoaderRef | None = None
     physical: bool = False
@@ -156,16 +155,11 @@ class EnvManifest:
 
     def __post_init__(self) -> None:
         self.validate_safe_name(self.name, field_name="EnvManifest.name")
-        try:
-            coerced_mode = (
-                self.mode if isinstance(self.mode, EnvMode) else EnvMode(self.mode)
+        if not isinstance(self.batched, bool):
+            raise TypeError(
+                f"Expected EnvManifest.batched to be bool, got "
+                f"{type(self.batched).__name__} ({self.batched!r})."
             )
-        except ValueError as exc:
-            raise ValueError(
-                f"Expected EnvManifest.mode in ({EnvMode.VECTOR.value!r}, "
-                f"{EnvMode.SESSION.value!r}), got {self.mode!r}."
-            ) from exc
-        object.__setattr__(self, "mode", coerced_mode)
         if self.sandbox is not None and (
             not isinstance(self.sandbox, str) or not self.sandbox.strip()
         ):
@@ -177,24 +171,6 @@ class EnvManifest:
                 f"Expected EnvManifest.network to be bool, got "
                 f"{type(self.network).__name__} ({self.network!r})."
             )
-
-    @classmethod
-    def embodied(
-        cls,
-        name: str,
-        *,
-        loader: EnvLoaderRef | None = None,
-        sandbox: str | None = None,
-        physical: bool = False,
-    ) -> EnvManifest:
-        """Build a manifest for a vectorized embodied simulator or real-world env."""
-        return cls(
-            name=name,
-            mode=EnvMode.VECTOR,
-            sandbox=sandbox,
-            loader=loader,
-            physical=physical,
-        )
 
     @staticmethod
     def _import_target(ref: str, *, field_name: str) -> Any:
@@ -296,7 +272,7 @@ class EnvManifest:
         """Serialize declarative fields to a JSON/YAML-compatible dict."""
         data: dict[str, Any] = {
             "name": self.name,
-            "mode": self.mode.value,
+            "batched": self.batched,
             "sandbox": self.sandbox,
             "image": self.image,
             "command": list(self.command),
@@ -336,9 +312,17 @@ class EnvManifest:
             if raw_sandbox is not None and str(raw_sandbox).strip()
             else None
         )
+        raw_batched = data.get("batched", False)
+        if raw_batched is None:
+            raw_batched = False
+        if not isinstance(raw_batched, bool):
+            raise TypeError(
+                f"Expected EnvManifest.batched to be bool, got "
+                f"{type(raw_batched).__name__} ({raw_batched!r})."
+            )
         return cls(
             name=str(data["name"]),
-            mode=EnvMode(data.get("mode") or EnvMode.SESSION.value),
+            batched=raw_batched,
             sandbox=sandbox,
             loader=loader,
             physical=bool(data.get("physical", False)),

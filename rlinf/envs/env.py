@@ -23,13 +23,6 @@ from enum import Enum
 from typing import Any, ClassVar
 
 
-class EnvMode(str, Enum):
-    """Execution mode of an environment hosted by :class:`EnvServer`."""
-
-    VECTOR = "vector"
-    SESSION = "session"
-
-
 class EnvPhase(str, Enum):
     """RL lifecycle phase signaled to :class:`EnvServer`."""
 
@@ -129,12 +122,12 @@ class ActionContext:
 
 @dataclass(frozen=True)
 class ShardConfig:
-    """Shard placement and server-side wrapper metadata for distributed :class:`EnvServer`s."""
+    """Shard placement metadata for distributed :class:`EnvServer`s."""
 
     seed_offset: int = 0
     total_num_processes: int = 1
     worker_info: Any = None
-    wrapper_cfg: Mapping[str, Any] | None = None
+    rank: int = 0
 
     def __post_init__(self) -> None:
         if self.seed_offset < 0:
@@ -143,6 +136,8 @@ class ShardConfig:
             raise ValueError(
                 f"Expected total_num_processes > 0, got {self.total_num_processes}."
             )
+        if self.rank < 0:
+            raise ValueError(f"Expected rank >= 0, got {self.rank}.")
 
 
 @dataclass(frozen=True)

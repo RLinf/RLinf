@@ -495,7 +495,7 @@ def test_env_server_client_and_sandboxes_run_without_torch_or_ray(tmp_path: Path
         env_dir = Path({str(tmp_path / "inst")!r})
         installer = EnvInstaller(env_dir=env_dir)
         mfile = Path({str(tmp_path / "manifest.yaml")!r})
-        mfile.write_text("name: pure_py_env\\nmode: session\\nloader: rlinf.envs.shell_env:ShellEnv\\nsandbox: local\\n", encoding="utf-8")
+        mfile.write_text("name: pure_py_env\\nloader: rlinf.envs.shell_env:ShellEnv\\nsandbox: local\\n", encoding="utf-8")
         plan = installer.resolve_plan(mfile)
         rec, rep = installer.install(plan)
         assert rep is not None and rep.passed
@@ -530,7 +530,7 @@ def test_env_server_rejects_string_constructor_and_supports_from_name_and_from_y
     with pytest.raises(TypeError, match="EnvServer.from_name"):
         EnvServer("maniskill")
 
-    @register_env("unit_counter_env", mode="session", override=True)
+    @register_env("unit_counter_env", override=True)
     class _RegCounter(CounterEnv):
         pass
 
@@ -875,7 +875,6 @@ def test_isolated_dir_venv_spawns_direct_child_server_without_parent_proxy(
                 "slot_dir": str(env_dir / "envs" / "iso_counter"),
                 "manifest": {
                     "name": "iso_counter",
-                    "mode": "session",
                     "loader": f"{CounterEnv.__module__}:CounterEnv",
                 },
                 "installed_at": 0.0,
@@ -912,7 +911,7 @@ def test_extension_module_register_runs_exactly_once(tmp_path: Path, monkeypatch
                 global CALLS
                 CALLS += 1
                 EnvRegistry.register(
-                    EnvManifest(name="ext_once_env", mode="session", sandbox="local")
+                    EnvManifest(name="ext_once_env", sandbox="local")
                 )
             """
         ),
@@ -990,7 +989,7 @@ def test_env_worker_server_side_insert_delay_and_resident_server_release(monkeyp
     monkeypatch.setitem(
         EnvRegistry._MANIFESTS,
         "maniskill",
-        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
     )
 
     # 1. Auto-launched EnvServer with server-side InsertDelay wrapper + async wait_delay.
@@ -1363,7 +1362,7 @@ def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeyp
     monkeypatch.setitem(
         EnvRegistry._MANIFESTS,
         "maniskill",
-        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
     )
     for transport in ("ws-stream", "http-frame"):
         train_cfg = OmegaConf.create(
@@ -1377,6 +1376,8 @@ def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeyp
                 "video_cfg": {"save_video": False},
             }
         )
+        from rlinf.envs.wrappers import build_wrappers_from_cfg
+
         with EnvClient.launch(
             VectorSimEnv,
             num_envs=2,
@@ -1384,10 +1385,14 @@ def test_cooperative_stop_unblocks_eval_and_close_env_and_worker_helpers(monkeyp
             shard=ShardConfig(
                 seed_offset=0,
                 total_num_processes=1,
-                wrapper_cfg={"delay_sampler": {"type": "constant", "delay": 0.005}},
+            ),
+            wrappers=build_wrappers_from_cfg(
+                {}, delay_sampler={"type": "constant", "delay": 0.005}
             ),
         ).sync() as root:
+            assert root.wrappers == ("InsertDelay",)
             stage = root[0]
+            assert stage.wrappers == ("InsertDelay",)
             stage.reset()
             w = object.__new__(EnvWorker)
             w.cfg = OmegaConf.create({"env": {"train": train_cfg}})
@@ -1557,6 +1562,8 @@ def test_gym_wrapper_rpc_isolation_is_start_and_async_reset_filtering():
         async def step(self, action: Any):
             return {"a": action}, 1.0, False, False, {}
 
+    from rlinf.envs.wrappers import build_wrappers_from_cfg
+
     # 1. InsertDelay(gym.Env) hides Gymnasium wrapper-introspection methods from RPC,
     #    forwards is_start, and emits zero Gymnasium deprecation warnings.
     with warnings.catch_warnings(record=True) as caught:
@@ -1567,10 +1574,13 @@ def test_gym_wrapper_rpc_isolation_is_start_and_async_reset_filtering():
             shard=ShardConfig(
                 seed_offset=0,
                 total_num_processes=1,
-                wrapper_cfg={"delay_sampler": {"type": "constant", "delay": 0.001}},
+            ),
+            wrappers=build_wrappers_from_cfg(
+                {}, delay_sampler={"type": "constant", "delay": 0.001}
             ),
         ).sync() as root:
             env0 = root[0]
+            assert env0.wrappers == ("InsertDelay",)
             assert "get_wrapper_attr" not in env0.methods
             assert "has_wrapper_attr" not in env0.methods
             assert "set_wrapper_attr" not in env0.methods
@@ -1713,7 +1723,6 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
 
         @register_env(
             "unit_container_decorator_env",
-            mode="session",
             sandbox="container",
             image="python:3.11-slim",
             command=("python3",),
@@ -1840,7 +1849,7 @@ def test_register_env_decorator_fork_guard_phase_cache_and_config_contracts(
         manifest_dir = tmp_path / "async_manifest"
         manifest_dir.mkdir()
         (manifest_dir / "manifest.yaml").write_text(
-            "name: async_loop_env\nmode: session\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+            "name: async_loop_env\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
             encoding="utf-8",
         )
         installer = EnvInstaller(env_dir=env_dir)
@@ -2057,7 +2066,6 @@ def test_cooperative_stop_keyboard_interrupt_and_isolated_cluster_shard_discover
 
     manifest = EnvManifest(
         name="iso_cluster_counter",
-        mode="session",
         loader="test_env_server:CounterEnv",
     )
 
@@ -2122,7 +2130,6 @@ def test_reset_fork_cancel_race_atomic_cleanup_and_fork_task_preservation():
         nonlocal gate_started, gate_release, slow_mode
         manifest = EnvManifest(
             name="slow_task_env",
-            mode="session",
             loader=ShellEnv,
             sandbox="slow_task_sb",
         )
@@ -2574,7 +2581,8 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
 
     asyncio.run(_run())
 
-    # F6: EnvServerShardWorker.start_shard() sets per-shard CollectEpisode rank without mutating spec.
+    # F6: EnvServerShardWorker.start_shard() injects shard rank via ShardConfig/WrapperContext
+    # without mutating spec.
     w = object.__new__(EnvServerShardWorker)
     w._rank = 2
     w._world_size = 3
@@ -2588,7 +2596,6 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
     spec = {
         "manifest": EnvManifest(
             name="shard_rank_test",
-            mode="session",
             loader="test_env_server:CounterEnv",
         ).to_dict(),
         "num_envs": 1,
@@ -2598,16 +2605,31 @@ def test_lock_free_ttl_reap_displaced_fork_close_recursive_fork_and_tainted_cont
         "compression": "none",
         "device": None,
         "lease_ttl_s": 30.0,
-        "wrapper_cfg": {"data_collection": {"enabled": False}},
+        "wrappers": [
+            {
+                "target": "test_env_server:_ContextEchoWrapper",
+                "kwargs": {"tag": "shard"},
+            }
+        ],
     }
     w._shard_spec = spec
     try:
         info = w.start_shard()
         assert info["rank"] == 2
         assert w._server is not None
-        assert w._server._wrapper_cfg is not None
-        assert w._server._wrapper_cfg["rank"] == 2
-        assert "rank" not in spec["wrapper_cfg"]
+        assert w._server._rank == 2
+        assert w._server.wrappers == ("_ContextEchoWrapper",)
+        assert "rank" not in spec["wrappers"][0]["kwargs"]
+        with EnvClient(info["url"]).sync() as shard_cli:
+            assert shard_cli.wrappers == ("_ContextEchoWrapper",)
+            _, rst_info = shard_cli.reset(seed=5)
+            assert rst_info["wrapper_ctx"] == {
+                "tag": "shard",
+                "rank": 2,
+                "num_envs": 1,
+                "env_index": 0,
+                "seed_offset": 2,
+            }
     finally:
         w.stop_shard()
 
@@ -2730,7 +2752,6 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
     shard_spec = {
         "manifest": EnvManifest(
             name="shard_session_demo",
-            mode="session",
             loader=ShellEnv,
             sandbox="local",
         ).to_dict(),
@@ -2743,7 +2764,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         "device": None,
         "lease_ttl_s": 60.0,
         "seed_offset": 0,
-        "wrapper_cfg": None,
+        "wrappers": [],
     }
     shard_workers: list[EnvServerShardWorker] = []
     shard_envs: list[dict[str, Any]] = []
@@ -2933,7 +2954,6 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         task_sandboxes.clear()
         task_manifest = EnvManifest(
             name="recording_task_env",
-            mode="session",
             loader=ShellEnv,
             sandbox="recording_task_sb",
         )
@@ -2965,7 +2985,6 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         )
         tpl_manifest = EnvManifest(
             name="templated_img_env",
-            mode="session",
             loader=ShellEnv,
             sandbox="container",
             image="repo/{task_id}:latest",
@@ -2981,7 +3000,7 @@ def test_review_lifecycle_concurrency_shards_task_sandbox_and_plain_overrides(
         # F8c: task-independent sandboxes pop warm pool, reuse across options changes,
         # and recycle back into the warm pool on release.
         warm_manifest = EnvManifest(
-            name="warm_local_env", mode="session", loader=ShellEnv, sandbox="local"
+            name="warm_local_env", loader=ShellEnv, sandbox="local"
         )
         async with EnvServer.from_manifest(
             warm_manifest, num_envs=2, sandbox=LocalSandbox(), warm_size=2
@@ -3146,7 +3165,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
         # F3: executed ContainerSandbox is healthy mid-episode, not recycled on release/reset
         c_manifest = EnvManifest(
             name="container_warm_demo",
-            mode="session",
             loader=ShellEnv,
             sandbox="container",
             image="python:3.11-slim",
@@ -3220,7 +3238,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
 
         reap_manifest = EnvManifest(
             name="reap_shield_demo",
-            mode="session",
             loader=ShellEnv,
             sandbox="slow_close_reap_sb",
         )
@@ -3268,7 +3285,6 @@ def test_collocated_placement_container_isolation_teardown_shield_phase_and_asyn
         installer = EnvInstaller(env_dir=tmp_path / "inst_root")
         tpl_manifest = EnvManifest(
             name="templated_verify_demo",
-            mode="session",
             loader=ShellEnv,
             sandbox="container",
             image="python:{ver}-slim",
@@ -3339,7 +3355,7 @@ def test_unbounded_timeout_and_nested_omegaconf_interpolation(monkeypatch):
     monkeypatch.setitem(
         EnvRegistry._MANIFESTS,
         "maniskill",
-        EnvManifest(name="maniskill", mode="vector", loader=VectorSimEnv),
+        EnvManifest(name="maniskill", batched=True, loader=VectorSimEnv),
     )
     train_cfg = OmegaConf.create(
         {
@@ -3736,7 +3752,7 @@ def test_phase2_standalone_zero_torch_zero_ray_import(tmp_path: Path):
     ext_file.write_text(
         "from rlinf.envs import EnvManifest, EnvRegistry\n"
         "def register():\n"
-        "    EnvRegistry.register(EnvManifest(name='standalone_ext_env', mode='session', sandbox='local'))\n",
+        "    EnvRegistry.register(EnvManifest(name='standalone_ext_env', sandbox='local'))\n",
         encoding="utf-8",
     )
     script = """
@@ -3756,13 +3772,30 @@ assert "msgpack" not in sys.modules, "SandboxRegistry must stay pure Python"
 assert "torch" not in sys.modules, "RLINF_EXT_MODULE load must not pull torch"
 assert "ray" not in sys.modules, "RLINF_EXT_MODULE load must not pull ray"
 
-from rlinf.envs import BatchVectorEnv, Env, EnvRegistry, ProcessConfig, ProcessSandbox, ShellEnv, per_env
+from rlinf.envs import (
+    BatchVectorEnv,
+    Env,
+    EnvRegistry,
+    ProcessConfig,
+    ProcessSandbox,
+    ShellEnv,
+    WrapperContext,
+    WrapperSpec,
+    build_wrappers_from_cfg,
+    per_env,
+)
 
+built_specs = build_wrappers_from_cfg(
+    {"video_cfg": {"save_video": True, "video_base_dir": "/tmp"}}
+)
+assert [s.display_name for s in built_specs] == ["RecordVideo"]
 assert "torch" not in sys.modules, "torch should not be imported"
 assert "ray" not in sys.modules, "ray should not be imported"
+assert "imageio" not in sys.modules, "imageio should not be imported"
+assert "gymnasium" not in sys.modules, "gymnasium should not be imported"
 assert "maniskill" in EnvRegistry.list_envs()
 assert "standalone_ext_env" in EnvRegistry.list_envs()
-assert EnvRegistry.get("libero").mode == "vector"
+assert EnvRegistry.get("libero").batched is True
 
 class TinyEnv(Env):
     def __init__(self, base=0):
@@ -3899,7 +3932,7 @@ def test_phase2_review_regressions_process_group_sandbox_server_and_batch_vec():
     assert "force" not in inspect.signature(BatchVectorEnv.onload).parameters
 
     # F7: EnvServer.from_manifest honors a custom manifest reusing a built-in name.
-    custom_manifest = EnvManifest(name="libero", mode="vector", loader=VectorSimEnv)
+    custom_manifest = EnvManifest(name="libero", batched=True, loader=VectorSimEnv)
 
     async def _check_custom_manifest():
         async with EnvServer.from_manifest(custom_manifest, num_envs=2) as srv:
@@ -4235,23 +4268,27 @@ def test_env_server_auto_state_offload_preserves_state_and_record_video_wrapper(
     """enable_offload=True auto-enables ProcessEnv respawn offload with RecordVideo outside."""
     from rlinf.envs.process import OffloadMode
     from rlinf.envs.serving.inspector import _EnvInspector
+    from rlinf.envs.wrappers import build_wrappers_from_cfg
 
     video_dir = tmp_path / "videos"
-    wrapper_cfg = {
-        "video_cfg": {
-            "save_video": True,
-            "video_base_dir": str(video_dir),
-            "info_on_video": False,
+    wrapper_specs = build_wrappers_from_cfg(
+        {
+            "video_cfg": {
+                "save_video": True,
+                "video_base_dir": str(video_dir),
+                "info_on_video": False,
+            }
         }
-    }
+    )
 
     async def _run():
         async with EnvServer(
             _StateOffloadVectorEnv,
             num_envs=2,
             env_cfg={"enable_offload": True},
-            shard=ShardConfig(wrapper_cfg=wrapper_cfg),
+            wrappers=wrapper_specs,
         ) as srv:
+            assert srv.wrappers == ("RecordVideo",)
             hosted_env = srv._envs[0].env
             proc_env = _EnvInspector.find_process_env(hosted_env)
             assert proc_env is not None
@@ -4259,6 +4296,7 @@ def test_env_server_auto_state_offload_preserves_state_and_record_video_wrapper(
             assert type(hosted_env).__name__ == "RecordVideo"
 
             async with srv.client() as root:
+                assert root.wrappers == ("RecordVideo",)
                 assert "offload" in root.methods and "onload" in root.methods
                 env0 = root[0]
                 # Pre-reset offload succeeds cleanly via get_state() -> None.
@@ -4665,13 +4703,14 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     from rlinf.envs import (
         ActionContext,
         EnvConfigPolicy,
-        EnvMode,
         IsolationLevel,
         LazyEnvLoader,
         OffloadMode,
+        SandboxMode,
         StartMethod,
         register_env,
     )
+    from rlinf.envs.serving.inspector import _EnvInspector
     from rlinf.envs.sim.libero.libero_env import LiberoEnv
 
     env_dir = tmp_path / "rlinf_dir"
@@ -4679,7 +4718,7 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     reg_data = {
         "version": 1,
         "envs": {
-            # Pre-Phase-2 / minimal built-in entry omitting mode and loader.
+            # Minimal built-in entry omitting batched and loader.
             "libero": {
                 "sandbox": None,
                 "slot_dir": str(env_dir / "envs" / "libero"),
@@ -4695,7 +4734,7 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
                 "slot_dir": str(env_dir / "envs" / "calvin"),
                 "manifest": {
                     "name": "calvin",
-                    "mode": "vector",
+                    "batched": True,
                     "loader": f"{VectorSimEnv.__module__}:VectorSimEnv",
                 },
                 "installed_at": 0.0,
@@ -4704,10 +4743,10 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     }
     (env_dir / "registry.json").write_text(json.dumps(reg_data), encoding="utf-8")
 
-    # Minimal built-in dir manifest preserves EnvMode.VECTOR and LazyEnvLoader.
+    # Minimal built-in dir manifest preserves batched=True and LazyEnvLoader.
     libero_m = EnvRegistry.get("libero", env_dir=env_dir)
     builtin_libero = EnvRegistry.get("libero")
-    assert libero_m.mode is EnvMode.VECTOR
+    assert libero_m.batched is True
     assert libero_m.deps == ("custom-dep",)
     assert libero_m.loader == builtin_libero.loader
     assert isinstance(libero_m.loader, LazyEnvLoader)
@@ -4727,14 +4766,16 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     # LazyEnvLoader round-trips across remote serialization (subprocess / cluster wire format).
     lazy_manifest = EnvManifest(
         name="lazy_wire_demo",
-        mode=EnvMode.VECTOR,
+        batched=True,
         loader=LazyEnvLoader(_load_vector_sim_env),
     )
     wire = lazy_manifest.to_dict(strict_loader=True, context="UnitTest")
+    assert wire["batched"] is True
     assert wire["loader"] == {
         "lazy_resolver": f"{_load_vector_sim_env.__module__}:{_load_vector_sim_env.__qualname__}"
     }
     restored = EnvManifest.from_dict(wire)
+    assert restored.batched is True
     assert isinstance(restored.loader, LazyEnvLoader)
     assert restored.resolve_env_cls() is VectorSimEnv
 
@@ -4752,19 +4793,22 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     deferred = EnvManifest.from_dict(
         {
             "name": "deferred_venv_env",
-            "mode": None,
+            "batched": None,
             "loader": {"lazy_resolver": "nonexistent_venv_only_pkg.mod:load_env"},
         }
     )
+    assert deferred.batched is False
     assert isinstance(deferred.loader, LazyEnvLoader)
     assert deferred.to_dict()["loader"] == {
         "lazy_resolver": "nonexistent_venv_only_pkg.mod:load_env"
     }
+    with pytest.raises(TypeError, match="EnvManifest.batched"):
+        EnvManifest.from_dict({"name": "bad_batched_str", "batched": "true"})
 
-    # EnvConfigPolicy registers separately from EnvManifest and runs during EnvServer.from_yaml().
+    # EnvConfigPolicy registers separately from EnvManifest, @register_env infers
+    # batched=True for VectorEnv subclasses (and False for Env), and policy runs in from_yaml().
     @register_env(
         "unit_policy_env",
-        mode=EnvMode.VECTOR,
         config_policy=EnvConfigPolicy(
             supports_offload=False,
             validate=_custom_policy_validator,
@@ -4774,7 +4818,13 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
     class _PolicyDemoEnv(VectorSimEnv):
         pass
 
+    @register_env("unit_inferred_single_env", override=True)
+    class _SingleDemoEnv(CounterEnv):
+        pass
+
     try:
+        assert EnvRegistry.get("unit_policy_env").batched is True
+        assert EnvRegistry.get("unit_inferred_single_env").batched is False
         assert (
             EnvRegistry.get_config_policy("unit_policy_env").supports_offload is False
         )
@@ -4794,9 +4844,22 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
         assert srv._env_cfg.policy_applied is True
     finally:
         EnvRegistry.unregister("unit_policy_env")
+        EnvRegistry.unregister("unit_inferred_single_env")
 
-    # Enums are real (str, Enum) subclasses with clear members.
-    assert issubclass(EnvMode, str) and EnvMode("vector") is EnvMode.VECTOR
+    with pytest.raises(TypeError, match="batched"):
+        register_env("bad_batched_reg", batched="yes")  # type: ignore[arg-type]
+
+    # Enums are real (str, Enum) subclasses with clear members, and resolve_sandbox_mode returns SandboxMode.
+    assert issubclass(SandboxMode, str) and SandboxMode("inject") is SandboxMode.INJECT
+    assert _EnvInspector.resolve_sandbox_mode("c", CounterEnv, None) is SandboxMode.NONE
+    assert (
+        _EnvInspector.resolve_sandbox_mode("c", CounterEnv, ProcessSandbox())
+        is SandboxMode.HOST
+    )
+    assert (
+        _EnvInspector.resolve_sandbox_mode("s", ShellEnv, LocalSandbox())
+        is SandboxMode.INJECT
+    )
     assert issubclass(OffloadMode, str) and OffloadMode("none") is OffloadMode.NONE
     assert issubclass(StartMethod, str) and StartMethod("spawn") is StartMethod.SPAWN
     assert (
@@ -4808,20 +4871,22 @@ def test_phase2_round2_regressions_dir_registry_builtin_inheritance_and_policy(
 def test_num_envs_sequence_indexing_and_server_side_prepare_actions_rpc():
     from rlinf.envs import ActionContext
 
-    # 1. Validation of num_envs int | Sequence[int] in both VECTOR and SESSION modes.
-    assert EnvServer.normalize_env_sizes("vector", 8) == (8,)
-    assert EnvServer.normalize_env_sizes("vector", [3, 5]) == (3, 5)
-    assert EnvServer.normalize_env_sizes("session", 3) == (1, 1, 1)
-    assert EnvServer.normalize_env_sizes("session", [1, 1]) == (1, 1)
+    # 1. Validation of num_envs int | Sequence[int] for batched vs non-batched envs.
+    assert EnvServer.normalize_env_sizes(True, 8) == (8,)
+    assert EnvServer.normalize_env_sizes(True, [3, 5]) == (3, 5)
+    assert EnvServer.normalize_env_sizes(False, 3) == (1, 1, 1)
+    assert EnvServer.normalize_env_sizes(False, [1, 1]) == (1, 1)
 
-    with pytest.raises(ValueError, match="Session-mode"):
-        EnvServer.normalize_env_sizes("session", [2, 2])
+    with pytest.raises(ValueError, match="Non-batched"):
+        EnvServer.normalize_env_sizes(False, [2, 2])
     with pytest.raises(ValueError, match="non-empty"):
-        EnvServer.normalize_env_sizes("vector", [])
+        EnvServer.normalize_env_sizes(True, [])
     with pytest.raises(ValueError, match="num_envs > 0"):
-        EnvServer.normalize_env_sizes("vector", 0)
+        EnvServer.normalize_env_sizes(True, 0)
     with pytest.raises(TypeError):
-        EnvServer.normalize_env_sizes("vector", True)
+        EnvServer.normalize_env_sizes(True, True)
+    with pytest.raises(TypeError, match="batched"):
+        EnvServer.normalize_env_sizes("vector", 4)  # type: ignore[arg-type]
 
     async def _run():
         # 2. Asymmetric vector num_envs=[3, 5] with client[i], negative indexing, len(), iteration.
@@ -4851,12 +4916,14 @@ def test_num_envs_sequence_indexing_and_server_side_prepare_actions_rpc():
         )
         raw = np.array([[[1.0, 2.0, 0.5]]], dtype=np.float32)
 
+        from rlinf.envs.wrappers import build_wrappers_from_cfg
+
         async with EnvServer(
             _ActionAdaptVectorEnv,
             num_envs=1,
             env_cfg={"scale": 3.0},
-            shard=ShardConfig(
-                wrapper_cfg={"delay_sampler": {"type": "constant", "delay": 0.001}}
+            wrappers=build_wrappers_from_cfg(
+                {}, delay_sampler={"type": "constant", "delay": 0.001}
             ),
         ) as srv:
             async with srv.client() as root:
@@ -4894,7 +4961,6 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
         BatchVectorEnv,
         EnvInstaller,
         EnvManifest,
-        EnvMode,
         EnvRegistry,
     )
     from rlinf.envs.install.manifest import LazyEnvLoader
@@ -4928,7 +4994,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
         with pytest.raises(TimeoutError):
             group.fast()
 
-    # 3. Minimal built-in manifest YAML installed via EnvInstaller keeps mode="vector"
+    # 3. Minimal built-in manifest YAML installed via EnvInstaller keeps batched=True
     #    and loader; custom lazy_resolver manifest survives to_dict() + registry.json.
     env_dir = tmp_path / "env_root"
     installer = EnvInstaller(env_dir=env_dir)
@@ -4936,12 +5002,12 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
     libero_yaml = tmp_path / "libero_manifest.yaml"
     libero_yaml.write_text("name: libero\n", encoding="utf-8")
     plan_libero = installer.resolve_plan(libero_yaml)
-    assert plan_libero.manifest.mode == EnvMode.VECTOR
+    assert plan_libero.manifest.batched is True
     assert plan_libero.sandbox is None
     assert isinstance(plan_libero.manifest.loader, LazyEnvLoader)
     installer.install(plan_libero, verify=False)
     reloaded_libero = EnvRegistry.get("libero", env_dir=env_dir)
-    assert reloaded_libero.mode == EnvMode.VECTOR
+    assert reloaded_libero.batched is True
     assert isinstance(reloaded_libero.loader, LazyEnvLoader)
 
     custom_yaml = tmp_path / "custom_lazy.yaml"
@@ -4949,7 +5015,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
         "\n".join(
             [
                 "name: custom_lazy_sim",
-                "mode: vector",
+                "batched: true",
                 "loader:",
                 "  lazy_resolver: rlinf.envs.sim.libero:load_libero",
             ]
@@ -4963,7 +5029,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
     plan_custom = installer.resolve_plan(custom_yaml)
     installer.install(plan_custom, verify=False)
     reloaded_custom = EnvRegistry.get("custom_lazy_sim", env_dir=env_dir)
-    assert reloaded_custom.mode == EnvMode.VECTOR
+    assert reloaded_custom.batched is True
     assert isinstance(reloaded_custom.loader, LazyEnvLoader)
 
     # 4. SmoothInterveneController rejects non-physical env_type with updated 'real' hint.
@@ -5159,7 +5225,7 @@ def test_review_regressions_fork_eof_manifest_roundtrip_and_smooth_intervene(
 
     dep_manifest = tmp_path / "dep_explicit_py.yaml"
     dep_manifest.write_text(
-        "name: dep_explicit_py\nmode: session\nloader: uninstalled_pkg.env:CustomEnv\ndeps:\n  - packaging\n",
+        "name: dep_explicit_py\nloader: uninstalled_pkg.env:CustomEnv\ndeps:\n  - packaging\n",
         encoding="utf-8",
     )
     plan_unsandboxed = installer.resolve_plan(dep_manifest)
@@ -5320,7 +5386,7 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
     with pytest.raises(ValueError, match="requires an injected sandbox"):
         EnvServer(ShellEnv)
     with pytest.raises(ValueError, match="must declare an Env or VectorEnv"):
-        EnvServer.from_manifest(EnvManifest(name="empty_env", mode="session"))
+        EnvServer.from_manifest(EnvManifest(name="empty_env"))
 
     # Venv + Mode B (injected LocalSandbox): isolated Python server + per-instance workspace.
     wrapper_py = tmp_path / "layer1_py"
@@ -5401,7 +5467,6 @@ def test_env_server_sandbox_modes_venv_process_sandbox_and_injected_sandbox(
         #     ProcessSandbox allows hosting one environment cleanly.
         env_manifest = EnvManifest(
             name="manifest_env_probe",
-            mode="session",
             loader=_TuningProbeEnv,
             sandbox="process",
             env_vars={"RLINF_PROC_TUNING_TAG": "from_manifest"},
@@ -6227,7 +6292,6 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         probe_counter["count"] = 0
         hosted_manifest = EnvManifest(
             name="endpoint_hosted_demo",
-            mode="session",
             loader=_HostedStatefulEnv,
         )
         async with EnvServer.from_manifest(
@@ -6291,28 +6355,19 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
                 rollback_events.append("closed")
                 await super().close()
 
-        from rlinf.envs.serving.inspector import _EnvInspector
-
-        orig_apply = _EnvInspector.apply_wrappers
-
-        def _failing_apply(*args: Any, **kwargs: Any) -> Any:
-            del args, kwargs
+        def _failing_wrapper(env: Any) -> Any:
+            del env
             raise RuntimeError("wrapper boom")
 
-        monkeypatch.setattr(
-            _EnvInspector, "apply_wrappers", staticmethod(_failing_apply)
-        )
-        try:
-            async with EnvServer(
-                _HostedStatefulEnv,
-                num_envs=1,
-                sandbox=_RollbackHostSandbox(),
-            ) as fail_srv:
-                async with fail_srv.client() as fc:
-                    with pytest.raises(RPCError, match="wrapper boom"):
-                        await fc.reset()
-        finally:
-            monkeypatch.setattr(_EnvInspector, "apply_wrappers", orig_apply)
+        async with EnvServer(
+            _HostedStatefulEnv,
+            num_envs=1,
+            sandbox=_RollbackHostSandbox(),
+            wrappers=[_failing_wrapper],
+        ) as fail_srv:
+            async with fail_srv.client() as fc:
+                with pytest.raises(RPCError, match="wrapper boom"):
+                    await fc.reset()
         assert rollback_events == ["closed"]
 
         # F1c: ProcessSandbox preserves blueprint env_vars, rejects post-close host/pause/resume,
@@ -6321,7 +6376,6 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
         await proc_sb.start(
             manifest=EnvManifest(
                 name="proc_bp_check",
-                mode="session",
                 loader=_NativePhaseCounterEnv,
                 env_vars={"FROM_MANIFEST": "2"},
             )
@@ -6375,7 +6429,7 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
 
         loaderless_yaml = tmp_path / "loaderless.yaml"
         loaderless_yaml.write_text(
-            "name: loaderless_env\nmode: session\nsandbox: local\n",
+            "name: loaderless_env\nsandbox: local\n",
             encoding="utf-8",
         )
         with pytest.raises(ValueError, match="must declare an Env or VectorEnv loader"):
@@ -6388,7 +6442,6 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
 
         bad_host_manifest = EnvManifest(
             name="bad_host_combo",
-            mode="session",
             loader=_NativePhaseCounterEnv,
             sandbox="local",
         )
@@ -6420,7 +6473,6 @@ def test_hosted_sandbox_ownership_install_validation_and_env_hygiene(
 
         sb_env_manifest = EnvManifest(
             name="sb_leak_check",
-            mode="session",
             loader=ShellEnv,
             env_vars={"MF_ONLY": "yes"},
         )
@@ -6526,7 +6578,6 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
     EnvRegistry.register(
         EnvManifest(
             name="top_proc_probe",
-            mode="session",
             loader=_TuningProbeEnv,
             sandbox="process",
         )
@@ -6548,7 +6599,7 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
         installer = EnvInstaller(env_dir=inst_root)
         sb_manifest_file = tmp_path / "reinst_sb.yaml"
         sb_manifest_file.write_text(
-            "name: reinst_demo\nmode: session\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
+            "name: reinst_demo\nloader: rlinf.envs.shell_env:ShellEnv\nsandbox: local\n",
             encoding="utf-8",
         )
         _, rep_sb = await installer.ainstall(
@@ -6558,7 +6609,7 @@ def test_serving_config_batch_lease_phase_reinstall_and_writable_actions(
 
         unsb_manifest_file = tmp_path / "reinst_unsb.yaml"
         unsb_manifest_file.write_text(
-            "name: reinst_demo\nmode: session\nloader: test_env_server:CounterEnv\n",
+            "name: reinst_demo\nloader: test_env_server:CounterEnv\n",
             encoding="utf-8",
         )
         plan_unsb = installer.resolve_plan(unsb_manifest_file)
@@ -6608,8 +6659,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
 ) -> None:
     """Verify Round 2 serving, sandbox, and lifecycle invariants."""
     from rlinf.envs.process import OffloadMode
-    from rlinf.envs.registry import EnvMode
-    from rlinf.envs.sandbox import Sandbox
+    from rlinf.envs.sandbox import Sandbox, SandboxMode
     from rlinf.envs.serving.process import IsolatedVenvProcess
     from rlinf.envs.serving.server import EnvPhase
 
@@ -6617,7 +6667,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
     #    and Ray shards still honor env_cfg.process, while explicit sandbox= overrides win.
     proc_manifest = EnvManifest(
         name="proc_default_vec",
-        mode=EnvMode.VECTOR,
+        batched=True,
         sandbox="process",
         loader="test_env_server:VectorSimEnv",
     )
@@ -6644,7 +6694,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         dir=tmp_path,
     )
     eff_sb, eff_mode, _ = rebuilt_default._resolve_sandbox_mode(VectorSimEnv)
-    assert eff_mode == "host"
+    assert eff_mode is SandboxMode.HOST
     assert isinstance(eff_sb, ProcessSandbox)
     assert eff_sb.offload is OffloadMode.PROCESS_RESPAWN
     assert eff_sb.num_threads == 2
@@ -6667,7 +6717,7 @@ def test_launch_spec_sandbox_inheritance_phase_rollback_start_close_race_and_con
         dir=tmp_path,
     )
     exp_sb, exp_mode, _ = rebuilt_explicit._resolve_sandbox_mode(VectorSimEnv)
-    assert exp_mode == "host"
+    assert exp_mode is SandboxMode.HOST
     assert isinstance(exp_sb, ProcessSandbox)
     assert exp_sb.offload is OffloadMode.NONE
     assert exp_sb.num_threads == 4
@@ -7080,3 +7130,181 @@ def test_default_unbounded_timeouts_and_opt_in_lease_reaping():
             assert timed.timed_out is True
 
     asyncio.run(_run())
+
+
+class _TagObsWrapper:
+    """Plain non-gym wrapper appending a tag to observations without wrapper_ctx."""
+
+    def __init__(self, env: Any, *, tag: str) -> None:
+        self.env = env
+        self._tag = tag
+
+    def reset(self, **kwargs: Any):
+        obs, info = self.env.reset(**kwargs)
+        info = dict(info)
+        info.setdefault("tags", []).append(self._tag)
+        return obs, info
+
+    def step(self, action: Any):
+        obs, reward, term, trunc, info = self.env.step(action)
+        info = dict(info)
+        info.setdefault("tags", []).append(self._tag)
+        return obs, reward, term, trunc, info
+
+    def close(self) -> None:
+        self.env.close()
+
+
+class _ContextEchoWrapper:
+    """Wrapper declaring ``wrapper_ctx`` to verify automatic runtime context injection."""
+
+    def __init__(
+        self,
+        env: Any,
+        *,
+        tag: str = "ctx",
+        wrapper_ctx: Any = None,
+    ) -> None:
+        self.env = env
+        self._tag = tag
+        self._ctx = wrapper_ctx
+
+    def reset(self, **kwargs: Any):
+        obs, info = self.env.reset(**kwargs)
+        info = dict(info)
+        info["wrapper_ctx"] = (
+            {
+                "tag": self._tag,
+                "rank": self._ctx.rank,
+                "num_envs": self._ctx.num_envs,
+                "env_index": self._ctx.env_index,
+                "seed_offset": self._ctx.seed_offset,
+            }
+            if self._ctx is not None
+            else None
+        )
+        return obs, info
+
+    def step(self, action: Any):
+        return self.env.step(action)
+
+    def close(self) -> None:
+        self.env.close()
+
+
+def test_env_server_generic_wrappers_composition_context_yaml_and_serialization(
+    tmp_path: Path,
+) -> None:
+    """Verify generic wrappers=[...], WrapperContext, YAML wrappers, and launch-spec serialization."""
+    from rlinf.envs import WrapperSpec
+
+    # 1. Ordered composition with WrapperSpec, functools.partial, and plain callable;
+    #    health() and client.wrappers expose exact inner -> outer names.
+    async def _run() -> None:
+        def _lambda_tag(env: Any) -> Any:
+            return _TagObsWrapper(env, tag="outer_fn")
+
+        async with EnvClient.launch(
+            CounterEnv,
+            num_envs=2,
+            shard=ShardConfig(seed_offset=10, total_num_processes=4, rank=3),
+            wrappers=[
+                WrapperSpec(_TagObsWrapper, kwargs={"tag": "inner"}),
+                functools.partial(_ContextEchoWrapper, tag="mid"),
+                _lambda_tag,
+            ],
+        ) as root:
+            assert root.wrappers == (
+                "_TagObsWrapper",
+                "_ContextEchoWrapper",
+                "_lambda_tag",
+            )
+            health = await root.health()
+            assert health["wrappers"] == [
+                "_TagObsWrapper",
+                "_ContextEchoWrapper",
+                "_lambda_tag",
+            ]
+            slot1 = root[1]
+            assert slot1.wrappers == (
+                "_TagObsWrapper",
+                "_ContextEchoWrapper",
+                "_lambda_tag",
+            )
+            _, info = await slot1.reset(seed=7)
+            assert info["tags"] == ["inner", "outer_fn"]
+            assert info["wrapper_ctx"] == {
+                "tag": "mid",
+                "rank": 3,
+                "num_envs": 1,
+                "env_index": 1,
+                "seed_offset": 11,
+            }
+
+        # 2. EnvServer.from_yaml defaults to zero wrappers when none are enabled,
+        #    and loads generic declarative YAML wrappers: [...] when present.
+        @register_env("unit_yaml_wrap_counter", override=True)
+        class _YamlCounter(CounterEnv):
+            pass
+
+        try:
+            plain_yaml = tmp_path / "plain_env.yaml"
+            plain_yaml.write_text(
+                "env:\n  train:\n    env_type: unit_yaml_wrap_counter\n    total_num_envs: 1\n",
+                encoding="utf-8",
+            )
+            plain_srv = EnvServer.from_yaml(plain_yaml, split="train")
+            assert plain_srv.wrappers == ()
+
+            wrapped_yaml = tmp_path / "wrapped_env.yaml"
+            wrapped_yaml.write_text(
+                textwrap.dedent(
+                    """
+                    env:
+                      train:
+                        env_type: unit_yaml_wrap_counter
+                        total_num_envs: 1
+                        wrappers:
+                          - target: test_env_server:_TagObsWrapper
+                            tag: yaml_inner
+                          - target: test_env_server:_ContextEchoWrapper
+                            tag: yaml_outer
+                    """
+                ),
+                encoding="utf-8",
+            )
+            async with EnvServer.from_yaml(wrapped_yaml, split="train") as yaml_srv:
+                assert yaml_srv.wrappers == ("_TagObsWrapper", "_ContextEchoWrapper")
+                async with yaml_srv.client() as c:
+                    assert c.wrappers == ("_TagObsWrapper", "_ContextEchoWrapper")
+                    _, yinfo = await c.reset(seed=2)
+                    assert yinfo["tags"] == ["yaml_inner"]
+                    assert yinfo["wrapper_ctx"]["tag"] == "yaml_outer"
+        finally:
+            EnvRegistry.unregister("unit_yaml_wrap_counter")
+
+    asyncio.run(_run())
+
+    # 3. Launch spec serializes top-level WrapperSpec / partial cleanly and rejects lambdas.
+    serializable_srv = EnvServer(
+        CounterEnv,
+        shard=ShardConfig(rank=4),
+        wrappers=[
+            functools.partial(_TagObsWrapper, tag="p"),
+            WrapperSpec(_ContextEchoWrapper, kwargs={"tag": "s"}, name="CtxWrap"),
+        ],
+    )
+    spec = serializable_srv._build_launch_spec(context="UnitTest")
+    assert spec["rank"] == 4
+    assert spec["wrappers"] == [
+        {"target": "test_env_server:_TagObsWrapper", "kwargs": {"tag": "p"}},
+        {
+            "target": "test_env_server:_ContextEchoWrapper",
+            "kwargs": {"tag": "s"},
+            "name": "CtxWrap",
+        },
+    ]
+
+    lambda_srv = EnvServer(CounterEnv, wrappers=[lambda e: _TagObsWrapper(e, tag="x")])
+    with pytest.raises(ValueError, match="top-level importable"):
+        lambda_srv._build_launch_spec(context="UnitTest")

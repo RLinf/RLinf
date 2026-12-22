@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Environment inspection, wrapper assembly, and scoped YAML config loading."""
+"""Environment inspection, device normalization, and scoped YAML config loading."""
 
 from __future__ import annotations
 
@@ -26,12 +26,12 @@ import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar
 
 import yaml
 
 from ..env import Env
-from ..sandbox import Sandbox, SandboxCapabilities
+from ..sandbox import Sandbox, SandboxCapabilities, SandboxMode
 from ..vector_env import BatchVectorEnv, VectorEnv
 
 # HTTP status used when a cooperative-stop env raises KeyboardInterrupt so the
@@ -74,6 +74,7 @@ RESERVED_CLIENT_NAMES: frozenset[str] = frozenset(
         "supports_cooperative_stop",
         "sync",
         "url",
+        "wrappers",
     }
 )
 
@@ -242,8 +243,8 @@ class _EnvInspector:
         factory: Callable[..., Any],
         sandbox: Sandbox | None,
         caps: SandboxCapabilities | None = None,
-    ) -> Literal["none", "host", "inject"]:
-        """Validate ``factory`` against ``sandbox`` and return ``'none' | 'host' | 'inject'``."""
+    ) -> SandboxMode:
+        """Validate ``factory`` against ``sandbox`` and return its :class:`SandboxMode`."""
         if sandbox is None:
             if cls.requires_sandbox_arg(factory):
                 raise ValueError(
@@ -251,7 +252,7 @@ class _EnvInspector:
                     "(declares a required 'sandbox' parameter); pass sandbox=... "
                     "(e.g. LocalSandbox() or NonoSandbox())."
                 )
-            return "none"
+            return SandboxMode.NONE
 
         resolved_caps = caps or type(sandbox).probe()
         if cls.accepts_sandbox_arg(factory):
@@ -261,7 +262,7 @@ class _EnvInspector:
                     f"(injected mode), but sandbox {sandbox.sandbox_name!r} does not support "
                     "command/file execution (supports_exec=False)."
                 )
-            return "inject"
+            return SandboxMode.INJECT
 
         if not resolved_caps.supports_env_host:
             raise ValueError(
@@ -270,7 +271,7 @@ class _EnvInspector:
                 "support host_env() (supports_env_host=False). Accept 'sandbox' in "
                 "__init__ for injected mode, or use ProcessSandbox (type: process)."
             )
-        return "host"
+        return SandboxMode.HOST
 
     @staticmethod
     def supports_state_offload(factory: Any) -> bool:
@@ -487,7 +488,7 @@ class _EnvInspector:
     def instantiate(
         factory: Callable[..., Any],
         *,
-        is_vector_mode: bool,
+        batched: bool,
         env_cfg: Any,
         num_envs: int,
         seed_offset: int,
@@ -515,7 +516,7 @@ class _EnvInspector:
         }
         var_kw_keys = (
             ("cfg", "num_envs", "seed_offset", "total_num_processes", "worker_info")
-            if is_vector_mode
+            if batched
             else ("sandbox",)
         )
         kwargs: dict[str, Any] = {}
@@ -523,87 +524,12 @@ class _EnvInspector:
             if key in params:
                 param = params[key]
                 if val is not None or (
-                    is_vector_mode and param.default is inspect.Parameter.empty
+                    batched and param.default is inspect.Parameter.empty
                 ):
                     kwargs[key] = val
             elif has_var_kw and key in var_kw_keys and val is not None:
                 kwargs[key] = val
         return factory(**kwargs)
-
-    @classmethod
-    def build_wrapper_cfg(
-        cls,
-        env_cfg: Any,
-        *,
-        delay_sampler: Any = None,
-        video_sub_dir: str | None = None,
-        rank: int | None = None,
-    ) -> dict[str, Any] | None:
-        """Build the shared server-side wrapper config dict for ``EnvWorker`` and ``EnvServer``."""
-        wrapper_cfg: dict[str, Any] = {}
-        if delay_sampler:
-            wrapper_cfg["delay_sampler"] = delay_sampler
-        video_cfg = cls.cfg_get(env_cfg, "video_cfg", None)
-        if video_cfg is not None and cls.cfg_get(video_cfg, "save_video", False):
-            wrapper_cfg["video_cfg"] = video_cfg
-            if video_sub_dir is not None:
-                wrapper_cfg["video_sub_dir"] = video_sub_dir
-        data_collection = cls.cfg_get(env_cfg, "data_collection", None)
-        if data_collection is not None and cls.cfg_get(
-            data_collection, "enabled", False
-        ):
-            wrapper_cfg["data_collection"] = data_collection
-            if rank is not None:
-                wrapper_cfg["rank"] = rank
-        return wrapper_cfg or None
-
-    @classmethod
-    def apply_wrappers(
-        cls,
-        env: Any,
-        *,
-        wrapper_cfg: Mapping[str, Any] | None,
-        num_envs: int,
-    ) -> Any:
-        """Apply server-side wrappers (``InsertDelay``, ``RecordVideo``, ``CollectEpisode``)."""
-        if not wrapper_cfg:
-            return env
-
-        delay_sampler = wrapper_cfg.get("delay_sampler")
-        if delay_sampler:
-            from ..wrappers import InsertDelay
-
-            env = InsertDelay(env, cls.to_cfg_obj(delay_sampler))
-
-        video_cfg = wrapper_cfg.get("video_cfg")
-        if video_cfg and cls.cfg_get(video_cfg, "save_video", False):
-            from ..wrappers import RecordVideo
-
-            env = RecordVideo(
-                env,
-                cls.to_cfg_obj(video_cfg),
-                video_sub_dir=wrapper_cfg.get("video_sub_dir"),
-            )
-
-        data_collection = wrapper_cfg.get("data_collection")
-        if data_collection and cls.cfg_get(data_collection, "enabled", False):
-            from ..wrappers import CollectEpisode
-
-            dc = cls.to_cfg_obj(data_collection)
-            env = CollectEpisode(
-                env,
-                save_dir=cls.cfg_get(dc, "save_dir"),
-                rank=int(wrapper_cfg.get("rank", 0)),
-                num_envs=num_envs,
-                export_format=cls.cfg_get(dc, "export_format", "pickle_episode"),
-                robot_type=cls.cfg_get(dc, "robot_type", "panda"),
-                fps=cls.cfg_get(dc, "fps", 10),
-                only_success=cls.cfg_get(dc, "only_success", False),
-                finalize_interval=cls.cfg_get(dc, "finalize_interval", 100),
-                resume=bool(cls.cfg_get(dc, "resume", False)),
-                streaming=cls.cfg_get(dc, "streaming", False),
-            )
-        return env
 
     @classmethod
     def is_physical(cls, env_obj: Any) -> bool:

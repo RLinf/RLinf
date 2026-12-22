@@ -389,24 +389,6 @@ class EnvWorker(Worker):
             with contextlib.suppress(Exception):
                 close_fn()
 
-    def _build_server_wrapper_cfg(
-        self,
-        assignment: EnvAssignment,
-        insert_delay: bool,
-    ) -> dict[str, Any] | None:
-        from rlinf.envs.serving.inspector import _EnvInspector
-
-        return _EnvInspector.build_wrapper_cfg(
-            assignment.cfg,
-            delay_sampler=(
-                self.cfg.env.delay_sampler
-                if insert_delay and self.cfg.env.get("delay_sampler", None)
-                else None
-            ),
-            video_sub_dir=assignment.name,
-            rank=self._rank,
-        )
-
     def _env_option(self, env_cfg: DictConfig, key: str, default: Any = None) -> Any:
         """Read an env-level option, falling back to top-level ``cfg.env``."""
         val = env_cfg.get(key, None)
@@ -533,6 +515,7 @@ class EnvWorker(Worker):
         cleanup_stack: contextlib.ExitStack,
     ) -> tuple[list[SyncEnvClient], list[SyncEnvClient]]:
         from rlinf.config import parse_sandboxes_cfg, resolve_env_sandbox
+        from rlinf.envs.wrappers import build_wrappers_from_cfg
 
         env_cfg = assignment.cfg
         top_process = self.cfg.env.get("process", None)
@@ -554,6 +537,16 @@ class EnvWorker(Worker):
             if self.stage_num > 1
             else num_envs_per_stage
         )
+        wrappers = build_wrappers_from_cfg(
+            env_cfg,
+            delay_sampler=(
+                self.cfg.env.delay_sampler
+                if insert_delay and self.cfg.env.get("delay_sampler", None)
+                else None
+            ),
+            video_sub_dir=assignment.name,
+            rank=self._rank,
+        )
         root = EnvClient.launch(
             str(env_cfg.env_type),
             num_envs=stage_num_envs,
@@ -568,8 +561,9 @@ class EnvWorker(Worker):
                 seed_offset=assignment.rank * self.stage_num,
                 total_num_processes=assignment.world_size * self.stage_num,
                 worker_info=self.worker_info,
-                wrapper_cfg=self._build_server_wrapper_cfg(assignment, insert_delay),
+                rank=self._rank,
             ),
+            wrappers=wrappers,
         ).sync()
         cleanup_stack.callback(self._close_env_safely, root)
         root.connect()

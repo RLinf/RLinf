@@ -18,14 +18,13 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
     from .polaris_env import PolarisEnv
 
 
-@register_env("polaris", mode=EnvMode.VECTOR, lazy=True, sandbox="process")
+@register_env("polaris", batched=True, lazy=True, sandbox="process")
 def load_polaris(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`PolarisEnv`."""
     from rlinf.envs.sim.polaris.polaris_env import PolarisEnv

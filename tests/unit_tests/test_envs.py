@@ -117,7 +117,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
 
     from rlinf.envs import (
         ActionContext,
-        EnvMode,
         EnvRegistry,
         LazyEnvLoader,
         ShellEnv,
@@ -166,8 +165,10 @@ def test_unified_env_registry_builtins_actions_and_hooks():
         manifest = EnvRegistry.get(name)
         assert manifest.name == name
         if name == "shell":
+            assert manifest.batched is False
             assert manifest.resolve_env_cls() is ShellEnv
         else:
+            assert manifest.batched is True
             assert isinstance(manifest.loader, LazyEnvLoader)
 
     # Auto-discovery imports zero torch/ray modules and stays order-invariant when a
@@ -270,7 +271,6 @@ def test_unified_env_registry_builtins_actions_and_hooks():
 
     @register_env(
         "unit_registry_action_env",
-        mode=EnvMode.VECTOR,
         override=True,
     )
     class _DummyRegisteredEnv(VectorEnv):
@@ -285,7 +285,9 @@ def test_unified_env_registry_builtins_actions_and_hooks():
             return raw_chunk_actions * 2.0
 
     try:
-        resolved_cls = EnvRegistry.get("unit_registry_action_env").resolve_env_cls()
+        reg_manifest = EnvRegistry.get("unit_registry_action_env")
+        assert reg_manifest.batched is True
+        resolved_cls = reg_manifest.resolve_env_cls()
         assert resolved_cls is _DummyRegisteredEnv
         doubled = resolved_cls.prepare_actions(
             raw.copy(),
@@ -456,7 +458,7 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         return _resolve
 
     import rlinf.envs as envs_module
-    from rlinf.envs import EnvManifest, EnvMode, EnvRegistry, LazyEnvLoader
+    from rlinf.envs import EnvManifest, EnvRegistry, LazyEnvLoader
 
     for name in ("libero", "maniskill"):
         monkeypatch.setitem(
@@ -464,7 +466,7 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
             name,
             EnvManifest(
                 name=name,
-                mode=EnvMode.VECTOR,
+                batched=True,
                 loader=LazyEnvLoader(_make_resolver(name)),
             ),
         )

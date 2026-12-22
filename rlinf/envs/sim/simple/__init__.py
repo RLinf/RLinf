@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from rlinf.envs.env import EnvMode
 from rlinf.envs.registry import register_env
 
 if TYPE_CHECKING:
@@ -26,7 +25,7 @@ if TYPE_CHECKING:
     from rlinf.envs.sim.simple.simple_env import SimpleEnv
 
 
-@register_env("simple", mode=EnvMode.VECTOR, lazy=True)
+@register_env("simple", batched=True, lazy=True)
 def load_simple(_env_cfg: Any = None) -> type[Any]:
     """Lazily import :class:`SimpleEnv`."""
     from rlinf.envs.sim.simple.simple_env import SimpleEnv

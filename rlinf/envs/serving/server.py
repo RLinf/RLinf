@@ -27,8 +27,8 @@ and zero ``ray`` required for single-node use):
   ``--dir`` venvs directly with zero parent proxying, or fans out across a Ray
   :class:`Cluster` with single-URL head discovery.
 - Accounts for all leases under one lock with rollback on failure, applies
-  server-side wrappers (``InsertDelay``, ``RecordVideo``, ``CollectEpisode``),
-  and exposes a validated public-method whitelist over ``POST /rpc``.
+  ordered server-side wrappers (``wrappers=[...]``), and exposes a validated
+  public-method whitelist over ``POST /rpc``.
 """
 
 from __future__ import annotations
@@ -47,13 +47,13 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, overload
 
 from rlinf.cli.launcher import VenvResolver
 from rlinf.scheduler.connection.http import HTTPServer, RPCError, TransportMode
 from rlinf.scheduler.transport.codec import CompressionCodec
 
-from ..env import ActionContext, EnvMode, EnvPhase, EvalResult, ShardConfig
+from ..env import ActionContext, EnvPhase, EvalResult, ShardConfig
 from ..install.manifest import EnvManifest
 from ..process import OffloadMode, ProcessConfig
 from ..registry import EnvRegistry
@@ -62,9 +62,18 @@ from ..sandbox import (
     ProcessSandbox,
     Sandbox,
     SandboxCapabilities,
+    SandboxMode,
     SandboxRegistry,
 )
 from ..vector_env import VectorEnv
+from ..wrappers.spec import (
+    WrapperContext,
+    WrapperLike,
+    WrapperSpec,
+    apply_wrappers,
+    build_wrappers_from_cfg,
+    normalize_wrappers,
+)
 from .inspector import (
     STOPPED_HTTP_STATUS,
     _EnvInspector,
@@ -88,7 +97,7 @@ EnvT = TypeVar("EnvT")
 def _build_hosted_env_instance(
     factory: Callable[..., Any],
     *,
-    is_vector_mode: bool,
+    batched: bool,
     env_cfg: Any,
     num_envs: int,
     seed_offset: int,
@@ -99,7 +108,7 @@ def _build_hosted_env_instance(
     """Construct one raw hosted environment instance (picklable for ``ProcessSandbox``)."""
     return _EnvInspector.instantiate(
         factory,
-        is_vector_mode=is_vector_mode,
+        batched=batched,
         env_cfg=env_cfg,
         num_envs=num_envs,
         seed_offset=seed_offset,
@@ -120,7 +129,7 @@ class _HostedEnv:
     device: Any = None
     env: Any = None
     sandbox: Sandbox | None = None
-    sandbox_mode: Literal["none", "host", "inject"] = "none"
+    sandbox_mode: SandboxMode = SandboxMode.NONE
     sandbox_caps: SandboxCapabilities | None = None
     executor: ThreadPoolExecutor | None = None
     owner_lease_id: str | None = None
@@ -137,12 +146,12 @@ class _HostedEnv:
     @property
     def exec_sandbox(self) -> Sandbox | None:
         """Injected command/file sandbox attached to this instance, if any."""
-        return self.sandbox if self.sandbox_mode == "inject" else None
+        return self.sandbox if self.sandbox_mode is SandboxMode.INJECT else None
 
     @property
     def host_sandbox(self) -> Sandbox | None:
         """Hosting sandbox owning this instance's runtime, if any."""
-        return self.sandbox if self.sandbox_mode == "host" else None
+        return self.sandbox if self.sandbox_mode is SandboxMode.HOST else None
 
     @property
     def is_free(self) -> bool:
@@ -231,7 +240,7 @@ class _EnvTeardown:
     env_to_release: Any | None = None
     env_to_close: Any | None = None
     sandbox: Sandbox | None = None
-    sandbox_mode: Literal["none", "host", "inject"] = "none"
+    sandbox_mode: SandboxMode = SandboxMode.NONE
     can_recycle: bool = False
 
 
@@ -272,6 +281,7 @@ class EnvServer(Generic[EnvT]):
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> None: ...
 
     @overload
@@ -294,6 +304,7 @@ class EnvServer(Generic[EnvT]):
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> None: ...
 
     def __init__(
@@ -315,13 +326,14 @@ class EnvServer(Generic[EnvT]):
         lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> None:
         """Create an :class:`EnvServer` hosting a Python environment class or factory.
 
-        Pass an integer ``num_envs`` for a single batched vector env or ``num_envs``
-        independent session envs, or a sequence of positive integers (e.g.
-        ``num_envs=[32, 32]``) to host multiple batched vector env instances in one
-        server process. Total parallel environments is always ``num_envs`` (or
+        Pass an integer ``num_envs`` for a single batched ``VectorEnv`` or ``num_envs``
+        independent single-instance ``Env``s, or a sequence of positive integers (e.g.
+        ``num_envs=[32, 32]``) to host multiple batched instances in one server
+        process. Total parallel environments is always ``num_envs`` (or
         ``sum(num_envs)``).
 
         To serve a registered or installed environment by name or YAML config,
@@ -337,7 +349,7 @@ class EnvServer(Generic[EnvT]):
             raise TypeError(
                 f"Expected callable Env class or factory, got {env_cls_or_factory!r}."
             )
-        is_vector = isinstance(env_cls_or_factory, type) and issubclass(
+        is_batched = isinstance(env_cls_or_factory, type) and issubclass(
             env_cls_or_factory, VectorEnv
         )
         manifest = EnvManifest(
@@ -345,7 +357,7 @@ class EnvServer(Generic[EnvT]):
             or _EnvInspector.sanitize_env_name(
                 getattr(env_cls_or_factory, "__name__", None)
             ),
-            mode=EnvMode.VECTOR if is_vector else EnvMode.SESSION,
+            batched=is_batched,
             sandbox=sandbox.sandbox_name if sandbox is not None else None,
             loader=env_cls_or_factory,
         )
@@ -366,6 +378,7 @@ class EnvServer(Generic[EnvT]):
             device=device,
             lease_ttl_s=lease_ttl_s,
             shard=shard,
+            wrappers=wrappers,
         )
 
     def _init_from_manifest(
@@ -387,8 +400,9 @@ class EnvServer(Generic[EnvT]):
         device: str | torch.device | None,
         lease_ttl_s: float | None,
         shard: ShardConfig | None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> None:
-        env_sizes = self.normalize_env_sizes(manifest.mode, num_envs)
+        env_sizes = self.normalize_env_sizes(manifest.batched, num_envs)
         if warm_size < 0:
             raise ValueError(f"Expected warm_size >= 0, got {warm_size}.")
         if lease_ttl_s is not None and lease_ttl_s <= 0:
@@ -421,9 +435,8 @@ class EnvServer(Generic[EnvT]):
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
         self._worker_info = shard_cfg.worker_info
-        self._wrapper_cfg: dict[str, Any] | None = (
-            dict(shard_cfg.wrapper_cfg) if shard_cfg.wrapper_cfg is not None else None
-        )
+        self._rank: int = shard_cfg.rank
+        self._wrappers: tuple[WrapperSpec, ...] = normalize_wrappers(wrappers)
 
         self._explicit_sandbox_override: bool = sandbox is not None
         self._sandbox_blueprint, self._sandbox_caps = SandboxRegistry.resolve_with_caps(
@@ -447,7 +460,6 @@ class EnvServer(Generic[EnvT]):
         if env_factory is not None:
             self._resolve_sandbox_mode(env_factory)
 
-        self._is_vector_mode = manifest.mode is EnvMode.VECTOR
         self._capacity = len(env_sizes)
 
         self._http_server: HTTPServer | None = None
@@ -480,17 +492,20 @@ class EnvServer(Generic[EnvT]):
 
     @staticmethod
     def normalize_env_sizes(
-        mode: EnvMode | str, num_envs: int | Sequence[int]
+        batched: bool, num_envs: int | Sequence[int]
     ) -> tuple[int, ...]:
         """Normalize ``num_envs`` into per-instance environment counts.
 
-        - In :attr:`EnvMode.VECTOR`: ``int`` ``n`` produces ``(n,)`` (one batched
+        - When ``batched=True``: ``int`` ``n`` produces ``(n,)`` (one batched
           instance of ``n`` envs); a sequence ``[n0, n1, ...]`` produces
           ``(n0, n1, ...)`` (multiple batched instances).
-        - In :attr:`EnvMode.SESSION`: ``int`` ``n`` produces ``(1,) * n`` (``n``
+        - When ``batched=False``: ``int`` ``n`` produces ``(1,) * n`` (``n``
           single-env instances); a sequence must contain only ``1`` entries.
         """
-        resolved_mode = mode if isinstance(mode, EnvMode) else EnvMode(mode)
+        if not isinstance(batched, bool):
+            raise TypeError(
+                f"Expected bool for batched, got {type(batched).__name__} ({batched!r})."
+            )
         if isinstance(num_envs, bool):
             raise TypeError(
                 f"Expected int or sequence of positive ints for num_envs, got {num_envs!r}."
@@ -498,7 +513,7 @@ class EnvServer(Generic[EnvT]):
         if isinstance(num_envs, int):
             if num_envs <= 0:
                 raise ValueError(f"Expected num_envs > 0, got {num_envs}.")
-            if resolved_mode is EnvMode.VECTOR:
+            if batched:
                 return (num_envs,)
             return (1,) * num_envs
         if isinstance(num_envs, (str, bytes)) or not isinstance(num_envs, Sequence):
@@ -518,9 +533,9 @@ class EnvServer(Generic[EnvT]):
                 raise ValueError(
                     f"Expected positive int entries in num_envs, got {item}."
                 )
-            if resolved_mode is EnvMode.SESSION and item != 1:
+            if not batched and item != 1:
                 raise ValueError(
-                    f"Session-mode environments host 1 env per instance; expected all "
+                    f"Non-batched environments host 1 env per instance; expected all "
                     f"entries == 1 in num_envs, got {list(num_envs)}."
                 )
             sizes.append(item)
@@ -545,6 +560,7 @@ class EnvServer(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` directly from an :class:`EnvManifest`."""
         inst: EnvServer[Any] = cls.__new__(cls)
@@ -565,6 +581,7 @@ class EnvServer(Generic[EnvT]):
             device=device,
             lease_ttl_s=lease_ttl_s,
             shard=shard,
+            wrappers=wrappers,
         )
         return inst
 
@@ -587,6 +604,7 @@ class EnvServer(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` by resolving ``name`` from registry or ``--dir``."""
         manifest = EnvRegistry.get(name, env_dir=dir)
@@ -609,6 +627,7 @@ class EnvServer(Generic[EnvT]):
             device=device,
             lease_ttl_s=lease_ttl_s,
             shard=shard,
+            wrappers=wrappers,
         )
 
     @classmethod
@@ -626,6 +645,7 @@ class EnvServer(Generic[EnvT]):
         device: str | torch.device | None = None,
         lease_ttl_s: float | None = None,
         overrides: Sequence[str] | None = None,
+        wrappers: Sequence[WrapperLike] | None = None,
     ) -> EnvServer[Any]:
         """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file."""
         yaml_path = Path(path).expanduser().resolve()
@@ -683,7 +703,7 @@ class EnvServer(Generic[EnvT]):
             else:
                 shard_count = max(1, int(cluster.num_nodes))
 
-        if manifest.mode is EnvMode.VECTOR:
+        if manifest.batched:
             total_instances = shard_count * stage_num
             num_envs_per_stage = max(1, total_num_envs // total_instances)
             shard_num_envs: int | list[int] = (
@@ -713,10 +733,14 @@ class EnvServer(Generic[EnvT]):
         if raw_warm is None:
             raw_warm = slices.get("env_warm_size")
         warm_size = int(raw_warm) if raw_warm is not None else 0
-        wrapper_cfg = _EnvInspector.build_wrapper_cfg(
-            split_dict_mutable,
-            delay_sampler=slices["delay_sampler"] if split == "train" else None,
-            video_sub_dir=split,
+        resolved_wrappers: Sequence[WrapperLike] = (
+            wrappers
+            if wrappers is not None
+            else build_wrappers_from_cfg(
+                split_dict_mutable,
+                delay_sampler=slices["delay_sampler"] if split == "train" else None,
+                video_sub_dir=split,
+            )
         )
 
         python_override = split_dict_mutable.get("python") or slices.get("env_python")
@@ -739,9 +763,14 @@ class EnvServer(Generic[EnvT]):
             shard=ShardConfig(
                 seed_offset=0,
                 total_num_processes=total_instances,
-                wrapper_cfg=wrapper_cfg or None,
             ),
+            wrappers=resolved_wrappers,
         )
+
+    @property
+    def wrappers(self) -> tuple[str, ...]:
+        """Ordered server-side wrapper names (innermost to outermost)."""
+        return tuple(w.display_name for w in self._wrappers)
 
     @property
     def name(self) -> str:
@@ -861,7 +890,6 @@ class EnvServer(Generic[EnvT]):
         if (
             self._sandbox_blueprint is None
             or self._sandbox_caps is None
-            or self._is_vector_mode
             or not self._sandbox_caps.supports_exec
             or self._sandbox_requires_task_start
         ):
@@ -1008,16 +1036,16 @@ class EnvServer(Generic[EnvT]):
         self, factory: Callable[..., Any]
     ) -> tuple[
         Sandbox | None,
-        Literal["none", "host", "inject"],
+        SandboxMode,
         SandboxCapabilities | None,
     ]:
         """Resolve ``(effective_sandbox, mode, caps)`` from ``factory`` and sandbox caps.
 
-        - Mode ``"inject"``: ``factory`` declares a ``sandbox`` parameter, so a
-          command/workspace sandbox (``supports_exec=True``) is started and injected.
-        - Mode ``"host"``: ``factory`` does not declare ``sandbox``, so the whole
-          ``Env`` or ``VectorEnv`` runs inside a hosting sandbox (``supports_env_host=True``).
-        - Mode ``"none"``: runs in-process directly inside ``EnvServer``.
+        - :attr:`SandboxMode.INJECT`: ``factory`` declares a ``sandbox`` parameter,
+          so a command/workspace sandbox (``supports_exec=True``) is started and injected.
+        - :attr:`SandboxMode.HOST`: ``factory`` does not declare ``sandbox``, so the
+          whole ``Env`` or ``VectorEnv`` runs inside a hosting sandbox (``supports_env_host=True``).
+        - :attr:`SandboxMode.NONE`: runs in-process directly inside ``EnvServer``.
         """
         enable_offload = bool(
             _EnvInspector.cfg_get(self._env_cfg, "enable_offload", False)
@@ -1037,18 +1065,18 @@ class EnvServer(Generic[EnvT]):
                 )
                 if auto_sb.offload is OffloadMode.NONE:
                     auto_sb = auto_sb.with_offload(OffloadMode.PROCESS_RESPAWN)
-                return auto_sb, "host", ProcessSandbox.probe()
-            return None, "none", None
+                return auto_sb, SandboxMode.HOST, ProcessSandbox.probe()
+            return None, SandboxMode.NONE, None
 
         if (
-            mode == "host"
+            mode is SandboxMode.HOST
             and isinstance(sb, ProcessSandbox)
             and proc_cfg is not None
             and not self._explicit_sandbox_override
         ):
             sb = ProcessSandbox.from_process_config(proc_cfg)
         if (
-            mode == "host"
+            mode is SandboxMode.HOST
             and enable_offload
             and isinstance(sb, ProcessSandbox)
             and sb.offload is OffloadMode.NONE
@@ -1064,12 +1092,12 @@ class EnvServer(Generic[EnvT]):
         task: dict[str, Any] | None = None,
         existing_env: Any | None = None,
         existing_sandbox: Sandbox | None = None,
-        existing_sandbox_mode: Literal["none", "host", "inject"] = "none",
+        existing_sandbox_mode: SandboxMode = SandboxMode.NONE,
         existing_sandbox_caps: SandboxCapabilities | None = None,
     ) -> tuple[
         Any | None,
         Sandbox | None,
-        Literal["none", "host", "inject"],
+        SandboxMode,
         SandboxCapabilities | None,
         bool,
         bool,
@@ -1093,7 +1121,7 @@ class EnvServer(Generic[EnvT]):
 
         sb: Sandbox | None = existing_sandbox
         created_sb = False
-        if mode == "inject" and sb is None:
+        if mode is SandboxMode.INJECT and sb is None:
             sb = await self._acquire_sandbox(
                 lease_id=f"env-{entry.env_index}-{uuid.uuid4().hex[:8]}",
                 task=task,
@@ -1107,15 +1135,15 @@ class EnvServer(Generic[EnvT]):
             raw_build_fn = functools.partial(
                 _build_hosted_env_instance,
                 factory,
-                is_vector_mode=self._is_vector_mode,
+                batched=self._manifest.batched,
                 env_cfg=self._env_cfg,
                 num_envs=entry.num_envs,
                 seed_offset=entry.seed_offset,
                 total_num_processes=entry.total_num_processes,
                 worker_info=self._worker_info,
-                sandbox=sb if mode == "inject" else None,
+                sandbox=sb if mode is SandboxMode.INJECT else None,
             )
-            if mode == "host":
+            if mode is SandboxMode.HOST:
                 assert effective_sb is not None
                 host_sb = effective_sb.clone()
                 sb = host_sb
@@ -1139,16 +1167,24 @@ class EnvServer(Generic[EnvT]):
 
             raw_env = await asyncio.shield(build_fut)
 
-            # Server-side wrappers (InsertDelay, RecordVideo, CollectEpisode)
-            # stay outside hosted child processes so buffered frames, delays,
-            # and episode records survive offload/respawn cycles.
-            wrap_fut = entry.submit_sync(
-                _EnvInspector.apply_wrappers,
-                raw_env,
-                wrapper_cfg=self._wrapper_cfg,
-                num_envs=entry.num_envs,
-            )
-            env_obj = await asyncio.shield(wrap_fut)
+            # Server-side wrappers stay outside hosted child processes so
+            # stateful wrappers survive offload/respawn cycles.
+            if self._wrappers:
+                wrapper_ctx = WrapperContext(
+                    num_envs=entry.num_envs,
+                    env_index=entry.env_index,
+                    rank=self._rank,
+                    seed_offset=entry.seed_offset,
+                )
+                wrap_fut = entry.submit_sync(
+                    apply_wrappers,
+                    raw_env,
+                    self._wrappers,
+                    wrapper_ctx,
+                )
+                env_obj = await asyncio.shield(wrap_fut)
+            else:
+                env_obj = raw_env
         except BaseException:
             # Wait for any in-flight constructor thread to settle before closing
             # so constructed envs and hosted ProcessSandboxes are never leaked.
@@ -1162,7 +1198,7 @@ class EnvServer(Generic[EnvT]):
             to_close = (
                 wrapped_env
                 if wrapped_env is not None
-                else (raw_env if mode != "host" else None)
+                else (raw_env if mode is not SandboxMode.HOST else None)
             )
             if to_close is not None:
                 with contextlib.suppress(Exception):
@@ -1180,7 +1216,7 @@ class EnvServer(Generic[EnvT]):
         env_obj: Any | None = None,
         set_env: bool = False,
         sandbox: Sandbox | None = None,
-        sandbox_mode: Literal["none", "host", "inject"] = "none",
+        sandbox_mode: SandboxMode = SandboxMode.NONE,
         sandbox_caps: SandboxCapabilities | None = None,
         set_sandbox: bool = False,
         sandbox_task: dict[str, Any] | None = None,
@@ -1215,7 +1251,9 @@ class EnvServer(Generic[EnvT]):
             if entry.sandbox is not None and entry.sandbox is not sandbox:
                 displaced_sb = entry.sandbox
             entry.sandbox = sandbox
-            entry.sandbox_mode = sandbox_mode if sandbox is not None else "none"
+            entry.sandbox_mode = (
+                sandbox_mode if sandbox is not None else SandboxMode.NONE
+            )
             entry.sandbox_caps = sandbox_caps if sandbox is not None else None
             entry.sandbox_task = (
                 dict(sandbox_task) if (sandbox is not None and sandbox_task) else None
@@ -1301,19 +1339,17 @@ class EnvServer(Generic[EnvT]):
         # Hosting sandboxes share entry.env's lifetime; keep them attached while
         # the hosted instance stays warm across leases and detach only on close.
         detach_sb = entry.sandbox is not None and (
-            close_env or entry.sandbox_mode == "inject"
+            close_env or entry.sandbox_mode is SandboxMode.INJECT
         )
         sb = entry.sandbox if detach_sb else None
-        sb_mode: Literal["none", "host", "inject"] = (
-            entry.sandbox_mode if detach_sb else "none"
-        )
+        sb_mode: SandboxMode = entry.sandbox_mode if detach_sb else SandboxMode.NONE
         if detach_sb:
             entry.sandbox = None
-            entry.sandbox_mode = "none"
+            entry.sandbox_mode = SandboxMode.NONE
             entry.sandbox_caps = None
         can_recycle = (
             allow_recycle
-            and sb_mode == "inject"
+            and sb_mode is SandboxMode.INJECT
             and not was_forked
             and not self._sandbox_requires_task_start
         )
@@ -1347,9 +1383,7 @@ class EnvServer(Generic[EnvT]):
             if entry.owner_lease_id != lease_id:
                 continue
             released += 1
-            should_close_env = not self._is_vector_mode and (
-                entry.exec_sandbox is not None or entry.is_forked
-            )
+            should_close_env = entry.exec_sandbox is not None or entry.is_forked
             td = self._detach_env_locked(
                 entry,
                 close_env=should_close_env,
@@ -1409,9 +1443,9 @@ class EnvServer(Generic[EnvT]):
                         if collect_errors is not None:
                             collect_errors.append(exc)
                 else:
-                    # Outer wrappers (RecordVideo/CollectEpisode) wrap ProcessEnv:
-                    # terminate the child out-of-band first to unblock any hung call,
-                    # then drain entry.executor before flushing/closing wrappers.
+                    # Outer wrappers wrap ProcessEnv: terminate the child
+                    # out-of-band first to unblock any hung call, then drain
+                    # entry.executor before flushing/closing outer wrappers.
                     try:
                         await self._invoke_env_hook(
                             td.entry, proc_env, "close", out_of_band=True
@@ -1702,7 +1736,7 @@ class EnvServer(Generic[EnvT]):
         return {
             "status": "ok",
             "env_name": self._manifest.name,
-            "mode": self._manifest.mode.value,
+            "batched": self._manifest.batched,
             "num_envs": self._num_envs,
             "env_sizes": list(self._env_sizes),
             "capacity": self._capacity,
@@ -1710,6 +1744,7 @@ class EnvServer(Generic[EnvT]):
             "warm_count": len(self._warm_sandboxes),
             "envs": self.env_descriptors(),
             "methods": sorted(self._allowed_methods),
+            "wrappers": list(self.wrappers),
             "meta": dict(self._meta),
             "phase": self._effective_phase,
             "lease_ttl_s": self._lease_ttl_s,
@@ -1878,7 +1913,7 @@ class EnvServer(Generic[EnvT]):
                             and (existing_sb_task or {}) != req_task
                         )
                         or (
-                            existing_sb_mode == "inject"
+                            existing_sb_mode is SandboxMode.INJECT
                             and not existing_sb.is_recyclable()
                         )
                     )
@@ -1895,7 +1930,7 @@ class EnvServer(Generic[EnvT]):
                         existing_env=None if replace_sb else existing_env,
                         existing_sandbox=None if replace_sb else existing_sb,
                         existing_sandbox_mode=(
-                            "none" if replace_sb else existing_sb_mode
+                            SandboxMode.NONE if replace_sb else existing_sb_mode
                         ),
                         existing_sandbox_caps=(
                             None if replace_sb else existing_sb_caps
@@ -2402,7 +2437,7 @@ class EnvServer(Generic[EnvT]):
 
             for b_lease_id, b_gen, b_entry in branch_specs:
                 b_sb: Sandbox | None = None
-                b_sb_mode: Literal["none", "host", "inject"] = "none"
+                b_sb_mode: SandboxMode = SandboxMode.NONE
                 b_sb_caps: SandboxCapabilities | None = None
                 b_env: Any | None = None
                 b_endpoints: dict[str, str] = {}
@@ -2413,7 +2448,7 @@ class EnvServer(Generic[EnvT]):
                             task=parent_options,
                             base_workdir=parent_exec_sb.workdir,
                         )
-                        b_sb_mode = "inject"
+                        b_sb_mode = SandboxMode.INJECT
                         b_sb_caps = parent_sb_caps
                         b_endpoints = dict(b_sb.endpoints)
 
@@ -2712,7 +2747,7 @@ class EnvServer(Generic[EnvT]):
         succeeded: list[_HostedEnv] = []
         try:
             for entry, env_obj, sb, sb_mode, sb_caps in snapshots:
-                if sb is not None and sb_mode == "host":
+                if sb is not None and sb_mode is SandboxMode.HOST:
                     if sb_caps is not None and sb_caps.supports_pause:
                         if offloading:
                             await sb.pause()
@@ -2811,14 +2846,11 @@ class EnvServer(Generic[EnvT]):
             raise RPCError(503, "EnvServer is not running.")
         return await http.dispatch_local(method, path, payload)
 
-    def _serialized_num_envs(self) -> int | list[int]:
-        return list(self._env_sizes) if self._is_vector_mode else self._num_envs
-
     def _build_launch_spec(self, *, context: str) -> dict[str, Any]:
         """Build the JSON-serializable launch payload shared by isolated venvs and Ray shards."""
         return {
             "manifest": self._manifest.to_dict(strict_loader=True, context=context),
-            "num_envs": self._serialized_num_envs(),
+            "num_envs": list(self._env_sizes),
             "python": self._python,
             "sandbox": (
                 self._sandbox_blueprint.to_config()
@@ -2833,7 +2865,8 @@ class EnvServer(Generic[EnvT]):
             "device": str(self._device) if self._device is not None else None,
             "lease_ttl_s": self._lease_ttl_s,
             "seed_offset": self._seed_offset,
-            "wrapper_cfg": _EnvInspector.to_plain_data(self._wrapper_cfg),
+            "rank": self._rank,
+            "wrappers": [w.to_dict(context=context) for w in self._wrappers],
         }
 
     def write_launch_spec(
@@ -2898,7 +2931,8 @@ class EnvServer(Generic[EnvT]):
         self._cluster_manager = manager
         head_http = await manager.start(
             env_name=self._manifest.name,
-            mode=self._manifest.mode.value,
+            batched=self._manifest.batched,
+            wrappers=list(self.wrappers),
             shard_spec=self._build_launch_spec(context="Cluster EnvServer"),
             cluster=self._cluster,
             placement=self._placement,
@@ -2944,7 +2978,7 @@ class EnvServer(Generic[EnvT]):
             for idx, size in enumerate(self._env_sizes)
         ]
 
-        if self._is_vector_mode:
+        if self._manifest.batched:
             for entry in self._envs:
                 if self._closed:
                     raise asyncio.CancelledError
@@ -2957,7 +2991,7 @@ class EnvServer(Generic[EnvT]):
                     _EnvInspector.collect_class_methods(factory)
                 )
             if (
-                sb_mode == "host"
+                sb_mode is SandboxMode.HOST
                 and isinstance(effective_sb, ProcessSandbox)
                 and effective_sb.offload is OffloadMode.PROCESS_RESPAWN
             ):

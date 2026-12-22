@@ -10,10 +10,6 @@ Environment Contracts
    :members:
    :member-order: bysource
 
-.. autoclass:: rlinf.envs.env.EnvMode
-   :members:
-   :member-order: bysource
-
 .. autoclass:: rlinf.envs.env.ActionContext
    :members:
    :member-order: bysource
@@ -44,12 +40,22 @@ Environment Serving
 -------------------
 
 .. autoclass:: rlinf.envs.serving.server.EnvServer
-   :members: from_name, from_yaml, from_manifest, start, close, client, num_envs, env_sizes
+   :members: from_name, from_yaml, from_manifest, start, close, client, num_envs, env_sizes, wrappers
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.serving.client.EnvClient
-   :members: launch, connect, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group
+   :members: launch, connect, close, close_env, sync, reset, step, prepare_actions, chunk_step, evaluate, exec, put_file, get_file, pause, resume, prefetch, fork, cancel_group, wrappers
    :member-order: bysource
+
+.. autoclass:: rlinf.envs.wrappers.spec.WrapperSpec
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.wrappers.spec.WrapperContext
+   :members:
+   :member-order: bysource
+
+.. autofunction:: rlinf.envs.wrappers.spec.build_wrappers_from_cfg
 
 .. autoclass:: rlinf.envs.serving.openenv.OpenEnvAdapter
    :members:
@@ -127,6 +133,10 @@ Sandbox Interface
    :member-order: bysource
 
 .. autoclass:: rlinf.envs.sandbox.base.IsolationLevel
+   :members:
+   :member-order: bysource
+
+.. autoclass:: rlinf.envs.sandbox.base.SandboxMode
    :members:
    :member-order: bysource
 

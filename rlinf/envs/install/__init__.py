@@ -19,7 +19,7 @@ from __future__ import annotations
 import importlib
 from typing import TYPE_CHECKING, Any
 
-from .manifest import EnvManifest, EnvMode, LazyEnvLoader, ResourceSpec
+from .manifest import EnvManifest, LazyEnvLoader, ResourceSpec
 
 if TYPE_CHECKING:
     from .installer import (
@@ -46,7 +46,6 @@ __all__ = [
     "EnvInstallPlan",
     "EnvInstaller",
     "EnvManifest",
-    "EnvMode",
     "EnvRegistryStore",
     "HostFacts",
     "InstalledEnvRecord",

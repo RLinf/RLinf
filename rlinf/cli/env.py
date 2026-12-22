@@ -516,10 +516,15 @@ class EnvCLI:
                     except NotImplementedError:
                         pass
                 async with server:
+                    wrappers_part = (
+                        f", wrappers=[{', '.join(server.wrappers)}]"
+                        if server.wrappers
+                        else ""
+                    )
                     stream.write(
                         f"Serving env={server.name} (num_envs={server.num_envs}, "
-                        f"instances={len(server)}, warm={server.warm_count}) "
-                        f"at {server.url}\n"
+                        f"instances={len(server)}, warm={server.warm_count}"
+                        f"{wrappers_part}) at {server.url}\n"
                     )
                     stream.flush()
                     await stop_event.wait()
