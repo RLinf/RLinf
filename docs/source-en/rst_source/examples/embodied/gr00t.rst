@@ -48,7 +48,7 @@ Fine-tune GR00T (N1.5 / N1.6 / N1.7) on LIBERO with PPO (actor-critic).
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA <gr00t-hardware>` (N1.5, LIBERO · ManiSkill)
+      NVIDIA CUDA · :ref:`AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU <gr00t-hardware>` (N1.5, LIBERO · ManiSkill)
 
 | **You'll do:** install the target GR00T version → download the SFT / task checkpoint → pick a config → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a GR00T LIBERO checkpoint (steps below).
@@ -108,7 +108,7 @@ Setup and Run
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support GR00T N1.5 on LIBERO and ManiSkill, and Ascend also supports N1.6 and N1.7 on LIBERO. N1.6 and N1.7 on AMD and MUSA, and IsaacLab on every non-NVIDIA backend, remain unvalidated.
+NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AMD ROCm, Huawei Ascend CANN, and Moore Threads MUSA support GR00T N1.5 on LIBERO and ManiSkill, and Ascend also supports N1.6 and N1.7 on LIBERO. Kunlunxin XPU supports GR00T N1.5, N1.6, and N1.7. N1.6 and N1.7 on AMD and MUSA, and IsaacLab on every non-NVIDIA backend, remain unvalidated.
 
 .. tab-set::
 
@@ -449,6 +449,54 @@ NVIDIA CUDA supports GR00T N1.5, N1.6, and N1.7 (select a version tab below). AM
              model_path: /path/to/maniskill-gr00t-checkpoint
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
+
+   .. tab-item:: Kunlunxin XPU
+      :sync: kunlun
+
+      **1. Install (LIBERO)**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      Inside the container, create and activate the GR00T N1.5 environment.
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model gr00t --env libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      The model image includes a preconfigured GR00T N1.5 environment. Inside the container, activate the environment and install the RLinf CLI.
+
+      .. code-block:: bash
+
+         source switch_env gr00t
+         pip install rlinf-cli
+
+      **2. Download**
+
+      Download the GR00T N1.5 SFT checkpoint for LIBERO-Spatial.
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Gr00t-SFT-Spatial --local-dir ./RLinf-Gr00t-SFT-Spatial
+
+      .. include:: _model_path.rst
+
+      **3. Launch LIBERO**
+
+      Set the model path in ``examples/embodiment/config/libero_spatial_ppo_gr00t.yaml`` and enable software rendering in the active environment:
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      Start PPO training.
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t
 
 Visualization and Results
 -------------------------

@@ -21,7 +21,7 @@ suite below, then follow its installation and configuration steps:
 - :ref:`LIBERO-Pro / LIBERO-Plus <liberopro-plus-benchmark>` — harder suites that stress generalization with anti-memorization perturbations.
 - :ref:`LIBERO-Mem <libero-mem-benchmark>` — ordered manipulation tasks with explicit observation history for OpenPI short memory.
 
-For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
+For backend setup, open the model instructions: :ref:`OpenVLA-OFT on AMD / Ascend / Kunlunxin XPU <openvla-oft-hardware>`, :ref:`GR00T N1.5 on Ascend / Kunlunxin XPU <gr00t-hardware>`, or :ref:`π₀.₅ on Moore Threads MUSA / Kunlunxin XPU <pi0-hardware>`. These combinations cover standard LIBERO suites; LIBERO-Pro, LIBERO-Plus, and LIBERO-Mem require separate validation.
 
 Overview
 --------
@@ -49,7 +49,7 @@ RL-finetune a VLA on the LIBERO suites; OpenVLA-OFT + GRPO reaches ~98–99% suc
    .. grid-item-card:: Hardware
       :text-align: center
 
-      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA
+      NVIDIA CUDA · AMD ROCm · Huawei Ascend CANN · Moore Threads MUSA · Kunlunxin XPU
 
 | **You'll do:** install deps → download the base model → run ``rlinf train`` → watch ``env/success_once``.
 | **Prerequisites:** :doc:`Installation </rst_source/start/installation>` · a downloaded base checkpoint (steps below).

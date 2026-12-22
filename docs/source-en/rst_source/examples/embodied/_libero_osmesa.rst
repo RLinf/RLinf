@@ -1,4 +1,4 @@
-Use CPU rendering for LIBERO on AMD, Huawei Ascend, and Moore Threads. Set both
+Use CPU rendering for LIBERO on AMD, Huawei Ascend, Moore Threads, and Kunlunxin XPU. Set both
 variables in the active model environment before launching a run:
 
 .. code-block:: bash
@@ -8,6 +8,8 @@ variables in the active model environment before launching a run:
 
 ``rlinf train`` preserves these values. The installer includes the
 ``libosmesa6`` system library through ``requirements/sys_deps.sh``.
+
+.. end-osmesa-env
 
 On AMD Radeon GPUs, LIBERO can render on the GPU instead: set ``MUJOCO_GL`` and
 ``PYOPENGL_PLATFORM`` to ``egl``, and each env worker renders on the GPU

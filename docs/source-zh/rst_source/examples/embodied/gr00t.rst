@@ -44,7 +44,7 @@ GR00T 强化学习
    .. grid-item-card:: 硬件
       :text-align: center
 
-      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA <gr00t-hardware>`\ （N1.5，LIBERO · ManiSkill）
+      NVIDIA CUDA · :ref:`AMD ROCm · 华为昇腾 CANN · 摩尔线程 MUSA · 昆仑芯 XPU <gr00t-hardware>`\ （N1.5，LIBERO · ManiSkill）
 
 | **你将完成：** 安装目标 GR00T 版本 → 下载 SFT / 任务 checkpoint → 选择配置 → 运行 ``rlinf train`` → 观察 ``env/success_once``。
 | **前置条件：** :doc:`安装 </rst_source/start/installation>` · 一个 GR00T LIBERO checkpoint（见下文）。
@@ -104,7 +104,7 @@ GR00T 强化学习
 
 .. include:: _setup_common.rst
 
-NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行，昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行。AMD 与 MUSA 上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
+NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标签页）。AMD ROCm、华为昇腾 CANN 和摩尔线程 MUSA 支持 GR00T N1.5 在 LIBERO 和 ManiSkill 上运行，昇腾还支持 N1.6 与 N1.7 在 LIBERO 上运行。昆仑芯 XPU 支持 GR00T N1.5、N1.6 和 N1.7。AMD 与 MUSA 上的 N1.6、N1.7，以及所有非 NVIDIA 后端上的 IsaacLab，尚未验证。
 
 .. tab-set::
 
@@ -445,6 +445,54 @@ NVIDIA CUDA 支持 GR00T N1.5、N1.6 和 N1.7（在下方选择对应版本标�
              model_path: /path/to/maniskill-gr00t-checkpoint
              obs_converter_type: maniskill
              embodiment_tag: maniskill_widowx
+
+   .. tab-item:: 昆仑芯 XPU
+      :sync: kunlun
+
+      **1. 安装环境（LIBERO）**
+
+      .. include:: _kunlun_libero.rst
+         :end-before: .. model-image
+
+      进入容器后，创建并激活 GR00T N1.5 环境：
+
+      .. code-block:: bash
+
+         pip install rlinf-cli
+         rlinf install --platform kunlun embodied --model gr00t --env libero && source .venv/bin/activate
+
+      .. include:: _kunlun_libero.rst
+         :start-after: .. model-image
+
+      模型镜像已预装 GR00T N1.5 环境。进入容器后，激活该环境并安装 RLinf CLI。
+
+      .. code-block:: bash
+
+         source switch_env gr00t
+         pip install rlinf-cli
+
+      **2. 下载模型**
+
+      下载 GR00T N1.5 的 LIBERO-Spatial SFT checkpoint：
+
+      .. code-block:: bash
+
+         hf download RLinf/RLinf-Gr00t-SFT-Spatial --local-dir ./RLinf-Gr00t-SFT-Spatial
+
+      .. include:: _model_path.rst
+
+      **3. 启动 LIBERO 训练**
+
+      在 ``examples/embodiment/config/libero_spatial_ppo_gr00t.yaml`` 中设置模型路径，并在已激活的环境中启用软件渲染：
+
+      .. include:: _libero_osmesa.rst
+         :end-before: .. end-osmesa-env
+
+      启动 PPO 训练：
+
+      .. code-block:: bash
+
+         rlinf train libero_spatial_ppo_gr00t
 
 可视化与结果
 ----------------------------------------
