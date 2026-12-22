@@ -269,7 +269,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
     ) -> None: ...
@@ -291,7 +291,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
     ) -> None: ...
@@ -312,7 +312,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         name: str | None = None,
         shard: ShardConfig | None = None,
     ) -> None:
@@ -385,14 +385,14 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None,
         compression: CompressionCodec,
         device: str | torch.device | None,
-        lease_ttl_s: float,
+        lease_ttl_s: float | None,
         shard: ShardConfig | None,
     ) -> None:
         env_sizes = self.normalize_env_sizes(manifest.mode, num_envs)
         if warm_size < 0:
             raise ValueError(f"Expected warm_size >= 0, got {warm_size}.")
-        if lease_ttl_s <= 0:
-            raise ValueError(f"Expected lease_ttl_s > 0, got {lease_ttl_s}.")
+        if lease_ttl_s is not None and lease_ttl_s <= 0:
+            raise ValueError(f"Expected lease_ttl_s > 0 or None, got {lease_ttl_s}.")
         resolved_python: str | None = None
         if python is not None:
             if not isinstance(python, (str, Path)) or not str(python).strip():
@@ -415,7 +415,9 @@ class EnvServer(Generic[EnvT]):
         self._placement = placement
         self._compression: CompressionCodec = compression
         self._device = _EnvInspector.normalize_device(device)
-        self._lease_ttl_s = float(lease_ttl_s)
+        self._lease_ttl_s: float | None = (
+            float(lease_ttl_s) if lease_ttl_s is not None else None
+        )
         self._seed_offset = shard_cfg.seed_offset
         self._total_num_processes = shard_cfg.total_num_processes
         self._worker_info = shard_cfg.worker_info
@@ -541,7 +543,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` directly from an :class:`EnvManifest`."""
@@ -583,7 +585,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
     ) -> EnvServer[Any]:
         """Create an :class:`EnvServer` by resolving ``name`` from registry or ``--dir``."""
@@ -622,7 +624,7 @@ class EnvServer(Generic[EnvT]):
         placement: PlacementStrategy | None = None,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         overrides: Sequence[str] | None = None,
     ) -> EnvServer[Any]:
         """Build an :class:`EnvServer` from an RLinf training or evaluation YAML file."""
@@ -827,7 +829,7 @@ class EnvServer(Generic[EnvT]):
         *,
         env_index: int | None = None,
         transport: TransportMode = "auto",
-        timeout_s: float | None = 120.0,
+        timeout_s: float | None = None,
     ) -> EnvClient[EnvT]:
         """Return an :class:`EnvClient` connected directly to this server."""
         from .client import EnvClient
@@ -1488,7 +1490,10 @@ class EnvServer(Generic[EnvT]):
         await asyncio.gather(*(asyncio.shield(t) for t in tasks))
 
     async def _reap_expired_leases_loop(self) -> None:
-        interval = max(0.2, min(5.0, self._lease_ttl_s / 3.0))
+        ttl = self._lease_ttl_s
+        if ttl is None:
+            return
+        interval = max(0.2, min(5.0, ttl / 3.0))
         while not self._closed:
             await asyncio.sleep(interval)
             if self._lease_lock is None:
@@ -1499,14 +1504,14 @@ class EnvServer(Generic[EnvT]):
                 expired = [
                     lid
                     for lid, rec in self._leases.items()
-                    if (now - rec.last_heartbeat) > self._lease_ttl_s
+                    if (now - rec.last_heartbeat) > ttl
                 ]
                 for lid in expired:
                     logger.warning(
                         "EnvServer(%s) reaping expired lease %r after %.1fs idle",
                         self.name,
                         lid,
-                        self._lease_ttl_s,
+                        ttl,
                     )
                     _, work = self._detach_lease_locked(lid)
                     reap_work.extend(work)
@@ -1707,6 +1712,7 @@ class EnvServer(Generic[EnvT]):
             "methods": sorted(self._allowed_methods),
             "meta": dict(self._meta),
             "phase": self._effective_phase,
+            "lease_ttl_s": self._lease_ttl_s,
         }
 
     async def _handle_state(self) -> dict[str, Any]:
@@ -2172,7 +2178,8 @@ class EnvServer(Generic[EnvT]):
         command = body.get("command")
         if command is None:
             raise RPCError(400, "Missing 'command' in /exec request.")
-        timeout_s = float(body.get("timeout_s", 30.0))
+        raw_timeout = body.get("timeout_s")
+        timeout_s = float(raw_timeout) if raw_timeout is not None else None
         cwd = body.get("cwd")
         env_vars = body.get("env")
 
@@ -2975,7 +2982,8 @@ class EnvServer(Generic[EnvT]):
         await http.start()
         if self._closed:
             raise asyncio.CancelledError
-        self._reaper_task = asyncio.create_task(self._reap_expired_leases_loop())
+        if self._lease_ttl_s is not None:
+            self._reaper_task = asyncio.create_task(self._reap_expired_leases_loop())
         self._started = True
 
     async def start(self) -> EnvServer[EnvT]:

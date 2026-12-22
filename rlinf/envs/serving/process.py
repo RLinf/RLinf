@@ -134,7 +134,7 @@ class IsolatedVenvProcess:
         *,
         write_spec: Callable[[Path, Path], None],
         env: dict[str, str],
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Spawn ``<target_python> -m rlinf.envs.serving.process`` and return its ready payload."""
         spec_dir = Path(tempfile.mkdtemp(prefix="rlinf-envsrv-"))
@@ -166,8 +166,8 @@ class IsolatedVenvProcess:
             )
             drain_thread.start()
 
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
+            deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+            while deadline is None or time.monotonic() < deadline:
                 if ready_path.is_file():
                     raw = ready_path.read_text(encoding="utf-8").strip()
                     if raw:
@@ -252,6 +252,8 @@ class IsolatedVenvProcess:
                 if isinstance(raw_num_envs, list)
                 else int(raw_num_envs)
             )
+            raw_ttl = spec.get("lease_ttl_s")
+            lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
             server = EnvServer.from_manifest(
                 manifest,
                 num_envs=num_envs,
@@ -264,7 +266,7 @@ class IsolatedVenvProcess:
                 env_cfg=env_cfg,
                 compression=spec["compression"],
                 device=spec.get("device"),
-                lease_ttl_s=float(spec["lease_ttl_s"]),
+                lease_ttl_s=lease_ttl_s,
                 shard=ShardConfig(
                     seed_offset=int(spec["seed_offset"]),
                     total_num_processes=int(spec["total_num_processes"]),

@@ -143,7 +143,7 @@ class NonoSandbox(LocalWorkspaceSandbox):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:

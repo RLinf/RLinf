@@ -138,7 +138,7 @@ Caveats
 
    Do not share one top-level ``env.endpoint`` when both training and evaluation are enabled in the same run. Set ``env.train.endpoint`` and ``env.eval.endpoint`` separately so training and evaluation clients never contend for the same hosted instances.
 
-Training runs close env workers on both normal and failed exits and release resident instances immediately. After a ``SIGKILL``, the server reclaims inactive instances once the inactivity timeout expires (120 seconds by default).
+Training runs close env workers on both normal and failed exits and release resident instances immediately. By default, resident servers do not expire idle instances automatically; if you need automatic reclamation after a ``SIGKILL``, configure ``lease_ttl_s`` when starting the server.
 
 See Also
 --------

@@ -497,7 +497,6 @@ class EnvInstaller:
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=15.0,
                 )
                 passed = proc.returncode == 0
                 detail = (
@@ -557,10 +556,9 @@ class EnvInstaller:
                         "import importlib, sys; importlib.import_module(sys.argv[1])",
                         resolved_manifest.verify_import,
                     ],
-                    timeout_s=15.0,
                 )
             else:
-                res = await inst.exec("echo rlinf-env-ok", timeout_s=10.0)
+                res = await inst.exec("echo rlinf-env-ok")
             passed = res.exit_code == 0 and not res.timed_out
             detail = (
                 "quick check passed"

@@ -89,6 +89,8 @@ class EnvServerShardWorker(Worker):
             if isinstance(raw_wrapper_cfg, Mapping)
             else None
         )
+        raw_ttl = spec.get("lease_ttl_s")
+        lease_ttl_s = float(raw_ttl) if raw_ttl is not None else None
         server = EnvServer.from_manifest(
             manifest,
             num_envs=shard_num_envs,
@@ -101,7 +103,7 @@ class EnvServerShardWorker(Worker):
             env_cfg=env_cfg,
             compression=spec["compression"],
             device=shard_device,
-            lease_ttl_s=float(spec["lease_ttl_s"]),
+            lease_ttl_s=lease_ttl_s,
             shard=ShardConfig(
                 seed_offset=base_seed_offset,
                 total_num_processes=total_procs,
@@ -126,7 +128,7 @@ class EnvServerShardWorker(Worker):
         ready.wait()
         start_fut = asyncio.run_coroutine_threadsafe(server.start(), loop)
         try:
-            start_fut.result(timeout=120.0)
+            start_fut.result()
         except BaseException:
             start_fut.cancel()
             with contextlib.suppress(Exception):
@@ -263,7 +265,7 @@ class ClusterShardManager:
                 active_total = 0
                 warm_total = 0
                 shard_phases: set[str] = set()
-                timeout = aiohttp.ClientTimeout(total=2.0)
+                timeout = aiohttp.ClientTimeout(total=10.0)
                 async with aiohttp.ClientSession(timeout=timeout) as session:
 
                     async def _query(url: str) -> tuple[int, int, str | None]:
@@ -306,6 +308,7 @@ class ClusterShardManager:
                     "methods": sorted(methods_union),
                     "meta": dict(merged_meta),
                     "phase": reported_phase,
+                    "lease_ttl_s": shard_spec.get("lease_ttl_s"),
                 }
 
             head_http.get("/health", _head_health)

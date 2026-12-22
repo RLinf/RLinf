@@ -90,7 +90,7 @@ class LocalConnection:
     _MAX_SHM_POOL_BYTES: ClassVar[int] = 128 * 1024 * 1024
     _MAX_RECV_CACHED_PER_BUCKET: ClassVar[int] = 2
     _MAX_RECV_BUCKETS: ClassVar[int] = 8
-    _ACK_TIMEOUT_S: ClassVar[float] = 5.0
+    _ACK_TIMEOUT_S: ClassVar[float] = 30.0
 
     def __init__(
         self,

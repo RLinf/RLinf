@@ -98,7 +98,7 @@ Instance Ownership and Lifecycle
 
 Exclusive instance ownership keeps shared and resident servers consistent across concurrent runs and crashes. Allocation is atomic: if capacity is full or the initial reset fails, the server releases every reserved instance before returning an error.
 
-Active clients send lightweight background heartbeats and release their occupied instance immediately on close. If a client crashes, the server reclaims its instances once the inactivity timeout expires. Before returning an instance to the idle pool, the server waits for any in-flight call to finish, puts physical robots into a safe holding state, and runs the environment's optional cleanup hook.
+Active clients release their occupied instance immediately on close. By default, no inactivity timeout is enforced so long training updates never lose instances; if a shared or resident server sets a lease timeout, clients automatically send lightweight background heartbeats and crashed clients are reclaimed after expiry. Before returning an instance to the idle pool, the server waits for any in-flight call to finish, puts physical robots into a safe holding state, and runs the environment's optional cleanup hook.
 
 Four lifecycle operations coordinate rollouts with training updates:
 

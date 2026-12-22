@@ -130,8 +130,8 @@ class EnvClient(Generic[EnvT]):
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        timeout_s: float | None = 120.0,
-        heartbeat_interval_s: float = 15.0,
+        timeout_s: float | None = None,
+        heartbeat_interval_s: float | None = None,
     ) -> None:
         """Connect to an existing :class:`EnvServer` at ``endpoint``.
 
@@ -180,7 +180,7 @@ class EnvClient(Generic[EnvT]):
         compression: CompressionCodec,
         device: str | torch.device | None,
         timeout_s: float | None,
-        heartbeat_interval_s: float,
+        heartbeat_interval_s: float | None,
         managed_server: EnvServer[Any] | None,
         shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] | None,
         root_owner: bool,
@@ -193,6 +193,7 @@ class EnvClient(Generic[EnvT]):
         bound_env_num_envs: int | None,
         lease_active: bool,
         endpoints: dict[str, str] | None,
+        server_lease_ttl_s: float | None = None,
     ) -> None:
         self._seed_urls: list[str] = seed_urls
         self._requested_env_index: int | None = (
@@ -205,7 +206,12 @@ class EnvClient(Generic[EnvT]):
         self._timeout_s: float | None = (
             float(timeout_s) if timeout_s is not None else None
         )
-        self._heartbeat_interval_s = float(heartbeat_interval_s)
+        self._heartbeat_interval_s: float | None = (
+            float(heartbeat_interval_s) if heartbeat_interval_s is not None else None
+        )
+        self._server_lease_ttl_s: float | None = (
+            float(server_lease_ttl_s) if server_lease_ttl_s is not None else None
+        )
 
         self._managed_server: EnvServer[Any] | None = managed_server
         self._shared_clients: dict[str, HTTPClient | _InProcessHTTPClient] = (
@@ -257,7 +263,7 @@ class EnvClient(Generic[EnvT]):
             compression=compression,
             device=device,
             timeout_s=timeout_s,
-            heartbeat_interval_s=15.0,
+            heartbeat_interval_s=None,
             managed_server=server,
             shared_clients=None,
             root_owner=True,
@@ -310,6 +316,7 @@ class EnvClient(Generic[EnvT]):
             bound_env_num_envs=bound_env_num_envs,
             lease_active=lease_active,
             endpoints=endpoints,
+            server_lease_ttl_s=parent._server_lease_ttl_s,
         )
         return inst
 
@@ -329,12 +336,12 @@ class EnvClient(Generic[EnvT]):
         warm_size: int = 0,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float | None = 120.0,
+        timeout_s: float | None = None,
     ) -> EnvClient[_LaunchEnvT]: ...
 
     @overload
@@ -353,12 +360,12 @@ class EnvClient(Generic[EnvT]):
         warm_size: int = 0,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float | None = 120.0,
+        timeout_s: float | None = None,
     ) -> EnvClient[_LaunchEnvT]: ...
 
     @overload
@@ -377,12 +384,12 @@ class EnvClient(Generic[EnvT]):
         warm_size: int = 0,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float | None = 120.0,
+        timeout_s: float | None = None,
     ) -> EnvClient[Any]: ...
 
     @classmethod
@@ -400,12 +407,12 @@ class EnvClient(Generic[EnvT]):
         warm_size: int = 0,
         compression: CompressionCodec = "none",
         device: str | torch.device | None = None,
-        lease_ttl_s: float = 120.0,
+        lease_ttl_s: float | None = None,
         shard: ShardConfig | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
         transport: TransportMode = "auto",
-        timeout_s: float | None = 120.0,
+        timeout_s: float | None = None,
     ) -> EnvClient[Any]:
         """Create an :class:`EnvClient` backed by a managed :class:`EnvServer`.
 
@@ -579,9 +586,7 @@ class EnvClient(Generic[EnvT]):
                     transport=self._transport,
                     compression=self._compression,
                     device=self._device,
-                    timeout_s=(
-                        self._timeout_s if self._timeout_s is not None else 120.0
-                    ),
+                    timeout_s=self._timeout_s,
                 )
             self._shared_clients[normalized] = client
         return client
@@ -641,8 +646,15 @@ class EnvClient(Generic[EnvT]):
                 f"found envs={check_envs}."
             )
 
+    def _effective_heartbeat_interval_s(self) -> float:
+        if self._heartbeat_interval_s is not None:
+            return self._heartbeat_interval_s
+        if self._server_lease_ttl_s is not None and self._server_lease_ttl_s > 0:
+            return max(0.1, min(15.0, self._server_lease_ttl_s / 3.0))
+        return 0.0
+
     def _ensure_heartbeat_running(self) -> None:
-        if self._closed or self._heartbeat_interval_s <= 0:
+        if self._closed or self._effective_heartbeat_interval_s() <= 0:
             return
         if self._heartbeat_task is not None and not self._heartbeat_task.done():
             return
@@ -654,7 +666,10 @@ class EnvClient(Generic[EnvT]):
 
     async def _heartbeat_loop(self) -> None:
         while not self._closed:
-            await asyncio.sleep(self._heartbeat_interval_s)
+            interval = self._effective_heartbeat_interval_s()
+            if interval <= 0:
+                return
+            await asyncio.sleep(interval)
             if self._closed or not self._lease_active or self._bound_url is None:
                 continue
             with contextlib.suppress(Exception):
@@ -696,9 +711,18 @@ class EnvClient(Generic[EnvT]):
                 methods: set[str] = set()
                 meta: dict[str, Any] = {}
                 env_name = ""
+                discovered_lease_ttl: float | None = None
                 for seed_url in self._seed_urls:
                     http = self._get_http_client(seed_url)
                     info = await http.get("/health", timeout_s=self._timeout_s)
+                    raw_ttl = info.get("lease_ttl_s")
+                    if raw_ttl is not None:
+                        ttl_val = float(raw_ttl)
+                        discovered_lease_ttl = (
+                            ttl_val
+                            if discovered_lease_ttl is None
+                            else min(discovered_lease_ttl, ttl_val)
+                        )
                     shard_env_name = str(info.get("env_name") or "")
                     if (
                         expected_env_name is not None
@@ -761,6 +785,7 @@ class EnvClient(Generic[EnvT]):
                 self._env_table = all_envs
                 self._methods = frozenset(methods)
                 self._meta = meta
+                self._server_lease_ttl_s = discovered_lease_ttl
                 if self._requested_env_index is not None:
                     if (
                         self._requested_env_index < 0
@@ -1010,7 +1035,7 @@ class EnvClient(Generic[EnvT]):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
@@ -1019,7 +1044,7 @@ class EnvClient(Generic[EnvT]):
         payload: dict[str, Any] = {
             "lease_id": self._lease_id,
             "command": command,
-            "timeout_s": float(timeout_s),
+            "timeout_s": float(timeout_s) if timeout_s is not None else None,
         }
         if self._local_env_index is not None:
             payload["env_index"] = self._local_env_index
@@ -1027,14 +1052,16 @@ class EnvClient(Generic[EnvT]):
             payload["cwd"] = cwd
         if env is not None:
             payload["env"] = dict(env)
+        if self._timeout_s is None:
+            req_timeout: float | None = None
+        elif timeout_s is not None:
+            req_timeout = max(self._timeout_s, float(timeout_s) + 10.0)
+        else:
+            req_timeout = self._timeout_s
         reply = await self._require_target_http().post(
             "/exec",
             payload,
-            timeout_s=(
-                None
-                if self._timeout_s is None
-                else max(self._timeout_s, timeout_s + 10.0)
-            ),
+            timeout_s=req_timeout,
         )
         return ExecResult.from_dict(reply)
 
@@ -1643,7 +1670,7 @@ class SyncEnvClient(Generic[EnvT]):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:

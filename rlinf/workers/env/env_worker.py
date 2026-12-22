@@ -458,6 +458,7 @@ class EnvWorker(Worker):
                         endpoint,
                         compression=compression,
                         device=worker_device,
+                        timeout_s=None,
                     ).sync()
                     cleanup_stack.callback(self._close_env_safely, root)
                     root.connect(expected_env_name=str(env_cfg.env_type))
@@ -518,6 +519,7 @@ class EnvWorker(Worker):
                             env_index=0,
                             compression=compression,
                             device=worker_device,
+                            timeout_s=None,
                         ).sync()
                         cleanup_stack.callback(self._close_env_safely, stage_client)
                         stage_client.connect(

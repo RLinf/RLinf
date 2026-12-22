@@ -8098,3 +8098,53 @@ def test_connection_try_send_inline_uses_poll_for_high_fd(monkeypatch):
     monkeypatch.delattr(_select, "poll", raising=False)
     assert conn.try_send_inline({"ok": 4}) is False
     conn.close()
+
+
+def test_http_default_unbounded_timeout_across_transports():
+    """HTTPServer/HTTPClient default to timeout_s=None while honoring explicit opt-in timeouts."""
+    from rlinf.scheduler.connection import HTTPClient, HTTPServer, SyncHTTPClient
+
+    async def _run() -> None:
+        srv = HTTPServer(host="127.0.0.1", port=0)
+        assert srv._connection_timeout_s is None
+
+        async def _slow(payload: Any) -> dict[str, Any]:
+            delay_s = float(payload.get("delay_s", 0.0))
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            return {"echo": payload}
+
+        srv.post("/slow", _slow)
+
+        async with srv:
+            for mode in ("connection", "ws-stream", "http-frame", "http-json"):
+                cli = HTTPClient(srv.url, transport=mode)
+                assert cli._timeout_s is None
+                assert cli._call_timeout(None).total is None
+                try:
+                    reply = await cli.post("/slow", {"m": mode, "delay_s": 0.05})
+                    assert reply == {"echo": {"m": mode, "delay_s": 0.05}}
+                    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                        await cli.post(
+                            "/slow", {"m": mode, "delay_s": 0.4}, timeout_s=0.03
+                        )
+                    if mode == "connection" and cli._conn is not None:
+                        # Exercise the DELETE /__rlinf_connection__/{id} fallback path on close
+                        # when timeout_s is None.
+                        cli._conn.abort_local("test close cleanup")
+                finally:
+                    await cli.close()
+
+                client_timeout_s = 0.8 if mode == "connection" else 0.08
+                async with HTTPClient(
+                    srv.url, transport=mode, timeout_s=client_timeout_s
+                ) as bounded:
+                    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+                        await bounded.post(
+                            "/slow", {"m": mode, "delay_s": client_timeout_s + 0.4}
+                        )
+
+    asyncio.run(_run())
+    sync_cli = SyncHTTPClient("http://127.0.0.1:1")
+    assert sync_cli._client._timeout_s is None
+    sync_cli.close()

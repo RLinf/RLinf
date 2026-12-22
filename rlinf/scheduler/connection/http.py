@@ -476,7 +476,7 @@ class HTTPServer:
         *,
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> None:
         """Initialize the HTTP server without binding a socket yet.
 
@@ -487,7 +487,8 @@ class HTTPServer:
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
-            timeout_s: Timeout in seconds for upgraded 2-rank connection I/O.
+            timeout_s: Optional timeout in seconds for upgraded 2-rank
+                connection I/O (``None`` disables request I/O timeout).
         """
         torch_mod = _torch
         if device is not None and torch_mod is None:
@@ -513,7 +514,9 @@ class HTTPServer:
                 from ..transport.accel_plane import AccelPlane
 
                 self._local_device = AccelPlane.current_device(init_if_needed=False)
-        self._connection_timeout_s = float(timeout_s)
+        self._connection_timeout_s: float | None = (
+            float(timeout_s) if timeout_s is not None else None
+        )
         self._max_pending_handshakes = self._DEFAULT_MAX_PENDING_HANDSHAKES
         self._handshake_sem: asyncio.Semaphore | None = None
         self._handshake_executor: ThreadPoolExecutor | None = None
@@ -913,9 +916,17 @@ class HTTPServer:
                     if ":" not in self._host
                     else "::"
                 )
-                io_timeout = timedelta(seconds=self._connection_timeout_s)
+                io_timeout = (
+                    timedelta(seconds=self._connection_timeout_s)
+                    if self._connection_timeout_s is not None
+                    else timedelta(days=1)
+                )
                 handshake_timeout = timedelta(
-                    seconds=min(max(self._connection_timeout_s, 5.0), 15.0)
+                    seconds=(
+                        min(max(self._connection_timeout_s, 5.0), 15.0)
+                        if self._connection_timeout_s is not None
+                        else 15.0
+                    )
                 )
 
                 effective_device = self._resolve_local_device()
@@ -2039,7 +2050,7 @@ class SyncHTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Create a synchronous HTTP client for ``url``.
@@ -2051,7 +2062,8 @@ class SyncHTTPClient:
             compression: Optional payload compression (``"none"``, ``"lz4"``,
                 or ``"zstd"``).
             device: Optional PyTorch device for 2-rank accelerator transfers.
-            timeout_s: Default request and handshake timeout in seconds.
+            timeout_s: Optional default request timeout in seconds (``None``
+                disables per-request timeouts while keeping handshakes bounded).
             headers: Optional default HTTP headers.
         """
         self._client = HTTPClient(
@@ -2154,7 +2166,7 @@ class HTTPClient:
         transport: TransportMode = "auto",
         compression: CompressionCodec = "none",
         device: torch.device | str | None = None,
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         """Initialize the client for ``url`` without opening sockets yet.
@@ -2167,7 +2179,8 @@ class HTTPClient:
                 or ``"zstd"``).
             device: Optional PyTorch device (e.g. ``"cuda:0"`` or ``"cpu"``) for
                 2-rank accelerator transfers. Requires PyTorch when specified.
-            timeout_s: Default request and handshake timeout in seconds.
+            timeout_s: Optional default request timeout in seconds (``None``
+                disables per-request timeouts while keeping handshakes bounded).
             headers: Optional default HTTP headers.
         """
         if transport not in (
@@ -2198,7 +2211,9 @@ class HTTPClient:
         )
         self._json_tagged: bool | None = None
         self._codec = BinaryFrameCodec(compression=compression)
-        self._timeout_s = float(timeout_s)
+        self._timeout_s: float | None = (
+            float(timeout_s) if timeout_s is not None else None
+        )
         self._send_ring = StagingRingBuffer(self._DEFAULT_STAGING_RING_BYTES)
         self._coalesce_threshold_bytes = self._DEFAULT_COALESCE_THRESHOLD_BYTES
         self._direct_threshold_bytes = self._DEFAULT_DIRECT_THRESHOLD_BYTES
@@ -2391,7 +2406,9 @@ class HTTPClient:
         )
         url = f"{self._base_url}{HTTPServer.HANDSHAKE_PATH}"
         async with session.post(
-            url, json={"client_peer": client_peer.to_wire_dict()}
+            url,
+            json={"client_peer": client_peer.to_wire_dict()},
+            timeout=aiohttp.ClientTimeout(total=self._bounded_control_timeout(15.0)),
         ) as resp:
             if resp.status != 200:
                 text = await resp.text()
@@ -2405,7 +2422,12 @@ class HTTPClient:
         spec = ConnectionSpec.from_wire_dict(data["spec"])
         parsed = urlsplit(self._base_url)
         connect_host = parsed.hostname or spec.master_addr
-        timeout = timedelta(seconds=min(self._timeout_s, 15.0))
+        timeout = timedelta(seconds=self._bounded_control_timeout(15.0))
+        io_timeout = (
+            timedelta(seconds=self._timeout_s)
+            if self._timeout_s is not None
+            else timedelta(days=1)
+        )
         hs_cancel = threading.Event()
         conn_box: list[Connection | None] = [None]
 
@@ -2422,7 +2444,7 @@ class HTTPClient:
         def _connect_client() -> Connection:
             if combined_abort.is_set():
                 raise RuntimeError("HTTPClient handshake cancelled before connect.")
-            probe_timeout = min(1.0, max(0.2, self._timeout_s))
+            probe_timeout = max(0.2, self._bounded_control_timeout(1.0))
             with socket.create_connection(
                 (connect_host, store_port), timeout=probe_timeout
             ):
@@ -2441,7 +2463,7 @@ class HTTPClient:
                 spec,
                 rank=1,
                 store=store,
-                timeout=timedelta(seconds=self._timeout_s),
+                timeout=io_timeout,
                 handshake_timeout=timeout,
                 local_device=effective_device,
                 small_accel_inline_bytes=self._direct_threshold_bytes,
@@ -2476,7 +2498,7 @@ class HTTPClient:
                         async with session.delete(
                             f"{self._base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=min(self._timeout_s, 1.0)
+                                total=self._bounded_control_timeout(1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
@@ -2498,9 +2520,12 @@ class HTTPClient:
         if self._closed:
             raise RuntimeError("HTTPClient has been closed.")
         session = await self._ensure_session()
-        ws = await session.ws_connect(
-            f"{self._base_url}{HTTPServer.WS_STREAM_PATH}",
-            max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+        ws = await asyncio.wait_for(
+            session.ws_connect(
+                f"{self._base_url}{HTTPServer.WS_STREAM_PATH}",
+                max_msg_size=HTTPServer._DEFAULT_CLIENT_MAX_SIZE,
+            ),
+            timeout=self._bounded_control_timeout(15.0),
         )
         stream = WebSocketStream(ws, self._codec)
         if self._closed:
@@ -2525,7 +2550,8 @@ class HTTPClient:
     ) -> dict[str, Any] | None:
         """Fetch and validate RLinf transport discovery metadata, or return None for plain HTTP."""
         async with session.get(
-            f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}"
+            f"{self._base_url}{HTTPServer.TRANSPORT_INFO_PATH}",
+            timeout=aiohttp.ClientTimeout(total=self._bounded_control_timeout(15.0)),
         ) as resp:
             if resp.status != 200:
                 return None
@@ -2632,8 +2658,12 @@ class HTTPClient:
                     f"Failed to reach {self._base_url} during transport negotiation: {exc}"
                 ) from exc
 
-    def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout | None:
-        return aiohttp.ClientTimeout(total=timeout_s) if timeout_s is not None else None
+    def _bounded_control_timeout(self, cap_s: float) -> float:
+        return cap_s if self._timeout_s is None else min(self._timeout_s, cap_s)
+
+    def _call_timeout(self, timeout_s: float | None) -> aiohttp.ClientTimeout:
+        effective = timeout_s if timeout_s is not None else self._timeout_s
+        return aiohttp.ClientTimeout(total=effective)
 
     def _fail_pending(
         self, pending: dict[int, asyncio.Future[Any]], exc: BaseException
@@ -2744,7 +2774,7 @@ class HTTPClient:
                         async with self._session.delete(
                             f"{self._base_url}/__rlinf_connection__/{conn_id}",
                             timeout=aiohttp.ClientTimeout(
-                                total=min(self._timeout_s, 1.0)
+                                total=self._bounded_control_timeout(1.0)
                             ),
                         ) as _resp:
                             await _resp.release()
@@ -2834,7 +2864,9 @@ class HTTPClient:
             with contextlib.suppress(Exception):
                 async with self._session.delete(
                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
-                    timeout=aiohttp.ClientTimeout(total=min(self._timeout_s, 1.0)),
+                    timeout=aiohttp.ClientTimeout(
+                        total=self._bounded_control_timeout(1.0)
+                    ),
                 ) as _resp:
                     await _resp.release()
 
@@ -2893,8 +2925,13 @@ class HTTPClient:
                 req_id = next(self._conn_req_counter)
                 envelope["__id__"] = req_id
                 fut: asyncio.Future[Any] = loop.create_future()
+                effective_timeout = (
+                    timeout_s if timeout_s is not None else self._timeout_s
+                )
                 deadline = (
-                    time.monotonic() + timeout_s if timeout_s is not None else None
+                    time.monotonic() + effective_timeout
+                    if effective_timeout is not None
+                    else None
                 )
                 async with conn_lock:
                     if self._closed:
@@ -2940,7 +2977,12 @@ class HTTPClient:
             req_id = next(self._ws_req_counter)
             envelope["__id__"] = req_id
             fut = loop.create_future()
-            deadline = time.monotonic() + timeout_s if timeout_s is not None else None
+            effective_timeout = timeout_s if timeout_s is not None else self._timeout_s
+            deadline = (
+                time.monotonic() + effective_timeout
+                if effective_timeout is not None
+                else None
+            )
             async with ws_lock:
                 if self._closed:
                     raise RuntimeError("HTTPClient has been closed.")
@@ -3225,7 +3267,7 @@ class HTTPClient:
                                 async with self._session.delete(
                                     f"{self._base_url}/__rlinf_connection__/{conn_id}",
                                     timeout=aiohttp.ClientTimeout(
-                                        total=min(self._timeout_s, 1.0)
+                                        total=self._bounded_control_timeout(1.0)
                                     ),
                                 ) as _resp:
                                     await _resp.release()

@@ -7023,3 +7023,60 @@ def test_cancel_during_env_build_restart_closed_poisoned_send_fault_and_spec_dir
     )
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
     assert "LAZY_SERVING_OK" in res.stdout
+
+
+def test_default_unbounded_timeouts_and_opt_in_lease_reaping():
+    """Default server/client/sandbox timeouts are None; explicit TTL enables auto-heartbeat."""
+    sb_offload = ProcessSandbox().with_offload()
+    assert sb_offload.rpc_timeout_s is None
+    sb_timed = ProcessSandbox().with_offload(rpc_timeout_s=45.0)
+    assert sb_timed.rpc_timeout_s == 45.0
+
+    async def _run() -> None:
+        # 1. Default EnvServer disables lease reaping and default EnvClient disables
+        #    both request timeout and background heartbeat tasks.
+        async with EnvServer(CounterEnv, num_envs=1) as srv:
+            assert srv._lease_ttl_s is None
+            assert srv._reaper_task is None
+            async with EnvClient(srv.url) as client:
+                assert client._timeout_s is None
+                assert client._heartbeat_interval_s is None
+                obs, _ = await client.reset(seed=3)
+                assert obs["pos"] == 3
+                assert client._server_lease_ttl_s is None
+                assert client._heartbeat_task is None
+                obs2, *_ = await client.step(2)
+                assert obs2["pos"] == 5
+            async with srv.client() as helper_client:
+                assert helper_client._timeout_s is None
+
+        # 2. Explicit server lease_ttl_s activates reaping and client auto-heartbeats
+        #    at ttl / 3 so active leases stay alive past lease_ttl_s.
+        async with EnvServer(CounterEnv, num_envs=1, lease_ttl_s=0.45) as ttl_srv:
+            assert ttl_srv._lease_ttl_s == pytest.approx(0.45)
+            assert ttl_srv._reaper_task is not None
+            async with EnvClient(ttl_srv.url) as auto_hb:
+                assert auto_hb._heartbeat_interval_s is None
+                await auto_hb.reset(seed=1)
+                assert auto_hb._server_lease_ttl_s == pytest.approx(0.45)
+                assert auto_hb._effective_heartbeat_interval_s() == pytest.approx(0.15)
+                assert auto_hb._heartbeat_task is not None
+                await asyncio.sleep(0.65)
+                obs3, *_ = await auto_hb.step(4)
+                assert obs3["pos"] == 5
+
+        # 3. Sandbox exec defaults to timeout_s=None while explicit timeout_s still kills.
+        async with EnvClient.launch("shell", sandbox=LocalSandbox()) as shell_client:
+            await shell_client.reset()
+            ok = await shell_client.exec([sys.executable, "-c", "print('ok')"])
+            assert ok.exit_code == 0
+            assert ok.timed_out is False
+            assert ok.stdout.strip() == "ok"
+
+            timed = await shell_client.exec(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout_s=0.15,
+            )
+            assert timed.timed_out is True
+
+    asyncio.run(_run())

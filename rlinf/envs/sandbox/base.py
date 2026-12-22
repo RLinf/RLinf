@@ -288,7 +288,7 @@ class ProcessGroupMixin:
         *,
         cwd: Path,
         env: dict[str, str],
-        timeout_s: float,
+        timeout_s: float | None = None,
     ) -> ExecResult:
         """Run ``argv`` in a new session so timeouts and cancellations kill the whole tree."""
         loop = asyncio.get_running_loop()
@@ -303,9 +303,12 @@ class ProcessGroupMixin:
         )
         timed_out = False
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout_s
-            )
+            if timeout_s is not None:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(), timeout=timeout_s
+                )
+            else:
+                stdout_b, stderr_b = await proc.communicate()
             exit_code = int(proc.returncode if proc.returncode is not None else -1)
         except asyncio.TimeoutError:
             timed_out = True
@@ -594,7 +597,7 @@ class Sandbox(ABC):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:
@@ -687,7 +690,7 @@ class LocalWorkspaceSandbox(Sandbox, CoWWorkspaceMixin, ProcessGroupMixin):
         self,
         command: str | Sequence[str],
         *,
-        timeout_s: float = 30.0,
+        timeout_s: float | None = None,
         cwd: str | None = None,
         env: dict[str, str] | None = None,
     ) -> ExecResult:

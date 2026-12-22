@@ -64,7 +64,7 @@ class OpenEnvAdapter:
         base_url: str,
         *,
         env_name: str = "openenv",
-        timeout_s: float = 60.0,
+        timeout_s: float | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._env_name = env_name

@@ -111,14 +111,14 @@ class ProcessSandbox(Sandbox):
         self,
         offload: OffloadMode | str = OffloadMode.PROCESS_RESPAWN,
         *,
-        default_rpc_timeout_s: float = 120.0,
+        rpc_timeout_s: float | None = None,
         daemon: bool = False,
     ) -> ProcessSandbox:
         """Return an unstarted copy with ``offload`` enabled for respawn GPU release."""
         cfg = self.to_config()
         cfg["offload"] = OffloadMode.parse(offload).value
-        if cfg.get("rpc_timeout_s") is None:
-            cfg["rpc_timeout_s"] = default_rpc_timeout_s
+        if rpc_timeout_s is not None:
+            cfg["rpc_timeout_s"] = rpc_timeout_s
         cfg["daemon"] = daemon
         return type(self).from_config(cfg)
 
