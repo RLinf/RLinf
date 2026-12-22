@@ -55,7 +55,9 @@ class EEFNormalizer(nn.Module):
 
     def network_input(self, value: torch.Tensor, key: str) -> torch.Tensor:
         """Keep normalized xyz/gripper and canonicalize rotation in physical coordinates."""
-        rotation = canonicalize_rot6d(self.unnormalize(value, key)[..., 3:9])
+        work_dtype = torch.promote_types(value.dtype, torch.float32)
+        rotation = self.unnormalize(value.to(work_dtype), key)[..., 3:9]
+        rotation = canonicalize_rot6d(rotation).to(value.dtype)
         return torch.cat((value[..., :3], rotation, value[..., 9:]), -1)
 
 

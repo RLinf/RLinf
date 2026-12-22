@@ -1373,6 +1373,15 @@ def _raw_actions(batch=3, steps=2):
     return actions
 
 
+@pytest.mark.parametrize("key", ["state", "actions"])
+def test_eef_network_input_preserves_bfloat16(eef_stats, key):
+    normalizer = EEFNormalizer(eef_stats)
+    value = torch.linspace(-1, 1, 20).reshape(2, 10).bfloat16()
+    expected = normalizer.network_input(value.float(), key).bfloat16()
+
+    torch.testing.assert_close(normalizer.network_input(value, key), expected)
+
+
 def test_eef_decoder_matches_dataset_output_and_normalization(eef_stats):
     pytest.importorskip("openpi")
     from rlinf.models.embodiment.openpi.policies.maniskill_policy import (
